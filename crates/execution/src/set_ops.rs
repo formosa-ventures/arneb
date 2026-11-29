@@ -56,6 +56,10 @@ impl fmt::Display for UnionAllExec {
 
 #[async_trait]
 impl ExecutionPlan for UnionAllExec {
+    fn can_reexecute(&self) -> bool {
+        self.children.iter().all(|c| c.can_reexecute())
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         if self.children.is_empty() {
             vec![]
@@ -162,6 +166,10 @@ impl fmt::Display for DistinctExec {
 
 #[async_trait]
 impl ExecutionPlan for DistinctExec {
+    fn can_reexecute(&self) -> bool {
+        self.child.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.child.schema()
     }
@@ -229,6 +237,10 @@ impl fmt::Display for IntersectExec {
 
 #[async_trait]
 impl ExecutionPlan for IntersectExec {
+    fn can_reexecute(&self) -> bool {
+        self.left.can_reexecute() && self.right.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.left.schema()
     }
@@ -308,6 +320,10 @@ impl fmt::Display for ExceptExec {
 
 #[async_trait]
 impl ExecutionPlan for ExceptExec {
+    fn can_reexecute(&self) -> bool {
+        self.left.can_reexecute() && self.right.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.left.schema()
     }

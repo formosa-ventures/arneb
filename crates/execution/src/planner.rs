@@ -3018,6 +3018,8 @@ fn hash_repartition(
 ///   from a shuffle; fall through to single-shared-build path.
 /// - LEFT joins keep the prior probe-side-parallel behaviour (multi-
 ///   partition left, single-partition right).
+/// - INNER and LEFT joins whose probe scans a single-partition source get
+///   that probe spread round-robin (`spread_single_scan_probe`).
 /// - RIGHT/FULL joins coalesce both sides (legacy execute_single path).
 fn build_join_inputs(
     left: Arc<dyn ExecutionPlan>,
@@ -3045,12 +3047,38 @@ fn build_join_inputs(
                 let right_hashed = hash_repartition(right, right_keys, n, inflight_budget);
                 (left_hashed, right_hashed)
             } else {
-                (left, coalesce_if_multi(right))
+                (
+                    spread_single_scan_probe(left, inflight_budget),
+                    coalesce_if_multi(right),
+                )
             }
         }
-        JT::Left => (left, coalesce_if_multi(right)),
+        JT::Left => (
+            spread_single_scan_probe(left, inflight_budget),
+            coalesce_if_multi(right),
+        ),
         _ => (coalesce_if_multi(left), coalesce_if_multi(right)),
     }
+}
+
+/// A probe that scans a single-partition source (a CSV or in-memory table,
+/// a remote table read as one split) would run the whole join on one
+/// stream: `HashJoinExec` takes its single-partition path. Hand its batches
+/// round-robin to `target_partitions()` streams instead, so the probe runs
+/// on the shared build across the cores (#283). The shuffle is a pure
+/// pass-through, so dynamic filters still reach the scan.
+fn spread_single_scan_probe(
+    left: Arc<dyn ExecutionPlan>,
+    inflight_budget: &Arc<InflightBudget>,
+) -> Arc<dyn ExecutionPlan> {
+    let n = target_partitions();
+    if n <= 1 || left.output_partitioning().partition_count() != 1 || !left.is_leaf_scan_subtree() {
+        return left;
+    }
+    Arc::new(
+        crate::RepartitionExec::new(left, crate::partitioning::Partitioning::RoundRobinBatch(n))
+            .with_inflight_budget(Arc::clone(inflight_budget)),
+    )
 }
 
 fn is_scan_like(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -4805,6 +4833,96 @@ mod tests {
             swapped_rows,
             vec![[1, 10, 1, 100], [2, 20, 2, 200], [2, 20, 2, 201]]
         );
+    }
+
+    /// A probe that scans one partition is spread round-robin, so the join
+    /// takes its parallel probe path instead of running on one stream
+    /// (#283). Rows are unchanged, for INNER and for LEFT joins, including
+    /// a LEFT join whose build is empty: that path must reuse the probe
+    /// stream it opened, since a read-once shuffle cannot be executed twice.
+    #[tokio::test]
+    async fn single_partition_scan_probe_is_spread_across_partitions() {
+        let n = target_partitions();
+        let (mut ctx, left_info, right_info, _) = join_equivalence_sources();
+        ctx.register_data_source(
+            "empty_t",
+            Arc::new(InMemoryDataSource::new(right_info.clone(), Vec::new())),
+        );
+        let join = |join_type, right: &str| LogicalPlan::Join {
+            left: Box::new(table_scan("left_t", left_info.clone())),
+            right: Box::new(table_scan(right, right_info.clone())),
+            join_type,
+            condition: inner_join_condition(0, 2),
+            dynamic_filter_ids: Vec::new(),
+        };
+        let cases = [
+            (
+                ast::JoinType::Inner,
+                "right_t",
+                vec![[1, 10, 1, 100], [2, 20, 2, 200], [2, 20, 2, 201]],
+            ),
+            (
+                ast::JoinType::Left,
+                "right_t",
+                vec![[1, 10, 1, 100], [2, 20, 2, 200], [2, 20, 2, 201]],
+            ),
+        ];
+        for (join_type, right, expected) in cases {
+            let plan = join(join_type, right);
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            let hash_join = exec
+                .as_any()
+                .downcast_ref::<HashJoinExec>()
+                .expect("an equi-join plans as a hash join");
+            if n > 1 {
+                assert_eq!(hash_join.left.display_name(), "RepartitionExec");
+                assert_eq!(hash_join.left.output_partitioning().partition_count(), n);
+            }
+            let mut rows = Vec::new();
+            for partition in 0..exec.output_partitioning().partition_count() {
+                let batches = collect_stream(exec.execute(partition).await.unwrap())
+                    .await
+                    .unwrap();
+                for batch in batches {
+                    let col = |i: usize| {
+                        batch
+                            .column(i)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .clone()
+                    };
+                    let (c0, c1, c2, c3) = (col(0), col(1), col(2), col(3));
+                    for row in 0..batch.num_rows() {
+                        rows.push([c0.value(row), c1.value(row), c2.value(row), c3.value(row)]);
+                    }
+                }
+            }
+            rows.sort();
+            assert_eq!(rows, expected, "{join_type:?}");
+        }
+
+        // LEFT join, empty build: every probe row, padded with NULLs.
+        let exec = ctx
+            .create_physical_plan(&join(ast::JoinType::Left, "empty_t"))
+            .unwrap();
+        let mut left_rows = Vec::new();
+        for partition in 0..exec.output_partitioning().partition_count() {
+            let batches = collect_stream(exec.execute(partition).await.unwrap())
+                .await
+                .unwrap();
+            for batch in batches {
+                assert_eq!(batch.column(2).null_count(), batch.num_rows());
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                left_rows.extend(ids.values().iter().copied());
+            }
+        }
+        left_rows.sort();
+        assert_eq!(left_rows, vec![1, 2]);
     }
 
     /// `CAST(column AS data_type)`, a non-column join key operand.

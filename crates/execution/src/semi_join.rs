@@ -500,6 +500,10 @@ struct BufferedBatchesExec {
 
 #[async_trait]
 impl ExecutionPlan for BufferedBatchesExec {
+    fn can_reexecute(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.schema.clone()
     }
@@ -868,6 +872,10 @@ impl CompactNeMap {
 
 #[async_trait]
 impl ExecutionPlan for SemiJoinExec {
+    fn can_reexecute(&self) -> bool {
+        self.left.can_reexecute() && self.right.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.left.schema()
     }
@@ -4659,11 +4667,31 @@ mod tests {
 
     /// Over a scan, which can be read again, the same overflow still falls
     /// back to the spilling build and returns what the unbounded run does.
+    #[test]
+    fn can_reexecute_passes_through_operators_that_rerun_their_inputs() {
+        let (left, right_batches, _) = compact_ne_overflow_inputs();
+        let (_, scan) = compact_ne_scans(left, right_batches);
+        let read_once: Arc<dyn ExecutionPlan> = Arc::new(ReadOnceExec {
+            input: Arc::clone(&scan),
+            read: Default::default(),
+        });
+        assert!(crate::coalesce::CoalescePartitionsExec::new(Arc::clone(&scan)).can_reexecute());
+        assert!(
+            !crate::coalesce::CoalescePartitionsExec::new(Arc::clone(&read_once)).can_reexecute()
+        );
+        let union = |children| crate::set_ops::UnionAllExec::new(children);
+        assert!(union(vec![Arc::clone(&scan), Arc::clone(&scan)]).can_reexecute());
+        assert!(!union(vec![scan, read_once]).can_reexecute());
+    }
+
     #[tokio::test]
     async fn compact_ne_over_budget_on_a_scan_falls_back_and_matches() {
         let _guard = ENV_TEST_LOCK.lock().await;
         std::env::set_var("ARNEB_COMPACT_SEMI_NE", "1");
-        for anti in [false, true] {
+        // `coalesced` wraps the build scan the way the planner wraps a
+        // multi-partition input (`coalesce_if_multi`); the coalesce must not
+        // hide that the scan below it can be read again.
+        for (anti, coalesced) in [(false, false), (true, false), (false, true), (true, true)] {
             let (left, right_batches, budget) = compact_ne_overflow_inputs();
             let (l, r) = compact_ne_scans(left.clone(), right_batches.clone());
             let unbounded: Arc<dyn MemoryPool> =
@@ -4671,7 +4699,10 @@ mod tests {
             let expected = run_compact_ne_join(l, r, anti, unbounded)
                 .await
                 .expect("unbounded run");
-            let (l, r) = compact_ne_scans(left, right_batches);
+            let (l, mut r) = compact_ne_scans(left, right_batches);
+            if coalesced {
+                r = Arc::new(crate::coalesce::CoalescePartitionsExec::new(r));
+            }
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
             // Each build batch is its own spilled chunk, so the multi-pass
             // probe has room for a chunk and a probe batch at once.
@@ -4681,7 +4712,7 @@ mod tests {
             assert_eq!(
                 int64_rowids_from_batches(&got),
                 int64_rowids_from_batches(&expected),
-                "anti={anti}"
+                "anti={anti} coalesced={coalesced}"
             );
         }
         std::env::remove_var("ARNEB_COMPACT_SEMI_NE");

@@ -113,6 +113,11 @@ pub trait ExecutionPlan: Any + Send + Sync + Debug {
     /// source. An exchange read cannot be repeated (a remote partition is
     /// served once), so the default is `false`; an operator that falls back
     /// to a second pass over its input must check this first.
+    ///
+    /// An operator that builds its state afresh on every `execute` answers
+    /// with its inputs' answer. Operators that keep state across calls stay
+    /// `false`: `RepartitionExec` hands each output channel out once, and
+    /// `AssignUniqueIdExec` keeps counting, so a second run returns other ids.
     fn can_reexecute(&self) -> bool {
         false
     }
@@ -545,6 +550,10 @@ pub(crate) struct OneRowExec;
 
 #[async_trait]
 impl ExecutionPlan for OneRowExec {
+    fn can_reexecute(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         Vec::new()
     }
@@ -625,6 +634,10 @@ pub(crate) struct RemoteAggregateExec {
 
 #[async_trait]
 impl ExecutionPlan for RemoteAggregateExec {
+    fn can_reexecute(&self) -> bool {
+        self.scan.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.scan.schema()
     }
@@ -1440,6 +1453,10 @@ impl RecordBatchStream for ReservedStream {
 
 #[async_trait]
 impl ExecutionPlan for NestedLoopJoinExec {
+    fn can_reexecute(&self) -> bool {
+        self.left.can_reexecute() && self.right.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         let mut schema = self.left.schema();
         let mut right_schema = self.right.schema();
@@ -1873,6 +1890,10 @@ pub(crate) struct RollupAggregateExec {
 
 #[async_trait]
 impl ExecutionPlan for RollupAggregateExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.output_schema.clone()
     }
@@ -2011,6 +2032,10 @@ pub(crate) enum AggregateOutputColumn {
 
 #[async_trait]
 impl ExecutionPlan for HashAggregateExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.output_schema.clone()
     }
@@ -3558,6 +3583,10 @@ pub(crate) struct SortExec {
 
 #[async_trait]
 impl ExecutionPlan for SortExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.input.schema()
     }
@@ -3689,6 +3718,10 @@ pub(crate) struct LimitExec {
 
 #[async_trait]
 impl ExecutionPlan for LimitExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.input.schema()
     }
@@ -3809,6 +3842,10 @@ pub(crate) struct TopKExec {
 
 #[async_trait]
 impl ExecutionPlan for TopKExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.input.schema()
     }
@@ -4045,6 +4082,10 @@ pub(crate) struct StreamingHashAggregateExec {
 
 #[async_trait]
 impl ExecutionPlan for StreamingHashAggregateExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.output_schema.clone()
     }

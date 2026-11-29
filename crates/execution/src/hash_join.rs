@@ -1814,6 +1814,10 @@ pub(crate) const DEFAULT_DYNAMIC_FILTER_CAP_PRIMITIVE: usize = 50_000;
 
 #[async_trait]
 impl ExecutionPlan for HashJoinExec {
+    fn can_reexecute(&self) -> bool {
+        self.left.can_reexecute() && self.right.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         let mut schema = self.left.schema();
         let mut right_schema = self.right.schema();

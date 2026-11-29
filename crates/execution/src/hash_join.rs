@@ -1623,6 +1623,7 @@ pub(crate) async fn build_with_partitioned_spill_collecting_df(
                         n_partitions,
                         "hash_join_grace_build",
                     )
+                    .with_memory_pool(Arc::clone(&memory_pool))
                 });
                 writer.write_partition(p, &sub_batch)?;
                 continue;
@@ -1665,6 +1666,7 @@ pub(crate) async fn build_with_partitioned_spill_collecting_df(
                                 n_partitions,
                                 "hash_join_grace_build",
                             )
+                            .with_memory_pool(Arc::clone(&memory_pool))
                         });
                         for b in &victim_batches {
                             writer.write_partition(victim, b)?;
@@ -2737,6 +2739,7 @@ impl HashJoinExec {
         let right_keys = self.right_keys.clone();
         let output_schema_for_stream = output_schema.clone();
         let memory_pool = Arc::clone(&self.memory_pool);
+        let probe_spill_pool = Arc::clone(&self.memory_pool);
 
         let inner = async_stream::try_stream! {
             // Pass 1: drain probe stream. Route per row to matching
@@ -2832,6 +2835,7 @@ impl HashJoinExec {
                                         n_partitions,
                                         "hash_join_grace_shared_probe",
                                     )
+                                    .with_memory_pool(Arc::clone(&probe_spill_pool))
                                 });
                                 writer.write_partition(p, &probe_sub)?;
                             }
@@ -2986,6 +2990,7 @@ impl HashJoinExec {
         let left_keys = self.left_keys.clone();
         let right_keys = self.right_keys.clone();
         let output_schema_for_stream = output_schema.clone();
+        let probe_spill_pool = Arc::clone(&self.memory_pool);
 
         let inner = async_stream::try_stream! {
             let t_grace = Instant::now();
@@ -3106,6 +3111,7 @@ impl HashJoinExec {
                                         n_partitions,
                                         "hash_join_grace_probe",
                                     )
+                                    .with_memory_pool(Arc::clone(&probe_spill_pool))
                                 });
                                 writer.write_partition(p, &probe_sub)?;
                             }

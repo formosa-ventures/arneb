@@ -2789,7 +2789,8 @@ impl HashAggregateExec {
                 .collect::<Vec<_>>(),
         ));
         let mut writer =
-            PartitionedSpillWriter::new(schema.clone(), N_PARTITIONS, "agg_grace_input");
+            PartitionedSpillWriter::new(schema.clone(), N_PARTITIONS, "agg_grace_input")
+                .with_memory_pool(self.memory_pool.clone());
         let mut input_rows = 0usize;
         let mut input_bytes = 0usize;
         let mut pending = Some(first);
@@ -6964,6 +6965,25 @@ mod tests {
             large_heap <= allowed,
             "heap peak {small_heap} -> {large_heap} B; reserved {small_reserved} -> \
              {large_reserved} B; output {small_output} -> {large_output} B"
+        );
+    }
+
+    /// The 64 partition writers' own buffers (about 0.6 MB each with LZ4)
+    /// are reserved, so the heap the spilling aggregate keeps besides its
+    /// output stays within what the pool saw. Before they were accounted,
+    /// heap peak minus output was about 37 MB against a 1 MiB pool.
+    #[tokio::test]
+    async fn spilling_aggregate_reserves_its_spill_writer_buffers() {
+        set_agg_spill_for_test(Some(true));
+        let _reset = AggSpillGuard;
+        let (heap, reserved, output) = spilling_count_sum_heap(100_000).await;
+        assert!(
+            reserved > 16 << 20,
+            "reserved peak {reserved} B: the spill writers' buffers are not accounted"
+        );
+        assert!(
+            heap.saturating_sub(output) <= reserved + (4 << 20),
+            "heap peak {heap} B minus output {output} B is above the reserved peak {reserved} B"
         );
     }
 

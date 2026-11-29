@@ -29,9 +29,10 @@ use std::io::{BufReader, BufWriter};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use arneb_common::error::ExecutionError;
+use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
@@ -303,6 +304,25 @@ pub struct SpillWriter {
     /// Whether `Drop` should remove the temp file. Set to `false` by
     /// `finish()` so the resulting `SpillFile` owns the cleanup.
     cleanup_on_drop: bool,
+    /// Estimate of the heap this writer keeps for itself.
+    buffer_bytes: usize,
+    /// Holds `buffer_bytes` against a memory pool until the writer is
+    /// sealed or dropped, when one was given.
+    buffers: Option<MemoryReservation>,
+}
+
+/// Heap a spill writer keeps besides the batches it is given, by codec:
+/// the file buffer, the IPC scratch state and the codec's own state.
+/// arrow-ipc's LZ4 frame encoder keeps 256 KB blocks and its hash table;
+/// a zstd compressor keeps its window and match tables.
+/// `tests/spill_writer_heap.rs` measures them against this estimate.
+fn writer_buffer_bytes(compression: Option<CompressionType>) -> usize {
+    const KIB: usize = 1024;
+    match compression {
+        Some(CompressionType::LZ4_FRAME) => 640 * KIB,
+        Some(CompressionType::ZSTD) => 1536 * KIB,
+        _ => 16 * KIB,
+    }
 }
 
 impl SpillWriter {
@@ -313,7 +333,9 @@ impl SpillWriter {
         Self::new_with_compression(schema, prefix, spill_compression_codec())
     }
 
-    fn new_with_compression(
+    /// Like [`SpillWriter::new`], with an explicit IPC compression codec
+    /// in place of `ARNEB_SPILL_COMPRESSION`.
+    pub fn new_with_compression(
         schema: SchemaRef,
         prefix: &str,
         compression: Option<CompressionType>,
@@ -343,7 +365,28 @@ impl SpillWriter {
             bytes_written: 0,
             num_batches: 0,
             cleanup_on_drop: true,
+            buffer_bytes: writer_buffer_bytes(compression),
+            buffers: None,
         })
+    }
+
+    /// Account this writer's own buffers ([`Self::buffer_bytes`]) against
+    /// `pool` until it is sealed or dropped. The bytes are reserved even
+    /// past the pool's limit: a spill must be able to proceed, and the
+    /// other consumers then see the memory it takes.
+    pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>, consumer: &str) -> Self {
+        let mut reservation = MemoryConsumer::new(format!("{consumer}.spill_buffers"))
+            .with_can_spill(false)
+            .register(pool);
+        reservation.grow(self.buffer_bytes);
+        self.buffers = Some(reservation);
+        self
+    }
+
+    /// Estimated heap this writer keeps for itself, apart from the batches
+    /// written: what [`Self::with_memory_pool`] accounts.
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
     }
 
     /// Append `batch` to the spill file. Returns the on-wire bytes
@@ -593,6 +636,9 @@ pub struct PartitionedSpillWriter {
     /// Total bytes written across all partition files (sum of each
     /// inner `SpillWriter::bytes_written`).
     bytes_written: usize,
+    /// Holds the open writers' buffers against a memory pool, when one
+    /// was given.
+    buffers: Option<MemoryReservation>,
 }
 
 impl PartitionedSpillWriter {
@@ -610,7 +656,26 @@ impl PartitionedSpillWriter {
             schema,
             prefix: prefix.to_string(),
             bytes_written: 0,
+            buffers: None,
         }
+    }
+
+    /// Account each partition writer's own buffers against `pool` from
+    /// when it opens until [`Self::finish`] or drop. With 64 partitions
+    /// and LZ4 that is about 40 MB that would otherwise go unseen. The
+    /// bytes are reserved even past the pool's limit (see
+    /// [`SpillWriter::with_memory_pool`]).
+    pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>) -> Self {
+        let reservation = MemoryConsumer::new(format!("{}.spill_buffers", self.prefix))
+            .with_can_spill(false)
+            .register(pool);
+        self.buffers = Some(reservation);
+        self
+    }
+
+    /// Bytes held against the memory pool for the open writers' buffers.
+    pub fn reserved_buffer_bytes(&self) -> usize {
+        self.buffers.as_ref().map_or(0, MemoryReservation::size)
     }
 
     /// Number of partition slots (whether or not each has been written).
@@ -637,10 +702,11 @@ impl PartitionedSpillWriter {
         }
         if self.writers[p].is_none() {
             let per_partition_prefix = format!("{}_p{p}", self.prefix);
-            self.writers[p] = Some(SpillWriter::new(
-                self.schema.clone(),
-                &per_partition_prefix,
-            )?);
+            let writer = SpillWriter::new(self.schema.clone(), &per_partition_prefix)?;
+            if let Some(buffers) = &mut self.buffers {
+                buffers.grow(writer.buffer_bytes());
+            }
+            self.writers[p] = Some(writer);
         }
         let written = self.writers[p].as_mut().unwrap().write(batch)?;
         self.bytes_written += written;
@@ -1006,6 +1072,43 @@ mod tests {
         assert!(!file.has_partition(2));
         assert!(file.has_partition(3));
         assert_eq!(file.n_partitions(), 4);
+    }
+
+    #[test]
+    fn writer_buffers_are_held_against_the_pool_while_open() {
+        use arneb_common::memory_pool::GreedyMemoryPool;
+
+        // A pool far smaller than the buffers: they are reserved anyway.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let schema = schema_int_str();
+        let batch = batch_int_str(&[1, 2], &[Some("a"), None]);
+
+        for seal in [true, false] {
+            let mut w = PartitionedSpillWriter::new(schema.clone(), 4, "test_grace_pool")
+                .with_memory_pool(Arc::clone(&pool));
+            assert_eq!(pool.reserved(), 0, "nothing is open yet");
+            w.write_partition(1, &batch).unwrap();
+            w.write_partition(1, &batch).unwrap();
+            w.write_partition(3, &batch).unwrap();
+            let per_writer = writer_buffer_bytes(spill_compression_codec());
+            assert_eq!(w.reserved_buffer_bytes(), 2 * per_writer);
+            assert_eq!(pool.reserved(), 2 * per_writer);
+            if seal {
+                let file = w.finish().unwrap();
+                assert_eq!(pool.reserved(), 0, "sealing releases the buffers");
+                assert!(file.has_partition(3));
+            } else {
+                drop(w);
+                assert_eq!(pool.reserved(), 0, "dropping releases the buffers");
+            }
+        }
+
+        let w = SpillWriter::new(schema, "test_single_pool")
+            .unwrap()
+            .with_memory_pool(Arc::clone(&pool), "Test");
+        assert_eq!(pool.reserved(), w.buffer_bytes());
+        drop(w.finish().unwrap());
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]

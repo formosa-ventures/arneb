@@ -1929,7 +1929,8 @@ impl SemiJoinExec {
 
         // Build the right PartitionedSpillWriter.
         let mut build_pwriter =
-            PartitionedSpillWriter::new(right_schema.clone(), n_partitions, "semi_grace_build");
+            PartitionedSpillWriter::new(right_schema.clone(), n_partitions, "semi_grace_build")
+                .with_memory_pool(self.memory_pool.clone());
 
         // Helper: partition one batch of build rows into the writer.
         let partition_build_batch = |pwriter: &mut PartitionedSpillWriter,
@@ -1986,7 +1987,8 @@ impl SemiJoinExec {
         // NULL-key probe rows go to a dedicated null_probe spill file.
         let left_schema = arrow_schema_from_cols(&self.left.schema());
         let mut probe_pwriter =
-            PartitionedSpillWriter::new(left_schema.clone(), n_partitions, "semi_grace_probe");
+            PartitionedSpillWriter::new(left_schema.clone(), n_partitions, "semi_grace_probe")
+                .with_memory_pool(self.memory_pool.clone());
         let mut null_probe_writer: Option<SpillWriter> = None;
 
         let mut left_stream = self.left.execute(0).await?;

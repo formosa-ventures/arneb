@@ -287,6 +287,15 @@ state outgrows the budget fails with SQLSTATE `53200`
 OOM-killed. Raise the budget (or the container limit) if such queries need
 more, or set `cgroup_ratio = 0.0` to go back to an unbounded pool.
 
+**Spill writer buffers.** An aggregate, hash join or semi join that spills
+by partition opens one file writer per partition it writes (up to 64). Each
+writer keeps its own buffers: about 0.6 MB with the default LZ4
+compression, 1.3 MB with zstd and 10 KB uncompressed. These are reserved
+against the memory pool while the writers are open. The reservation goes
+through even past the limit, because the spill has to proceed, so a
+query's other operators see the memory and spill or fail sooner. The
+buffers are released when the operator seals its spill files.
+
 **Timeouts and cancellation.** pgwire sessions use `SET statement_timeout`,
 and Trino sessions use the `query_max_execution_time` (excludes queue time)
 and `query_max_run_time` (includes it) session properties; see

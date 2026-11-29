@@ -1528,10 +1528,13 @@ fn scan_task_count_for_fragment(
     worker_count: usize,
     data_parallel_scan_enabled: bool,
 ) -> usize {
-    if matches!(fragment_type, arneb_planner::FragmentType::Source)
-        && worker_count > 1
-        && (matches!(root, LogicalPlan::PartialAggregate { .. }) || data_parallel_scan_enabled)
-    {
+    if !matches!(fragment_type, arneb_planner::FragmentType::Source) || worker_count <= 1 {
+        return 1;
+    }
+    if let Some(topn) = arneb_planner::topn::scan_topn(root) {
+        return if topn.primary_key { 1 } else { worker_count };
+    }
+    if matches!(root, LogicalPlan::PartialAggregate { .. }) || data_parallel_scan_enabled {
         worker_count
     } else {
         1
@@ -2358,6 +2361,43 @@ mod tests {
             scan_task_count_for_fragment(&FragmentType::Source, &root, 2, false),
             1
         );
+    }
+
+    #[test]
+    fn scan_task_count_for_topn_uses_one_reader_for_primary_key_order() {
+        for (key, expected_tasks) in [("c0", 1), ("", 3)] {
+            let mut input = scan();
+            let LogicalPlan::TableScan { properties, .. } = &mut input else {
+                unreachable!()
+            };
+            properties.insert(arneb_planner::topn::TOPN_KEY.into(), key.into());
+            let root = LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(input),
+                    order_by: vec![arneb_planner::SortExpr {
+                        expr: PlanExpr::Column {
+                            index: 0,
+                            name: "c0".into(),
+                            span: None,
+                        },
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                }),
+                limit: Some(5),
+                offset: None,
+            };
+            for data_parallel in [false, true] {
+                assert_eq!(
+                    scan_task_count_for_fragment(&FragmentType::Source, &root, 3, data_parallel),
+                    expected_tasks
+                );
+                assert_eq!(
+                    scan_task_count_for_fragment(&FragmentType::Source, &root, 1, data_parallel),
+                    1
+                );
+            }
+        }
     }
 
     #[test]

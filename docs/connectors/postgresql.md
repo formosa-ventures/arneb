@@ -28,6 +28,7 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 # split_min_rows = 500000
 # max_splits = 16
 # aggregation_pushdown_enabled = true
+# topn_pushdown_enabled = true
 # unconstrained_numeric_scale = 10
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
@@ -43,6 +44,7 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 | `split_min_rows` | `500000` | A table is split once its estimated row count reaches this value. |
 | `max_splits` | `16` | The maximum number of key-range splits per table. |
 | `aggregation_pushdown_enabled` | `true` | Run eligible complete and partial aggregates in PostgreSQL. |
+| `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in PostgreSQL. |
 | `unconstrained_numeric_scale` | `10` | The scale used for `numeric` columns that have no declared precision. |
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. A `connect_timeout` in `connection_url` takes precedence for the TCP connect. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
@@ -177,9 +179,29 @@ but the partitions are uneven.
   and nothing is sent to the database.
 - **No TLS to PostgreSQL yet**: connections use plaintext. Use a trusted network
   or an SSH/TLS tunnel until `sslmode` support lands.
-- TopN and join pushdown are unavailable. Joins between two PostgreSQL tables
-  run in Arneb.
+- Joins between two PostgreSQL tables run in Arneb.
 - Metadata is read on each query that references a table, with no cache.
+
+## TopN pushdown
+
+Set `topn_pushdown_enabled = false` in a catalog's `[[catalogs]]` entry to
+sort and limit rows in Arneb. This setting is independent of aggregate pushdown.
+
+Arneb pushes single-table `ORDER BY ... LIMIT n` queries down to PostgreSQL
+when the sort keys are `smallint`, `integer` or `bigint` columns and all
+filters translate exactly. Sort keys can be omitted from the select list.
+PostgreSQL applies the specified direction and NULL ordering for each key.
+
+| Query | Execution |
+|---|---|
+| Order by the primary key alone | One task runs a single ordered query. |
+| Order by the primary key within a key range | One task reads matching splits in order until it has `n` rows. Reads across multiple splits share a read-only `REPEATABLE READ` transaction. |
+| Other integer sort keys, standalone | PostgreSQL returns the first `n` rows. |
+| Other integer sort keys, distributed | Each split returns up to `n` rows. Arneb selects the global TopN. |
+
+Primary-key range filters also prune splits when sorting by another column.
+Queries with `OFFSET` use the local sort. Set `RUST_LOG=arneb::rdbms=debug`
+to see the strategy and SQL in the `remote TopN` log event.
 
 ## Aggregate pushdown
 
@@ -267,3 +289,8 @@ The connector's integration tests run against this database:
 ARNEB_TEST_POSTGRES_URL=postgresql://arneb:arneb@127.0.0.1:5433/arneb \
   cargo test -p arneb-postgresql --test live
 ```
+
+Use the `topn` test filter to run the TopN cases, including primary-key range
+reads, snapshot consistency, per-split candidates and disabled pushdown.
+The execution planner test `partial_topn_pushdown_remaps_columns_and_merges_candidates`
+checks the connector request and the global ordering of three partitions.

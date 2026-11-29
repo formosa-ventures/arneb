@@ -254,6 +254,8 @@ pub struct PostgresTable {
     columns: Vec<ColumnInfo>,
     remote: RemoteTable,
     split: SplitPlan,
+    primary_key: Option<String>,
+    topn_pushdown_enabled: bool,
     row_count: Option<u64>,
 }
 
@@ -272,6 +274,12 @@ impl TableProvider for PostgresTable {
         let mut props = HashMap::new();
         self.remote.write_properties(&mut props);
         self.split.write_properties(&mut props);
+        if self.topn_pushdown_enabled {
+            props.insert(
+                arneb_planner::topn::TOPN_KEY.into(),
+                self.primary_key.clone().unwrap_or_default(),
+            );
+        }
         props
     }
 
@@ -375,20 +383,20 @@ async fn load_table(
     // Splitting is an optimisation: if its key or min/max lookup fails (a
     // permission on the key, a transient error), read the table as one split
     // rather than report it missing.
-    let split = match plan_table_splits(state, &client, oid, &remote, row_count.unwrap_or(0)).await
-    {
-        Ok(split) => split,
-        Err(e) => {
-            tracing::warn!(
-                catalog = %state.name,
-                schema = %schema,
-                table = %name,
-                error = %e,
-                "split planning failed; reading the table as one split"
-            );
-            SplitPlan::single()
-        }
-    };
+    let (primary_key, split) =
+        match plan_table_splits(state, &client, oid, &remote, row_count.unwrap_or(0)).await {
+            Ok(split) => split,
+            Err(e) => {
+                tracing::warn!(
+                    catalog = %state.name,
+                    schema = %schema,
+                    table = %name,
+                    error = %e,
+                    "split planning failed; reading the table as one split"
+                );
+                (None, SplitPlan::single())
+            }
+        };
     tracing::debug!(
         target: "arneb::rdbms",
         catalog = %state.name,
@@ -401,6 +409,8 @@ async fn load_table(
         columns,
         remote,
         split,
+        primary_key,
+        topn_pushdown_enabled: state.config.topn_pushdown_enabled,
         row_count,
     })))
 }
@@ -412,30 +422,30 @@ async fn plan_table_splits(
     oid: u32,
     remote: &RemoteTable,
     estimated_rows: u64,
-) -> Result<SplitPlan, String> {
+) -> Result<(Option<String>, SplitPlan), String> {
     let config = &state.config;
-    if config.max_splits <= 1 || estimated_rows < config.split_min_rows {
-        return Ok(SplitPlan::single());
-    }
     let keys = client
         .query(
             &format!(
                 "SELECT a.attname, {TYPE_NAME} FROM pg_index i \
-             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
+             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
              JOIN pg_type t ON t.oid = a.atttypid \
-             WHERE i.indrelid = $1 AND i.indisprimary"
+             WHERE i.indrelid = $1 AND i.indisprimary AND i.indnkeyatts = 1"
             ),
             &[&oid],
         )
         .await
         .map_err(|e| pg_error(&e))?;
     let [key] = keys.as_slice() else {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
     };
     let column: String = key.get(0);
     let typname: String = key.get(1);
     if !matches!(typname.as_str(), "int2" | "int4" | "int8") {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
+    }
+    if config.max_splits <= 1 || estimated_rows < config.split_min_rows {
+        return Ok((Some(column), SplitPlan::single()));
     }
     let q = |s: &str| arneb_rdbms::Dialect::quote_identifier(&PostgresDialect, s);
     let sql = format!(
@@ -450,7 +460,7 @@ async fn plan_table_splits(
         .map_err(|e| pg_error(&e))?;
     let (Some(min), Some(max)) = (row.get::<_, Option<i64>>(0), row.get::<_, Option<i64>>(1))
     else {
-        return Ok(SplitPlan::single());
+        return Ok((Some(column), SplitPlan::single()));
     };
     let bounds = plan_splits(
         min,
@@ -459,7 +469,7 @@ async fn plan_table_splits(
         config.split_min_rows,
         config.max_splits,
     );
-    Ok(SplitPlan::new(column, bounds))
+    Ok((Some(column.clone()), SplitPlan::new(column, bounds)))
 }
 
 #[cfg(test)]

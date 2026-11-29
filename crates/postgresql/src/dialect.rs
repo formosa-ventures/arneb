@@ -1,5 +1,8 @@
-use arneb_common::types::{ScalarValue, TimeUnit};
-use arneb_rdbms::{Dialect, RemoteColumn};
+use arneb_common::types::{ColumnInfo, ScalarValue, TimeUnit};
+use arneb_planner::PlanExpr;
+use arneb_rdbms::{
+    translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
+};
 
 use crate::time::{civil_from_days, format_timestamp_micros};
 
@@ -60,6 +63,46 @@ impl Dialect for PostgresDialect {
     fn empty_select_list(&self) -> &'static str {
         // PostgreSQL accepts a zero-column SELECT list.
         ""
+    }
+}
+
+/// Predicates that PostgreSQL can evaluate before a remote aggregate or TopN.
+pub(crate) fn translate_exact_filters(
+    filters: &[PlanExpr],
+    schema: &[ColumnInfo],
+    table: &RemoteTable,
+) -> Option<Translation> {
+    let translation = translate_filters(
+        filters,
+        schema,
+        table,
+        &ExactFilterDialect,
+        TranslateOptions::default(),
+    );
+    translation.complete.then_some(translation)
+}
+
+#[derive(Debug)]
+struct ExactFilterDialect;
+
+impl Dialect for ExactFilterDialect {
+    fn quote_identifier(&self, ident: &str) -> String {
+        PostgresDialect.quote_identifier(ident)
+    }
+
+    fn render_literal(&self, value: &ScalarValue) -> Option<String> {
+        PostgresDialect.render_literal(value)
+    }
+
+    fn pushable_column(&self, column: &RemoteColumn) -> bool {
+        matches!(
+            column.remote_type.as_str(),
+            "int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz"
+        )
+    }
+
+    fn empty_select_list(&self) -> &'static str {
+        PostgresDialect.empty_select_list()
     }
 }
 

@@ -1,5 +1,7 @@
 //! Execution side: one scan partition = one `COPY (SELECT …) TO STDOUT`.
 
+mod topn;
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -67,6 +69,7 @@ impl ConnectorFactory for PostgresConnectorFactory {
             schema: schema.to_vec(),
             remote,
             split,
+            primary_key: properties.get(arneb_planner::topn::TOPN_KEY).cloned(),
         }))
     }
 }
@@ -82,6 +85,7 @@ pub struct PostgresDataSource {
     schema: Vec<ColumnInfo>,
     remote: RemoteTable,
     split: SplitPlan,
+    primary_key: Option<String>,
 }
 
 impl PostgresDataSource {
@@ -144,6 +148,16 @@ impl DataSource for PostgresDataSource {
 
     fn pushdown_stacked_filters(&self) -> bool {
         true
+    }
+
+    fn pushdown_topn(
+        &self,
+        request: &arneb_execution::TopNPushdown<'_>,
+    ) -> Option<Arc<dyn DataSource>> {
+        if !self.state.config.topn_pushdown_enabled {
+            return None;
+        }
+        topn::plan(self, request)
     }
 
     fn pushdown_aggregate(&self, request: &AggregatePushdown<'_>) -> Option<Arc<dyn DataSource>> {
@@ -222,6 +236,7 @@ impl DataSource for PostgresDataSource {
             kinds,
             copy_sql,
             ctx,
+            None,
         ))
     }
 }
@@ -273,6 +288,7 @@ impl DataSource for PostgresAggregateSource {
             self.kinds.clone(),
             copy_sql.clone(),
             ctx,
+            None,
         ))
     }
 }
@@ -288,6 +304,7 @@ fn build_copy_stream(
     kinds: Vec<(String, Kind)>,
     copy_sql: String,
     ctx: &ScanContext,
+    copy: Option<CopyOutStream>,
 ) -> SendableRecordBatchStream {
     let schema = column_info_to_arrow_schema(columns);
     let batch_size = ctx.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1);
@@ -297,7 +314,7 @@ fn build_copy_stream(
         copy_sql,
         decoder: CopyDecoder::new(schema.clone(), kinds, batch_size.min(DEFAULT_BATCH_SIZE)),
         batch_size,
-        copy: None,
+        copy: copy.map(Box::pin),
         conn: None,
         reservation: MemoryConsumer::new("PostgresScan").register(ctx.memory_pool.clone()),
         done: false,

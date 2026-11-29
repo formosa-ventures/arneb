@@ -1,9 +1,7 @@
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_execution::AggregatePushdown;
 use arneb_planner::PlanExpr;
-use arneb_rdbms::{
-    translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
-};
+use arneb_rdbms::{Dialect, RemoteColumn, RemoteTable, Translation};
 
 use crate::{copy::Kind, PostgresDialect};
 
@@ -30,16 +28,7 @@ pub(crate) fn plan_aggregate_pushdown(
     {
         return None;
     }
-    let filters = translate_filters(
-        request.filters,
-        schema,
-        table,
-        &AggregateFilterDialect,
-        TranslateOptions::default(),
-    );
-    if !filters.complete {
-        return None;
-    }
+    let filters = crate::dialect::translate_exact_filters(request.filters, schema, table)?;
 
     let mut group_by = Vec::with_capacity(request.group_by.len());
     let mut kinds = Vec::with_capacity(request.output_schema.len());
@@ -190,33 +179,6 @@ fn render_aggregate<'a>(
             ))
         }
         _ => None,
-    }
-}
-
-/// Row scans can recheck a pushed predicate locally. Aggregates need the
-/// narrower set whose comparisons are independent of the remote collation
-/// and whose values have the same representation on both sides.
-#[derive(Debug)]
-struct AggregateFilterDialect;
-
-impl Dialect for AggregateFilterDialect {
-    fn quote_identifier(&self, ident: &str) -> String {
-        PostgresDialect.quote_identifier(ident)
-    }
-
-    fn render_literal(&self, value: &ScalarValue) -> Option<String> {
-        PostgresDialect.render_literal(value)
-    }
-
-    fn pushable_column(&self, column: &RemoteColumn) -> bool {
-        matches!(
-            column.remote_type.as_str(),
-            "int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz"
-        )
-    }
-
-    fn empty_select_list(&self) -> &'static str {
-        PostgresDialect.empty_select_list()
     }
 }
 

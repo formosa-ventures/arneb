@@ -441,7 +441,8 @@ knobs `max_connections`, `split_min_rows`, `max_splits`,
 `unconstrained_numeric_scale`, `connect_timeout_secs`,
 `pool_wait_timeout_secs` and `domain_compaction_threshold` (dynamic filters
 longer than this are sent as a range). `ARNEB_CATALOG_<NAME>_PASSWORD`
-overrides the password. See [PostgreSQL](/connectors/postgresql):
+overrides the password. For `aggregation_pushdown_enabled`, see
+[Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
 
 ```toml
 [[catalogs]]

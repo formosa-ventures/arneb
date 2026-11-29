@@ -27,6 +27,7 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 # max_connections = 8
 # split_min_rows = 500000
 # max_splits = 16
+# aggregation_pushdown_enabled = true
 # unconstrained_numeric_scale = 10
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
@@ -41,6 +42,7 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 | `max_connections` | `8` | Connection pool size, per catalog **per node**. |
 | `split_min_rows` | `500000` | A table is split once its estimated row count reaches this value. |
 | `max_splits` | `16` | The maximum number of key-range splits per table. |
+| `aggregation_pushdown_enabled` | `true` | Run eligible complete and partial aggregates in PostgreSQL. |
 | `unconstrained_numeric_scale` | `10` | The scale used for `numeric` columns that have no declared precision. |
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. A `connect_timeout` in `connection_url` takes precedence for the TCP connect. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
@@ -181,11 +183,14 @@ but the partitions are uneven.
 
 ## Aggregate pushdown
 
-Arneb pushes supported single-table aggregates to PostgreSQL automatically.
-A standalone query can use one remote statement. A distributed source fragment
-presents one aggregate query per primary-key range, then Arneb merges those
-partial results. Distributed `smallint` and `integer` averages use the existing
-`SUM` and `COUNT` rewrite.
+Set `aggregation_pushdown_enabled = false` in a PostgreSQL catalog's
+`[[catalogs]]` entry to run its aggregates in Arneb.
+
+Standalone pushdown runs one aggregate statement in PostgreSQL. Distributed
+pushdown runs one statement per primary-key range, and Arneb merges the partial
+results. Each statement reads its own snapshot, so concurrent writes can cause
+different ranges to reflect different snapshots. Distributed `smallint` and
+`integer` averages use `SUM` and `COUNT`.
 
 The supported forms include column-only grouping, `COUNT(*)`, `COUNT(column)`,
 `SUM` on `smallint`, `integer` and `numeric(p,s)` with `p < 38`, and

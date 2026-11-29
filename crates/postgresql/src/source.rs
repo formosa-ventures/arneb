@@ -147,6 +147,9 @@ impl DataSource for PostgresDataSource {
     }
 
     fn pushdown_aggregate(&self, request: &AggregatePushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        if !self.state.config.aggregation_pushdown_enabled {
+            return None;
+        }
         let plan = crate::aggregate::plan_aggregate_pushdown(&self.remote, &self.schema, request)?;
         let count = if request.partial {
             self.partition_count()

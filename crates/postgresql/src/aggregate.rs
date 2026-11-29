@@ -25,7 +25,9 @@ pub(crate) fn plan_aggregate_pushdown(
     schema: &[ColumnInfo],
     request: &AggregatePushdown<'_>,
 ) -> Option<AggregateSql> {
-    if request.aggregates.is_empty()
+    // Keys without aggregate functions push down as `SELECT keys ...
+    // GROUP BY keys`, so PostgreSQL de-duplicates. Neither is nothing to do.
+    if (request.group_by.is_empty() && request.aggregates.is_empty())
         || request.output_schema.len() != request.group_by.len() + request.aggregates.len()
     {
         return None;
@@ -334,6 +336,60 @@ mod tests {
                     actual
                 );
             }
+        }
+    }
+
+    #[test]
+    fn group_by_without_aggregates_selects_only_its_keys() {
+        let table = RemoteTable {
+            schema: "public".into(),
+            name: "fixture".into(),
+            columns: vec![
+                RemoteColumn {
+                    name: "k".into(),
+                    remote_type: "int4".into(),
+                },
+                RemoteColumn {
+                    name: "s".into(),
+                    remote_type: "varchar".into(),
+                },
+            ],
+        };
+        let schema = [
+            ColumnInfo {
+                name: "k".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+            },
+            ColumnInfo {
+                name: "s".into(),
+                data_type: DataType::Utf8,
+                nullable: true,
+            },
+        ];
+        let group_by = [col(0), col(1)];
+        let filters = [bin(col(0), BinaryOp::Gt, lit(ScalarValue::Int32(1)))];
+        for partial in [false, true] {
+            let request = AggregatePushdown {
+                group_by: &group_by,
+                aggregates: &[],
+                filters: &filters,
+                output_schema: &schema,
+                partial,
+            };
+            let plan = plan_aggregate_pushdown(&table, &schema, &request).unwrap();
+            let keys = [r#""k""#, r#"("s" COLLATE pg_catalog."C")"#];
+            assert_eq!(plan.group_by, keys);
+            assert_eq!(plan.select, keys);
+            assert_eq!(plan.kinds.len(), 2);
+            assert!(plan.filters.complete);
+
+            let nothing = AggregatePushdown {
+                group_by: &[],
+                output_schema: &[],
+                ..request
+            };
+            assert!(plan_aggregate_pushdown(&table, &schema, &nothing).is_none());
         }
     }
 

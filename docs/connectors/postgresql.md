@@ -197,6 +197,11 @@ with the same function. Global aggregation gathers the results into one
 partition. Parallel grouped aggregation partitions them by the group keys.
 Both functions ignore NULLs and return NULL when no non-NULL values remain.
 
+A `GROUP BY` with no aggregate functions, such as a `DISTINCT` over its
+keys, runs as `SELECT keys ... GROUP BY keys`, so PostgreSQL removes the
+duplicates. Distributed, each range returns its own distinct keys and Arneb
+removes the ones repeated across ranges.
+
 The supported forms include column-only grouping, `COUNT(*)`, `COUNT(column)`,
 `SUM` on `smallint`, `integer` and `numeric(p,s)` with `p < 38`, and
 `MIN` / `MAX` on compatible ordered types. Standalone `AVG` supports

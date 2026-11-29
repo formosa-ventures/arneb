@@ -166,10 +166,20 @@ pub fn estimated_cardinality(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
             .and_then(|s| s.row_count)
             .unwrap_or(DEFAULT_TABLE_SIZE) as f64,
 
-        LogicalPlan::Filter { input, predicate } => {
-            let child = estimated_cardinality(input, stats);
+        LogicalPlan::Filter { .. } => {
+            let mut input = plan;
+            let mut predicates = Vec::new();
+            while let LogicalPlan::Filter {
+                input: child,
+                predicate,
+            } = input
+            {
+                predicates.push(predicate);
+                input = child;
+            }
             let lookup = PlanLookup { input, stats };
-            child * selectivity::selectivity(predicate, &lookup)
+            estimated_cardinality(input, stats)
+                * selectivity::filter_selectivity(&predicates, &lookup)
         }
 
         LogicalPlan::Projection { input, .. } => estimated_cardinality(input, stats),
@@ -2176,6 +2186,242 @@ mod tests {
                 schema: vec![col("id")],
             };
             assert_eq!(estimated_cardinality(&grouped, &s), 100.0);
+        }
+    }
+
+    /// Several equality / IN filters on ONE column are not independent: the
+    /// rows that pass `x = 1` are a subset of those that pass
+    /// `x IN (1, 2)`. Multiplying their selectivities turned TPC-DS q74's
+    /// date_dim (`d_year IN (2001, 2002)` in the CTE, `d_year = 2001` pushed
+    /// onto it) from 727 estimated rows into 4, and the join above it then
+    /// built its hash table on the 43 M-row side.
+    mod same_column_point_filters {
+        use super::*;
+
+        const ROWS: f64 = 100_000.0;
+        const NDV: f64 = 200.0;
+
+        fn stats() -> CatalogStats {
+            let mut columns = HashMap::new();
+            for name in ["x", "y"] {
+                columns.insert(
+                    name.to_string(),
+                    ColumnStatistics {
+                        ndv: Some(NDV as u64),
+                        ..ColumnStatistics::default()
+                    },
+                );
+            }
+            let mut stats = CatalogStats::new();
+            stats.insert(
+                TableReference::table("t"),
+                TableStatistics {
+                    row_count: Some(ROWS as u64),
+                    size_bytes: None,
+                    columns,
+                },
+            );
+            stats
+        }
+
+        fn t() -> LogicalPlan {
+            make_scan("t", vec!["x", "y"])
+        }
+
+        fn x() -> PlanExpr {
+            col_expr(0, "x")
+        }
+
+        fn y() -> PlanExpr {
+            col_expr(1, "y")
+        }
+
+        fn n(v: i64) -> PlanExpr {
+            lit(ScalarValue::Int64(v))
+        }
+
+        fn in_list(expr: PlanExpr, values: &[i64]) -> PlanExpr {
+            PlanExpr::InList {
+                expr: Box::new(expr),
+                list: values.iter().map(|v| n(*v)).collect(),
+                negated: false,
+                span: None,
+            }
+        }
+
+        fn cast(expr: PlanExpr) -> PlanExpr {
+            PlanExpr::Cast {
+                expr: Box::new(expr),
+                data_type: DataType::Int64,
+                span: None,
+            }
+        }
+
+        fn binary(left: PlanExpr, op: AstBinaryOp, right: PlanExpr) -> PlanExpr {
+            PlanExpr::BinaryOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                span: None,
+            }
+        }
+
+        fn filter(input: LogicalPlan, predicate: PlanExpr) -> LogicalPlan {
+            LogicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            }
+        }
+
+        fn rows(plan: &LogicalPlan) -> f64 {
+            estimated_cardinality(plan, &stats())
+        }
+
+        fn assert_rows(plan: &LogicalPlan, expected: f64) {
+            let got = rows(plan);
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "estimated {got}, expected {expected}"
+            );
+        }
+
+        #[test]
+        fn an_equality_stacked_on_an_in_list_keeps_the_equality_estimate() {
+            let plan = filter(filter(t(), in_list(x(), &[1, 2])), eq(x(), n(1)));
+            assert_rows(&plan, ROWS / NDV);
+            // The order of the two filters does not matter.
+            let plan = filter(filter(t(), eq(x(), n(1))), in_list(x(), &[1, 2]));
+            assert_rows(&plan, ROWS / NDV);
+        }
+
+        #[test]
+        fn the_same_holds_inside_one_and() {
+            let both = binary(in_list(x(), &[1, 2]), AstBinaryOp::And, eq(x(), n(1)));
+            assert_rows(&filter(t(), both), ROWS / NDV);
+        }
+
+        /// The q74 shape: the column is compared through a cast, in both
+        /// filters.
+        #[test]
+        fn a_cast_around_the_column_is_still_that_column() {
+            let plan = filter(
+                filter(t(), in_list(cast(x()), &[1, 2])),
+                eq(cast(x()), n(1)),
+            );
+            let alone = rows(&filter(t(), eq(cast(x()), n(1))));
+            assert_rows(&plan, alone);
+        }
+
+        #[test]
+        fn three_filters_on_one_column_keep_the_most_selective() {
+            let plan = filter(
+                filter(
+                    filter(t(), in_list(x(), &[1, 2, 3, 4])),
+                    in_list(x(), &[1, 2]),
+                ),
+                eq(x(), n(1)),
+            );
+            assert_rows(&plan, ROWS / NDV);
+        }
+
+        #[test]
+        fn filters_on_different_columns_still_multiply() {
+            let plan = filter(filter(t(), in_list(x(), &[1, 2])), eq(y(), n(1)));
+            assert_rows(&plan, ROWS * (2.0 / NDV) * (1.0 / NDV));
+            let both = binary(in_list(x(), &[1, 2]), AstBinaryOp::And, eq(y(), n(1)));
+            assert_rows(&filter(t(), both), ROWS * (2.0 / NDV) * (1.0 / NDV));
+        }
+
+        /// A filter on another column between the two does not hide that
+        /// they are on the same column.
+        #[test]
+        fn another_column_in_between_changes_nothing() {
+            let plan = filter(
+                filter(filter(t(), in_list(x(), &[1, 2])), eq(y(), n(1))),
+                eq(x(), n(1)),
+            );
+            assert_rows(&plan, ROWS * (1.0 / NDV) * (1.0 / NDV));
+        }
+
+        /// Range bounds on one column are left as they were: `x >= a AND
+        /// x < b` narrows a range from both ends, and this change is only
+        /// about equality and IN.
+        #[test]
+        fn range_bounds_on_one_column_are_estimated_as_before() {
+            let lower = binary(x(), AstBinaryOp::GtEq, n(10));
+            let upper = binary(x(), AstBinaryOp::Lt, n(20));
+            let separate = rows(&filter(t(), lower.clone())) / ROWS
+                * (rows(&filter(t(), upper.clone())) / ROWS)
+                * ROWS;
+            assert_rows(&filter(filter(t(), lower.clone()), upper.clone()), separate);
+            assert_rows(
+                &filter(t(), binary(lower, AstBinaryOp::And, upper)),
+                separate,
+            );
+        }
+
+        /// An equality next to a range bound on the same column multiplies
+        /// as before too.
+        #[test]
+        fn an_equality_and_a_range_bound_are_estimated_as_before() {
+            let lower = binary(x(), AstBinaryOp::GtEq, n(10));
+            let separate = rows(&filter(t(), lower.clone())) / ROWS * (ROWS / NDV);
+            assert_rows(&filter(filter(t(), lower), eq(x(), n(1))), separate);
+        }
+
+        /// q74 as it is really planned: the CTE says `d_year IN (2001,
+        /// 2001 + 1)`, and nothing folds `2001 + 1` to a literal. A list
+        /// item that reads no column is still a constant.
+        #[test]
+        fn an_in_list_of_constant_expressions_is_a_point_filter_too() {
+            let one_plus_one = binary(n(1), AstBinaryOp::Plus, n(1));
+            let list = PlanExpr::InList {
+                expr: Box::new(cast(x())),
+                list: vec![n(1), one_plus_one],
+                negated: false,
+                span: None,
+            };
+            let alone = rows(&filter(t(), eq(cast(x()), n(1))));
+            assert_rows(
+                &filter(filter(t(), list.clone()), eq(cast(x()), n(1))),
+                alone,
+            );
+            assert_rows(&filter(filter(t(), eq(cast(x()), n(1))), list), alone);
+        }
+
+        /// The other half of q74: `d_year = 2001 + 1` pushed onto the same
+        /// IN list.
+        #[test]
+        fn an_equality_with_a_constant_expression_is_a_point_filter_too() {
+            let one_plus_one = || binary(n(1), AstBinaryOp::Plus, n(1));
+            let list = PlanExpr::InList {
+                expr: Box::new(x()),
+                list: vec![n(1), one_plus_one()],
+                negated: false,
+                span: None,
+            };
+            let point = eq(x(), one_plus_one());
+            let alone = rows(&filter(t(), point.clone()));
+            let in_alone = rows(&filter(t(), list.clone()));
+            assert_rows(&filter(filter(t(), list), point), alone.min(in_alone));
+        }
+
+        /// A list item that reads a column is not a constant: `x IN (1, y)`
+        /// and `x = 1` keep multiplying, as do `x = y` and `x = 1`.
+        #[test]
+        fn a_list_item_or_operand_that_reads_a_column_still_multiplies() {
+            let list = PlanExpr::InList {
+                expr: Box::new(x()),
+                list: vec![n(1), binary(y(), AstBinaryOp::Plus, n(1))],
+                negated: false,
+                span: None,
+            };
+            let separate = rows(&filter(t(), list.clone())) / ROWS * (ROWS / NDV);
+            assert_rows(&filter(filter(t(), list), eq(x(), n(1))), separate);
+
+            let on_y = eq(x(), binary(y(), AstBinaryOp::Plus, n(1)));
+            let separate = rows(&filter(t(), on_y.clone())) / ROWS * (ROWS / NDV);
+            assert_rows(&filter(filter(t(), on_y), eq(x(), n(1))), separate);
         }
     }
 }

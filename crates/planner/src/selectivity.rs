@@ -11,6 +11,8 @@
 //! arm) implement column→stats resolution; the estimator only consumes
 //! the resolved `ColumnStatistics`.
 
+use std::collections::BTreeMap;
+
 use arneb_catalog::ColumnStatistics;
 use arneb_common::types::ScalarValue;
 use arneb_sql_parser::ast::{BinaryOp, UnaryOp};
@@ -90,6 +92,63 @@ impl ColumnStatsLookup for EmptyLookup {
 pub fn selectivity(predicate: &PlanExpr, lookup: &dyn ColumnStatsLookup) -> f64 {
     let raw = estimate(predicate, lookup);
     clamp01(raw)
+}
+
+/// Adjacent filters share an input layout. Count only the tightest point
+/// restriction per bound column across their top-level conjunctions.
+pub(crate) fn filter_selectivity(predicates: &[&PlanExpr], lookup: &dyn ColumnStatsLookup) -> f64 {
+    fn accumulate<'a>(
+        predicate: &'a PlanExpr,
+        lookup: &dyn ColumnStatsLookup,
+        points: &mut BTreeMap<(&'a str, usize), f64>,
+    ) -> f64 {
+        let column = match predicate {
+            PlanExpr::BinaryOp {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } => {
+                return accumulate(left, lookup, points) * accumulate(right, lookup, points);
+            }
+            PlanExpr::BinaryOp {
+                left,
+                op: BinaryOp::Eq,
+                right,
+                ..
+            } => {
+                if is_point_constant(right) {
+                    column_ref(left)
+                } else if is_point_constant(left) {
+                    column_ref(right)
+                } else {
+                    None
+                }
+            }
+            PlanExpr::InList {
+                expr,
+                list,
+                negated: false,
+                ..
+            } if list.iter().all(is_point_constant) => column_ref(expr),
+            _ => None,
+        };
+        let fraction = selectivity(predicate, lookup);
+        if let Some(column) = column {
+            let tightest = points.entry(column).or_insert(1.0);
+            *tightest = tightest.min(fraction);
+            1.0
+        } else {
+            fraction
+        }
+    }
+
+    let mut points = BTreeMap::new();
+    let residual = predicates
+        .iter()
+        .map(|p| accumulate(p, lookup, &mut points))
+        .product::<f64>();
+    residual * points.values().product::<f64>()
 }
 
 fn estimate(predicate: &PlanExpr, lookup: &dyn ColumnStatsLookup) -> f64 {
@@ -399,6 +458,17 @@ fn column_ref(expr: &PlanExpr) -> Option<(&str, usize)> {
         // selectivity purposes.
         PlanExpr::Cast { expr, .. } => column_ref(expr),
         _ => None,
+    }
+}
+
+fn is_point_constant(expr: &PlanExpr) -> bool {
+    match expr {
+        PlanExpr::Literal { .. } => true,
+        PlanExpr::Cast { expr, .. } | PlanExpr::UnaryOp { expr, .. } => is_point_constant(expr),
+        PlanExpr::BinaryOp { left, right, .. } => {
+            is_point_constant(left) && is_point_constant(right)
+        }
+        _ => false,
     }
 }
 

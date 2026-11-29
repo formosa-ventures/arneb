@@ -1,9 +1,7 @@
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_execution::AggregatePushdown;
 use arneb_planner::PlanExpr;
-use arneb_rdbms::{
-    translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
-};
+use arneb_rdbms::{Dialect, RemoteColumn, RemoteTable, Translation};
 
 use crate::{copy::Kind, PostgresDialect};
 
@@ -30,16 +28,7 @@ pub(crate) fn plan_aggregate_pushdown(
     {
         return None;
     }
-    let filters = translate_filters(
-        request.filters,
-        schema,
-        table,
-        &AggregateFilterDialect,
-        TranslateOptions::default(),
-    );
-    if !filters.complete {
-        return None;
-    }
+    let filters = crate::dialect::translate_exact_filters(request.filters, schema, table)?;
 
     let mut group_by = Vec::with_capacity(request.group_by.len());
     let mut kinds = Vec::with_capacity(request.output_schema.len());
@@ -48,7 +37,7 @@ pub(crate) fn plan_aggregate_pushdown(
         if input.data_type != output.data_type {
             return None;
         }
-        group_by.push(render_ordered_column(remote, input, sql)?);
+        group_by.push(crate::dialect::column_ordering(remote, input)?.render(sql));
         kinds.push((
             output.name.clone(),
             Kind::for_column(&output.name, &remote.remote_type, &output.data_type).ok()?,
@@ -90,17 +79,6 @@ fn resolve_column<'a, 'b>(
         schema.get(*index)?,
         PostgresDialect.quote_identifier(&remote.name),
     ))
-}
-
-fn render_ordered_column(remote: &RemoteColumn, input: &ColumnInfo, sql: String) -> Option<String> {
-    match (remote.remote_type.as_str(), &input.data_type) {
-        ("text" | "varchar", DataType::Utf8) => Some(format!(r#"({sql} COLLATE pg_catalog."C")"#)),
-        ("int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz" | "bytea", _) => {
-            Some(sql)
-        }
-        ("numeric", DataType::Decimal128 { precision, .. }) if *precision < 38 => Some(sql),
-        _ => None,
-    }
 }
 
 fn render_aggregate<'a>(
@@ -179,7 +157,7 @@ fn render_aggregate<'a>(
         ("MIN" | "MAX", data_type)
             if data_type == &input.data_type && !matches!(remote_type, "bool" | "bytea") =>
         {
-            let sql = render_ordered_column(remote, input, sql)?;
+            let sql = crate::dialect::column_ordering(remote, input)?.render(sql);
             Some((
                 format!("pg_catalog.{}({sql})", name.to_ascii_lowercase()),
                 if remote_type == "varchar" {
@@ -190,33 +168,6 @@ fn render_aggregate<'a>(
             ))
         }
         _ => None,
-    }
-}
-
-/// Row scans can recheck a pushed predicate locally. Aggregates need the
-/// narrower set whose comparisons are independent of the remote collation
-/// and whose values have the same representation on both sides.
-#[derive(Debug)]
-struct AggregateFilterDialect;
-
-impl Dialect for AggregateFilterDialect {
-    fn quote_identifier(&self, ident: &str) -> String {
-        PostgresDialect.quote_identifier(ident)
-    }
-
-    fn render_literal(&self, value: &ScalarValue) -> Option<String> {
-        PostgresDialect.render_literal(value)
-    }
-
-    fn pushable_column(&self, column: &RemoteColumn) -> bool {
-        matches!(
-            column.remote_type.as_str(),
-            "int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz"
-        )
-    }
-
-    fn empty_select_list(&self) -> &'static str {
-        PostgresDialect.empty_select_list()
     }
 }
 

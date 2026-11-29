@@ -17,6 +17,7 @@ mod plan;
 mod planner;
 pub mod properties;
 pub mod selectivity;
+pub mod topn;
 
 pub use analyzer::{parse_hints, AnalysisPass, Analyzer, AnalyzerContext, Hint, HintSet};
 pub use cost::{

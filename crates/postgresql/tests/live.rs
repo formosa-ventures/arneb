@@ -16,8 +16,8 @@ use arneb_common::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference, TimeUnit};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{AggregatePushdown, DataSource, ScanContext};
-use arneb_planner::PlanExpr;
+use arneb_execution::{AggregatePushdown, DataSource, ScanContext, TopNPushdown};
+use arneb_planner::{PlanExpr, SortExpr};
 use arneb_postgresql::{PostgresCatalog, PostgresConfig};
 use arneb_sql_parser::ast::BinaryOp;
 use arrow::array::{
@@ -117,6 +117,430 @@ async fn remote_count(url: &str, sql: &str) -> i64 {
         .unwrap();
     tokio::spawn(conn);
     client.query_one(sql, &[]).await.unwrap().get(0)
+}
+
+#[tokio::test]
+async fn ordered_topn_ranges_share_a_snapshot() {
+    let url = require_postgres!();
+    let (writer, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let pid: i32 = writer
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let name = format!("topn_snapshot_{pid}");
+    let relation = format!("arneb_test.{name}");
+    writer
+        .batch_execute(&format!(
+            "CREATE TABLE {relation} (id integer PRIMARY KEY);
+         INSERT INTO {relation} VALUES (1), (2), (3);
+         ANALYZE {relation}"
+        ))
+        .await
+        .unwrap();
+    let cat = catalog(&url, |c| {
+        c.split_min_rows = 1;
+        c.max_splits = 3;
+    })
+    .await;
+    let table = source(&cat, "arneb_test", &name).await;
+    assert_eq!(table.partition_count(), 3);
+    let schema = table.schema();
+    let topn = table
+        .pushdown_topn(&TopNPushdown {
+            projection: &[0],
+            output_schema: &schema,
+            order_by: &[SortExpr {
+                expr: col(0),
+                asc: true,
+                nulls_first: false,
+            }],
+            filters: &[bin(col(0), BinaryOp::GtEq, lit(ScalarValue::Int32(1)))],
+            limit: 2,
+            partial: false,
+        })
+        .unwrap();
+    assert_eq!(topn.scan_name(), "RemoteRangeTopNExec");
+    let mut stream = topn.scan(&ScanContext::default(), 0).await.unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        first
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        &[1]
+    );
+    writer
+        .execute(&format!("DELETE FROM {relation} WHERE id = 2"), &[])
+        .await
+        .unwrap();
+    let remaining = collect_stream(stream).await.unwrap();
+    let ids: Vec<_> = remaining
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    writer
+        .batch_execute(&format!("DROP TABLE {relation}"))
+        .await
+        .unwrap();
+    assert_eq!(ids, [2]);
+}
+
+#[tokio::test]
+async fn disabled_topn_pushdown_keeps_sorting_in_arneb() {
+    use arneb_planner::LogicalPlan;
+    let url = require_postgres!();
+    let cat = catalog(&url, |c| {
+        c.topn_pushdown_enabled = false;
+        c.split_min_rows = 1;
+        c.max_splits = 3;
+    })
+    .await;
+    let provider = table(&cat, "arneb_test", "all_types").await;
+    let source = source(&cat, "arneb_test", "all_types").await;
+    let schema = provider.schema();
+    let properties = provider.properties();
+    assert!(!properties.contains_key(arneb_planner::topn::TOPN_KEY));
+    let keys = [SortExpr {
+        expr: col(0),
+        asc: false,
+        nulls_first: false,
+    }];
+    for partial in [false, true] {
+        assert!(source
+            .pushdown_topn(&TopNPushdown {
+                projection: &[0],
+                output_schema: &schema[..1],
+                order_by: &keys,
+                filters: &[],
+                limit: 2,
+                partial,
+            })
+            .is_none());
+    }
+    let plan = LogicalPlan::Limit {
+        limit: Some(2),
+        offset: None,
+        input: Box::new(LogicalPlan::Sort {
+            order_by: keys.to_vec(),
+            input: Box::new(LogicalPlan::Projection {
+                exprs: vec![col(0)],
+                schema: schema[..1].to_vec(),
+                input: Box::new(LogicalPlan::TableScan {
+                    table: TableReference::table("all_types"),
+                    schema,
+                    properties,
+                    alias: None,
+                    dynamic_filters_consumed: vec![],
+                }),
+            }),
+        }),
+    };
+    assert!(arneb_planner::topn::scan_topn(&plan).is_none());
+    let mut ctx = arneb_execution::ExecutionContext::new();
+    ctx.register_data_source("all_types", source);
+    let exec = ctx.create_physical_plan(&plan).unwrap();
+    assert_eq!(exec.display_name(), "TopKExec");
+    let batches = collect_stream(exec.execute(0).await.unwrap())
+        .await
+        .unwrap();
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, [3, 2]);
+}
+
+#[tokio::test]
+async fn topn_remaps_sort_keys_and_filters_through_projections() {
+    use arneb_planner::LogicalPlan;
+
+    let url = require_postgres!();
+    let cat = catalog(&url, |_| {}).await;
+    let source = source(&cat, "arneb_test", "all_types").await;
+    let schema = source.schema();
+    let scan = LogicalPlan::TableScan {
+        table: TableReference::table("all_types"),
+        schema: schema.clone(),
+        alias: None,
+        properties: Default::default(),
+        dynamic_filters_consumed: vec![],
+    };
+    // Project [c_int4, id], filter on c_int4, then expose only id for sorting.
+    let projected = LogicalPlan::Projection {
+        input: Box::new(scan),
+        exprs: vec![col(3), col(0)],
+        schema: vec![schema[3].clone(), schema[0].clone()],
+    };
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(projected),
+        predicate: bin(col(0), BinaryOp::Gt, lit(ScalarValue::Int32(0))),
+    };
+    let ordered = LogicalPlan::Sort {
+        input: Box::new(LogicalPlan::Projection {
+            input: Box::new(filtered),
+            exprs: vec![col(1)],
+            schema: vec![schema[0].clone()],
+        }),
+        order_by: vec![SortExpr {
+            expr: col(0),
+            asc: false,
+            nulls_first: false,
+        }],
+    };
+    let mut ctx = arneb_execution::ExecutionContext::new();
+    ctx.register_data_source("all_types", source);
+    let exec = ctx
+        .create_physical_plan(&LogicalPlan::Limit {
+            input: Box::new(ordered),
+            limit: Some(1),
+            offset: None,
+        })
+        .unwrap();
+    assert_eq!(exec.display_name(), "RemotePrimaryKeyTopNExec");
+    let batches = collect_stream(exec.execute(0).await.unwrap())
+        .await
+        .unwrap();
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, [1]);
+}
+
+#[tokio::test]
+async fn topn_orders_nullable_noninteger_columns_across_splits() {
+    use arneb_planner::{topn::scan_topn, LogicalPlan};
+    let url = require_postgres!();
+    let cat = catalog(&url, |c| {
+        c.split_min_rows = 1;
+        c.max_splits = 3;
+    })
+    .await;
+    let table = table(&cat, "arneb_test", "all_types").await;
+    let schema = table.schema();
+    let reference = TableReference::parse("pg.arneb_test.all_types").unwrap();
+    let properties = table.properties();
+    let source = cat
+        .connector_factory()
+        .create_data_source(&reference, &schema, &properties)
+        .await
+        .unwrap();
+    assert_eq!(source.partition_count(), 3);
+    let mut ctx = arneb_execution::ExecutionContext::new();
+    ctx.register_data_source(reference.to_string(), source);
+    let (pg, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+
+    for key in [
+        "c_bool",
+        "c_date",
+        "c_ts",
+        "c_tstz",
+        "c_bytea",
+        "c_dec",
+        "c_text",
+        "c_varchar",
+    ] {
+        let index = schema.iter().position(|c| c.name == key).unwrap();
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let input = LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::TableScan {
+                    table: reference.clone(),
+                    schema: schema.clone(),
+                    properties: properties.clone(),
+                    alias: None,
+                    dynamic_filters_consumed: vec![],
+                }),
+                exprs: vec![col(index), col(0)],
+                schema: vec![schema[index].clone(), schema[0].clone()],
+            };
+            let plan = LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(input),
+                    order_by: vec![
+                        SortExpr {
+                            expr: col(0),
+                            asc,
+                            nulls_first,
+                        },
+                        SortExpr {
+                            expr: col(1),
+                            asc: true,
+                            nulls_first: false,
+                        },
+                    ],
+                }),
+                limit: Some(2),
+                offset: None,
+            };
+            assert!(!scan_topn(&plan).unwrap().primary_key);
+            let collation = if matches!(key, "c_text" | "c_varchar") {
+                r#" COLLATE "C""#
+            } else {
+                ""
+            };
+            let sql = format!("SELECT id FROM arneb_test.all_types ORDER BY {key}{collation} {} NULLS {}, id LIMIT 2",
+                if asc {"ASC"} else {"DESC"}, if nulls_first {"FIRST"} else {"LAST"});
+            let expected: Vec<i32> = pg
+                .query(&sql, &[])
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            let worker = ctx.with_scan_task_count(1);
+            for (context, operator) in [(&ctx, "RemoteTopNExec"), (&worker, "TopKExec")] {
+                let exec = context.create_physical_plan(&plan).unwrap();
+                assert_eq!(exec.display_name(), operator, "{sql}");
+                let batches = collect_stream(exec.execute(0).await.unwrap())
+                    .await
+                    .unwrap();
+                let ids: Vec<_> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(1)
+                            .as_primitive::<Int32Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                assert_eq!(ids, expected, "{operator}: {sql}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn topn_over_primary_key_ranges_and_other_sort_columns() {
+    let url = require_postgres!();
+    let cat = catalog(&url, |c| {
+        c.split_min_rows = 1;
+        c.max_splits = 3;
+    })
+    .await;
+    let table = source(&cat, "arneb_test", "all_types").await;
+    assert_eq!(table.partition_count(), 3);
+    let schema = [table.schema()[0].clone()];
+    let descending = |index| SortExpr {
+        expr: col(index),
+        asc: false,
+        nulls_first: false,
+    };
+    let pk = [descending(0)];
+    let ordinary = [descending(3), descending(0)];
+    let range = [bin(col(0), BinaryOp::GtEq, lit(ScalarValue::Int32(2)))];
+    // c_int4 contains i32::MAX, i32::MIN and NULL in primary-key order.
+    for (keys, filters, partial, strategy, expected) in [
+        (
+            &pk[..],
+            &[][..],
+            false,
+            "RemotePrimaryKeyTopNExec",
+            vec![vec![3, 2]],
+        ),
+        (
+            &pk[..],
+            &range[..],
+            true,
+            "RemoteRangeTopNExec",
+            vec![vec![3, 2]],
+        ),
+        (
+            &ordinary[..],
+            &[][..],
+            false,
+            "RemoteTopNExec",
+            vec![vec![1, 2]],
+        ),
+        (
+            &ordinary[..],
+            &range[..],
+            true,
+            "RemotePartialTopNExec",
+            vec![vec![2], vec![3]],
+        ),
+    ] {
+        let topn = table
+            .pushdown_topn(&TopNPushdown {
+                projection: &[0],
+                output_schema: &schema,
+                order_by: keys,
+                filters,
+                limit: 2,
+                partial,
+            })
+            .unwrap();
+        assert_eq!(topn.scan_name(), strategy);
+        assert_eq!(topn.partition_count(), expected.len());
+        for (partition, ids) in expected.into_iter().enumerate() {
+            let batches =
+                collect_stream(topn.scan(&ScanContext::default(), partition).await.unwrap())
+                    .await
+                    .unwrap();
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(actual, ids);
+        }
+    }
+    let unsupported = [descending(9)]; // blank-padded char
+    assert!(table
+        .pushdown_topn(&TopNPushdown {
+            projection: &[0],
+            output_schema: &schema,
+            order_by: &unsupported,
+            filters: &[],
+            limit: 1,
+            partial: false,
+        })
+        .is_none());
+
+    let view = source(&cat, "arneb_test", "keyed_view").await;
+    let view_schema = [view.schema()[0].clone()];
+    let topn = view
+        .pushdown_topn(&TopNPushdown {
+            projection: &[0],
+            output_schema: &view_schema,
+            order_by: &pk,
+            filters: &[],
+            limit: 1,
+            partial: false,
+        })
+        .unwrap();
+    assert_eq!(topn.scan_name(), "RemoteTopNExec");
 }
 
 #[tokio::test]

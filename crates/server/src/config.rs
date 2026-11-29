@@ -1740,6 +1740,9 @@ pub struct CatalogConfig {
     /// Execute eligible aggregates in PostgreSQL (default true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
+    /// Execute eligible ordered limits in PostgreSQL (default true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topn_pushdown_enabled: Option<bool>,
     /// Scale for unconstrained `numeric` columns (default 10).
     pub unconstrained_numeric_scale: Option<i8>,
     /// Seconds allowed to open one connection (default 10).
@@ -1813,6 +1816,9 @@ impl CatalogConfig {
         }
         if let Some(enabled) = self.aggregation_pushdown_enabled {
             c.aggregation_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.topn_pushdown_enabled {
+            c.topn_pushdown_enabled = enabled;
         }
         if let Some(v) = self.unconstrained_numeric_scale {
             anyhow::ensure!(
@@ -3657,6 +3663,7 @@ metastore_uri = "127.0.0.1:9083"
         assert_eq!(c.password.as_deref(), Some("file-secret"));
         assert_eq!(c.max_splits, 4);
         assert_eq!(c.aggregation_pushdown_enabled, expected_pushdown);
+        assert_eq!(c.topn_pushdown_enabled, expected_pushdown);
         assert_eq!(c.domain_compaction_threshold, 250);
         assert_eq!(c.max_connections, arneb_postgresql::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(c.split_min_rows, arneb_postgresql::DEFAULT_SPLIT_MIN_ROWS);
@@ -3673,6 +3680,24 @@ metastore_uri = "127.0.0.1:9083"
         );
         // Hive entries ignore the postgresql fields.
         assert!(config.catalogs[1].connection_url.is_none());
+    }
+
+    #[test]
+    fn test_postgresql_catalog_preserves_disabled_topn_pushdown() {
+        let catalog: CatalogConfig = toml::from_str(
+            r#"
+name = "pg"
+type = "postgresql"
+connection_url = "postgresql://db/sales"
+topn_pushdown_enabled = false
+"#,
+        )
+        .unwrap();
+        let restored: CatalogConfig =
+            serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
+        let pg = restored.postgres_config().unwrap();
+        assert!(!pg.topn_pushdown_enabled);
+        assert!(pg.aggregation_pushdown_enabled);
     }
 
     #[test]

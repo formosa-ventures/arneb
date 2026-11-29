@@ -3817,12 +3817,22 @@ fn rewrite_avg_aggregate(
         let orig_col = schema[n_group + j].clone();
         match rewritable_avg_arg(&agg) {
             Some(arg) => {
-                // SUM(x) — BIGINT for integer x, DOUBLE for float x.
+                // SUM(x) — BIGINT for a narrower integer x, DOUBLE otherwise.
+                // A BIGINT x sums as DOUBLE, like Trino's `avg(bigint)` and
+                // the single-node AVG accumulator: a BIGINT sum of BIGINTs
+                // can leave the 64-bit range even when the average fits
+                // (#345). Narrower integers keep the exact BIGINT sum (it
+                // would take ~2^32 rows to overflow), which PostgreSQL
+                // aggregate pushdown can still push as a partial SUM.
                 let sum_idx = n_group + inner_aggr_exprs.len();
+                let sum_arg = match crate::analyzer::plan_expr_type(arg, &input_schema) {
+                    Some(DataType::Int64) => cast_f64(arg.clone()),
+                    _ => arg.clone(),
+                };
                 let sum_expr = PlanExpr::Function {
                     order_by: None,
                     name: "SUM".into(),
-                    args: vec![arg.clone()],
+                    args: vec![sum_arg],
                     distinct: false,
                     span: None,
                 };
@@ -6063,37 +6073,70 @@ mod tests {
     #[test]
     fn fragment_avg_of_integer_splits_with_bigint_sum() {
         let _pfa = set_parallel_final_agg_for_test(false);
-        // AVG(integer) is DOUBLE (Trino), so the SUM/COUNT rewrite applies;
-        // the partial SUM over the integer column must be typed BIGINT —
-        // that is what the SUM accumulator produces.
-        let schema = vec![ColumnInfo {
-            name: "avg_id".into(),
-            data_type: DataType::Float64,
-            nullable: true,
-        }];
-        let plan = LogicalPlan::Aggregate {
-            input: Box::new(scan("t")),
-            group_by: vec![],
-            aggr_exprs: vec![PlanExpr::Function {
-                order_by: None,
-                name: "AVG".into(),
-                args: vec![PlanExpr::Column {
-                    index: 0,
+        // AVG(integer) is DOUBLE (Trino), so the SUM/COUNT rewrite applies.
+        // INTEGER sums exactly as BIGINT. BIGINT sums as DOUBLE, like
+        // Trino's `avg(bigint)`: its BIGINT sum can overflow (#345).
+        for (input_type, sum_type, sum_is_cast) in [
+            (DataType::Int32, DataType::Int64, false),
+            (DataType::Int64, DataType::Float64, true),
+        ] {
+            let input = LogicalPlan::TableScan {
+                table: TableReference::table("t"),
+                schema: vec![ColumnInfo {
                     name: "id".into(),
+                    data_type: input_type.clone(),
+                    nullable: false,
+                }],
+                alias: None,
+                properties: Default::default(),
+                dynamic_filters_consumed: Vec::new(),
+            };
+            let plan = LogicalPlan::Aggregate {
+                input: Box::new(input),
+                group_by: vec![],
+                aggr_exprs: vec![PlanExpr::Function {
+                    order_by: None,
+                    name: "AVG".into(),
+                    args: vec![PlanExpr::Column {
+                        index: 0,
+                        name: "id".into(),
+                        span: None,
+                    }],
+                    distinct: false,
                     span: None,
                 }],
-                distinct: false,
-                span: None,
-            }],
-            schema,
-        };
-        let mut frag = PlanFragmenter::new();
-        let result = frag.fragment(plan);
-        let LogicalPlan::PartialAggregate { schema, .. } = &result.source_fragments[0].root else {
-            panic!("expected PartialAggregate in child fragment");
-        };
-        let types: Vec<_> = schema.iter().map(|c| c.data_type.clone()).collect();
-        assert_eq!(types, vec![DataType::Int64, DataType::Int64]);
+                schema: vec![ColumnInfo {
+                    name: "avg_id".into(),
+                    data_type: DataType::Float64,
+                    nullable: true,
+                }],
+            };
+            let mut frag = PlanFragmenter::new();
+            let result = frag.fragment(plan);
+            let LogicalPlan::PartialAggregate {
+                schema, aggr_exprs, ..
+            } = &result.source_fragments[0].root
+            else {
+                panic!("expected PartialAggregate in child fragment");
+            };
+            let types: Vec<_> = schema.iter().map(|c| c.data_type.clone()).collect();
+            assert_eq!(types, vec![sum_type, DataType::Int64], "{input_type:?}");
+            let PlanExpr::Function { args, .. } = &aggr_exprs[0] else {
+                panic!("expected SUM, got {:?}", aggr_exprs[0]);
+            };
+            assert_eq!(
+                matches!(
+                    &args[0],
+                    PlanExpr::Cast {
+                        data_type: DataType::Float64,
+                        ..
+                    }
+                ),
+                sum_is_cast,
+                "{input_type:?}: {:?}",
+                args[0]
+            );
+        }
     }
 
     #[test]

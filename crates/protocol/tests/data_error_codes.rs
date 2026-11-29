@@ -45,6 +45,12 @@ fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
             Arc::new(Int32Array::from(vec![1, i32::MAX])),
         ),
         ("z", DataType::Int32, Arc::new(Int32Array::from(vec![1, 0]))),
+        // Each row fits; their sum does not.
+        (
+            "huge",
+            DataType::Int64,
+            Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX])),
+        ),
         (
             "f",
             DataType::Float64,
@@ -172,6 +178,19 @@ const CASES: &[(&str, &str, i64, &str)] = &[
     ("SELECT i % z FROM d", "22012", 8, "DIVISION_BY_ZERO"),
     (
         "SELECT CAST(big AS DECIMAL(5, 0)) FROM d",
+        "22003",
+        19,
+        "NUMERIC_VALUE_OUT_OF_RANGE",
+    ),
+    // A BIGINT sum that leaves the 64-bit range (Trino's `addExact`), #345.
+    (
+        "SELECT SUM(huge) FROM d",
+        "22003",
+        19,
+        "NUMERIC_VALUE_OUT_OF_RANGE",
+    ),
+    (
+        "SELECT huge, SUM(huge) FROM d GROUP BY huge",
         "22003",
         19,
         "NUMERIC_VALUE_OUT_OF_RANGE",

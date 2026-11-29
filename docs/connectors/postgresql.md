@@ -192,6 +192,11 @@ results. Each statement reads its own snapshot, so concurrent writes can cause
 different ranges to reflect different snapshots. Distributed `smallint` and
 `integer` averages use `SUM` and `COUNT`.
 
+For `BOOL_AND` and `BOOL_OR` on boolean columns, Arneb merges partial results
+with the same function. Global aggregation gathers the results into one
+partition. Parallel grouped aggregation partitions them by the group keys.
+Both functions ignore NULLs and return NULL when no non-NULL values remain.
+
 The supported forms include column-only grouping, `COUNT(*)`, `COUNT(column)`,
 `SUM` on `smallint`, `integer` and `numeric(p,s)` with `p < 38`, and
 `MIN` / `MAX` on compatible ordered types. Standalone `AVG` supports

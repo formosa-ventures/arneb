@@ -3103,11 +3103,10 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
                 schema,
             } => {
                 // Two-phase aggregation split (2026-05-26): when ALL
-                // aggregate functions are decomposable (SUM, COUNT,
-                // MIN, MAX) we split into PartialAggregate (worker) +
-                // FinalAggregate (coord). The worker emits one row per
-                // (partition × group) instead of every input row; the
-                // coord combines partials.
+                // aggregate functions are decomposable, we split into a
+                // PartialAggregate (worker) and a FinalAggregate (coord).
+                // The worker emits one row per (partition × group);
+                // the coord combines partials.
                 //
                 // Cuts coord-side network bytes + HT memory by orders
                 // of magnitude when GROUP BY cardinality is small
@@ -3140,7 +3139,7 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
 
                 // Partial output schema = group_cols (positions 0..G)
                 // followed by aggregate output cols (positions G..G+A).
-                // For SUM/COUNT/MIN/MAX the partial output type matches
+                // For these aggregates the partial output type matches
                 // the original aggregate's output type, so the partial
                 // schema columns can reuse the final-aggregate's output
                 // schema entries.
@@ -4182,7 +4181,7 @@ fn is_decomposable_for_split(aggr_exprs: &[PlanExpr]) -> bool {
             }
             matches!(
                 name.to_uppercase().as_str(),
-                "SUM" | "COUNT" | "MIN" | "MAX"
+                "SUM" | "COUNT" | "MIN" | "MAX" | "BOOL_AND" | "BOOL_OR"
             )
         }
         _ => false,
@@ -4190,9 +4189,8 @@ fn is_decomposable_for_split(aggr_exprs: &[PlanExpr]) -> bool {
 }
 
 /// Build the FinalAggregate's aggr_expr referencing the partial output
-/// at `partial_idx`. SUM / MIN / MAX keep their name (idempotent over
-/// the same operation); COUNT becomes SUM (the partial counted rows;
-/// the final sums the per-partition counts).
+/// at `partial_idx`. COUNT becomes SUM of the partial counts. The other
+/// decomposable aggregates apply the same function to the partial values.
 pub fn build_final_aggr_expr(
     original: &PlanExpr,
     partial_idx: usize,
@@ -5221,6 +5219,91 @@ mod tests {
         };
         assert_eq!(group_by.len(), 1);
         assert!(aggr_exprs.is_empty());
+    }
+
+    #[test]
+    fn boolean_aggregates_merge_partial_values_with_the_same_function() {
+        let _override = set_parallel_final_agg_for_test(true);
+        let names = ["BOOL_AND", "BOOL_OR"];
+        for grouped in [false, true] {
+            let mut group_by = Vec::new();
+            let mut schema = Vec::new();
+            if grouped {
+                group_by.push(PlanExpr::Column {
+                    index: 0,
+                    name: "g".into(),
+                    span: None,
+                });
+                schema.push(ColumnInfo {
+                    name: "g".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                });
+            }
+            let aggregate_offset = group_by.len();
+            schema.extend(names.map(|name| ColumnInfo {
+                name: name.into(),
+                data_type: DataType::Boolean,
+                nullable: true,
+            }));
+            let plan = LogicalPlan::Aggregate {
+                input: Box::new(qualified_scan(
+                    "t",
+                    &[("g", DataType::Int32), ("flag", DataType::Boolean)],
+                )),
+                group_by,
+                aggr_exprs: names
+                    .map(|name| PlanExpr::Function {
+                        name: name.into(),
+                        args: vec![PlanExpr::Column {
+                            index: 1,
+                            name: "flag".into(),
+                            span: None,
+                        }],
+                        distinct: false,
+                        order_by: None,
+                        span: None,
+                    })
+                    .to_vec(),
+                schema,
+            };
+            let result = PlanFragmenter::new().with_worker_count(4).fragment(plan);
+            let final_stage = if grouped {
+                &result.source_fragments[0]
+            } else {
+                &result
+            };
+            let partial = &final_stage.source_fragments[0];
+            if grouped {
+                assert_eq!(final_stage.fragment_type, FragmentType::HashPartitioned);
+                assert!(
+                    matches!(&partial.output_partitioning, PartitioningScheme::Hash { columns, partition_count } if columns == &[0] && *partition_count > 1)
+                );
+            } else {
+                assert_eq!(partial.output_partitioning, PartitioningScheme::Single);
+            }
+            let LogicalPlan::PartialAggregate { schema, .. } = &partial.root else {
+                panic!("expected partial aggregate");
+            };
+            let LogicalPlan::FinalAggregate { aggr_exprs, .. } = &final_stage.root else {
+                panic!("expected final aggregate");
+            };
+            for (i, name) in names.iter().enumerate() {
+                let index = aggregate_offset + i;
+                assert_eq!(schema[index].data_type, DataType::Boolean);
+                assert!(schema[index].nullable);
+                let PlanExpr::Function {
+                    name: func, args, ..
+                } = &aggr_exprs[i]
+                else {
+                    panic!("expected {name} in final aggregate");
+                };
+                assert_eq!(func, name);
+                assert!(
+                    matches!(args.as_slice(), [PlanExpr::Column { index: pos, .. }] if *pos == index)
+                );
+            }
+        }
     }
 
     #[test]

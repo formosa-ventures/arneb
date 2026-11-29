@@ -146,6 +146,14 @@ fn render_aggregate<'a>(
         ("int2", DataType::Int16) | ("int4", DataType::Int32)
     );
     match (name.as_str(), &output.data_type) {
+        ("BOOL_AND" | "BOOL_OR", DataType::Boolean)
+            if remote_type == "bool" && input.data_type == DataType::Boolean =>
+        {
+            Some((
+                format!("pg_catalog.{}({sql})", name.to_ascii_lowercase()),
+                "bool",
+            ))
+        }
         // SUM(bigint) produces numeric and a split can exceed i64 before
         // it is combined with sums of the other splits.
         ("SUM", DataType::Int64) if narrow_int => Some((format!("pg_catalog.sum({sql})"), "int8")),
@@ -257,6 +265,21 @@ mod tests {
             ),
             ("SUM", "int8", DataType::Int64, DataType::Int64, None),
             (
+                "BOOL_AND",
+                "bool",
+                DataType::Boolean,
+                DataType::Boolean,
+                Some((r#"pg_catalog.bool_and("x")"#, "bool")),
+            ),
+            (
+                "BOOL_OR",
+                "bool",
+                DataType::Boolean,
+                DataType::Boolean,
+                Some((r#"pg_catalog.bool_or("x")"#, "bool")),
+            ),
+            ("BOOL_AND", "int4", DataType::Int32, DataType::Boolean, None),
+            (
                 "AVG",
                 "int4",
                 DataType::Int32,
@@ -304,6 +327,11 @@ mod tests {
             );
             if name == "AVG" || remote_type == "int8" {
                 assert!(render_aggregate(&expr, &table, &schema, &output, true).is_none());
+            } else {
+                assert_eq!(
+                    render_aggregate(&expr, &table, &schema, &output, true),
+                    actual
+                );
             }
         }
     }

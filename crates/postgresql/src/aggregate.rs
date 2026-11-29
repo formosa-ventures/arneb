@@ -218,7 +218,8 @@ mod tests {
     use arneb_catalog::CatalogProvider;
     use arneb_common::{stream::collect_stream, types::TableReference};
     use arneb_connectors::ConnectorFactory;
-    use arneb_execution::ScanContext;
+    use arneb_execution::{ExecutionContext, ScanContext};
+    use arneb_planner::LogicalPlan;
     use arneb_sql_parser::ast::BinaryOp;
     use arrow::{array::AsArray, datatypes::Int64Type};
 
@@ -316,7 +317,10 @@ mod tests {
         let mut config = PostgresConfig::new(&url);
         config.split_min_rows = 50_000;
         config.max_splits = 4;
-        let cat = PostgresCatalog::connect("pg", config).await.unwrap();
+        // Reuse the same split settings when testing with pushdown disabled.
+        let cat = PostgresCatalog::connect("pg", config.clone())
+            .await
+            .unwrap();
         let table = cat
             .schema("arneb_test")
             .await
@@ -324,17 +328,16 @@ mod tests {
             .table("keyed")
             .await
             .unwrap();
+        let table_ref = TableReference {
+            catalog: Some("pg".into()),
+            schema: Some("arneb_test".into()),
+            table: "keyed".into(),
+        };
+        let schema = table.schema();
+        let properties = table.properties();
         let ds = cat
             .connector_factory()
-            .create_data_source(
-                &TableReference {
-                    catalog: Some("pg".into()),
-                    schema: Some("arneb_test".into()),
-                    table: "keyed".into(),
-                },
-                &table.schema(),
-                &table.properties(),
-            )
+            .create_data_source(&table_ref, &schema, &properties)
             .await
             .unwrap();
         let aggregates = [PlanExpr::Function {
@@ -395,5 +398,50 @@ mod tests {
         )];
         request.filters = &residual;
         assert!(ds.pushdown_aggregate(&request).is_none());
+
+        config.aggregation_pushdown_enabled = false;
+        let disabled_catalog = PostgresCatalog::connect("pg", config).await.unwrap();
+        let disabled = disabled_catalog
+            .connector_factory()
+            .create_data_source(&table_ref, &schema, &properties)
+            .await
+            .unwrap();
+        request.filters = &filters;
+        for partial in [false, true] {
+            request.partial = partial;
+            assert!(disabled.pushdown_aggregate(&request).is_none());
+        }
+
+        let plan = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::TableScan {
+                    table: table_ref.clone(),
+                    schema,
+                    alias: None,
+                    properties: Default::default(),
+                    dynamic_filters_consumed: Vec::new(),
+                }),
+                predicate: filters[0].clone(),
+            }),
+            group_by: Vec::new(),
+            aggr_exprs: aggregates.to_vec(),
+            schema: output_schema.to_vec(),
+        };
+        for (source, expected_operator) in
+            [(ds, "RemoteAggregateExec"), (disabled, "HashAggregateExec")]
+        {
+            let mut ctx = ExecutionContext::new();
+            ctx.register_data_source(table_ref.to_string(), source);
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            assert_eq!(exec.display_name(), expected_operator);
+            let batches = collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+            assert_eq!(
+                batches[0].column(0).as_primitive::<Int64Type>().value(0),
+                expected
+            );
+        }
     }
 }

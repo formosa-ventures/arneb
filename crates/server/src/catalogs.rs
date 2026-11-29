@@ -1184,6 +1184,7 @@ async fn build_postgresql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
         max_connections = c.max_connections,
         split_min_rows = c.split_min_rows,
         max_splits = c.max_splits,
+        aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
         unconstrained_numeric_scale = c.unconstrained_numeric_scale,
         connect_timeout_secs = c.connect_timeout_secs,
         pool_wait_timeout_secs = c.pool_wait_timeout_secs,

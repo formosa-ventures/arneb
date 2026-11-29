@@ -228,6 +228,255 @@ fn tpcds_q97_joins_its_group_by_ctes_hash_partitioned() {
     );
 }
 
+/// No benchmark query reads a table below a UNION ALL outside a SOURCE
+/// fragment: union branches are scanned data-parallel. TPC-DS q02 reads
+/// web_sales and catalog_sales in SOURCE fragments that also join
+/// date_dim and pre-aggregate, as Trino does. In q71 and q76 each branch
+/// joins its fact scan to broadcast dimensions; those branches are read
+/// together in a SOURCE fragment too, not gathered into one task to join.
+#[test]
+fn benchmark_queries_scan_union_all_branches_in_source_fragments() {
+    let mut offenders = Vec::new();
+    let mut q02_union_fragments = Vec::new();
+    let mut broadcast_branch_unions = Vec::new();
+    for (key, root) in benchmark_plans() {
+        for_each_fragment(&root, &mut |fragment| {
+            let text = fragment.root.to_string();
+            let mut union_indent: Option<usize> = None;
+            for line in text.lines() {
+                let indent = line.len() - line.trim_start().len();
+                if union_indent.is_some_and(|u| indent <= u) {
+                    union_indent = None;
+                }
+                if line.trim_start().starts_with("UnionAll") {
+                    union_indent.get_or_insert(indent);
+                } else if union_indent.is_some()
+                    && line.trim_start().starts_with("TableScan")
+                    && fragment.fragment_type != FragmentType::Source
+                {
+                    offenders.push(format!("{key}: {}", line.trim()));
+                }
+            }
+            if key == "tpcds q02" && text.contains("UnionAll") {
+                q02_union_fragments.push((fragment.fragment_type.clone(), text.clone()));
+            }
+            if (key == "tpcds q71" || key == "tpcds q76") && text.contains("UnionAll") {
+                broadcast_branch_unions.push((key.clone(), fragment.fragment_type.clone(), text));
+            }
+        });
+    }
+    assert!(
+        offenders.is_empty(),
+        "{} scans:\n{}",
+        offenders.len(),
+        offenders.join("\n")
+    );
+    // q02 reads its `wscs` union once per use of the CTE.
+    assert!(!q02_union_fragments.is_empty());
+    for (fragment_type, text) in &q02_union_fragments {
+        assert_eq!(*fragment_type, FragmentType::Source, "{text}");
+        assert!(text.contains("PartialAggregate"), "{text}");
+        assert!(text.contains("Join: Inner"), "{text}");
+    }
+    for query in ["tpcds q71", "tpcds q76"] {
+        assert!(
+            broadcast_branch_unions
+                .iter()
+                .any(|(key, _, _)| key == query),
+            "{query} has a union fragment"
+        );
+    }
+    for (key, fragment_type, text) in &broadcast_branch_unions {
+        assert_eq!(*fragment_type, FragmentType::Source, "{key}: {text}");
+        assert!(text.contains("Join: Inner"), "{key}: {text}");
+    }
+}
+
+/// A union branch that reads no table (`SELECT 1`) yields its rows once. In a
+/// fragment that runs several tasks every task would yield them, so such a
+/// branch stays out of multi-task fragments however the union is used: as a
+/// join input (broadcast or bucketed), under `IN`, under an aggregate, nested
+/// in another union, first or last among the branches.
+#[test]
+fn a_union_all_branch_without_a_scan_runs_in_one_task() {
+    let sales = "SELECT ss_item_sk FROM store_sales";
+    let shapes = [
+        format!("SELECT k FROM (SELECT 1 AS k UNION ALL {sales}) u"),
+        format!("SELECT u.k, i_brand FROM (SELECT 1 AS k UNION ALL {sales}) u JOIN item ON u.k = i_item_sk"),
+        "SELECT u.k, i_brand FROM (SELECT ss_item_sk AS k FROM store_sales UNION ALL SELECT 1) u JOIN item ON u.k = i_item_sk".to_string(),
+        format!("SELECT u.k, ws_quantity FROM (SELECT 1 AS k UNION ALL {sales}) u JOIN web_sales ON u.k = ws_item_sk"),
+        format!("SELECT i_brand FROM item WHERE i_item_sk IN (SELECT 1 UNION ALL {sales})"),
+        format!("SELECT i_brand FROM item WHERE i_item_sk NOT IN (SELECT 1 UNION ALL {sales})"),
+        format!("SELECT k, count(*) FROM (SELECT 1 AS k UNION ALL {sales}) u GROUP BY k"),
+        format!("SELECT u.k, i_brand FROM (SELECT 1 AS k UNION ALL {sales} UNION ALL SELECT ws_item_sk FROM web_sales) u JOIN item ON u.k = i_item_sk"),
+        "SELECT u.k, i_brand FROM (SELECT 1 AS k UNION ALL SELECT ss_item_sk FROM store_sales JOIN date_dim ON ss_sold_date_sk = d_date_sk) u JOIN item ON u.k = i_item_sk".to_string(),
+        "SELECT u.k, i_brand FROM (SELECT 1 AS k UNION ALL SELECT 2) u JOIN item ON u.k = i_item_sk".to_string(),
+    ];
+    let catalog = benchmark_catalog("tpcds");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut offenders = Vec::new();
+    for sql in &shapes {
+        let root = runtime.block_on(fragment_in(&catalog, sql));
+        let found = unsound(&root);
+        if !found.is_empty() {
+            offenders.push(format!(
+                "{sql}\n  {}\n{}",
+                found.join("\n  "),
+                describe(&root, 1)
+            ));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "{} of {} shapes:\n{}",
+        offenders.len(),
+        shapes.len(),
+        offenders.join("\n")
+    );
+}
+
+/// A union whose branches all read no table has nothing to scan in
+/// parallel: it stays in the fragment of the operator that reads it and
+/// adds no fragment of its own.
+#[test]
+fn a_union_all_of_branches_without_scans_adds_no_fragment() {
+    let catalog = benchmark_catalog("tpcds");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    for sql in [
+        "SELECT 1 AS k UNION ALL SELECT 2",
+        "SELECT k + 1 FROM (SELECT 1 AS k UNION ALL SELECT 2 UNION ALL SELECT 3) u WHERE k > 1",
+    ] {
+        let root = runtime.block_on(fragment_in(&catalog, sql));
+        assert!(
+            root.source_fragments.is_empty(),
+            "{sql}\n{}",
+            describe(&root, 1)
+        );
+    }
+}
+
+/// Fragmenting moves operators between fragments but never changes what a
+/// column reference points at: every column a projection, a filter or a join
+/// condition reads is still at that position of its input, under the name the
+/// reference carries. (An operator dropped from under a join shifts the
+/// columns after it: TPC-DS q74 then compared a `sale_type` string as a
+/// `year_total` and q11 returned no rows.)
+#[test]
+fn benchmark_queries_keep_column_references_on_their_columns() {
+    let mut offenders = Vec::new();
+    for (name, plan) in benchmark_plans() {
+        let mut found = Vec::new();
+        for_each_fragment(&plan, &mut |fragment| {
+            misplaced_references(&fragment.root, fragment.id, &mut found);
+        });
+        if !found.is_empty() {
+            offenders.push(format!("{name}: {}", found.join("; ")));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "{} queries read a column that is not where the reference says:\n{}",
+        offenders.len(),
+        offenders.join("\n")
+    );
+}
+
+fn misplaced_references(
+    plan: &LogicalPlan,
+    fragment: impl std::fmt::Display + Copy,
+    found: &mut Vec<String>,
+) {
+    use LogicalPlan as L;
+    let mut check = |exprs: &[&PlanExpr], schema: Vec<ColumnInfo>| {
+        for expr in exprs {
+            for (index, name) in column_references(expr) {
+                let actual = schema.get(index).map(|c| c.name.as_str());
+                if actual != Some(name.as_str()) {
+                    found.push(format!(
+                        "[{fragment}] {} reads `{name}` at {index}, which is {actual:?}",
+                        first_line(plan)
+                    ));
+                }
+            }
+        }
+    };
+    if let L::Join {
+        left,
+        right,
+        condition: JoinCondition::On(on),
+        ..
+    } = plan
+    {
+        let mut schema = left.schema();
+        schema.extend(right.schema());
+        check(&[on], schema);
+    }
+    for input in plan_inputs(plan) {
+        misplaced_references(input, fragment, found);
+    }
+}
+
+/// `(index, name)` of every column reference in `expr`.
+fn column_references(expr: &PlanExpr) -> Vec<(usize, String)> {
+    let text = format!("{expr:?}");
+    let mut found = Vec::new();
+    let marker = "Column { index: ";
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(marker) {
+        rest = &rest[at + marker.len()..];
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let index = rest[..digits].parse().expect("column index");
+        let name_marker = ", name: \"";
+        assert!(
+            rest[digits..].starts_with(name_marker),
+            "column without a name: {text}"
+        );
+        let name = &rest[digits + name_marker.len()..];
+        let end = name.find('"').expect("closing quote");
+        found.push((index, name[..end].to_string()));
+    }
+    found
+}
+
+fn plan_inputs(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
+    use LogicalPlan as L;
+    match plan {
+        L::Projection { input, .. }
+        | L::Filter { input, .. }
+        | L::Aggregate { input, .. }
+        | L::RollupAggregate { input, .. }
+        | L::Sort { input, .. }
+        | L::Limit { input, .. }
+        | L::Explain { input, .. }
+        | L::PartialAggregate { input, .. }
+        | L::FinalAggregate { input, .. }
+        | L::Distinct { input }
+        | L::Window { input, .. }
+        | L::AssignUniqueId { input, .. }
+        | L::ProjectSet { input, .. } => vec![input],
+        L::Join { left, right, .. }
+        | L::SemiJoin { left, right, .. }
+        | L::AntiJoin { left, right, .. }
+        | L::Intersect { left, right, .. }
+        | L::Except { left, right, .. } => vec![left, right],
+        L::ScalarSubquery { subplan, .. } => vec![subplan],
+        L::UnionAll { inputs } => inputs.iter().collect(),
+        L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => vec![source],
+        L::CreateView { plan, .. } => vec![plan],
+        L::TableScan { .. }
+        | L::ExchangeNode { .. }
+        | L::CreateTable { .. }
+        | L::DropTable { .. }
+        | L::DeleteFrom { .. }
+        | L::DropView { .. }
+        | L::OneRow => vec![],
+    }
+}
+
 async fn assert_shapes_plan_sound_fragments(names: &[&str]) {
     let catalog = tpcds_catalog();
     let mut offenders = Vec::new();
@@ -365,6 +614,7 @@ fn rows(plan: &LogicalPlan, fragment: &PlanFragment, top: bool, found: &mut Vec<
     use LogicalPlan as L;
     match plan {
         L::TableScan { .. } => Rows::Sliced(None),
+        L::OneRow => Rows::Whole,
         L::ExchangeNode { stage_id, .. } => {
             let source = fragment.source_fragments.iter().find(|s| s.id == *stage_id);
             match source.map(|s| &s.output_partitioning) {

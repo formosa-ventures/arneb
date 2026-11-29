@@ -160,7 +160,9 @@ fn is_fold_safe_cast_projection(exprs: &[PlanExpr], schema: &[ColumnInfo]) -> bo
 
 fn starts_with_whole_input_operator(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Aggregate { .. } | LogicalPlan::Limit { .. } => true,
+        LogicalPlan::Aggregate { .. }
+        | LogicalPlan::Limit { .. }
+        | LogicalPlan::Distinct { .. } => true,
         LogicalPlan::Projection { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. } => starts_with_whole_input_operator(input),
@@ -1863,6 +1865,14 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         if fragments.is_empty() || !starts_with_whole_input_operator(&plan) {
             return (plan, fragments);
         }
+        self.split_fixed(plan, fragments)
+    }
+
+    fn split_fixed(
+        &mut self,
+        plan: LogicalPlan,
+        fragments: Vec<PlanFragment>,
+    ) -> (LogicalPlan, Vec<PlanFragment>) {
         let schema = plan.schema();
         let fragment = PlanFragment {
             id: self.next_id(),
@@ -1953,6 +1963,73 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         result
     }
 
+    fn split_union_all(&mut self, inputs: Vec<LogicalPlan>) -> (LogicalPlan, Vec<PlanFragment>) {
+        let mut local_inputs = Vec::new();
+        let mut fragments = Vec::new();
+        let mut source_inputs = Vec::new();
+        let mut source_fragments = Vec::new();
+        let mut source_position = 0;
+        let mut has_local_branch = false;
+
+        for input in inputs {
+            let (plan, mut children) = self.split(input);
+            if let [source] = children.as_mut_slice() {
+                if source.fragment_type == FragmentType::Source
+                    && source.output_partitioning == PartitioningScheme::RoundRobin
+                    && source
+                        .source_fragments
+                        .iter()
+                        .all(|child| child.output_partitioning == PartitioningScheme::Broadcast)
+                {
+                    if let Some(root) =
+                        inline_source_exchange(plan.clone(), source.id, &source.root)
+                    {
+                        if source_inputs.is_empty() {
+                            source_position = local_inputs.len();
+                        }
+                        source_inputs.push(root);
+                        source_fragments.append(&mut source.source_fragments);
+                        continue;
+                    }
+                }
+            }
+            has_local_branch |= children.is_empty();
+            local_inputs.push(plan);
+            fragments.extend(children);
+        }
+
+        if !source_inputs.is_empty() {
+            let root = LogicalPlan::UnionAll {
+                inputs: source_inputs,
+            };
+            let id = self.next_id();
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: id,
+                schema: root.schema(),
+            };
+            fragments.push(PlanFragment {
+                id,
+                fragment_type: FragmentType::Source,
+                root,
+                output_partitioning: PartitioningScheme::RoundRobin,
+                source_fragments,
+            });
+            if local_inputs.is_empty() {
+                return (exchange, fragments);
+            }
+            // The first union input supplies its output column names.
+            local_inputs.insert(source_position, exchange);
+        }
+        let union = LogicalPlan::UnionAll {
+            inputs: local_inputs,
+        };
+        // A branch without a producer emits its rows in every task running the union.
+        if has_local_branch && (self.join_child || !fragments.is_empty()) {
+            return self.split_fixed(union, fragments);
+        }
+        (union, fragments)
+    }
+
     /// Recursively split the plan. `parent_aggregate_projection` is populated
     /// only when this node is an Aggregate directly under a Projection, so the
     /// PFA split can preserve projection-required aggregate output ordering.
@@ -1962,6 +2039,16 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         parent_aggregate_projection: Option<&[PlanExpr]>,
     ) -> (LogicalPlan, Vec<PlanFragment>) {
         match plan {
+            LogicalPlan::UnionAll { inputs } => self.split_union_all(inputs),
+            LogicalPlan::Distinct { input } => {
+                let (input, fragments) = self.split(*input);
+                (
+                    LogicalPlan::Distinct {
+                        input: Box::new(input),
+                    },
+                    fragments,
+                )
+            }
             LogicalPlan::TableScan {
                 table,
                 schema,
@@ -4012,6 +4099,15 @@ fn replace_first_exchange(
 ) -> (LogicalPlan, Option<LogicalPlan>) {
     match plan {
         LogicalPlan::ExchangeNode { stage_id, .. } if stage_id == target => (replacement, None),
+        LogicalPlan::UnionAll { mut inputs } => {
+            let mut pending = Some(replacement);
+            for input in &mut inputs {
+                let Some(replacement) = pending else { break };
+                let plan = std::mem::replace(input, LogicalPlan::OneRow);
+                (*input, pending) = replace_first_exchange(plan, target, replacement);
+            }
+            (LogicalPlan::UnionAll { inputs }, pending)
+        }
         LogicalPlan::Projection {
             input,
             exprs,
@@ -5217,6 +5313,164 @@ mod tests {
         };
         assert_eq!(group_by.len(), 1);
         assert!(aggr_exprs.is_empty());
+    }
+
+    /// Lines of `fragment`'s own plan that are a `TableScan` below a
+    /// `UnionAll` (by the plan's indentation).
+    fn scans_under_a_union(fragment: &PlanFragment) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut union_indent: Option<usize> = None;
+        for line in fragment.root.to_string().lines() {
+            let indent = line.len() - line.trim_start().len();
+            if union_indent.is_some_and(|u| indent <= u) {
+                union_indent = None;
+            }
+            if line.trim_start().starts_with("UnionAll") {
+                union_indent.get_or_insert(indent);
+            } else if union_indent.is_some() && line.trim_start().starts_with("TableScan") {
+                found.push(line.trim().to_string());
+            }
+        }
+        found
+    }
+
+    /// Every fragment of `root`, depth first.
+    fn all_fragments(root: &PlanFragment) -> Vec<&PlanFragment> {
+        let mut out = vec![root];
+        let mut i = 0;
+        while i < out.len() {
+            let next: Vec<&PlanFragment> = out[i].source_fragments.iter().collect();
+            out.extend(next);
+            i += 1;
+        }
+        out
+    }
+
+    /// Scans below a UNION ALL are read data-parallel like any other scan:
+    /// the branches become one round-robin SOURCE fragment rooted at the
+    /// union, so each task reads its share of every branch. Left inside
+    /// the union, they ran in the enclosing single-task fragment (TPC-DS
+    /// q02 read all of web_sales and catalog_sales in one task; q04 / q11
+    /// ran every branch's aggregate on one worker).
+    #[test]
+    fn union_all_of_scans_reads_as_one_source_fragment() {
+        let result = PlanFragmenter::new().fragment(LogicalPlan::UnionAll {
+            inputs: vec![scan("a"), scan("b")],
+        });
+        let LogicalPlan::ExchangeNode { stage_id, .. } = &result.root else {
+            panic!("the root gathers one exchange: {:?}", result.root);
+        };
+        let [source] = result.source_fragments.as_slice() else {
+            panic!("one source fragment: {:?}", result.source_fragments);
+        };
+        assert_eq!(source.id, *stage_id);
+        assert_eq!(source.fragment_type, FragmentType::Source);
+        assert_eq!(source.output_partitioning, PartitioningScheme::RoundRobin);
+        let LogicalPlan::UnionAll { inputs } = &source.root else {
+            panic!(
+                "the source fragment is rooted at the union: {:?}",
+                source.root
+            );
+        };
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs
+            .iter()
+            .all(|input| matches!(input, LogicalPlan::TableScan { .. })));
+    }
+
+    /// Projections and filters over a branch's scan stay with the scan, in
+    /// the same SOURCE fragment, with no exchange inside the union.
+    #[test]
+    fn union_all_branches_keep_their_projections_and_filters_with_the_scan() {
+        let projected = LogicalPlan::Projection {
+            input: Box::new(scan_with_columns("a", &["id", "v"])),
+            exprs: vec![PlanExpr::Column {
+                index: 0,
+                name: "id".into(),
+                span: None,
+            }],
+            schema: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }],
+        };
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(scan("b")),
+            predicate: PlanExpr::Literal {
+                value: ScalarValue::Boolean(true),
+                span: None,
+            },
+        };
+        let result = PlanFragmenter::new().fragment(LogicalPlan::UnionAll {
+            inputs: vec![projected, filtered],
+        });
+        let fragments = all_fragments(&result);
+        let sources: Vec<_> = fragments
+            .iter()
+            .filter(|f| f.fragment_type == FragmentType::Source)
+            .collect();
+        assert_eq!(sources.len(), 1, "{fragments:?}");
+        let text = sources[0].root.to_string();
+        assert!(text.starts_with("UnionAll"), "{text}");
+        assert_eq!(text.matches("TableScan").count(), 2, "{text}");
+        assert!(!text.contains("Exchange"), "{text}");
+    }
+
+    /// A branch that already splits into its own stages (here an aggregate)
+    /// stays an exchange under the union; the scan branch still reads as a
+    /// SOURCE fragment. No scan is left in a non-SOURCE fragment.
+    #[test]
+    fn union_all_with_an_aggregate_branch_still_reads_its_scans_in_source_fragments() {
+        let count_by_id = LogicalPlan::Aggregate {
+            input: Box::new(scan_with_columns("a", &["id", "v"])),
+            group_by: vec![PlanExpr::Column {
+                index: 0,
+                name: "id".into(),
+                span: None,
+            }],
+            aggr_exprs: vec![PlanExpr::Function {
+                order_by: None,
+                name: "COUNT".into(),
+                args: vec![],
+                distinct: false,
+                span: None,
+            }],
+            schema: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                },
+                ColumnInfo {
+                    name: "count".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                },
+            ],
+        };
+        let other = scan_with_columns("b", &["id", "count"]);
+        let result = PlanFragmenter::new().fragment(LogicalPlan::UnionAll {
+            inputs: vec![count_by_id, other],
+        });
+        for fragment in all_fragments(&result) {
+            if fragment.fragment_type != FragmentType::Source {
+                assert!(
+                    !fragment.root.to_string().contains("TableScan"),
+                    "a scan outside a SOURCE fragment: {}",
+                    fragment.root
+                );
+            }
+        }
+        let scans_of_b: Vec<_> = all_fragments(&result)
+            .into_iter()
+            .filter(|f| {
+                f.fragment_type == FragmentType::Source
+                    && f.root.to_string().contains("TableScan: b")
+            })
+            .collect();
+        assert_eq!(scans_of_b.len(), 1);
+        assert!(scans_under_a_union(&result).is_empty());
     }
 
     #[test]

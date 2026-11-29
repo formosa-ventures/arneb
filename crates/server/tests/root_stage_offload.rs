@@ -291,9 +291,9 @@ const QUERIES: &[(&str, bool)] = &[
         true,
     ),
     // A plan that scans in its root fragment stays on the coordinator:
-    // set operations over these small tables plan as one fragment.
+    // an INTERSECT over these small tables plans as one fragment.
     (
-        "SELECT g FROM t WHERE v < 100 UNION SELECT g FROM d WHERE g > 3 ORDER BY g",
+        "SELECT g FROM t WHERE v < 100 INTERSECT SELECT g FROM d ORDER BY g",
         false,
     ),
 ];

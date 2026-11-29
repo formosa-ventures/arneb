@@ -47,6 +47,10 @@ pub(crate) fn scalar_heap_bytes(value: &ScalarValue) -> usize {
     }
 }
 
+/// A `group_remap` entry for [`GroupedAccumulator::merge_from`] that leaves
+/// the group out of the merge.
+pub(crate) const MERGE_SKIP: u32 = u32::MAX;
+
 /// A batch-aware aggregate accumulator that owns the per-group state for
 /// **one** aggregate function across **all** groups.
 ///
@@ -99,7 +103,8 @@ pub trait GroupedAccumulator: Send + Sync {
 
     /// Merge `other`'s state into `self`, mapping each `g` in
     /// `0..other.num_groups()` through `group_remap` (so
-    /// `self.state[group_remap[g]] ⊕= other.state[g]`).
+    /// `self.state[group_remap[g]] ⊕= other.state[g]`). A group mapped to
+    /// [`MERGE_SKIP`] is left out.
     ///
     /// Used by the parallel partial-merge step in
     /// `HashAggregateExec::execute_parallel`. Default impl returns
@@ -721,6 +726,9 @@ impl GroupedAccumulator for GroupedVarianceAccumulator {
             )
         })?;
         for (i, &group) in group_remap.iter().enumerate().take(other.states.len()) {
+            if group == MERGE_SKIP {
+                continue;
+            }
             self.states[group as usize].merge(other.states[i]);
         }
         Ok(())
@@ -1322,6 +1330,9 @@ impl GroupedAccumulator for GroupedBoolAndAccumulator {
                 )
             })?;
         for (g, &o_slot) in other.state.iter().enumerate() {
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -1682,6 +1693,9 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
             self.shape = other.shape.clone();
         }
         for (g, buf) in other.groups.iter().enumerate() {
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.groups.len() <= dest {
                 self.groups.resize_with(dest + 1, ArrayAggBuffer::default);
@@ -2007,6 +2021,9 @@ impl GroupedAccumulator for GroupedPercentileAccumulator {
             self.shape = other.shape.clone();
         }
         for (g, values) in other.groups.iter().enumerate() {
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.groups.len() <= dest {
                 self.groups.resize_with(dest + 1, Vec::new);
@@ -2115,6 +2132,9 @@ impl GroupedAccumulator for GroupedCountAccumulator {
                 )
             })?;
         for (g, &count) in other.counts.iter().enumerate() {
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.counts.len() <= dest {
                 self.counts.resize(dest + 1, 0);
@@ -2329,7 +2349,7 @@ impl GroupedAccumulator for GroupedSumAccumulator {
             self.decimal_scale = other.decimal_scale;
         }
         for (g, &mapped) in group_remap.iter().enumerate().take(other.has_values.len()) {
-            if !other.has_values[g] {
+            if !other.has_values[g] || mapped == MERGE_SKIP {
                 continue;
             }
             let dest = mapped as usize;
@@ -2532,7 +2552,7 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
                 )
             })?;
         for (g, &mapped) in group_remap.iter().enumerate().take(other.counts.len()) {
-            if other.counts[g] == 0 {
+            if other.counts[g] == 0 || mapped == MERGE_SKIP {
                 continue;
             }
             let dest = mapped as usize;
@@ -2636,6 +2656,9 @@ impl GroupedAccumulator for GroupedMinAccumulator {
             })?;
         for (g, slot) in other.state.iter().enumerate() {
             let Some(o) = slot else { continue };
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -2735,6 +2758,9 @@ impl GroupedAccumulator for GroupedMaxAccumulator {
             })?;
         for (g, slot) in other.state.iter().enumerate() {
             let Some(o) = slot else { continue };
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -2840,6 +2866,9 @@ impl GroupedAccumulator for GroupedBoolOrAccumulator {
                 )
             })?;
         for (g, &o_slot) in other.state.iter().enumerate() {
+            if group_remap[g] == MERGE_SKIP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);

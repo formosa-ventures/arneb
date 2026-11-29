@@ -2792,6 +2792,10 @@ impl HashAggregateExec {
             PartitionedSpillWriter::new(schema.clone(), N_PARTITIONS, "agg_grace_input");
         let mut input_rows = 0usize;
         let mut input_bytes = 0usize;
+        // Set once the resident groups' own state can no longer grow within
+        // the pool. Their later rows are spilled with the rest, and their
+        // state is merged into each partition on reload.
+        let mut resident_frozen = false;
         let mut pending = Some(first);
         loop {
             let (group_cols, inputs) = if let Some(cols) = pending.take() {
@@ -2812,30 +2816,64 @@ impl HashAggregateExec {
                 .map(|table| table.lookup_group_ids(&group_cols))
                 .transpose()?;
             for (row, &partition) in assignments.iter().enumerate() {
-                if let Some(id) = matches.as_ref().and_then(|ids| ids[row]) {
-                    resident_rows.push(row as u32);
-                    resident_ids.push(id);
-                    continue;
+                if !resident_frozen {
+                    if let Some(id) = matches.as_ref().and_then(|ids| ids[row]) {
+                        resident_rows.push(row as u32);
+                        resident_ids.push(id);
+                        continue;
+                    }
                 }
                 buckets[partition as usize].push(row as u32);
             }
-            if !resident_ids.is_empty() && resident_ids.len() == assignments.len() {
-                for (acc, col) in resident_accs.iter_mut().zip(&inputs) {
-                    acc.add_input(&resident_ids, col)?;
+            if !resident_ids.is_empty() {
+                let resident_inputs = if resident_ids.len() == assignments.len() {
+                    inputs.clone()
+                } else {
+                    let indices = UInt32Array::from(resident_rows.clone());
+                    inputs
+                        .iter()
+                        .map(|col| compute::take(col, &indices, None).map_err(Into::into))
+                        .collect::<Result<Vec<_>, ExecutionError>>()?
+                };
+                let table_bytes = resident.as_ref().map_or(0, GroupByHash::heap_bytes);
+                let groups = resident.as_ref().map_or(0, GroupByHash::num_groups);
+                let mut projected = table_bytes;
+                for (acc, col) in resident_accs.iter().zip(&resident_inputs) {
+                    projected += acc.batch_heap_bytes(groups, &resident_ids, col)?;
                 }
-            } else if !resident_rows.is_empty() {
-                let indices = UInt32Array::from(resident_rows);
-                for (acc, col) in resident_accs.iter_mut().zip(&inputs) {
-                    acc.add_input(&resident_ids, &compute::take(col, &indices, None)?)?;
+                match reservation.try_resize(projected) {
+                    Ok(()) => {
+                        for (acc, col) in resident_accs.iter_mut().zip(&resident_inputs) {
+                            acc.add_input(&resident_ids, col)?;
+                        }
+                        let actual = table_bytes
+                            + resident_accs
+                                .iter()
+                                .map(|acc| acc.heap_bytes(0))
+                                .sum::<usize>();
+                        if reservation.try_resize(actual).is_err() {
+                            // The projection fell short: keep what was added
+                            // accounted, and stop growing the resident state.
+                            reservation.grow(actual - reservation.size());
+                            resident_frozen = true;
+                        }
+                    }
+                    Err(ExecutionError::ResourceExhausted(_)) => {
+                        resident_frozen = true;
+                        for (&row, &partition) in resident_rows
+                            .iter()
+                            .zip(resident_rows.iter().map(|&row| &assignments[row as usize]))
+                        {
+                            buckets[partition as usize].push(row);
+                        }
+                        // Keep each partition's rows in input order.
+                        for bucket in &mut buckets {
+                            bucket.sort_unstable();
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
             }
-            reservation.try_resize(
-                resident.as_ref().map_or(0, GroupByHash::heap_bytes)
-                    + resident_accs
-                        .iter()
-                        .map(|acc| acc.heap_bytes(0))
-                        .sum::<usize>(),
-            )?;
             let batch = RecordBatch::try_new(
                 schema.clone(),
                 group_cols.into_iter().chain(inputs).collect(),
@@ -2868,17 +2906,42 @@ impl HashAggregateExec {
             "partitioned-agg-spill: starting partition reload"
         );
 
-        let mut output = if let Some(table) = resident {
-            self.build_grouped_output(&table, table.num_groups(), &resident_accs)?
-        } else {
-            Vec::new()
-        };
-        drop(resident_accs);
+        // Not frozen: no resident group has spilled rows, so the resident
+        // groups are complete. Frozen: each partition starts from the
+        // resident groups that hash to it, and merges their state.
+        let mut output = Vec::new();
+        let mut resident_by_partition: Vec<Vec<u32>> = vec![Vec::new(); N_PARTITIONS];
+        let mut resident_keys = Vec::new();
+        match &resident {
+            Some(table) if !resident_frozen => {
+                output = self.build_grouped_output(table, table.num_groups(), &resident_accs)?;
+            }
+            Some(table) => {
+                resident_keys = table.build_group_range(0..table.num_groups())?;
+                let assignments = group_partition_assignments(&resident_keys, N_PARTITIONS)?;
+                for (group, &partition) in assignments.iter().enumerate() {
+                    resident_by_partition[partition as usize].push(group as u32);
+                }
+            }
+            None => {}
+        }
+        if !resident_frozen {
+            resident_accs.clear();
+        }
         drop(reservation);
-        for partition in 0..spill_file.n_partitions() {
-            let Some(partition_file) = spill_file.take_partition(partition) else {
+        tracing::info!(
+            target: "arneb::mem",
+            operator = "HashAggregateExec",
+            resident_frozen,
+            resident_groups = resident.as_ref().map_or(0, GroupByHash::num_groups),
+            "partitioned-agg-spill: resident groups"
+        );
+        debug_assert_eq!(spill_file.n_partitions(), N_PARTITIONS);
+        for (partition, resident_groups) in resident_by_partition.into_iter().enumerate() {
+            let partition_file = spill_file.take_partition(partition);
+            if partition_file.is_none() && resident_groups.is_empty() {
                 continue;
-            };
+            }
 
             let mut gbh = GroupByHash::with_estimated_groups(
                 self.estimated_groups
@@ -2900,8 +2963,29 @@ impl HashAggregateExec {
             .with_can_spill(false);
             let mut reservation = consumer.register(self.memory_pool.clone());
 
-            let reader = partition_file.open_reader()?;
-            for batch_res in reader {
+            if !resident_groups.is_empty() {
+                let indices = UInt32Array::from(resident_groups.clone());
+                let keys = resident_keys
+                    .iter()
+                    .map(|col| compute::take(col, &indices, None).map_err(Into::into))
+                    .collect::<Result<Vec<_>, ExecutionError>>()?;
+                let ids = gbh.get_group_ids(&keys)?;
+                let resident_count = resident.as_ref().map_or(0, GroupByHash::num_groups);
+                let mut remap = vec![crate::aggregate::MERGE_SKIP; resident_count];
+                for (&group, &id) in resident_groups.iter().zip(&ids) {
+                    remap[group as usize] = id;
+                }
+                for (acc, resident_acc) in accs.iter_mut().zip(&resident_accs) {
+                    acc.ensure_capacity(gbh.num_groups());
+                    acc.merge_from(resident_acc.as_ref(), &remap)?;
+                }
+                reservation.try_resize(
+                    gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>(),
+                )?;
+            }
+
+            let reader = partition_file.map(|file| file.open_reader()).transpose()?;
+            for batch_res in reader.into_iter().flatten() {
                 let batch = batch_res?;
                 let (group_cols, aggr_input_cols) = batch.columns().split_at(self.group_by.len());
                 let group_ids = gbh.get_group_ids(group_cols)?;
@@ -6969,12 +7053,12 @@ mod tests {
 
     /// While spilling, rows of groups that stay resident keep growing their
     /// state: each later batch lengthens every resident group's MAX string by
-    /// 1000 bytes, to 20 MB in all, against a 4 MiB pool. Resident groups
-    /// cannot be written out, so that growth must be accounted and end in
-    /// ResourceExhausted rather than run past the pool. The same input with
-    /// an unbounded pool returns every group.
+    /// 1000 bytes, to 20 MB in all, against a 4 MiB pool. Once that growth no
+    /// longer fits, the resident groups stop growing in memory: their later
+    /// rows are spilled with the rest and merged with their state on reload,
+    /// so the query returns what an unbounded pool returns (#316).
     #[tokio::test]
-    async fn resident_state_growth_while_spilling_is_accounted() {
+    async fn resident_state_growth_while_spilling_spills_and_merges() {
         set_agg_spill_for_test(Some(true));
         let _reset = AggSpillGuard;
         let resident: Vec<i32> = (0..1000).collect();
@@ -7001,14 +7085,97 @@ mod tests {
             batches,
             Arc::new(crate::memory_pool::GreedyMemoryPool::new(4 << 20)),
         );
-        match max_string_rows(&tight).await {
-            Err(ExecutionError::ResourceExhausted(_)) => {}
-            Ok(rows) => panic!(
-                "20 MB of resident state finished inside a 4 MiB pool ({} rows): not accounted",
-                rows.len()
+        assert_eq!(max_string_rows(&tight).await.unwrap(), unbounded);
+    }
+
+    /// The freeze-and-merge path for several accumulator kinds at once:
+    /// COUNT, MIN, MAX and an ordered ARRAY_AGG over strings whose resident
+    /// groups keep growing, against a 4 MiB pool. Each output row (rendered
+    /// as text) matches an unbounded run.
+    #[tokio::test]
+    async fn frozen_resident_groups_merge_every_accumulator_kind() {
+        set_agg_spill_for_test(Some(true));
+        let _reset = AggSpillGuard;
+        let resident: Vec<i32> = (0..200).collect();
+        let mut batches = vec![
+            (resident.clone(), vec!["m".to_string(); 200]),
+            (
+                (200..150_000).collect::<Vec<i32>>(),
+                (200..150_000).map(|k| format!("v{k}")).collect(),
             ),
-            Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
+        ];
+        for j in 1..=12 {
+            let long =
+                |k: i32| format!("{}{k:03}{}", (b'a' + j as u8) as char, "x".repeat(400 * j));
+            batches.push((
+                resident.clone(),
+                resident.iter().map(|&k| long(k)).collect(),
+            ));
         }
+        let s = || PlanExpr::Column {
+            index: 1,
+            name: "s".to_string(),
+            span: None,
+        };
+        let call = |name: &str, order_by| PlanExpr::Function {
+            order_by,
+            name: name.to_string(),
+            args: vec![s()],
+            distinct: false,
+            span: None,
+        };
+        let aggregates = [
+            (call("COUNT", None), DataType::Int64),
+            (call("MIN", None), DataType::Utf8),
+            (call("MAX", None), DataType::Utf8),
+            (
+                call(
+                    "ARRAY_AGG",
+                    Some(Box::new(vec![arneb_planner::SortExpr {
+                        expr: s(),
+                        asc: true,
+                        nulls_first: false,
+                    }])),
+                ),
+                DataType::List(Box::new(DataType::Utf8)),
+            ),
+        ];
+        let rows = |pool: Arc<dyn crate::memory_pool::MemoryPool>| {
+            let mut agg = max_string_by_key(batches.clone(), pool);
+            agg.aggr_exprs = aggregates.iter().map(|(e, _)| e.clone()).collect();
+            agg.output_schema.truncate(1);
+            for (i, (_, data_type)) in aggregates.iter().enumerate() {
+                agg.output_schema.push(ColumnInfo {
+                    name: format!("a{i}"),
+                    data_type: data_type.clone(),
+                    nullable: true,
+                });
+            }
+            async move {
+                let batches = collect_stream(agg.execute(0).await.unwrap()).await.unwrap();
+                let mut rows = Vec::new();
+                for b in &batches {
+                    for r in 0..b.num_rows() {
+                        rows.push(
+                            b.columns()
+                                .iter()
+                                .map(|c| arrow::util::display::array_value_to_string(c, r).unwrap())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                rows.sort_unstable();
+                rows
+            }
+        };
+        let unbounded = rows(Arc::new(crate::memory_pool::UnboundedMemoryPool::new())).await;
+        assert_eq!(unbounded.len(), 150_000);
+        let tight = rows(Arc::new(crate::memory_pool::GreedyMemoryPool::new(4 << 20))).await;
+        assert_eq!(tight.len(), unbounded.len());
+        assert!(
+            tight == unbounded,
+            "frozen-and-merged groups differ from an unbounded run"
+        );
     }
 
     /// Without aggregation spill the same tight pool still fails fast.

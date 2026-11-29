@@ -25,7 +25,7 @@ pub(crate) fn plan_aggregate_pushdown(
     schema: &[ColumnInfo],
     request: &AggregatePushdown<'_>,
 ) -> Option<AggregateSql> {
-    if request.aggregates.is_empty()
+    if (request.group_by.is_empty() && request.aggregates.is_empty())
         || request.output_schema.len() != request.group_by.len() + request.aggregates.len()
     {
         return None;
@@ -395,5 +395,220 @@ mod tests {
         )];
         request.filters = &residual;
         assert!(ds.pushdown_aggregate(&request).is_none());
+    }
+
+    /// #328: a GROUP BY with no aggregate functions (a DISTINCT over its
+    /// keys) is an aggregate the remote database can run.
+    mod group_by_without_aggregates {
+        use super::*;
+
+        fn fixture() -> (RemoteTable, [ColumnInfo; 2]) {
+            let table = RemoteTable {
+                schema: "public".into(),
+                name: "fixture".into(),
+                columns: vec![
+                    RemoteColumn {
+                        name: "x".into(),
+                        remote_type: "int4".into(),
+                    },
+                    RemoteColumn {
+                        name: "s".into(),
+                        remote_type: "varchar".into(),
+                    },
+                ],
+            };
+            let schema = [
+                ColumnInfo {
+                    name: "x".into(),
+                    data_type: DataType::Int32,
+                    nullable: true,
+                },
+                ColumnInfo {
+                    name: "s".into(),
+                    data_type: DataType::Utf8,
+                    nullable: true,
+                },
+            ];
+            (table, schema)
+        }
+
+        /// The keys are the whole select list, for a partial step (one
+        /// statement per split) as well as for a complete aggregate.
+        #[test]
+        fn keys_alone_are_planned() {
+            let (table, schema) = fixture();
+            let keys = [col(0), col(1)];
+            for partial in [false, true] {
+                let plan = plan_aggregate_pushdown(
+                    &table,
+                    &schema,
+                    &AggregatePushdown {
+                        group_by: &keys,
+                        aggregates: &[],
+                        filters: &[],
+                        output_schema: &schema,
+                        partial,
+                    },
+                )
+                .expect("a GROUP BY without aggregate functions is pushed down");
+                assert_eq!(plan.group_by.len(), 2);
+                assert_eq!(plan.select, plan.group_by);
+                assert_eq!(
+                    plan.kinds
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>(),
+                    ["x", "s"]
+                );
+                assert!(plan.group_by[0].contains("\"x\""), "{:?}", plan.group_by);
+            }
+        }
+
+        /// Nothing to group by and nothing to compute is not an aggregate.
+        #[test]
+        fn no_keys_and_no_aggregates_is_not_planned() {
+            let (table, schema) = fixture();
+            let request = AggregatePushdown {
+                group_by: &[],
+                aggregates: &[],
+                filters: &[],
+                output_schema: &[],
+                partial: false,
+            };
+            assert!(plan_aggregate_pushdown(&table, &schema, &request).is_none());
+        }
+
+        /// The usual refusals still hold with keys alone: an output column
+        /// of another type, an output schema that is not exactly the keys,
+        /// and a filter PostgreSQL cannot apply exactly.
+        #[test]
+        fn keys_alone_keep_the_existing_refusals() {
+            let (table, schema) = fixture();
+            let keys = [col(0)];
+            let wider = [ColumnInfo {
+                name: "x".into(),
+                data_type: DataType::Int64,
+                nullable: true,
+            }];
+            let request = |output_schema, filters| AggregatePushdown {
+                group_by: &keys,
+                aggregates: &[],
+                filters,
+                output_schema,
+                partial: true,
+            };
+            assert!(
+                plan_aggregate_pushdown(&table, &schema, &request(&schema[..1], &[])).is_some()
+            );
+            assert!(plan_aggregate_pushdown(&table, &schema, &request(&wider, &[])).is_none());
+            assert!(plan_aggregate_pushdown(&table, &schema, &request(&schema, &[])).is_none());
+            let inexact = [bin(
+                col(1),
+                BinaryOp::Eq,
+                lit(ScalarValue::Utf8("label-1".into())),
+            )];
+            assert!(
+                plan_aggregate_pushdown(&table, &schema, &request(&schema[..1], &inexact))
+                    .is_none()
+            );
+        }
+
+        /// Live: `GROUP BY grp` over `arneb_test.keyed`. Each statement
+        /// returns its groups once, and together they are PostgreSQL's
+        /// DISTINCT, with a filter applied before grouping.
+        #[tokio::test]
+        async fn keys_alone_return_each_group_once_per_statement() {
+            let Ok(url) = std::env::var("ARNEB_TEST_POSTGRES_URL") else {
+                return;
+            };
+            let mut config = PostgresConfig::new(&url);
+            config.split_min_rows = 50_000;
+            config.max_splits = 4;
+            let cat = PostgresCatalog::connect("pg", config).await.unwrap();
+            let table = cat
+                .schema("arneb_test")
+                .await
+                .unwrap()
+                .table("keyed")
+                .await
+                .unwrap();
+            let ds = cat
+                .connector_factory()
+                .create_data_source(
+                    &TableReference {
+                        catalog: Some("pg".into()),
+                        schema: Some("arneb_test".into()),
+                        table: "keyed".into(),
+                    },
+                    &table.schema(),
+                    &table.properties(),
+                )
+                .await
+                .unwrap();
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let keys = [col(1)];
+            let output_schema = [ColumnInfo {
+                name: "grp".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+            }];
+            let below_three = [bin(col(1), BinaryOp::Lt, lit(ScalarValue::Int32(3)))];
+            let cases: [(&[PlanExpr], &str); 2] = [
+                (&[], "SELECT DISTINCT grp FROM arneb_test.keyed ORDER BY 1"),
+                (
+                    &below_three,
+                    "SELECT DISTINCT grp FROM arneb_test.keyed WHERE grp < 3 ORDER BY 1",
+                ),
+            ];
+            for (filters, sql) in cases {
+                let expected: Vec<i32> = client
+                    .query(sql, &[])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                assert!(!expected.is_empty());
+                for (partial, partitions) in [(false, 1), (true, 4)] {
+                    let aggregate = ds
+                        .pushdown_aggregate(&AggregatePushdown {
+                            group_by: &keys,
+                            aggregates: &[],
+                            filters,
+                            output_schema: &output_schema,
+                            partial,
+                        })
+                        .expect("a GROUP BY without aggregate functions is pushed down");
+                    assert_eq!(aggregate.partition_count(), partitions);
+                    let mut all = std::collections::BTreeSet::new();
+                    for partition in 0..partitions {
+                        let stream = aggregate
+                            .scan(&ScanContext::default(), partition)
+                            .await
+                            .unwrap();
+                        let mut seen = Vec::new();
+                        for batch in collect_stream(stream).await.unwrap() {
+                            seen.extend(
+                                batch
+                                    .column(0)
+                                    .as_primitive::<arrow::datatypes::Int32Type>()
+                                    .values()
+                                    .iter()
+                                    .copied(),
+                            );
+                        }
+                        let distinct: std::collections::BTreeSet<i32> =
+                            seen.iter().copied().collect();
+                        assert_eq!(distinct.len(), seen.len(), "a statement repeated a group");
+                        assert!(seen.len() <= expected.len());
+                        all.extend(distinct);
+                    }
+                    assert_eq!(all.into_iter().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
     }
 }

@@ -190,7 +190,9 @@ partial results. Distributed `smallint` and `integer` averages use the existing
 The supported forms include column-only grouping, `COUNT(*)`, `COUNT(column)`,
 `SUM` on `smallint`, `integer` and `numeric(p,s)` with `p < 38`, and
 `MIN` / `MAX` on compatible ordered types. Standalone `AVG` supports
-`smallint` and `integer`. Text grouping
+`smallint` and `integer`. A `GROUP BY` with no aggregate function, and a
+`SELECT DISTINCT` over plain columns, is pushed down as a `GROUP BY` over those
+columns. Text grouping
 and extrema use PostgreSQL's `C` collation. All pre-aggregate predicates must
 translate exactly. Text predicates, computed aggregate arguments, distinct
 aggregates, `SUM(bigint)`, and unsupported type combinations keep aggregation

@@ -4941,4 +4941,150 @@ mod tests {
         assert_eq!(arr.value(1), 20);
         assert_eq!(arr.value(2), 30);
     }
+
+    /// #328: a remote source may answer a GROUP BY that has no aggregate
+    /// functions with one statement per split. A group that lives in
+    /// several splits then arrives several times, and the partial step
+    /// still returns it once.
+    mod remote_group_by_without_aggregates {
+        use super::*;
+        use crate::datasource::AggregatePushdown;
+
+        fn key_schema() -> Vec<ColumnInfo> {
+            vec![ColumnInfo {
+                name: "k".to_string(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }]
+        }
+
+        /// One partition per split, each holding the keys that split returns.
+        #[derive(Debug)]
+        struct Splits(Vec<InMemoryDataSource>);
+
+        #[async_trait::async_trait]
+        impl DataSource for Splits {
+            fn schema(&self) -> Vec<ColumnInfo> {
+                key_schema()
+            }
+
+            fn partition_count(&self) -> usize {
+                self.0.len()
+            }
+
+            async fn scan(
+                &self,
+                ctx: &ScanContext,
+                partition: usize,
+            ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError>
+            {
+                self.0[partition].scan(ctx, 0).await
+            }
+        }
+
+        /// A table that refuses to be scanned and answers a keys-only
+        /// partial aggregate with `splits`.
+        #[derive(Debug)]
+        struct Remote {
+            splits: Vec<Vec<i32>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DataSource for Remote {
+            fn schema(&self) -> Vec<ColumnInfo> {
+                key_schema()
+            }
+
+            fn pushdown_aggregate(
+                &self,
+                request: &AggregatePushdown<'_>,
+            ) -> Option<Arc<dyn DataSource>> {
+                assert!(request.aggregates.is_empty());
+                assert!(request.partial);
+                assert_eq!(request.group_by.len(), 1);
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "k",
+                    ArrowDataType::Int32,
+                    false,
+                )]));
+                Some(Arc::new(Splits(
+                    self.splits
+                        .iter()
+                        .map(|keys| {
+                            let batch = RecordBatch::try_new(
+                                schema.clone(),
+                                vec![Arc::new(Int32Array::from(keys.clone()))],
+                            )
+                            .unwrap();
+                            InMemoryDataSource::new(key_schema(), vec![batch])
+                        })
+                        .collect(),
+                )))
+            }
+
+            async fn scan(
+                &self,
+                _ctx: &ScanContext,
+                _partition: usize,
+            ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError>
+            {
+                Err(ExecutionError::InvalidOperation(
+                    "the table must not be scanned".to_string(),
+                ))
+            }
+        }
+
+        async fn partial_group_by_keys(splits: Vec<Vec<i32>>) -> Vec<i32> {
+            let mut ctx = ExecutionContext::new();
+            ctx.register_data_source("t", Arc::new(Remote { splits }));
+            let plan = LogicalPlan::PartialAggregate {
+                input: Box::new(LogicalPlan::TableScan {
+                    table: TableReference::table("t"),
+                    schema: key_schema(),
+                    alias: None,
+                    properties: Default::default(),
+                    dynamic_filters_consumed: Vec::new(),
+                }),
+                group_by: vec![PlanExpr::Column {
+                    index: 0,
+                    name: "k".to_string(),
+                    span: None,
+                }],
+                aggr_exprs: Vec::new(),
+                schema: key_schema(),
+            };
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            let mut keys = Vec::new();
+            for partition in 0..exec.output_partitioning().partition_count() {
+                let stream = exec.execute(partition).await.unwrap();
+                for batch in collect_stream(stream).await.unwrap() {
+                    let k = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap();
+                    keys.extend(k.values().iter().copied());
+                }
+            }
+            keys.sort_unstable();
+            keys
+        }
+
+        #[tokio::test]
+        async fn a_group_in_several_splits_comes_back_once() {
+            let keys = partial_group_by_keys(vec![vec![1, 2, 3], vec![2, 3, 4], vec![4, 5]]).await;
+            assert_eq!(keys, [1, 2, 3, 4, 5]);
+        }
+
+        #[tokio::test]
+        async fn a_single_split_is_returned_as_it_is() {
+            assert_eq!(partial_group_by_keys(vec![vec![7, 8]]).await, [7, 8]);
+        }
+
+        #[tokio::test]
+        async fn splits_without_rows_return_no_groups() {
+            let keys = partial_group_by_keys(vec![vec![], vec![], vec![]]).await;
+            assert!(keys.is_empty(), "{keys:?}");
+        }
+    }
 }

@@ -248,6 +248,10 @@ fn same_order_values(order_vals: &[ArrayRef], row_a: usize, row_b: usize) -> boo
 
 #[async_trait]
 impl ExecutionPlan for WindowExec {
+    fn can_reexecute(&self) -> bool {
+        self.child.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         let mut schema = self.child.schema();
         for f in &self.functions {

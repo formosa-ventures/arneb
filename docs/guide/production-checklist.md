@@ -229,7 +229,7 @@ before relying on the cluster.
   - A spilling aggregate's 64 spill writers hold about 37 MB of buffers outside the pool (#317). That is small next to a multi-GiB pool, but it adds up when many queries spill at once.
 - **A small memory pool can fail a query with an exchange error (#325).** With a 64 MiB pool on a local SF1 cluster, TPC-H q21 fails with `partition 0 already consumed` instead of spilling or failing with `53200`. Pools sized for production are far larger, but treat this error as a sign that the pool is too small.
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`.
-- **PostgreSQL aggregate pushdown has no switch.** A supported aggregate over one PostgreSQL table runs in PostgreSQL, with its `work_mem` and CPU (see [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown)). A `GROUP BY` on a high-cardinality column moves the whole aggregation into that database, and no catalog option turns this off. Before attaching a production database, check that it can take those queries, or point the catalog at a replica.
+- **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
 - **Large-scale validation.** TPC-H is cell-identical to Trino at SF10 and SF30, but the memory validation at SF30 is still open, and q18 at SF30 can still run out of memory.
 - **Results are materialized for Trino clients.** A Trino-protocol query's result is collected in full before the first page is served, so very large results cost coordinator memory.
 

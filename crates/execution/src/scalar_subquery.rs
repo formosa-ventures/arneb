@@ -37,6 +37,10 @@ impl fmt::Display for ScalarSubqueryExec {
 
 #[async_trait]
 impl ExecutionPlan for ScalarSubqueryExec {
+    fn can_reexecute(&self) -> bool {
+        self.child.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         let child_schema = self.child.schema();
         if child_schema.is_empty() {

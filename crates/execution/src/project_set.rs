@@ -44,6 +44,10 @@ impl ProjectSetExec {
 
 #[async_trait]
 impl ExecutionPlan for ProjectSetExec {
+    fn can_reexecute(&self) -> bool {
+        self.input.can_reexecute()
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.output_schema.clone()
     }

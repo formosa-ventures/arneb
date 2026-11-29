@@ -7233,6 +7233,50 @@ mod tests {
             assert!(got == expected, "rows differ from the unbounded run");
         }
 
+        /// A percentile keeps every value of a group: resident groups that
+        /// get five more rows after the spill starts take their median over
+        /// all six, as the unbounded run does.
+        #[tokio::test]
+        async fn percentile_of_a_resident_group_sees_its_later_rows() {
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let median = |batches, pool| {
+                let mut agg = max_string_by_key(batches, pool);
+                agg.aggr_exprs = vec![PlanExpr::Function {
+                    order_by: Some(Box::new(vec![arneb_planner::SortExpr {
+                        expr: PlanExpr::Column {
+                            index: 1,
+                            name: "s".to_string(),
+                            span: None,
+                        },
+                        asc: true,
+                        nulls_first: false,
+                    }])),
+                    name: "PERCENTILE_DISC".to_string(),
+                    args: vec![PlanExpr::Literal {
+                        value: ScalarValue::Float64(0.5),
+                        span: None,
+                    }],
+                    distinct: false,
+                    span: None,
+                }];
+                agg
+            };
+            let mut batches = resident_then_spill();
+            for j in 0..5 {
+                batches.push((
+                    (0..RESIDENT).rev().collect(),
+                    (0..RESIDENT).rev().map(|k| format!("r{j}k{k}")).collect(),
+                ));
+            }
+            let expected = rows(&median(batches.clone(), unbounded())).await.unwrap();
+            assert_eq!(expected.len(), 200_000);
+            assert_eq!(expected[7].1, vec!["r1k7".to_string()]);
+            assert_eq!(expected[1000].1, vec!["b".to_string()]);
+            let got = rows(&median(batches, tight())).await.unwrap();
+            assert!(got == expected, "rows differ from the unbounded run");
+        }
+
         /// Spill files of this process now in the temp directory.
         fn spill_files_on_disk() -> usize {
             let marker = format!("-{}-", std::process::id());

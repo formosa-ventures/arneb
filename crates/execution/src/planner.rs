@@ -1775,6 +1775,9 @@ impl ExecutionContext {
             output_schema: schema,
             partial,
         })?;
+        if !partial && source.partition_count() != 1 {
+            return None;
+        }
         let scan: Arc<dyn ExecutionPlan> = Arc::new(RemoteAggregateExec {
             scan: self.build_scan_exec(source, key, ScanContext::default(), Vec::new()),
             partial,
@@ -3059,8 +3062,8 @@ fn is_scan_like(plan: &Arc<dyn ExecutionPlan>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datasource::InMemoryDataSource;
-    use arneb_common::stream::collect_stream;
+    use crate::datasource::{column_info_to_arrow_schema, InMemoryDataSource};
+    use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
     use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
     use arneb_planner::{JoinCondition, PlanExpr, WindowFunctionDef};
     use arneb_sql_parser::ast;
@@ -4014,6 +4017,294 @@ mod tests {
             panic!("{seen:?}");
         };
         assert!(matches!(left.as_ref(), PlanExpr::Column { index: 2, .. }));
+    }
+
+    #[tokio::test]
+    async fn complete_aggregate_pushdown_requires_exactly_one_partition() {
+        struct Options {
+            partition_count: usize,
+            expected_pushdown: bool,
+            expected_average: f64,
+        }
+
+        let cases = [
+            Options {
+                partition_count: 0,
+                expected_pushdown: false,
+                expected_average: 3.0,
+            },
+            Options {
+                partition_count: 1,
+                expected_pushdown: true,
+                expected_average: 42.0,
+            },
+            Options {
+                partition_count: 2,
+                expected_pushdown: false,
+                expected_average: 3.0,
+            },
+        ];
+        let result_schema = vec![ColumnInfo {
+            name: "avg_id".into(),
+            data_type: DataType::Float64,
+            nullable: true,
+        }];
+        let remote_batch = RecordBatch::try_new(
+            column_info_to_arrow_schema(&result_schema),
+            vec![Arc::new(Float64Array::from(vec![42.0]))],
+        )
+        .unwrap();
+
+        for Options {
+            partition_count,
+            expected_pushdown,
+            expected_average,
+        } in cases
+        {
+            let (mut ctx, schema) = test_context();
+            let source = Arc::new(AggregateRecordingSource {
+                rows: ctx.data_sources["users"].clone(),
+                aggregate_partitions: vec![remote_batch.clone(); partition_count],
+                requests: Default::default(),
+            });
+            ctx.register_data_source("users", source.clone());
+            let plan = LogicalPlan::Aggregate {
+                input: Box::new(LogicalPlan::TableScan {
+                    table: TableReference::table("users"),
+                    schema,
+                    alias: None,
+                    properties: Default::default(),
+                    dynamic_filters_consumed: vec![],
+                }),
+                group_by: vec![],
+                aggr_exprs: vec![PlanExpr::Function {
+                    order_by: None,
+                    name: "AVG".into(),
+                    args: vec![PlanExpr::Column {
+                        index: 0,
+                        name: "id".into(),
+                        span: None,
+                    }],
+                    distinct: false,
+                    span: None,
+                }],
+                schema: result_schema.clone(),
+            };
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            assert_eq!(
+                exec.display_name() == "RemoteAggregateExec",
+                expected_pushdown,
+                "{partition_count} partitions"
+            );
+            let batches = collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let averages = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            assert_eq!(
+                averages.iter().collect::<Vec<_>>(),
+                vec![Some(expected_average)],
+                "{partition_count} partitions"
+            );
+            assert_eq!(
+                *source.requests.lock().unwrap(),
+                vec![RecordedAggregateRequest {
+                    partial: false,
+                    group_by_columns: vec![],
+                    aggregate_columns: vec![vec![0]],
+                    filter_columns: vec![],
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_aggregate_pushdown_remaps_columns_and_merges_partitions() {
+        let (mut ctx, schema) = test_context();
+        let result_schema = vec![
+            schema[1].clone(),
+            ColumnInfo {
+                name: "count_value".into(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ];
+        let aggregate_partitions = [2, 3, 5]
+            .into_iter()
+            .map(|count| {
+                RecordBatch::try_new(
+                    column_info_to_arrow_schema(&result_schema),
+                    vec![
+                        Arc::new(StringArray::from(vec!["shared"])),
+                        Arc::new(Int64Array::from(vec![count])),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let source = Arc::new(AggregateRecordingSource {
+            rows: ctx.data_sources["users"].clone(),
+            aggregate_partitions,
+            requests: Default::default(),
+        });
+        ctx.register_data_source("users", source.clone());
+        let column = |index, name: &str| PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        };
+        let gt = |left, value| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op: ast::BinaryOp::Gt,
+            right: Box::new(PlanExpr::Literal { value, span: None }),
+            span: None,
+        };
+        let plan = LogicalPlan::PartialAggregate {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::Projection {
+                    input: Box::new(LogicalPlan::Filter {
+                        input: Box::new(LogicalPlan::TableScan {
+                            table: TableReference::table("users"),
+                            schema: schema.clone(),
+                            alias: None,
+                            properties: Default::default(),
+                            dynamic_filters_consumed: vec![],
+                        }),
+                        predicate: gt(column(0, "id"), ScalarValue::Int32(1)),
+                    }),
+                    exprs: vec![column(2, "value"), column(0, "id"), column(1, "name")],
+                    schema: vec![schema[2].clone(), schema[0].clone(), schema[1].clone()],
+                }),
+                predicate: gt(column(0, "value"), ScalarValue::Int64(200)),
+            }),
+            group_by: vec![column(2, "name")],
+            aggr_exprs: vec![PlanExpr::Function {
+                order_by: None,
+                name: "COUNT".into(),
+                args: vec![column(0, "value")],
+                distinct: false,
+                span: None,
+            }],
+            schema: result_schema,
+        };
+        let exec = ctx.create_physical_plan(&plan).unwrap();
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            vec![RecordedAggregateRequest {
+                partial: true,
+                group_by_columns: vec![vec![1]],
+                aggregate_columns: vec![vec![2]],
+                filter_columns: vec![vec![0], vec![2]],
+            }]
+        );
+        assert_eq!(exec.output_partitioning().partition_count(), 1);
+        let batches = collect_stream(exec.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let groups = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let counts = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(groups.value(0), "shared");
+        assert_eq!(counts.values().as_ref(), &[10]);
+    }
+
+    #[derive(Debug)]
+    struct AggregateRecordingSource {
+        rows: Arc<dyn DataSource>,
+        aggregate_partitions: Vec<RecordBatch>,
+        requests: std::sync::Mutex<Vec<RecordedAggregateRequest>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedAggregateRequest {
+        partial: bool,
+        group_by_columns: Vec<Vec<usize>>,
+        aggregate_columns: Vec<Vec<usize>>,
+        filter_columns: Vec<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for AggregateRecordingSource {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.rows.schema()
+        }
+
+        fn pushdown_aggregate(
+            &self,
+            request: &AggregatePushdown<'_>,
+        ) -> Option<Arc<dyn DataSource>> {
+            let column_indices = |exprs: &[PlanExpr]| -> Vec<Vec<usize>> {
+                exprs
+                    .iter()
+                    .map(|expr| {
+                        let mut indices = std::collections::BTreeSet::new();
+                        collect_column_indices_into(expr, &mut indices);
+                        indices.into_iter().collect()
+                    })
+                    .collect()
+            };
+            let mut filter_columns = column_indices(request.filters);
+            filter_columns.sort_unstable();
+            self.requests
+                .lock()
+                .unwrap()
+                .push(RecordedAggregateRequest {
+                    partial: request.partial,
+                    group_by_columns: column_indices(request.group_by),
+                    aggregate_columns: column_indices(request.aggregates),
+                    filter_columns,
+                });
+            Some(Arc::new(AggregateResultSource {
+                schema: request.output_schema.to_vec(),
+                partitions: self.aggregate_partitions.clone(),
+            }))
+        }
+
+        async fn scan(
+            &self,
+            ctx: &ScanContext,
+            partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            self.rows.scan(ctx, partition).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct AggregateResultSource {
+        schema: Vec<ColumnInfo>,
+        partitions: Vec<RecordBatch>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for AggregateResultSource {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.schema.clone()
+        }
+
+        fn partition_count(&self) -> usize {
+            self.partitions.len()
+        }
+
+        async fn scan(
+            &self,
+            _ctx: &ScanContext,
+            partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            let batch = self.partitions[partition].clone();
+            Ok(stream_from_batches(batch.schema(), vec![batch]))
+        }
     }
 
     #[tokio::test]

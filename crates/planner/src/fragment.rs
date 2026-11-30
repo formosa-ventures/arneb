@@ -467,6 +467,65 @@ fn set_partial_agg_over_join_for_test(enabled: bool) -> PartialAggOverJoinOverri
     PartialAggOverJoinOverride { _guard: guard }
 }
 
+#[cfg(test)]
+static ROLLUP_PARTIAL_AGG_TEST_OVERRIDE: OnceLock<std::sync::Mutex<Option<bool>>> = OnceLock::new();
+#[cfg(test)]
+static ROLLUP_PARTIAL_AGG_TEST_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+#[cfg(test)]
+struct RollupPartialAggOverride {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for RollupPartialAggOverride {
+    fn drop(&mut self) {
+        *ROLLUP_PARTIAL_AGG_TEST_OVERRIDE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .expect("ROLLUP_PARTIAL_AGG_TEST_OVERRIDE mutex poisoned") = None;
+    }
+}
+
+#[cfg(test)]
+fn set_rollup_partial_agg_for_test(enabled: bool) -> RollupPartialAggOverride {
+    let guard = ROLLUP_PARTIAL_AGG_TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *ROLLUP_PARTIAL_AGG_TEST_OVERRIDE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .expect("ROLLUP_PARTIAL_AGG_TEST_OVERRIDE mutex poisoned") = Some(enabled);
+    RollupPartialAggOverride { _guard: guard }
+}
+
+/// `ARNEB_ROLLUP_PARTIAL_AGG` (default on; `=0` keeps every rollup level
+/// over the raw rows in one task).
+fn rollup_partial_agg_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_value) = *ROLLUP_PARTIAL_AGG_TEST_OVERRIDE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .expect("ROLLUP_PARTIAL_AGG_TEST_OVERRIDE mutex poisoned")
+    {
+        return override_value;
+    }
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("ARNEB_ROLLUP_PARTIAL_AGG")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        tracing::info!(
+            target: "arneb::config",
+            rollup_partial_agg = enabled,
+            "ARNEB_ROLLUP_PARTIAL_AGG effective value (default on; =0 to run every rollup level over the raw rows in one task)"
+        );
+        enabled
+    })
+}
+
 fn partial_agg_over_join_enabled() -> bool {
     #[cfg(test)]
     if let Some(override_value) = PARTIAL_AGG_OVER_JOIN_TEST_OVERRIDE
@@ -3338,17 +3397,36 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
                 aggr_exprs,
                 schema,
             } => {
-                let (input_plan, input_frags) = self.split(*input);
-                let rollup = LogicalPlan::RollupAggregate {
-                    input: Box::new(input_plan),
-                    group_by,
-                    aggr_exprs,
-                    schema: schema.clone(),
+                let pre_aggregated = rollup_partial_agg_enabled()
+                    && (aggr_exprs.is_empty() || is_decomposable_for_split(&aggr_exprs));
+                let (root, schema, input_frags) = if pre_aggregated {
+                    // Aggregate once at the finest level (all keys). That
+                    // Aggregate gets the usual partial/final split, so the
+                    // workers reduce the rows before the exchange. Every
+                    // rollup level is then computed from those groups
+                    // instead of from the raw rows (#232).
+                    let (inner, rollup) =
+                        pre_aggregate_rollup(*input, group_by, aggr_exprs, schema);
+                    let previous = std::mem::replace(&mut self.join_child, false);
+                    let (inner_plan, input_frags) = self.split(inner);
+                    self.join_child = previous;
+                    let root = rollup(inner_plan);
+                    let schema = root.schema();
+                    (root, schema, input_frags)
+                } else {
+                    let (input_plan, input_frags) = self.split(*input);
+                    let root = LogicalPlan::RollupAggregate {
+                        input: Box::new(input_plan),
+                        group_by,
+                        aggr_exprs,
+                        schema: schema.clone(),
+                    };
+                    (root, schema, input_frags)
                 };
                 let fragment = PlanFragment {
                     id: self.next_id(),
                     fragment_type: FragmentType::Fixed,
-                    root: rollup,
+                    root,
                     output_partitioning: PartitioningScheme::Single,
                     source_fragments: input_frags,
                 };
@@ -3561,7 +3639,17 @@ fn rewrite_avg_for_split(plan: LogicalPlan) -> LogicalPlan {
             group_by,
             aggr_exprs,
             schema,
-        } => rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema),
+        } => rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema, false),
+        // A rollup that will be pre-aggregated takes the same rewrite, so an
+        // AVG does not keep it on the raw-row path.
+        LogicalPlan::RollupAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } if rollup_partial_agg_enabled() => {
+            rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema, true)
+        }
         other => other,
     }
 }
@@ -3768,8 +3856,10 @@ fn rewrite_avg_aggregate(
     group_by: Vec<PlanExpr>,
     aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
+    rollup: bool,
 ) -> LogicalPlan {
     let n_group = group_by.len();
+    let n_aggr = aggr_exprs.len();
 
     // Gate: at least one rewritable AVG, every AVG output typed Float64,
     // and every non-AVG aggregate already decomposable — otherwise the
@@ -3781,19 +3871,19 @@ fn rewrite_avg_aggregate(
                 // AVG(decimal) is typed DECIMAL; only a DOUBLE AVG matches
                 // the projection's Float64 division.
                 if schema.get(n_group + j).map(|c| &c.data_type) != Some(&DataType::Float64) {
-                    return rebuild_aggregate(input, group_by, aggr_exprs, schema);
+                    return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
                 }
                 has_rewritable_avg = true;
             }
             None => {
                 if !is_decomposable_for_split(std::slice::from_ref(agg)) {
-                    return rebuild_aggregate(input, group_by, aggr_exprs, schema);
+                    return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
                 }
             }
         }
     }
     if !has_rewritable_avg {
-        return rebuild_aggregate(input, group_by, aggr_exprs, schema);
+        return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
     }
 
     // Build the inner aggregate (SUM/COUNT only) and the projection that
@@ -3855,7 +3945,9 @@ fn rewrite_avg_aggregate(
                 inner_agg_cols.push(ColumnInfo {
                     name: format!("__avg_count_{j}"),
                     data_type: DataType::Int64,
-                    nullable: false,
+                    // A pre-aggregated rollup sums the counts, which is
+                    // NULL over no rows (see `pre_aggregate_rollup`).
+                    nullable: rollup,
                 });
                 // AVG = SUM / COUNT. Both casts to Float64 are required —
                 // `arithmetic_op` rejects mismatched operand types.
@@ -3893,13 +3985,19 @@ fn rewrite_avg_aggregate(
     // upstream indices/names/types are preserved exactly.
     let mut inner_schema: Vec<ColumnInfo> = schema[..n_group].to_vec();
     inner_schema.extend(inner_agg_cols);
+    // A rollup also outputs one GROUPING column per key after the
+    // aggregates; pass them through at their shifted positions.
+    for column in &schema[n_group + n_aggr..] {
+        proj_exprs.push(PlanExpr::Column {
+            index: inner_schema.len(),
+            name: column.name.clone(),
+            span: None,
+        });
+        inner_schema.push(column.clone());
+    }
 
-    let inner_aggregate = LogicalPlan::Aggregate {
-        input: Box::new(input),
-        group_by,
-        aggr_exprs: inner_aggr_exprs,
-        schema: inner_schema,
-    };
+    let inner_aggregate =
+        rebuild_aggregate(input, group_by, inner_aggr_exprs, inner_schema, rollup);
 
     LogicalPlan::Projection {
         input: Box::new(inner_aggregate),
@@ -3914,12 +4012,23 @@ fn rebuild_aggregate(
     group_by: Vec<PlanExpr>,
     aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
+    rollup: bool,
 ) -> LogicalPlan {
-    LogicalPlan::Aggregate {
-        input: Box::new(input),
-        group_by,
-        aggr_exprs,
-        schema,
+    let input = Box::new(input);
+    if rollup {
+        LogicalPlan::RollupAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        }
+    } else {
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        }
     }
 }
 
@@ -4177,6 +4286,108 @@ fn replace_first_exchange(
             )
         }
         other => (other, Some(replacement)),
+    }
+}
+
+/// Splits a ROLLUP whose aggregates are all decomposable into an Aggregate
+/// at the finest level (all keys) and a function that builds the rollup
+/// over that Aggregate's output. The rollup's keys become the inner output's
+/// key columns and each aggregate merges the inner values: `COUNT` becomes
+/// `SUM` of the counts, the others apply the same function again.
+///
+/// `SUM` over no rows is NULL where `COUNT` is 0, so on an empty input the
+/// grand-total row's counts are mapped back to 0 by a projection on top.
+fn pre_aggregate_rollup(
+    input: LogicalPlan,
+    group_by: Vec<PlanExpr>,
+    aggr_exprs: Vec<PlanExpr>,
+    schema: Vec<ColumnInfo>,
+) -> (LogicalPlan, impl FnOnce(LogicalPlan) -> LogicalPlan) {
+    let n_keys = group_by.len();
+    let inner_schema = schema[..n_keys + aggr_exprs.len()].to_vec();
+    let rollup_group_by: Vec<PlanExpr> = inner_schema[..n_keys]
+        .iter()
+        .enumerate()
+        .map(|(index, column)| PlanExpr::Column {
+            index,
+            name: column.name.clone(),
+            span: None,
+        })
+        .collect();
+    let rollup_aggr_exprs: Vec<PlanExpr> = aggr_exprs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| build_final_aggr_expr(a, n_keys + i, &inner_schema))
+        .collect();
+    let count_positions: Vec<usize> = aggr_exprs
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            matches!(a, PlanExpr::Function { name, .. } if name.eq_ignore_ascii_case("COUNT"))
+        })
+        .map(|(i, _)| n_keys + i)
+        .collect();
+    let inner = LogicalPlan::Aggregate {
+        input: Box::new(input),
+        group_by,
+        aggr_exprs,
+        schema: inner_schema,
+    };
+    let build = move |inner_plan: LogicalPlan| {
+        // The summed counts are NULL until the projection below maps them.
+        let mut rollup_schema = schema.clone();
+        for &index in &count_positions {
+            rollup_schema[index].nullable = true;
+        }
+        let rollup = LogicalPlan::RollupAggregate {
+            input: Box::new(inner_plan),
+            group_by: rollup_group_by,
+            aggr_exprs: rollup_aggr_exprs,
+            schema: rollup_schema,
+        };
+        if count_positions.is_empty() {
+            return rollup;
+        }
+        let exprs = schema
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let value = PlanExpr::Column {
+                    index,
+                    name: column.name.clone(),
+                    span: None,
+                };
+                if count_positions.contains(&index) {
+                    zero_if_null(value)
+                } else {
+                    value
+                }
+            })
+            .collect();
+        LogicalPlan::Projection {
+            input: Box::new(rollup),
+            exprs,
+            schema,
+        }
+    };
+    (inner, build)
+}
+
+fn zero_if_null(expr: PlanExpr) -> PlanExpr {
+    PlanExpr::CaseExpr {
+        operand: None,
+        when_clauses: vec![(
+            PlanExpr::IsNull {
+                expr: Box::new(expr.clone()),
+                span: None,
+            },
+            PlanExpr::Literal {
+                value: arneb_common::types::ScalarValue::Int64(0),
+                span: None,
+            },
+        )],
+        else_result: Some(Box::new(expr)),
+        span: None,
     }
 }
 
@@ -5439,6 +5650,145 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// `ROLLUP(a, b)` over `t(a, b, v)` with the given aggregates, each
+    /// typed BIGINT.
+    fn rollup_plan(aggr_exprs: Vec<PlanExpr>) -> LogicalPlan {
+        let column_info = |name: &str, data_type: DataType| ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+        };
+        let mut schema = vec![
+            column_info("a", DataType::Int32),
+            column_info("b", DataType::Int32),
+        ];
+        schema.extend(
+            (0..aggr_exprs.len()).map(|i| column_info(&format!("agg{i}"), DataType::Int64)),
+        );
+        schema.push(column_info("grouping_a", DataType::Int64));
+        schema.push(column_info("grouping_b", DataType::Int64));
+        LogicalPlan::RollupAggregate {
+            input: Box::new(scan_with_columns("t", &["a", "b", "v"])),
+            group_by: vec![column(0, "a"), column(1, "b")],
+            aggr_exprs,
+            schema,
+        }
+    }
+
+    fn aggregate_call(name: &str, distinct: bool) -> PlanExpr {
+        PlanExpr::Function {
+            order_by: None,
+            name: name.into(),
+            args: vec![column(2, "v")],
+            distinct,
+            span: None,
+        }
+    }
+
+    /// The fragment that runs the rollup: the only child of the root.
+    fn rollup_fragment(result: &PlanFragment) -> &PlanFragment {
+        assert_eq!(result.source_fragments.len(), 1, "{result}");
+        let fragment = &result.source_fragments[0];
+        assert_eq!(fragment.fragment_type, FragmentType::Fixed);
+        assert_eq!(fragment.output_partitioning, PartitioningScheme::Single);
+        fragment
+    }
+
+    fn function_names(exprs: &[PlanExpr]) -> Vec<String> {
+        exprs
+            .iter()
+            .map(|e| match e {
+                PlanExpr::Function { name, .. } => name.clone(),
+                other => panic!("expected a function, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decomposable_rollup_is_pre_aggregated_on_the_scan_fragment() {
+        let _gate = set_rollup_partial_agg_for_test(true);
+        let _pfa = set_parallel_final_agg_for_test(true);
+        let plan = rollup_plan(vec![
+            aggregate_call("SUM", false),
+            aggregate_call("COUNT", false),
+            aggregate_call("MAX", false),
+        ]);
+        let result = PlanFragmenter::new().with_worker_count(4).fragment(plan);
+        let fragment = rollup_fragment(&result);
+
+        // COUNT's grand total over no rows is a SUM of nothing: the
+        // projection maps it back to 0.
+        let LogicalPlan::Projection { input, exprs, .. } = &fragment.root else {
+            panic!("expected a projection over the rollup: {fragment}");
+        };
+        assert!(matches!(exprs[3], PlanExpr::CaseExpr { .. }), "{exprs:?}");
+        assert!(matches!(exprs[2], PlanExpr::Column { index: 2, .. }));
+        let LogicalPlan::RollupAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } = input.as_ref()
+        else {
+            panic!("expected a rollup: {fragment}");
+        };
+        assert_eq!(function_names(aggr_exprs), ["SUM", "SUM", "MAX"]);
+        assert!(matches!(group_by[1], PlanExpr::Column { index: 1, .. }));
+        assert!(schema[3].nullable);
+        assert!(matches!(input.as_ref(), LogicalPlan::ExchangeNode { .. }));
+
+        // The finest-level aggregate is split as usual: a hash-partitioned
+        // final step over a partial step that runs in the scan's fragment.
+        assert_eq!(fragment.source_fragments.len(), 1);
+        let final_fragment = &fragment.source_fragments[0];
+        assert_eq!(final_fragment.fragment_type, FragmentType::HashPartitioned);
+        let LogicalPlan::FinalAggregate { aggr_exprs, .. } = &final_fragment.root else {
+            panic!("expected the final aggregate: {final_fragment}");
+        };
+        assert_eq!(function_names(aggr_exprs), ["SUM", "SUM", "MAX"]);
+        assert_eq!(final_fragment.source_fragments.len(), 1);
+        let scan_fragment = &final_fragment.source_fragments[0];
+        let LogicalPlan::PartialAggregate {
+            aggr_exprs, input, ..
+        } = &scan_fragment.root
+        else {
+            panic!("expected the partial aggregate on the scan: {scan_fragment}");
+        };
+        assert_eq!(function_names(aggr_exprs), ["SUM", "COUNT", "MAX"]);
+        assert!(matches!(input.as_ref(), LogicalPlan::TableScan { .. }));
+    }
+
+    #[test]
+    fn rollup_with_a_distinct_aggregate_runs_over_the_raw_rows() {
+        let _gate = set_rollup_partial_agg_for_test(true);
+        let plan = rollup_plan(vec![
+            aggregate_call("SUM", false),
+            aggregate_call("COUNT", true),
+        ]);
+        let result = PlanFragmenter::new().with_worker_count(4).fragment(plan);
+        let fragment = rollup_fragment(&result);
+        let LogicalPlan::RollupAggregate { input, .. } = &fragment.root else {
+            panic!("expected a bare rollup: {fragment}");
+        };
+        assert!(matches!(input.as_ref(), LogicalPlan::ExchangeNode { .. }));
+        assert!(matches!(
+            fragment.source_fragments[0].root,
+            LogicalPlan::TableScan { .. }
+        ));
+    }
+
+    #[test]
+    fn rollup_partial_agg_gate_off_runs_the_rollup_over_the_raw_rows() {
+        let _gate = set_rollup_partial_agg_for_test(false);
+        let plan = rollup_plan(vec![aggregate_call("SUM", false)]);
+        let result = PlanFragmenter::new().with_worker_count(4).fragment(plan);
+        let fragment = rollup_fragment(&result);
+        let LogicalPlan::RollupAggregate { input, .. } = &fragment.root else {
+            panic!("expected a bare rollup: {fragment}");
+        };
+        assert!(matches!(input.as_ref(), LogicalPlan::ExchangeNode { .. }));
     }
 
     #[test]

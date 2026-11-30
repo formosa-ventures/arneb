@@ -2423,5 +2423,81 @@ mod tests {
             let separate = rows(&filter(t(), on_y.clone())) / ROWS * (ROWS / NDV);
             assert_rows(&filter(filter(t(), on_y), eq(x(), n(1))), separate);
         }
+
+        /// Point filters on one column whose literals share no value cannot
+        /// both hold, so the filter returns no rows and is estimated at the
+        /// one-row floor. Keeping the tighter of the two would estimate
+        /// `x = 1 AND x = 2` like `x = 1`.
+        #[test]
+        fn two_different_literals_on_one_column_estimate_one_row() {
+            let both = binary(eq(x(), n(1)), AstBinaryOp::And, eq(x(), n(2)));
+            assert_rows(&filter(t(), both), 1.0);
+            assert_rows(&filter(filter(t(), eq(x(), n(1))), eq(x(), n(2))), 1.0);
+        }
+
+        #[test]
+        fn an_equality_outside_an_in_list_estimates_one_row() {
+            let plan = filter(filter(t(), in_list(x(), &[1, 2])), eq(x(), n(3)));
+            assert_rows(&plan, 1.0);
+            let plan = filter(filter(t(), in_list(x(), &[1, 2])), in_list(x(), &[3, 4]));
+            assert_rows(&plan, 1.0);
+        }
+
+        /// The floor holds above the contradiction too: a join over it is
+        /// never estimated at zero rows.
+        #[test]
+        fn a_projection_over_a_contradiction_keeps_the_floor() {
+            let both = binary(eq(x(), n(1)), AstBinaryOp::And, eq(x(), n(2)));
+            let plan = LogicalPlan::Projection {
+                input: Box::new(filter(t(), both)),
+                exprs: vec![x()],
+                schema: vec![ColumnInfo {
+                    name: "x".into(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                }],
+            };
+            assert_rows(&plan, 1.0);
+        }
+
+        /// The same filter twice is not a contradiction.
+        #[test]
+        fn the_same_equality_twice_keeps_its_estimate() {
+            let plan = filter(filter(t(), eq(x(), n(1))), eq(x(), n(1)));
+            assert_rows(&plan, ROWS / NDV);
+        }
+
+        /// Lists that share a value can both hold.
+        #[test]
+        fn overlapping_in_lists_keep_the_tighter_estimate() {
+            let plan = filter(filter(t(), in_list(x(), &[1, 2])), in_list(x(), &[2, 3, 4]));
+            assert_rows(&plan, 2.0 * ROWS / NDV);
+        }
+
+        /// `1` and `1.0` are the same number written as two literal types,
+        /// so they are not told apart: the tighter estimate stays.
+        #[test]
+        fn literals_of_different_types_are_not_a_contradiction() {
+            let one_float = lit(ScalarValue::Float64(1.0));
+            let plan = filter(filter(t(), eq(x(), n(1))), eq(x(), one_float));
+            assert_rows(&plan, ROWS / NDV);
+        }
+
+        /// A constant expression is not evaluated, so `x = 1` next to
+        /// `x = 1 + 1` keeps the tighter estimate.
+        #[test]
+        fn a_constant_expression_is_not_compared_with_a_literal() {
+            let one_plus_one = binary(n(1), AstBinaryOp::Plus, n(1));
+            let plan = filter(filter(t(), eq(x(), n(1))), eq(x(), one_plus_one));
+            let alone = rows(&filter(t(), eq(x(), n(1))));
+            assert_rows(&plan, alone);
+        }
+
+        /// Different literals on different columns still multiply.
+        #[test]
+        fn different_literals_on_different_columns_still_multiply() {
+            let plan = filter(filter(t(), eq(x(), n(1))), eq(y(), n(2)));
+            assert_rows(&plan, ROWS * (1.0 / NDV) * (1.0 / NDV));
+        }
     }
 }

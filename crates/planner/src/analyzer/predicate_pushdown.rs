@@ -556,10 +556,7 @@ fn try_push_into(
                         can_push = false;
                     }
                     // Below the aggregate, RANDOM would sample rows within a group.
-                    PlanExpr::Function { name, .. }
-                        if name.eq_ignore_ascii_case("random")
-                            || name.eq_ignore_ascii_case("rand") =>
-                    {
+                    PlanExpr::Function { name, .. } if super::is_volatile_function(name) => {
                         can_push = false;
                     }
                     _ => {}

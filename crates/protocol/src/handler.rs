@@ -2475,9 +2475,7 @@ fn scalar_cache_key(plan: &LogicalPlan) -> Option<Vec<u8>> {
                         .get("Function")
                         .and_then(|f| f.get("name"))
                         .and_then(|n| n.as_str())
-                        .is_some_and(|n| {
-                            n.eq_ignore_ascii_case("random") || n.eq_ignore_ascii_case("rand")
-                        })
+                        .is_some_and(arneb_planner::analyzer::is_volatile_function)
                     && fields.values().all(reusable)
             }
             serde_json::Value::Array(items) => items.iter().all(reusable),

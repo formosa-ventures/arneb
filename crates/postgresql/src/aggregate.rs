@@ -25,7 +25,9 @@ pub(crate) fn plan_aggregate_pushdown(
     schema: &[ColumnInfo],
     request: &AggregatePushdown<'_>,
 ) -> Option<AggregateSql> {
-    if request.aggregates.is_empty()
+    // Keys without aggregate functions push down as `SELECT keys ...
+    // GROUP BY keys`, so PostgreSQL de-duplicates. Neither is nothing to do.
+    if (request.group_by.is_empty() && request.aggregates.is_empty())
         || request.output_schema.len() != request.group_by.len() + request.aggregates.len()
     {
         return None;
@@ -146,6 +148,14 @@ fn render_aggregate<'a>(
         ("int2", DataType::Int16) | ("int4", DataType::Int32)
     );
     match (name.as_str(), &output.data_type) {
+        ("BOOL_AND" | "BOOL_OR", DataType::Boolean)
+            if remote_type == "bool" && input.data_type == DataType::Boolean =>
+        {
+            Some((
+                format!("pg_catalog.{}({sql})", name.to_ascii_lowercase()),
+                "bool",
+            ))
+        }
         // SUM(bigint) produces numeric and a split can exceed i64 before
         // it is combined with sums of the other splits.
         ("SUM", DataType::Int64) if narrow_int => Some((format!("pg_catalog.sum({sql})"), "int8")),
@@ -258,6 +268,21 @@ mod tests {
             ),
             ("SUM", "int8", DataType::Int64, DataType::Int64, None),
             (
+                "BOOL_AND",
+                "bool",
+                DataType::Boolean,
+                DataType::Boolean,
+                Some((r#"pg_catalog.bool_and("x")"#, "bool")),
+            ),
+            (
+                "BOOL_OR",
+                "bool",
+                DataType::Boolean,
+                DataType::Boolean,
+                Some((r#"pg_catalog.bool_or("x")"#, "bool")),
+            ),
+            ("BOOL_AND", "int4", DataType::Int32, DataType::Boolean, None),
+            (
                 "AVG",
                 "int4",
                 DataType::Int32,
@@ -305,7 +330,66 @@ mod tests {
             );
             if name == "AVG" || remote_type == "int8" {
                 assert!(render_aggregate(&expr, &table, &schema, &output, true).is_none());
+            } else {
+                assert_eq!(
+                    render_aggregate(&expr, &table, &schema, &output, true),
+                    actual
+                );
             }
+        }
+    }
+
+    #[test]
+    fn group_by_without_aggregates_selects_only_its_keys() {
+        let table = RemoteTable {
+            schema: "public".into(),
+            name: "fixture".into(),
+            columns: vec![
+                RemoteColumn {
+                    name: "k".into(),
+                    remote_type: "int4".into(),
+                },
+                RemoteColumn {
+                    name: "s".into(),
+                    remote_type: "varchar".into(),
+                },
+            ],
+        };
+        let schema = [
+            ColumnInfo {
+                name: "k".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+            },
+            ColumnInfo {
+                name: "s".into(),
+                data_type: DataType::Utf8,
+                nullable: true,
+            },
+        ];
+        let group_by = [col(0), col(1)];
+        let filters = [bin(col(0), BinaryOp::Gt, lit(ScalarValue::Int32(1)))];
+        for partial in [false, true] {
+            let request = AggregatePushdown {
+                group_by: &group_by,
+                aggregates: &[],
+                filters: &filters,
+                output_schema: &schema,
+                partial,
+            };
+            let plan = plan_aggregate_pushdown(&table, &schema, &request).unwrap();
+            let keys = [r#""k""#, r#"("s" COLLATE pg_catalog."C")"#];
+            assert_eq!(plan.group_by, keys);
+            assert_eq!(plan.select, keys);
+            assert_eq!(plan.kinds.len(), 2);
+            assert!(plan.filters.complete);
+
+            let nothing = AggregatePushdown {
+                group_by: &[],
+                output_schema: &[],
+                ..request
+            };
+            assert!(plan_aggregate_pushdown(&table, &schema, &nothing).is_none());
         }
     }
 
@@ -442,6 +526,174 @@ mod tests {
                 batches[0].column(0).as_primitive::<Int64Type>().value(0),
                 expected
             );
+        }
+    }
+
+    /// #328: what a GROUP BY with no aggregate functions must still refuse,
+    /// and what each statement returns.
+    mod group_by_without_aggregates {
+        use super::*;
+
+        fn fixture() -> (RemoteTable, [ColumnInfo; 2]) {
+            let table = RemoteTable {
+                schema: "public".into(),
+                name: "fixture".into(),
+                columns: vec![
+                    RemoteColumn {
+                        name: "x".into(),
+                        remote_type: "int4".into(),
+                    },
+                    RemoteColumn {
+                        name: "s".into(),
+                        remote_type: "varchar".into(),
+                    },
+                ],
+            };
+            let schema = [
+                ColumnInfo {
+                    name: "x".into(),
+                    data_type: DataType::Int32,
+                    nullable: true,
+                },
+                ColumnInfo {
+                    name: "s".into(),
+                    data_type: DataType::Utf8,
+                    nullable: true,
+                },
+            ];
+            (table, schema)
+        }
+
+        /// The keys are the whole select list, for a partial step (one
+        /// statement per split) as well as for a complete aggregate.
+        #[test]
+        fn keys_alone_keep_the_existing_refusals() {
+            let (table, schema) = fixture();
+            let keys = [col(0)];
+            let wider = [ColumnInfo {
+                name: "x".into(),
+                data_type: DataType::Int64,
+                nullable: true,
+            }];
+            let request = |output_schema, filters| AggregatePushdown {
+                group_by: &keys,
+                aggregates: &[],
+                filters,
+                output_schema,
+                partial: true,
+            };
+            assert!(
+                plan_aggregate_pushdown(&table, &schema, &request(&schema[..1], &[])).is_some()
+            );
+            assert!(plan_aggregate_pushdown(&table, &schema, &request(&wider, &[])).is_none());
+            assert!(plan_aggregate_pushdown(&table, &schema, &request(&schema, &[])).is_none());
+            let inexact = [bin(
+                col(1),
+                BinaryOp::Eq,
+                lit(ScalarValue::Utf8("label-1".into())),
+            )];
+            assert!(
+                plan_aggregate_pushdown(&table, &schema, &request(&schema[..1], &inexact))
+                    .is_none()
+            );
+        }
+
+        /// Live: `GROUP BY grp` over `arneb_test.keyed`. Each statement
+        /// returns its groups once, and together they are PostgreSQL's
+        /// DISTINCT, with a filter applied before grouping.
+        #[tokio::test]
+        async fn keys_alone_return_each_group_once_per_statement() {
+            let Ok(url) = std::env::var("ARNEB_TEST_POSTGRES_URL") else {
+                return;
+            };
+            let mut config = PostgresConfig::new(&url);
+            config.split_min_rows = 50_000;
+            config.max_splits = 4;
+            let cat = PostgresCatalog::connect("pg", config).await.unwrap();
+            let table = cat
+                .schema("arneb_test")
+                .await
+                .unwrap()
+                .table("keyed")
+                .await
+                .unwrap();
+            let ds = cat
+                .connector_factory()
+                .create_data_source(
+                    &TableReference {
+                        catalog: Some("pg".into()),
+                        schema: Some("arneb_test".into()),
+                        table: "keyed".into(),
+                    },
+                    &table.schema(),
+                    &table.properties(),
+                )
+                .await
+                .unwrap();
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let keys = [col(1)];
+            let output_schema = [ColumnInfo {
+                name: "grp".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+            }];
+            let below_three = [bin(col(1), BinaryOp::Lt, lit(ScalarValue::Int32(3)))];
+            let cases: [(&[PlanExpr], &str); 2] = [
+                (&[], "SELECT DISTINCT grp FROM arneb_test.keyed ORDER BY 1"),
+                (
+                    &below_three,
+                    "SELECT DISTINCT grp FROM arneb_test.keyed WHERE grp < 3 ORDER BY 1",
+                ),
+            ];
+            for (filters, sql) in cases {
+                let expected: Vec<i32> = client
+                    .query(sql, &[])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                assert!(!expected.is_empty());
+                for (partial, partitions) in [(false, 1), (true, 4)] {
+                    let aggregate = ds
+                        .pushdown_aggregate(&AggregatePushdown {
+                            group_by: &keys,
+                            aggregates: &[],
+                            filters,
+                            output_schema: &output_schema,
+                            partial,
+                        })
+                        .expect("a GROUP BY without aggregate functions is pushed down");
+                    assert_eq!(aggregate.partition_count(), partitions);
+                    let mut all = std::collections::BTreeSet::new();
+                    for partition in 0..partitions {
+                        let stream = aggregate
+                            .scan(&ScanContext::default(), partition)
+                            .await
+                            .unwrap();
+                        let mut seen = Vec::new();
+                        for batch in collect_stream(stream).await.unwrap() {
+                            seen.extend(
+                                batch
+                                    .column(0)
+                                    .as_primitive::<arrow::datatypes::Int32Type>()
+                                    .values()
+                                    .iter()
+                                    .copied(),
+                            );
+                        }
+                        let distinct: std::collections::BTreeSet<i32> =
+                            seen.iter().copied().collect();
+                        assert_eq!(distinct.len(), seen.len(), "a statement repeated a group");
+                        assert!(seen.len() <= expected.len());
+                        all.extend(distinct);
+                    }
+                    assert_eq!(all.into_iter().collect::<Vec<_>>(), expected);
+                }
+            }
         }
     }
 }

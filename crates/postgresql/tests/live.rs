@@ -14,9 +14,9 @@ use std::sync::Arc;
 use arneb_catalog::{CatalogProvider, TableProvider};
 use arneb_common::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use arneb_common::stream::collect_stream;
-use arneb_common::types::{ScalarValue, TableReference, TimeUnit};
+use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference, TimeUnit};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{AggregatePushdown, DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 use arneb_postgresql::{PostgresCatalog, PostgresConfig};
 use arneb_sql_parser::ast::BinaryOp;
@@ -117,6 +117,148 @@ async fn remote_count(url: &str, sql: &str) -> i64 {
         .unwrap();
     tokio::spawn(conn);
     client.query_one(sql, &[]).await.unwrap().get(0)
+}
+
+#[tokio::test]
+async fn boolean_aggregates_over_single_and_range_partitions() {
+    let url = require_postgres!();
+    let names = ["BOOL_AND", "BOOL_OR"];
+    let aggregates = names.map(|name| PlanExpr::Function {
+        name: name.into(),
+        args: vec![col(1)],
+        distinct: false,
+        order_by: None,
+        span: None,
+    });
+    let output_schema = names.map(|name| ColumnInfo {
+        name: name.into(),
+        data_type: DataType::Boolean,
+        nullable: true,
+    });
+    let all_rows = (Some(false), Some(true));
+    // all_types.c_bool in primary-key order: true, false, NULL.
+    for splits in [1, 3] {
+        let cat = catalog(&url, |config| {
+            config.split_min_rows = 1;
+            config.max_splits = splits;
+        })
+        .await;
+        let table = source(&cat, "arneb_test", "all_types").await;
+        assert_eq!(table.partition_count(), splits);
+        for partial in [false, true] {
+            let aggregate = table
+                .pushdown_aggregate(&AggregatePushdown {
+                    group_by: &[],
+                    aggregates: &aggregates,
+                    filters: &[],
+                    output_schema: &output_schema,
+                    partial,
+                })
+                .unwrap();
+            let expected = if partial && splits == 3 {
+                vec![
+                    (Some(true), Some(true)),
+                    (Some(false), Some(false)),
+                    (None, None),
+                ]
+            } else {
+                vec![all_rows]
+            };
+            assert_eq!(aggregate.partition_count(), expected.len());
+            for (partition, row) in expected.into_iter().enumerate() {
+                let batches = collect_stream(
+                    aggregate
+                        .scan(&ScanContext::default(), partition)
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                let actual = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_boolean()
+                            .iter()
+                            .zip(batch.column(1).as_boolean().iter())
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, [row], "partition {partition}");
+            }
+        }
+    }
+}
+
+/// A GROUP BY without aggregate functions pushes down as `SELECT keys ...
+/// GROUP BY keys`: every partition is free of duplicates, and together the
+/// partitions hold each key once per split it occurs in.
+#[tokio::test]
+async fn group_by_without_aggregates_deduplicates_remotely() {
+    let url = require_postgres!();
+    // arneb_test.keyed: grp = id % 7, label = 'label-' || id % 100.
+    let group_by = [col(1), col(2)];
+    let output_schema = [
+        ColumnInfo {
+            name: "grp".into(),
+            data_type: DataType::Int32,
+            nullable: false,
+        },
+        ColumnInfo {
+            name: "label".into(),
+            data_type: DataType::Utf8,
+            nullable: false,
+        },
+    ];
+    let filters = [bin(col(1), BinaryOp::Lt, lit(ScalarValue::Int32(3)))];
+    for splits in [1, 4] {
+        let cat = catalog(&url, |config| {
+            config.split_min_rows = 1;
+            config.max_splits = splits;
+        })
+        .await;
+        let table = source(&cat, "arneb_test", "keyed").await;
+        assert_eq!(table.partition_count(), splits);
+        for partial in [false, true] {
+            let aggregate = table
+                .pushdown_aggregate(&AggregatePushdown {
+                    group_by: &group_by,
+                    aggregates: &[],
+                    filters: &filters,
+                    output_schema: &output_schema,
+                    partial,
+                })
+                .unwrap();
+            let partitions = if partial { splits } else { 1 };
+            assert_eq!(aggregate.partition_count(), partitions);
+            let mut all = BTreeSet::new();
+            for partition in 0..partitions {
+                let batches = collect_stream(
+                    aggregate
+                        .scan(&ScanContext::default(), partition)
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                let keys: Vec<(i32, String)> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        let grp = batch.column(0).as_primitive::<Int32Type>();
+                        let label = batch.column(1).as_string::<i32>();
+                        (0..batch.num_rows())
+                            .map(|i| (grp.value(i), label.value(i).to_string()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let unique: BTreeSet<_> = keys.iter().cloned().collect();
+                assert_eq!(unique.len(), keys.len(), "partition {partition}");
+                all.extend(unique);
+            }
+            // 3 of the 7 groups, each with 100 / gcd(7, 100) labels.
+            assert_eq!(all.len(), 300, "splits {splits}, partial {partial}");
+        }
+    }
 }
 
 #[tokio::test]

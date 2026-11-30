@@ -6303,6 +6303,7 @@ impl Drop for StreamProbeProfile {
             probe_ms = self.probe_time.as_millis() as u64,
             elapsed_ms = self.started.map_or(0, |start| start.elapsed().as_millis() as u64),
             finished = self.finished,
+            polled = self.started.is_some(),
             "hash join streaming probe ended"
         );
     }
@@ -7483,6 +7484,69 @@ mod tests {
                 assert_eq!(lines.len(), 1, "expected one event: {lines:?}");
                 assert!(lines[0].contains(label), "no {label} in {}", lines[0]);
             }
+        }
+
+        /// A stream that is dropped before anyone polls it never started:
+        /// its event says `polled=false`, so it cannot be mistaken for a
+        /// partition that ran and read nothing.
+        #[tokio::test]
+        async fn a_stream_dropped_before_its_first_poll_says_so() {
+            let _g = env_test_guard().await;
+            let capture = Capture::default();
+            let _subscriber = capture.install();
+            let left =
+                partitioned_left_source(vec![vec![vec![2], vec![3], vec![5]], vec![vec![5]]]);
+
+            std::env::set_var("ARNEB_STREAM_HASH_PROBE", "1");
+            let join = hash_join_for_stream_probe_equivalence(left, right_source());
+            let stream = join.execute(0).await.expect("execute");
+            std::env::remove_var("ARNEB_STREAM_HASH_PROBE");
+            drop(stream);
+
+            let lines = capture.lines();
+            assert_eq!(lines.len(), 1, "expected one event: {lines:?}");
+            let line = &lines[0];
+            assert!(line.contains(" polled=false"), "{line}");
+            assert!(line.contains(" finished=false"), "{line}");
+            assert_eq!(field(line, "probe_input_batches"), 0, "{line}");
+            assert_eq!(field(line, "output_rows"), 0, "{line}");
+            assert_eq!(field(line, "elapsed_ms"), 0, "{line}");
+        }
+
+        /// A stream that was polled says `polled=true`, whether it was read
+        /// to its end, dropped after a batch, or read nothing at all.
+        #[tokio::test]
+        async fn a_stream_that_was_polled_says_so() {
+            let _g = env_test_guard().await;
+            // Read to the end.
+            let left = partitioned_left_source(vec![vec![vec![2], vec![3]], vec![vec![5]]]);
+            let lines = profile_lines(ast::JoinType::Inner, left, right_source(), &[0]).await;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(" polled=true"), "{}", lines[0]);
+            assert!(lines[0].contains(" finished=true"), "{}", lines[0]);
+
+            // An empty probe partition: polled, finished, nothing read.
+            let left = partitioned_left_source(vec![vec![], vec![vec![5]]]);
+            let lines = profile_lines(ast::JoinType::Inner, left, right_source(), &[0]).await;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(" polled=true"), "{}", lines[0]);
+            assert_eq!(field(&lines[0], "probe_input_batches"), 0, "{}", lines[0]);
+
+            // Dropped after its first batch.
+            let capture = Capture::default();
+            let _subscriber = capture.install();
+            let left =
+                partitioned_left_source(vec![vec![vec![2], vec![3], vec![5]], vec![vec![5]]]);
+            std::env::set_var("ARNEB_STREAM_HASH_PROBE", "1");
+            let join = hash_join_for_stream_probe_equivalence(left, right_source());
+            let mut stream = join.execute(0).await.expect("execute");
+            stream.next().await.expect("one batch").expect("ok");
+            std::env::remove_var("ARNEB_STREAM_HASH_PROBE");
+            drop(stream);
+            let lines = capture.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(" polled=true"), "{}", lines[0]);
+            assert!(lines[0].contains(" finished=false"), "{}", lines[0]);
         }
 
         #[tokio::test]

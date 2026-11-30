@@ -187,12 +187,11 @@ fn binary_comparison(
     };
 
     let col = match col_side {
-        Side::Left => column_name(left),
-        Side::Right => column_name(right),
+        Side::Left => column_ref(left),
+        Side::Right => column_ref(right),
     };
-    let col_name = match col {
-        Some(n) => n,
-        None => return DEFAULT_UNKNOWN_SELECTIVITY,
+    let Some((col_name, col_index)) = col else {
+        return DEFAULT_UNKNOWN_SELECTIVITY;
     };
 
     let lit = match lit_side {
@@ -201,7 +200,7 @@ fn binary_comparison(
     };
     let lit_value = lit.expect("literal_value guaranteed by ordering above");
 
-    let stats = lookup.lookup(col_name);
+    let stats = lookup.lookup_at(col_name, col_index);
     match op_view {
         BinaryOp::Eq => eq_selectivity(stats.as_ref()),
         BinaryOp::NotEq => 1.0 - eq_selectivity(stats.as_ref()),
@@ -237,9 +236,8 @@ fn between_selectivity(
     high: &PlanExpr,
     lookup: &dyn ColumnStatsLookup,
 ) -> f64 {
-    let col_name = match column_name(expr) {
-        Some(n) => n,
-        None => return DEFAULT_BETWEEN_SELECTIVITY,
+    let Some((col_name, col_index)) = column_ref(expr) else {
+        return DEFAULT_BETWEEN_SELECTIVITY;
     };
     let lo = match literal_value(low) {
         Some(v) => v,
@@ -250,17 +248,16 @@ fn between_selectivity(
         None => return DEFAULT_BETWEEN_SELECTIVITY,
     };
 
-    let stats = lookup.lookup(col_name);
+    let stats = lookup.lookup_at(col_name, col_index);
     range_fraction(stats.as_ref(), &lo, &hi).unwrap_or(DEFAULT_BETWEEN_SELECTIVITY)
 }
 
 fn in_list_selectivity(expr: &PlanExpr, list: &[PlanExpr], lookup: &dyn ColumnStatsLookup) -> f64 {
-    let col_name = match column_name(expr) {
-        Some(n) => n,
-        None => return clamp01(DEFAULT_EQ_SELECTIVITY * list.len() as f64),
+    let Some((col_name, col_index)) = column_ref(expr) else {
+        return clamp01(DEFAULT_EQ_SELECTIVITY * list.len() as f64);
     };
     let k = list.len() as f64;
-    let stats = lookup.lookup(col_name);
+    let stats = lookup.lookup_at(col_name, col_index);
     match stats.and_then(|s| s.ndv) {
         Some(ndv) if ndv > 0 => (k / ndv as f64).min(1.0),
         _ => (DEFAULT_EQ_SELECTIVITY * k).min(1.0),

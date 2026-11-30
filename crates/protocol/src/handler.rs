@@ -1879,7 +1879,7 @@ async fn resolve_project_set_subqueries(
     srfs: Vec<(SrfKind, PlanExpr)>,
     schema: Vec<arneb_common::types::ColumnInfo>,
 ) -> Result<LogicalPlan, ArnebError> {
-    let input = Box::pin(resolve_plan_subqueries(ctx, distributed_executor, input)).await?;
+    let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, input)).await?;
     let mut resolved = Vec::with_capacity(srfs.len());
     for (kind, expr) in srfs {
         let expr = resolve_expr_subqueries_distributed(ctx, distributed_executor, expr).await?;
@@ -1892,16 +1892,32 @@ async fn resolve_project_set_subqueries(
     ))
 }
 
+tokio::task_local! {
+    static SCALAR_RESULTS: std::cell::RefCell<std::collections::HashMap<Vec<u8>, ScalarValue>>;
+}
+
 /// Walk a logical plan and resolve any scalar subqueries in expressions.
 async fn resolve_plan_subqueries(
     ctx: &ExecutionContext,
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan, ArnebError> {
+    SCALAR_RESULTS
+        .scope(
+            Default::default(),
+            walk_plan_subqueries(ctx, distributed_executor, plan),
+        )
+        .await
+}
+
+async fn walk_plan_subqueries(
+    ctx: &ExecutionContext,
+    distributed_executor: Option<&dyn DistributedExecutor>,
+    plan: LogicalPlan,
+) -> Result<LogicalPlan, ArnebError> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             let predicate =
                 resolve_expr_subqueries_distributed(ctx, distributed_executor, predicate).await?;
             Ok(LogicalPlan::Filter {
@@ -1914,8 +1930,7 @@ async fn resolve_plan_subqueries(
             exprs,
             schema,
         } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             let mut resolved = Vec::with_capacity(exprs.len());
             for expr in exprs {
                 let r =
@@ -1934,8 +1949,7 @@ async fn resolve_plan_subqueries(
             aggr_exprs,
             schema,
         } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             Ok(LogicalPlan::Aggregate {
                 input: Box::new(input),
                 group_by,
@@ -1949,8 +1963,7 @@ async fn resolve_plan_subqueries(
             aggr_exprs,
             schema,
         } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(input),
                 group_by,
@@ -1959,8 +1972,7 @@ async fn resolve_plan_subqueries(
             })
         }
         LogicalPlan::Sort { input, order_by } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             Ok(LogicalPlan::Sort {
                 input: Box::new(input),
                 order_by,
@@ -1971,8 +1983,7 @@ async fn resolve_plan_subqueries(
             limit,
             offset,
         } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             Ok(LogicalPlan::Limit {
                 input: Box::new(input),
                 limit,
@@ -1980,8 +1991,7 @@ async fn resolve_plan_subqueries(
             })
         }
         LogicalPlan::Window { input, functions } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             Ok(LogicalPlan::Window {
                 input: Box::new(input),
                 functions,
@@ -2004,15 +2014,13 @@ async fn resolve_plan_subqueries(
         LogicalPlan::UnionAll { inputs } => {
             let mut resolved = Vec::with_capacity(inputs.len());
             for input in inputs {
-                resolved.push(
-                    Box::pin(resolve_plan_subqueries(ctx, distributed_executor, input)).await?,
-                );
+                resolved
+                    .push(Box::pin(walk_plan_subqueries(ctx, distributed_executor, input)).await?);
             }
             Ok(LogicalPlan::UnionAll { inputs: resolved })
         }
         LogicalPlan::Distinct { input } => {
-            let input =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
             Ok(LogicalPlan::Distinct {
                 input: Box::new(input),
             })
@@ -2024,9 +2032,8 @@ async fn resolve_plan_subqueries(
             condition,
             dynamic_filter_ids,
         } => {
-            let left = Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
+            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
             // A1.5 (2026-05-27): preserve cross-fragment DF
             // annotations. Stripping them here (previous behaviour)
             // silently broke A1.5 producers — the worker's
@@ -2055,9 +2062,8 @@ async fn resolve_plan_subqueries(
             // (TPC-H Q22) never reach `resolve_scalar_subqueries`,
             // and FilterExec then panics with "scalar subquery requires
             // pre-evaluation at operator level".
-            let left = Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
+            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
             Ok(LogicalPlan::SemiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -2077,9 +2083,8 @@ async fn resolve_plan_subqueries(
             residual,
             ..
         } => {
-            let left = Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right =
-                Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
+            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
             Ok(LogicalPlan::AntiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -2207,7 +2212,15 @@ async fn resolve_expr_subqueries_distributed_body(
 ) -> Result<PlanExpr, ArnebError> {
     match expr {
         PlanExpr::ScalarSubquery { subplan, span } => {
-            let subplan = Box::pin(resolve_plan_subqueries(ctx, executor, *subplan)).await?;
+            let key = executor
+                .filter(|_| is_uncorrelated(&subplan))
+                .and_then(|_| scalar_cache_key(&subplan));
+            if let Some(value) = key.as_ref().and_then(|key| {
+                SCALAR_RESULTS.try_with(|cache| cache.borrow().get(key).cloned()).ok().flatten()
+            }) {
+                return Ok(PlanExpr::Literal { value, span });
+            }
+            let subplan = Box::pin(walk_plan_subqueries(ctx, executor, *subplan)).await?;
             let Some(executor) = executor.filter(|_| is_uncorrelated(&subplan)) else {
                 return Ok(PlanExpr::ScalarSubquery {
                     subplan: Box::new(subplan),
@@ -2216,6 +2229,9 @@ async fn resolve_expr_subqueries_distributed_body(
             };
             let batches = executor.execute(subplan.clone(), ctx).await?;
             let value = scalar_value_from_batches(&batches)?;
+            if let Some(key) = key {
+                let _ = SCALAR_RESULTS.try_with(|cache| cache.borrow_mut().insert(key, value.clone()));
+            }
             Ok(PlanExpr::Literal { value, span })
         }
         PlanExpr::BinaryOp {
@@ -2443,6 +2459,36 @@ async fn resolve_expr_subqueries_distributed_body(
         | PlanExpr::ArrayElement(_)
         | PlanExpr::GetField(_) => Ok(expr),
     }
+}
+
+// Plan serialization omits source spans. Inspect the original plan before
+// resolving children so nested volatile calls still prevent reuse.
+fn scalar_cache_key(plan: &LogicalPlan) -> Option<Vec<u8>> {
+    fn reusable(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => {
+                // JSON encodes all non-finite floating point values as null.
+                !["Float32", "Float64"]
+                    .iter()
+                    .any(|name| fields.get(*name).is_some_and(serde_json::Value::is_null))
+                    && !fields
+                        .get("Function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|n| {
+                            n.eq_ignore_ascii_case("random") || n.eq_ignore_ascii_case("rand")
+                        })
+                    && fields.values().all(reusable)
+            }
+            serde_json::Value::Array(items) => items.iter().all(reusable),
+            _ => true,
+        }
+    }
+    let value = serde_json::to_value(plan).ok()?;
+    if !reusable(&value) {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
 }
 
 fn is_uncorrelated(plan: &LogicalPlan) -> bool {
@@ -4877,5 +4923,302 @@ mod tests {
     fn sql_that_does_not_tokenize_is_returned_unchanged() {
         let params = ["1".to_string()];
         assert_eq!(bind_parameters("SELECT '$1", &params), "SELECT '$1");
+    }
+
+    /// An uncorrelated scalar subquery that a statement references several
+    /// times (a CTE read in each branch of a UNION ALL, as TPC-DS q14a does)
+    /// runs once, and every reference gets its value.
+    mod repeated_scalar_subquery {
+        use super::*;
+        use arneb_sql_parser::{Location, Span};
+        use std::sync::Mutex;
+
+        fn at(line: u64) -> Option<Span> {
+            Some(Span::new(Location::new(line, 1), Location::new(line, 9)))
+        }
+
+        fn int(value: i64, span: Option<Span>) -> PlanExpr {
+            PlanExpr::Literal {
+                value: ScalarValue::Int64(value),
+                span,
+            }
+        }
+
+        /// `SELECT <expr> AS v`.
+        fn select(expr: PlanExpr) -> LogicalPlan {
+            LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::OneRow),
+                exprs: vec![expr],
+                schema: vec![col("v", DataType::Int64)],
+            }
+        }
+
+        /// `(SELECT <value>)`, written at source line `line`.
+        fn sub_at(value: i64, line: u64) -> PlanExpr {
+            PlanExpr::ScalarSubquery {
+                subplan: Box::new(select(int(value, at(line)))),
+                span: at(line),
+            }
+        }
+
+        fn sub(value: i64) -> PlanExpr {
+            scalar_subquery(select(int(value, None)))
+        }
+
+        fn random_sub() -> PlanExpr {
+            scalar_subquery(select(PlanExpr::Function {
+                order_by: None,
+                name: "RANDOM".to_string(),
+                args: vec![],
+                distinct: false,
+                span: None,
+            }))
+        }
+
+        fn binary(left: PlanExpr, op: ast::BinaryOp, right: PlanExpr) -> PlanExpr {
+            PlanExpr::BinaryOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                span: None,
+            }
+        }
+
+        /// `SELECT 1 AS v WHERE <predicate>`.
+        fn filtered(predicate: PlanExpr) -> LogicalPlan {
+            LogicalPlan::Filter {
+                input: Box::new(one_col_plan()),
+                predicate,
+            }
+        }
+
+        fn v() -> PlanExpr {
+            PlanExpr::Column {
+                index: 0,
+                name: "v".to_string(),
+                span: None,
+            }
+        }
+
+        /// Two branches of a UNION ALL, each filtered on `v < <rhs>`.
+        fn union_of(first: PlanExpr, second: PlanExpr) -> LogicalPlan {
+            LogicalPlan::UnionAll {
+                inputs: vec![
+                    filtered(binary(v(), ast::BinaryOp::Lt, first)),
+                    filtered(binary(v(), ast::BinaryOp::Lt, second)),
+                ],
+            }
+        }
+
+        /// The right-hand side of each branch's `v < <rhs>` filter.
+        fn branch_values(plan: &LogicalPlan) -> Vec<PlanExpr> {
+            let LogicalPlan::UnionAll { inputs } = plan else {
+                panic!("expected a UNION ALL, got {plan:?}");
+            };
+            inputs
+                .iter()
+                .map(|input| {
+                    let LogicalPlan::Filter {
+                        predicate: PlanExpr::BinaryOp { right, .. },
+                        ..
+                    } = input
+                    else {
+                        panic!("expected a filter, got {input:?}");
+                    };
+                    (**right).clone()
+                })
+                .collect()
+        }
+
+        /// What a subquery's run returns.
+        enum Answer {
+            /// The literal the subquery selects; a `RANDOM()` call answers
+            /// with the number of runs so far.
+            Selected,
+            /// No row.
+            Empty,
+            Fail,
+        }
+
+        /// Records every plan it is asked to run.
+        struct Recording {
+            answer: Answer,
+            runs: Mutex<Vec<LogicalPlan>>,
+        }
+
+        impl Recording {
+            fn new(answer: Answer) -> Self {
+                Self {
+                    answer,
+                    runs: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn runs(&self) -> usize {
+                self.runs.lock().unwrap().len()
+            }
+        }
+
+        #[async_trait]
+        impl DistributedExecutor for Recording {
+            async fn execute(
+                &self,
+                plan: LogicalPlan,
+                _exec_ctx: &ExecutionContext,
+            ) -> Result<Vec<RecordBatch>, ArnebError> {
+                let run = {
+                    let mut runs = self.runs.lock().unwrap();
+                    runs.push(plan.clone());
+                    runs.len() as i64
+                };
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "v",
+                    arrow::datatypes::DataType::Int64,
+                    true,
+                )]));
+                let value = match self.answer {
+                    Answer::Fail => {
+                        return Err(ArnebError::Execution(ExecutionError::InvalidOperation(
+                            "the subquery failed".to_string(),
+                        )))
+                    }
+                    Answer::Empty => return Ok(vec![RecordBatch::new_empty(schema)]),
+                    Answer::Selected => match &plan {
+                        LogicalPlan::Projection { exprs, .. } => match &exprs[0] {
+                            PlanExpr::Literal {
+                                value: ScalarValue::Int64(value),
+                                ..
+                            } => *value,
+                            PlanExpr::Function { .. } => run,
+                            other => panic!("unexpected select item {other:?}"),
+                        },
+                        // `SELECT <value> WHERE ...`: answer with the literal.
+                        LogicalPlan::Filter { input, .. } => match input.as_ref() {
+                            LogicalPlan::Projection { exprs, .. } => match &exprs[0] {
+                                PlanExpr::Literal {
+                                    value: ScalarValue::Int64(value),
+                                    ..
+                                } => *value,
+                                other => panic!("unexpected select item {other:?}"),
+                            },
+                            other => panic!("unexpected filter input {other:?}"),
+                        },
+                        other => panic!("unexpected subquery plan {other:?}"),
+                    },
+                };
+                Ok(vec![RecordBatch::try_new(
+                    schema,
+                    vec![Arc::new(Int64Array::from(vec![value]))],
+                )
+                .unwrap()])
+            }
+
+            fn has_workers(&self) -> bool {
+                true
+            }
+        }
+
+        async fn resolve(
+            executor: &Recording,
+            plan: LogicalPlan,
+        ) -> Result<LogicalPlan, ArnebError> {
+            resolve_plan_subqueries(&ExecutionContext::new(), Some(executor), plan).await
+        }
+
+        #[tokio::test]
+        async fn the_same_subquery_in_two_branches_runs_once() {
+            let executor = Recording::new(Answer::Selected);
+            let resolved = resolve(&executor, union_of(sub(7), sub(7))).await.unwrap();
+            assert_eq!(executor.runs(), 1);
+            assert_eq!(branch_values(&resolved), [int(7, None), int(7, None)]);
+        }
+
+        #[tokio::test]
+        async fn references_written_at_different_places_run_once() {
+            let executor = Recording::new(Answer::Selected);
+            let resolved = resolve(&executor, union_of(sub_at(7, 106), sub_at(7, 132)))
+                .await
+                .unwrap();
+            assert_eq!(executor.runs(), 1);
+            assert_eq!(branch_values(&resolved), [int(7, None), int(7, None)]);
+        }
+
+        #[tokio::test]
+        async fn two_references_in_one_expression_run_once() {
+            let executor = Recording::new(Answer::Selected);
+            let sum = binary(sub(7), ast::BinaryOp::Plus, sub(7));
+            let resolved = resolve(&executor, filtered(binary(v(), ast::BinaryOp::Lt, sum)))
+                .await
+                .unwrap();
+            assert_eq!(executor.runs(), 1);
+            let LogicalPlan::Filter {
+                predicate: PlanExpr::BinaryOp { right, .. },
+                ..
+            } = resolved
+            else {
+                panic!("expected a filter");
+            };
+            assert_eq!(
+                *right,
+                binary(int(7, None), ast::BinaryOp::Plus, int(7, None))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_repeated_subquery_without_a_row_is_null_everywhere() {
+            let executor = Recording::new(Answer::Empty);
+            let resolved = resolve(&executor, union_of(sub(7), sub(7))).await.unwrap();
+            assert_eq!(executor.runs(), 1);
+            let null = PlanExpr::Literal {
+                value: ScalarValue::Null,
+                span: None,
+            };
+            assert_eq!(branch_values(&resolved), [null.clone(), null]);
+        }
+
+        #[tokio::test]
+        async fn a_repeated_subquery_runs_the_subquery_inside_it_once() {
+            let executor = Recording::new(Answer::Selected);
+            // (SELECT 7 WHERE 1 < (SELECT 3)), referenced in both branches.
+            let outer = || {
+                scalar_subquery(LogicalPlan::Filter {
+                    input: Box::new(select(int(7, None))),
+                    predicate: binary(int(1, None), ast::BinaryOp::Lt, sub(3)),
+                })
+            };
+            let resolved = resolve(&executor, union_of(outer(), outer()))
+                .await
+                .unwrap();
+            assert_eq!(executor.runs(), 2, "the inner subquery, then the outer one");
+            assert_eq!(branch_values(&resolved), [int(7, None), int(7, None)]);
+        }
+
+        #[tokio::test]
+        async fn different_subqueries_each_run_and_keep_their_own_value() {
+            let executor = Recording::new(Answer::Selected);
+            let resolved = resolve(&executor, union_of(sub(7), sub(8))).await.unwrap();
+            assert_eq!(executor.runs(), 2);
+            assert_eq!(branch_values(&resolved), [int(7, None), int(8, None)]);
+        }
+
+        #[tokio::test]
+        async fn a_subquery_that_calls_random_runs_for_every_reference() {
+            let executor = Recording::new(Answer::Selected);
+            let resolved = resolve(&executor, union_of(random_sub(), random_sub()))
+                .await
+                .unwrap();
+            assert_eq!(executor.runs(), 2);
+            assert_eq!(branch_values(&resolved), [int(1, None), int(2, None)]);
+        }
+
+        #[tokio::test]
+        async fn a_failing_repeated_subquery_fails_the_statement_on_its_first_run() {
+            let executor = Recording::new(Answer::Fail);
+            let err = resolve(&executor, union_of(sub(7), sub(7)))
+                .await
+                .expect_err("the subquery fails");
+            assert!(err.to_string().contains("the subquery failed"), "{err}");
+            assert_eq!(executor.runs(), 1);
+        }
     }
 }

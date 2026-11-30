@@ -87,16 +87,22 @@ impl ColumnStatsLookup for PlanLookup<'_> {
 
 impl PlanLookup<'_> {
     fn column_stats(&self, column: &str, index: Option<usize>) -> Option<ColumnStatistics> {
-        walk_scans(self.input, index, false, &mut |table_ref, null_extended| {
-            let mut column_stats = self.stats.get(table_ref)?.columns.get(column)?.clone();
-            if null_extended {
-                // Unmatched rows introduce NULLs absent from the base statistics.
-                column_stats.null_fraction = column_stats
-                    .null_fraction
-                    .map(|fraction| fraction.max(selectivity::DEFAULT_NULL_SELECTIVITY));
-            }
-            Some(column_stats)
-        })
+        walk_scans(
+            self.input,
+            index,
+            false,
+            &mut |table_ref, scan_column, null_extended| {
+                let name = scan_column.unwrap_or(column);
+                let mut column_stats = self.stats.get(table_ref)?.columns.get(name)?.clone();
+                if null_extended {
+                    // Unmatched rows introduce NULLs absent from the base statistics.
+                    column_stats.null_fraction = column_stats
+                        .null_fraction
+                        .map(|fraction| fraction.max(selectivity::DEFAULT_NULL_SELECTIVITY));
+                }
+                Some(column_stats)
+            },
+        )
     }
 }
 
@@ -120,6 +126,31 @@ impl ColumnStatsLookup for JoinLookup<'_> {
             }
             .lookup(column)
         })
+    }
+
+    /// A join condition is bound to the left columns followed by the right.
+    fn lookup_at(&self, column: &str, index: usize) -> Option<ColumnStatistics> {
+        let (input, index) = join_side(self.left, self.right, index);
+        PlanLookup {
+            input,
+            stats: self.stats,
+        }
+        .lookup_at(column, index)
+    }
+}
+
+/// The join input that `index` (over the left columns, then the right)
+/// belongs to, and the position within it.
+fn join_side<'a>(
+    left: &'a LogicalPlan,
+    right: &'a LogicalPlan,
+    index: usize,
+) -> (&'a LogicalPlan, usize) {
+    let width = left.schema().len();
+    if index < width {
+        (left, index)
+    } else {
+        (right, index - width)
     }
 }
 
@@ -497,7 +528,7 @@ fn estimate_join(
                 .unwrap_or(false)
             {
                 let mut cols = Vec::new();
-                visit_columns(expr, &mut |name| cols.push(name.to_string()));
+                visit_columns(expr, &mut |name, _| cols.push(name.to_string()));
                 let owners: Vec<String> = cols
                     .iter()
                     .map(|c| {
@@ -570,10 +601,9 @@ fn best_effort_join_ndv(
     stats: &CatalogStats,
 ) -> f64 {
     let mut best: f64 = 1.0;
-    visit_columns(expr, &mut |name| {
-        if let Some(ndv) =
-            lookup_column_ndv(name, left, stats).or_else(|| lookup_column_ndv(name, right, stats))
-        {
+    visit_columns(expr, &mut |name, index| {
+        let (input, index) = join_side(left, right, index);
+        if let Some(ndv) = lookup_column_ndv(name, Some(index), input, stats) {
             best = best.max(ndv as f64);
         }
     });
@@ -602,7 +632,7 @@ fn best_effort_join_ndv(
     // chain case. Falls back to the old subtree-min when no key column
     // resolves to a scan (e.g. a key over a computed column).
     let mut owner_cards: Vec<f64> = Vec::new();
-    visit_columns(expr, &mut |name| {
+    visit_columns(expr, &mut |name, _| {
         if let Some(c) = key_owner_unfiltered_card(name, left, stats)
             .or_else(|| key_owner_unfiltered_card(name, right, stats))
         {
@@ -736,11 +766,16 @@ pub fn total_scanned_rows(plan: &LogicalPlan, stats: &CatalogStats) -> f64 {
     }
 }
 
-fn lookup_column_ndv(name: &str, plan: &LogicalPlan, stats: &CatalogStats) -> Option<u64> {
-    walk_scans(plan, None, false, &mut |scan_table, _| {
+fn lookup_column_ndv(
+    name: &str,
+    index: Option<usize>,
+    plan: &LogicalPlan,
+    stats: &CatalogStats,
+) -> Option<u64> {
+    walk_scans(plan, index, false, &mut |scan_table, scan_column, _| {
         stats
             .get(scan_table)
-            .and_then(|t| t.columns.get(name))
+            .and_then(|t| t.columns.get(scan_column.unwrap_or(name)))
             .and_then(|c| c.ndv)
     })
 }
@@ -752,10 +787,15 @@ fn walk_scans<T, F>(
     callback: &mut F,
 ) -> Option<T>
 where
-    F: FnMut(&TableReference, bool) -> Option<T>,
+    F: FnMut(&TableReference, Option<&str>, bool) -> Option<T>,
 {
     match plan {
-        LogicalPlan::TableScan { table, .. } => callback(table, null_extended),
+        LogicalPlan::TableScan { table, schema, .. } => {
+            // A bound position names the scan column, whatever alias the
+            // predicate carries.
+            let column = index.and_then(|i| schema.get(i)).map(|c| c.name.as_str());
+            callback(table, column, null_extended)
+        }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
@@ -769,12 +809,19 @@ where
             });
             walk_scans(input, source, null_extended, callback)
         }
-        LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::RollupAggregate { input, .. }
-        | LogicalPlan::PartialAggregate { input, .. }
-        | LogicalPlan::FinalAggregate { input, .. } => {
-            walk_scans(input, None, null_extended, callback)
+        LogicalPlan::Aggregate {
+            input, group_by, ..
         }
+        | LogicalPlan::PartialAggregate {
+            input, group_by, ..
+        }
+        | LogicalPlan::FinalAggregate {
+            input, group_by, ..
+        } => walk_scans(input, key_source(group_by, index), null_extended, callback),
+        // Subtotal rows set the rolled-up keys to NULL.
+        LogicalPlan::RollupAggregate {
+            input, group_by, ..
+        } => walk_scans(input, key_source(group_by, index), true, callback),
         LogicalPlan::Join {
             left,
             right,
@@ -819,12 +866,21 @@ where
     }
 }
 
+/// The input position of the grouping key at output position `index`, when
+/// that key is a plain column.
+fn key_source(group_by: &[PlanExpr], index: Option<usize>) -> Option<usize> {
+    match group_by.get(index?)? {
+        PlanExpr::Column { index, .. } => Some(*index),
+        _ => None,
+    }
+}
+
 fn visit_columns<F>(expr: &PlanExpr, callback: &mut F)
 where
-    F: FnMut(&str),
+    F: FnMut(&str, usize),
 {
     match expr {
-        PlanExpr::Column { name, .. } => callback(name),
+        PlanExpr::Column { name, index, .. } => callback(name, *index),
         PlanExpr::BinaryOp { left, right, .. } => {
             visit_columns(left, callback);
             visit_columns(right, callback);
@@ -900,11 +956,11 @@ fn group_by_ndv_product(
     let mut product = 1.0_f64;
     for expr in group_by {
         let mut col_ndv: Option<u64> = None;
-        visit_columns(expr, &mut |name| {
+        visit_columns(expr, &mut |name, index| {
             if col_ndv.is_some() {
                 return;
             }
-            col_ndv = lookup_column_ndv(name, input, stats);
+            col_ndv = lookup_column_ndv(name, Some(index), input, stats);
         });
         let ndv = col_ndv.map(|v| v as f64).unwrap_or_else(|| {
             // No column NDV stat (e.g. HMS never supplies column
@@ -921,7 +977,7 @@ fn group_by_ndv_product(
             // still caps the final result, so an owner larger than the
             // child (e.g. a filtered/joined-down input) can't inflate it.
             let mut owner: Option<f64> = None;
-            visit_columns(expr, &mut |name| {
+            visit_columns(expr, &mut |name, _| {
                 if owner.is_some() {
                     return;
                 }
@@ -1945,6 +2001,181 @@ mod tests {
             let (join, s) = orders_refunds();
             let (estimate, _) = estimate_over(join, is_null(0, "id"), &s);
             assert_eq!(estimate, 1.0);
+        }
+    }
+
+    mod same_named_columns {
+        //! `orders JOIN refunds ON orders.id = refunds.order_id`, where both
+        //! tables have a column named `id` with different statistics. Every
+        //! estimate below must use refunds' `id`, the column at the bound
+        //! position, not the first scan that has a column of that name.
+
+        use super::*;
+
+        const ORDERS: u64 = 1_000_000;
+        const REFUNDS: u64 = 50_000;
+
+        fn column(ndv: u64, null_fraction: f64, max: i64) -> ColumnStatistics {
+            ColumnStatistics {
+                ndv: Some(ndv),
+                null_fraction: Some(null_fraction),
+                min_value: Some(ScalarValue::Int64(1)),
+                max_value: Some(ScalarValue::Int64(max)),
+            }
+        }
+
+        fn stats() -> CatalogStats {
+            let mut s = CatalogStats::new();
+            let orders = TableStatistics {
+                row_count: Some(ORDERS),
+                size_bytes: None,
+                columns: HashMap::from([("id".to_string(), column(ORDERS, 0.0, ORDERS as i64))]),
+            };
+            let refunds = TableStatistics {
+                row_count: Some(REFUNDS),
+                size_bytes: None,
+                columns: HashMap::from([
+                    ("id".to_string(), column(100, 0.5, 100)),
+                    ("order_id".to_string(), column(REFUNDS, 0.0, ORDERS as i64)),
+                ]),
+            };
+            s.insert(TableReference::table("orders"), orders);
+            s.insert(TableReference::table("refunds"), refunds);
+            s
+        }
+
+        /// orders.id at 0, refunds.id at 1, refunds.order_id at 2.
+        fn join(residual: Option<PlanExpr>) -> LogicalPlan {
+            let keys = eq(col_expr(0, "id"), col_expr(2, "order_id"));
+            let condition = match residual {
+                Some(residual) => PlanExpr::BinaryOp {
+                    left: Box::new(keys),
+                    op: AstBinaryOp::And,
+                    right: Box::new(residual),
+                    span: None,
+                },
+                None => keys,
+            };
+            LogicalPlan::Join {
+                left: Box::new(make_scan("orders", vec!["id"])),
+                right: Box::new(make_scan("refunds", vec!["id", "order_id"])),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(condition),
+                dynamic_filter_ids: Vec::new(),
+            }
+        }
+
+        fn is_null(index: usize, name: &str) -> PlanExpr {
+            PlanExpr::IsNull {
+                expr: Box::new(col_expr(index, name)),
+                span: None,
+            }
+        }
+
+        fn compare(index: usize, name: &str, op: AstBinaryOp, value: i64) -> PlanExpr {
+            PlanExpr::BinaryOp {
+                left: Box::new(col_expr(index, name)),
+                op,
+                right: Box::new(lit(ScalarValue::Int64(value))),
+                span: None,
+            }
+        }
+
+        /// The share of `input`'s rows that `predicate` keeps.
+        fn share(input: LogicalPlan, predicate: PlanExpr) -> f64 {
+            let s = stats();
+            let rows = estimated_cardinality(&input, &s);
+            let filtered = LogicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            };
+            estimated_cardinality(&filtered, &s) / rows
+        }
+
+        fn assert_close(actual: f64, expected: f64, what: &str) {
+            assert!(
+                (actual - expected).abs() <= expected * 0.02,
+                "{what}: {actual}, expected about {expected}"
+            );
+        }
+
+        #[test]
+        fn having_on_a_grouping_key_resolves_through_the_aggregate() {
+            // GROUP BY o.id, r.id HAVING r.id IS NULL
+            let keys = vec![col_expr(0, "id"), col_expr(1, "id")];
+            for plan in [
+                LogicalPlan::Aggregate {
+                    input: Box::new(join(None)),
+                    group_by: keys.clone(),
+                    aggr_exprs: Vec::new(),
+                    schema: vec![col("id"), col("id")],
+                },
+                LogicalPlan::PartialAggregate {
+                    input: Box::new(join(None)),
+                    group_by: keys.clone(),
+                    aggr_exprs: Vec::new(),
+                    schema: vec![col("id"), col("id")],
+                },
+            ] {
+                assert_close(share(plan, is_null(1, "id")), 0.5, "r.id IS NULL");
+            }
+        }
+
+        #[test]
+        fn join_residual_resolves_to_its_side() {
+            // ON o.id = r.order_id AND r.id IS NULL
+            let s = stats();
+            let without = estimated_cardinality(&join(None), &s);
+            let with = estimated_cardinality(&join(Some(is_null(1, "id"))), &s);
+            assert_close(with / without, 0.5, "residual r.id IS NULL");
+        }
+
+        #[test]
+        fn an_alias_above_the_join_finds_the_scan_column() {
+            // SELECT r.id AS rid ... WHERE rid IS NULL / rid = 5 / rid <= 50
+            let aliased = || LogicalPlan::Projection {
+                input: Box::new(join(None)),
+                exprs: vec![col_expr(1, "id")],
+                schema: vec![col("rid")],
+            };
+            assert_close(share(aliased(), is_null(0, "rid")), 0.5, "rid IS NULL");
+            assert_close(
+                share(aliased(), compare(0, "rid", AstBinaryOp::Eq, 5)),
+                0.01,
+                "rid = 5",
+            );
+            assert_close(
+                share(aliased(), compare(0, "rid", AstBinaryOp::LtEq, 50)),
+                49.0 / 99.0,
+                "rid <= 50",
+            );
+        }
+
+        #[test]
+        fn equality_and_range_resolve_by_position() {
+            assert_close(
+                share(join(None), compare(1, "id", AstBinaryOp::Eq, 5)),
+                0.01,
+                "r.id = 5",
+            );
+            assert_close(
+                share(join(None), compare(1, "id", AstBinaryOp::LtEq, 50)),
+                49.0 / 99.0,
+                "r.id <= 50",
+            );
+        }
+
+        #[test]
+        fn group_by_ndv_resolves_by_position() {
+            // GROUP BY r.id: refunds.id has 100 distinct values.
+            let s = stats();
+            let grouped = LogicalPlan::Aggregate {
+                input: Box::new(join(None)),
+                group_by: vec![col_expr(1, "id")],
+                aggr_exprs: Vec::new(),
+                schema: vec![col("id")],
+            };
+            assert_eq!(estimated_cardinality(&grouped, &s), 100.0);
         }
     }
 }

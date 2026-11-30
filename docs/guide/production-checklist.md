@@ -223,10 +223,9 @@ before relying on the cluster.
   - At SF30, TPC-DS q04, q11 and q78 get 12 GiB workers OOM-killed while the pool counts 2-3 GB.
   - The growth in #258 most likely came from the same place, on the Hive + S3 scan path.
   - Size container limits with headroom well above the pool.
-- **Aggregate spill is partial (#316, #317).** Aggregate spill is off unless `ARNEB_AGG_SPILL=1` is set. When it is on:
+- **Aggregate spill is partial (#316).** Aggregate spill is off unless `ARNEB_AGG_SPILL=1` is set. When it is on:
   - Only an aggregate whose input arrives as a single partition can spill. An aggregate over several input partitions, the usual case on a cluster, fails with `53200` when the pool is full, as it does with spill off.
   - Groups admitted before memory ran short stay in memory while the rest spill. If their state keeps growing (`MIN`/`MAX` over long strings, `ARRAY_AGG`, percentiles), the query can still run out of memory (#316).
-  - A spilling aggregate's 64 spill writers hold about 37 MB of buffers outside the pool (#317). That is small next to a multi-GiB pool, but it adds up when many queries spill at once.
 - **A semi or anti join can fail on a small memory pool instead of spilling.** On a cluster, when the compact build of a semi or anti join with a `<>` condition (TPC-H q21) outgrows its budget, the query fails with `53200` and a message that its input can't be read again. Standalone falls back to the spilling build. Pools sized for production are far larger, but treat this error as a sign that the pool is too small.
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).

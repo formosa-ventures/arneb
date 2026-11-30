@@ -35,7 +35,10 @@ use arneb_common::error::ExecutionError;
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
-use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::ipc::writer::{
+    write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
+    StreamWriter,
+};
 use arrow::ipc::CompressionType;
 
 fn spill_compression_codec() -> Option<CompressionType> {
@@ -349,6 +352,14 @@ impl SpillWriter {
     /// Append `batch` to the spill file. Returns the on-wire bytes
     /// estimate so the caller can update its memory accounting.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<usize, ExecutionError> {
+        self.write_with(batch, |writer| writer.write(batch))
+    }
+
+    fn write_with(
+        &mut self,
+        batch: &RecordBatch,
+        write: impl FnOnce(&mut StreamWriter<BufWriter<File>>) -> Result<(), arrow::error::ArrowError>,
+    ) -> Result<usize, ExecutionError> {
         let writer = self.writer.as_mut().ok_or_else(|| {
             ExecutionError::InvalidOperation("spill: write after finish".to_string())
         })?;
@@ -364,7 +375,7 @@ impl SpillWriter {
             free_bytes(dir),
         )
         .map_err(ExecutionError::ResourceExhausted)?;
-        writer.write(batch).map_err(|e| {
+        write(writer).map_err(|e| {
             ExecutionError::InvalidOperation(format!("spill: arrow IPC write failed: {e}"))
         })?;
         // Approximate on-wire bytes via in-memory batch size. Arrow IPC
@@ -576,6 +587,12 @@ impl Drop for SpillReader {
 // single stream; this is `N` of them indexed by partition id, lazily
 // created on first write so empty partitions cost nothing.
 
+struct PartitionStream {
+    file: SpillWriter,
+    dictionaries: DictionaryTracker,
+    options: IpcWriteOptions,
+}
+
 /// Append-only writer over `N` per-partition Arrow IPC stream files.
 /// Each `write_partition(p, batch)` lazily opens a `SpillWriter` for
 /// partition `p` if it hasn't been written to yet; empty partitions
@@ -587,7 +604,8 @@ impl Drop for SpillReader {
 pub struct PartitionedSpillWriter {
     /// One slot per partition; `None` until first `write_partition` for
     /// that partition opens the underlying writer.
-    writers: Vec<Option<SpillWriter>>,
+    writers: Vec<Option<PartitionStream>>,
+    context: IpcWriteContext,
     schema: SchemaRef,
     prefix: String,
     /// Total bytes written across all partition files (sum of each
@@ -607,6 +625,7 @@ impl PartitionedSpillWriter {
         }
         Self {
             writers,
+            context: IpcWriteContext::default(),
             schema,
             prefix: prefix.to_string(),
             bytes_written: 0,
@@ -637,12 +656,38 @@ impl PartitionedSpillWriter {
         }
         if self.writers[p].is_none() {
             let per_partition_prefix = format!("{}_p{p}", self.prefix);
-            self.writers[p] = Some(SpillWriter::new(
-                self.schema.clone(),
-                &per_partition_prefix,
-            )?);
+            let options = IpcWriteOptions::default()
+                .try_with_compression(spill_compression_codec())
+                .map_err(|e| {
+                    ExecutionError::InvalidOperation(format!("spill: IPC options: {e}"))
+                })?;
+            let file = SpillWriter::new(self.schema.clone(), &per_partition_prefix)?;
+            // Assign dictionary IDs in the same order as the stream's schema header.
+            let mut dictionaries = DictionaryTracker::new(false);
+            IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
+                &self.schema,
+                &mut dictionaries,
+                &options,
+            );
+            self.writers[p] = Some(PartitionStream {
+                file,
+                dictionaries,
+                options,
+            });
         }
-        let written = self.writers[p].as_mut().unwrap().write(batch)?;
+        let stream = self.writers[p].as_mut().unwrap();
+        let written = stream.file.write_with(batch, |writer| {
+            let (dictionaries, record) = IpcDataGenerator::default().encode(
+                batch,
+                &mut stream.dictionaries,
+                &stream.options,
+                &mut self.context,
+            )?;
+            for message in dictionaries.into_iter().chain(std::iter::once(record)) {
+                write_message(writer.get_mut(), message, &stream.options)?;
+            }
+            Ok(())
+        })?;
         self.bytes_written += written;
         Ok(written)
     }
@@ -656,7 +701,7 @@ impl PartitionedSpillWriter {
         let mut files: Vec<Option<SpillFile>> = Vec::with_capacity(n);
         for writer_slot in self.writers {
             match writer_slot {
-                Some(w) => files.push(Some(w.finish()?)),
+                Some(w) => files.push(Some(w.file.finish()?)),
                 None => files.push(None),
             }
         }

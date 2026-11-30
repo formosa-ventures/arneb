@@ -243,6 +243,29 @@ fn checked_decimal38_add(a: i128, b: i128) -> Result<i128, ExecutionError> {
     Ok(sum)
 }
 
+/// A BIGINT sum that left the signed 64-bit range. Trino's `sum(bigint)`
+/// adds with `Math.addExact` and fails the same way, rather than wrapping.
+fn bigint_sum_overflow() -> ExecutionError {
+    ExecutionError::Data {
+        kind: arneb_common::error::DataErrorKind::NumericValueOutOfRange,
+        message: "bigint addition overflow".to_string(),
+    }
+}
+
+fn checked_bigint_add(a: i64, b: i64) -> Result<i64, ExecutionError> {
+    a.checked_add(b).ok_or_else(bigint_sum_overflow)
+}
+
+/// Adds `v` to `*sum`, wrapping, and records whether it overflowed. Hot
+/// loops OR the flags together and check once after the loop, so the
+/// per-row add stays branch-free.
+#[inline(always)]
+fn add_flagging_overflow(sum: &mut i64, v: i64, overflowed: &mut bool) {
+    let (next, o) = sum.overflowing_add(v);
+    *sum = next;
+    *overflowed |= o;
+}
+
 /// Widens TINYINT/SMALLINT input to BIGINT so SUM/AVG reuse the Int64 path
 /// (Trino types them BIGINT/DOUBLE; see `function_return_type`).
 fn widen_small_int(values: &ArrayRef) -> Result<ArrayRef, ExecutionError> {
@@ -289,7 +312,7 @@ impl Accumulator for SumAccumulator {
             .ok_or_else(|| {
                 ExecutionError::InvalidOperation("SumAccumulator::merge: type mismatch".to_string())
             })?;
-        self.sum_i64 += other.sum_i64;
+        self.sum_i64 = checked_bigint_add(self.sum_i64, other.sum_i64)?;
         self.sum_f64 += other.sum_f64;
         self.sum_decimal = checked_decimal38_add(self.sum_decimal, other.sum_decimal)?;
         self.has_values |= other.has_values;
@@ -310,20 +333,32 @@ impl Accumulator for SumAccumulator {
         match values.data_type() {
             Int32 => {
                 let arr = values.as_primitive::<datatypes::Int32Type>();
+                let mut overflowed = false;
                 for i in 0..arr.len() {
                     if !arr.is_null(i) {
-                        self.sum_i64 += arr.value(i) as i64;
+                        add_flagging_overflow(
+                            &mut self.sum_i64,
+                            i64::from(arr.value(i)),
+                            &mut overflowed,
+                        );
                         self.has_values = true;
                     }
+                }
+                if overflowed {
+                    return Err(bigint_sum_overflow());
                 }
             }
             Int64 => {
                 let arr = values.as_primitive::<datatypes::Int64Type>();
+                let mut overflowed = false;
                 for i in 0..arr.len() {
                     if !arr.is_null(i) {
-                        self.sum_i64 += arr.value(i);
+                        add_flagging_overflow(&mut self.sum_i64, arr.value(i), &mut overflowed);
                         self.has_values = true;
                     }
+                }
+                if overflowed {
+                    return Err(bigint_sum_overflow());
                 }
             }
             Float32 => {
@@ -2140,12 +2175,20 @@ impl GroupedAccumulator for GroupedSumAccumulator {
         match values.data_type() {
             Int32 => {
                 let arr = values.as_primitive::<datatypes::Int32Type>();
+                let mut overflowed = false;
                 for (i, &g) in group_ids.iter().enumerate() {
                     if !arr.is_null(i) {
                         let g = g as usize;
-                        self.sums_i64[g] += arr.value(i) as i64;
+                        add_flagging_overflow(
+                            &mut self.sums_i64[g],
+                            i64::from(arr.value(i)),
+                            &mut overflowed,
+                        );
                         self.has_values[g] = true;
                     }
+                }
+                if overflowed {
+                    return Err(bigint_sum_overflow());
                 }
             }
             Int64 => {
@@ -2154,21 +2197,29 @@ impl GroupedAccumulator for GroupedSumAccumulator {
                 // keys/measures). Eliminates per-row `is_null` branch
                 // and lets LLVM auto-vectorize the scatter-add inner
                 // loop. Empirically halves Q01's aggregate cost.
+                let mut overflowed = false;
                 if arr.null_count() == 0 {
                     let vs = arr.values();
                     for (g, v) in group_ids.iter().zip(vs.iter()) {
                         let g = *g as usize;
-                        self.sums_i64[g] += *v;
+                        add_flagging_overflow(&mut self.sums_i64[g], *v, &mut overflowed);
                         self.has_values[g] = true;
                     }
                 } else {
                     for (i, &g) in group_ids.iter().enumerate() {
                         if !arr.is_null(i) {
                             let g = g as usize;
-                            self.sums_i64[g] += arr.value(i);
+                            add_flagging_overflow(
+                                &mut self.sums_i64[g],
+                                arr.value(i),
+                                &mut overflowed,
+                            );
                             self.has_values[g] = true;
                         }
                     }
+                }
+                if overflowed {
+                    return Err(bigint_sum_overflow());
                 }
             }
             Float32 => {
@@ -2288,7 +2339,7 @@ impl GroupedAccumulator for GroupedSumAccumulator {
                 self.sums_decimal.resize(dest + 1, 0);
                 self.has_values.resize(dest + 1, false);
             }
-            self.sums_i64[dest] += other.sums_i64[g];
+            self.sums_i64[dest] = checked_bigint_add(self.sums_i64[dest], other.sums_i64[g])?;
             self.sums_f64[dest] += other.sums_f64[g];
             self.sums_decimal[dest] =
                 checked_decimal38_add(self.sums_decimal[dest], other.sums_decimal[g])?;
@@ -3845,6 +3896,77 @@ mod tests {
         let mut acc = SumAccumulator::new();
         acc.update_batch(&max_decimal38(1)).unwrap();
         assert!(acc.evaluate().is_ok());
+    }
+
+    fn max_bigints(n: usize, nulls: bool) -> ArrayRef {
+        let mut values: Vec<Option<i64>> = vec![Some(i64::MAX); n];
+        if nulls {
+            values.push(None);
+        }
+        Arc::new(arrow::array::Int64Array::from(values))
+    }
+
+    fn assert_bigint_overflow(err: ExecutionError) {
+        assert!(
+            matches!(
+                err,
+                ExecutionError::Data {
+                    kind: arneb_common::error::DataErrorKind::NumericValueOutOfRange,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("bigint addition overflow"),
+            "{err}"
+        );
+    }
+
+    /// Trino's `sum(bigint)` adds with `Math.addExact`; a wrapped sum would
+    /// be a wrong answer in a release build (#345).
+    #[test]
+    fn sum_bigint_overflow_errors() {
+        for nulls in [false, true] {
+            let mut acc = SumAccumulator::new();
+            assert_bigint_overflow(acc.update_batch(&max_bigints(2, nulls)).unwrap_err());
+
+            let mut a = SumAccumulator::new();
+            a.update_batch(&max_bigints(1, nulls)).unwrap();
+            let mut b = SumAccumulator::new();
+            b.update_batch(&max_bigints(1, nulls)).unwrap();
+            assert_bigint_overflow(a.merge(&b).unwrap_err());
+
+            let mut acc = GroupedSumAccumulator::new();
+            acc.ensure_capacity(1);
+            let ids = vec![0; 2 + usize::from(nulls)];
+            assert_bigint_overflow(acc.add_input(&ids, &max_bigints(2, nulls)).unwrap_err());
+
+            let mut a = GroupedSumAccumulator::new();
+            a.ensure_capacity(1);
+            let ids = vec![0; 1 + usize::from(nulls)];
+            a.add_input(&ids, &max_bigints(1, nulls)).unwrap();
+            let mut b = GroupedSumAccumulator::new();
+            b.ensure_capacity(1);
+            b.add_input(&ids, &max_bigints(1, nulls)).unwrap();
+            assert_bigint_overflow(a.merge_from(&b, &[0]).unwrap_err());
+        }
+
+        // INTEGER input sums into a BIGINT too.
+        let ints: ArrayRef = Arc::new(arrow::array::Int32Array::from(vec![i32::MAX; 4]));
+        let mut acc = SumAccumulator::new();
+        acc.update_batch(&ints).unwrap();
+        assert_eq!(
+            acc.evaluate().unwrap(),
+            ScalarValue::Int64(4 * i64::from(i32::MAX))
+        );
+
+        // i64::MAX and i64::MIN on their own are in range.
+        let edge: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![i64::MAX, -1, 1]));
+        let mut acc = GroupedSumAccumulator::new();
+        acc.ensure_capacity(1);
+        acc.add_input(&[0, 0, 0], &edge).unwrap();
+        assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Int64(i64::MAX));
     }
 
     #[test]

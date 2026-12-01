@@ -252,10 +252,10 @@ fn remap(expr: PlanExpr, f: &mut dyn FnMut(usize) -> Option<usize>) -> Option<Pl
     })
 }
 
-/// Projects `input` to the columns at `order`, named and typed as `output`;
-/// returns `input` itself when `order` already lists its columns in order.
+/// Projects `input` to the columns at `order`, named and typed as `output`.
+/// Skips the projection when `order` is the identity and the input schema equals `output`.
 fn project(input: LogicalPlan, order: Vec<usize>, output: &[ColumnInfo]) -> LogicalPlan {
-    if order.iter().copied().eq(0..input.schema().len()) {
+    if order.iter().copied().eq(0..input.schema().len()) && input.schema() == output {
         return input;
     }
     let exprs = order
@@ -404,6 +404,34 @@ mod tests {
             ),
             "{after}"
         );
+    }
+
+    /// A derived table that renames the LEFT JOIN's columns keeps its names
+    /// after the dimension moves below: the column order is unchanged, but
+    /// the plan under it names the columns after the tables.
+    #[test]
+    fn a_renaming_projection_over_the_left_join_keeps_its_names() {
+        let renamed = LogicalPlan::Projection {
+            input: Box::new(fact_left_join_returns()),
+            exprs: vec![col(0, "k"), col(1, "x"), col(2, "rk"), col(3, "v")],
+            schema: ["fk", "fx", "rk2", "rv"]
+                .iter()
+                .map(|n| ColumnInfo {
+                    name: n.to_string(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                })
+                .collect(),
+        };
+        let plan = join(
+            JoinType::Inner,
+            scan("dim", &["dx", "t"]),
+            renamed,
+            eq(col(0, "dx"), col(3, "fx")),
+        );
+        let before = names(&plan);
+        let after = rewrite(plan);
+        assert_eq!(names(&after), before, "{after}");
     }
 
     #[test]

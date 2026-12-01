@@ -2318,1241 +2318,17 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
                 )
             }
 
-            LogicalPlan::Join {
-                left,
-                right,
-                join_type,
-                mut condition,
-                mut dynamic_filter_ids,
-            } => {
-                let mut left_input = *left;
-                let mut right_input = *right;
-                let mut restore_swapped_output = None;
+            plan @ LogicalPlan::Join { .. } => self.split_join(plan),
 
-                // N3 fix (2026-05-28): capture the UN-SPLIT right plan
-                // for the broadcast eligibility check. After
-                // `self.split(*right)` runs, `right_plan` becomes a
-                // bare `ExchangeNode` placeholder pointing at the
-                // newly created child fragment, and
-                // `estimated_cardinality(ExchangeNode)` always returns
-                // `DEFAULT_TABLE_SIZE` (10000) — so `is_broadcast_eligible`
-                // was passing for nearly every right side regardless
-                // of actual size, including 60 M-row filtered lineitem
-                // in Q14/Q19. Cloning the boxed right is cheap (a
-                // LogicalPlan tree is a handful of nodes).
-                let mut original_right_for_broadcast = right_input.clone();
-                // dist-adaptive-partition: same trap — the adaptive count must
-                // estimate cardinality from the UN-SPLIT subtrees. After split,
-                // `left_plan`/`right_plan` are bare `ExchangeNode` placeholders
-                // whose `estimated_cardinality` is `DEFAULT_TABLE_SIZE` (10000),
-                // which would pin the fan-out to the worker-count floor.
-                let mut original_left_for_estimate = left_input.clone();
+            plan @ LogicalPlan::SemiJoin { .. } => self.split_semi_join(plan),
 
-                if broadcast_build_side_swap_enabled()
-                    && matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
-                    && self.broadcast_max_build_bytes.is_some()
-                    && self.stats.is_some()
-                    && !self.is_broadcast_eligible(
-                        &original_right_for_broadcast,
-                        &original_left_for_estimate,
-                    )
-                    && self.is_broadcast_eligible(
-                        &original_left_for_estimate,
-                        &original_right_for_broadcast,
-                    )
-                {
-                    let old_left_width = original_left_for_estimate.schema().len();
-                    let old_right_width = original_right_for_broadcast.schema().len();
-                    if let Some((left_keys, right_keys)) =
-                        extract_partitioning_equi_keys(&condition, old_left_width)
-                    {
-                        let original_schema = {
-                            let mut schema = original_left_for_estimate.schema();
-                            schema.extend(original_right_for_broadcast.schema());
-                            schema
-                        };
-                        std::mem::swap(&mut left_input, &mut right_input);
-                        std::mem::swap(
-                            &mut original_left_for_estimate,
-                            &mut original_right_for_broadcast,
-                        );
-                        left_input = remove_dynamic_filter_consumers_for_join(
-                            left_input,
-                            &dynamic_filter_ids,
-                        );
-                        right_input = remove_dynamic_filter_consumers_for_join(
-                            right_input,
-                            &dynamic_filter_ids,
-                        );
-                        condition = remap_join_condition_for_swapped_join(
-                            condition,
-                            old_left_width,
-                            old_right_width,
-                        );
-                        let _swapped_left_keys = right_keys;
-                        let _swapped_right_keys = left_keys;
-                        dynamic_filter_ids.clear();
-                        let regen_enabled = swap_df_regen_enabled();
-                        tracing::debug!(
-                            "fragment_join_branch=swap df_regen={regen_enabled} old_left_width={old_left_width} old_right_width={old_right_width}"
-                        );
-                        if regen_enabled {
-                            let regenerated_join = assign_for_join(
-                                left_input,
-                                right_input,
-                                join_type,
-                                condition,
-                                &self.swap_df_allocator,
-                            );
-                            let LogicalPlan::Join {
-                                left,
-                                right,
-                                condition: regenerated_condition,
-                                dynamic_filter_ids: regenerated_dynamic_filter_ids,
-                                ..
-                            } = regenerated_join
-                            else {
-                                unreachable!("assign_for_join always returns a Join");
-                            };
-                            left_input = *left;
-                            right_input = *right;
-                            condition = regenerated_condition;
-                            dynamic_filter_ids = regenerated_dynamic_filter_ids;
-                        }
-                        restore_swapped_output = Some(SwappedJoinOutputRestore {
-                            old_left_width,
-                            old_right_width,
-                            original_schema,
-                        });
-                    }
-                }
+            plan @ LogicalPlan::AntiJoin { .. } => self.split_anti_join(plan),
 
-                // Preserve an eligible broadcast build before considering a row-based swap.
-                if restore_swapped_output.is_none()
-                    && matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
-                    && self.stats.is_some()
-                    && !self.is_broadcast_eligible(
-                        &original_right_for_broadcast,
-                        &original_left_for_estimate,
-                    )
-                {
-                    let old_left_width = original_left_for_estimate.schema().len();
-                    let old_right_width = original_right_for_broadcast.schema().len();
-                    let pure_equi =
-                        extract_pure_equi_join_keys(&condition, old_left_width).is_some();
-                    let estimates = self.stats.as_deref().and_then(|stats| {
-                        partitioned_build_side_swap_estimates(
-                            &original_left_for_estimate,
-                            &original_right_for_broadcast,
-                            stats,
-                        )
-                    });
-                    if pure_equi {
-                        if let Some((left_rows, right_rows)) = estimates {
-                            let original_schema = {
-                                let mut schema = original_left_for_estimate.schema();
-                                schema.extend(original_right_for_broadcast.schema());
-                                schema
-                            };
-                            std::mem::swap(&mut left_input, &mut right_input);
-                            std::mem::swap(
-                                &mut original_left_for_estimate,
-                                &mut original_right_for_broadcast,
-                            );
-                            left_input = remove_dynamic_filter_consumers_for_join(
-                                left_input,
-                                &dynamic_filter_ids,
-                            );
-                            right_input = remove_dynamic_filter_consumers_for_join(
-                                right_input,
-                                &dynamic_filter_ids,
-                            );
-                            condition = remap_join_condition_for_swapped_join(
-                                condition,
-                                old_left_width,
-                                old_right_width,
-                            );
-                            dynamic_filter_ids.clear();
-                            restore_swapped_output = Some(SwappedJoinOutputRestore {
-                                old_left_width,
-                                old_right_width,
-                                original_schema,
-                            });
-                            tracing::info!(
-                                target: "arneb::planner",
-                                left_rows,
-                                right_rows,
-                                "partitioned build-side swap applied"
-                            );
-                        }
-                    }
-                }
-
-                let (left_plan, left_frags) = self.split_join_child(left_input);
-                let (right_plan, right_frags) = self.split_join_child(right_input);
-                // Only introduce a boundary when the original join would run
-                // in several tasks (or be folded into a multi-task probe).
-                // A fixed join can safely read the whole-input operator in
-                // its own fragment, and must retain that plan shape.
-                let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
-                let would_partition = single_frags
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed
-                    && left_plan.schema().len() == left_frags[0].root.schema().len()
-                    && right_plan.schema().len() == right_frags[0].root.schema().len()
-                    && extract_partitioning_equi_keys(&condition, left_plan.schema().len())
-                        .is_some();
-                let would_inline = matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
-                    && single_frags
-                    && matches!(
-                        left_frags[0].fragment_type,
-                        FragmentType::HashPartitioned | FragmentType::Source
-                    )
-                    && self.is_broadcast_eligible(
-                        &original_right_for_broadcast,
-                        &original_left_for_estimate,
-                    );
-                let (mut left_plan, mut left_frags) = if would_partition || would_inline {
-                    self.isolate_whole_input_join_child(left_plan, left_frags)
-                } else {
-                    (left_plan, left_frags)
-                };
-                let broadcast_build = self.is_broadcast_eligible(
-                    &original_right_for_broadcast,
-                    &original_left_for_estimate,
-                ) && !matches!(
-                    join_type,
-                    arneb_sql_parser::ast::JoinType::Right | arneb_sql_parser::ast::JoinType::Full
-                );
-                let (mut right_plan, mut right_frags) = if would_partition && !broadcast_build {
-                    self.isolate_whole_input_join_child(right_plan, right_frags)
-                } else {
-                    (right_plan, right_frags)
-                };
-
-                // Broadcast v2b (2026-06-03): INLINE a broadcast-build join
-                // into the probe fragment when the probe is already a
-                // partitioned (N-task) fragment. The probe keeps its
-                // partitioning (a broadcast build needs no colocation), so
-                // there is NO probe re-hash and NO new probe stage — a
-                // left-deep chain of broadcast joins collapses into ONE
-                // probe fragment with sibling Broadcast build sources.
-                // Mirrors Trino's REPLICATE exchange not cutting the probe
-                // fragment (`PlanFragmenter.visitExchange`), confirmed by
-                // 2026-06-03 cross-engine research. This eliminates BOTH
-                // the per-level probe re-shuffle (q09's ~50 GB) AND the
-                // per-level re-partition+rebuild barrier (the
-                // first_batch≈elapsed serialization), since the small
-                // broadcast build has a fast barrier and the probe streams
-                // straight through.
-                //
-                // Gate: only when the probe child is ALREADY HashPartitioned
-                // (multi-task). For a bare-scan probe, inlining would
-                // serialize the join to one task — those fall through to the
-                // v2a path below (re-hash probe N-way, broadcast build, N
-                // parallel join tasks), which keeps parallelism without the
-                // q14-style serial-probe regression. INNER/LEFT only (the
-                // probe is the left side; broadcast preserves its
-                // partitioning for these — research-confirmed). Dormant
-                // unless `broadcast_max_build_bytes` + `stats` are set.
-                if matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
-                    && left_frags.len() == 1
-                    && right_frags.len() == 1
-                    && matches!(
-                        left_frags[0].fragment_type,
-                        FragmentType::HashPartitioned | FragmentType::Source
-                    )
-                    && self.is_broadcast_eligible(
-                        &original_right_for_broadcast,
-                        &original_left_for_estimate,
-                    )
-                {
-                    let mut build_frag = right_frags.pop().unwrap();
-                    build_frag.output_partitioning = PartitioningScheme::Broadcast;
-                    // Push the join INTO the probe fragment. Its root
-                    // becomes Join(probe_root, ExchangeNode(build)); the
-                    // build joins as a sibling source. output_partitioning
-                    // and fragment_type are UNCHANGED — broadcast preserves
-                    // the probe's existing N-way partitioning, so the next
-                    // join up still sees an N-partition exchange.
-                    let probe_id = left_frags[0].id;
-                    let scan_root = std::mem::replace(&mut left_frags[0].root, LogicalPlan::OneRow);
-                    let mut probe_root =
-                        replace_first_exchange_or_fallback(left_plan, probe_id, scan_root);
-                    let mut build_plan = right_plan;
-                    let regen_enabled = swap_df_regen_enabled();
-                    tracing::debug!(
-                        "fragment_join_branch=v2b_inline df_regen={regen_enabled} probe_fragment={} build_fragment={}",
-                        left_frags[0].id,
-                        build_frag.id
-                    );
-                    if regen_enabled {
-                        probe_root = remove_dynamic_filter_consumers_for_join(
-                            probe_root,
-                            &dynamic_filter_ids,
-                        );
-                        build_plan = remove_dynamic_filter_consumers_for_join(
-                            build_plan,
-                            &dynamic_filter_ids,
-                        );
-                        build_frag.root = remove_dynamic_filter_consumers_for_join(
-                            build_frag.root,
-                            &dynamic_filter_ids,
-                        );
-                        dynamic_filter_ids.clear();
-                        let regenerated_join = assign_for_join(
-                            probe_root,
-                            build_plan,
-                            join_type,
-                            condition,
-                            &self.swap_df_allocator,
-                        );
-                        let LogicalPlan::Join {
-                            left,
-                            right,
-                            condition: regenerated_condition,
-                            dynamic_filter_ids: regenerated_dynamic_filter_ids,
-                            ..
-                        } = regenerated_join
-                        else {
-                            unreachable!("assign_for_join always returns a Join");
-                        };
-                        probe_root = *left;
-                        build_plan = *right;
-                        condition = regenerated_condition;
-                        dynamic_filter_ids = regenerated_dynamic_filter_ids;
-                    }
-                    let join_plan = LogicalPlan::Join {
-                        left: Box::new(probe_root),
-                        right: Box::new(build_plan),
-                        join_type,
-                        condition,
-                        dynamic_filter_ids,
-                    };
-                    let join_plan =
-                        restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
-                    let output_schema = join_plan.schema();
-                    left_frags[0].root = join_plan;
-                    left_frags[0].source_fragments.push(build_frag);
-                    let exchange = LogicalPlan::ExchangeNode {
-                        stage_id: left_frags[0].id,
-                        schema: output_schema,
-                    };
-                    return (exchange, left_frags);
-                }
-
-                // M×N step 4 (2026-05-20): drop the `fragment_type == Source`
-                // requirement from the A.4-era gate. With M×N runtime wired
-                // (commit aa05e1f), an upstream HashPartitioned child whose
-                // output_partitioning we overwrite here will re-hash its
-                // output on the new keys via worker-side RepartitionExec.
-                //
-                // Preconditions for safely setting children's output_partitioning:
-                //   (i)  `frags.len() == 1` — avoid mis-partitioning Union etc.
-                //        where `frags[0]` would silently skip siblings.
-                //   (ii) `plan.schema().len() == frags[0].root.schema().len()`
-                //        — column indices extracted from the JOIN condition
-                //        reference `left_plan`/`right_plan` schemas. When a
-                //        schema-changing wrapper (Aggregate, projection) sits
-                //        between the join and its child fragment, those
-                //        indices no longer correspond to columns in the
-                //        child's schema. Setting `frags[0].output_partitioning`
-                //        to those indices hashes rows on the WRONG columns
-                //        and silently drops joined rows downstream. Q02
-                //        (Aggregate(ExchangeNode) right child) is the
-                //        canonical case.
-                let left_col_count = left_plan.schema().len();
-                if let Some((left_keys, right_keys)) =
-                    extract_partitioning_equi_keys(&condition, left_col_count)
-                {
-                    if left_frags.len() == 1
-                        && right_frags.len() == 1
-                        && left_frags[0].fragment_type != FragmentType::Fixed
-                        && right_frags[0].fragment_type != FragmentType::Fixed
-                        && left_plan.schema().len() == left_frags[0].root.schema().len()
-                        && right_plan.schema().len() == right_frags[0].root.schema().len()
-                        && (!self.is_broadcast_eligible(
-                            &original_right_for_broadcast,
-                            &original_left_for_estimate,
-                        ) || matches!(
-                            join_type,
-                            arneb_sql_parser::ast::JoinType::Right
-                                | arneb_sql_parser::ast::JoinType::Full
-                        ))
-                    {
-                        left_plan =
-                            fold_join_key_projection(left_plan, &mut left_frags, &left_keys);
-                        right_plan =
-                            fold_join_key_projection(right_plan, &mut right_frags, &right_keys);
-                    }
-                }
-                // dist-adaptive-partition: choose the hash fan-out from the
-                // cluster size and the rows flowing through this exchange
-                // (the larger of the two children being repartitioned), instead
-                // of the old fixed 2. Without stats the estimate is `None` and
-                // the rule falls back to a worker-count-only count.
-                let estimated_rows = self.stats.as_deref().map(|stats| {
-                    let l = crate::cost::estimated_cardinality(&original_left_for_estimate, stats);
-                    let r =
-                        crate::cost::estimated_cardinality(&original_right_for_broadcast, stats);
-                    l.max(r).ceil() as u64
-                });
-                let partition_count = choose_partition_count(
-                    self.worker_count,
-                    estimated_rows,
-                    self.hash_partition_target_rows,
-                    self.max_hash_partitions,
-                );
-                // dist-mxn-nested-joins T2 (2026-06-05): env-gated trace of the
-                // per-join count choice + what each child's output count was
-                // BEFORE this join overwrites it. Confirms the `o_i` flow:
-                // this join writes its own `partition_count` onto its children,
-                // while its own output is later overwritten by its parent — the
-                // non-uniformity that breaks the M==N exchange invariant.
-                if std::env::var("ARNEB_TRACE_FRAGMENTS")
-                    .map(|v| v != "0" && !v.is_empty())
-                    .unwrap_or(false)
-                {
-                    let lc = left_frags
-                        .first()
-                        .map(|f| (f.id.0, f.output_partitioning.partition_count()));
-                    let rc = right_frags
-                        .first()
-                        .map(|f| (f.id.0, f.output_partitioning.partition_count()));
-                    eprintln!(
-                        "[FRAGTRACE] CHOOSE join o_i={partition_count} est_rows={estimated_rows:?} left_child(id,prev_n)={lc:?} right_child(id,prev_n)={rc:?}"
-                    );
-                }
-                tracing::debug!(
-                    worker_count = self.worker_count,
-                    estimated_rows = ?estimated_rows,
-                    target_rows = self.hash_partition_target_rows,
-                    max_partitions = self.max_hash_partitions,
-                    partition_count,
-                    "dist-adaptive-partition: hash fan-out chosen"
-                );
-                let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
-                let schemas_align = single_frags
-                    && left_plan.schema().len() == left_frags[0].root.schema().len()
-                    && right_plan.schema().len() == right_frags[0].root.schema().len();
-                // Fixed children can't honour a non-Single output_partitioning
-                // override: the coord match `(Fixed, _) -> (1, 1)` sends 1 task
-                // with 1 output partition, no RepartitionExec wrap. Setting
-                // their output to non-empty Hash here creates a mismatch where
-                // the consumer expects N partitions but upstream emits 1 →
-                // silent data loss. The canonical case is Q02 after JoinReorder
-                // inlines the subquery Aggregate mid-chain (one join becomes
-                // Fixed due to !schemas_align, then the join above it tries to
-                // partition that Fixed fragment).
-                let partitionable_children = single_frags
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed;
-                let partitioning = if schemas_align && partitionable_children {
-                    extract_partitioning_equi_keys(&condition, left_col_count)
-                } else {
-                    None
-                };
-
-                if let Some((left_keys, right_keys)) = partitioning {
-                    // Broadcast v2 (2026-06-03): if the right (build)
-                    // subtree is broadcast-eligible, keep the PROBE (left)
-                    // hash-partitioned N-way and the join HashPartitioned
-                    // (N parallel tasks) — ONLY the build switches to
-                    // Broadcast (1 producer, replayed to every probe task
-                    // via `BroadcastOutputBuffer.subscribe()`). Each probe
-                    // task K pulls its colocated probe partition K and the
-                    // FULL broadcast build, then probes locally.
-                    //
-                    // This replaces A2.3 v1, which collapsed the join to a
-                    // Fixed single-task fragment with left→Single. v1 was
-                    // (a) serial on the probe (the q14/q19 regression in
-                    // the A2.4 measurement) and (b) CORRECTNESS-BROKEN when
-                    // the left child was itself a multi-partition HASH
-                    // fragment: forcing its output to Single made the lone
-                    // consumer task pull only partition 0, silently
-                    // dropping the other buckets (measured SF30 q09 =
-                    // 0.496× = exactly half). Keeping the probe N-way both
-                    // fixes correctness and preserves parallelism. Dormant
-                    // when `broadcast_max_build_bytes` / `stats` are None.
-                    if !matches!(
-                        join_type,
-                        arneb_sql_parser::ast::JoinType::Right
-                            | arneb_sql_parser::ast::JoinType::Full
-                    ) && self.is_broadcast_eligible(
-                        &original_right_for_broadcast,
-                        &original_left_for_estimate,
-                    ) {
-                        tracing::debug!(
-                            "fragment_join_branch=v2a_broadcast df_regen=false left_child={} right_child={} partition_count={partition_count}",
-                            left_frags[0].id,
-                            right_frags[0].id
-                        );
-                        // Probe stays hashed on its equi-keys (N partitions,
-                        // one per parallel join task). The right equi-keys
-                        // aren't needed — a broadcast build needs no
-                        // colocation since every task holds the whole build.
-                        let _ = right_keys;
-                        left_frags[0].output_partitioning = PartitioningScheme::Hash {
-                            columns: left_keys,
-                            partition_count,
-                        };
-                        right_frags[0].output_partitioning = PartitioningScheme::Broadcast;
-                        left_frags.append(&mut right_frags);
-
-                        let join_plan = LogicalPlan::Join {
-                            left: Box::new(left_plan),
-                            right: Box::new(right_plan),
-                            join_type,
-                            condition,
-                            dynamic_filter_ids: dynamic_filter_ids.clone(),
-                        };
-                        let join_plan =
-                            restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
-                        let output_schema = join_plan.schema();
-
-                        let join_fragment = PlanFragment {
-                            id: self.next_id(),
-                            fragment_type: FragmentType::HashPartitioned,
-                            root: join_plan,
-                            output_partitioning: PartitioningScheme::Hash {
-                                columns: Vec::new(),
-                                partition_count,
-                            },
-                            source_fragments: left_frags,
-                        };
-
-                        let exchange = LogicalPlan::ExchangeNode {
-                            stage_id: join_fragment.id,
-                            schema: output_schema,
-                        };
-                        return (exchange, vec![join_fragment]);
-                    }
-
-                    // Default path (A2.2 W3-Hash α/β model): both sides
-                    // hash-partitioned on equi-keys, N parallel join
-                    // tasks each pulling colocated partition K.
-                    left_frags[0].output_partitioning = PartitioningScheme::Hash {
-                        columns: left_keys,
-                        partition_count,
-                    };
-                    right_frags[0].output_partitioning = PartitioningScheme::Hash {
-                        columns: right_keys,
-                        partition_count,
-                    };
-                    left_frags.append(&mut right_frags);
-
-                    let join_plan = LogicalPlan::Join {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        join_type,
-                        condition,
-                        dynamic_filter_ids: dynamic_filter_ids.clone(),
-                    };
-                    let join_plan =
-                        restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
-                    let output_schema = join_plan.schema();
-
-                    let join_fragment = PlanFragment {
-                        id: self.next_id(),
-                        fragment_type: FragmentType::HashPartitioned,
-                        root: join_plan,
-                        output_partitioning: PartitioningScheme::Hash {
-                            columns: Vec::new(),
-                            partition_count,
-                        },
-                        source_fragments: left_frags,
-                    };
-
-                    let exchange = LogicalPlan::ExchangeNode {
-                        stage_id: join_fragment.id,
-                        schema: output_schema,
-                    };
-                    (exchange, vec![join_fragment])
-                } else {
-                    // Single-task join fragment, no hash repartitioning of
-                    // children — matches W3-Join MVP behaviour.
-                    left_frags.append(&mut right_frags);
-
-                    let join_plan = LogicalPlan::Join {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        join_type,
-                        condition,
-                        dynamic_filter_ids,
-                    };
-                    let join_plan =
-                        restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
-                    let output_schema = join_plan.schema();
-
-                    let join_fragment = PlanFragment {
-                        id: self.next_id(),
-                        fragment_type: FragmentType::Fixed,
-                        root: join_plan,
-                        output_partitioning: PartitioningScheme::Single,
-                        source_fragments: left_frags,
-                    };
-
-                    let exchange = LogicalPlan::ExchangeNode {
-                        stage_id: join_fragment.id,
-                        schema: output_schema,
-                    };
-                    (exchange, vec![join_fragment])
-                }
+            plan @ LogicalPlan::Aggregate { .. } => {
+                self.split_aggregate(plan, parent_aggregate_projection)
             }
 
-            LogicalPlan::SemiJoin {
-                left,
-                right,
-                left_key,
-                right_key,
-                residual,
-                dynamic_filter_ids,
-                ..
-            } => {
-                let original_left_for_estimate = left.as_ref().clone();
-                let original_right_for_estimate = right.as_ref().clone();
-                let left_key_index = simple_column_index(&left_key);
-                let right_key_index = simple_column_index(&right_key);
-                let prefer_hash_aggregate_build = partitioned_semi_join_enabled()
-                    && matches!((left_key_index, right_key_index), (Some(_), Some(_)))
-                    && self.high_cardinality_aggregate_build(
-                        &original_right_for_estimate,
-                        right_key_index.expect("checked Some above"),
-                    );
-                let (mut left_plan, mut left_frags) = self.split_join_child(*left);
-                let previous_force_parallel_final_agg = self.force_parallel_final_agg;
-                self.force_parallel_final_agg =
-                    previous_force_parallel_final_agg || prefer_hash_aggregate_build;
-                let (mut right_plan, mut right_frags) = self.split_join_child(*right);
-                self.force_parallel_final_agg = previous_force_parallel_final_agg;
-
-                if partitioned_semi_join_enabled()
-                    && left_frags.len() == 1
-                    && right_frags.len() == 1
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed
-                    && left_key_index.is_some()
-                    && right_key_index.is_some()
-                    && (peel_identity_projections_to_aggregate(&original_right_for_estimate)
-                        .is_none()
-                        || prefer_hash_aggregate_build)
-                {
-                    (left_plan, left_frags) =
-                        self.isolate_whole_input_join_child(left_plan, left_frags);
-                    (right_plan, right_frags) =
-                        self.isolate_whole_input_join_child(right_plan, right_frags);
-                }
-
-                if partitioned_semi_join_enabled()
-                    && left_frags.len() == 1
-                    && right_frags.len() == 1
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed
-                    && left_plan.schema().len() == left_frags[0].root.schema().len()
-                    && right_plan.schema().len() == right_frags[0].root.schema().len()
-                    && (peel_identity_projections_to_aggregate(&original_right_for_estimate)
-                        .is_none()
-                        || prefer_hash_aggregate_build)
-                {
-                    if let (Some(left_index), Some(right_index)) = (left_key_index, right_key_index)
-                    {
-                        left_plan =
-                            fold_join_key_projection(left_plan, &mut left_frags, &[left_index]);
-                        right_plan =
-                            fold_join_key_projection(right_plan, &mut right_frags, &[right_index]);
-                    }
-                }
-
-                let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
-                let schemas_align = single_frags
-                    && left_plan.schema().len() == left_frags[0].root.schema().len()
-                    && right_plan.schema().len() == right_frags[0].root.schema().len();
-                let partitionable_children = single_frags
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed;
-                let aggregate_build =
-                    peel_identity_projections_to_aggregate(&original_right_for_estimate).is_some();
-
-                let partitioning = if partitioned_semi_join_enabled()
-                    && schemas_align
-                    && partitionable_children
-                    && (!aggregate_build || prefer_hash_aggregate_build)
-                {
-                    left_key_index.zip(right_key_index)
-                } else {
-                    None
-                };
-
-                if let Some((left_key_index, right_key_index)) = partitioning {
-                    let estimated_rows = self.stats.as_deref().map(|stats| {
-                        let l =
-                            crate::cost::estimated_cardinality(&original_left_for_estimate, stats);
-                        let r =
-                            crate::cost::estimated_cardinality(&original_right_for_estimate, stats);
-                        l.max(r).ceil() as u64
-                    });
-                    let partition_count = choose_partition_count(
-                        self.worker_count,
-                        estimated_rows,
-                        self.hash_partition_target_rows,
-                        self.max_hash_partitions,
-                    );
-
-                    left_frags[0].output_partitioning = PartitioningScheme::Hash {
-                        columns: vec![left_key_index],
-                        partition_count,
-                    };
-                    right_frags[0].output_partitioning = PartitioningScheme::Hash {
-                        columns: vec![right_key_index],
-                        partition_count,
-                    };
-                    for fragment in &mut left_frags {
-                        remove_dynamic_filter_consumers_from_fragment(
-                            fragment,
-                            &dynamic_filter_ids,
-                        );
-                    }
-                    for fragment in &mut right_frags {
-                        remove_dynamic_filter_consumers_from_fragment(
-                            fragment,
-                            &dynamic_filter_ids,
-                        );
-                    }
-                    let probe_side_filter_ids = self.attach_probe_side_filter(
-                        &original_left_for_estimate,
-                        &original_right_for_estimate,
-                        left_key_index,
-                        right_key_index,
-                        &mut right_frags[0],
-                    );
-                    left_frags.append(&mut right_frags);
-
-                    // Partitioned semi joins are exact by key colocation, but
-                    // this first gated path intentionally disables dynamic
-                    // filters so no producer/consumer state crosses partition
-                    // or fragment boundaries with unresolved ownership.
-                    let join_plan = LogicalPlan::SemiJoin {
-                        left: Box::new(remove_dynamic_filter_consumers_for_join(
-                            left_plan,
-                            &dynamic_filter_ids,
-                        )),
-                        right: Box::new(remove_dynamic_filter_consumers_for_join(
-                            right_plan,
-                            &dynamic_filter_ids,
-                        )),
-                        left_key,
-                        right_key,
-                        residual,
-                        dynamic_filter_ids: Vec::new(),
-                        probe_side_filter_ids,
-                    };
-                    let output_schema = join_plan.schema();
-
-                    let join_fragment = PlanFragment {
-                        id: self.next_id(),
-                        fragment_type: FragmentType::HashPartitioned,
-                        root: join_plan,
-                        output_partitioning: PartitioningScheme::Hash {
-                            columns: Vec::new(),
-                            partition_count,
-                        },
-                        source_fragments: left_frags,
-                    };
-
-                    let exchange = LogicalPlan::ExchangeNode {
-                        stage_id: join_fragment.id,
-                        schema: output_schema,
-                    };
-                    return (exchange, vec![join_fragment]);
-                }
-
-                left_frags.append(&mut right_frags);
-
-                let join_plan = LogicalPlan::SemiJoin {
-                    left: Box::new(left_plan),
-                    right: Box::new(right_plan),
-                    left_key,
-                    right_key,
-                    residual,
-                    dynamic_filter_ids,
-                    probe_side_filter_ids: Vec::new(),
-                };
-                let output_schema = join_plan.schema();
-
-                let join_fragment = PlanFragment {
-                    id: self.next_id(),
-                    fragment_type: FragmentType::Fixed,
-                    root: join_plan,
-                    output_partitioning: PartitioningScheme::Single,
-                    source_fragments: left_frags,
-                };
-
-                let exchange = LogicalPlan::ExchangeNode {
-                    stage_id: join_fragment.id,
-                    schema: output_schema,
-                };
-                (exchange, vec![join_fragment])
-            }
-
-            LogicalPlan::AntiJoin {
-                left,
-                right,
-                left_key,
-                right_key,
-                residual,
-                ..
-            } => {
-                let original_left_for_estimate = left.as_ref().clone();
-                let original_right_for_estimate = right.as_ref().clone();
-                let left_key_index = simple_column_index(&left_key);
-                let right_key_index = simple_column_index(&right_key);
-                let prefer_hash_aggregate_build = partitioned_semi_join_enabled()
-                    && matches!((left_key_index, right_key_index), (Some(_), Some(_)))
-                    && self.high_cardinality_aggregate_build(
-                        &original_right_for_estimate,
-                        right_key_index.expect("checked Some above"),
-                    );
-                let (mut left_plan, mut left_frags) = self.split_join_child(*left);
-                let previous_force_parallel_final_agg = self.force_parallel_final_agg;
-                self.force_parallel_final_agg =
-                    previous_force_parallel_final_agg || prefer_hash_aggregate_build;
-                let (mut right_plan, mut right_frags) = self.split_join_child(*right);
-                self.force_parallel_final_agg = previous_force_parallel_final_agg;
-
-                if partitioned_semi_join_enabled()
-                    && left_frags.len() == 1
-                    && right_frags.len() == 1
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed
-                    && left_key_index.is_some()
-                    && right_key_index.is_some()
-                    && (peel_identity_projections_to_aggregate(&original_right_for_estimate)
-                        .is_none()
-                        || prefer_hash_aggregate_build)
-                {
-                    (left_plan, left_frags) =
-                        self.isolate_whole_input_join_child(left_plan, left_frags);
-                    (right_plan, right_frags) =
-                        self.isolate_whole_input_join_child(right_plan, right_frags);
-                }
-
-                if partitioned_semi_join_enabled()
-                    && left_frags.len() == 1
-                    && right_frags.len() == 1
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed
-                    && left_plan.schema().len() == left_frags[0].root.schema().len()
-                    && right_plan.schema().len() == right_frags[0].root.schema().len()
-                    && (peel_identity_projections_to_aggregate(&original_right_for_estimate)
-                        .is_none()
-                        || prefer_hash_aggregate_build)
-                {
-                    if let (Some(left_index), Some(right_index)) = (left_key_index, right_key_index)
-                    {
-                        left_plan =
-                            fold_join_key_projection(left_plan, &mut left_frags, &[left_index]);
-                        right_plan =
-                            fold_join_key_projection(right_plan, &mut right_frags, &[right_index]);
-                    }
-                }
-
-                let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
-                let schemas_align = single_frags
-                    && left_plan.schema().len() == left_frags[0].root.schema().len()
-                    && right_plan.schema().len() == right_frags[0].root.schema().len();
-                let partitionable_children = single_frags
-                    && left_frags[0].fragment_type != FragmentType::Fixed
-                    && right_frags[0].fragment_type != FragmentType::Fixed;
-                let aggregate_build =
-                    peel_identity_projections_to_aggregate(&original_right_for_estimate).is_some();
-
-                let partitioning = if partitioned_semi_join_enabled()
-                    && schemas_align
-                    && partitionable_children
-                    && (!aggregate_build || prefer_hash_aggregate_build)
-                {
-                    left_key_index.zip(right_key_index)
-                } else {
-                    None
-                };
-
-                if let Some((left_key_index, right_key_index)) = partitioning {
-                    let estimated_rows = self.stats.as_deref().map(|stats| {
-                        let l =
-                            crate::cost::estimated_cardinality(&original_left_for_estimate, stats);
-                        let r =
-                            crate::cost::estimated_cardinality(&original_right_for_estimate, stats);
-                        l.max(r).ceil() as u64
-                    });
-                    let partition_count = choose_partition_count(
-                        self.worker_count,
-                        estimated_rows,
-                        self.hash_partition_target_rows,
-                        self.max_hash_partitions,
-                    );
-
-                    left_frags[0].output_partitioning = PartitioningScheme::Hash {
-                        columns: vec![left_key_index],
-                        partition_count,
-                    };
-                    right_frags[0].output_partitioning = PartitioningScheme::Hash {
-                        columns: vec![right_key_index],
-                        partition_count,
-                    };
-                    let probe_side_filter_ids = if Self::inherit_probe_side_filter(
-                        &left_frags[0],
-                        left_key_index,
-                        right_key_index,
-                        &mut right_frags[0],
-                    ) {
-                        Vec::new()
-                    } else {
-                        self.attach_probe_side_filter(
-                            &original_left_for_estimate,
-                            &original_right_for_estimate,
-                            left_key_index,
-                            right_key_index,
-                            &mut right_frags[0],
-                        )
-                    };
-                    left_frags.append(&mut right_frags);
-
-                    let join_plan = LogicalPlan::AntiJoin {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        left_key,
-                        right_key,
-                        residual,
-                        probe_side_filter_ids,
-                    };
-                    let output_schema = join_plan.schema();
-
-                    let join_fragment = PlanFragment {
-                        id: self.next_id(),
-                        fragment_type: FragmentType::HashPartitioned,
-                        root: join_plan,
-                        output_partitioning: PartitioningScheme::Hash {
-                            columns: Vec::new(),
-                            partition_count,
-                        },
-                        source_fragments: left_frags,
-                    };
-
-                    let exchange = LogicalPlan::ExchangeNode {
-                        stage_id: join_fragment.id,
-                        schema: output_schema,
-                    };
-                    return (exchange, vec![join_fragment]);
-                }
-
-                left_frags.append(&mut right_frags);
-
-                let join_plan = LogicalPlan::AntiJoin {
-                    left: Box::new(left_plan),
-                    right: Box::new(right_plan),
-                    left_key,
-                    right_key,
-                    residual,
-                    probe_side_filter_ids: Vec::new(),
-                };
-                let output_schema = join_plan.schema();
-
-                let join_fragment = PlanFragment {
-                    id: self.next_id(),
-                    fragment_type: FragmentType::Fixed,
-                    root: join_plan,
-                    output_partitioning: PartitioningScheme::Single,
-                    source_fragments: left_frags,
-                };
-
-                let exchange = LogicalPlan::ExchangeNode {
-                    stage_id: join_fragment.id,
-                    schema: output_schema,
-                };
-                (exchange, vec![join_fragment])
-            }
-
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                schema,
-            } => {
-                // Two-phase aggregation split (2026-05-26): when ALL
-                // aggregate functions are decomposable, we split into a
-                // PartialAggregate (worker) and a FinalAggregate (coord).
-                // The worker emits one row per (partition × group);
-                // the coord combines partials.
-                //
-                // Cuts coord-side network bytes + HT memory by orders
-                // of magnitude when GROUP BY cardinality is small
-                // (Q01 4 groups, Q09 25 groups, Q14 1 group, etc).
-                //
-                // AVG / COUNT(DISTINCT) require multi-output partial
-                // state (sum + count) or extra hashing and aren't
-                // worth the per-query complexity vs. just running the
-                // existing single-phase aggregate. Those fall back to
-                // the old behavior — `is_decomposable_for_split`
-                // returns false and we keep the original Aggregate.
-                let input = *input;
-                let estimated_rows = self
-                    .stats
-                    .as_deref()
-                    .map(|stats| crate::cost::estimated_cardinality(&input, stats).ceil() as u64);
-                let (input_plan, mut input_frags) = self.split(input);
-                let group_by_only = !group_by.is_empty() && aggr_exprs.is_empty();
-                if !group_by_only && !is_decomposable_for_split(&aggr_exprs) {
-                    return (
-                        LogicalPlan::Aggregate {
-                            input: Box::new(input_plan),
-                            group_by,
-                            aggr_exprs,
-                            schema,
-                        },
-                        input_frags,
-                    );
-                }
-
-                // Partial output schema = group_cols (positions 0..G)
-                // followed by aggregate output cols (positions G..G+A).
-                // For these aggregates the partial output type matches
-                // the original aggregate's output type, so the partial
-                // schema columns can reuse the final-aggregate's output
-                // schema entries.
-                let n_group = group_by.len();
-                let partial_schema = schema.clone();
-
-                // Final aggregate: group_by columns now reference
-                // positions 0..G in the partial output. Aggregate exprs
-                // are remapped: COUNT(*) / COUNT(col) -> SUM(partial_col)
-                // because the partial step already counted rows; the
-                // final step just sums the per-partition counts. SUM /
-                // MIN / MAX keep their function names (idempotent).
-                // Shared by both the fused (map-side) and separate-fragment
-                // paths below.
-                let final_group_by: Vec<PlanExpr> = group_by
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| PlanExpr::Column {
-                        index: i,
-                        name: column_name_for_expr(g, &partial_schema, i),
-                        span: None,
-                    })
-                    .collect();
-                let final_aggr_exprs: Vec<PlanExpr> = aggr_exprs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| build_final_aggr_expr(a, n_group + i, &partial_schema))
-                    .collect();
-
-                // A1 map-side fuse (2026-06-10): when the aggregate's input
-                // is a single scan SOURCE fragment, fold the PartialAggregate
-                // INTO it so it aggregates the scan in-process and emits
-                // partials (O(groups) rows), instead of a separate
-                // `output=Single` fragment that gathers every input row
-                // through a Flight exchange (q01's 177M-row / ~57 MB/s SF30
-                // bottleneck). Mirrors the Filter push-down above: the
-                // partial-agg's input subtree is inlined over the source's
-                // own root, dropping the intervening ExchangeNode.
-                let parallel_final = (parallel_final_agg_enabled()
-                    || self.force_parallel_final_agg)
-                    && n_group > 0
-                    // A GROUP BY with no functions gets a parallel final
-                    // step only under a join (the q97 shape, validated at
-                    // SF30). A standalone DISTINCT keeps its final step at
-                    // the root: that case has not been measured.
-                    && (!group_by_only || self.join_child)
-                    && ((self.join_child
-                        && input_frags.len() == 1
-                        && input_frags[0].source_fragments.is_empty())
-                        || parent_projection_preserves_natural_aggregate_order(
-                            parent_aggregate_projection,
-                            n_group,
-                            aggr_exprs.len(),
-                        ));
-                let partial_hash_keys: Vec<usize> = (0..n_group).collect();
-                let partition_count = choose_partition_count(
-                    self.worker_count,
-                    estimated_rows,
-                    self.hash_partition_target_rows,
-                    self.max_hash_partitions,
-                );
-                let partial_output_partitioning = if parallel_final {
-                    PartitioningScheme::Hash {
-                        columns: partial_hash_keys.clone(),
-                        partition_count,
-                    }
-                } else {
-                    PartitioningScheme::Single
-                };
-                let final_aggregate = |partial_exchange: LogicalPlan| LogicalPlan::FinalAggregate {
-                    input: Box::new(partial_exchange),
-                    group_by: final_group_by.clone(),
-                    aggr_exprs: final_aggr_exprs.clone(),
-                    schema: schema.clone(),
-                };
-                let finish_aggregate_split = |fragmenter: &mut Self,
-                                              partial_exchange: LogicalPlan,
-                                              partial_fragments: Vec<PlanFragment>|
-                 -> (LogicalPlan, Vec<PlanFragment>) {
-                    let final_plan = final_aggregate(partial_exchange);
-                    if !parallel_final {
-                        return (final_plan, partial_fragments);
-                    }
-
-                    let final_schema = final_plan.schema();
-                    let final_fragment = PlanFragment {
-                        id: fragmenter.next_id(),
-                        fragment_type: FragmentType::HashPartitioned,
-                        root: final_plan,
-                        // Empty hash columns means "N-way consumer,
-                        // single output partition per task" in the
-                        // existing distributed hash-join scheduler.
-                        output_partitioning: PartitioningScheme::Hash {
-                            columns: Vec::new(),
-                            partition_count,
-                        },
-                        source_fragments: partial_fragments,
-                    };
-                    let exchange = LogicalPlan::ExchangeNode {
-                        stage_id: final_fragment.id,
-                        schema: final_schema,
-                    };
-                    (exchange, vec![final_fragment])
-                };
-                if input_frags.len() == 1 && input_frags[0].fragment_type == FragmentType::Source {
-                    let src_id = input_frags[0].id;
-                    let fused =
-                        inline_source_exchange(input_plan.clone(), src_id, &input_frags[0].root);
-                    if let Some(fused_input) = fused {
-                        let mut src = input_frags.pop().unwrap();
-                        src.root = LogicalPlan::PartialAggregate {
-                            input: Box::new(fused_input),
-                            group_by: group_by.clone(),
-                            aggr_exprs: aggr_exprs.clone(),
-                            schema: partial_schema.clone(),
-                        };
-                        src.output_partitioning = partial_output_partitioning.clone();
-                        let partial_exchange = LogicalPlan::ExchangeNode {
-                            stage_id: src.id,
-                            schema: partial_schema,
-                        };
-                        return finish_aggregate_split(self, partial_exchange, vec![src]);
-                    }
-                }
-
-                // q08 partial-over-join (default on): when a decomposable
-                // grouped aggregate consumes the output of a single worker-side
-                // join fragment, push the PartialAggregate into that fragment
-                // so join batches are reduced before the fragment exchange.
-                // The coordinator still runs the FinalAggregate and any parent
-                // Projection computes final-only expressions such as num/den.
-                // The fused fragment's output partitioning also sets its task
-                // count, and each task of a partitioned join reads bucket k
-                // of the join's inputs: the fused fragment must keep one task
-                // per join bucket. `None`: fusing would change it, keep the
-                // separate partial fragment.
-                let fused_output = input_frags
-                    .first()
-                    .and_then(|join| fused_join_output(join, &partial_output_partitioning))
-                    .filter(|_| {
-                        partial_agg_over_join_enabled()
-                            && input_frags.len() == 1
-                            && input_frags[0].fragment_type != FragmentType::Fixed
-                            && matches!(input_frags[0].root, LogicalPlan::Join { .. })
-                    });
-                if let Some(fused_output) = fused_output {
-                    let join_id = input_frags[0].id;
-                    if let Some(fused_input) =
-                        inline_source_exchange(input_plan.clone(), join_id, &input_frags[0].root)
-                    {
-                        let mut join_fragment = input_frags.pop().unwrap();
-                        join_fragment.root = LogicalPlan::PartialAggregate {
-                            input: Box::new(fused_input),
-                            group_by: group_by.clone(),
-                            aggr_exprs: aggr_exprs.clone(),
-                            schema: partial_schema.clone(),
-                        };
-                        join_fragment.output_partitioning = fused_output;
-                        let partial_exchange = LogicalPlan::ExchangeNode {
-                            stage_id: join_fragment.id,
-                            schema: partial_schema,
-                        };
-                        return finish_aggregate_split(self, partial_exchange, vec![join_fragment]);
-                    }
-                }
-
-                // Separate-fragment path: the input isn't a single scan
-                // source (e.g. a post-join aggregate, whose input is already
-                // reduced). Keep the partial in its own single-task fragment.
-                let partial_aggregate = LogicalPlan::PartialAggregate {
-                    input: Box::new(input_plan),
-                    group_by: group_by.clone(),
-                    aggr_exprs: aggr_exprs.clone(),
-                    schema: partial_schema.clone(),
-                };
-
-                let partial_fragment = PlanFragment {
-                    id: self.next_id(),
-                    fragment_type: FragmentType::Fixed,
-                    root: partial_aggregate,
-                    output_partitioning: partial_output_partitioning,
-                    source_fragments: input_frags,
-                };
-
-                let partial_exchange = LogicalPlan::ExchangeNode {
-                    stage_id: partial_fragment.id,
-                    schema: partial_schema,
-                };
-
-                finish_aggregate_split(self, partial_exchange, vec![partial_fragment])
-            }
-
-            LogicalPlan::RollupAggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                schema,
-            } => {
-                let pre_aggregated = rollup_partial_agg_enabled()
-                    && (aggr_exprs.is_empty() || is_decomposable_for_split(&aggr_exprs));
-                let (root, schema, input_frags) = if pre_aggregated {
-                    // Aggregate once at the finest level (all keys). That
-                    // Aggregate gets the usual partial/final split, so the
-                    // workers reduce the rows before the exchange. Every
-                    // rollup level is then computed from those groups
-                    // instead of from the raw rows (#232).
-                    let (inner, rollup) =
-                        pre_aggregate_rollup(*input, group_by, aggr_exprs, schema);
-                    let previous = std::mem::replace(&mut self.join_child, false);
-                    let (inner_plan, input_frags) = self.split(inner);
-                    self.join_child = previous;
-                    let root = rollup(inner_plan);
-                    let schema = root.schema();
-                    (root, schema, input_frags)
-                } else {
-                    let (input_plan, input_frags) = self.split(*input);
-                    let root = LogicalPlan::RollupAggregate {
-                        input: Box::new(input_plan),
-                        group_by,
-                        aggr_exprs,
-                        schema: schema.clone(),
-                    };
-                    (root, schema, input_frags)
-                };
-                let fragment = PlanFragment {
-                    id: self.next_id(),
-                    fragment_type: FragmentType::Fixed,
-                    root,
-                    output_partitioning: PartitioningScheme::Single,
-                    source_fragments: input_frags,
-                };
-                let exchange = LogicalPlan::ExchangeNode {
-                    stage_id: fragment.id,
-                    schema,
-                };
-                (exchange, vec![fragment])
-            }
+            plan @ LogicalPlan::RollupAggregate { .. } => self.split_rollup_aggregate(plan),
 
             // Like a plain Projection: evaluated in its input's fragment.
             LogicalPlan::ProjectSet {
@@ -3602,6 +2378,1209 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             // Pass through nodes that don't need fragmentation.
             other => (other, vec![]),
         }
+    }
+
+    // The large arms of `split_with_parent_aggregate_projection` live in their
+    // own functions so each level of that recursion only reserves the stack of
+    // the arm it takes. Unoptimized builds otherwise reserve every arm's locals
+    // in one frame, and deep plans (TPC-DS q39b) overflow a 2 MiB thread stack.
+    fn split_join(&mut self, plan: LogicalPlan) -> (LogicalPlan, Vec<PlanFragment>) {
+        let LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            mut condition,
+            mut dynamic_filter_ids,
+        } = plan
+        else {
+            unreachable!("split_join is only called on a Join")
+        };
+        let mut left_input = *left;
+        let mut right_input = *right;
+        let mut restore_swapped_output = None;
+
+        // N3 fix (2026-05-28): capture the UN-SPLIT right plan
+        // for the broadcast eligibility check. After
+        // `self.split(*right)` runs, `right_plan` becomes a
+        // bare `ExchangeNode` placeholder pointing at the
+        // newly created child fragment, and
+        // `estimated_cardinality(ExchangeNode)` always returns
+        // `DEFAULT_TABLE_SIZE` (10000) — so `is_broadcast_eligible`
+        // was passing for nearly every right side regardless
+        // of actual size, including 60 M-row filtered lineitem
+        // in Q14/Q19. Cloning the boxed right is cheap (a
+        // LogicalPlan tree is a handful of nodes).
+        let mut original_right_for_broadcast = right_input.clone();
+        // dist-adaptive-partition: same trap — the adaptive count must
+        // estimate cardinality from the UN-SPLIT subtrees. After split,
+        // `left_plan`/`right_plan` are bare `ExchangeNode` placeholders
+        // whose `estimated_cardinality` is `DEFAULT_TABLE_SIZE` (10000),
+        // which would pin the fan-out to the worker-count floor.
+        let mut original_left_for_estimate = left_input.clone();
+
+        if broadcast_build_side_swap_enabled()
+            && matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
+            && self.broadcast_max_build_bytes.is_some()
+            && self.stats.is_some()
+            && !self
+                .is_broadcast_eligible(&original_right_for_broadcast, &original_left_for_estimate)
+            && self
+                .is_broadcast_eligible(&original_left_for_estimate, &original_right_for_broadcast)
+        {
+            let old_left_width = original_left_for_estimate.schema().len();
+            let old_right_width = original_right_for_broadcast.schema().len();
+            if let Some((left_keys, right_keys)) =
+                extract_partitioning_equi_keys(&condition, old_left_width)
+            {
+                let original_schema = {
+                    let mut schema = original_left_for_estimate.schema();
+                    schema.extend(original_right_for_broadcast.schema());
+                    schema
+                };
+                std::mem::swap(&mut left_input, &mut right_input);
+                std::mem::swap(
+                    &mut original_left_for_estimate,
+                    &mut original_right_for_broadcast,
+                );
+                left_input =
+                    remove_dynamic_filter_consumers_for_join(left_input, &dynamic_filter_ids);
+                right_input =
+                    remove_dynamic_filter_consumers_for_join(right_input, &dynamic_filter_ids);
+                condition = remap_join_condition_for_swapped_join(
+                    condition,
+                    old_left_width,
+                    old_right_width,
+                );
+                let _swapped_left_keys = right_keys;
+                let _swapped_right_keys = left_keys;
+                dynamic_filter_ids.clear();
+                let regen_enabled = swap_df_regen_enabled();
+                tracing::debug!(
+                        "fragment_join_branch=swap df_regen={regen_enabled} old_left_width={old_left_width} old_right_width={old_right_width}"
+                    );
+                if regen_enabled {
+                    let regenerated_join = assign_for_join(
+                        left_input,
+                        right_input,
+                        join_type,
+                        condition,
+                        &self.swap_df_allocator,
+                    );
+                    let LogicalPlan::Join {
+                        left,
+                        right,
+                        condition: regenerated_condition,
+                        dynamic_filter_ids: regenerated_dynamic_filter_ids,
+                        ..
+                    } = regenerated_join
+                    else {
+                        unreachable!("assign_for_join always returns a Join");
+                    };
+                    left_input = *left;
+                    right_input = *right;
+                    condition = regenerated_condition;
+                    dynamic_filter_ids = regenerated_dynamic_filter_ids;
+                }
+                restore_swapped_output = Some(SwappedJoinOutputRestore {
+                    old_left_width,
+                    old_right_width,
+                    original_schema,
+                });
+            }
+        }
+
+        // Preserve an eligible broadcast build before considering a row-based swap.
+        if restore_swapped_output.is_none()
+            && matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
+            && self.stats.is_some()
+            && !self
+                .is_broadcast_eligible(&original_right_for_broadcast, &original_left_for_estimate)
+        {
+            let old_left_width = original_left_for_estimate.schema().len();
+            let old_right_width = original_right_for_broadcast.schema().len();
+            let pure_equi = extract_pure_equi_join_keys(&condition, old_left_width).is_some();
+            let estimates = self.stats.as_deref().and_then(|stats| {
+                partitioned_build_side_swap_estimates(
+                    &original_left_for_estimate,
+                    &original_right_for_broadcast,
+                    stats,
+                )
+            });
+            if pure_equi {
+                if let Some((left_rows, right_rows)) = estimates {
+                    let original_schema = {
+                        let mut schema = original_left_for_estimate.schema();
+                        schema.extend(original_right_for_broadcast.schema());
+                        schema
+                    };
+                    std::mem::swap(&mut left_input, &mut right_input);
+                    std::mem::swap(
+                        &mut original_left_for_estimate,
+                        &mut original_right_for_broadcast,
+                    );
+                    left_input =
+                        remove_dynamic_filter_consumers_for_join(left_input, &dynamic_filter_ids);
+                    right_input =
+                        remove_dynamic_filter_consumers_for_join(right_input, &dynamic_filter_ids);
+                    condition = remap_join_condition_for_swapped_join(
+                        condition,
+                        old_left_width,
+                        old_right_width,
+                    );
+                    dynamic_filter_ids.clear();
+                    restore_swapped_output = Some(SwappedJoinOutputRestore {
+                        old_left_width,
+                        old_right_width,
+                        original_schema,
+                    });
+                    tracing::info!(
+                        target: "arneb::planner",
+                        left_rows,
+                        right_rows,
+                        "partitioned build-side swap applied"
+                    );
+                }
+            }
+        }
+
+        let (left_plan, left_frags) = self.split_join_child(left_input);
+        let (right_plan, right_frags) = self.split_join_child(right_input);
+        // Only introduce a boundary when the original join would run
+        // in several tasks (or be folded into a multi-task probe).
+        // A fixed join can safely read the whole-input operator in
+        // its own fragment, and must retain that plan shape.
+        let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
+        let would_partition = single_frags
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed
+            && left_plan.schema().len() == left_frags[0].root.schema().len()
+            && right_plan.schema().len() == right_frags[0].root.schema().len()
+            && extract_partitioning_equi_keys(&condition, left_plan.schema().len()).is_some();
+        let would_inline = matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
+            && single_frags
+            && matches!(
+                left_frags[0].fragment_type,
+                FragmentType::HashPartitioned | FragmentType::Source
+            )
+            && self
+                .is_broadcast_eligible(&original_right_for_broadcast, &original_left_for_estimate);
+        let (mut left_plan, mut left_frags) = if would_partition || would_inline {
+            self.isolate_whole_input_join_child(left_plan, left_frags)
+        } else {
+            (left_plan, left_frags)
+        };
+        let broadcast_build = self
+            .is_broadcast_eligible(&original_right_for_broadcast, &original_left_for_estimate)
+            && !matches!(
+                join_type,
+                arneb_sql_parser::ast::JoinType::Right | arneb_sql_parser::ast::JoinType::Full
+            );
+        let (mut right_plan, mut right_frags) = if would_partition && !broadcast_build {
+            self.isolate_whole_input_join_child(right_plan, right_frags)
+        } else {
+            (right_plan, right_frags)
+        };
+
+        // Broadcast v2b (2026-06-03): INLINE a broadcast-build join
+        // into the probe fragment when the probe is already a
+        // partitioned (N-task) fragment. The probe keeps its
+        // partitioning (a broadcast build needs no colocation), so
+        // there is NO probe re-hash and NO new probe stage — a
+        // left-deep chain of broadcast joins collapses into ONE
+        // probe fragment with sibling Broadcast build sources.
+        // Mirrors Trino's REPLICATE exchange not cutting the probe
+        // fragment (`PlanFragmenter.visitExchange`), confirmed by
+        // 2026-06-03 cross-engine research. This eliminates BOTH
+        // the per-level probe re-shuffle (q09's ~50 GB) AND the
+        // per-level re-partition+rebuild barrier (the
+        // first_batch≈elapsed serialization), since the small
+        // broadcast build has a fast barrier and the probe streams
+        // straight through.
+        //
+        // Gate: only when the probe child is ALREADY HashPartitioned
+        // (multi-task). For a bare-scan probe, inlining would
+        // serialize the join to one task — those fall through to the
+        // v2a path below (re-hash probe N-way, broadcast build, N
+        // parallel join tasks), which keeps parallelism without the
+        // q14-style serial-probe regression. INNER/LEFT only (the
+        // probe is the left side; broadcast preserves its
+        // partitioning for these — research-confirmed). Dormant
+        // unless `broadcast_max_build_bytes` + `stats` are set.
+        if matches!(join_type, arneb_sql_parser::ast::JoinType::Inner)
+            && left_frags.len() == 1
+            && right_frags.len() == 1
+            && matches!(
+                left_frags[0].fragment_type,
+                FragmentType::HashPartitioned | FragmentType::Source
+            )
+            && self
+                .is_broadcast_eligible(&original_right_for_broadcast, &original_left_for_estimate)
+        {
+            let mut build_frag = right_frags.pop().unwrap();
+            build_frag.output_partitioning = PartitioningScheme::Broadcast;
+            // Push the join INTO the probe fragment. Its root
+            // becomes Join(probe_root, ExchangeNode(build)); the
+            // build joins as a sibling source. output_partitioning
+            // and fragment_type are UNCHANGED — broadcast preserves
+            // the probe's existing N-way partitioning, so the next
+            // join up still sees an N-partition exchange.
+            let probe_id = left_frags[0].id;
+            let scan_root = std::mem::replace(&mut left_frags[0].root, LogicalPlan::OneRow);
+            let mut probe_root = replace_first_exchange_or_fallback(left_plan, probe_id, scan_root);
+            let mut build_plan = right_plan;
+            let regen_enabled = swap_df_regen_enabled();
+            tracing::debug!(
+                    "fragment_join_branch=v2b_inline df_regen={regen_enabled} probe_fragment={} build_fragment={}",
+                    left_frags[0].id,
+                    build_frag.id
+                );
+            if regen_enabled {
+                probe_root =
+                    remove_dynamic_filter_consumers_for_join(probe_root, &dynamic_filter_ids);
+                build_plan =
+                    remove_dynamic_filter_consumers_for_join(build_plan, &dynamic_filter_ids);
+                build_frag.root =
+                    remove_dynamic_filter_consumers_for_join(build_frag.root, &dynamic_filter_ids);
+                dynamic_filter_ids.clear();
+                let regenerated_join = assign_for_join(
+                    probe_root,
+                    build_plan,
+                    join_type,
+                    condition,
+                    &self.swap_df_allocator,
+                );
+                let LogicalPlan::Join {
+                    left,
+                    right,
+                    condition: regenerated_condition,
+                    dynamic_filter_ids: regenerated_dynamic_filter_ids,
+                    ..
+                } = regenerated_join
+                else {
+                    unreachable!("assign_for_join always returns a Join");
+                };
+                probe_root = *left;
+                build_plan = *right;
+                condition = regenerated_condition;
+                dynamic_filter_ids = regenerated_dynamic_filter_ids;
+            }
+            let join_plan = LogicalPlan::Join {
+                left: Box::new(probe_root),
+                right: Box::new(build_plan),
+                join_type,
+                condition,
+                dynamic_filter_ids,
+            };
+            let join_plan = restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
+            let output_schema = join_plan.schema();
+            left_frags[0].root = join_plan;
+            left_frags[0].source_fragments.push(build_frag);
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: left_frags[0].id,
+                schema: output_schema,
+            };
+            return (exchange, left_frags);
+        }
+
+        // M×N step 4 (2026-05-20): drop the `fragment_type == Source`
+        // requirement from the A.4-era gate. With M×N runtime wired
+        // (commit aa05e1f), an upstream HashPartitioned child whose
+        // output_partitioning we overwrite here will re-hash its
+        // output on the new keys via worker-side RepartitionExec.
+        //
+        // Preconditions for safely setting children's output_partitioning:
+        //   (i)  `frags.len() == 1` — avoid mis-partitioning Union etc.
+        //        where `frags[0]` would silently skip siblings.
+        //   (ii) `plan.schema().len() == frags[0].root.schema().len()`
+        //        — column indices extracted from the JOIN condition
+        //        reference `left_plan`/`right_plan` schemas. When a
+        //        schema-changing wrapper (Aggregate, projection) sits
+        //        between the join and its child fragment, those
+        //        indices no longer correspond to columns in the
+        //        child's schema. Setting `frags[0].output_partitioning`
+        //        to those indices hashes rows on the WRONG columns
+        //        and silently drops joined rows downstream. Q02
+        //        (Aggregate(ExchangeNode) right child) is the
+        //        canonical case.
+        let left_col_count = left_plan.schema().len();
+        if let Some((left_keys, right_keys)) =
+            extract_partitioning_equi_keys(&condition, left_col_count)
+        {
+            if left_frags.len() == 1
+                && right_frags.len() == 1
+                && left_frags[0].fragment_type != FragmentType::Fixed
+                && right_frags[0].fragment_type != FragmentType::Fixed
+                && left_plan.schema().len() == left_frags[0].root.schema().len()
+                && right_plan.schema().len() == right_frags[0].root.schema().len()
+                && (!self.is_broadcast_eligible(
+                    &original_right_for_broadcast,
+                    &original_left_for_estimate,
+                ) || matches!(
+                    join_type,
+                    arneb_sql_parser::ast::JoinType::Right | arneb_sql_parser::ast::JoinType::Full
+                ))
+            {
+                left_plan = fold_join_key_projection(left_plan, &mut left_frags, &left_keys);
+                right_plan = fold_join_key_projection(right_plan, &mut right_frags, &right_keys);
+            }
+        }
+        // dist-adaptive-partition: choose the hash fan-out from the
+        // cluster size and the rows flowing through this exchange
+        // (the larger of the two children being repartitioned), instead
+        // of the old fixed 2. Without stats the estimate is `None` and
+        // the rule falls back to a worker-count-only count.
+        let estimated_rows = self.stats.as_deref().map(|stats| {
+            let l = crate::cost::estimated_cardinality(&original_left_for_estimate, stats);
+            let r = crate::cost::estimated_cardinality(&original_right_for_broadcast, stats);
+            l.max(r).ceil() as u64
+        });
+        let partition_count = choose_partition_count(
+            self.worker_count,
+            estimated_rows,
+            self.hash_partition_target_rows,
+            self.max_hash_partitions,
+        );
+        // dist-mxn-nested-joins T2 (2026-06-05): env-gated trace of the
+        // per-join count choice + what each child's output count was
+        // BEFORE this join overwrites it. Confirms the `o_i` flow:
+        // this join writes its own `partition_count` onto its children,
+        // while its own output is later overwritten by its parent — the
+        // non-uniformity that breaks the M==N exchange invariant.
+        if std::env::var("ARNEB_TRACE_FRAGMENTS")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
+        {
+            let lc = left_frags
+                .first()
+                .map(|f| (f.id.0, f.output_partitioning.partition_count()));
+            let rc = right_frags
+                .first()
+                .map(|f| (f.id.0, f.output_partitioning.partition_count()));
+            eprintln!(
+                    "[FRAGTRACE] CHOOSE join o_i={partition_count} est_rows={estimated_rows:?} left_child(id,prev_n)={lc:?} right_child(id,prev_n)={rc:?}"
+                );
+        }
+        tracing::debug!(
+            worker_count = self.worker_count,
+            estimated_rows = ?estimated_rows,
+            target_rows = self.hash_partition_target_rows,
+            max_partitions = self.max_hash_partitions,
+            partition_count,
+            "dist-adaptive-partition: hash fan-out chosen"
+        );
+        let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
+        let schemas_align = single_frags
+            && left_plan.schema().len() == left_frags[0].root.schema().len()
+            && right_plan.schema().len() == right_frags[0].root.schema().len();
+        // Fixed children can't honour a non-Single output_partitioning
+        // override: the coord match `(Fixed, _) -> (1, 1)` sends 1 task
+        // with 1 output partition, no RepartitionExec wrap. Setting
+        // their output to non-empty Hash here creates a mismatch where
+        // the consumer expects N partitions but upstream emits 1 →
+        // silent data loss. The canonical case is Q02 after JoinReorder
+        // inlines the subquery Aggregate mid-chain (one join becomes
+        // Fixed due to !schemas_align, then the join above it tries to
+        // partition that Fixed fragment).
+        let partitionable_children = single_frags
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed;
+        let partitioning = if schemas_align && partitionable_children {
+            extract_partitioning_equi_keys(&condition, left_col_count)
+        } else {
+            None
+        };
+
+        if let Some((left_keys, right_keys)) = partitioning {
+            // Broadcast v2 (2026-06-03): if the right (build)
+            // subtree is broadcast-eligible, keep the PROBE (left)
+            // hash-partitioned N-way and the join HashPartitioned
+            // (N parallel tasks) — ONLY the build switches to
+            // Broadcast (1 producer, replayed to every probe task
+            // via `BroadcastOutputBuffer.subscribe()`). Each probe
+            // task K pulls its colocated probe partition K and the
+            // FULL broadcast build, then probes locally.
+            //
+            // This replaces A2.3 v1, which collapsed the join to a
+            // Fixed single-task fragment with left→Single. v1 was
+            // (a) serial on the probe (the q14/q19 regression in
+            // the A2.4 measurement) and (b) CORRECTNESS-BROKEN when
+            // the left child was itself a multi-partition HASH
+            // fragment: forcing its output to Single made the lone
+            // consumer task pull only partition 0, silently
+            // dropping the other buckets (measured SF30 q09 =
+            // 0.496× = exactly half). Keeping the probe N-way both
+            // fixes correctness and preserves parallelism. Dormant
+            // when `broadcast_max_build_bytes` / `stats` are None.
+            if !matches!(
+                join_type,
+                arneb_sql_parser::ast::JoinType::Right | arneb_sql_parser::ast::JoinType::Full
+            ) && self
+                .is_broadcast_eligible(&original_right_for_broadcast, &original_left_for_estimate)
+            {
+                tracing::debug!(
+                        "fragment_join_branch=v2a_broadcast df_regen=false left_child={} right_child={} partition_count={partition_count}",
+                        left_frags[0].id,
+                        right_frags[0].id
+                    );
+                // Probe stays hashed on its equi-keys (N partitions,
+                // one per parallel join task). The right equi-keys
+                // aren't needed — a broadcast build needs no
+                // colocation since every task holds the whole build.
+                let _ = right_keys;
+                left_frags[0].output_partitioning = PartitioningScheme::Hash {
+                    columns: left_keys,
+                    partition_count,
+                };
+                right_frags[0].output_partitioning = PartitioningScheme::Broadcast;
+                left_frags.append(&mut right_frags);
+
+                let join_plan = LogicalPlan::Join {
+                    left: Box::new(left_plan),
+                    right: Box::new(right_plan),
+                    join_type,
+                    condition,
+                    dynamic_filter_ids: dynamic_filter_ids.clone(),
+                };
+                let join_plan =
+                    restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
+                let output_schema = join_plan.schema();
+
+                let join_fragment = PlanFragment {
+                    id: self.next_id(),
+                    fragment_type: FragmentType::HashPartitioned,
+                    root: join_plan,
+                    output_partitioning: PartitioningScheme::Hash {
+                        columns: Vec::new(),
+                        partition_count,
+                    },
+                    source_fragments: left_frags,
+                };
+
+                let exchange = LogicalPlan::ExchangeNode {
+                    stage_id: join_fragment.id,
+                    schema: output_schema,
+                };
+                return (exchange, vec![join_fragment]);
+            }
+
+            // Default path (A2.2 W3-Hash α/β model): both sides
+            // hash-partitioned on equi-keys, N parallel join
+            // tasks each pulling colocated partition K.
+            left_frags[0].output_partitioning = PartitioningScheme::Hash {
+                columns: left_keys,
+                partition_count,
+            };
+            right_frags[0].output_partitioning = PartitioningScheme::Hash {
+                columns: right_keys,
+                partition_count,
+            };
+            left_frags.append(&mut right_frags);
+
+            let join_plan = LogicalPlan::Join {
+                left: Box::new(left_plan),
+                right: Box::new(right_plan),
+                join_type,
+                condition,
+                dynamic_filter_ids: dynamic_filter_ids.clone(),
+            };
+            let join_plan = restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
+            let output_schema = join_plan.schema();
+
+            let join_fragment = PlanFragment {
+                id: self.next_id(),
+                fragment_type: FragmentType::HashPartitioned,
+                root: join_plan,
+                output_partitioning: PartitioningScheme::Hash {
+                    columns: Vec::new(),
+                    partition_count,
+                },
+                source_fragments: left_frags,
+            };
+
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: join_fragment.id,
+                schema: output_schema,
+            };
+            (exchange, vec![join_fragment])
+        } else {
+            // Single-task join fragment, no hash repartitioning of
+            // children — matches W3-Join MVP behaviour.
+            left_frags.append(&mut right_frags);
+
+            let join_plan = LogicalPlan::Join {
+                left: Box::new(left_plan),
+                right: Box::new(right_plan),
+                join_type,
+                condition,
+                dynamic_filter_ids,
+            };
+            let join_plan = restore_swapped_join_output(join_plan, restore_swapped_output.as_ref());
+            let output_schema = join_plan.schema();
+
+            let join_fragment = PlanFragment {
+                id: self.next_id(),
+                fragment_type: FragmentType::Fixed,
+                root: join_plan,
+                output_partitioning: PartitioningScheme::Single,
+                source_fragments: left_frags,
+            };
+
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: join_fragment.id,
+                schema: output_schema,
+            };
+            (exchange, vec![join_fragment])
+        }
+    }
+
+    fn split_semi_join(&mut self, plan: LogicalPlan) -> (LogicalPlan, Vec<PlanFragment>) {
+        let LogicalPlan::SemiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            dynamic_filter_ids,
+            ..
+        } = plan
+        else {
+            unreachable!("split_semi_join is only called on a SemiJoin")
+        };
+        let original_left_for_estimate = left.as_ref().clone();
+        let original_right_for_estimate = right.as_ref().clone();
+        let left_key_index = simple_column_index(&left_key);
+        let right_key_index = simple_column_index(&right_key);
+        let prefer_hash_aggregate_build = partitioned_semi_join_enabled()
+            && matches!((left_key_index, right_key_index), (Some(_), Some(_)))
+            && self.high_cardinality_aggregate_build(
+                &original_right_for_estimate,
+                right_key_index.expect("checked Some above"),
+            );
+        let (mut left_plan, mut left_frags) = self.split_join_child(*left);
+        let previous_force_parallel_final_agg = self.force_parallel_final_agg;
+        self.force_parallel_final_agg =
+            previous_force_parallel_final_agg || prefer_hash_aggregate_build;
+        let (mut right_plan, mut right_frags) = self.split_join_child(*right);
+        self.force_parallel_final_agg = previous_force_parallel_final_agg;
+
+        if partitioned_semi_join_enabled()
+            && left_frags.len() == 1
+            && right_frags.len() == 1
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed
+            && left_key_index.is_some()
+            && right_key_index.is_some()
+            && (peel_identity_projections_to_aggregate(&original_right_for_estimate).is_none()
+                || prefer_hash_aggregate_build)
+        {
+            (left_plan, left_frags) = self.isolate_whole_input_join_child(left_plan, left_frags);
+            (right_plan, right_frags) =
+                self.isolate_whole_input_join_child(right_plan, right_frags);
+        }
+
+        if partitioned_semi_join_enabled()
+            && left_frags.len() == 1
+            && right_frags.len() == 1
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed
+            && left_plan.schema().len() == left_frags[0].root.schema().len()
+            && right_plan.schema().len() == right_frags[0].root.schema().len()
+            && (peel_identity_projections_to_aggregate(&original_right_for_estimate).is_none()
+                || prefer_hash_aggregate_build)
+        {
+            if let (Some(left_index), Some(right_index)) = (left_key_index, right_key_index) {
+                left_plan = fold_join_key_projection(left_plan, &mut left_frags, &[left_index]);
+                right_plan = fold_join_key_projection(right_plan, &mut right_frags, &[right_index]);
+            }
+        }
+
+        let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
+        let schemas_align = single_frags
+            && left_plan.schema().len() == left_frags[0].root.schema().len()
+            && right_plan.schema().len() == right_frags[0].root.schema().len();
+        let partitionable_children = single_frags
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed;
+        let aggregate_build =
+            peel_identity_projections_to_aggregate(&original_right_for_estimate).is_some();
+
+        let partitioning = if partitioned_semi_join_enabled()
+            && schemas_align
+            && partitionable_children
+            && (!aggregate_build || prefer_hash_aggregate_build)
+        {
+            left_key_index.zip(right_key_index)
+        } else {
+            None
+        };
+
+        if let Some((left_key_index, right_key_index)) = partitioning {
+            let estimated_rows = self.stats.as_deref().map(|stats| {
+                let l = crate::cost::estimated_cardinality(&original_left_for_estimate, stats);
+                let r = crate::cost::estimated_cardinality(&original_right_for_estimate, stats);
+                l.max(r).ceil() as u64
+            });
+            let partition_count = choose_partition_count(
+                self.worker_count,
+                estimated_rows,
+                self.hash_partition_target_rows,
+                self.max_hash_partitions,
+            );
+
+            left_frags[0].output_partitioning = PartitioningScheme::Hash {
+                columns: vec![left_key_index],
+                partition_count,
+            };
+            right_frags[0].output_partitioning = PartitioningScheme::Hash {
+                columns: vec![right_key_index],
+                partition_count,
+            };
+            for fragment in &mut left_frags {
+                remove_dynamic_filter_consumers_from_fragment(fragment, &dynamic_filter_ids);
+            }
+            for fragment in &mut right_frags {
+                remove_dynamic_filter_consumers_from_fragment(fragment, &dynamic_filter_ids);
+            }
+            let probe_side_filter_ids = self.attach_probe_side_filter(
+                &original_left_for_estimate,
+                &original_right_for_estimate,
+                left_key_index,
+                right_key_index,
+                &mut right_frags[0],
+            );
+            left_frags.append(&mut right_frags);
+
+            // Partitioned semi joins are exact by key colocation, but
+            // this first gated path intentionally disables dynamic
+            // filters so no producer/consumer state crosses partition
+            // or fragment boundaries with unresolved ownership.
+            let join_plan = LogicalPlan::SemiJoin {
+                left: Box::new(remove_dynamic_filter_consumers_for_join(
+                    left_plan,
+                    &dynamic_filter_ids,
+                )),
+                right: Box::new(remove_dynamic_filter_consumers_for_join(
+                    right_plan,
+                    &dynamic_filter_ids,
+                )),
+                left_key,
+                right_key,
+                residual,
+                dynamic_filter_ids: Vec::new(),
+                probe_side_filter_ids,
+            };
+            let output_schema = join_plan.schema();
+
+            let join_fragment = PlanFragment {
+                id: self.next_id(),
+                fragment_type: FragmentType::HashPartitioned,
+                root: join_plan,
+                output_partitioning: PartitioningScheme::Hash {
+                    columns: Vec::new(),
+                    partition_count,
+                },
+                source_fragments: left_frags,
+            };
+
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: join_fragment.id,
+                schema: output_schema,
+            };
+            return (exchange, vec![join_fragment]);
+        }
+
+        left_frags.append(&mut right_frags);
+
+        let join_plan = LogicalPlan::SemiJoin {
+            left: Box::new(left_plan),
+            right: Box::new(right_plan),
+            left_key,
+            right_key,
+            residual,
+            dynamic_filter_ids,
+            probe_side_filter_ids: Vec::new(),
+        };
+        let output_schema = join_plan.schema();
+
+        let join_fragment = PlanFragment {
+            id: self.next_id(),
+            fragment_type: FragmentType::Fixed,
+            root: join_plan,
+            output_partitioning: PartitioningScheme::Single,
+            source_fragments: left_frags,
+        };
+
+        let exchange = LogicalPlan::ExchangeNode {
+            stage_id: join_fragment.id,
+            schema: output_schema,
+        };
+        (exchange, vec![join_fragment])
+    }
+
+    fn split_anti_join(&mut self, plan: LogicalPlan) -> (LogicalPlan, Vec<PlanFragment>) {
+        let LogicalPlan::AntiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            ..
+        } = plan
+        else {
+            unreachable!("split_anti_join is only called on an AntiJoin")
+        };
+        let original_left_for_estimate = left.as_ref().clone();
+        let original_right_for_estimate = right.as_ref().clone();
+        let left_key_index = simple_column_index(&left_key);
+        let right_key_index = simple_column_index(&right_key);
+        let prefer_hash_aggregate_build = partitioned_semi_join_enabled()
+            && matches!((left_key_index, right_key_index), (Some(_), Some(_)))
+            && self.high_cardinality_aggregate_build(
+                &original_right_for_estimate,
+                right_key_index.expect("checked Some above"),
+            );
+        let (mut left_plan, mut left_frags) = self.split_join_child(*left);
+        let previous_force_parallel_final_agg = self.force_parallel_final_agg;
+        self.force_parallel_final_agg =
+            previous_force_parallel_final_agg || prefer_hash_aggregate_build;
+        let (mut right_plan, mut right_frags) = self.split_join_child(*right);
+        self.force_parallel_final_agg = previous_force_parallel_final_agg;
+
+        if partitioned_semi_join_enabled()
+            && left_frags.len() == 1
+            && right_frags.len() == 1
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed
+            && left_key_index.is_some()
+            && right_key_index.is_some()
+            && (peel_identity_projections_to_aggregate(&original_right_for_estimate).is_none()
+                || prefer_hash_aggregate_build)
+        {
+            (left_plan, left_frags) = self.isolate_whole_input_join_child(left_plan, left_frags);
+            (right_plan, right_frags) =
+                self.isolate_whole_input_join_child(right_plan, right_frags);
+        }
+
+        if partitioned_semi_join_enabled()
+            && left_frags.len() == 1
+            && right_frags.len() == 1
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed
+            && left_plan.schema().len() == left_frags[0].root.schema().len()
+            && right_plan.schema().len() == right_frags[0].root.schema().len()
+            && (peel_identity_projections_to_aggregate(&original_right_for_estimate).is_none()
+                || prefer_hash_aggregate_build)
+        {
+            if let (Some(left_index), Some(right_index)) = (left_key_index, right_key_index) {
+                left_plan = fold_join_key_projection(left_plan, &mut left_frags, &[left_index]);
+                right_plan = fold_join_key_projection(right_plan, &mut right_frags, &[right_index]);
+            }
+        }
+
+        let single_frags = left_frags.len() == 1 && right_frags.len() == 1;
+        let schemas_align = single_frags
+            && left_plan.schema().len() == left_frags[0].root.schema().len()
+            && right_plan.schema().len() == right_frags[0].root.schema().len();
+        let partitionable_children = single_frags
+            && left_frags[0].fragment_type != FragmentType::Fixed
+            && right_frags[0].fragment_type != FragmentType::Fixed;
+        let aggregate_build =
+            peel_identity_projections_to_aggregate(&original_right_for_estimate).is_some();
+
+        let partitioning = if partitioned_semi_join_enabled()
+            && schemas_align
+            && partitionable_children
+            && (!aggregate_build || prefer_hash_aggregate_build)
+        {
+            left_key_index.zip(right_key_index)
+        } else {
+            None
+        };
+
+        if let Some((left_key_index, right_key_index)) = partitioning {
+            let estimated_rows = self.stats.as_deref().map(|stats| {
+                let l = crate::cost::estimated_cardinality(&original_left_for_estimate, stats);
+                let r = crate::cost::estimated_cardinality(&original_right_for_estimate, stats);
+                l.max(r).ceil() as u64
+            });
+            let partition_count = choose_partition_count(
+                self.worker_count,
+                estimated_rows,
+                self.hash_partition_target_rows,
+                self.max_hash_partitions,
+            );
+
+            left_frags[0].output_partitioning = PartitioningScheme::Hash {
+                columns: vec![left_key_index],
+                partition_count,
+            };
+            right_frags[0].output_partitioning = PartitioningScheme::Hash {
+                columns: vec![right_key_index],
+                partition_count,
+            };
+            let probe_side_filter_ids = if Self::inherit_probe_side_filter(
+                &left_frags[0],
+                left_key_index,
+                right_key_index,
+                &mut right_frags[0],
+            ) {
+                Vec::new()
+            } else {
+                self.attach_probe_side_filter(
+                    &original_left_for_estimate,
+                    &original_right_for_estimate,
+                    left_key_index,
+                    right_key_index,
+                    &mut right_frags[0],
+                )
+            };
+            left_frags.append(&mut right_frags);
+
+            let join_plan = LogicalPlan::AntiJoin {
+                left: Box::new(left_plan),
+                right: Box::new(right_plan),
+                left_key,
+                right_key,
+                residual,
+                probe_side_filter_ids,
+            };
+            let output_schema = join_plan.schema();
+
+            let join_fragment = PlanFragment {
+                id: self.next_id(),
+                fragment_type: FragmentType::HashPartitioned,
+                root: join_plan,
+                output_partitioning: PartitioningScheme::Hash {
+                    columns: Vec::new(),
+                    partition_count,
+                },
+                source_fragments: left_frags,
+            };
+
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: join_fragment.id,
+                schema: output_schema,
+            };
+            return (exchange, vec![join_fragment]);
+        }
+
+        left_frags.append(&mut right_frags);
+
+        let join_plan = LogicalPlan::AntiJoin {
+            left: Box::new(left_plan),
+            right: Box::new(right_plan),
+            left_key,
+            right_key,
+            residual,
+            probe_side_filter_ids: Vec::new(),
+        };
+        let output_schema = join_plan.schema();
+
+        let join_fragment = PlanFragment {
+            id: self.next_id(),
+            fragment_type: FragmentType::Fixed,
+            root: join_plan,
+            output_partitioning: PartitioningScheme::Single,
+            source_fragments: left_frags,
+        };
+
+        let exchange = LogicalPlan::ExchangeNode {
+            stage_id: join_fragment.id,
+            schema: output_schema,
+        };
+        (exchange, vec![join_fragment])
+    }
+
+    fn split_aggregate(
+        &mut self,
+        plan: LogicalPlan,
+        parent_aggregate_projection: Option<&[PlanExpr]>,
+    ) -> (LogicalPlan, Vec<PlanFragment>) {
+        let LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } = plan
+        else {
+            unreachable!("split_aggregate is only called on an Aggregate")
+        };
+        // Two-phase aggregation split (2026-05-26): when ALL
+        // aggregate functions are decomposable, we split into a
+        // PartialAggregate (worker) and a FinalAggregate (coord).
+        // The worker emits one row per (partition × group);
+        // the coord combines partials.
+        //
+        // Cuts coord-side network bytes + HT memory by orders
+        // of magnitude when GROUP BY cardinality is small
+        // (Q01 4 groups, Q09 25 groups, Q14 1 group, etc).
+        //
+        // AVG / COUNT(DISTINCT) require multi-output partial
+        // state (sum + count) or extra hashing and aren't
+        // worth the per-query complexity vs. just running the
+        // existing single-phase aggregate. Those fall back to
+        // the old behavior — `is_decomposable_for_split`
+        // returns false and we keep the original Aggregate.
+        let input = *input;
+        let estimated_rows = self
+            .stats
+            .as_deref()
+            .map(|stats| crate::cost::estimated_cardinality(&input, stats).ceil() as u64);
+        let (input_plan, mut input_frags) = self.split(input);
+        let group_by_only = !group_by.is_empty() && aggr_exprs.is_empty();
+        if !group_by_only && !is_decomposable_for_split(&aggr_exprs) {
+            return (
+                LogicalPlan::Aggregate {
+                    input: Box::new(input_plan),
+                    group_by,
+                    aggr_exprs,
+                    schema,
+                },
+                input_frags,
+            );
+        }
+
+        // Partial output schema = group_cols (positions 0..G)
+        // followed by aggregate output cols (positions G..G+A).
+        // For these aggregates the partial output type matches
+        // the original aggregate's output type, so the partial
+        // schema columns can reuse the final-aggregate's output
+        // schema entries.
+        let n_group = group_by.len();
+        let partial_schema = schema.clone();
+
+        // Final aggregate: group_by columns now reference
+        // positions 0..G in the partial output. Aggregate exprs
+        // are remapped: COUNT(*) / COUNT(col) -> SUM(partial_col)
+        // because the partial step already counted rows; the
+        // final step just sums the per-partition counts. SUM /
+        // MIN / MAX keep their function names (idempotent).
+        // Shared by both the fused (map-side) and separate-fragment
+        // paths below.
+        let final_group_by: Vec<PlanExpr> = group_by
+            .iter()
+            .enumerate()
+            .map(|(i, g)| PlanExpr::Column {
+                index: i,
+                name: column_name_for_expr(g, &partial_schema, i),
+                span: None,
+            })
+            .collect();
+        let final_aggr_exprs: Vec<PlanExpr> = aggr_exprs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| build_final_aggr_expr(a, n_group + i, &partial_schema))
+            .collect();
+
+        // A1 map-side fuse (2026-06-10): when the aggregate's input
+        // is a single scan SOURCE fragment, fold the PartialAggregate
+        // INTO it so it aggregates the scan in-process and emits
+        // partials (O(groups) rows), instead of a separate
+        // `output=Single` fragment that gathers every input row
+        // through a Flight exchange (q01's 177M-row / ~57 MB/s SF30
+        // bottleneck). Mirrors the Filter push-down above: the
+        // partial-agg's input subtree is inlined over the source's
+        // own root, dropping the intervening ExchangeNode.
+        let parallel_final = (parallel_final_agg_enabled()
+                || self.force_parallel_final_agg)
+                && n_group > 0
+                // A GROUP BY with no functions gets a parallel final
+                // step only under a join (the q97 shape, validated at
+                // SF30). A standalone DISTINCT keeps its final step at
+                // the root: that case has not been measured.
+                && (!group_by_only || self.join_child)
+                && ((self.join_child
+                    && input_frags.len() == 1
+                    && input_frags[0].source_fragments.is_empty())
+                    || parent_projection_preserves_natural_aggregate_order(
+                        parent_aggregate_projection,
+                        n_group,
+                        aggr_exprs.len(),
+                    ));
+        let partial_hash_keys: Vec<usize> = (0..n_group).collect();
+        let partition_count = choose_partition_count(
+            self.worker_count,
+            estimated_rows,
+            self.hash_partition_target_rows,
+            self.max_hash_partitions,
+        );
+        let partial_output_partitioning = if parallel_final {
+            PartitioningScheme::Hash {
+                columns: partial_hash_keys.clone(),
+                partition_count,
+            }
+        } else {
+            PartitioningScheme::Single
+        };
+        let final_aggregate = |partial_exchange: LogicalPlan| LogicalPlan::FinalAggregate {
+            input: Box::new(partial_exchange),
+            group_by: final_group_by.clone(),
+            aggr_exprs: final_aggr_exprs.clone(),
+            schema: schema.clone(),
+        };
+        let finish_aggregate_split = |fragmenter: &mut Self,
+                                      partial_exchange: LogicalPlan,
+                                      partial_fragments: Vec<PlanFragment>|
+         -> (LogicalPlan, Vec<PlanFragment>) {
+            let final_plan = final_aggregate(partial_exchange);
+            if !parallel_final {
+                return (final_plan, partial_fragments);
+            }
+
+            let final_schema = final_plan.schema();
+            let final_fragment = PlanFragment {
+                id: fragmenter.next_id(),
+                fragment_type: FragmentType::HashPartitioned,
+                root: final_plan,
+                // Empty hash columns means "N-way consumer,
+                // single output partition per task" in the
+                // existing distributed hash-join scheduler.
+                output_partitioning: PartitioningScheme::Hash {
+                    columns: Vec::new(),
+                    partition_count,
+                },
+                source_fragments: partial_fragments,
+            };
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: final_fragment.id,
+                schema: final_schema,
+            };
+            (exchange, vec![final_fragment])
+        };
+        if input_frags.len() == 1 && input_frags[0].fragment_type == FragmentType::Source {
+            let src_id = input_frags[0].id;
+            let fused = inline_source_exchange(input_plan.clone(), src_id, &input_frags[0].root);
+            if let Some(fused_input) = fused {
+                let mut src = input_frags.pop().unwrap();
+                src.root = LogicalPlan::PartialAggregate {
+                    input: Box::new(fused_input),
+                    group_by: group_by.clone(),
+                    aggr_exprs: aggr_exprs.clone(),
+                    schema: partial_schema.clone(),
+                };
+                src.output_partitioning = partial_output_partitioning.clone();
+                let partial_exchange = LogicalPlan::ExchangeNode {
+                    stage_id: src.id,
+                    schema: partial_schema,
+                };
+                return finish_aggregate_split(self, partial_exchange, vec![src]);
+            }
+        }
+
+        // q08 partial-over-join (default on): when a decomposable
+        // grouped aggregate consumes the output of a single worker-side
+        // join fragment, push the PartialAggregate into that fragment
+        // so join batches are reduced before the fragment exchange.
+        // The coordinator still runs the FinalAggregate and any parent
+        // Projection computes final-only expressions such as num/den.
+        // The fused fragment's output partitioning also sets its task
+        // count, and each task of a partitioned join reads bucket k
+        // of the join's inputs: the fused fragment must keep one task
+        // per join bucket. `None`: fusing would change it, keep the
+        // separate partial fragment.
+        let fused_output = input_frags
+            .first()
+            .and_then(|join| fused_join_output(join, &partial_output_partitioning))
+            .filter(|_| {
+                partial_agg_over_join_enabled()
+                    && input_frags.len() == 1
+                    && input_frags[0].fragment_type != FragmentType::Fixed
+                    && matches!(input_frags[0].root, LogicalPlan::Join { .. })
+            });
+        if let Some(fused_output) = fused_output {
+            let join_id = input_frags[0].id;
+            if let Some(fused_input) =
+                inline_source_exchange(input_plan.clone(), join_id, &input_frags[0].root)
+            {
+                let mut join_fragment = input_frags.pop().unwrap();
+                join_fragment.root = LogicalPlan::PartialAggregate {
+                    input: Box::new(fused_input),
+                    group_by: group_by.clone(),
+                    aggr_exprs: aggr_exprs.clone(),
+                    schema: partial_schema.clone(),
+                };
+                join_fragment.output_partitioning = fused_output;
+                let partial_exchange = LogicalPlan::ExchangeNode {
+                    stage_id: join_fragment.id,
+                    schema: partial_schema,
+                };
+                return finish_aggregate_split(self, partial_exchange, vec![join_fragment]);
+            }
+        }
+
+        // Separate-fragment path: the input isn't a single scan
+        // source (e.g. a post-join aggregate, whose input is already
+        // reduced). Keep the partial in its own single-task fragment.
+        let partial_aggregate = LogicalPlan::PartialAggregate {
+            input: Box::new(input_plan),
+            group_by: group_by.clone(),
+            aggr_exprs: aggr_exprs.clone(),
+            schema: partial_schema.clone(),
+        };
+
+        let partial_fragment = PlanFragment {
+            id: self.next_id(),
+            fragment_type: FragmentType::Fixed,
+            root: partial_aggregate,
+            output_partitioning: partial_output_partitioning,
+            source_fragments: input_frags,
+        };
+
+        let partial_exchange = LogicalPlan::ExchangeNode {
+            stage_id: partial_fragment.id,
+            schema: partial_schema,
+        };
+
+        finish_aggregate_split(self, partial_exchange, vec![partial_fragment])
+    }
+
+    fn split_rollup_aggregate(&mut self, plan: LogicalPlan) -> (LogicalPlan, Vec<PlanFragment>) {
+        let LogicalPlan::RollupAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } = plan
+        else {
+            unreachable!("split_rollup_aggregate is only called on a RollupAggregate")
+        };
+        let pre_aggregated = rollup_partial_agg_enabled()
+            && (aggr_exprs.is_empty() || is_decomposable_for_split(&aggr_exprs));
+        let (root, schema, input_frags) = if pre_aggregated {
+            // Aggregate once at the finest level (all keys). That
+            // Aggregate gets the usual partial/final split, so the
+            // workers reduce the rows before the exchange. Every
+            // rollup level is then computed from those groups
+            // instead of from the raw rows (#232).
+            let (inner, rollup) = pre_aggregate_rollup(*input, group_by, aggr_exprs, schema);
+            let previous = std::mem::replace(&mut self.join_child, false);
+            let (inner_plan, input_frags) = self.split(inner);
+            self.join_child = previous;
+            let root = rollup(inner_plan);
+            let schema = root.schema();
+            (root, schema, input_frags)
+        } else {
+            let (input_plan, input_frags) = self.split(*input);
+            let root = LogicalPlan::RollupAggregate {
+                input: Box::new(input_plan),
+                group_by,
+                aggr_exprs,
+                schema: schema.clone(),
+            };
+            (root, schema, input_frags)
+        };
+        let fragment = PlanFragment {
+            id: self.next_id(),
+            fragment_type: FragmentType::Fixed,
+            root,
+            output_partitioning: PartitioningScheme::Single,
+            source_fragments: input_frags,
+        };
+        let exchange = LogicalPlan::ExchangeNode {
+            stage_id: fragment.id,
+            schema,
+        };
+        (exchange, vec![fragment])
     }
 }
 

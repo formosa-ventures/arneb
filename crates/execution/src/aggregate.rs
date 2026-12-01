@@ -91,6 +91,9 @@ pub trait GroupedAccumulator: Send + Sync {
     /// `group_ids.len()` MUST equal `values.len()`.
     fn add_input(&mut self, group_ids: &[u32], values: &ArrayRef) -> Result<(), ExecutionError>;
 
+    /// Drop variable-size payloads once these groups have been emitted.
+    fn release_payloads(&mut self, _groups: std::ops::Range<usize>) {}
+
     /// Materialise the aggregate for a single group.
     fn evaluate(&self, group_id: u32) -> Result<ScalarValue, ExecutionError>;
 
@@ -1631,6 +1634,18 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
         Ok(bytes)
     }
 
+    fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
+        for group in &mut self.groups[groups] {
+            let rows = std::mem::take(&mut group.rows);
+            self.payload_bytes -= vec_bytes(&rows, 0);
+            for row in rows {
+                self.payload_bytes -= vec_bytes(&row.keys, 0)
+                    + row.keys.iter().map(scalar_heap_bytes).sum::<usize>()
+                    + scalar_heap_bytes(&row.value);
+            }
+        }
+    }
+
     fn ensure_capacity(&mut self, n: usize) {
         if self.groups.len() < n {
             self.groups.resize_with(n, ArrayAggBuffer::default);
@@ -1958,6 +1973,14 @@ impl GroupedAccumulator for GroupedPercentileAccumulator {
             bytes += (projected - capacity) * size_of::<ScalarValue>();
         }
         Ok(bytes)
+    }
+
+    fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
+        for group in &mut self.groups[groups] {
+            let values = std::mem::take(group);
+            self.payload_bytes -=
+                vec_bytes(&values, 0) + values.iter().map(scalar_heap_bytes).sum::<usize>();
+        }
     }
 
     fn ensure_capacity(&mut self, n: usize) {
@@ -2585,6 +2608,12 @@ impl GroupedAccumulator for GroupedMinAccumulator {
         Ok(self.heap_bytes(groups) + ord_input_payload_bytes(values))
     }
 
+    fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
+        for slot in &mut self.state[groups] {
+            self.payload_bytes -= slot.take().as_ref().map_or(0, OrdScalar::heap_bytes);
+        }
+    }
+
     fn ensure_capacity(&mut self, n: usize) {
         if self.state.len() < n {
             self.state.resize(n, None);
@@ -2682,6 +2711,12 @@ impl GroupedAccumulator for GroupedMaxAccumulator {
         values: &ArrayRef,
     ) -> Result<usize, ExecutionError> {
         Ok(self.heap_bytes(groups) + ord_input_payload_bytes(values))
+    }
+
+    fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
+        for slot in &mut self.state[groups] {
+            self.payload_bytes -= slot.take().as_ref().map_or(0, OrdScalar::heap_bytes);
+        }
     }
 
     fn ensure_capacity(&mut self, n: usize) {

@@ -2296,3 +2296,176 @@ fn benchmark_catalog(which: &str) -> CatalogManager {
     manager.register_catalog("default", catalog);
     manager
 }
+
+// ---------------------------------------------------------------------------
+// An inner join on the preserved side of a LEFT JOIN runs below it.
+// ---------------------------------------------------------------------------
+//
+// `(sales LEFT JOIN returns) JOIN date_dim JOIN item ...` joins every sales
+// row to its returns before any dimension filter applies. Measured on TPC-DS
+// SF30 (coordinator and two workers) with q80's UNION ALL branches planned
+// apart, each branch hash-partitioned its whole fact table for the LEFT JOIN
+// (85 M `store_sales` rows, 4.4 GB, per worker): q80 took 68.7 s and 7.5 GB
+// instead of 50.9 s and 1.2 GB. q40 has the same shape on its own.
+// `(A LEFT JOIN B) JOIN D ON <A and D only>` returns the same rows as
+// `(A JOIN D) LEFT JOIN B`, so the dimensions can filter the fact rows first.
+
+/// Plans each named benchmark query and runs the logical optimizer on it.
+fn optimized_benchmark_plans(
+    which: &'static str,
+    names: &'static [&'static str],
+) -> Vec<(String, LogicalPlan)> {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../benchmarks")
+                        .join(which)
+                        .join("queries");
+                    let catalog = benchmark_catalog(which);
+                    let mut plans = Vec::new();
+                    for name in names {
+                        let text = std::fs::read_to_string(root.join(format!("{name}.sql")))
+                            .expect("query file");
+                        let sql = text.trim().trim_end_matches(';');
+                        plans.push((format!("{which} {name}"), optimized_in(&catalog, sql).await));
+                    }
+                    plans
+                })
+        })
+        .expect("planning thread")
+        .join()
+        .expect("planning benchmark queries")
+}
+
+/// Plans one statement against the TPC-DS catalog and optimizes it.
+fn optimized_tpcds_plan(sql: &'static str) -> LogicalPlan {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async move { optimized_in(&benchmark_catalog("tpcds"), sql).await })
+        })
+        .expect("planning thread")
+        .join()
+        .expect("planning")
+}
+
+async fn optimized_in(catalog: &CatalogManager, sql: &str) -> LogicalPlan {
+    let stmt = arneb_sql_parser::parse(sql).expect("parse");
+    let (plan, _) = QueryPlanner::new(catalog)
+        .plan_statement_with_context(&stmt)
+        .await
+        .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
+    LogicalOptimizer::default_rules()
+        .optimize(plan)
+        .expect("optimize")
+}
+
+/// The preserved input of every LEFT or RIGHT join in the plan: the side
+/// whose rows all reach the output.
+fn outer_join_preserved_sides(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
+    let mut sides = Vec::new();
+    collect_preserved_sides(plan, &mut sides);
+    sides
+}
+
+fn collect_preserved_sides<'a>(plan: &'a LogicalPlan, sides: &mut Vec<&'a LogicalPlan>) {
+    if let LogicalPlan::Join {
+        left,
+        right,
+        join_type,
+        ..
+    } = plan
+    {
+        match join_type {
+            JoinType::Left => sides.push(left),
+            JoinType::Right => sides.push(right),
+            _ => {}
+        }
+    }
+    for child in arneb_planner::plan_children(plan) {
+        collect_preserved_sides(child, sides);
+    }
+}
+
+/// The names of the tables a plan scans.
+fn scanned_tables(plan: &LogicalPlan) -> Vec<String> {
+    let mut tables = Vec::new();
+    collect_scanned_tables(plan, &mut tables);
+    tables
+}
+
+fn collect_scanned_tables(plan: &LogicalPlan, tables: &mut Vec<String>) {
+    if let LogicalPlan::TableScan { table, .. } = plan {
+        tables.push(table.table.clone());
+    }
+    for child in arneb_planner::plan_children(plan) {
+        collect_scanned_tables(child, tables);
+    }
+}
+
+#[test]
+fn the_dimension_joins_of_a_fact_left_joined_to_its_returns_run_below_the_left_join() {
+    for (name, plan) in optimized_benchmark_plans("tpcds", &["q40", "q80"]) {
+        let sides = outer_join_preserved_sides(&plan);
+        assert!(!sides.is_empty(), "{name}: no outer join:\n{plan}");
+        for side in sides {
+            let tables = scanned_tables(side);
+            for dimension in ["date_dim", "item"] {
+                assert!(
+                    tables.iter().any(|t| t == dimension),
+                    "{name}: {dimension} is joined above the LEFT JOIN:\n{plan}"
+                );
+            }
+        }
+    }
+}
+
+/// The same when the dimension is written before the parenthesized LEFT JOIN.
+#[test]
+fn a_dimension_written_before_the_left_join_also_runs_below_it() {
+    let plan = optimized_tpcds_plan(
+        "SELECT count(*), count(cr_order_number) FROM date_dim \
+         JOIN (catalog_sales LEFT JOIN catalog_returns \
+               ON cs_order_number = cr_order_number AND cs_item_sk = cr_item_sk) \
+         ON d_date_sk = cs_sold_date_sk WHERE d_year = 2000",
+    );
+    let sides = outer_join_preserved_sides(&plan);
+    assert_eq!(sides.len(), 1, "{plan}");
+    assert!(
+        scanned_tables(sides[0]).iter().any(|t| t == "date_dim"),
+        "date_dim is joined above the LEFT JOIN:\n{plan}"
+    );
+}
+
+/// q93 joins `reason` on a column of `store_returns`, the side the LEFT JOIN
+/// may fill with NULLs, so that join stays above it.
+#[test]
+fn a_join_that_reads_the_returns_side_stays_above_the_left_join() {
+    for (name, plan) in optimized_benchmark_plans("tpcds", &["q93"]) {
+        for side in outer_join_preserved_sides(&plan) {
+            assert!(
+                !scanned_tables(side).iter().any(|t| t == "reason"),
+                "{name}: reason is joined below the LEFT JOIN:\n{plan}"
+            );
+        }
+    }
+    let plan = optimized_tpcds_plan(
+        "SELECT count(*) FROM catalog_sales LEFT JOIN catalog_returns \
+         ON cs_order_number = cr_order_number AND cs_item_sk = cr_item_sk \
+         JOIN date_dim ON cr_returned_date_sk = d_date_sk WHERE d_year = 2000",
+    );
+    for side in outer_join_preserved_sides(&plan) {
+        assert!(
+            !scanned_tables(side).iter().any(|t| t == "date_dim"),
+            "date_dim, joined on a returns column, is joined below the LEFT JOIN:\n{plan}"
+        );
+    }
+}

@@ -33,6 +33,7 @@ pub mod coercion_matrix;
 pub mod correlated_exists_to_leftjoin;
 pub mod decorrelate_exists;
 pub mod eager_aggregation;
+pub mod inner_join_below_left_join;
 pub mod join_reorder;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
@@ -48,6 +49,7 @@ pub use assign_dynamic_filter_ids::AssignDynamicFilterIds;
 pub use correlated_exists_to_leftjoin::CorrelatedExistsToLeftJoin;
 pub use decorrelate_exists::DecorrelateExists;
 pub use eager_aggregation::EagerAggregation;
+pub use inner_join_below_left_join::InnerJoinBelowLeftJoin;
 pub use join_reorder::{JoinReorder, ReorderAnnotation, ReorderConfig};
 pub use minimal_join_carry::{minimal_join_carry_enabled, MinimalJoinCarry};
 pub use narrow_decimals::{narrow_decimals_enabled, NarrowDecimals};
@@ -925,6 +927,8 @@ impl Analyzer {
             Box::new(EagerAggregation::new()),
             Box::new(SemiJoinToInnerJoin::new()),
             Box::new(JoinReorder::new()),
+            // Runs after JoinReorder so the inner joins keep its order.
+            Box::new(InnerJoinBelowLeftJoin::new()),
             Box::new(PullupSemiAnti::new()),
             Box::new(DecorrelateExists::new()),
             Box::new(MinimalJoinCarry::new()),

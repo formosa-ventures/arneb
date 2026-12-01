@@ -122,7 +122,7 @@ fn rewrite(plan: LogicalPlan, stats: &CatalogStats) -> LogicalPlan {
     recurse_children(plan, &mut |child| rewrite(child, stats))
 }
 
-fn recurse_children<F>(plan: LogicalPlan, f: &mut F) -> LogicalPlan
+pub(crate) fn recurse_children<F>(plan: LogicalPlan, f: &mut F) -> LogicalPlan
 where
     F: FnMut(LogicalPlan) -> LogicalPlan,
 {
@@ -585,7 +585,7 @@ fn expr_refs_within(expr: &PlanExpr, width: usize) -> bool {
     ok
 }
 
-fn rewrite_expr<F>(expr: PlanExpr, f: &mut F) -> Option<PlanExpr>
+pub(crate) fn rewrite_expr<F>(expr: PlanExpr, f: &mut F) -> Option<PlanExpr>
 where
     F: FnMut(usize, String, Option<arneb_sql_parser::Span>) -> Option<PlanExpr>,
 {

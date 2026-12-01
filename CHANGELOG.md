@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.2.4](https://github.com/formosa-ventures/arneb/compare/v0.2.3...v0.2.4) (2026-12-01)
+
+
+### Features
+
+* **execution:** profile event for the streaming hash-join probe ([#300](https://github.com/formosa-ventures/arneb/issues/300)) ([57fac7a](https://github.com/formosa-ventures/arneb/commit/57fac7a691dd863fbaeebfebe71c853f60b45ac4))
+* **execution:** say whether a streaming probe was polled ([#348](https://github.com/formosa-ventures/arneb/issues/348)) ([a7126aa](https://github.com/formosa-ventures/arneb/commit/a7126aa11f82ad14026294b2157ecf6852c98146))
+* **postgresql:** add a catalog setting for aggregate pushdown ([#344](https://github.com/formosa-ventures/arneb/issues/344)) ([7152603](https://github.com/formosa-ventures/arneb/commit/7152603c3938a60676a07c620b4d2c33d3d99860))
+* **postgresql:** push down boolean aggregates ([#350](https://github.com/formosa-ventures/arneb/issues/350)) ([dba0da4](https://github.com/formosa-ventures/arneb/commit/dba0da49c23349794ff3594257c7ac4a0abd44cc))
+* **postgresql:** push down TopN queries ([#355](https://github.com/formosa-ventures/arneb/issues/355)) ([d16ba58](https://github.com/formosa-ventures/arneb/commit/d16ba58daae9e91903d95895428d61d7280534ef))
+
+
+### Bug Fixes
+
+* **execution:** account aggregate state at its real size ([#308](https://github.com/formosa-ventures/arneb/issues/308)) ([3e821e5](https://github.com/formosa-ventures/arneb/commit/3e821e587fa3d634c7b23e3c66ff9425c0dbdf01))
+* **execution:** count(NULL) counts no rows ([#323](https://github.com/formosa-ventures/arneb/issues/323)) ([d61829e](https://github.com/formosa-ventures/arneb/commit/d61829ec3ba2c260976ef32dcfb8e63fbaa8179e))
+* **execution:** enforce single-partition complete aggregate pushdown ([#343](https://github.com/formosa-ventures/arneb/issues/343)) ([3f16a8e](https://github.com/formosa-ventures/arneb/commit/3f16a8e6d30a033b2ee15832c0740af003c13eeb))
+* **execution:** fail a BIGINT SUM that overflows; sum a distributed AVG(bigint) as DOUBLE ([#347](https://github.com/formosa-ventures/arneb/issues/347)) ([039255f](https://github.com/formosa-ventures/arneb/commit/039255fda030c73d607be6519defa7fae83f03db)), closes [#345](https://github.com/formosa-ventures/arneb/issues/345)
+* **execution:** fail cleanly when the compact &lt;&gt; build can't re-read its input ([#332](https://github.com/formosa-ventures/arneb/issues/332)) ([389fab6](https://github.com/formosa-ventures/arneb/commit/389fab6ac4b77a6da42be410e5ddcd61139152ee)), closes [#325](https://github.com/formosa-ventures/arneb/issues/325)
+* **execution:** stop an operator's spawned tasks when its output is dropped ([#337](https://github.com/formosa-ventures/arneb/issues/337)) ([6f41b22](https://github.com/formosa-ventures/arneb/commit/6f41b224c547584f68604cdb915542651c2b6e89)), closes [#335](https://github.com/formosa-ventures/arneb/issues/335)
+* **execution:** stream the hash-join probe side by default ([#299](https://github.com/formosa-ventures/arneb/issues/299)) ([c9af5ed](https://github.com/formosa-ventures/arneb/commit/c9af5ed57fef59078efc6733f02ea13750ea633c))
+* **planner:** count same-column point filters once ([#353](https://github.com/formosa-ventures/arneb/issues/353)) ([6c5a1cb](https://github.com/formosa-ventures/arneb/commit/6c5a1cb46fc86d442fa1094694ce5a29425a0aca))
+* **planner:** estimate IS NULL on the outer join's null side ([#307](https://github.com/formosa-ventures/arneb/issues/307)) ([dfb6477](https://github.com/formosa-ventures/arneb/commit/dfb6477f059ed40e8ae6e86a92e74ff4805de9b7))
+* **planner:** follow up the [#359](https://github.com/formosa-ventures/arneb/issues/359) review ([#390](https://github.com/formosa-ventures/arneb/issues/390)) ([fe4657d](https://github.com/formosa-ventures/arneb/commit/fe4657dec8a7e8e71f856011961a23401e2520ff))
+* **planner:** keep the fragmenter's recursion frames small ([#389](https://github.com/formosa-ventures/arneb/issues/389)) ([252f1e1](https://github.com/formosa-ventures/arneb/commit/252f1e1250750248a7171f12e856256052c32a25))
+* **planner:** resolve column statistics by position, not name ([#356](https://github.com/formosa-ventures/arneb/issues/356)) ([6f1b6e2](https://github.com/formosa-ventures/arneb/commit/6f1b6e28873821a685a0098862de4f8d7d13bfdc))
+* **planner:** stop borrowing statistics by name at aggregates ([#392](https://github.com/formosa-ventures/arneb/issues/392)) ([ab28075](https://github.com/formosa-ventures/arneb/commit/ab280753179f111e2f75054fd49ffd3828c2e98e))
+* **protocol:** report data errors with their SQLSTATE and Trino code ([#289](https://github.com/formosa-ventures/arneb/issues/289)) ([f3ff005](https://github.com/formosa-ventures/arneb/commit/f3ff005c4611e471c8779e06765a46b28895c883))
+* **server:** end a worker's drain once the coordinator stops answering ([#334](https://github.com/formosa-ventures/arneb/issues/334)) ([db70126](https://github.com/formosa-ventures/arneb/commit/db701269b6f23004b7d49579f96dd445fcacb771))
+
+
+### Performance Improvements
+
+* **execution:** prune columns through UNION ALL, DISTINCT and Window ([#338](https://github.com/formosa-ventures/arneb/issues/338)) ([1861dac](https://github.com/formosa-ventures/arneb/commit/1861dac68d65f0326c8d2ed233466f67c13e69d7))
+* **execution:** share one spill encoder across partitions ([#340](https://github.com/formosa-ventures/arneb/issues/340)) ([d706719](https://github.com/formosa-ventures/arneb/commit/d7067196d6bf79780d1d46f9d5d11d158bb1e44d)), closes [#317](https://github.com/formosa-ventures/arneb/issues/317)
+* **execution:** spill later rows of resident aggregate groups ([#341](https://github.com/formosa-ventures/arneb/issues/341)) ([4e3e708](https://github.com/formosa-ventures/arneb/commit/4e3e708be3c5572b0d900016a8eb224850055c85))
+* **execution:** spread a single-partition scan probe across cores ([#361](https://github.com/formosa-ventures/arneb/issues/361)) ([734120b](https://github.com/formosa-ventures/arneb/commit/734120bfa63aa3505894f16cd9dbf942c4bb6361))
+* **planner:** filter group keys below the aggregate ([#354](https://github.com/formosa-ventures/arneb/issues/354)) ([e0c78ac](https://github.com/formosa-ventures/arneb/commit/e0c78ac1cce3986cb173ee9f87171fb44df8e022))
+* **planner:** join dimensions before a LEFT JOIN to returns ([#388](https://github.com/formosa-ventures/arneb/issues/388)) ([ee26919](https://github.com/formosa-ventures/arneb/commit/ee26919f0c47c2f1cd08f74937116fa3e9fe4323))
+* **planner:** place a semi join below the inner joins it filters ([#339](https://github.com/formosa-ventures/arneb/issues/339)) ([3f4076a](https://github.com/formosa-ventures/arneb/commit/3f4076ae275f5f5f10f2e0facd908d53c2f65ef0))
+* **planner:** pre-aggregate a distributed ROLLUP at its finest level ([#362](https://github.com/formosa-ventures/arneb/issues/362)) ([6a69c4a](https://github.com/formosa-ventures/arneb/commit/6a69c4a89b942ab46b989cd0150fe186b28c6eca)), closes [#232](https://github.com/formosa-ventures/arneb/issues/232)
+* **planner:** read UNION ALL branches in source fragments ([#359](https://github.com/formosa-ventures/arneb/issues/359)) ([661a907](https://github.com/formosa-ventures/arneb/commit/661a907769d347c9e5bd3d1388e7afadaac3c6f9))
+* **planner:** split a GROUP BY that has no aggregates ([#320](https://github.com/formosa-ventures/arneb/issues/320)) ([127a7f2](https://github.com/formosa-ventures/arneb/commit/127a7f28dc9db70c5de438d90b91d44a5a35a404))
+* **postgresql:** push down a GROUP BY that has no aggregate functions ([#352](https://github.com/formosa-ventures/arneb/issues/352)) ([d9ad20c](https://github.com/formosa-ventures/arneb/commit/d9ad20c44e96072f8aeed25df48397e9d6b7386f))
+* **protocol:** run a repeated scalar subquery once ([#349](https://github.com/formosa-ventures/arneb/issues/349)) ([1364daf](https://github.com/formosa-ventures/arneb/commit/1364dafa3c48235e750fe80be2cfb344b21bd4ff))
+
 ## [0.2.3](https://github.com/formosa-ventures/arneb/compare/v0.2.2...v0.2.3) (2026-11-27)
 
 

@@ -68,6 +68,6 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 pgwire = { workspace = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
 rust_decimal = { version = "1", default-features = false, features = ["db-tokio-postgres"] }
-fallible-iterator = "0.2"
+fallible-iterator = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tokio-postgres-rustls = "0.14"

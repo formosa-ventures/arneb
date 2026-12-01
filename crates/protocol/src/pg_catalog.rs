@@ -23,8 +23,8 @@ use arneb_execution::memory_pool::MemoryPool;
 use arrow::datatypes::Field;
 
 use crate::encoding::datatype_to_pg_type;
-use crate::memory_table::{s, Cell, TableBuilder, NULL};
 use crate::metadata::MetadataResponse;
+use arneb_engine::memory_table::{s, Cell, TableBuilder, NULL};
 
 /// The `pg_catalog` tables provided, with their columns. A trailing `#`
 /// marks a `BIGINT` column, `?` a `BOOLEAN` one; the rest are `VARCHAR`. A

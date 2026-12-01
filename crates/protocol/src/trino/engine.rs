@@ -231,11 +231,10 @@ impl Engine {
             catalogs: Arc::new(cm),
             virtual_registry: Some(registry),
         };
-        if crate::runtime_queries::references_runtime_queries(sql) {
-            return Ok(virtual_scope(crate::runtime_queries::runtime_catalog(
-                self.core.query_tracker(),
-                &root,
-            )));
+        if arneb_engine::runtime_queries::references_runtime_queries(sql) {
+            return Ok(virtual_scope(
+                arneb_engine::runtime_queries::runtime_catalog(self.core.query_tracker(), &root),
+            ));
         }
         if metadata::references_virtual_metadata(sql) {
             return Ok(virtual_scope(

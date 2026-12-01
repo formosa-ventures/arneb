@@ -91,7 +91,7 @@ impl PlanLookup<'_> {
             self.input,
             index,
             false,
-            &mut |table_ref, scan_column, null_extended| {
+            &mut |table_ref, scan_column, _, null_extended| {
                 let name = scan_column.unwrap_or(column);
                 let mut column_stats = self.stats.get(table_ref)?.columns.get(name)?.clone();
                 if null_extended {
@@ -537,19 +537,14 @@ fn estimate_join(
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(false)
             {
-                let mut cols = Vec::new();
-                visit_columns(expr, &mut |name, _| cols.push(name.to_string()));
-                let owners: Vec<String> = cols
-                    .iter()
-                    .map(|c| {
-                        let owner = key_owner_unfiltered_card(c, left, stats)
-                            .or_else(|| key_owner_unfiltered_card(c, right, stats));
-                        match owner {
-                            Some(v) => format!("{c}={v:.0}"),
-                            None => format!("{c}=none"),
-                        }
-                    })
-                    .collect();
+                let mut owners = Vec::new();
+                visit_columns(expr, &mut |name, index| {
+                    let (input, index) = join_side(left, right, index);
+                    owners.push(match key_owner_unfiltered_card(name, index, input, stats) {
+                        Some(v) => format!("{name}={v:.0}"),
+                        None => format!("{name}=none"),
+                    });
+                });
                 eprintln!(
                     "[CARDTRACE] est={est:.0} left_card={left_card:.0} right_card={right_card:.0} \
 ndv={ndv:.0} keys=[{}]",
@@ -642,10 +637,9 @@ fn best_effort_join_ndv(
     // chain case. Falls back to the old subtree-min when no key column
     // resolves to a scan (e.g. a key over a computed column).
     let mut owner_cards: Vec<f64> = Vec::new();
-    visit_columns(expr, &mut |name, _| {
-        if let Some(c) = key_owner_unfiltered_card(name, left, stats)
-            .or_else(|| key_owner_unfiltered_card(name, right, stats))
-        {
+    visit_columns(expr, &mut |name, index| {
+        let (input, index) = join_side(left, right, index);
+        if let Some(c) = key_owner_unfiltered_card(name, index, input, stats) {
             owner_cards.push(c);
         }
     });
@@ -657,48 +651,21 @@ fn best_effort_join_ndv(
     l_unfiltered.min(r_unfiltered).max(1.0)
 }
 
-/// Unfiltered `row_count` of the `TableScan` in `plan` whose schema
-/// declares `col_name` — the equi-key's distinct-count proxy when no
-/// column NDV stat exists. Walks through row-preserving wrappers and into
-/// both join children; returns the FIRST owning scan's size (a self-join's
-/// twin scans share a row_count, so first-match is fine). `None` when no
-/// scan in the subtree owns the column.
+/// Unfiltered row count of the scan supplying a bound key column.
 fn key_owner_unfiltered_card(
-    col_name: &str,
+    name: &str,
+    index: usize,
     plan: &LogicalPlan,
     stats: &CatalogStats,
 ) -> Option<f64> {
-    match plan {
-        LogicalPlan::TableScan { table, schema, .. } => {
-            schema.iter().any(|c| c.name == col_name).then(|| {
-                stats
-                    .get(table)
-                    .and_then(|s| s.row_count)
-                    .unwrap_or(DEFAULT_TABLE_SIZE) as f64
-            })
-        }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Distinct { input }
-        | LogicalPlan::Explain { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::RollupAggregate { input, .. }
-        | LogicalPlan::PartialAggregate { input, .. }
-        | LogicalPlan::FinalAggregate { input, .. }
-        | LogicalPlan::Window { input, .. }
-        | LogicalPlan::AssignUniqueId { input, .. } => {
-            key_owner_unfiltered_card(col_name, input, stats)
-        }
-        LogicalPlan::Join { left, right, .. }
-        | LogicalPlan::SemiJoin { left, right, .. }
-        | LogicalPlan::AntiJoin { left, right, .. }
-        | LogicalPlan::Intersect { left, right }
-        | LogicalPlan::Except { left, right } => key_owner_unfiltered_card(col_name, left, stats)
-            .or_else(|| key_owner_unfiltered_card(col_name, right, stats)),
-        _ => None,
-    }
+    walk_scans(plan, Some(index), false, &mut |table, column, schema, _| {
+        (column.is_some() || schema.iter().any(|c| c.name == name)).then(|| {
+            stats
+                .get(table)
+                .and_then(|s| s.row_count)
+                .unwrap_or(DEFAULT_TABLE_SIZE) as f64
+        })
+    })
 }
 
 /// Walk past `Filter` / `Projection` / `Sort` / `Limit` / `Distinct`
@@ -782,7 +749,7 @@ fn lookup_column_ndv(
     plan: &LogicalPlan,
     stats: &CatalogStats,
 ) -> Option<u64> {
-    walk_scans(plan, index, false, &mut |scan_table, scan_column, _| {
+    walk_scans(plan, index, false, &mut |scan_table, scan_column, _, _| {
         stats
             .get(scan_table)
             .and_then(|t| t.columns.get(scan_column.unwrap_or(name)))
@@ -797,14 +764,14 @@ fn walk_scans<T, F>(
     callback: &mut F,
 ) -> Option<T>
 where
-    F: FnMut(&TableReference, Option<&str>, bool) -> Option<T>,
+    F: FnMut(&TableReference, Option<&str>, &[arneb_common::types::ColumnInfo], bool) -> Option<T>,
 {
     match plan {
         LogicalPlan::TableScan { table, schema, .. } => {
             // A bound position names the scan column, whatever alias the
             // predicate carries.
             let column = index.and_then(|i| schema.get(i)).map(|c| c.name.as_str());
-            callback(table, column, null_extended)
+            callback(table, column, schema, null_extended)
         }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
@@ -812,6 +779,11 @@ where
         | LogicalPlan::Explain { input, .. }
         | LogicalPlan::Window { input, .. }
         | LogicalPlan::Distinct { input } => walk_scans(input, index, null_extended, callback),
+        LogicalPlan::AssignUniqueId { input, .. }
+            if index.is_none_or(|i| i < input.schema().len()) =>
+        {
+            walk_scans(input, index, null_extended, callback)
+        }
         LogicalPlan::Projection { input, exprs, .. } => {
             let source = index.and_then(|i| match exprs.get(i)? {
                 PlanExpr::Column { index, .. } => Some(*index),
@@ -827,11 +799,18 @@ where
         }
         | LogicalPlan::FinalAggregate {
             input, group_by, ..
-        } => walk_scans(input, key_source(group_by, index), null_extended, callback),
-        // Subtotal rows set the rolled-up keys to NULL.
-        LogicalPlan::RollupAggregate {
+        }
+        | LogicalPlan::RollupAggregate {
             input, group_by, ..
-        } => walk_scans(input, key_source(group_by, index), true, callback),
+        } => {
+            // Aggregate results have no source column. Computed grouping
+            // keys can still use the name fallback.
+            if index.is_some_and(|i| i >= group_by.len()) {
+                return None;
+            }
+            let extended = null_extended || matches!(plan, LogicalPlan::RollupAggregate { .. });
+            walk_scans(input, key_source(group_by, index), extended, callback)
+        }
         LogicalPlan::Join {
             left,
             right,
@@ -987,11 +966,11 @@ fn group_by_ndv_product(
             // still caps the final result, so an owner larger than the
             // child (e.g. a filtered/joined-down input) can't inflate it.
             let mut owner: Option<f64> = None;
-            visit_columns(expr, &mut |name, _| {
+            visit_columns(expr, &mut |name, index| {
                 if owner.is_some() {
                     return;
                 }
-                owner = key_owner_unfiltered_card(name, input, stats);
+                owner = key_owner_unfiltered_card(name, index, input, stats);
             });
             owner.unwrap_or_else(|| estimated_cardinality(input, stats).sqrt().max(1.0))
         });
@@ -2498,6 +2477,284 @@ mod tests {
         fn different_literals_on_different_columns_still_multiply() {
             let plan = filter(filter(t(), eq(x(), n(1))), eq(y(), n(2)));
             assert_rows(&plan, ROWS * (1.0 / NDV) * (1.0 / NDV));
+        }
+    }
+
+    mod aggregate_results_by_position {
+        //! Two joined tables may both have a column named `id`. A position
+        //! that ends at an aggregate result belongs to no table column, so
+        //! the estimate must not borrow the statistics of a column that
+        //! happens to share the result's name (#318).
+
+        use super::*;
+
+        /// orders.id: never NULL, 1 000 distinct values in 0..=1 000 000.
+        /// refunds.id: 40 % NULL, 50 distinct values in 0..=100.
+        fn catalog_stats() -> CatalogStats {
+            let id = |ndv, null_fraction, max| ColumnStatistics {
+                ndv: Some(ndv),
+                null_fraction: Some(null_fraction),
+                min_value: Some(ScalarValue::Int64(0)),
+                max_value: Some(ScalarValue::Int64(max)),
+            };
+            let table = |rows, id: ColumnStatistics| TableStatistics {
+                row_count: Some(rows),
+                size_bytes: None,
+                columns: HashMap::from([("id".to_string(), id)]),
+            };
+            let mut s = CatalogStats::new();
+            s.insert(
+                TableReference::table("orders"),
+                table(1_000_000, id(1_000, 0.0, 1_000_000)),
+            );
+            s.insert(
+                TableReference::table("refunds"),
+                table(50_000, id(50, 0.4, 100)),
+            );
+            s
+        }
+
+        /// `orders JOIN refunds ON orders.id = refunds.order_id [AND extra]`.
+        /// Output columns: 0 = orders.id, 1 = refunds.id, 2 = refunds.order_id.
+        fn orders_refunds(join_type: JoinType, extra: Option<PlanExpr>) -> LogicalPlan {
+            let keys = eq(col_expr(0, "id"), col_expr(2, "order_id"));
+            let condition = match extra {
+                Some(extra) => PlanExpr::BinaryOp {
+                    left: Box::new(keys),
+                    op: AstBinaryOp::And,
+                    right: Box::new(extra),
+                    span: None,
+                },
+                None => keys,
+            };
+            LogicalPlan::Join {
+                left: Box::new(make_scan("orders", vec!["id"])),
+                right: Box::new(make_scan("refunds", vec!["id", "order_id"])),
+                join_type,
+                condition: JoinCondition::On(condition),
+                dynamic_filter_ids: Vec::new(),
+            }
+        }
+
+        fn is_null(index: usize, column: &str) -> PlanExpr {
+            PlanExpr::IsNull {
+                expr: Box::new(col_expr(index, column)),
+                span: None,
+            }
+        }
+
+        /// The share of `input`'s rows that `predicate` is estimated to keep.
+        fn kept(input: LogicalPlan, predicate: PlanExpr) -> f64 {
+            let s = catalog_stats();
+            let rows = estimated_cardinality(&input, &s);
+            let filtered = LogicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            };
+            estimated_cardinality(&filtered, &s) / rows
+        }
+
+        fn assert_share(got: f64, expected: f64, what: &str) {
+            assert!(
+                (got - expected).abs() <= expected * 0.02,
+                "{what}: kept {got}, expected about {expected}"
+            );
+        }
+
+        #[test]
+        fn an_aggregate_result_does_not_borrow_a_same_named_columns_statistics() {
+            // SELECT o.id, max(r.order_id) AS id ... GROUP BY o.id HAVING id IS NULL
+            // (output 1): the result of max() is no table's `id`, so its NULL
+            // share is the default, not orders.id's 0 %.
+            let plan = LogicalPlan::Aggregate {
+                input: Box::new(orders_refunds(JoinType::Inner, None)),
+                group_by: vec![col_expr(0, "id")],
+                aggr_exprs: vec![PlanExpr::Function {
+                    name: "max".to_string(),
+                    args: vec![col_expr(2, "order_id")],
+                    distinct: false,
+                    order_by: None,
+                    span: None,
+                }],
+                schema: vec![col("id"), col("id")],
+            };
+            assert_share(
+                kept(plan, is_null(1, "id")),
+                selectivity::DEFAULT_NULL_SELECTIVITY,
+                "max(refunds.order_id) IS NULL",
+            );
+        }
+    }
+
+    mod join_key_statistics_by_position {
+        //! Both sides of `big.id = small.id` are named `id`. Each side's
+        //! distinct count (or, without column statistics, its table's row
+        //! count) must come from the table that side's column belongs to,
+        //! found by position, not from the first table that has an `id`.
+
+        use super::*;
+
+        const BIG_ROWS: u64 = 1_000_000;
+        const SMALL_ROWS: u64 = 1_000;
+
+        /// Row counts only, as the Hive catalog reports them.
+        fn row_counts() -> CatalogStats {
+            let mut s = CatalogStats::new();
+            s.insert(TableReference::table("big"), make_stats(BIG_ROWS));
+            s.insert(TableReference::table("small"), make_stats(SMALL_ROWS));
+            s
+        }
+
+        /// big.id has 1 000 000 distinct values, small.id has 1 000.
+        fn with_distinct_counts() -> CatalogStats {
+            let mut s = CatalogStats::new();
+            s.insert(
+                TableReference::table("big"),
+                make_stats_with_col(BIG_ROWS, "id", BIG_ROWS),
+            );
+            s.insert(
+                TableReference::table("small"),
+                make_stats_with_col(SMALL_ROWS, "id", SMALL_ROWS),
+            );
+            s
+        }
+
+        fn join(left: LogicalPlan, right: LogicalPlan, on: PlanExpr) -> LogicalPlan {
+            LogicalPlan::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(on),
+                dynamic_filter_ids: Vec::new(),
+            }
+        }
+
+        fn big() -> LogicalPlan {
+            make_scan("big", vec!["id", "v"])
+        }
+
+        fn small() -> LogicalPlan {
+            make_scan("small", vec!["id"])
+        }
+
+        /// `big JOIN small ON big.id = small.id`: output 0 = big.id, 2 = small.id.
+        fn big_then_small() -> LogicalPlan {
+            join(big(), small(), eq(col_expr(0, "id"), col_expr(2, "id")))
+        }
+
+        /// `small JOIN big ON small.id = big.id`: output 0 = small.id, 1 = big.id.
+        fn small_then_big() -> LogicalPlan {
+            join(small(), big(), eq(col_expr(0, "id"), col_expr(1, "id")))
+        }
+
+        fn assert_about(got: f64, expected: f64, what: &str) {
+            assert!(
+                (got - expected).abs() <= expected * 0.02,
+                "{what}: estimated {got}, expected about {expected}"
+            );
+        }
+
+        // Every big row finds its one small row: the join returns about as
+        // many rows as `big` has, whichever side is written first.
+
+        #[test]
+        fn without_column_statistics_each_key_is_bounded_by_its_own_table() {
+            let s = row_counts();
+            assert_about(
+                estimated_cardinality(&big_then_small(), &s),
+                BIG_ROWS as f64,
+                "big JOIN small",
+            );
+            assert_about(
+                estimated_cardinality(&small_then_big(), &s),
+                BIG_ROWS as f64,
+                "small JOIN big",
+            );
+        }
+
+        #[test]
+        fn with_column_statistics_each_key_uses_its_own_distinct_count() {
+            // (1 000 000 x 1 000) / max(1 000 000, 1 000) = 1 000.
+            let s = with_distinct_counts();
+            assert_about(
+                estimated_cardinality(&big_then_small(), &s),
+                SMALL_ROWS as f64,
+                "big JOIN small",
+            );
+            assert_about(
+                estimated_cardinality(&small_then_big(), &s),
+                SMALL_ROWS as f64,
+                "small JOIN big",
+            );
+        }
+
+        /// `(SELECT id AS k FROM small) s JOIN big ON s.k = big.id`: no table
+        /// has a column named `k`, and position 0 is still small.id.
+        #[test]
+        fn a_renamed_key_is_still_bounded_by_its_table() {
+            let renamed = LogicalPlan::Projection {
+                input: Box::new(small()),
+                exprs: vec![col_expr(0, "id")],
+                schema: vec![col("k")],
+            };
+            let plan = join(renamed, big(), eq(col_expr(0, "k"), col_expr(1, "id")));
+            assert_about(
+                estimated_cardinality(&plan, &row_counts()),
+                BIG_ROWS as f64,
+                "row counts only",
+            );
+            assert_about(
+                estimated_cardinality(&plan, &with_distinct_counts()),
+                SMALL_ROWS as f64,
+                "distinct counts",
+            );
+        }
+
+        /// `(SELECT max(v) AS id FROM big GROUP BY id) m JOIN small ON m.id =
+        /// small.id`, where output 1 of the aggregate is the result of max():
+        /// it is no table's `id`, so only small.id (1 000 distinct values, one
+        /// per row) says anything about the key, and every aggregate row is
+        /// estimated to find its match. Borrowing big.id's 1 000 000 would
+        /// cut the estimate a thousandfold.
+        #[test]
+        fn an_aggregate_result_named_like_a_key_borrows_no_tables_distinct_count() {
+            let grouped = LogicalPlan::Aggregate {
+                input: Box::new(big()),
+                group_by: vec![col_expr(0, "id")],
+                aggr_exprs: vec![PlanExpr::Function {
+                    name: "max".to_string(),
+                    args: vec![col_expr(1, "v")],
+                    distinct: false,
+                    order_by: None,
+                    span: None,
+                }],
+                schema: vec![col("g"), col("id")],
+            };
+            let s = with_distinct_counts();
+            let grouped_rows = estimated_cardinality(&grouped, &s);
+            let plan = join(grouped, small(), eq(col_expr(1, "id"), col_expr(2, "id")));
+            assert_about(
+                estimated_cardinality(&plan, &s),
+                grouped_rows,
+                "max(big.v) = small.id",
+            );
+        }
+
+        /// A self join: both keys are the same table's column, so the answer
+        /// does not depend on which copy is looked at.
+        #[test]
+        fn a_self_join_estimate_is_unchanged() {
+            let plan = join(big(), big(), eq(col_expr(0, "id"), col_expr(2, "id")));
+            assert_about(
+                estimated_cardinality(&plan, &row_counts()),
+                BIG_ROWS as f64,
+                "row counts only",
+            );
+            assert_about(
+                estimated_cardinality(&plan, &with_distinct_counts()),
+                BIG_ROWS as f64,
+                "distinct counts",
+            );
         }
     }
 }

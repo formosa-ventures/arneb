@@ -18,8 +18,8 @@
 //!
 //! Conservative on other operators:
 //! - `Projection`: only UNION ALL view projections with safe expressions are crossed.
-//! - `Aggregate` / `PartialAggregate` / `FinalAggregate`: not pushed
-//!   (changes GROUP BY semantics).
+//! - `Aggregate`: push non-failing filters that read only plain-column GROUP BY keys.
+//! - `RollupAggregate`, `PartialAggregate`, and `FinalAggregate`: never crossed.
 //! - `Sort`: safe to push through, but skipped for v1 simplicity.
 //! - `Limit`: NOT safe to push through (changes which rows survive).
 //! - `Filter`: recurse through (transparent, just combines with target).
@@ -538,6 +538,49 @@ fn try_push_into(
                 c,
             )),
         },
+        L::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } if !group_by.is_empty() && !can_fail_on_a_row(&conjunct, &schema) => {
+            let mut saw_key = false;
+            let mut can_push = true;
+            let rewritten = super::type_coercion::walk_expr(conjunct.clone(), &mut |expr| {
+                match &expr {
+                    PlanExpr::Column { index, .. } => {
+                        if let Some(key @ PlanExpr::Column { .. }) = group_by.get(*index) {
+                            saw_key = true;
+                            return key.clone();
+                        }
+                        can_push = false;
+                    }
+                    // Below the aggregate, RANDOM would sample rows within a group.
+                    PlanExpr::Function { name, .. } if super::is_volatile_function(name) => {
+                        can_push = false;
+                    }
+                    _ => {}
+                }
+                expr
+            });
+            if !saw_key || !can_push {
+                return Err((
+                    L::Aggregate {
+                        input,
+                        group_by,
+                        aggr_exprs,
+                        schema,
+                    },
+                    conjunct,
+                ));
+            }
+            Ok(L::Aggregate {
+                input: Box::new(push_or_wrap(*input, rewritten)),
+                group_by,
+                aggr_exprs,
+                schema,
+            })
+        }
         L::Projection {
             input,
             exprs,
@@ -685,7 +728,7 @@ fn try_push_into(
             }),
             None => Err((plan, conjunct)),
         },
-        // Stop at other Projections / Aggregate / Sort / Limit / SemiJoin /
+        // Stop at other Projections / Sort / Limit / SemiJoin /
         // AntiJoin / etc. The push_or_wrap caller will wrap with a
         // Filter at this level.
         other => Err((other, conjunct)),
@@ -2281,6 +2324,320 @@ mod tests {
                 }
             )),
             other => panic!("expected the Filter to stay above the Cross join, got {other:?}"),
+        }
+    }
+
+    /// A filter that reads only GROUP BY keys selects whole groups, so it
+    /// can run on the rows before they are grouped: TPC-DS q04 and q11
+    /// filter the `year_total` CTE on its year, and without this every
+    /// reference aggregates every year of the fact table first.
+    mod group_key_filters {
+        use super::*;
+
+        /// `expr` with every column as `name@index`, so a column that kept
+        /// its name but points at the wrong position does not compare equal.
+        fn sig(expr: &PlanExpr) -> String {
+            match expr {
+                PlanExpr::Column { name, index, .. } => format!("{name}@{index}"),
+                PlanExpr::Literal { value, .. } => format!("{value}"),
+                PlanExpr::BinaryOp {
+                    left, op, right, ..
+                } => format!("({} {op} {})", sig(left), sig(right)),
+                PlanExpr::Cast {
+                    expr, data_type, ..
+                } => format!("cast({} as {data_type:?})", sig(expr)),
+                other => format!("{other:?}"),
+            }
+        }
+
+        /// The plan top-down, one entry per node: a filter with its
+        /// predicate, any other node by name.
+        fn shape(plan: &LogicalPlan) -> Vec<String> {
+            let mut out = Vec::new();
+            walk(plan, &mut out);
+            out
+        }
+
+        fn walk(plan: &LogicalPlan, out: &mut Vec<String>) {
+            match plan {
+                LogicalPlan::Filter { input, predicate } => {
+                    out.push(format!("Filter {}", sig(predicate)));
+                    walk(input, out);
+                }
+                LogicalPlan::Aggregate { input, .. } => {
+                    out.push("Aggregate".to_string());
+                    walk(input, out);
+                }
+                LogicalPlan::RollupAggregate { input, .. } => {
+                    out.push("Rollup".to_string());
+                    walk(input, out);
+                }
+                LogicalPlan::Join { left, right, .. } => {
+                    out.push("Join".to_string());
+                    out.push("(".to_string());
+                    walk(left, out);
+                    out.push(",".to_string());
+                    walk(right, out);
+                    out.push(")".to_string());
+                }
+                LogicalPlan::TableScan { table, .. } => out.push(format!("Scan {}", table.table)),
+                other => out.push(format!("{other:?}")),
+            }
+        }
+
+        fn int(name: &str) -> ColumnInfo {
+            ColumnInfo {
+                name: name.to_string(),
+                data_type: DataType::Int32,
+                nullable: true,
+            }
+        }
+
+        fn sum(arg: PlanExpr) -> PlanExpr {
+            PlanExpr::Function {
+                order_by: None,
+                name: "SUM".to_string(),
+                args: vec![arg],
+                distinct: false,
+                span: None,
+            }
+        }
+
+        /// `SELECT <keys>, SUM(<summed>) AS s FROM <input> GROUP BY <keys>`.
+        fn grouped(input: LogicalPlan, keys: Vec<PlanExpr>, summed: PlanExpr) -> LogicalPlan {
+            let mut schema: Vec<ColumnInfo> = keys.iter().map(|k| int(&k.to_string())).collect();
+            schema.push(int("s"));
+            LogicalPlan::Aggregate {
+                input: Box::new(input),
+                group_by: keys,
+                aggr_exprs: vec![sum(summed)],
+                schema,
+            }
+        }
+
+        fn filter(input: LogicalPlan, predicate: PlanExpr) -> LogicalPlan {
+            LogicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            }
+        }
+
+        /// `t(a, b, v)` grouped by `b`: the output is `(b, s)`.
+        fn by_b() -> LogicalPlan {
+            grouped(scan("t", &["a", "b", "v"]), vec![col("b", 1)], col("v", 2))
+        }
+
+        #[test]
+        fn a_filter_on_a_group_key_runs_below_the_aggregate() {
+            let plan = filter(by_b(), eq(col("b", 0), lit_i32(7)));
+            assert_eq!(
+                shape(&push_down(plan)),
+                ["Aggregate", "Filter (b@1 = 7)", "Scan t"]
+            );
+        }
+
+        #[test]
+        fn a_filter_on_an_aggregate_result_stays_above() {
+            let plan = filter(by_b(), eq(col("s", 1), lit_i32(7)));
+            assert_eq!(
+                shape(&push_down(plan)),
+                ["Filter (s@1 = 7)", "Aggregate", "Scan t"]
+            );
+        }
+
+        #[test]
+        fn a_conjunction_is_split_between_the_two_sides() {
+            let plan = filter(
+                by_b(),
+                and(eq(col("b", 0), lit_i32(7)), eq(col("s", 1), lit_i32(9))),
+            );
+            assert_eq!(
+                shape(&push_down(plan)),
+                [
+                    "Filter (s@1 = 9)",
+                    "Aggregate",
+                    "Filter (b@1 = 7)",
+                    "Scan t"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_conjunct_reading_a_key_and_a_result_stays_above() {
+            let plan = filter(by_b(), eq(col("b", 0), col("s", 1)));
+            assert_eq!(
+                shape(&push_down(plan)),
+                ["Filter (b@0 = s@1)", "Aggregate", "Scan t"]
+            );
+        }
+
+        /// Keys listed in another order than the input's columns: each
+        /// filter follows its own key to that key's input column.
+        #[test]
+        fn each_key_maps_to_its_own_input_column() {
+            let by_c_then_a = || {
+                grouped(
+                    scan("t", &["a", "b", "c", "v"]),
+                    vec![col("c", 2), col("a", 0)],
+                    col("v", 3),
+                )
+            };
+            let on_c = filter(by_c_then_a(), eq(col("c", 0), lit_i32(1)));
+            assert_eq!(
+                shape(&push_down(on_c)),
+                ["Aggregate", "Filter (c@2 = 1)", "Scan t"]
+            );
+            let on_a = filter(by_c_then_a(), eq(col("a", 1), lit_i32(1)));
+            assert_eq!(
+                shape(&push_down(on_a)),
+                ["Aggregate", "Filter (a@0 = 1)", "Scan t"]
+            );
+            let on_both = filter(by_c_then_a(), eq(col("c", 0), col("a", 1)));
+            assert_eq!(
+                shape(&push_down(on_both)),
+                ["Aggregate", "Filter (c@2 = a@0)", "Scan t"]
+            );
+        }
+
+        /// The q04 / q11 shape: the key comes from the dimension side of a
+        /// join, and the filter ends on that dimension's scan.
+        #[test]
+        fn a_key_filter_goes_on_through_a_join_to_the_scan_that_owns_the_key() {
+            let join = LogicalPlan::Join {
+                left: Box::new(scan("sales", &["sold_date_sk", "amount"])),
+                right: Box::new(scan("date_dim", &["d_date_sk", "d_year"])),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(eq(col("sold_date_sk", 0), col("d_date_sk", 2))),
+                dynamic_filter_ids: Vec::new(),
+            };
+            let by_year = grouped(join, vec![col("d_year", 3)], col("amount", 1));
+            let plan = filter(by_year, eq(col("d_year", 0), lit_i32(1998)));
+            assert_eq!(
+                shape(&push_down(plan)),
+                [
+                    "Aggregate",
+                    "Join",
+                    "(",
+                    "Scan sales",
+                    ",",
+                    "Filter (d_year@1 = 1998)",
+                    "Scan date_dim",
+                    ")"
+                ]
+            );
+        }
+
+        /// Without GROUP BY an aggregate returns one row even over no rows,
+        /// so a filter above it decides whether that row exists. Below, it
+        /// would only empty the input.
+        #[test]
+        fn an_aggregate_without_keys_keeps_its_filter_above() {
+            let count_all = LogicalPlan::Aggregate {
+                input: Box::new(scan("t", &["a", "b", "v"])),
+                group_by: vec![],
+                aggr_exprs: vec![sum(col("v", 2))],
+                schema: vec![int("s")],
+            };
+            let never = eq(lit_i32(1), lit_i32(2));
+            let out = shape(&push_down(filter(count_all, never)));
+            assert_eq!(out.len(), 3, "{out:?}");
+            assert!(out[0].starts_with("Filter "), "{out:?}");
+            assert_eq!(&out[1..], ["Aggregate", "Scan t"]);
+        }
+
+        /// A ROLLUP also returns rows where a key is NULL because that
+        /// level leaves it out. A filter on the key drops those rows only
+        /// from above.
+        #[test]
+        fn a_rollup_keeps_filters_on_its_keys_above() {
+            let rollup = LogicalPlan::RollupAggregate {
+                input: Box::new(scan("t", &["a", "b", "v"])),
+                group_by: vec![col("b", 1)],
+                aggr_exprs: vec![sum(col("v", 2))],
+                schema: vec![int("b"), int("s")],
+            };
+            let plan = filter(rollup, eq(col("b", 0), lit_i32(7)));
+            assert_eq!(
+                shape(&push_down(plan)),
+                ["Filter (b@0 = 7)", "Rollup", "Scan t"]
+            );
+        }
+
+        /// A key that is computed (`GROUP BY a + b`) is not a column of the
+        /// input, so its filter stays above.
+        #[test]
+        fn a_filter_on_a_computed_key_stays_above() {
+            let computed = PlanExpr::BinaryOp {
+                left: Box::new(col("a", 0)),
+                op: BinaryOp::Plus,
+                right: Box::new(col("b", 1)),
+                span: None,
+            };
+            let by_sum = LogicalPlan::Aggregate {
+                input: Box::new(scan("t", &["a", "b", "v"])),
+                group_by: vec![computed],
+                aggr_exprs: vec![sum(col("v", 2))],
+                schema: vec![int("k"), int("s")],
+            };
+            let plan = filter(by_sum, eq(col("k", 0), lit_i32(7)));
+            assert_eq!(
+                shape(&push_down(plan)),
+                ["Filter (k@0 = 7)", "Aggregate", "Scan t"]
+            );
+        }
+
+        /// `RANDOM()` gives a new value on every call. Above the aggregate
+        /// the filter keeps or drops a whole group; below, it would drop
+        /// some of the group's rows and change its sum.
+        #[test]
+        fn a_key_filter_that_calls_random_stays_above() {
+            for name in ["RANDOM", "random", "RAND"] {
+                let random = PlanExpr::Function {
+                    order_by: None,
+                    name: name.to_string(),
+                    args: vec![],
+                    distinct: false,
+                    span: None,
+                };
+                let below_random = PlanExpr::BinaryOp {
+                    left: Box::new(col("b", 0)),
+                    op: BinaryOp::Lt,
+                    right: Box::new(random),
+                    span: None,
+                };
+                let out = shape(&push_down(filter(by_b(), below_random)));
+                assert_eq!(out.len(), 3, "{name}: {out:?}");
+                assert!(out[0].starts_with("Filter "), "{name}: {out:?}");
+                assert_eq!(&out[1..], ["Aggregate", "Scan t"], "{name}");
+            }
+        }
+
+        /// A key filter that can fail on a row (a narrowing cast) stays
+        /// above: there it only sees the groups that the filters before it
+        /// let through, and below it would see every input row.
+        #[test]
+        fn a_key_filter_that_can_fail_stays_above() {
+            let narrowing = eq(
+                PlanExpr::Cast {
+                    expr: Box::new(col("b", 0)),
+                    data_type: DataType::Int8,
+                    span: None,
+                },
+                lit_i32(1),
+            );
+            let plan = filter(by_b(), and(eq(col("s", 1), lit_i32(9)), narrowing.clone()));
+            let out = shape(&push_down(plan));
+            assert_eq!(out.last().map(String::as_str), Some("Scan t"), "{out:?}");
+            let aggregate = out.iter().position(|n| n == "Aggregate").unwrap();
+            assert_eq!(
+                aggregate,
+                out.len() - 2,
+                "nothing below the aggregate: {out:?}"
+            );
+            assert!(
+                out[..aggregate].iter().any(|n| n.contains("cast(b@0")),
+                "{out:?}"
+            );
         }
     }
 }

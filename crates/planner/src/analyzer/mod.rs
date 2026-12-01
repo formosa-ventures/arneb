@@ -443,6 +443,13 @@ pub fn is_literal_like(expr: &PlanExpr) -> bool {
     }
 }
 
+/// Whether a call to the function `name` can return a different value each
+/// time it runs (`RANDOM`, `RAND`). A plan that evaluates such a call must
+/// not be moved past rows it would sample, or reused across runs.
+pub fn is_volatile_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("random") || name.eq_ignore_ascii_case("rand")
+}
+
 /// Minimal function return-type rules, mirroring
 /// `QueryPlanner::expr_to_column_info`. Only covers aggregates whose
 /// return type differs from the argument; scalar built-ins either

@@ -13,6 +13,7 @@ arneb-planner = { path = "../planner" }
 arneb-execution = { path = "../execution" }
 arneb-connectors = { path = "../connectors" }
 arneb-scheduler = { path = "../scheduler" }
+arneb-engine = { path = "../engine" }
 
 # Arrow columnar format
 arrow = { workspace = true }

@@ -246,6 +246,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb-engine"
+version = "0.2.4"
+dependencies = [
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-execution",
+ "arneb-planner",
+ "arneb-sql-parser",
+ "arrow",
+ "async-recursion",
+ "async-trait",
+ "futures",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "arneb-execution"
 version = "0.2.4"
 dependencies = [
@@ -367,6 +386,7 @@ dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-engine",
  "arneb-execution",
  "arneb-planner",
  "arneb-scheduler",

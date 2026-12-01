@@ -190,6 +190,9 @@ crates/
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
+├── engine/        # The query pipeline every entry point shares: parse → plan →
+│                  # optimize → resolve scalar subqueries → execute locally or via
+│                  # DistributedExecutor. No pgwire/axum/rmcp dependency (v0.3 E1).
 ├── protocol/      # PostgreSQL wire protocol v3 (Simple + Extended Query) via pgwire,
 │                  # pg_catalog/information_schema metadata handler,
 │                  # type encoding (Arrow → PG), error mapping, SET/SHOW handling;

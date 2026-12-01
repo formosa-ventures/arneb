@@ -79,12 +79,19 @@ impl AccessRules {
         reject_unsupported(&value)?;
         let file: RulesFile =
             serde_json::from_value(value).map_err(|e| RulesError::Invalid(e.to_string()))?;
+        let owner_rule_executes =
+            |r: &QueryRule| r.query_owner.is_some() && r.allow.contains(&QueryAccess::Execute);
+        if file.queries.iter().flatten().any(owner_rule_executes) {
+            return Err(RulesError::Invalid(
+                "a queries rule with `queryOwner` cannot allow `execute`".into(),
+            ));
+        }
         Ok(Self {
-            catalogs: compile_all(file.catalogs, CatalogRule::compile)?,
-            schemas: compile_all(file.schemas, SchemaRule::compile)?,
-            tables: compile_all(file.tables, TableRule::compile)?,
-            queries: compile_all(file.queries, QueryRule::compile)?,
-            system_information: compile_all(file.system_information, SystemRule::compile)?,
+            catalogs: file.catalogs,
+            schemas: file.schemas,
+            tables: file.tables,
+            queries: file.queries,
+            system_information: file.system_information,
         })
     }
 
@@ -173,34 +180,58 @@ impl AccessRules {
     /// Whether `catalog.schema` is listed for `user`: they own it, or a
     /// table rule grants them something in it (whatever table it names).
     pub fn schema_visible(&self, user: &str, catalog: &str, schema: &str) -> bool {
-        if !self.catalog_visible(user, catalog) {
-            return false;
-        }
-        let owner = self.schemas.as_ref().is_none_or(|rules| {
-            rules
-                .iter()
-                .find(|r| {
-                    r.user.matches(user) && r.catalog.matches(catalog) && r.schema.matches(schema)
-                })
-                .is_some_and(|r| r.owner)
-        });
-        owner
-            || self.tables.as_ref().is_none_or(|rules| {
-                rules.iter().any(|r| {
-                    r.user.matches(user)
-                        && r.catalog.matches(catalog)
-                        && r.schema.matches(schema)
-                        && !r.privileges.is_empty()
-                })
-            })
+        self.schema_listing(user, catalog).visible(schema)
     }
 
     /// Whether `catalog.schema.table` is listed for `user`.
     pub fn table_visible(&self, user: &str, catalog: &str, schema: &str, table: &str) -> bool {
-        self.catalog_visible(user, catalog)
-            && self
-                .table_privileges(user, catalog, schema, table)
-                .is_some_and(|p| !p.is_empty())
+        self.table_listing(user, catalog, schema).visible(table)
+    }
+
+    /// Which schemas of `catalog` are listed for `user`, for checking many
+    /// names: the catalog and the rules' user and catalog patterns are
+    /// matched once here, so each name is matched only against the schema
+    /// patterns. Same answers as [`schema_visible`](Self::schema_visible).
+    pub fn schema_listing(&self, user: &str, catalog: &str) -> SchemaListing<'_> {
+        let applies = |rule_user: &Pattern, rule_catalog: &Pattern| {
+            rule_user.matches(user) && rule_catalog.matches(catalog)
+        };
+        SchemaListing {
+            catalog_visible: self.catalog_visible(user, catalog),
+            schema_rules: self.schemas.as_ref().map(|rules| {
+                rules
+                    .iter()
+                    .filter(|r| applies(&r.user, &r.catalog))
+                    .collect()
+            }),
+            table_rules: self.tables.as_ref().map(|rules| {
+                rules
+                    .iter()
+                    .filter(|r| applies(&r.user, &r.catalog) && !r.privileges.is_empty())
+                    .collect()
+            }),
+        }
+    }
+
+    /// Which tables of `catalog.schema` are listed for `user`, for checking
+    /// many names: the catalog and the rules' user, catalog and schema
+    /// patterns are matched once here, so each name is matched only against
+    /// the table patterns. Same answers as
+    /// [`table_visible`](Self::table_visible).
+    pub fn table_listing(&self, user: &str, catalog: &str, schema: &str) -> TableListing<'_> {
+        TableListing {
+            catalog_visible: self.catalog_visible(user, catalog),
+            rules: self.tables.as_ref().map(|rules| {
+                rules
+                    .iter()
+                    .filter(|r| {
+                        r.user.matches(user)
+                            && r.catalog.matches(catalog)
+                            && r.schema.matches(schema)
+                    })
+                    .collect()
+            }),
+        }
     }
 
     /// Whether `user` may run queries at all.
@@ -272,6 +303,62 @@ impl AccessRules {
     }
 }
 
+/// The schemas of one catalog listed for one user; see
+/// [`AccessRules::schema_listing`].
+#[derive(Debug)]
+pub struct SchemaListing<'a> {
+    catalog_visible: bool,
+    /// `schemas` rules for this user and catalog, in file order; `None`
+    /// without the section.
+    schema_rules: Option<Vec<&'a SchemaRule>>,
+    /// `tables` rules for this user and catalog that grant something.
+    table_rules: Option<Vec<&'a TableRule>>,
+}
+
+impl SchemaListing<'_> {
+    /// Whether `schema` is listed: the user owns it (the first matching
+    /// `schemas` rule decides), or a table rule grants something in it.
+    pub fn visible(&self, schema: &str) -> bool {
+        if !self.catalog_visible {
+            return false;
+        }
+        let owner = self.schema_rules.as_ref().is_none_or(|rules| {
+            rules
+                .iter()
+                .find(|r| r.schema.matches(schema))
+                .is_some_and(|r| r.owner)
+        });
+        owner
+            || self
+                .table_rules
+                .as_ref()
+                .is_none_or(|rules| rules.iter().any(|r| r.schema.matches(schema)))
+    }
+}
+
+/// The tables of one schema listed for one user; see
+/// [`AccessRules::table_listing`].
+#[derive(Debug)]
+pub struct TableListing<'a> {
+    catalog_visible: bool,
+    /// `tables` rules for this user, catalog and schema, in file order;
+    /// `None` without the section.
+    rules: Option<Vec<&'a TableRule>>,
+}
+
+impl TableListing<'_> {
+    /// Whether `table` is listed: the first matching rule grants something.
+    pub fn visible(&self, table: &str) -> bool {
+        self.catalog_visible
+            && self.rules.as_ref().is_none_or(|rules| {
+                rules
+                    .iter()
+                    .find(|r| r.table.matches(table))
+                    .is_some_and(|r| !r.privileges.is_empty())
+            })
+    }
+}
+
 /// Trino rule fields and sections Arneb parses but cannot enforce, with
 /// what they would have done.
 const UNSUPPORTED_FIELDS: &[(&str, &str)] = &[
@@ -316,48 +403,46 @@ fn reject_unsupported(value: &serde_json::Value) -> Result<(), RulesError> {
     Ok(())
 }
 
-fn compile_all<S, R>(
-    specs: Option<Vec<S>>,
-    compile: impl Fn(S) -> Result<R, RulesError>,
-) -> Result<Option<Vec<R>>, RulesError> {
-    specs
-        .map(|specs| specs.into_iter().map(compile).collect())
-        .transpose()
+/// A pattern matched against a whole name, as Java's `String.matches`. A
+/// field left out of a rule (or `null`) matches every name without a regex.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "Option<String>")]
+enum Pattern {
+    #[default]
+    Any,
+    Regex(Regex),
 }
 
-/// A pattern matched against a whole name, as Java's `String.matches`.
-#[derive(Debug)]
-struct Pattern(Regex);
+impl TryFrom<Option<String>> for Pattern {
+    type Error = RulesError;
 
-impl Pattern {
-    fn compile(pattern: Option<String>) -> Result<Self, RulesError> {
-        let pattern = pattern.as_deref().unwrap_or(".*");
+    fn try_from(pattern: Option<String>) -> Result<Self, RulesError> {
+        let Some(pattern) = pattern else {
+            return Ok(Self::Any);
+        };
         Regex::new(&format!("^(?:{pattern})$"))
-            .map(Self)
+            .map(Self::Regex)
             .map_err(|e| RulesError::Invalid(format!("pattern `{pattern}`: {e}")))
     }
+}
 
+impl Pattern {
     fn matches(&self, name: &str) -> bool {
-        self.0.is_match(name)
+        match self {
+            Self::Any => true,
+            Self::Regex(regex) => regex.is_match(name),
+        }
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RulesFile {
-    catalogs: Option<Vec<CatalogRuleSpec>>,
-    schemas: Option<Vec<SchemaRuleSpec>>,
-    tables: Option<Vec<TableRuleSpec>>,
-    queries: Option<Vec<QueryRuleSpec>>,
-    system_information: Option<Vec<SystemRuleSpec>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CatalogRuleSpec {
-    user: Option<String>,
-    catalog: Option<String>,
-    allow: AllowSpec,
+    catalogs: Option<Vec<CatalogRule>>,
+    schemas: Option<Vec<SchemaRule>>,
+    tables: Option<Vec<TableRule>>,
+    queries: Option<Vec<QueryRule>>,
+    system_information: Option<Vec<SystemRule>>,
 }
 
 /// `allow` in a catalog rule: `all` / `read-only` / `none`, or Trino's
@@ -377,54 +462,35 @@ enum AllowLevel {
     None,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CatalogRule {
+    #[serde(default)]
     user: Pattern,
+    #[serde(default)]
     catalog: Pattern,
+    #[serde(deserialize_with = "catalog_access")]
     allow: CatalogAccess,
 }
 
-impl CatalogRule {
-    fn compile(spec: CatalogRuleSpec) -> Result<Self, RulesError> {
-        let allow = match spec.allow {
-            AllowSpec::Bool(true) | AllowSpec::Level(AllowLevel::All) => CatalogAccess::All,
-            AllowSpec::Level(AllowLevel::ReadOnly) => CatalogAccess::ReadOnly,
-            AllowSpec::Bool(false) | AllowSpec::Level(AllowLevel::None) => CatalogAccess::None,
-        };
-        Ok(Self {
-            user: Pattern::compile(spec.user)?,
-            catalog: Pattern::compile(spec.catalog)?,
-            allow,
-        })
-    }
+fn catalog_access<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CatalogAccess, D::Error> {
+    Ok(match AllowSpec::deserialize(d)? {
+        AllowSpec::Bool(true) | AllowSpec::Level(AllowLevel::All) => CatalogAccess::All,
+        AllowSpec::Level(AllowLevel::ReadOnly) => CatalogAccess::ReadOnly,
+        AllowSpec::Bool(false) | AllowSpec::Level(AllowLevel::None) => CatalogAccess::None,
+    })
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SchemaRuleSpec {
-    user: Option<String>,
-    catalog: Option<String>,
-    schema: Option<String>,
-    owner: bool,
-}
-
-#[derive(Debug)]
 struct SchemaRule {
+    #[serde(default)]
     user: Pattern,
+    #[serde(default)]
     catalog: Pattern,
+    #[serde(default)]
     schema: Pattern,
     owner: bool,
-}
-
-impl SchemaRule {
-    fn compile(spec: SchemaRuleSpec) -> Result<Self, RulesError> {
-        Ok(Self {
-            user: Pattern::compile(spec.user)?,
-            catalog: Pattern::compile(spec.catalog)?,
-            schema: Pattern::compile(spec.schema)?,
-            owner: spec.owner,
-        })
-    }
 }
 
 /// A privilege as written in a rules file. `GRANT_SELECT` parses but maps
@@ -453,35 +519,18 @@ impl Privilege {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TableRuleSpec {
-    user: Option<String>,
-    catalog: Option<String>,
-    schema: Option<String>,
-    table: Option<String>,
-    privileges: Vec<Privilege>,
-}
-
-#[derive(Debug)]
 struct TableRule {
+    #[serde(default)]
     user: Pattern,
+    #[serde(default)]
     catalog: Pattern,
+    #[serde(default)]
     schema: Pattern,
+    #[serde(default)]
     table: Pattern,
     privileges: Vec<Privilege>,
-}
-
-impl TableRule {
-    fn compile(spec: TableRuleSpec) -> Result<Self, RulesError> {
-        Ok(Self {
-            user: Pattern::compile(spec.user)?,
-            catalog: Pattern::compile(spec.catalog)?,
-            schema: Pattern::compile(spec.schema)?,
-            table: Pattern::compile(spec.table)?,
-            privileges: spec.privileges,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -492,38 +541,16 @@ enum QueryAccess {
     Kill,
 }
 
-#[derive(Deserialize)]
+/// A `queries` rule. With `queryOwner` it decides view and kill only
+/// (`AccessRules::from_json` refuses it with `execute`).
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QueryRuleSpec {
-    user: Option<String>,
-    #[serde(rename = "queryOwner")]
-    query_owner: Option<String>,
-    allow: Vec<QueryAccess>,
-}
-
-#[derive(Debug)]
 struct QueryRule {
+    #[serde(default)]
     user: Pattern,
+    #[serde(rename = "queryOwner", default)]
     query_owner: Option<Pattern>,
     allow: Vec<QueryAccess>,
-}
-
-impl QueryRule {
-    fn compile(spec: QueryRuleSpec) -> Result<Self, RulesError> {
-        if spec.query_owner.is_some() && spec.allow.contains(&QueryAccess::Execute) {
-            return Err(RulesError::Invalid(
-                "a queries rule with `queryOwner` cannot allow `execute`".into(),
-            ));
-        }
-        Ok(Self {
-            user: Pattern::compile(spec.user)?,
-            query_owner: spec
-                .query_owner
-                .map(|o| Pattern::compile(Some(o)))
-                .transpose()?,
-            allow: spec.allow,
-        })
-    }
 }
 
 /// What a `system_information` rule allows.
@@ -534,26 +561,12 @@ enum SystemAccess {
     Write,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SystemRuleSpec {
-    user: Option<String>,
-    allow: Vec<SystemAccess>,
-}
-
-#[derive(Debug)]
 struct SystemRule {
+    #[serde(default)]
     user: Pattern,
     allow: Vec<SystemAccess>,
-}
-
-impl SystemRule {
-    fn compile(spec: SystemRuleSpec) -> Result<Self, RulesError> {
-        Ok(Self {
-            user: Pattern::compile(spec.user)?,
-            allow: spec.allow,
-        })
-    }
 }
 
 /// The live access rules, shared by every protocol and the Web API
@@ -643,6 +656,102 @@ mod tests {
             !r.can_select("carol", "hive", "s", "orders"),
             "no rule matches carol"
         );
+    }
+
+    #[test]
+    fn a_left_out_or_null_pattern_matches_any_name() {
+        let r = rules(
+            r#"{"tables": [{"user": null, "schema": "s", "privileges": ["SELECT"]}],
+                "queries": [{"queryOwner": null, "allow": ["execute"]}]}"#,
+        );
+        assert!(r.can_select("anyone", "any", "s", "any\nname"));
+        assert!(!r.can_select("anyone", "any", "other", "t"));
+        assert!(
+            r.can_execute("anyone"),
+            "a null queryOwner is no queryOwner"
+        );
+        let TableRule { user, catalog, .. } = &r.tables.as_ref().unwrap()[0];
+        assert!(matches!((user, catalog), (Pattern::Any, Pattern::Any)));
+    }
+
+    /// `schema_visible` as it was before the listings: every rule matched
+    /// in full for the one name.
+    fn schema_visible_by_scan(r: &AccessRules, user: &str, catalog: &str, schema: &str) -> bool {
+        if !r.catalog_visible(user, catalog) {
+            return false;
+        }
+        let owner = r.schemas.as_ref().is_none_or(|rules| {
+            rules
+                .iter()
+                .find(|x| {
+                    x.user.matches(user) && x.catalog.matches(catalog) && x.schema.matches(schema)
+                })
+                .is_some_and(|x| x.owner)
+        });
+        owner
+            || r.tables.as_ref().is_none_or(|rules| {
+                rules.iter().any(|x| {
+                    x.user.matches(user)
+                        && x.catalog.matches(catalog)
+                        && x.schema.matches(schema)
+                        && !x.privileges.is_empty()
+                })
+            })
+    }
+
+    /// The listings give the same answer as one check per name, for every
+    /// user, catalog, schema and table in this mix of rules.
+    #[test]
+    fn listings_agree_with_single_checks() {
+        let r = rules(
+            r#"{
+                "catalogs": [{"catalog": "pg", "allow": "none"},
+                             {"user": "bob", "catalog": "ro", "allow": "read-only"},
+                             {"allow": "all"}],
+                "schemas": [{"user": "alice", "schema": "mine", "owner": true},
+                            {"user": "alice", "schema": "m.*", "owner": false},
+                            {"catalog": "hive", "schema": "pub", "owner": true}],
+                "tables": [{"user": "alice", "schema": "sales", "table": "secret", "privileges": []},
+                           {"user": "alice|bob", "schema": "sales", "privileges": ["SELECT"]},
+                           {"user": "bob", "catalog": "ro", "table": "t.*", "privileges": ["INSERT"]},
+                           {"schema": "mine", "table": "x", "privileges": ["GRANT_SELECT"]}]
+            }"#,
+        );
+        let users = ["alice", "bob", "carol"];
+        let catalogs = ["hive", "pg", "ro"];
+        let schemas = ["sales", "mine", "mx", "pub", "hr"];
+        let tables = ["secret", "orders", "t1", "x"];
+        for user in users {
+            for catalog in catalogs {
+                let schema_listing = r.schema_listing(user, catalog);
+                for schema in schemas {
+                    assert_eq!(
+                        schema_listing.visible(schema),
+                        schema_visible_by_scan(&r, user, catalog, schema),
+                        "{user} {catalog}.{schema}"
+                    );
+                    let table_listing = r.table_listing(user, catalog, schema);
+                    for table in tables {
+                        assert_eq!(
+                            table_listing.visible(table),
+                            r.catalog_visible(user, catalog)
+                                && r.table_privileges(user, catalog, schema, table)
+                                    .is_some_and(|p| !p.is_empty()),
+                            "{user} {catalog}.{schema}.{table}"
+                        );
+                    }
+                }
+            }
+        }
+        // Spot checks, so the comparison above is not vacuous.
+        assert!(r.schema_visible("alice", "hive", "mine"));
+        assert!(!r.schema_visible("alice", "hive", "mx"));
+        assert!(r.schema_visible("carol", "hive", "pub"));
+        assert!(!r.schema_visible("carol", "pg", "pub"));
+        assert!(r.table_visible("alice", "hive", "sales", "orders"));
+        assert!(!r.table_visible("alice", "hive", "sales", "secret"));
+        assert!(r.table_visible("bob", "ro", "hr", "t1"));
+        assert!(r.table_visible("carol", "hive", "mine", "x"));
     }
 
     #[test]

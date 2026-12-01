@@ -15,7 +15,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-pub use access::{AccessRules, CatalogAccess, RulesError, RulesHandle, TablePrivilege};
+pub use access::{
+    AccessRules, CatalogAccess, RulesError, RulesHandle, SchemaListing, TableListing,
+    TablePrivilege,
+};
 
 use arneb_common::error::CatalogError;
 use arneb_common::types::{ColumnInfo, ScalarValue, TableReference};
@@ -574,7 +577,8 @@ impl CatalogManager {
         };
         let mut names = provider.try_schema_names().await?;
         if let Some(a) = &self.access {
-            names.retain(|s| a.rules.schema_visible(&a.user, catalog, s));
+            let listing = a.rules.schema_listing(&a.user, catalog);
+            names.retain(|s| listing.visible(s));
         }
         Ok(names)
     }
@@ -609,9 +613,11 @@ impl CatalogManager {
         };
         let mut names = schema_provider.try_table_names().await?;
         if let Some(a) = &self.access {
+            let written = a.rules.table_listing(&a.user, catalog, schema);
+            let stored =
+                (stored != schema).then(|| a.rules.table_listing(&a.user, catalog, &stored));
             names.retain(|t| {
-                a.rules.table_visible(&a.user, catalog, schema, t)
-                    && a.rules.table_visible(&a.user, catalog, &stored, t)
+                written.visible(t) && stored.as_ref().is_none_or(|listing| listing.visible(t))
             });
         }
         Ok(names)

@@ -86,6 +86,10 @@ fn write_data(dir: &Path) {
             vec![Arc::new(Int64Array::from(k)), Arc::new(Int64Array::from(g))],
         )
         .unwrap();
+        let csv: String = (i * 1000..i * 1000 + 1000)
+            .map(|k| format!("{k}|{}\n", k % 5))
+            .collect();
+        std::fs::write(data.join(format!("part-{i}.txt")), csv).unwrap();
         let file = std::fs::File::create(data.join(format!("part-{i}.parquet"))).unwrap();
         let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
         writer.write(&batch).unwrap();
@@ -181,23 +185,9 @@ fn start_cluster() -> Cluster {
     cluster
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn workers_read_the_files_the_coordinator_planned() {
-    let cluster = start_cluster();
-    let (client, connection) = tokio_postgres::connect(
-        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
-        tokio_postgres::NoTls,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
-    tokio::spawn(connection);
-
-    let glob = format!("{}/data/part-*.parquet", cluster.dir.path().display());
-    let sql = format!(
-        "SELECT g, count(*), sum(k) FROM read_parquet('{glob}') WHERE k >= 500 \
-         GROUP BY g ORDER BY g"
-    );
-    let rows: Vec<Vec<String>> = client
+/// Every row of `sql`, each value as text.
+async fn run(client: &tokio_postgres::Client, cluster: &Cluster, sql: String) -> Vec<Vec<String>> {
+    client
         .simple_query(&sql)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}\n{}", cluster.logs()))
@@ -210,7 +200,42 @@ async fn workers_read_the_files_the_coordinator_planned() {
             ),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_read_the_files_the_coordinator_planned() {
+    let cluster = start_cluster();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let data = format!("{}/data", cluster.dir.path().display());
+    let rows = run(
+        &client,
+        &cluster,
+        format!(
+            "SELECT g, count(*), sum(k) FROM read_parquet('{data}/part-*.parquet') WHERE k >= 500 \
+         GROUP BY g ORDER BY g"
+        ),
+    )
+    .await;
+    // The same data as CSV without a header: the workers parse it with the
+    // options the coordinator planned.
+    let csv_rows = run(
+        &client,
+        &cluster,
+        format!(
+            "SELECT column_2, count(*), sum(column_1) \
+         FROM read_csv('{data}/part-*.txt', header => false, delim => '|') \
+         WHERE column_1 >= 500 GROUP BY column_2 ORDER BY column_2"
+        ),
+    )
+    .await;
 
     // k = 500..3999, grouped by k % 5.
     let expected: Vec<Vec<String>> = (0..5i64)
@@ -224,6 +249,7 @@ async fn workers_read_the_files_the_coordinator_planned() {
         })
         .collect();
     assert_eq!(rows, expected, "{}", cluster.logs());
+    assert_eq!(csv_rows, expected, "{}", cluster.logs());
 
     // The query ran across the workers, not on the coordinator alone.
     let distributed = cluster

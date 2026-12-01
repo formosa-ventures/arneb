@@ -192,3 +192,52 @@ async fn reading_files_fails_clearly() {
     );
     assert!(!hidden.is_empty(), "{hidden}");
 }
+
+#[tokio::test]
+async fn read_csv_infers_types_and_honors_its_options() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("2025.csv"),
+        "id,city,amount,day\n1,Taipei,10.5,2025-01-02\n2,Tainan,,2025-01-03\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("2026.csv"),
+        "id,city,amount,day\n3,\"Hsinchu, East\",4.25,2026-02-01\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("pipes.txt"), "7|a\n8|b\n").unwrap();
+    let client = client(true).await;
+
+    // Types come from the first file: amount is a DOUBLE, so it sums.
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(amount), max(day), min(city) \
+             FROM read_csv('{}/*.csv')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["3", "14.75", "2026-02-01", "Hsinchu, East"]]);
+
+    // Integers compare as integers, and an empty field is NULL.
+    let got = client
+        .simple_query(&format!(
+            "SELECT id, amount FROM '{}/2025.csv' WHERE id > 1",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["2", "NULL"]]);
+
+    // No header and another delimiter: the columns are numbered.
+    let got = client
+        .simple_query(&format!(
+            "SELECT column_2 FROM read_csv('{}/pipes.txt', header => false, delim => '|') \
+             WHERE column_1 = 8",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["b"]]);
+}

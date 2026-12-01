@@ -41,25 +41,190 @@ const FORMAT_PROPERTY: &str = "files.format";
 /// How many file footers are read at once while resolving a glob.
 const FOOTER_CONCURRENCY: usize = 16;
 
+/// Table properties carrying the CSV options.
+const CSV_HEADER_PROPERTY: &str = "files.csv.header";
+const CSV_DELIMITER_PROPERTY: &str = "files.csv.delimiter";
+const CSV_QUOTE_PROPERTY: &str = "files.csv.quote";
+const CSV_ESCAPE_PROPERTY: &str = "files.csv.escape";
+
+/// How much of the first CSV file schema inference reads at most.
+const CSV_SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// A format files can be read in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilesFormat {
     /// Apache Parquet.
     Parquet,
+    /// Delimited text.
+    Csv(CsvOptions),
 }
 
 impl FilesFormat {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Parquet => "parquet",
+            Self::Csv(_) => "csv",
         }
     }
 
-    fn from_name(name: &str) -> Option<Self> {
+    /// The format a request reads, with its options checked.
+    fn with_options(name: &str, request: &FileScanRequest) -> Result<Self, CatalogError> {
         match name {
+            "parquet" => match request.options.first() {
+                Some((option, _)) => Err(CatalogError::Files(format!(
+                    "{}: unknown option {option}; Parquet files take no options",
+                    request_name(request)
+                ))),
+                None => Ok(Self::Parquet),
+            },
+            "csv" => CsvOptions::from_request(request).map(Self::Csv),
+            other => Err(CatalogError::Files(format!(
+                "reading {other} files is not supported yet; read_parquet and read_csv are (#368)"
+            ))),
+        }
+    }
+
+    fn properties(&self) -> Vec<(String, String)> {
+        let mut out = vec![(FORMAT_PROPERTY.to_string(), self.name().to_string())];
+        if let Self::Csv(csv) = self {
+            out.push((CSV_HEADER_PROPERTY.to_string(), csv.header.to_string()));
+            out.push((
+                CSV_DELIMITER_PROPERTY.to_string(),
+                char::from(csv.delimiter).to_string(),
+            ));
+            out.push((
+                CSV_QUOTE_PROPERTY.to_string(),
+                char::from(csv.quote).to_string(),
+            ));
+            if let Some(escape) = csv.escape {
+                out.push((
+                    CSV_ESCAPE_PROPERTY.to_string(),
+                    char::from(escape).to_string(),
+                ));
+            }
+        }
+        out
+    }
+
+    fn from_properties(properties: &HashMap<String, String>) -> Option<Self> {
+        match properties.get(FORMAT_PROPERTY)?.as_str() {
             "parquet" => Some(Self::Parquet),
+            "csv" => {
+                let byte = |key: &str| properties.get(key).and_then(|v| single_byte(v));
+                Some(Self::Csv(CsvOptions {
+                    header: properties.get(CSV_HEADER_PROPERTY)? == "true",
+                    delimiter: byte(CSV_DELIMITER_PROPERTY)?,
+                    quote: byte(CSV_QUOTE_PROPERTY)?,
+                    escape: byte(CSV_ESCAPE_PROPERTY),
+                    sample_rows: 0,
+                }))
+            }
             _ => None,
         }
+    }
+}
+
+/// How CSV files are parsed: `read_csv(path, header => true, delim => ',',
+/// quote => '"', escape => '\\', sample_size => 20480)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvOptions {
+    /// The first line names the columns (default `true`); without one the
+    /// columns are `column_1`, `column_2`, ...
+    pub header: bool,
+    /// The field separator (`delim` or `sep`; default `,`).
+    pub delimiter: u8,
+    /// The quote character (default `"`).
+    pub quote: u8,
+    /// The escape character inside quotes (default: none; a quote is
+    /// escaped by doubling it).
+    pub escape: Option<u8>,
+    /// Rows of the first file the column types are inferred from
+    /// (`sample_size`; default 20480). Only used while planning.
+    pub sample_rows: usize,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            header: true,
+            delimiter: b',',
+            quote: b'"',
+            escape: None,
+            sample_rows: 20_480,
+        }
+    }
+}
+
+impl CsvOptions {
+    fn from_request(request: &FileScanRequest) -> Result<Self, CatalogError> {
+        let name = request_name(request);
+        let invalid = |option: &str, value: &str, expected: &str| {
+            CatalogError::Files(format!(
+                "{name}: option {option} must be {expected}, got '{value}'"
+            ))
+        };
+        let mut options = Self::default();
+        for (option, value) in &request.options {
+            match option.as_str() {
+                "header" => {
+                    options.header = match value.to_ascii_lowercase().as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(invalid(option, value, "true or false")),
+                    }
+                }
+                "delim" | "sep" | "delimiter" => {
+                    options.delimiter =
+                        single_byte(value).ok_or_else(|| invalid(option, value, "one character"))?
+                }
+                "quote" => {
+                    options.quote =
+                        single_byte(value).ok_or_else(|| invalid(option, value, "one character"))?
+                }
+                "escape" => {
+                    options.escape = Some(
+                        single_byte(value)
+                            .ok_or_else(|| invalid(option, value, "one character"))?,
+                    )
+                }
+                "sample_size" => {
+                    options.sample_rows = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| invalid(option, value, "a positive number of rows"))?
+                }
+                _ => {
+                    return Err(CatalogError::Files(format!(
+                        "{name}: unknown option {option}; read_csv takes header, delim (sep), \
+                         quote, escape and sample_size"
+                    )))
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    fn format(&self) -> arrow_csv::reader::Format {
+        let format = arrow_csv::reader::Format::default()
+            .with_header(self.header)
+            .with_delimiter(self.delimiter)
+            .with_quote(self.quote);
+        match self.escape {
+            Some(escape) => format.with_escape(escape),
+            None => format,
+        }
+    }
+}
+
+/// `value` as one ASCII byte; `\t` is a tab.
+fn single_byte(value: &str) -> Option<u8> {
+    match value {
+        "\\t" => Some(b'\t'),
+        _ => match value.as_bytes() {
+            [byte] if byte.is_ascii() => Some(*byte),
+            _ => None,
+        },
     }
 }
 
@@ -88,11 +253,7 @@ fn requested_format(request: &FileScanRequest) -> Result<FilesFormat, CatalogErr
             }
         }
     };
-    FilesFormat::from_name(&named).ok_or_else(|| {
-        CatalogError::Files(format!(
-            "reading {named} files is not supported yet; read_parquet is (#368)"
-        ))
-    })
+    FilesFormat::with_options(&named, request)
 }
 
 /// Resolves file scans on the planning node.
@@ -115,20 +276,27 @@ impl FileResolver for FilesResolver {
         request: &FileScanRequest,
     ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
         let format = requested_format(request)?;
-        if let Some((option, _)) = request.options.first() {
-            return Err(CatalogError::Files(format!(
-                "{}: unknown option {option}",
-                request_name(request)
-            )));
-        }
         let files = list_files(&self.storage, &request.path).await?;
-        let table = match format {
+        let table = match &format {
             FilesFormat::Parquet => parquet_table(&self.storage, &request.path, files).await?,
+            FilesFormat::Csv(options) => csv_table(&self.storage, options, files).await?,
+        };
+        // The options are part of the name, so two reads of one path with
+        // different options are two scans.
+        let table_name = if request.options.is_empty() {
+            request.path.clone()
+        } else {
+            let options: Vec<String> = request
+                .options
+                .iter()
+                .map(|(option, value)| format!("{option}={value}"))
+                .collect();
+            format!("{} ({})", request.path, options.join(", "))
         };
         let reference = TableReference {
             catalog: Some(FILES_CATALOG.to_string()),
             schema: Some(format.name().to_string()),
-            table: request.path.clone(),
+            table: table_name,
         };
         Ok((reference, Arc::new(table)))
     }
@@ -292,7 +460,7 @@ async fn parquet_table(
     Ok(FilesTable {
         schema,
         format: FilesFormat::Parquet,
-        row_count: footers.iter().map(|(_, rows)| rows).sum(),
+        row_count: Some(footers.iter().map(|(_, rows)| rows).sum()),
         size_bytes: files.iter().map(|f| f.size).sum(),
         paths: files.into_iter().map(|f| f.uri).collect(),
     })
@@ -346,7 +514,8 @@ struct FilesTable {
     schema: Vec<ColumnInfo>,
     format: FilesFormat,
     paths: Vec<String>,
-    row_count: u64,
+    /// Known for Parquet (from the footers), not for CSV.
+    row_count: Option<u64>,
     size_bytes: u64,
 }
 
@@ -356,19 +525,20 @@ impl TableProvider for FilesTable {
     }
 
     fn properties(&self) -> HashMap<String, String> {
-        HashMap::from([
+        let mut properties = HashMap::from([
             (PATHS_PROPERTY.to_string(), self.paths.join("\n")),
-            (FORMAT_PROPERTY.to_string(), self.format.name().to_string()),
             (
                 parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
                 parquet_scan::local_scan_parallelism().to_string(),
             ),
-        ])
+        ]);
+        properties.extend(self.format.properties());
+        properties
     }
 
     fn statistics(&self) -> Option<TableStatistics> {
         Some(TableStatistics {
-            row_count: Some(self.row_count),
+            row_count: self.row_count,
             size_bytes: Some(self.size_bytes),
             columns: Default::default(),
         })
@@ -413,10 +583,8 @@ impl ConnectorFactory for FilesConnectorFactory {
         let missing = |what: &str| {
             ConnectorError::ReadError(format!("file scan {table} has no {what} property"))
         };
-        let format = properties
-            .get(FORMAT_PROPERTY)
-            .and_then(|f| FilesFormat::from_name(f))
-            .ok_or_else(|| missing(FORMAT_PROPERTY))?;
+        let format =
+            FilesFormat::from_properties(properties).ok_or_else(|| missing(FORMAT_PROPERTY))?;
         let paths = properties
             .get(PATHS_PROPERTY)
             .ok_or_else(|| missing(PATHS_PROPERTY))?;
@@ -436,6 +604,11 @@ impl ConnectorFactory for FilesConnectorFactory {
                     splits_per_file,
                 }))
             }
+            FilesFormat::Csv(options) => Ok(Arc::new(CsvFilesDataSource {
+                schema: schema.to_vec(),
+                files,
+                options,
+            })),
         }
     }
 }
@@ -511,6 +684,183 @@ impl DataSource for ParquetFilesDataSource {
     }
 }
 
+/// The table over CSV `files`: the column names and types inferred from
+/// up to `sample_rows` rows of the first file. The other files are read
+/// with that schema; a row that does not fit fails the query.
+async fn csv_table(
+    storage: &StorageRegistry,
+    options: &CsvOptions,
+    files: Vec<FoundFile>,
+) -> Result<FilesTable, CatalogError> {
+    let first = &files[0];
+    let (store, location) = open(storage, &first.uri).map_err(files_error)?;
+    let read =
+        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", first.uri));
+    let sample = if first.size <= CSV_SAMPLE_BYTES {
+        store
+            .get(&location)
+            .await
+            .map_err(read)?
+            .bytes()
+            .await
+            .map_err(read)?
+    } else {
+        // A cut-off last line would infer wrong types: end at the last
+        // complete one.
+        let head = store
+            .get_range(&location, 0..CSV_SAMPLE_BYTES)
+            .await
+            .map_err(read)?;
+        let end = head
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(head.len(), |i| i + 1);
+        head.slice(..end)
+    };
+    let (inferred, _) = options
+        .format()
+        .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
+        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", first.uri)))?;
+    // A column with no values in the sample reads as text.
+    let fields: Vec<arrow::datatypes::Field> = inferred
+        .fields()
+        .iter()
+        .map(|f| match f.data_type() {
+            arrow::datatypes::DataType::Null => f
+                .as_ref()
+                .clone()
+                .with_data_type(arrow::datatypes::DataType::Utf8),
+            _ => f.as_ref().clone(),
+        })
+        .collect();
+    let schema = crate::file::arrow_schema_to_column_info(&arrow::datatypes::Schema::new(fields))
+        .map_err(files_error)?;
+    if schema.is_empty() {
+        return Err(CatalogError::Files(format!(
+            "'{}' has no columns",
+            first.uri
+        )));
+    }
+    Ok(FilesTable {
+        schema,
+        format: FilesFormat::Csv(options.clone()),
+        row_count: None,
+        size_bytes: files.iter().map(|f| f.size).sum(),
+        paths: files.into_iter().map(|f| f.uri).collect(),
+    })
+}
+
+/// Reads CSV files with one schema, one file per partition.
+struct CsvFilesDataSource {
+    schema: Vec<ColumnInfo>,
+    files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
+    options: CsvOptions,
+}
+
+impl fmt::Debug for CsvFilesDataSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CsvFilesDataSource")
+            .field("files", &self.files.len())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl DataSource for CsvFilesDataSource {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    fn partition_count(&self) -> usize {
+        self.files.len().max(1)
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext,
+        partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let full_schema = arneb_execution::column_info_to_arrow_schema(&self.schema);
+        let output_schema = match &ctx.projection {
+            Some(projection) => Arc::new(full_schema.project(projection).map_err(|e| {
+                ExecutionError::InvalidOperation(format!("file scan projection: {e}"))
+            })?),
+            None => full_schema.clone(),
+        };
+        let Some((store, path)) = self.files.get(partition) else {
+            if self.files.is_empty() {
+                return Ok(stream_from_batches(output_schema, vec![]));
+            }
+            return Err(ExecutionError::InvalidOperation(format!(
+                "CsvFilesDataSource: partition {partition} out of range"
+            )));
+        };
+        let read = |e: object_store::Error| {
+            ExecutionError::InvalidOperation(format!("failed to read CSV '{path}': {e}"))
+        };
+        let bytes = store
+            .get(path)
+            .await
+            .map_err(read)?
+            .bytes()
+            .await
+            .map_err(read)?;
+        let mut builder = arrow_csv::ReaderBuilder::new(full_schema)
+            .with_header(self.options.header)
+            .with_delimiter(self.options.delimiter)
+            .with_quote(self.options.quote)
+            .with_batch_size(
+                ctx.batch_size
+                    .unwrap_or_else(crate::file::scan_default_batch_size),
+            );
+        if let Some(escape) = self.options.escape {
+            builder = builder.with_escape(escape);
+        }
+        if let Some(projection) = &ctx.projection {
+            builder = builder.with_projection(projection.clone());
+        }
+        let reader = builder
+            .build(std::io::Cursor::new(bytes))
+            .map_err(|e| ExecutionError::InvalidOperation(format!("CSV reader error: {e}")))?;
+        Ok(Box::pin(CsvBatchStream {
+            schema: output_schema,
+            reader,
+            path: path.to_string(),
+        }))
+    }
+}
+
+/// Decodes a CSV file's batches one at a time as they are polled.
+struct CsvBatchStream<R> {
+    schema: arrow::datatypes::SchemaRef,
+    reader: arrow_csv::Reader<R>,
+    path: String,
+}
+
+impl<R: std::io::Read + Unpin> futures::Stream for CsvBatchStream<R> {
+    type Item = Result<arrow::array::RecordBatch, arneb_common::error::ArnebError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let path = self.path.clone();
+        std::task::Poll::Ready(self.reader.next().map(|batch| {
+            batch.map_err(|e| {
+                ExecutionError::InvalidOperation(format!("cannot read CSV '{path}': {e}")).into()
+            })
+        }))
+    }
+}
+
+impl<R: std::io::Read + Send + Unpin> arneb_common::stream::RecordBatchStream
+    for CsvBatchStream<R>
+{
+    fn schema(&self) -> arrow::datatypes::SchemaRef {
+        self.schema.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,8 +895,77 @@ mod tests {
         );
         let unknown = requested_format(&request("x/data.bin", None)).unwrap_err();
         assert!(unknown.to_string().contains("read_parquet"), "{unknown}");
-        let csv = requested_format(&request("x.csv", None)).unwrap_err();
-        assert!(csv.to_string().contains("not supported yet"), "{csv}");
+        assert_eq!(
+            requested_format(&request("x.csv", None)).unwrap(),
+            FilesFormat::Csv(CsvOptions::default())
+        );
+        let json = requested_format(&request("x.ndjson", None)).unwrap_err();
+        assert!(json.to_string().contains("not supported yet"), "{json}");
+    }
+
+    #[test]
+    fn csv_options_are_checked_and_carried_to_every_node() {
+        let request = |options: &[(&str, &str)]| FileScanRequest {
+            path: "x.csv".to_string(),
+            format: Some("csv".to_string()),
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let format = requested_format(&request(&[
+            ("header", "false"),
+            ("sep", "|"),
+            ("quote", "'"),
+            ("escape", "\\"),
+            ("sample_size", "10"),
+        ]))
+        .unwrap();
+        let FilesFormat::Csv(csv) = &format else {
+            panic!("{format:?}");
+        };
+        assert_eq!(
+            (
+                csv.header,
+                csv.delimiter,
+                csv.quote,
+                csv.escape,
+                csv.sample_rows
+            ),
+            (false, b'|', b'\'', Some(b'\\'), 10)
+        );
+        // The parsing options survive the trip through the plan; the sample
+        // size is only used while planning.
+        let carried = FilesFormat::from_properties(&format.properties().into_iter().collect());
+        let Some(FilesFormat::Csv(carried)) = carried else {
+            panic!("{carried:?}");
+        };
+        assert_eq!((carried.header, carried.delimiter), (false, b'|'));
+        assert_eq!((carried.quote, carried.escape), (b'\'', Some(b'\\')));
+
+        let tab = requested_format(&request(&[("delim", "\\t")])).unwrap();
+        assert_eq!(
+            tab,
+            FilesFormat::Csv(CsvOptions {
+                delimiter: b'\t',
+                ..Default::default()
+            })
+        );
+        for (options, message) in [
+            (&[("header", "yes")][..], "true or false"),
+            (&[("delim", "ab")][..], "one character"),
+            (&[("sample_size", "0")][..], "positive"),
+            (&[("bogus", "1")][..], "unknown option bogus"),
+        ] {
+            let err = requested_format(&request(options)).unwrap_err().to_string();
+            assert!(err.contains(message), "{options:?}: {err}");
+        }
+        let parquet = FileScanRequest {
+            format: Some("parquet".to_string()),
+            ..request(&[("header", "true")])
+        };
+        let err = requested_format(&parquet).unwrap_err().to_string();
+        assert!(err.contains("take no options"), "{err}");
     }
 
     #[test]

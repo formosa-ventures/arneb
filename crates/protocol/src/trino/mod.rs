@@ -46,7 +46,7 @@ use tokio_rustls::TlsAcceptor;
 use arneb_catalog::CatalogManager;
 use arneb_common::identifiers::QueryId;
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use arneb_execution::memory_pool::MemoryPool;
 use arneb_scheduler::{QueryState as TrackerState, QueryTracker};
 
 use crate::auth::{AuthConfigError, CredentialSource};
@@ -111,17 +111,9 @@ impl Default for TrinoConfig {
 /// Trino client-protocol HTTP server.
 pub struct TrinoServer {
     config: TrinoConfig,
-    catalog_manager: Arc<CatalogManager>,
-    connector_registry: Arc<ConnectorRegistry>,
-    distributed_executor: Option<Arc<dyn DistributedExecutor>>,
-    memory_pool: Arc<dyn MemoryPool>,
-    query_tracker: Arc<QueryTracker>,
+    engine: arneb_engine::Engine,
     tls: Option<TlsAcceptor>,
     auth: Option<BasicAuthenticator>,
-    query_memory_limit: Option<usize>,
-    admission: Option<arneb_scheduler::AdmissionController>,
-    statement_timeout: Option<Duration>,
-    access_rules: arneb_catalog::RulesHandle,
 }
 
 impl TrinoServer {
@@ -129,20 +121,11 @@ impl TrinoServer {
     /// [`ProtocolServer::from_engine`](crate::ProtocolServer::from_engine)).
     /// Authentication and TLS are set separately.
     pub fn from_engine(config: TrinoConfig, engine: &arneb_engine::Engine) -> Self {
-        let server = Self::new(
+        Self {
             config,
-            Arc::clone(engine.catalog_manager()),
-            Arc::clone(engine.connector_registry()),
-        )
-        .with_memory_pool(Arc::clone(engine.memory_pool()))
-        .with_query_memory_limit(engine.query_memory_limit())
-        .with_admission(engine.admission().cloned())
-        .with_statement_timeout(engine.statement_timeout())
-        .with_query_tracker(Arc::clone(engine.query_tracker()))
-        .with_access_rules(engine.access_rules().clone());
-        match engine.distributed_executor() {
-            Some(executor) => server.with_distributed_executor(Arc::clone(executor)),
-            None => server,
+            engine: engine.clone(),
+            tls: None,
+            auth: None,
         }
     }
 
@@ -153,20 +136,10 @@ impl TrinoServer {
         catalog_manager: Arc<CatalogManager>,
         connector_registry: Arc<ConnectorRegistry>,
     ) -> Self {
-        Self {
+        Self::from_engine(
             config,
-            catalog_manager,
-            connector_registry,
-            distributed_executor: None,
-            memory_pool: Arc::new(UnboundedMemoryPool::new()),
-            query_tracker: Arc::new(QueryTracker::new()),
-            tls: None,
-            auth: None,
-            query_memory_limit: None,
-            admission: None,
-            statement_timeout: None,
-            access_rules: Default::default(),
-        }
+            &arneb_engine::Engine::builder(catalog_manager, connector_registry).build(),
+        )
     }
 
     /// Require HTTP Basic auth against these users (`[auth] type =
@@ -207,7 +180,7 @@ impl TrinoServer {
     /// (`[admission] statement_timeout`); it counts queue time, like
     /// `query_max_run_time`. Default: off.
     pub fn with_statement_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.statement_timeout = timeout;
+        self.engine = self.engine.to_builder().statement_timeout(timeout).build();
         self
     }
 
@@ -217,26 +190,30 @@ impl TrinoServer {
         mut self,
         admission: Option<arneb_scheduler::AdmissionController>,
     ) -> Self {
-        self.admission = admission;
+        self.engine = self.engine.to_builder().admission(admission).build();
         self
     }
 
     /// Limit each statement to `limit` bytes of the memory pool on this node
     /// (`query_max_memory_per_node`; default: no per-query limit).
     pub fn with_query_memory_limit(mut self, limit: Option<usize>) -> Self {
-        self.query_memory_limit = limit;
+        self.engine = self.engine.to_builder().query_memory_limit(limit).build();
         self
     }
 
     /// Routes queries through the coordinator's distributed executor.
     pub fn with_distributed_executor(mut self, executor: Arc<dyn DistributedExecutor>) -> Self {
-        self.distributed_executor = Some(executor);
+        self.engine = self
+            .engine
+            .to_builder()
+            .distributed_executor(Some(executor))
+            .build();
         self
     }
 
     /// Memory pool threaded into every query's execution context.
     pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>) -> Self {
-        self.memory_pool = pool;
+        self.engine = self.engine.to_builder().memory_pool(pool).build();
         self
     }
 
@@ -245,37 +222,31 @@ impl TrinoServer {
     /// to share live rules: each statement uses the rules current when it
     /// starts. Default: none, every user reads all.
     pub fn with_access_rules(mut self, rules: impl Into<arneb_catalog::RulesHandle>) -> Self {
-        self.access_rules = rules.into();
+        self.engine = self.engine.to_builder().access_rules(rules.into()).build();
         self
     }
 
     /// Record queries in `tracker` (Web UI, `system.runtime.queries`,
     /// `/metrics`) instead of a private one.
     pub fn with_query_tracker(mut self, tracker: Arc<QueryTracker>) -> Self {
-        self.query_tracker = tracker;
+        self.engine = self.engine.to_builder().query_tracker(tracker).build();
         self
     }
 
     fn state(&self) -> AppState {
         AppState {
             engine: Arc::new(Engine {
-                catalog_manager: Arc::clone(&self.catalog_manager),
-                connector_registry: Arc::clone(&self.connector_registry),
-                distributed_executor: self.distributed_executor.clone(),
-                memory_pool: Arc::clone(&self.memory_pool),
-                query_memory_limit: self.query_memory_limit,
-                query_tracker: Arc::clone(&self.query_tracker),
-                access_rules: self.access_rules.clone(),
+                core: self.engine.clone(),
             }),
             queries: Arc::new(Mutex::new(HashMap::new())),
             config: Arc::new(self.config.clone()),
-            tracker: Arc::clone(&self.query_tracker),
+            tracker: Arc::clone(self.engine.query_tracker()),
             started: Instant::now(),
             counter: Arc::new(AtomicU64::new(0)),
             scheme: if self.tls.is_some() { "https" } else { "http" },
             auth: self.auth.clone(),
-            admission: self.admission.clone(),
-            statement_timeout: self.statement_timeout,
+            admission: self.engine.admission().cloned(),
+            statement_timeout: self.engine.statement_timeout(),
         }
     }
 

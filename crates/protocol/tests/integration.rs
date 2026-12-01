@@ -22,17 +22,9 @@ async fn start_test_server(
     let addr = listener.local_addr().unwrap().to_string();
 
     let handler_factory = Arc::new(arneb_protocol::__private::HandlerFactory {
-        catalog_manager,
-        connector_registry,
-        distributed_executor: None,
-        memory_pool: Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new()),
+        engine: arneb_engine::Engine::builder(catalog_manager, connector_registry).build(),
         auth: arneb_protocol::AuthMethod::None,
         tls_required: false,
-        query_memory_limit: None,
-        admission: None,
-        statement_timeout: None,
-        query_tracker: Default::default(),
-        access_rules: Default::default(),
         backend_keys: Default::default(),
     });
 

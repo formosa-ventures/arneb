@@ -8,7 +8,6 @@ use arneb_catalog::CatalogManager;
 use arneb_common::diagnostic::SourceFile;
 use arneb_common::types::DataType;
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::memory_pool::MemoryPool;
 use arrow::array::RecordBatch;
 
 use super::error::TrinoError;
@@ -70,19 +69,9 @@ struct StatementScope {
     virtual_registry: Option<ConnectorRegistry>,
 }
 
-/// Shared engine handles (the same ones the pgwire server holds).
+/// Runs Trino-protocol statements over the shared [`arneb_engine::Engine`].
 pub(crate) struct Engine {
-    pub(crate) catalog_manager: Arc<CatalogManager>,
-    pub(crate) connector_registry: Arc<ConnectorRegistry>,
-    pub(crate) distributed_executor: Option<Arc<dyn DistributedExecutor>>,
-    pub(crate) memory_pool: Arc<dyn MemoryPool>,
-    /// Per-query memory limit on this node (`query_max_memory_per_node`).
-    pub(crate) query_memory_limit: Option<usize>,
-    /// Backs `system.runtime.queries`.
-    pub(crate) query_tracker: Arc<arneb_scheduler::QueryTracker>,
-    /// Access rules checked for the session user; empty allows all
-    /// (file-based-access-control). Live (runtime-config D3).
-    pub(crate) access_rules: arneb_catalog::RulesHandle,
+    pub(crate) core: arneb_engine::Engine,
 }
 
 fn filter_like(names: Vec<String>, like: &Option<String>) -> Vec<String> {
@@ -128,11 +117,12 @@ impl Engine {
         session: &ClientSession,
     ) -> Result<Arc<CatalogManager>, TrinoError> {
         // One snapshot per statement (runtime-config D3).
-        let Some(rules) = self.access_rules.current() else {
-            return Ok(Arc::clone(&self.catalog_manager));
+        let Some(rules) = self.core.access_rules().current() else {
+            return Ok(Arc::clone(self.core.catalog_manager()));
         };
         let view = self
-            .catalog_manager
+            .core
+            .catalog_manager()
             .with_access(session.user.clone(), rules);
         view.check_execute()
             .map_err(|e| TrinoError::from_arneb(&e.into(), None))?;
@@ -141,7 +131,7 @@ impl Engine {
 
     /// Session catalog/schema, falling back to the server defaults.
     fn session_defaults(&self, session: &ClientSession) -> (String, String) {
-        let root = &self.catalog_manager;
+        let root = self.core.catalog_manager();
         let catalog = session
             .catalog
             .clone()
@@ -216,8 +206,8 @@ impl Engine {
                 self.run_sql(
                     sql,
                     &scope.catalogs,
-                    &self.connector_registry,
-                    self.distributed_executor.as_deref(),
+                    self.core.connector_registry(),
+                    self.core.distributed_executor().map(|e| e.as_ref()),
                     row_cap,
                 )
                 .await
@@ -243,7 +233,7 @@ impl Engine {
         };
         if crate::runtime_queries::references_runtime_queries(sql) {
             return Ok(virtual_scope(crate::runtime_queries::runtime_catalog(
-                &self.query_tracker,
+                self.core.query_tracker(),
                 &root,
             )));
         }
@@ -299,8 +289,8 @@ impl Engine {
             catalog_manager,
             registry,
             distributed,
-            &self.memory_pool,
-            self.query_memory_limit,
+            self.core.memory_pool(),
+            self.core.query_memory_limit(),
             tap.as_mut().map(|(rows, sink)| RowCap {
                 rows: *rows,
                 sink: sink as &mut dyn BatchSink,

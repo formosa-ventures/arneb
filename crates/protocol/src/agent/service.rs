@@ -10,7 +10,7 @@ use futures::FutureExt;
 
 use arneb_catalog::CatalogManager;
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use arneb_execution::memory_pool::MemoryPool;
 use arneb_scheduler::{AdmissionController, AdmissionPermit, KillSwitch, QueryState, QueryTracker};
 
 use super::error::{AgentError, AgentErrorCode};
@@ -41,10 +41,7 @@ const SESSION_STATEMENT_HINT: &str = "pass \"catalog\" and \"schema\" in the req
 #[derive(Clone)]
 pub struct AgentQueryService {
     pub(super) engine: Arc<Engine>,
-    tracker: Arc<QueryTracker>,
     pub(super) limits: Arc<AgentLimits>,
-    admission: Option<AdmissionController>,
-    statement_timeout: Option<Duration>,
     statements: Arc<Mutex<HashMap<String, Arc<Statement>>>>,
     /// Recently evicted statements, so a poll for one says why it is gone.
     evicted: Arc<Mutex<Evicted>>,
@@ -57,20 +54,17 @@ impl AgentQueryService {
     /// A service over `engine`'s shared state (see
     /// [`ProtocolServer::from_engine`](crate::ProtocolServer::from_engine)).
     pub fn from_engine(engine: &arneb_engine::Engine, limits: AgentLimits) -> Self {
-        let service = Self::new(
-            Arc::clone(engine.catalog_manager()),
-            Arc::clone(engine.connector_registry()),
-            Arc::clone(engine.query_tracker()),
-            limits,
-        )
-        .with_memory_pool(Arc::clone(engine.memory_pool()))
-        .with_query_memory_limit(engine.query_memory_limit())
-        .with_admission(engine.admission().cloned())
-        .with_statement_timeout(engine.statement_timeout())
-        .with_access_rules(engine.access_rules().clone());
-        match engine.distributed_executor() {
-            Some(executor) => service.with_distributed_executor(Arc::clone(executor)),
-            None => service,
+        Self {
+            engine: Arc::new(Engine {
+                core: engine.clone(),
+            }),
+            retained_budget: RetainedBudget::new(
+                limits.max_total_retained_bytes,
+                limits.max_user_retained_bytes,
+            ),
+            limits: Arc::new(limits),
+            statements: Arc::new(Mutex::new(HashMap::new())),
+            evicted: Arc::default(),
         }
     }
 
@@ -82,27 +76,10 @@ impl AgentQueryService {
         query_tracker: Arc<QueryTracker>,
         limits: AgentLimits,
     ) -> Self {
-        Self {
-            engine: Arc::new(Engine {
-                catalog_manager,
-                connector_registry,
-                distributed_executor: None,
-                memory_pool: Arc::new(UnboundedMemoryPool::new()),
-                query_memory_limit: None,
-                query_tracker: Arc::clone(&query_tracker),
-                access_rules: Default::default(),
-            }),
-            tracker: query_tracker,
-            retained_budget: RetainedBudget::new(
-                limits.max_total_retained_bytes,
-                limits.max_user_retained_bytes,
-            ),
-            limits: Arc::new(limits),
-            admission: None,
-            statement_timeout: None,
-            statements: Arc::new(Mutex::new(HashMap::new())),
-            evicted: Arc::default(),
-        }
+        let engine = arneb_engine::Engine::builder(catalog_manager, connector_registry)
+            .query_tracker(query_tracker)
+            .build();
+        Self::from_engine(&engine, limits)
     }
 
     /// The limits every request is validated against.
@@ -119,51 +96,42 @@ impl AgentQueryService {
     }
 
     /// Replace the engine with a copy changed by `change`.
-    fn with_engine(mut self, change: impl FnOnce(&mut Engine)) -> Self {
-        let e = &self.engine;
-        let mut engine = Engine {
-            catalog_manager: Arc::clone(&e.catalog_manager),
-            connector_registry: Arc::clone(&e.connector_registry),
-            distributed_executor: e.distributed_executor.clone(),
-            memory_pool: Arc::clone(&e.memory_pool),
-            query_memory_limit: e.query_memory_limit,
-            query_tracker: Arc::clone(&e.query_tracker),
-            access_rules: e.access_rules.clone(),
-        };
-        change(&mut engine);
-        self.engine = Arc::new(engine);
+    fn with_engine(
+        mut self,
+        change: impl FnOnce(arneb_engine::EngineBuilder) -> arneb_engine::EngineBuilder,
+    ) -> Self {
+        let core = change(self.engine.core.to_builder()).build();
+        self.engine = Arc::new(Engine { core });
         self
     }
 
     /// Routes queries through the coordinator's distributed executor.
     pub fn with_distributed_executor(self, executor: Arc<dyn DistributedExecutor>) -> Self {
-        self.with_engine(|e| e.distributed_executor = Some(executor))
+        self.with_engine(|e| e.distributed_executor(Some(executor)))
     }
 
     /// Memory pool threaded into every statement's execution context.
     pub fn with_memory_pool(self, pool: Arc<dyn MemoryPool>) -> Self {
-        self.with_engine(|e| e.memory_pool = pool)
+        self.with_engine(|e| e.memory_pool(pool))
     }
 
     /// Limit each statement to `limit` bytes of the memory pool on this node
     /// (`query_max_memory_per_node`; default: no per-query limit).
     pub fn with_query_memory_limit(self, limit: Option<usize>) -> Self {
-        self.with_engine(|e| e.query_memory_limit = limit)
+        self.with_engine(|e| e.query_memory_limit(limit))
     }
 
     /// Queue statements through this admission controller (shared with the
     /// other protocols). Default: none, every statement runs at once.
-    pub fn with_admission(mut self, admission: Option<AdmissionController>) -> Self {
-        self.admission = admission;
-        self
+    pub fn with_admission(self, admission: Option<AdmissionController>) -> Self {
+        self.with_engine(|e| e.admission(admission))
     }
 
     /// Server time limit for every statement (`[admission]
     /// statement_timeout`), counted from submission so it covers queue time.
     /// Default: off.
-    pub fn with_statement_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.statement_timeout = timeout;
-        self
+    pub fn with_statement_timeout(self, timeout: Option<Duration>) -> Self {
+        self.with_engine(|e| e.statement_timeout(timeout))
     }
 
     /// Check every statement against `rules` for the submitting user
@@ -172,7 +140,7 @@ impl AgentQueryService {
     /// starts. Default: none, every user reads all.
     pub fn with_access_rules(self, rules: impl Into<arneb_catalog::RulesHandle>) -> Self {
         let rules = rules.into();
-        self.with_engine(|e| e.access_rules = rules)
+        self.with_engine(|e| e.access_rules(rules))
     }
 
     /// Spawn the reaper: every `min(idle_timeout / 4, 30 s)` it drops
@@ -246,9 +214,11 @@ impl AgentQueryService {
     /// tracker never keeps the statement or itself alive.
     fn kill_switch(&self, statement: &Arc<Statement>) -> KillSwitch {
         let switch = statement.switch.clone();
-        let (weak_statement, weak_tracker) =
-            (Arc::downgrade(statement), Arc::downgrade(&self.tracker));
-        self.tracker.set_canceller(
+        let (weak_statement, weak_tracker) = (
+            Arc::downgrade(statement),
+            Arc::downgrade(self.engine.core.query_tracker()),
+        );
+        self.engine.core.query_tracker().set_canceller(
             &statement.tracker_id,
             switch.canceller(move |by| {
                 if let (Some(statement), Some(tracker)) =
@@ -416,9 +386,11 @@ impl AgentQueryService {
             }
             tracing::debug!(statement_id = %id, "agent statement evicted at the cap");
         }
-        let tracker_id = self
-            .tracker
-            .create_query_from(sql.clone(), "api", Some(user.to_string()));
+        let tracker_id = self.engine.core.query_tracker().create_query_from(
+            sql.clone(),
+            "api",
+            Some(user.to_string()),
+        );
         let statement = Arc::new(Statement::new(tracker_id, user, sql, max_rows));
         statements.insert(statement.id.clone(), Arc::clone(&statement));
         Ok(statement)
@@ -478,7 +450,7 @@ impl AgentQueryService {
         statement: &Statement,
         session: &ClientSession,
     ) -> Result<(QueryOutput, Collector), TrinoError> {
-        let limits = TimeLimits::from_session(session, self.statement_timeout)?;
+        let limits = TimeLimits::from_session(session, self.engine.core.statement_timeout())?;
         // The run limit counts from submission and covers the queue wait.
         let run_deadline = limits.run.and_then(|d| statement.created.checked_add(d));
         let _permit = with_deadline(run_deadline, self.admit(statement, session))
@@ -500,7 +472,9 @@ impl AgentQueryService {
             }
         }
         let _ = self
-            .tracker
+            .engine
+            .core
+            .query_tracker()
             .advance_to(&statement.tracker_id, QueryState::Running);
         // Rows are retained (and charged to the budget) as they are
         // produced; a failed or cancelled statement drops them with the
@@ -549,7 +523,7 @@ impl AgentQueryService {
         statement: &Statement,
         session: &ClientSession,
     ) -> Result<Option<AdmissionPermit>, TrinoError> {
-        let Some(controller) = &self.admission else {
+        let Some(controller) = self.engine.core.admission() else {
             return Ok(None);
         };
         if !needs_admission(session, &statement.sql) {
@@ -569,7 +543,9 @@ impl AgentQueryService {
     /// The phase for a statement the tracker already marked cancelled (a
     /// kill that landed before its canceller was registered), if it was.
     fn killed(&self, statement: &Statement) -> Option<Phase> {
-        self.tracker
+        self.engine
+            .core
+            .query_tracker()
             .cancelled_by(&statement.tracker_id)
             .map(|by| Phase::Cancelled(killed_error(&by)))
     }
@@ -605,7 +581,7 @@ impl AgentQueryService {
             update_type: output.update_type,
             retained,
         };
-        let tracker = &self.tracker;
+        let tracker = self.engine.core.query_tracker();
         statement.end_with(|| {
             let _ = tracker.finish_query(&statement.tracker_id, rows);
             Phase::Finished(finished)
@@ -617,7 +593,9 @@ impl AgentQueryService {
     fn fail(&self, statement: &Statement, err: TrinoError) {
         statement.end_with(|| {
             let failed = self
-                .tracker
+                .engine
+                .core
+                .query_tracker()
                 .fail_query(&statement.tracker_id, err.message.clone());
             failed
                 .err()
@@ -637,7 +615,7 @@ impl AgentQueryService {
         error: AgentError,
         reason: &'static str,
     ) -> Option<bool> {
-        cancel_statement(&self.tracker, statement, error, reason).await
+        cancel_statement(self.engine.core.query_tracker(), statement, error, reason).await
     }
 
     /// One reaper pass over statements idle for longer than `idle_timeout`.
@@ -661,7 +639,7 @@ impl AgentQueryService {
             let (before, touched) = statement.touch_from();
             // In its own task (one): a kill may wait for one poll of the
             // work, which must not hold up the rest of the pass.
-            let tracker = Arc::clone(&self.tracker);
+            let tracker = Arc::clone(self.engine.core.query_tracker());
             tokio::spawn(async move {
                 let reaping = Reaping(&statement);
                 if cancel_now(&tracker, &statement, error, "abandoned").await {
@@ -1662,7 +1640,12 @@ mod tests {
         // statement ends first.
         svc.reap();
         let ended = AgentError::new(AgentErrorCode::Cancelled, "ended meanwhile");
-        assert!(stop_statement(&svc.tracker, &statement, ended, "test"));
+        assert!(stop_statement(
+            svc.engine.core.query_tracker(),
+            &statement,
+            ended,
+            "test"
+        ));
         for _ in 0..100 {
             if !statement.reaping.load(Ordering::SeqCst) {
                 break;

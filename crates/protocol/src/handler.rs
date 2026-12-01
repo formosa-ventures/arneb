@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ExecutionError};
-use arneb_connectors::ConnectorRegistry;
 use arneb_execution::ExecutionPlan;
 use arneb_planner::QueryPlanner;
 use async_trait::async_trait;
@@ -55,19 +54,12 @@ fn arrow_type_to_pg(dt: &arrow::datatypes::DataType) -> Type {
 
 /// Factory that creates per-connection handlers with shared state.
 pub struct HandlerFactory {
-    pub catalog_manager: Arc<CatalogManager>,
-    pub connector_registry: Arc<ConnectorRegistry>,
-    pub distributed_executor: Option<Arc<dyn DistributedExecutor>>,
-    pub memory_pool: Arc<dyn arneb_execution::memory_pool::MemoryPool>,
-    /// Per-query memory limit on this node (`query_max_memory_per_node`);
-    /// each statement runs under its own `QueryMemoryPool` over
-    /// `memory_pool`. `None`: limited only by the node pool.
-    pub query_memory_limit: Option<usize>,
-    /// Admission control shared with the Trino listener; `None` admits
-    /// every statement at once.
-    pub admission: Option<arneb_scheduler::AdmissionController>,
-    /// Server default `statement_timeout` for sessions that set none.
-    pub statement_timeout: Option<std::time::Duration>,
+    /// The shared engine: catalogs, connectors, memory pool and per-query
+    /// limit, admission control, the default `statement_timeout`, the query
+    /// tracker (Web UI, `system.runtime.queries`, `/metrics`), access rules
+    /// (checked per statement against the rules current when it is planned,
+    /// runtime-config D3) and the distributed executor.
+    pub engine: arneb_engine::Engine,
     /// Client authentication mode enforced during connection startup. Covers
     /// both the Simple and Extended Query paths, which share one startup
     /// handler.
@@ -75,12 +67,6 @@ pub struct HandlerFactory {
     /// Reject StartupMessages on connections that did not negotiate TLS
     /// (`[tls] pgwire = "required"`).
     pub tls_required: bool,
-    /// Records each statement (Web UI, `system.runtime.queries`, `/metrics`).
-    pub query_tracker: Arc<arneb_scheduler::QueryTracker>,
-    /// Access rules checked for the connection's user; empty allows all
-    /// (file-based-access-control). Live: each statement checks against the
-    /// rules current when it is planned (runtime-config D3).
-    pub access_rules: arneb_catalog::RulesHandle,
     /// Backend keys of this server's connections, for pgwire CancelRequest.
     pub backend_keys: Arc<crate::cancel::BackendKeys>,
 }
@@ -88,29 +74,13 @@ pub struct HandlerFactory {
 impl PgWireServerHandlers for HandlerFactory {
     fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
         Arc::new(ConnectionHandler {
-            distributed_executor: self.distributed_executor.clone(),
-            catalog_manager: Arc::clone(&self.catalog_manager),
-            connector_registry: Arc::clone(&self.connector_registry),
-            memory_pool: Arc::clone(&self.memory_pool),
-            query_memory_limit: self.query_memory_limit,
-            admission: self.admission.clone(),
-            statement_timeout: self.statement_timeout,
-            query_tracker: self.query_tracker.clone(),
-            access_rules: self.access_rules.clone(),
+            engine: self.engine.clone(),
         })
     }
 
     fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
         Arc::new(ConnectionHandler {
-            distributed_executor: self.distributed_executor.clone(),
-            catalog_manager: Arc::clone(&self.catalog_manager),
-            connector_registry: Arc::clone(&self.connector_registry),
-            memory_pool: Arc::clone(&self.memory_pool),
-            query_memory_limit: self.query_memory_limit,
-            admission: self.admission.clone(),
-            statement_timeout: self.statement_timeout,
-            query_tracker: self.query_tracker.clone(),
-            access_rules: self.access_rules.clone(),
+            engine: self.engine.clone(),
         })
     }
 
@@ -215,24 +185,8 @@ fn user_cancelled() -> PgWireError {
 
 /// Per-connection handler that processes queries through the full pipeline.
 pub struct ConnectionHandler {
-    pub catalog_manager: Arc<CatalogManager>,
-    pub connector_registry: Arc<ConnectorRegistry>,
-    pub distributed_executor: Option<Arc<dyn DistributedExecutor>>,
-    /// Memory pool installed by [`crate::ProtocolServer::with_memory_pool`].
-    /// Threaded into every `ExecutionContext` created by this handler so
-    /// spillable operators (SemiJoinExec build) honour the configured
-    /// per-task budget instead of growing unbounded.
-    pub memory_pool: Arc<dyn arneb_execution::memory_pool::MemoryPool>,
-    /// Per-query memory limit; see [`HandlerFactory::query_memory_limit`].
-    pub query_memory_limit: Option<usize>,
-    /// Admission control; see [`HandlerFactory::admission`].
-    pub admission: Option<arneb_scheduler::AdmissionController>,
-    /// Server default timeout; see [`HandlerFactory::statement_timeout`].
-    pub statement_timeout: Option<std::time::Duration>,
-    /// See [`HandlerFactory::query_tracker`].
-    pub query_tracker: Arc<arneb_scheduler::QueryTracker>,
-    /// See [`HandlerFactory::access_rules`].
-    pub access_rules: arneb_catalog::RulesHandle,
+    /// The shared engine; see [`HandlerFactory::engine`].
+    pub engine: arneb_engine::Engine,
 }
 
 impl ConnectionHandler {
@@ -241,8 +195,8 @@ impl ConnectionHandler {
         client
             .session_extensions()
             .get::<crate::timeout::SessionTimeout>()
-            .map_or(self.statement_timeout, |t| {
-                t.effective(self.statement_timeout)
+            .map_or(self.engine.statement_timeout(), |t| {
+                t.effective(self.engine.statement_timeout())
             })
     }
 
@@ -323,7 +277,7 @@ impl ConnectionHandler {
     /// held until the statement's results are produced; a full queue is
     /// `ERROR 53000`.
     async fn admit(&self, sql: &str) -> PgWireResult<Option<arneb_scheduler::AdmissionPermit>> {
-        let Some(controller) = &self.admission else {
+        let Some(controller) = self.engine.admission() else {
             return Ok(None);
         };
         if !needs_admission(sql) {
@@ -359,21 +313,24 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let mut tracked = TrackedStatement::start(&self.query_tracker, sql, user);
+        let mut tracked = TrackedStatement::start(self.engine.query_tracker(), sql, user);
         let work = self.with_timeout(client, async {
             let _admission = self.admit(sql).await?;
             tracked.running();
             // Snapshot after admission, so the reading statement shows
             // itself as RUNNING.
             let runtime = crate::runtime_queries::references_runtime_queries(sql).then(|| {
-                crate::runtime_queries::runtime_catalog(&self.query_tracker, catalog_manager)
+                crate::runtime_queries::runtime_catalog(
+                    self.engine.query_tracker(),
+                    catalog_manager,
+                )
             });
             let (cm, registry, executor) = match &runtime {
                 Some((cm, registry)) => (cm, registry, None),
                 None => (
                     catalog_manager.as_ref(),
-                    self.connector_registry.as_ref(),
-                    self.distributed_executor.as_deref(),
+                    self.engine.connector_registry().as_ref(),
+                    self.engine.distributed_executor().map(|e| e.as_ref()),
                 ),
             };
             Ok(execute_query_with_limit(
@@ -381,8 +338,8 @@ impl ConnectionHandler {
                 cm,
                 registry,
                 executor,
-                &self.memory_pool,
-                self.query_memory_limit,
+                self.engine.memory_pool(),
+                self.engine.query_memory_limit(),
             )
             .await)
         });
@@ -409,7 +366,7 @@ impl ConnectionHandler {
     /// when the rules do not let the user run statements.
     fn session_catalog<C: ClientInfo>(&self, client: &C) -> PgWireResult<Arc<CatalogManager>> {
         let base = client.session_extensions().get::<SearchPath>().map_or_else(
-            || Arc::clone(&self.catalog_manager),
+            || Arc::clone(self.engine.catalog_manager()),
             |p| Arc::clone(&p.catalog_manager),
         );
         let user = client
@@ -421,7 +378,7 @@ impl ConnectionHandler {
         let base = base.with_session_user(user.as_str());
         // One snapshot per statement: planning and the privilege checks
         // all see the rules current when the statement started.
-        let Some(rules) = self.access_rules.current() else {
+        let Some(rules) = self.engine.access_rules().current() else {
             return Ok(Arc::new(base));
         };
         let view = base.with_access(user, rules);
@@ -440,11 +397,12 @@ impl ConnectionHandler {
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
         if crate::pg_catalog::references_catalog_tables(sql) {
-            let error = match crate::pg_catalog::run(sql, catalog_manager, &self.memory_pool).await
-            {
-                Ok(response) => return Some(Ok(response)),
-                Err(error) => error,
-            };
+            let error =
+                match crate::pg_catalog::run(sql, catalog_manager, self.engine.memory_pool()).await
+                {
+                    Ok(response) => return Some(Ok(response)),
+                    Err(error) => error,
+                };
             let mut fixed = None;
             if crate::pg_catalog::references_pg_catalog(sql) {
                 fixed = crate::metadata::fixed_pg_catalog(sql, catalog_manager).await;
@@ -478,7 +436,7 @@ impl ConnectionHandler {
         let current = client.session_extensions().get::<SearchPath>();
         if let Some((result, new_path)) = handle_search_path(
             sql,
-            &self.catalog_manager,
+            self.engine.catalog_manager(),
             catalog_manager,
             current.as_deref(),
         )
@@ -601,7 +559,7 @@ impl ConnectionHandler {
         let current = client.session_extensions().get::<SearchPath>();
         if let Some((result, _)) = handle_search_path(
             sql,
-            &self.catalog_manager,
+            self.engine.catalog_manager(),
             catalog_manager,
             current.as_deref(),
         )
@@ -1496,6 +1454,7 @@ mod tests {
     }
 
     use super::*;
+    use arneb_connectors::ConnectorRegistry;
     use arneb_execution::ExecutionContext;
     use arneb_planner::LogicalPlan;
     use arrow::datatypes::DataType as ArrowDataType;

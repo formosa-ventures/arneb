@@ -41,6 +41,17 @@ pub struct AggregatePushdown<'a> {
 /// `partition_count() = 1` and accept only `partition = 0`.
 #[async_trait]
 pub trait DataSource: Send + Sync + Debug {
+    /// Display name of the physical scan.
+    fn scan_name(&self) -> &'static str {
+        "ScanExec"
+    }
+
+    /// Return sorted rows in the requested projection order.
+    /// A complete TopN source has one partition.
+    fn pushdown_topn(&self, _request: &TopNPushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        None
+    }
+
     /// Returns the column schema of this data source.
     fn schema(&self) -> Vec<ColumnInfo>;
 
@@ -83,6 +94,22 @@ pub trait DataSource: Send + Sync + Debug {
         ctx: &ScanContext,
         partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError>;
+}
+
+/// Base-table expressions for an ordered, finite scan.
+pub struct TopNPushdown<'a> {
+    /// Base-table column indices in output order.
+    pub projection: &'a [usize],
+    /// Output names and types after projection.
+    pub output_schema: &'a [ColumnInfo],
+    /// Sort expressions in base-table column space.
+    pub order_by: &'a [arneb_planner::SortExpr],
+    /// Predicates to evaluate before taking the limit.
+    pub filters: &'a [PlanExpr],
+    /// Maximum rows per output partition.
+    pub limit: usize,
+    /// Request candidates for a distributed final TopK.
+    pub partial: bool,
 }
 
 /// An in-memory data source backed by pre-built [`RecordBatch`]es.

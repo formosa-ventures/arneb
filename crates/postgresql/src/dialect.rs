@@ -1,11 +1,46 @@
-use arneb_common::types::{ScalarValue, TimeUnit};
-use arneb_rdbms::{Dialect, RemoteColumn};
+use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TimeUnit};
+use arneb_planner::PlanExpr;
+use arneb_rdbms::{
+    translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
+};
 
 use crate::time::{civil_from_days, format_timestamp_micros};
 
 /// PostgreSQL SQL rendering.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PostgresDialect;
+
+pub(crate) enum ColumnOrdering {
+    Native,
+    CCollation,
+}
+
+impl ColumnOrdering {
+    pub(crate) fn render(self, quoted_column: String) -> String {
+        match self {
+            Self::Native => quoted_column,
+            Self::CCollation => format!(r#"({quoted_column} COLLATE pg_catalog."C")"#),
+        }
+    }
+}
+
+/// PostgreSQL ordering for values decoded into the given Arneb column.
+pub(crate) fn column_ordering(remote: &RemoteColumn, input: &ColumnInfo) -> Option<ColumnOrdering> {
+    match (remote.remote_type.as_str(), &input.data_type) {
+        ("text" | "varchar", DataType::Utf8) => Some(ColumnOrdering::CCollation),
+        ("int2", DataType::Int16)
+        | ("int4", DataType::Int32)
+        | ("int8", DataType::Int64)
+        | ("bool", DataType::Boolean)
+        | ("bytea", DataType::Binary)
+        | ("date", DataType::Date32)
+        | ("timestamp" | "timestamptz", DataType::Timestamp { .. }) => Some(ColumnOrdering::Native),
+        ("numeric", DataType::Decimal128 { precision, .. }) if *precision < 38 => {
+            Some(ColumnOrdering::Native)
+        }
+        _ => None,
+    }
+}
 
 impl Dialect for PostgresDialect {
     fn quote_identifier(&self, ident: &str) -> String {
@@ -60,6 +95,46 @@ impl Dialect for PostgresDialect {
     fn empty_select_list(&self) -> &'static str {
         // PostgreSQL accepts a zero-column SELECT list.
         ""
+    }
+}
+
+/// Predicates that PostgreSQL can evaluate before a remote aggregate or TopN.
+pub(crate) fn translate_exact_filters(
+    filters: &[PlanExpr],
+    schema: &[ColumnInfo],
+    table: &RemoteTable,
+) -> Option<Translation> {
+    let translation = translate_filters(
+        filters,
+        schema,
+        table,
+        &ExactFilterDialect,
+        TranslateOptions::default(),
+    );
+    translation.complete.then_some(translation)
+}
+
+#[derive(Debug)]
+struct ExactFilterDialect;
+
+impl Dialect for ExactFilterDialect {
+    fn quote_identifier(&self, ident: &str) -> String {
+        PostgresDialect.quote_identifier(ident)
+    }
+
+    fn render_literal(&self, value: &ScalarValue) -> Option<String> {
+        PostgresDialect.render_literal(value)
+    }
+
+    fn pushable_column(&self, column: &RemoteColumn) -> bool {
+        matches!(
+            column.remote_type.as_str(),
+            "int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz"
+        )
+    }
+
+    fn empty_select_list(&self) -> &'static str {
+        PostgresDialect.empty_select_list()
     }
 }
 

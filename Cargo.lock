@@ -350,6 +350,7 @@ dependencies = [
  "arneb-rdbms",
  "arneb-sql-parser",
  "arrow",
+ "async-stream",
  "async-trait",
  "bytes",
  "deadpool-postgres",

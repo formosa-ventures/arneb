@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-stream = "0.3"
+arneb-sql-parser = { path = "../sql-parser" }
 arneb-common = { path = "../common" }
 arneb-catalog = { path = "../catalog" }
 arneb-connectors = { path = "../connectors" }
@@ -22,4 +24,3 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
-arneb-sql-parser = { path = "../sql-parser" }

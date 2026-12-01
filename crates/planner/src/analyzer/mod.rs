@@ -886,6 +886,9 @@ impl Analyzer {
     /// JoinReorder so the cost-based DP sees post-pushdown leaf
     /// cardinalities (e.g., `WHERE r_name = 'AMERICA'` collapses
     /// `region` from 5 rows to 1 before the reorder picks an order).
+    /// Later passes include [`SemiJoinDedupBuild`], which runs after
+    /// [`MinimalJoinCarry`] and reduces semi and anti join builds that
+    /// read a join to distinct rows.
     pub fn default_pipeline() -> Self {
         // Pipeline ordering:
         //   1. TypeCoercion              — align operand types
@@ -900,6 +903,10 @@ impl Analyzer {
         //   4. JoinReorder               — cost-based Selinger DP on the
         //                                   (now possibly enlarged) inner-
         //                                   join chain
+        //   5. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
+        //                                   or anti join build that reads a
+        //                                   join becomes the distinct rows
+        //                                   of the columns the join reads
         //
         // CorrelatedExistsToLeftJoin (Q21) is implemented + has a
         // matching `StreamingHashAggregateExec` fast path

@@ -1,4 +1,21 @@
-//! Reduce joined semi and anti join builds to the distinct columns read by the join.
+//! `SemiJoinDedupBuild`: reduce a semi or anti join build that reads a join
+//! to the distinct rows of the columns the join reads.
+//!
+//! The build is wrapped in an aggregate that groups on the build columns the
+//! join key and the residual read, with no aggregate expressions, and
+//! `right_key` and the residual are rewritten to the new layout. A build that
+//! joins tables can repeat each key many times (TPC-DS q95's builds join
+//! `web_sales` to itself on the order number: 103.9 M and 136.3 M rows), so
+//! the hash table is built over far fewer rows. With a residual, the build
+//! keeps the residual's columns next to the key, so the reduction groups on
+//! both.
+//!
+//! Only builds that read a join are reduced. On a build over one table the
+//! extra aggregate cost more than it saved: TPC-DS q16 went from 2.4 s to
+//! 20.2 s, q94 and TPC-H q04 slowed down, and TPC-H q21 ran a worker out of
+//! memory at SF30. A build that is already distinct on those columns is left
+//! alone, and so is one the join reads no column of (an empty GROUP BY would
+//! return one row for an empty build).
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,6 +25,8 @@ use arneb_common::types::ColumnInfo;
 use crate::analyzer::{AnalysisPass, AnalyzerContext};
 use crate::plan::{LogicalPlan, PlanExpr};
 
+/// Analysis pass that reduces semi and anti join builds that read a join to
+/// distinct rows; see the module documentation.
 pub struct SemiJoinDedupBuild;
 
 impl SemiJoinDedupBuild {
@@ -255,7 +274,7 @@ fn dedup_build_side(
     let right_schema = right.schema();
     let right_width = right_schema.len();
 
-    // Indices in `right` that the right_key references.
+    // Indices in `right` that the right_key and the residual reference.
     let mut needed_right: Vec<usize> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
     let mut push = |idx: usize| {
@@ -283,8 +302,8 @@ fn dedup_build_side(
         return (right, right_key, residual);
     }
 
-    // Build the project list — one Column per needed_right index,
-    // in needed_right order.
+    // Group-by expressions: one Column per needed_right index, in
+    // needed_right order.
     let mut proj_exprs: Vec<PlanExpr> = Vec::with_capacity(needed_right.len());
     let mut proj_schema: Vec<ColumnInfo> = Vec::with_capacity(needed_right.len());
     let mut old_to_new: HashMap<usize, usize> = HashMap::new();

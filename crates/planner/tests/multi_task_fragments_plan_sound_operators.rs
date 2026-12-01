@@ -2308,8 +2308,9 @@ fn benchmark_catalog(which: &str) -> CatalogManager {
 // q35 and q10, whose builds join `store_sales` to `date_dim`, peaked at 926
 // and 502 MB instead of 1,497 and 701. Builds that read one table got slower:
 // q16 20.2 s instead of 2.4, q94 8.6 instead of 3.4, TPC-H q04 32.1 instead
-// of 13.4, and TPC-H q21 failed. So only a build that reads a join is
-// reduced.
+// of 13.4, and TPC-H q21 ran a worker out of memory (it peaked at 19.9 GB and
+// died mid-stream, so the query failed with a body error; no planner or
+// execution error). So only a build that reads a join is reduced.
 
 /// The optimized logical plan of each named benchmark query.
 fn benchmark_logical_plans(

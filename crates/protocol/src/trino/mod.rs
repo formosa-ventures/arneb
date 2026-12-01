@@ -125,6 +125,27 @@ pub struct TrinoServer {
 }
 
 impl TrinoServer {
+    /// A server over `engine`'s shared state (see
+    /// [`ProtocolServer::from_engine`](crate::ProtocolServer::from_engine)).
+    /// Authentication and TLS are set separately.
+    pub fn from_engine(config: TrinoConfig, engine: &arneb_engine::Engine) -> Self {
+        let server = Self::new(
+            config,
+            Arc::clone(engine.catalog_manager()),
+            Arc::clone(engine.connector_registry()),
+        )
+        .with_memory_pool(Arc::clone(engine.memory_pool()))
+        .with_query_memory_limit(engine.query_memory_limit())
+        .with_admission(engine.admission().cloned())
+        .with_statement_timeout(engine.statement_timeout())
+        .with_query_tracker(Arc::clone(engine.query_tracker()))
+        .with_access_rules(engine.access_rules().clone());
+        match engine.distributed_executor() {
+            Some(executor) => server.with_distributed_executor(Arc::clone(executor)),
+            None => server,
+        }
+    }
+
     /// Creates a server over the same catalog/connector state the pgwire
     /// server uses.
     pub fn new(

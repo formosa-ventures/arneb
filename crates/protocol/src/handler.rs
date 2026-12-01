@@ -4923,6 +4923,219 @@ mod tests {
         assert_eq!(bind_parameters("SELECT '$1", &params), "SELECT '$1");
     }
 
+    /// Inner joins after a LEFT JOIN, over keys with duplicates and NULLs,
+    /// answer as the SQL says wherever the planner places them.
+    mod inner_joins_after_a_left_join {
+        use super::*;
+
+        /// `fact(k, x)` LEFT JOIN `ret(k, v)` on `k`, then `dim(x, t)` on `x`.
+        /// `ret` has two rows for key 1, none for 2 and 4, and a NULL key;
+        /// `dim` has two rows for x = 100 and none for 200.
+        fn env() -> (CatalogManager, ConnectorRegistry) {
+            use arneb_connectors::memory::{
+                MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable,
+            };
+            fn table(names: &[&str], columns: Vec<Vec<Option<i32>>>) -> Arc<MemoryTable> {
+                let fields: Vec<_> = names
+                    .iter()
+                    .map(|n| Field::new(*n, arrow::datatypes::DataType::Int32, true))
+                    .collect();
+                let arrays: Vec<arrow::array::ArrayRef> = columns
+                    .into_iter()
+                    .map(|c| Arc::new(arrow::array::Int32Array::from(c)) as _)
+                    .collect();
+                let batch = arrow::record_batch::RecordBatch::try_new(
+                    Arc::new(Schema::new(fields)),
+                    arrays,
+                )
+                .unwrap();
+                Arc::new(MemoryTable::new(
+                    names.iter().map(|n| col(n, DataType::Int32)).collect(),
+                    vec![batch],
+                ))
+            }
+            let schema = Arc::new(MemorySchema::new());
+            schema.register_table(
+                "fact",
+                table(
+                    &["k", "x"],
+                    vec![
+                        vec![Some(1), Some(2), Some(3), None, Some(4)],
+                        vec![Some(100), Some(200), Some(300), Some(400), Some(500)],
+                    ],
+                ),
+            );
+            schema.register_table(
+                "ret",
+                table(
+                    &["k", "v"],
+                    vec![
+                        vec![Some(1), Some(1), Some(3), None, Some(5)],
+                        vec![Some(10), Some(11), Some(30), Some(99), Some(50)],
+                    ],
+                ),
+            );
+            schema.register_table(
+                "dim",
+                table(
+                    &["x", "t"],
+                    vec![
+                        vec![
+                            Some(100),
+                            Some(100),
+                            Some(300),
+                            Some(400),
+                            Some(500),
+                            Some(999),
+                        ],
+                        vec![Some(1), Some(2), Some(3), Some(4), Some(5), Some(9)],
+                    ],
+                ),
+            );
+            let catalog = Arc::new(MemoryCatalog::new());
+            catalog.register_schema("default", schema);
+            let factory = MemoryConnectorFactory::new(catalog.clone(), "default");
+            let catalog_manager = CatalogManager::new("memory", "default");
+            catalog_manager.register_catalog("memory", catalog);
+            let registry = ConnectorRegistry::new();
+            registry.register("memory", Arc::new(factory));
+            (catalog_manager, registry)
+        }
+
+        const LEFT: &str = "fact LEFT JOIN ret ON fact.k = ret.k";
+
+        /// Every cell of the result as a string, `NULL` for nulls.
+        async fn cells(sql: &str) -> Vec<Vec<String>> {
+            use arrow::array::Array;
+            use arrow::util::display::array_value_to_string;
+            let (cm, reg) = env();
+            let pool: Arc<dyn arneb_execution::memory_pool::MemoryPool> =
+                Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
+            let (_, batches) = execute_query(sql, &cm, &reg, None, &pool)
+                .await
+                .unwrap_or_else(|e| panic!("query failed: {sql}: {e}"));
+            let mut rows = Vec::new();
+            for b in batches.iter().filter(|b| b.num_rows() > 0) {
+                for r in 0..b.num_rows() {
+                    rows.push(
+                        b.columns()
+                            .iter()
+                            .map(|c| {
+                                if c.is_null(r) {
+                                    "NULL".to_string()
+                                } else {
+                                    array_value_to_string(c, r).unwrap()
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            rows
+        }
+
+        fn expect(rows: &[&[&str]]) -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|r| r.iter().map(|c| c.to_string()).collect())
+                .collect()
+        }
+
+        /// Key 1 has two `ret` rows and x = 100 two `dim` rows: four rows.
+        /// x = 200 has no `dim` row; 300, 400 (NULL key) and 500 one each.
+        #[tokio::test]
+        async fn a_join_on_the_preserved_side_keeps_every_combination() {
+            let sql =
+                format!("SELECT count(*), count(ret.k) FROM {LEFT} JOIN dim ON fact.x = dim.x");
+            assert_eq!(cells(&sql).await, expect(&[&["7", "5"]]));
+        }
+
+        /// `SELECT *` lists `fact`, `ret`, then `dim` columns, with the same
+        /// names on both sides of each join.
+        #[tokio::test]
+        async fn select_star_keeps_the_written_column_order() {
+            let sql = format!(
+                "SELECT * FROM {LEFT} JOIN dim ON fact.x = dim.x \
+                 ORDER BY fact.x, ret.v, dim.t"
+            );
+            assert_eq!(
+                cells(&sql).await,
+                expect(&[
+                    &["1", "100", "1", "10", "100", "1"],
+                    &["1", "100", "1", "10", "100", "2"],
+                    &["1", "100", "1", "11", "100", "1"],
+                    &["1", "100", "1", "11", "100", "2"],
+                    &["3", "300", "3", "30", "300", "3"],
+                    &["NULL", "400", "NULL", "NULL", "400", "4"],
+                    &["4", "500", "NULL", "NULL", "500", "5"],
+                ])
+            );
+        }
+
+        /// The fact rows without a return that survive the `dim` join: the
+        /// NULL key (x = 400) and key 4 (x = 500).
+        #[tokio::test]
+        async fn a_filter_on_the_missing_return_applies_after_the_joins() {
+            let sql = format!(
+                "SELECT fact.x FROM {LEFT} JOIN dim ON fact.x = dim.x \
+                 WHERE ret.k IS NULL ORDER BY fact.x"
+            );
+            assert_eq!(cells(&sql).await, expect(&[&["400"], &["500"]]));
+        }
+
+        /// A join on a `ret` column drops the rows the LEFT JOIN filled with
+        /// NULLs: key 1 (two `ret` rows, t = 1) and key 3 (t = 3).
+        #[tokio::test]
+        async fn a_join_on_the_returns_side_sees_the_filled_nulls() {
+            let sql = format!(
+                "SELECT fact.k, ret.v, dim.t FROM {LEFT} JOIN dim ON ret.k = dim.t \
+                 ORDER BY ret.v"
+            );
+            assert_eq!(
+                cells(&sql).await,
+                expect(&[&["1", "10", "1"], &["1", "11", "1"], &["3", "30", "3"]])
+            );
+        }
+
+        /// The dimension written before the parenthesized LEFT JOIN.
+        #[tokio::test]
+        async fn a_dimension_written_first_gives_the_same_rows() {
+            let sql =
+                format!("SELECT count(*), count(ret.k) FROM dim JOIN ({LEFT}) ON dim.x = fact.x");
+            assert_eq!(cells(&sql).await, expect(&[&["7", "5"]]));
+        }
+
+        /// One join on the preserved side and one on the returns side.
+        #[tokio::test]
+        async fn joins_on_both_sides_each_keep_their_meaning() {
+            let sql = format!(
+                "SELECT count(*) FROM {LEFT} JOIN dim ON fact.x = dim.x \
+                 JOIN dim d2 ON ret.k = d2.t"
+            );
+            assert_eq!(cells(&sql).await, expect(&[&["5"]]));
+        }
+
+        /// A second condition on the `dim` side (t > 1) keeps one of the two
+        /// x = 100 rows.
+        #[tokio::test]
+        async fn a_join_with_a_second_condition_on_the_preserved_side() {
+            let sql = format!(
+                "SELECT count(*), count(ret.k) FROM {LEFT} \
+                 JOIN dim ON fact.x = dim.x AND dim.t > 1"
+            );
+            assert_eq!(cells(&sql).await, expect(&[&["5", "3"]]));
+        }
+
+        /// A condition on `ret` inside the LEFT JOIN's ON only decides which
+        /// returns match: key 1 keeps v = 11, key 3 keeps v = 30.
+        #[tokio::test]
+        async fn a_return_filter_inside_the_on_clause_keeps_the_unmatched_rows() {
+            let sql = "SELECT count(*), count(ret.k) FROM fact \
+                       LEFT JOIN ret ON fact.k = ret.k AND ret.v > 10 \
+                       JOIN dim ON fact.x = dim.x";
+            assert_eq!(cells(sql).await, expect(&[&["5", "3"]]));
+        }
+    }
+
     /// An uncorrelated scalar subquery that a statement references several
     /// times (a CTE read in each branch of a UNION ALL, as TPC-DS q14a does)
     /// runs once, and every reference gets its value.

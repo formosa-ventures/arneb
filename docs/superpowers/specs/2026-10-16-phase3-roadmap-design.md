@@ -237,8 +237,11 @@ All gated per dialect capability, falling back to Arneb-side evaluation.
   aggregate in Arneb when a table is read as multiple splits. **Done for
   PostgreSQL single-table aggregates in v0.2.3 (#319)**; see
   `docs/connectors/postgresql.md#aggregate-pushdown` for the supported forms.
-  It has no per-catalog switch yet.
-- TopN pushdown: `ORDER BY ... LIMIT n`.
+  v0.2.4 adds the per-catalog switch `aggregation_pushdown_enabled` (#344),
+  `BOOL_AND` / `BOOL_OR` (#350) and a `GROUP BY` with no aggregates (#352).
+- TopN pushdown: `ORDER BY ... LIMIT n`. **Done for PostgreSQL single-table
+  TopN in v0.2.4 (#355)**, with the per-catalog switch
+  `topn_pushdown_enabled`.
 - Join pushdown when both sides are in the same PostgreSQL/MySQL catalog.
 
 **Acceptance**
@@ -312,6 +315,7 @@ its own OpenSpec change.
 | v0.2.1 | Correctness and coverage | TPC-DS 103/103 cell-identical to Trino at SF1 (#224); join, planner and cast fixes (#225/#235, #234, #240, #241, #243, #253, #257, #259); worker heartbeat on its own thread with a 5 s timeout (#242, #252, #254); the headless acceptance scenario on kind in CI (#255); RustSec and dependency bumps (#260, #267, #268, #269) | Tier 1 + CI cluster smoke + kind + headless acceptance on kind |
 | v0.2.2 | Arrays and cluster failure handling | Arrays, `= ANY` / `<> ALL`, `ARRAY_AGG` and `UNNEST` (G6 2b-1 part 1, #275); `GROUPING` with several arguments (#288); `IN` subqueries in a not-false position (#287); TINYINT/SMALLINT coercion (#292); a failed task fails its query at once (#281); a worker that misses heartbeats is probed before its queries fail (#293); pgwire `CancelRequest` (#278); spilling stops before the disk fills (#280); partial aggregate fused into the join fragment (#282); row-group pruning checks prepared once per file (#295); RustSec bumps (#298, #303) | Tier 1 + CI cluster smoke + kind + headless acceptance on kind |
 | v0.2.3 | BI clients, aggregate pushdown, single-file Parquet parallelism | SQLAlchemy reflection over pgwire (G6 2b-1 part 2, #276) and Metabase over pgwire (G6 2b-2, #277); PostgreSQL single-table aggregate pushdown (M4, #319); a registered Parquet file read as parallel splits with row-group pruning and row-level filters (#291, #296, #311); the root stage's heavy work runs on a worker (#306); Flight served on its own control runtime (#294); strict run-time casts, `TRY_CAST`, SMALLINT/TINYINT literals and `FROM (VALUES)` (#286); DISTINCT and percentile state reserved against the memory pool (#285, #310); Extended Query parameters bound in one pass (#284); the production checklist (#315) | Tier 1 + CI cluster smoke + kind + headless acceptance on kind; Metabase checked by hand |
+| v0.2.4 | Planner and spill performance, deeper PostgreSQL pushdown | PostgreSQL TopN pushdown (M4, #355), an aggregate pushdown switch (#344), `BOOL_AND`/`BOOL_OR` (#350) and keys-only `GROUP BY` (#352) pushdown; planner: column statistics by position (#356, #392), a semi join below the inner joins it filters (#339), UNION ALL branches read in source fragments (#359), group-key filters below the aggregate (#354), a distributed ROLLUP pre-aggregated at its finest level (#362, closes #232), dimensions joined before a LEFT JOIN to returns (#388), a GROUP BY without aggregates split (#320); execution: the streaming hash-join probe by default (#299) with its profile event (#300, #348), column pruning through UNION ALL, DISTINCT and Window (#338), one spill encoder across partitions (#340), later rows of resident aggregate groups spilled (#341), aggregate state accounted at its real size (#308), a single-partition scan probe spread across cores (#361), a repeated scalar subquery run once (#349); correctness: a BIGINT `SUM` that overflows fails and a distributed `AVG(bigint)` sums as DOUBLE (#347), `count(NULL)` counts no rows (#323), data errors report their SQLSTATE and Trino code (#289), an operator's spawned tasks stop when its output is dropped (#337), a worker's drain ends once the coordinator stops answering (#334) | Tier 1 + CI cluster smoke + kind + headless acceptance on kind; SF30 for the perf items by teammates |
 | after headless | Client gaps | G6 stage 2b, done: arrays (v0.2.2), `json_build_object`, SQLAlchemy column reflection over pgwire and a Metabase run (v0.2.3); `pg_catalog` follow-ups (#189) remain | Tier 1 + 2 |
 | in parallel | Large-scale memory | P1 SF30 validation, `dist-adaptive-partition` SF30 sweep (q18 SF30 still OOMs) | Tier 3 |
 | v0.2.x (later) | Production-ready | Headless acceptance scenario green (done in v0.2.1, #255), scenario 1 checklist green, BI client smoke (G6), `docs/guide/production-checklist.md` | — |
@@ -382,3 +386,13 @@ pruning and row-level filters (#291, #296, #311); the SF30 run for #311's
 row-group splits is with the teammates. The production checklist is in
 (#315). Left for the production-ready v0.2.x: the P1 SF30 validation
 (Tier 3) and walking the checklist on a real deployment.
+
+**Status (2026-12-02, v0.2.4):** v0.2.4 is a planner and spill
+performance release. It also takes M4 further: PostgreSQL TopN pushdown
+(#355), per-catalog switches for aggregate and TopN pushdown, and
+`BOOL_AND` / `BOOL_OR` and keys-only `GROUP BY` pushdown. A BIGINT `SUM`
+that overflows now fails with `22003` instead of wrapping (#347). The next
+milestone, v0.3.x (CLI, agent layer, embedded engine), is planned in
+`2026-12-01-v0.3-milestone-design.md` (#364, tracking issue #365). Left for
+the production-ready v0.2.x is unchanged: the P1 SF30 validation (Tier 3)
+and walking the checklist on a real deployment.

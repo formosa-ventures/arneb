@@ -1961,6 +1961,36 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         plan: LogicalPlan,
         parent_aggregate_projection: Option<&[PlanExpr]>,
     ) -> (LogicalPlan, Vec<PlanFragment>) {
+        if let Some(normalized) = crate::topn::topn_below_projection(&plan) {
+            return self.split(normalized);
+        }
+        if let Some(topn) = crate::topn::scan_topn(&plan) {
+            let id = self.next_id();
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: id,
+                schema: plan.schema(),
+            };
+            // Keep the global TopN above the exchange. The source can decline
+            // pushdown, and a parent filter or aggregate must see the limited rows.
+            let root = LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(exchange),
+                    order_by: topn.order_by.to_vec(),
+                }),
+                limit: Some(topn.limit),
+                offset: None,
+            };
+            return (
+                root,
+                vec![PlanFragment {
+                    id,
+                    fragment_type: FragmentType::Source,
+                    root: plan,
+                    output_partitioning: PartitioningScheme::Single,
+                    source_fragments: vec![],
+                }],
+            );
+        }
         match plan {
             LogicalPlan::TableScan {
                 table,
@@ -4449,6 +4479,141 @@ mod tests {
             | LogicalPlan::InsertInto { source, .. } => table_scan_reference(source, table_name),
             LogicalPlan::CreateView { plan, .. } => table_scan_reference(plan, table_name),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn postgres_topn_places_primary_key_and_candidate_reads_separately() {
+        for (sort_column, primary_key) in [(0, true), (1, false)] {
+            let mut scan = qualified_scan(
+                "pg.public.t",
+                &[("id", DataType::Int64), ("score", DataType::Int32)],
+            );
+            let LogicalPlan::TableScan { properties, .. } = &mut scan else {
+                unreachable!()
+            };
+            properties.insert(crate::topn::TOPN_KEY.into(), "id".into());
+            let order_by = vec![SortExpr {
+                expr: PlanExpr::Column {
+                    index: sort_column,
+                    name: ["id", "score"][sort_column].into(),
+                    span: None,
+                },
+                asc: false,
+                nulls_first: false,
+            }];
+            let plan = LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(scan),
+                    order_by,
+                }),
+                limit: Some(3),
+                offset: None,
+            };
+            let result = PlanFragmenter::new().with_worker_count(2).fragment(plan);
+            assert_eq!(result.source_fragments.len(), 1);
+            assert_eq!(
+                crate::topn::scan_topn(&result.source_fragments[0].root)
+                    .unwrap()
+                    .primary_key,
+                primary_key
+            );
+            let LogicalPlan::Limit {
+                input,
+                limit: Some(3),
+                ..
+            } = result.root
+            else {
+                panic!("expected global limit")
+            };
+            assert!(matches!(*input, LogicalPlan::Sort { .. }));
+        }
+    }
+
+    #[test]
+    fn postgres_primary_key_topn_keeps_global_limit_below_filter_and_aggregate() {
+        let mut scan = qualified_scan(
+            "pg.public.t",
+            &[("id", DataType::Int64), ("name", DataType::Utf8)],
+        );
+        let LogicalPlan::TableScan { properties, .. } = &mut scan else {
+            unreachable!()
+        };
+        properties.insert(crate::topn::TOPN_KEY.into(), "id".into());
+        let inner = LogicalPlan::Filter {
+            input: Box::new(scan),
+            predicate: PlanExpr::BinaryOp {
+                op: BinaryOp::Eq,
+                left: Box::new(column(1, "name")),
+                right: Box::new(PlanExpr::Literal {
+                    value: ScalarValue::Utf8("x".into()),
+                    span: None,
+                }),
+                span: None,
+            },
+        };
+        let topn = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Sort {
+                input: Box::new(inner),
+                order_by: vec![SortExpr {
+                    expr: column(0, "id"),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            }),
+            limit: Some(10),
+            offset: None,
+        };
+        let filter = LogicalPlan::Filter {
+            input: Box::new(topn.clone()),
+            predicate: PlanExpr::BinaryOp {
+                op: BinaryOp::Gt,
+                left: Box::new(column(0, "id")),
+                right: Box::new(PlanExpr::Literal {
+                    value: ScalarValue::Int64(0),
+                    span: None,
+                }),
+                span: None,
+            },
+        };
+        let aggregate = LogicalPlan::Aggregate {
+            input: Box::new(topn),
+            group_by: vec![],
+            aggr_exprs: vec![PlanExpr::Function {
+                name: "SUM".into(),
+                args: vec![column(0, "id")],
+                distinct: false,
+                order_by: None,
+                span: None,
+            }],
+            schema: vec![ColumnInfo {
+                name: "sum".into(),
+                data_type: DataType::Int64,
+                nullable: true,
+            }],
+        };
+        for parent in [filter, aggregate] {
+            let root = PlanFragmenter::new().with_worker_count(2).fragment(parent);
+            let mut stage = &root;
+            while !stage.source_fragments.is_empty() {
+                assert_eq!(stage.source_fragments.len(), 1);
+                if let Some(LogicalPlan::Limit {
+                    input,
+                    limit: Some(10),
+                    ..
+                }) = crate::plan_children(&stage.root).first()
+                {
+                    assert!(
+                        matches!(input.as_ref(), LogicalPlan::Sort {input, ..} if matches!(input.as_ref(), LogicalPlan::ExchangeNode {..}))
+                    );
+                    break;
+                }
+                stage = &stage.source_fragments[0];
+            }
+            let [source] = stage.source_fragments.as_slice() else {
+                panic!("expected global TopN above source exchange")
+            };
+            assert!(crate::topn::scan_topn(&source.root).unwrap().primary_key);
         }
     }
 

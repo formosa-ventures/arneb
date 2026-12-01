@@ -117,8 +117,8 @@ pub struct ExecutionContext {
     /// coordinator scheduled for this scan SOURCE fragment. Each ScanExec
     /// built from this context reads only the strided 1/M of its
     /// DataSource partitions (stride index = `consumer_partition_id`).
-    /// Defaults to `1` (single-task scan — reads every partition).
-    scan_task_count: usize,
+    /// Standalone execution leaves this unset and reads every partition.
+    scan_task_count: Option<usize>,
 }
 
 impl Default for ExecutionContext {
@@ -153,7 +153,7 @@ impl Default for ExecutionContext {
             broadcast_max_build_bytes: None,
             catalog_stats: None,
             catalog_version: None,
-            scan_task_count: 1,
+            scan_task_count: None,
         }
     }
 }
@@ -246,7 +246,7 @@ impl ExecutionContext {
             broadcast_max_build_bytes: self.broadcast_max_build_bytes,
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
-            scan_task_count,
+            scan_task_count: Some(scan_task_count),
         }
     }
 
@@ -641,7 +641,7 @@ impl ExecutionContext {
             // `scan_task_count` (set by the worker from the TaskDescriptor);
             // the ScanExec reads only its strided 1/M of the partitions.
             scan_task_index: self.consumer_partition_id as usize,
-            scan_task_count: self.scan_task_count,
+            scan_task_count: self.scan_task_count.unwrap_or(1),
         }
     }
 
@@ -1395,6 +1395,9 @@ impl ExecutionContext {
                 // hint (remote-SQL connectors push it when exact; others
                 // ignore it). LimitExec stays on top. Skipped when the scan
                 // awaits dynamic filters, which apply after the source.
+                if let Some(normalized) = arneb_planner::topn::topn_below_projection(logical) {
+                    return self.convert(&normalized);
+                }
                 if let (Some(n), None | Some(0)) = (*limit, *offset) {
                     if let LogicalPlan::TableScan {
                         table,
@@ -1438,6 +1441,9 @@ impl ExecutionContext {
                         order_by,
                     } = input.as_ref()
                     {
+                        if let Some(remote) = self.try_pushdown_topn(sort_input, order_by, k) {
+                            return Ok(remote);
+                        }
                         let inner = coalesce_if_multi(self.convert(sort_input)?);
                         return Ok(Arc::new(TopKExec {
                             input: inner,
@@ -1713,54 +1719,69 @@ impl ExecutionContext {
         }
     }
 
+    fn try_pushdown_topn(
+        &self,
+        input: &LogicalPlan,
+        order_by: &[arneb_planner::SortExpr],
+        limit: usize,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        let schema = input.schema();
+        let PushdownScan {
+            table,
+            projection,
+            filters,
+        } = pushdown_scan(input)?;
+        let mapping = projection.iter().copied().enumerate().collect();
+        let mut keys = order_by.to_vec();
+        for sort in &mut keys {
+            sort.expr = rewrite_column_indices(&sort.expr, &mapping);
+        }
+        let key = table.to_string();
+        let source = self
+            .data_sources
+            .get(&key)
+            .or_else(|| self.data_sources.get(&table.table))?;
+        let source = source.pushdown_topn(&crate::TopNPushdown {
+            order_by: &keys,
+            filters: &filters,
+            projection: &projection,
+            output_schema: &schema,
+            limit,
+            partial: self.scan_task_count.is_some(),
+        })?;
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(self.build_scan_exec(source, key, ScanContext::default(), Vec::new()));
+        if scan.output_partitioning().partition_count() <= 1 {
+            return Some(scan);
+        }
+        Some(Arc::new(TopKExec {
+            input: coalesce_if_multi(scan),
+            order_by: order_by.to_vec(),
+            fetch: limit,
+            memory_pool: self.memory_pool.clone(),
+        }))
+    }
+
     /// Replace an aggregate over a scan when the source can apply both the
     /// aggregate and every pre-aggregate predicate exactly.
     fn try_pushdown_aggregate(
         &self,
-        mut input: &LogicalPlan,
+        input: &LogicalPlan,
         group_by: &[PlanExpr],
         aggregates: &[PlanExpr],
         schema: &[arneb_common::types::ColumnInfo],
         partial: bool,
     ) -> Option<Arc<dyn ExecutionPlan>> {
-        let (mut group_by, mut aggregates, mut filters) =
-            (group_by.to_vec(), aggregates.to_vec(), Vec::new());
-        let table = loop {
-            match input {
-                LogicalPlan::Filter {
-                    input: child,
-                    predicate,
-                } => {
-                    filters.push(predicate.clone());
-                    input = child;
-                }
-                LogicalPlan::Projection {
-                    input: child,
-                    exprs,
-                    ..
-                } => {
-                    let columns = simple_column_projection_indices(exprs)?
-                        .into_iter()
-                        .enumerate()
-                        .collect();
-                    for expr in group_by
-                        .iter_mut()
-                        .chain(&mut aggregates)
-                        .chain(&mut filters)
-                    {
-                        *expr = rewrite_column_indices(expr, &columns);
-                    }
-                    input = child;
-                }
-                LogicalPlan::TableScan {
-                    table,
-                    dynamic_filters_consumed,
-                    ..
-                } if dynamic_filters_consumed.is_empty() => break table,
-                _ => return None,
-            }
-        };
-        if !partial && self.scan_task_count > 1 {
+        let PushdownScan {
+            table,
+            projection,
+            filters,
+        } = pushdown_scan(input)?;
+        let mapping = projection.into_iter().enumerate().collect();
+        let remap = |expr| rewrite_column_indices(expr, &mapping);
+        let group_by: Vec<_> = group_by.iter().map(remap).collect();
+        let aggregates: Vec<_> = aggregates.iter().map(remap).collect();
+        if !partial && self.scan_task_count.unwrap_or(1) > 1 {
             return None;
         }
         let key = table.to_string();
@@ -2027,6 +2048,55 @@ fn aggregate_projection_output_order(
         .collect()
 }
 
+struct PushdownScan<'a> {
+    table: &'a arneb_common::types::TableReference,
+    projection: Vec<usize>,
+    filters: Vec<PlanExpr>,
+}
+
+/// Resolve filters and column projections into base-table indices.
+fn pushdown_scan(mut input: &LogicalPlan) -> Option<PushdownScan<'_>> {
+    let mut projection: Vec<_> = (0..input.schema().len()).collect();
+    let mut filters = Vec::new();
+    let table = loop {
+        match input {
+            LogicalPlan::Filter {
+                input: child,
+                predicate,
+            } => {
+                filters.push(predicate.clone());
+                input = child;
+            }
+            LogicalPlan::Projection {
+                input: child,
+                exprs,
+                ..
+            } => {
+                let columns = simple_column_projection_indices(exprs)?;
+                for index in &mut projection {
+                    *index = *columns.get(*index)?;
+                }
+                let mapping = columns.into_iter().enumerate().collect();
+                for expr in &mut filters {
+                    *expr = rewrite_column_indices(expr, &mapping);
+                }
+                input = child;
+            }
+            LogicalPlan::TableScan {
+                table,
+                dynamic_filters_consumed,
+                ..
+            } if dynamic_filters_consumed.is_empty() => break table,
+            _ => return None,
+        }
+    };
+    Some(PushdownScan {
+        table,
+        projection,
+        filters,
+    })
+}
+
 /// Walks `expr` and returns a copy where every `Column { index }` has
 /// its `index` remapped through `mapping`. Columns not in the mapping
 /// keep their original index (defensive — the caller should ensure
@@ -2215,6 +2285,54 @@ pub fn prune_for_columns_with_exchange_fallback(
     let n_out = plan.schema().len();
 
     match plan {
+        L::Distinct { input } => {
+            // DISTINCT compares every input column, including those its parent drops.
+            let all_columns = (0..n_out).collect();
+            let (input, mapping) =
+                prune_for_columns_with_exchange_fallback(input, &all_columns, exchange_fallback);
+            (
+                L::Distinct {
+                    input: Box::new(input),
+                },
+                mapping,
+            )
+        }
+        L::UnionAll { inputs } => {
+            // Even a row-count-only union needs the same typed column in every branch.
+            let mut kept = needed.clone();
+            if kept.is_empty() && n_out > 0 {
+                kept.insert(0);
+            }
+            let inputs = inputs
+                .iter()
+                .map(|input| {
+                    let (pruned, mapping) =
+                        prune_for_columns_with_exchange_fallback(input, &kept, exchange_fallback);
+                    let schema = pruned.schema();
+                    let positions = kept.iter().map(|old| mapping[old]);
+                    if schema.len() == kept.len() && positions.clone().eq(0..kept.len()) {
+                        return pruned;
+                    }
+                    // Filters can retain predicate columns and DISTINCT retains the whole row.
+                    // Select the union's columns only after those operators have used them.
+                    let exprs = positions
+                        .clone()
+                        .map(|index| PlanExpr::Column {
+                            index,
+                            name: schema[index].name.clone(),
+                            span: None,
+                        })
+                        .collect();
+                    L::Projection {
+                        input: Box::new(pruned),
+                        exprs,
+                        schema: positions.map(|index| schema[index].clone()).collect(),
+                    }
+                })
+                .collect();
+            let mapping = kept.into_iter().zip(0..).collect();
+            (L::UnionAll { inputs }, mapping)
+        }
         L::TableScan {
             table,
             schema,
@@ -2446,6 +2564,44 @@ pub fn prune_for_columns_with_exchange_fallback(
                 },
             };
             (rebuilt, identity_map(schema.len()))
+        }
+        L::Window { input, functions } => {
+            let input_width = n_out - functions.len();
+            let mut child_needed = needed.range(..input_width).copied().collect();
+            for function in functions {
+                for expr in function
+                    .args
+                    .iter()
+                    .chain(&function.partition_by)
+                    .chain(function.order_by.iter().map(|sort| &sort.expr))
+                {
+                    collect_column_indices_into(expr, &mut child_needed);
+                }
+            }
+            let (new_input, mut mapping) =
+                prune_for_columns_with_exchange_fallback(input, &child_needed, exchange_fallback);
+            let mut functions = functions.clone();
+            for function in &mut functions {
+                for expr in function
+                    .args
+                    .iter_mut()
+                    .chain(&mut function.partition_by)
+                    .chain(function.order_by.iter_mut().map(|sort| &mut sort.expr))
+                {
+                    *expr = rewrite_column_indices(expr, &mapping);
+                }
+            }
+            let new_input_width = new_input.schema().len();
+            for index in 0..functions.len() {
+                mapping.insert(input_width + index, new_input_width + index);
+            }
+            (
+                L::Window {
+                    input: Box::new(new_input),
+                    functions,
+                },
+                mapping,
+            )
         }
         L::Sort { input, order_by } => {
             let mut child_needed = needed.clone();
@@ -3176,6 +3332,183 @@ mod tests {
         let mut ctx = ExecutionContext::new();
         ctx.register_data_source("users", source);
         (ctx, schema)
+    }
+
+    #[tokio::test]
+    async fn a_union_all_reads_only_the_columns_its_parent_uses() {
+        let (ctx, schema) = test_context();
+        let scan = || LogicalPlan::TableScan {
+            table: TableReference::table("users"),
+            schema: schema.clone(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        // One branch is a bare scan; the other filters on a column the
+        // parent does not read, which must not shift the columns it does.
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(scan()),
+            predicate: PlanExpr::BinaryOp {
+                left: Box::new(PlanExpr::Column {
+                    index: 0,
+                    name: "id".to_string(),
+                    span: None,
+                }),
+                op: ast::BinaryOp::Gt,
+                right: Box::new(PlanExpr::Literal {
+                    value: ScalarValue::Int32(3),
+                    span: None,
+                }),
+                span: None,
+            },
+        };
+        let plan = LogicalPlan::Projection {
+            input: Box::new(LogicalPlan::UnionAll {
+                inputs: vec![scan(), filtered],
+            }),
+            exprs: vec![PlanExpr::Column {
+                index: 2,
+                name: "value".to_string(),
+                span: None,
+            }],
+            schema: vec![schema[2].clone()],
+        };
+
+        let needed: std::collections::BTreeSet<usize> = [0].into_iter().collect();
+        let (pruned, _) = prune_for_columns(&plan, &needed);
+        fn union_of(plan: &LogicalPlan) -> &[LogicalPlan] {
+            match plan {
+                LogicalPlan::UnionAll { inputs } => inputs,
+                LogicalPlan::Projection { input, .. } => union_of(input),
+                other => panic!("unexpected plan: {other:?}"),
+            }
+        }
+        for input in union_of(&pruned) {
+            let names: Vec<String> = input.schema().iter().map(|c| c.name.clone()).collect();
+            assert_eq!(names, ["value"], "{input:?}");
+        }
+
+        let exec = ctx.create_physical_plan(&plan).unwrap();
+        let mut values = Vec::new();
+        for partition in 0..exec.output_partitioning().partition_count() {
+            let stream = exec.execute(partition).await.unwrap();
+            for batch in collect_stream(stream).await.unwrap() {
+                assert_eq!(batch.num_columns(), 1);
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                values.extend(column.iter().map(|v| v.unwrap()));
+            }
+        }
+        values.sort_unstable();
+        assert_eq!(values, [100, 200, 300, 400, 400, 500, 500]);
+    }
+
+    #[tokio::test]
+    async fn a_distinct_prunes_below_its_input_and_keeps_whole_rows() {
+        let (ctx, schema) = test_context();
+        let scan = LogicalPlan::TableScan {
+            table: TableReference::table("users"),
+            schema: schema.clone(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        // (id > 3, value): five different rows, two different `big` values.
+        let rows = LogicalPlan::Projection {
+            input: Box::new(scan),
+            exprs: vec![
+                PlanExpr::BinaryOp {
+                    left: Box::new(PlanExpr::Column {
+                        index: 0,
+                        name: "id".to_string(),
+                        span: None,
+                    }),
+                    op: ast::BinaryOp::Gt,
+                    right: Box::new(PlanExpr::Literal {
+                        value: ScalarValue::Int32(3),
+                        span: None,
+                    }),
+                    span: None,
+                },
+                PlanExpr::Column {
+                    index: 2,
+                    name: "value".to_string(),
+                    span: None,
+                },
+            ],
+            schema: vec![
+                ColumnInfo {
+                    name: "big".to_string(),
+                    data_type: DataType::Boolean,
+                    nullable: false,
+                },
+                schema[2].clone(),
+            ],
+        };
+        let plan = LogicalPlan::Projection {
+            input: Box::new(LogicalPlan::Distinct {
+                input: Box::new(rows),
+            }),
+            exprs: vec![PlanExpr::Column {
+                index: 0,
+                name: "big".to_string(),
+                span: None,
+            }],
+            schema: vec![ColumnInfo {
+                name: "big".to_string(),
+                data_type: DataType::Boolean,
+                nullable: false,
+            }],
+        };
+
+        let needed: std::collections::BTreeSet<usize> = [0].into_iter().collect();
+        let (pruned, _) = prune_for_columns(&plan, &needed);
+        fn names(plan: &LogicalPlan) -> Vec<String> {
+            plan.schema().iter().map(|c| c.name.clone()).collect()
+        }
+        // What the scan hands on, and what DISTINCT compares.
+        fn scan_output(plan: &LogicalPlan) -> Vec<String> {
+            match plan {
+                LogicalPlan::Projection { input, .. }
+                    if matches!(input.as_ref(), LogicalPlan::TableScan { .. }) =>
+                {
+                    names(plan)
+                }
+                LogicalPlan::Projection { input, .. } | LogicalPlan::Distinct { input } => {
+                    scan_output(input)
+                }
+                other => panic!("unexpected plan: {other:?}"),
+            }
+        }
+        fn distinct_input(plan: &LogicalPlan) -> Vec<String> {
+            match plan {
+                LogicalPlan::Distinct { input } => names(input),
+                LogicalPlan::Projection { input, .. } => distinct_input(input),
+                other => panic!("unexpected plan: {other:?}"),
+            }
+        }
+        assert_eq!(scan_output(&pruned), ["id", "value"], "{pruned:?}");
+        assert_eq!(distinct_input(&pruned), ["big", "value"], "{pruned:?}");
+
+        let exec = ctx.create_physical_plan(&plan).unwrap();
+        let mut big = Vec::new();
+        for partition in 0..exec.output_partitioning().partition_count() {
+            let stream = exec.execute(partition).await.unwrap();
+            for batch in collect_stream(stream).await.unwrap() {
+                assert_eq!(batch.num_columns(), 1);
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::BooleanArray>()
+                    .unwrap();
+                big.extend(column.iter().map(|v| v.unwrap()));
+            }
+        }
+        big.sort_unstable();
+        assert_eq!(big, [false, false, false, true, true]);
     }
 
     #[tokio::test]
@@ -4249,6 +4582,187 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct TopNRecordingSource {
+        schema: Vec<ColumnInfo>,
+        partitions: Vec<RecordBatch>,
+        requests: std::sync::Mutex<Vec<RecordedTopNRequest>>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RecordedTopNRequest {
+        projection: Vec<usize>,
+        order_by: Vec<(usize, bool, bool)>,
+        filters: Vec<(usize, ScalarValue)>,
+        limit: usize,
+        partial: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for TopNRecordingSource {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.schema.clone()
+        }
+
+        fn pushdown_topn(&self, request: &crate::TopNPushdown<'_>) -> Option<Arc<dyn DataSource>> {
+            let index = |expr: &PlanExpr| match expr {
+                PlanExpr::Column { index, .. } => *index,
+                _ => panic!("expected column, got {expr:?}"),
+            };
+            let mut filters: Vec<_> = request
+                .filters
+                .iter()
+                .map(|expr| {
+                    let PlanExpr::BinaryOp {
+                        left,
+                        op: ast::BinaryOp::Gt,
+                        right,
+                        ..
+                    } = expr
+                    else {
+                        panic!("expected > predicate")
+                    };
+                    let PlanExpr::Literal { value, .. } = right.as_ref() else {
+                        panic!("expected literal")
+                    };
+                    (index(left), value.clone())
+                })
+                .collect();
+            filters.sort_by_key(|(index, _)| *index);
+            self.requests.lock().unwrap().push(RecordedTopNRequest {
+                projection: request.projection.to_vec(),
+                order_by: request
+                    .order_by
+                    .iter()
+                    .map(|k| (index(&k.expr), k.asc, k.nulls_first))
+                    .collect(),
+                filters,
+                limit: request.limit,
+                partial: request.partial,
+            });
+            Some(Arc::new(PartitionedResultSource {
+                schema: request.output_schema.to_vec(),
+                partitions: self.partitions.clone(),
+            }))
+        }
+
+        async fn scan(
+            &self,
+            _: &ScanContext,
+            _: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            panic!("expected a pushed TopN scan")
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_topn_pushdown_remaps_columns_and_merges_candidates() {
+        let (ctx, schema) = test_context();
+        let mut ctx = ctx.with_scan_task_count(1);
+        let projected = vec![schema[2].clone(), schema[0].clone()];
+        let partitions =
+            [([9, 5], [4, 7]), ([10, 3], [3, 6]), ([9, 2], [1, 2])].map(|(values, ids)| {
+                RecordBatch::try_new(
+                    column_info_to_arrow_schema(&projected),
+                    vec![
+                        Arc::new(Int64Array::from(values.to_vec())),
+                        Arc::new(Int32Array::from(ids.to_vec())),
+                    ],
+                )
+                .unwrap()
+            });
+        let source = Arc::new(TopNRecordingSource {
+            schema: schema.clone(),
+            partitions: partitions.to_vec(),
+            requests: Default::default(),
+        });
+        ctx.register_data_source("users", source.clone());
+        let col = |index, name: &str| PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        };
+        let gt = |expr, value| PlanExpr::BinaryOp {
+            left: Box::new(expr),
+            op: ast::BinaryOp::Gt,
+            right: Box::new(PlanExpr::Literal { value, span: None }),
+            span: None,
+        };
+        let scan = LogicalPlan::TableScan {
+            table: TableReference::table("users"),
+            schema,
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: vec![],
+        };
+        let inner = LogicalPlan::Filter {
+            input: Box::new(scan),
+            predicate: gt(col(0, "id"), ScalarValue::Int32(0)),
+        };
+        let projection = LogicalPlan::Projection {
+            input: Box::new(inner),
+            exprs: vec![col(2, "value"), col(0, "id")],
+            schema: projected,
+        };
+        let outer = LogicalPlan::Filter {
+            input: Box::new(projection),
+            predicate: gt(col(0, "value"), ScalarValue::Int64(1)),
+        };
+        let sort = LogicalPlan::Sort {
+            input: Box::new(outer),
+            order_by: vec![
+                arneb_planner::SortExpr {
+                    expr: col(0, "value"),
+                    asc: false,
+                    nulls_first: false,
+                },
+                arneb_planner::SortExpr {
+                    expr: col(1, "id"),
+                    asc: true,
+                    nulls_first: true,
+                },
+            ],
+        };
+        let exec = ctx
+            .create_physical_plan(&LogicalPlan::Limit {
+                input: Box::new(sort),
+                limit: Some(3),
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            vec![RecordedTopNRequest {
+                projection: vec![2, 0],
+                order_by: vec![(2, false, false), (0, true, true)],
+                filters: vec![(0, ScalarValue::Int32(0)), (2, ScalarValue::Int64(1))],
+                limit: 3,
+                partial: true,
+            }]
+        );
+        let batches = collect_stream(exec.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in batches {
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let ids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            rows.extend(values.iter().zip(ids.iter()));
+        }
+        assert_eq!(
+            rows,
+            [(Some(10), Some(3)), (Some(9), Some(1)), (Some(9), Some(4))]
+        );
+    }
+
+    #[derive(Debug)]
     struct AggregateRecordingSource {
         rows: Arc<dyn DataSource>,
         aggregate_partitions: Vec<RecordBatch>,
@@ -4294,7 +4808,7 @@ mod tests {
                     aggregate_columns: column_indices(request.aggregates),
                     filter_columns,
                 });
-            Some(Arc::new(AggregateResultSource {
+            Some(Arc::new(PartitionedResultSource {
                 schema: request.output_schema.to_vec(),
                 partitions: self.aggregate_partitions.clone(),
             }))
@@ -4310,13 +4824,13 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct AggregateResultSource {
+    struct PartitionedResultSource {
         schema: Vec<ColumnInfo>,
         partitions: Vec<RecordBatch>,
     }
 
     #[async_trait::async_trait]
-    impl DataSource for AggregateResultSource {
+    impl DataSource for PartitionedResultSource {
         fn schema(&self) -> Vec<ColumnInfo> {
             self.schema.clone()
         }
@@ -5349,5 +5863,151 @@ mod tests {
         assert_eq!(arr.value(0), 10);
         assert_eq!(arr.value(1), 20);
         assert_eq!(arr.value(2), 30);
+    }
+
+    /// #328: a remote source may answer a GROUP BY that has no aggregate
+    /// functions with one statement per split. A group that lives in
+    /// several splits then arrives several times, and the partial step
+    /// still returns it once.
+    mod remote_group_by_without_aggregates {
+        use super::*;
+        use crate::datasource::AggregatePushdown;
+
+        fn key_schema() -> Vec<ColumnInfo> {
+            vec![ColumnInfo {
+                name: "k".to_string(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }]
+        }
+
+        /// One partition per split, each holding the keys that split returns.
+        #[derive(Debug)]
+        struct Splits(Vec<InMemoryDataSource>);
+
+        #[async_trait::async_trait]
+        impl DataSource for Splits {
+            fn schema(&self) -> Vec<ColumnInfo> {
+                key_schema()
+            }
+
+            fn partition_count(&self) -> usize {
+                self.0.len()
+            }
+
+            async fn scan(
+                &self,
+                ctx: &ScanContext,
+                partition: usize,
+            ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError>
+            {
+                self.0[partition].scan(ctx, 0).await
+            }
+        }
+
+        /// A table that refuses to be scanned and answers a keys-only
+        /// partial aggregate with `splits`.
+        #[derive(Debug)]
+        struct Remote {
+            splits: Vec<Vec<i32>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DataSource for Remote {
+            fn schema(&self) -> Vec<ColumnInfo> {
+                key_schema()
+            }
+
+            fn pushdown_aggregate(
+                &self,
+                request: &AggregatePushdown<'_>,
+            ) -> Option<Arc<dyn DataSource>> {
+                assert!(request.aggregates.is_empty());
+                assert!(request.partial);
+                assert_eq!(request.group_by.len(), 1);
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "k",
+                    ArrowDataType::Int32,
+                    false,
+                )]));
+                Some(Arc::new(Splits(
+                    self.splits
+                        .iter()
+                        .map(|keys| {
+                            let batch = RecordBatch::try_new(
+                                schema.clone(),
+                                vec![Arc::new(Int32Array::from(keys.clone()))],
+                            )
+                            .unwrap();
+                            InMemoryDataSource::new(key_schema(), vec![batch])
+                        })
+                        .collect(),
+                )))
+            }
+
+            async fn scan(
+                &self,
+                _ctx: &ScanContext,
+                _partition: usize,
+            ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError>
+            {
+                Err(ExecutionError::InvalidOperation(
+                    "the table must not be scanned".to_string(),
+                ))
+            }
+        }
+
+        async fn partial_group_by_keys(splits: Vec<Vec<i32>>) -> Vec<i32> {
+            let mut ctx = ExecutionContext::new();
+            ctx.register_data_source("t", Arc::new(Remote { splits }));
+            let plan = LogicalPlan::PartialAggregate {
+                input: Box::new(LogicalPlan::TableScan {
+                    table: TableReference::table("t"),
+                    schema: key_schema(),
+                    alias: None,
+                    properties: Default::default(),
+                    dynamic_filters_consumed: Vec::new(),
+                }),
+                group_by: vec![PlanExpr::Column {
+                    index: 0,
+                    name: "k".to_string(),
+                    span: None,
+                }],
+                aggr_exprs: Vec::new(),
+                schema: key_schema(),
+            };
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            let mut keys = Vec::new();
+            for partition in 0..exec.output_partitioning().partition_count() {
+                let stream = exec.execute(partition).await.unwrap();
+                for batch in collect_stream(stream).await.unwrap() {
+                    let k = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap();
+                    keys.extend(k.values().iter().copied());
+                }
+            }
+            keys.sort_unstable();
+            keys
+        }
+
+        #[tokio::test]
+        async fn a_group_in_several_splits_comes_back_once() {
+            let keys = partial_group_by_keys(vec![vec![1, 2, 3], vec![2, 3, 4], vec![4, 5]]).await;
+            assert_eq!(keys, [1, 2, 3, 4, 5]);
+        }
+
+        #[tokio::test]
+        async fn a_single_split_is_returned_as_it_is() {
+            assert_eq!(partial_group_by_keys(vec![vec![7, 8]]).await, [7, 8]);
+        }
+
+        #[tokio::test]
+        async fn splits_without_rows_return_no_groups() {
+            let keys = partial_group_by_keys(vec![vec![], vec![], vec![]]).await;
+            assert!(keys.is_empty(), "{keys:?}");
+        }
     }
 }

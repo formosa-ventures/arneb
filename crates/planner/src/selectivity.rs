@@ -11,8 +11,10 @@
 //! arm) implement column→stats resolution; the estimator only consumes
 //! the resolved `ColumnStatistics`.
 
+use std::collections::{BTreeMap, HashMap};
+
 use arneb_catalog::ColumnStatistics;
-use arneb_common::types::ScalarValue;
+use arneb_common::types::{DataType, ScalarValue};
 use arneb_sql_parser::ast::{BinaryOp, UnaryOp};
 
 use crate::plan::PlanExpr;
@@ -90,6 +92,109 @@ impl ColumnStatsLookup for EmptyLookup {
 pub fn selectivity(predicate: &PlanExpr, lookup: &dyn ColumnStatsLookup) -> f64 {
     let raw = estimate(predicate, lookup);
     clamp01(raw)
+}
+
+/// Adjacent filters share an input layout. Count only the tightest point
+/// restriction per bound column across their top-level conjunctions.
+/// Returns zero when literal point restrictions have no common value.
+pub(crate) fn filter_selectivity(predicates: &[&PlanExpr], lookup: &dyn ColumnStatsLookup) -> f64 {
+    struct PointFilters<'a> {
+        tightest: f64,
+        candidates: HashMap<DataType, Vec<&'a ScalarValue>>,
+    }
+
+    fn accumulate<'a>(
+        predicate: &'a PlanExpr,
+        lookup: &dyn ColumnStatsLookup,
+        points: &mut BTreeMap<(&'a str, usize), PointFilters<'a>>,
+    ) -> f64 {
+        let point = match predicate {
+            PlanExpr::BinaryOp {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } => {
+                return accumulate(left, lookup, points) * accumulate(right, lookup, points);
+            }
+            PlanExpr::BinaryOp {
+                left,
+                op: BinaryOp::Eq,
+                right,
+                ..
+            } => {
+                if is_point_constant(right) {
+                    Some((left.as_ref(), std::slice::from_ref(right.as_ref())))
+                } else if is_point_constant(left) {
+                    Some((right.as_ref(), std::slice::from_ref(left.as_ref())))
+                } else {
+                    None
+                }
+            }
+            PlanExpr::InList {
+                expr,
+                list,
+                negated: false,
+                ..
+            } if list.iter().all(is_point_constant) => Some((expr.as_ref(), list.as_slice())),
+            _ => None,
+        };
+        let fraction = selectivity(predicate, lookup);
+        let Some((expr, values)) = point else {
+            return fraction;
+        };
+        let Some(column) = column_ref(expr) else {
+            return fraction;
+        };
+        let filters = points.entry(column).or_insert(PointFilters {
+            tightest: 1.0,
+            candidates: HashMap::new(),
+        });
+        filters.tightest = filters.tightest.min(fraction);
+
+        // Different casts of a column can produce different values.
+        if !matches!(expr, PlanExpr::Column { .. }) {
+            return 1.0;
+        }
+        let Some(literals) = values
+            .iter()
+            .map(|expr| match expr {
+                PlanExpr::Literal { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return 1.0;
+        };
+        if let Some(first) = literals.first() {
+            let ty = first.data_type();
+            if literals.iter().all(|value| value.data_type() == ty) {
+                if let Some(candidates) = filters.candidates.get_mut(&ty) {
+                    candidates.retain(|value| literals.contains(value));
+                } else {
+                    filters.candidates.insert(ty, literals);
+                }
+            }
+        }
+        1.0
+    }
+
+    let mut points = BTreeMap::new();
+    let residual = predicates
+        .iter()
+        .map(|p| accumulate(p, lookup, &mut points))
+        .product::<f64>();
+    if points
+        .values()
+        .any(|filters| filters.candidates.values().any(Vec::is_empty))
+    {
+        return 0.0;
+    }
+    residual
+        * points
+            .values()
+            .map(|filters| filters.tightest)
+            .product::<f64>()
 }
 
 fn estimate(predicate: &PlanExpr, lookup: &dyn ColumnStatsLookup) -> f64 {
@@ -399,6 +504,17 @@ fn column_ref(expr: &PlanExpr) -> Option<(&str, usize)> {
         // selectivity purposes.
         PlanExpr::Cast { expr, .. } => column_ref(expr),
         _ => None,
+    }
+}
+
+fn is_point_constant(expr: &PlanExpr) -> bool {
+    match expr {
+        PlanExpr::Literal { .. } => true,
+        PlanExpr::Cast { expr, .. } | PlanExpr::UnaryOp { expr, .. } => is_point_constant(expr),
+        PlanExpr::BinaryOp { left, right, .. } => {
+            is_point_constant(left) && is_point_constant(right)
+        }
+        _ => false,
     }
 }
 

@@ -1113,7 +1113,7 @@ impl ExecutionPlan for ScanExec {
     }
 
     fn display_name(&self) -> &str {
-        "ScanExec"
+        self.source.scan_name()
     }
 
     fn is_leaf_scan_subtree(&self) -> bool {

@@ -1,9 +1,7 @@
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_execution::AggregatePushdown;
 use arneb_planner::PlanExpr;
-use arneb_rdbms::{
-    translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
-};
+use arneb_rdbms::{Dialect, RemoteColumn, RemoteTable, Translation};
 
 use crate::{copy::Kind, PostgresDialect};
 
@@ -32,16 +30,7 @@ pub(crate) fn plan_aggregate_pushdown(
     {
         return None;
     }
-    let filters = translate_filters(
-        request.filters,
-        schema,
-        table,
-        &AggregateFilterDialect,
-        TranslateOptions::default(),
-    );
-    if !filters.complete {
-        return None;
-    }
+    let filters = crate::dialect::translate_exact_filters(request.filters, schema, table)?;
 
     let mut group_by = Vec::with_capacity(request.group_by.len());
     let mut kinds = Vec::with_capacity(request.output_schema.len());
@@ -50,7 +39,7 @@ pub(crate) fn plan_aggregate_pushdown(
         if input.data_type != output.data_type {
             return None;
         }
-        group_by.push(render_ordered_column(remote, input, sql)?);
+        group_by.push(crate::dialect::column_ordering(remote, input)?.render(sql));
         kinds.push((
             output.name.clone(),
             Kind::for_column(&output.name, &remote.remote_type, &output.data_type).ok()?,
@@ -92,17 +81,6 @@ fn resolve_column<'a, 'b>(
         schema.get(*index)?,
         PostgresDialect.quote_identifier(&remote.name),
     ))
-}
-
-fn render_ordered_column(remote: &RemoteColumn, input: &ColumnInfo, sql: String) -> Option<String> {
-    match (remote.remote_type.as_str(), &input.data_type) {
-        ("text" | "varchar", DataType::Utf8) => Some(format!(r#"({sql} COLLATE pg_catalog."C")"#)),
-        ("int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz" | "bytea", _) => {
-            Some(sql)
-        }
-        ("numeric", DataType::Decimal128 { precision, .. }) if *precision < 38 => Some(sql),
-        _ => None,
-    }
 }
 
 fn render_aggregate<'a>(
@@ -181,7 +159,7 @@ fn render_aggregate<'a>(
         ("MIN" | "MAX", data_type)
             if data_type == &input.data_type && !matches!(remote_type, "bool" | "bytea") =>
         {
-            let sql = render_ordered_column(remote, input, sql)?;
+            let sql = crate::dialect::column_ordering(remote, input)?.render(sql);
             Some((
                 format!("pg_catalog.{}({sql})", name.to_ascii_lowercase()),
                 if remote_type == "varchar" {
@@ -192,33 +170,6 @@ fn render_aggregate<'a>(
             ))
         }
         _ => None,
-    }
-}
-
-/// Row scans can recheck a pushed predicate locally. Aggregates need the
-/// narrower set whose comparisons are independent of the remote collation
-/// and whose values have the same representation on both sides.
-#[derive(Debug)]
-struct AggregateFilterDialect;
-
-impl Dialect for AggregateFilterDialect {
-    fn quote_identifier(&self, ident: &str) -> String {
-        PostgresDialect.quote_identifier(ident)
-    }
-
-    fn render_literal(&self, value: &ScalarValue) -> Option<String> {
-        PostgresDialect.render_literal(value)
-    }
-
-    fn pushable_column(&self, column: &RemoteColumn) -> bool {
-        matches!(
-            column.remote_type.as_str(),
-            "int2" | "int4" | "int8" | "bool" | "date" | "timestamp" | "timestamptz"
-        )
-    }
-
-    fn empty_select_list(&self) -> &'static str {
-        PostgresDialect.empty_select_list()
     }
 }
 
@@ -526,6 +477,174 @@ mod tests {
                 batches[0].column(0).as_primitive::<Int64Type>().value(0),
                 expected
             );
+        }
+    }
+
+    /// #328: what a GROUP BY with no aggregate functions must still refuse,
+    /// and what each statement returns.
+    mod group_by_without_aggregates {
+        use super::*;
+
+        fn fixture() -> (RemoteTable, [ColumnInfo; 2]) {
+            let table = RemoteTable {
+                schema: "public".into(),
+                name: "fixture".into(),
+                columns: vec![
+                    RemoteColumn {
+                        name: "x".into(),
+                        remote_type: "int4".into(),
+                    },
+                    RemoteColumn {
+                        name: "s".into(),
+                        remote_type: "varchar".into(),
+                    },
+                ],
+            };
+            let schema = [
+                ColumnInfo {
+                    name: "x".into(),
+                    data_type: DataType::Int32,
+                    nullable: true,
+                },
+                ColumnInfo {
+                    name: "s".into(),
+                    data_type: DataType::Utf8,
+                    nullable: true,
+                },
+            ];
+            (table, schema)
+        }
+
+        /// The keys are the whole select list, for a partial step (one
+        /// statement per split) as well as for a complete aggregate.
+        #[test]
+        fn keys_alone_keep_the_existing_refusals() {
+            let (table, schema) = fixture();
+            let keys = [col(0)];
+            let wider = [ColumnInfo {
+                name: "x".into(),
+                data_type: DataType::Int64,
+                nullable: true,
+            }];
+            let request = |output_schema, filters| AggregatePushdown {
+                group_by: &keys,
+                aggregates: &[],
+                filters,
+                output_schema,
+                partial: true,
+            };
+            assert!(
+                plan_aggregate_pushdown(&table, &schema, &request(&schema[..1], &[])).is_some()
+            );
+            assert!(plan_aggregate_pushdown(&table, &schema, &request(&wider, &[])).is_none());
+            assert!(plan_aggregate_pushdown(&table, &schema, &request(&schema, &[])).is_none());
+            let inexact = [bin(
+                col(1),
+                BinaryOp::Eq,
+                lit(ScalarValue::Utf8("label-1".into())),
+            )];
+            assert!(
+                plan_aggregate_pushdown(&table, &schema, &request(&schema[..1], &inexact))
+                    .is_none()
+            );
+        }
+
+        /// Live: `GROUP BY grp` over `arneb_test.keyed`. Each statement
+        /// returns its groups once, and together they are PostgreSQL's
+        /// DISTINCT, with a filter applied before grouping.
+        #[tokio::test]
+        async fn keys_alone_return_each_group_once_per_statement() {
+            let Ok(url) = std::env::var("ARNEB_TEST_POSTGRES_URL") else {
+                return;
+            };
+            let mut config = PostgresConfig::new(&url);
+            config.split_min_rows = 50_000;
+            config.max_splits = 4;
+            let cat = PostgresCatalog::connect("pg", config).await.unwrap();
+            let table = cat
+                .schema("arneb_test")
+                .await
+                .unwrap()
+                .table("keyed")
+                .await
+                .unwrap();
+            let ds = cat
+                .connector_factory()
+                .create_data_source(
+                    &TableReference {
+                        catalog: Some("pg".into()),
+                        schema: Some("arneb_test".into()),
+                        table: "keyed".into(),
+                    },
+                    &table.schema(),
+                    &table.properties(),
+                )
+                .await
+                .unwrap();
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let keys = [col(1)];
+            let output_schema = [ColumnInfo {
+                name: "grp".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+            }];
+            let below_three = [bin(col(1), BinaryOp::Lt, lit(ScalarValue::Int32(3)))];
+            let cases: [(&[PlanExpr], &str); 2] = [
+                (&[], "SELECT DISTINCT grp FROM arneb_test.keyed ORDER BY 1"),
+                (
+                    &below_three,
+                    "SELECT DISTINCT grp FROM arneb_test.keyed WHERE grp < 3 ORDER BY 1",
+                ),
+            ];
+            for (filters, sql) in cases {
+                let expected: Vec<i32> = client
+                    .query(sql, &[])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                assert!(!expected.is_empty());
+                for (partial, partitions) in [(false, 1), (true, 4)] {
+                    let aggregate = ds
+                        .pushdown_aggregate(&AggregatePushdown {
+                            group_by: &keys,
+                            aggregates: &[],
+                            filters,
+                            output_schema: &output_schema,
+                            partial,
+                        })
+                        .expect("a GROUP BY without aggregate functions is pushed down");
+                    assert_eq!(aggregate.partition_count(), partitions);
+                    let mut all = std::collections::BTreeSet::new();
+                    for partition in 0..partitions {
+                        let stream = aggregate
+                            .scan(&ScanContext::default(), partition)
+                            .await
+                            .unwrap();
+                        let mut seen = Vec::new();
+                        for batch in collect_stream(stream).await.unwrap() {
+                            seen.extend(
+                                batch
+                                    .column(0)
+                                    .as_primitive::<arrow::datatypes::Int32Type>()
+                                    .values()
+                                    .iter()
+                                    .copied(),
+                            );
+                        }
+                        let distinct: std::collections::BTreeSet<i32> =
+                            seen.iter().copied().collect();
+                        assert_eq!(distinct.len(), seen.len(), "a statement repeated a group");
+                        assert!(seen.len() <= expected.len());
+                        all.extend(distinct);
+                    }
+                    assert_eq!(all.into_iter().collect::<Vec<_>>(), expected);
+                }
+            }
         }
     }
 }

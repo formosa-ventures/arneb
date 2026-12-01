@@ -49,7 +49,7 @@ pub use aggregate::{
 };
 pub use coalesce::CoalescePartitionsExec;
 pub use datasource::{
-    column_info_to_arrow_schema, AggregatePushdown, DataSource, InMemoryDataSource,
+    column_info_to_arrow_schema, AggregatePushdown, DataSource, InMemoryDataSource, TopNPushdown,
 };
 pub use dynamic_filter_collector::DynamicFilterCollector;
 pub use dynamic_filter_publisher::{

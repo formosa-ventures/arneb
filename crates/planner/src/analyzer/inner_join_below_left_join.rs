@@ -22,6 +22,11 @@
 //! `JoinReorder`, so the inner joins keep the order it chose. A join whose
 //! condition reads a column of `B` stays where it is, as do RIGHT and FULL
 //! joins.
+//!
+//! The rewrite does not look at cost. When `Y` matches several rows per `A`
+//! row, the LEFT JOIN then probes more rows than it did above `Y`, and such
+//! a join may get slower. q40 and q80 join dimensions on their keys, where
+//! each fact row matches at most one row.
 
 use arneb_common::error::PlanError;
 use arneb_common::types::ColumnInfo;
@@ -95,6 +100,8 @@ fn left_join_input(plan: &LogicalPlan) -> Option<LeftJoinInput<'_>> {
     else {
         return None;
     };
+    // Dynamic filters are assigned after this pass, so this is a guard
+    // against a reordered pipeline rather than a case that occurs today.
     if !dynamic_filter_ids.is_empty() {
         return None;
     }
@@ -124,6 +131,7 @@ fn try_sink(plan: &LogicalPlan) -> Option<LogicalPlan> {
     else {
         return None;
     };
+    // See `left_join_input`: a guard against a reordered pipeline.
     if !dynamic_filter_ids.is_empty() {
         return None;
     }

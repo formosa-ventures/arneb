@@ -5125,6 +5125,69 @@ mod tests {
             assert_eq!(cells(&sql).await, expect(&[&["5", "3"]]));
         }
 
+        /// The joins run in the rewritten order: the LEFT JOIN above the
+        /// join to `dim`.
+        #[tokio::test]
+        async fn explain_shows_the_dimension_joined_below_the_left_join() {
+            let (cm, reg) = env();
+            let sql = format!("EXPLAIN SELECT count(*) FROM {LEFT} JOIN dim ON fact.x = dim.x");
+            let batch = run_sql(&sql, &cm, &reg).await;
+            let plan = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("EXPLAIN returns text")
+                .value(0)
+                .to_string();
+            let left = plan.find("Join: Left").unwrap_or_else(|| panic!("{plan}"));
+            let inner = plan.find("Join: Inner").unwrap_or_else(|| panic!("{plan}"));
+            assert!(left < inner, "{plan}");
+        }
+
+        /// A derived table over the LEFT JOIN that drops `k` and lists `v`
+        /// before `x`.
+        #[tokio::test]
+        async fn a_projection_that_drops_and_reorders_columns_keeps_its_rows() {
+            let sql = "SELECT s.v, s.x, dim.t FROM \
+                       (SELECT ret.v, fact.x FROM fact LEFT JOIN ret ON fact.k = ret.k) s \
+                       JOIN dim ON s.x = dim.x ORDER BY s.x, s.v, dim.t";
+            assert_eq!(
+                cells(sql).await,
+                expect(&[
+                    &["10", "100", "1"],
+                    &["10", "100", "2"],
+                    &["11", "100", "1"],
+                    &["11", "100", "2"],
+                    &["30", "300", "3"],
+                    &["NULL", "400", "4"],
+                    &["NULL", "500", "5"],
+                ])
+            );
+        }
+
+        /// Two LEFT JOINs to `ret`: key 1 matches two rows in each (four
+        /// rows), and x = 100 has two `dim` rows: eight, plus one each for
+        /// x = 300, 400 and 500.
+        #[tokio::test]
+        async fn nested_left_joins_keep_every_combination() {
+            let sql = "SELECT count(*), count(r1.k), count(r2.v) FROM fact \
+                       LEFT JOIN ret r1 ON fact.k = r1.k \
+                       LEFT JOIN ret r2 ON fact.k = r2.k \
+                       JOIN dim ON fact.x = dim.x";
+            assert_eq!(cells(sql).await, expect(&[&["11", "9", "9"]]));
+        }
+
+        /// A condition on `fact` inside the LEFT JOIN's ON (x > 150) only
+        /// decides which fact rows look for returns: key 1 (x = 100) keeps
+        /// its row with no return, key 3 (x = 300) matches.
+        #[tokio::test]
+        async fn a_fact_condition_inside_the_on_clause_keeps_the_unmatched_rows() {
+            let sql = "SELECT count(*), count(ret.k) FROM fact \
+                       LEFT JOIN ret ON fact.k = ret.k AND fact.x > 150 \
+                       JOIN dim ON fact.x = dim.x";
+            assert_eq!(cells(sql).await, expect(&[&["5", "1"]]));
+        }
+
         /// A condition on `ret` inside the LEFT JOIN's ON only decides which
         /// returns match: key 1 keeps v = 11, key 3 keeps v = 30.
         #[tokio::test]

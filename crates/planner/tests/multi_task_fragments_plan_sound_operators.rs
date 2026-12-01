@@ -360,9 +360,10 @@ fn a_union_all_of_branches_without_scans_adds_no_fragment() {
 }
 
 /// Fragmenting moves operators between fragments but never changes what a
-/// column reference points at: every column a projection, a filter or a join
-/// condition reads is still at that position of its input, under the name the
-/// reference carries. (An operator dropped from under a join shifts the
+/// column reference points at: every column a join condition or a semi / anti
+/// join key or residual reads is still at that position of its input, under
+/// the name the reference carries, and every column a projection, a filter or
+/// an aggregate reads is still inside its input. (An operator dropped from under a join shifts the
 /// columns after it: TPC-DS q74 then compared a `sale_type` string as a
 /// `year_total` and q11 returned no rows.)
 #[test]
@@ -391,11 +392,24 @@ fn misplaced_references(
     found: &mut Vec<String>,
 ) {
     use LogicalPlan as L;
-    let mut check = |exprs: &[&PlanExpr], schema: Vec<ColumnInfo>| {
+    // Join conditions and semi / anti join keys carry the input column's
+    // name, so both the position and the name are checked. A projection,
+    // filter or aggregate may read an aggregate result under its alias
+    // (`sum_qty` for `SUM(l_quantity)`), so there only the position is
+    // checked. Expressions holding a subquery are skipped: their text
+    // includes the subquery's own column references.
+    let mut check = |exprs: &[&PlanExpr], schema: Vec<ColumnInfo>, by_name: bool| {
         for expr in exprs {
+            if format!("{expr:?}").contains("Subquery") {
+                continue;
+            }
             for (index, name) in column_references(expr) {
                 let actual = schema.get(index).map(|c| c.name.as_str());
-                if actual != Some(name.as_str()) {
+                let misplaced = match actual {
+                    None => true,
+                    Some(actual) => by_name && actual != name,
+                };
+                if misplaced {
                     found.push(format!(
                         "[{fragment}] {} reads `{name}` at {index}, which is {actual:?}",
                         first_line(plan)
@@ -404,16 +418,58 @@ fn misplaced_references(
             }
         }
     };
-    if let L::Join {
-        left,
-        right,
-        condition: JoinCondition::On(on),
-        ..
-    } = plan
-    {
-        let mut schema = left.schema();
-        schema.extend(right.schema());
-        check(&[on], schema);
+    match plan {
+        L::Join {
+            left,
+            right,
+            condition: JoinCondition::On(on),
+            ..
+        } => {
+            let mut schema = left.schema();
+            schema.extend(right.schema());
+            check(&[on], schema, true);
+        }
+        L::Projection { input, exprs, .. } => {
+            check(&exprs.iter().collect::<Vec<_>>(), input.schema(), false);
+        }
+        L::Filter { input, predicate } => check(&[predicate], input.schema(), false),
+        L::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            ..
+        } => {
+            check(
+                &group_by.iter().chain(aggr_exprs).collect::<Vec<_>>(),
+                input.schema(),
+                false,
+            );
+        }
+        L::SemiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            ..
+        }
+        | L::AntiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            ..
+        } => {
+            check(&[left_key], left.schema(), true);
+            check(&[right_key], right.schema(), true);
+            if let Some(residual) = residual {
+                let mut schema = left.schema();
+                schema.extend(right.schema());
+                check(&[residual], schema, true);
+            }
+        }
+        _ => {}
     }
     for input in plan_inputs(plan) {
         misplaced_references(input, fragment, found);

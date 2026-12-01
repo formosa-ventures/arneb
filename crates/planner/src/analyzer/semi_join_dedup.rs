@@ -195,6 +195,23 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             input: Box::new(rewrite(*input)),
             analyze,
         },
+        L::AssignUniqueId { input, id_column } => L::AssignUniqueId {
+            input: Box::new(rewrite(*input)),
+            id_column,
+        },
+        L::CreateTableAsSelect { name, source } => L::CreateTableAsSelect {
+            name,
+            source: Box::new(rewrite(*source)),
+        },
+        L::InsertInto { table, source } => L::InsertInto {
+            table,
+            source: Box::new(rewrite(*source)),
+        },
+        L::CreateView { name, sql, plan } => L::CreateView {
+            name,
+            sql,
+            plan: Box::new(rewrite(*plan)),
+        },
         // Leaves and non-recursive variants.
         other => other,
     }
@@ -506,5 +523,123 @@ fn walk_remap(expr: PlanExpr, f: &dyn Fn(usize) -> Option<usize>) -> PlanExpr {
             span,
         },
         PlanExpr::ScalarSubquery { .. } => expr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::JoinCondition;
+    use arneb_common::types::{DataType, TableReference};
+    use arneb_sql_parser::ast::{BinaryOp, JoinType};
+
+    fn scan(name: &str, columns: &[&str]) -> LogicalPlan {
+        LogicalPlan::TableScan {
+            table: TableReference::table(name),
+            schema: columns
+                .iter()
+                .map(|c| ColumnInfo {
+                    name: c.to_string(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                })
+                .collect(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        }
+    }
+
+    fn col(index: usize, name: &str) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: name.to_string(),
+            span: None,
+        }
+    }
+
+    /// `ws1.o1 IN (SELECT ws2.o2 FROM ws2 JOIN ws3 ON ws2.o2 = ws3.o3)`: a
+    /// semi join whose build reads a join, as in TPC-DS q95.
+    fn semi_join_over_a_joined_build() -> LogicalPlan {
+        let build = LogicalPlan::Join {
+            left: Box::new(scan("ws2", &["o2", "w2"])),
+            right: Box::new(scan("ws3", &["o3", "w3"])),
+            join_type: JoinType::Inner,
+            condition: JoinCondition::On(PlanExpr::BinaryOp {
+                left: Box::new(col(0, "o2")),
+                op: BinaryOp::Eq,
+                right: Box::new(col(2, "o3")),
+                span: None,
+            }),
+            dynamic_filter_ids: Vec::new(),
+        };
+        LogicalPlan::SemiJoin {
+            left: Box::new(scan("ws1", &["o1"])),
+            right: Box::new(build),
+            left_key: col(0, "o1"),
+            right_key: col(0, "o2"),
+            residual: None,
+            dynamic_filter_ids: Vec::new(),
+            probe_side_filter_ids: Vec::new(),
+        }
+    }
+
+    /// Semi joins in `plan` whose build starts with the reducing aggregate.
+    fn reduced_builds(plan: &LogicalPlan) -> usize {
+        let here = match plan {
+            LogicalPlan::SemiJoin { right, .. } => matches!(
+                right.as_ref(),
+                LogicalPlan::Aggregate { aggr_exprs, .. } if aggr_exprs.is_empty()
+            ) as usize,
+            _ => 0,
+        };
+        here + crate::plan_children(plan)
+            .into_iter()
+            .map(reduced_builds)
+            .sum::<usize>()
+    }
+
+    /// A q95-shaped body is reduced wherever it sits: under `INSERT INTO ...
+    /// SELECT`, a CTAS, a view definition, or the unique-id column a
+    /// decorrelated subquery adds.
+    #[test]
+    fn a_joined_build_is_reduced_under_statements_and_unique_ids() {
+        let table = || TableReference::table("t");
+        let cases = [
+            ("bare", semi_join_over_a_joined_build()),
+            (
+                "INSERT INTO ... SELECT",
+                LogicalPlan::InsertInto {
+                    table: table(),
+                    source: Box::new(semi_join_over_a_joined_build()),
+                },
+            ),
+            (
+                "CREATE TABLE ... AS SELECT",
+                LogicalPlan::CreateTableAsSelect {
+                    name: table(),
+                    source: Box::new(semi_join_over_a_joined_build()),
+                },
+            ),
+            (
+                "CREATE VIEW",
+                LogicalPlan::CreateView {
+                    name: table(),
+                    sql: String::new(),
+                    plan: Box::new(semi_join_over_a_joined_build()),
+                },
+            ),
+            (
+                "AssignUniqueId",
+                LogicalPlan::AssignUniqueId {
+                    input: Box::new(semi_join_over_a_joined_build()),
+                    id_column: "uid".to_string(),
+                },
+            ),
+        ];
+        for (label, plan) in cases {
+            let out = rewrite(plan);
+            assert_eq!(reduced_builds(&out), 1, "{label}: {out:?}");
+        }
     }
 }

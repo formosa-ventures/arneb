@@ -225,6 +225,7 @@ before relying on the cluster.
   - Size container limits with headroom well above the pool.
 - **Aggregate spill is partial.** Aggregate spill is off unless `ARNEB_AGG_SPILL=1` is set. When it is on:
   - Only an aggregate whose input arrives as a single partition can spill. An aggregate over several input partitions, the usual case on a cluster, fails with `53200` when the pool is full, as it does with spill off.
+  - A single group whose state outgrows the whole pool (a huge `ARRAY_AGG`, say) still fails with `53200`.
 - **A semi or anti join can fail on a small memory pool instead of spilling.** On a cluster, when the compact build of a semi or anti join with a `<>` condition (TPC-H q21) outgrows its budget, the query fails with `53200` and a message that its input can't be read again. Standalone falls back to the spilling build. Pools sized for production are far larger, but treat this error as a sign that the pool is too small.
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).

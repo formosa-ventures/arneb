@@ -53,7 +53,8 @@ export default defineConfig({
             { text: 'Overview', link: '/sql/overview' },
             { text: 'Expressions', link: '/sql/expressions' },
             { text: 'Functions', link: '/sql/functions' },
-            { text: 'Advanced', link: '/sql/advanced' }
+            { text: 'Advanced', link: '/sql/advanced' },
+            { text: 'Reading Files', link: '/sql/files' }
           ]
         }
       ],

@@ -27,6 +27,7 @@ Arneb supports the following query features:
 - **CTEs**: Common Table Expressions via `WITH` clauses
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
 - **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, and aggregate window functions with PARTITION BY and ORDER BY, plus the `ROWS UNBOUNDED PRECEDING` frame
+- **Reading files**: `read_parquet('data/*.parquet')` and `FROM 'data/x.parquet'` query Parquet files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
 - **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column)
 
 ## Session Settings
@@ -105,3 +106,4 @@ Arneb does.
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
 - [Functions](/sql/functions) — all 90 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
+- [Reading Files](/sql/files) — `read_parquet` and `FROM 'path'`

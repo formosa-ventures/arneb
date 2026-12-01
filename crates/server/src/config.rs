@@ -69,6 +69,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub mcp: McpConfig,
 
+    /// Reading files directly in SQL (`read_parquet`, `FROM 'path'`);
+    /// effective values after [`AppConfig::load`].
+    #[serde(default)]
+    pub files: FilesConfig,
+
     /// OAuth resource-server settings for `/mcp` (startup-only); effective
     /// values after [`AppConfig::load`].
     #[serde(default)]
@@ -796,6 +801,35 @@ impl AgentApiConfig {
         self.limits()
             .validate()
             .map_err(|e| anyhow::anyhow!("invalid [agent_api] settings: {e}"))
+    }
+}
+
+/// `[files]` section: whether SQL may read files directly with
+/// `read_parquet('data/*.parquet')` or `FROM 'data/*.parquet'`, through the
+/// same storage settings as `[[tables]]` (local paths, S3, GCS, Azure).
+///
+/// Off by default: when on, every user who may run queries can read any
+/// file the server process can, so turn it on only where that is intended.
+///
+/// ```toml
+/// [files]
+/// enabled = false   # ARNEB_FILES_ENABLED
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilesConfig {
+    /// Let queries read files directly (coordinator and standalone).
+    pub enabled: bool,
+}
+
+impl FilesConfig {
+    /// Apply `ARNEB_FILES_ENABLED` (looked up through `env`) over the file
+    /// value (env > file > default).
+    pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(v) = env("ARNEB_FILES_ENABLED") {
+            self.enabled = parse_env_bool("ARNEB_FILES_ENABLED", &v)?;
+        }
+        Ok(())
     }
 }
 
@@ -2434,6 +2468,7 @@ impl AppConfig {
                         admission: AdmissionConfig::default(),
                         agent_api: AgentApiConfig::default(),
                         mcp: McpConfig::default(),
+                        files: FilesConfig::default(),
                         oauth: OAuthConfig::default(),
                         observability: ObservabilityConfig::default(),
                         access_control: AccessControlConfig::default(),
@@ -2460,6 +2495,8 @@ impl AppConfig {
         mcp.apply_env(|k| std::env::var(k).ok())?;
         mcp.validate(agent_api.max_page_bytes)
             .map_err(|e| anyhow::anyhow!("invalid [mcp] settings: {e}"))?;
+        let mut files = config.files;
+        files.apply_env(|k| std::env::var(k).ok())?;
         let mut oauth = config.oauth;
         oauth.apply_env(|k| std::env::var(k).ok())?;
         oauth
@@ -2500,6 +2537,7 @@ impl AppConfig {
             admission,
             agent_api,
             mcp,
+            files,
             oauth,
             observability,
             access_control,
@@ -2552,6 +2590,29 @@ pub fn parse_data_type(type_name: &str) -> Result<DataType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_off_unless_turned_on() {
+        let parsed = |toml: &str| -> FilesConfig {
+            #[derive(Deserialize)]
+            struct Wrapper {
+                #[serde(default)]
+                files: FilesConfig,
+            }
+            toml::from_str::<Wrapper>(toml).unwrap().files
+        };
+        assert!(!parsed("").enabled);
+        assert!(parsed("[files]\nenabled = true").enabled);
+
+        let mut files = FilesConfig::default();
+        files
+            .apply_env(|k| (k == "ARNEB_FILES_ENABLED").then(|| "true".to_string()))
+            .unwrap();
+        assert!(files.enabled);
+        assert!(FilesConfig::default()
+            .apply_env(|_| Some("maybe".to_string()))
+            .is_err());
+    }
 
     #[test]
     fn env_bools_share_one_spelling() {

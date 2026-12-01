@@ -374,6 +374,32 @@ pub struct CatalogManager {
     /// from its own tables (set by
     /// [`CatalogManager::with_session_privileges`]).
     session_privileges: Option<Arc<SessionPrivileges>>,
+    /// Resolves files a query reads directly (`read_parquet`, `FROM
+    /// 'path'`). `None`: reading files is turned off.
+    files: Option<Arc<dyn FileResolver>>,
+}
+
+/// Files a query reads directly, as the planner asks for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileScanRequest {
+    /// A local path or object-store URI, with optional wildcards.
+    pub path: String,
+    /// `parquet`, `csv` or `json` from the table function; `None` takes the
+    /// format from the path's extension.
+    pub format: Option<String>,
+    /// Named options, names lower-cased, values as literal text.
+    pub options: Vec<(String, String)>,
+}
+
+/// Turns a [`FileScanRequest`] into a table the planner can scan.
+#[async_trait]
+pub trait FileResolver: fmt::Debug + Send + Sync {
+    /// The reference the scan carries (its catalog names the connector that
+    /// reads it on every node) and the table's schema and properties.
+    async fn resolve(
+        &self,
+        request: &FileScanRequest,
+    ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError>;
 }
 
 /// The privileges a session holds on the schemas and tables of its catalog
@@ -406,7 +432,31 @@ impl CatalogManager {
             regclass_relations: None,
             session_user: None,
             session_privileges: None,
+            files: None,
         }
+    }
+
+    /// Lets queries read files directly through `resolver`. Views made from
+    /// this manager keep it.
+    pub fn with_file_resolver(mut self, resolver: Arc<dyn FileResolver>) -> Self {
+        self.files = Some(resolver);
+        self
+    }
+
+    /// Resolves files a query reads directly. Fails when reading files is
+    /// turned off.
+    pub async fn resolve_files(
+        &self,
+        request: &FileScanRequest,
+    ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
+        let Some(resolver) = &self.files else {
+            return Err(CatalogError::Files(format!(
+                "cannot read {}: reading files directly is turned off on this server \
+                 ([files] enabled = true turns it on)",
+                request.path
+            )));
+        };
+        resolver.resolve(request).await
     }
 
     /// Returns a session view of this manager that shares every registered
@@ -433,6 +483,7 @@ impl CatalogManager {
             regclass_relations: self.regclass_relations.clone(),
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
+            files: self.files.clone(),
         }
     }
 
@@ -452,6 +503,7 @@ impl CatalogManager {
             regclass_relations: self.regclass_relations.clone(),
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
+            files: self.files.clone(),
         }
     }
 
@@ -722,6 +774,7 @@ impl CatalogManager {
             regclass_relations: self.regclass_relations.clone(),
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
+            files: self.files.clone(),
         }
     }
 
@@ -750,6 +803,7 @@ impl CatalogManager {
             regclass_relations: self.regclass_relations.clone(),
             session_user: Some(user.into()),
             session_privileges: self.session_privileges.clone(),
+            files: self.files.clone(),
         }
     }
 

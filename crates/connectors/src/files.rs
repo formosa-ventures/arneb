@@ -1,0 +1,567 @@
+//! Files a query reads directly: `read_parquet('data/*.parquet')` and
+//! `FROM 'data/*.parquet'`.
+//!
+//! [`FilesResolver`] runs on the planning node. It expands the path's
+//! wildcards through the [`StorageRegistry`] (local, S3, GCS, Azure), reads
+//! each file's schema, and returns a table whose properties list the files.
+//! [`FilesConnectorFactory`], registered on every node under
+//! [`FILES_CATALOG`], builds the data source from those properties, so a
+//! worker reads exactly the files the coordinator planned without listing
+//! them again.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use arneb_catalog::{FileResolver, FileScanRequest, TableProvider, TableStatistics};
+use arneb_common::error::{CatalogError, ConnectorError, ExecutionError};
+use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
+use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_execution::{DataSource, ScanContext};
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt};
+
+use crate::parquet_scan::{self, ParquetBatchStream};
+use crate::storage::{StorageRegistry, StorageScheme, StorageUri};
+use crate::ConnectorFactory;
+
+/// The catalog name a file scan's [`TableReference`] carries. Only the
+/// connector is registered under it, never a catalog, so SQL cannot name
+/// it: files are reached through `read_*` and quoted paths alone.
+pub const FILES_CATALOG: &str = "$files";
+
+/// Table property: the files to read, one URI per line.
+const PATHS_PROPERTY: &str = "files.paths";
+/// Table property: the files' format.
+const FORMAT_PROPERTY: &str = "files.format";
+
+/// How many file footers are read at once while resolving a glob.
+const FOOTER_CONCURRENCY: usize = 16;
+
+/// A format files can be read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesFormat {
+    /// Apache Parquet.
+    Parquet,
+}
+
+impl FilesFormat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Parquet => "parquet",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "parquet" => Some(Self::Parquet),
+            _ => None,
+        }
+    }
+}
+
+/// The format a request reads: the table function's, else the path's
+/// extension.
+fn requested_format(request: &FileScanRequest) -> Result<FilesFormat, CatalogError> {
+    let named = match &request.format {
+        Some(format) => format.clone(),
+        None => {
+            let last = request.path.rsplit('/').next().unwrap_or(&request.path);
+            let extension = last
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            match extension.as_str() {
+                "parquet" | "parq" => "parquet".to_string(),
+                "csv" | "tsv" => "csv".to_string(),
+                "json" | "jsonl" | "ndjson" => "json".to_string(),
+                _ => {
+                    return Err(CatalogError::Files(format!(
+                        "cannot tell the format of '{}' from its extension: use \
+                         read_parquet('{}') (or read_csv / read_json)",
+                        request.path, request.path
+                    )))
+                }
+            }
+        }
+    };
+    FilesFormat::from_name(&named).ok_or_else(|| {
+        CatalogError::Files(format!(
+            "reading {named} files is not supported yet; read_parquet is (#368)"
+        ))
+    })
+}
+
+/// Resolves file scans on the planning node.
+#[derive(Debug)]
+pub struct FilesResolver {
+    storage: Arc<StorageRegistry>,
+}
+
+impl FilesResolver {
+    /// A resolver that reads files through `storage`.
+    pub fn new(storage: Arc<StorageRegistry>) -> Self {
+        Self { storage }
+    }
+}
+
+#[async_trait]
+impl FileResolver for FilesResolver {
+    async fn resolve(
+        &self,
+        request: &FileScanRequest,
+    ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
+        let format = requested_format(request)?;
+        if let Some((option, _)) = request.options.first() {
+            return Err(CatalogError::Files(format!(
+                "{}: unknown option {option}",
+                request_name(request)
+            )));
+        }
+        let files = list_files(&self.storage, &request.path).await?;
+        let table = match format {
+            FilesFormat::Parquet => parquet_table(&self.storage, &request.path, files).await?,
+        };
+        let reference = TableReference {
+            catalog: Some(FILES_CATALOG.to_string()),
+            schema: Some(format.name().to_string()),
+            table: request.path.clone(),
+        };
+        Ok((reference, Arc::new(table)))
+    }
+}
+
+fn request_name(request: &FileScanRequest) -> String {
+    match &request.format {
+        Some(format) => format!("read_{format}"),
+        None => format!("'{}'", request.path),
+    }
+}
+
+/// A file found for a scan: its URI and size.
+#[derive(Debug, Clone)]
+struct FoundFile {
+    uri: String,
+    size: u64,
+}
+
+/// The files `path` names: the file itself, or every file its wildcards
+/// match, in path order. Relative local paths are taken from the current
+/// directory.
+async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFile>, CatalogError> {
+    let uri = StorageUri::parse(&absolute(path)).map_err(files_error)?;
+    let store = storage.get_store(&uri).map_err(files_error)?;
+    // Wildcards are matched on the raw path: `ObjectPath` percent-encodes
+    // them. Listed locations carry no leading `/`, so neither does the
+    // pattern.
+    let pattern = uri.path.trim_start_matches('/').to_string();
+    let Some(wildcard) = pattern.find(['*', '?', '[']) else {
+        let location = uri.object_path();
+        let meta = store
+            .head(&location)
+            .await
+            .map_err(|e| CatalogError::Files(format!("cannot read '{path}': {e}")))?;
+        return Ok(vec![FoundFile {
+            uri: file_uri(&uri, &meta.location),
+            size: meta.size,
+        }]);
+    };
+    // List from the last directory before the first wildcard.
+    let prefix = pattern[..wildcard]
+        .rfind('/')
+        .map(|slash| ObjectPath::from(&pattern[..slash]));
+    let listed: Vec<object_store::ObjectMeta> = store
+        .list(prefix.as_ref())
+        .try_collect()
+        .await
+        .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
+    let mut found: Vec<FoundFile> = listed
+        .into_iter()
+        .filter(|meta| glob_matches(&pattern, meta.location.as_ref()))
+        .map(|meta| FoundFile {
+            uri: file_uri(&uri, &meta.location),
+            size: meta.size,
+        })
+        .collect();
+    if found.is_empty() {
+        return Err(CatalogError::Files(format!("no files match '{path}'")));
+    }
+    found.sort_by(|a, b| a.uri.cmp(&b.uri));
+    Ok(found)
+}
+
+/// `path` with a relative local path made absolute against the current
+/// directory; URIs and absolute paths are unchanged.
+fn absolute(path: &str) -> String {
+    if path.contains("://") || path.starts_with('/') {
+        return path.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(dir) => format!("{}/{path}", dir.display()),
+        Err(_) => path.to_string(),
+    }
+}
+
+/// The URI of `location` in the store `uri` points into.
+fn file_uri(uri: &StorageUri, location: &ObjectPath) -> String {
+    match uri.scheme {
+        StorageScheme::Local => format!("/{location}"),
+        StorageScheme::S3 => format!("s3://{}/{location}", uri.bucket),
+        StorageScheme::Gcs => format!("gs://{}/{location}", uri.bucket),
+        StorageScheme::Azure => format!("az://{}/{location}", uri.bucket),
+    }
+}
+
+/// Whether `path` matches the glob `pattern`: `*` matches within one path
+/// segment, `?` one character in a segment, `[abc]` one of a set, and a
+/// `**` segment any number of segments.
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pattern: Vec<&str> = pattern.split('/').collect();
+    let path: Vec<&str> = path.split('/').collect();
+    segments_match(&pattern, &path)
+}
+
+fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
+        Some((segment, rest)) => path.split_first().is_some_and(|(first, path_rest)| {
+            segment_matches(segment.as_bytes(), first.as_bytes()) && segments_match(rest, path_rest)
+        }),
+    }
+}
+
+fn segment_matches(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|skip| segment_matches(rest, &name[skip..])),
+        Some((b'?', rest)) => !name.is_empty() && segment_matches(rest, &name[1..]),
+        Some((b'[', rest)) => {
+            let Some(close) = rest.iter().position(|&b| b == b']') else {
+                return name.first() == Some(&b'[') && segment_matches(rest, &name[1..]);
+            };
+            let (set, after) = (&rest[..close], &rest[close + 1..]);
+            name.split_first()
+                .is_some_and(|(c, name_rest)| set.contains(c) && segment_matches(after, name_rest))
+        }
+        Some((c, rest)) => name.first() == Some(c) && segment_matches(rest, &name[1..]),
+    }
+}
+
+fn files_error(e: ConnectorError) -> CatalogError {
+    CatalogError::Files(e.to_string())
+}
+
+/// The table over Parquet `files`: their common schema and summed row
+/// counts and sizes. Every file must have the same columns.
+async fn parquet_table(
+    storage: &StorageRegistry,
+    path: &str,
+    files: Vec<FoundFile>,
+) -> Result<FilesTable, CatalogError> {
+    let opened = files
+        .iter()
+        .map(|file| open(storage, &file.uri).map_err(files_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut footers: Vec<(Vec<ColumnInfo>, u64)> = Vec::with_capacity(opened.len());
+    for chunk in opened.chunks(FOOTER_CONCURRENCY) {
+        let reads: Vec<BoxFuture<'static, FooterResult>> = chunk
+            .iter()
+            .cloned()
+            .map(|file| parquet_footer(file).boxed())
+            .collect();
+        footers.extend(futures::future::try_join_all(reads).await?);
+    }
+    let schema = footers[0].0.clone();
+    if let Some((i, (other, _))) = footers
+        .iter()
+        .enumerate()
+        .find(|(_, (s, _))| !same_columns(s, &schema))
+    {
+        return Err(CatalogError::Files(format!(
+            "the files '{path}' matches do not share one schema: {} has ({}), {} has ({})",
+            files[0].uri,
+            describe(&schema),
+            files[i].uri,
+            describe(other)
+        )));
+    }
+    Ok(FilesTable {
+        schema,
+        format: FilesFormat::Parquet,
+        row_count: footers.iter().map(|(_, rows)| rows).sum(),
+        size_bytes: files.iter().map(|f| f.size).sum(),
+        paths: files.into_iter().map(|f| f.uri).collect(),
+    })
+}
+
+type FooterResult = Result<(Vec<ColumnInfo>, u64), CatalogError>;
+
+/// A Parquet file's columns and row count, from its footer.
+async fn parquet_footer((store, location): (Arc<dyn ObjectStore>, ObjectPath)) -> FooterResult {
+    let builder = parquet_scan::open_parquet_builder(&store, &location)
+        .await
+        .map_err(|e| CatalogError::Files(e.to_string()))?;
+    let schema = crate::file::arrow_schema_to_column_info(builder.schema()).map_err(files_error)?;
+    let rows: i64 = builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .sum();
+    Ok((schema, rows.max(0) as u64))
+}
+
+/// Same names and types; nullability may differ between files.
+fn same_columns(a: &[ColumnInfo], b: &[ColumnInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.name == y.name && x.data_type == y.data_type)
+}
+
+fn describe(columns: &[ColumnInfo]) -> String {
+    columns
+        .iter()
+        .map(|c| format!("{} {}", c.name, c.data_type))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The store holding `uri` and the file's path in it.
+fn open(
+    storage: &StorageRegistry,
+    uri: &str,
+) -> Result<(Arc<dyn ObjectStore>, ObjectPath), ConnectorError> {
+    let parsed = StorageUri::parse(uri)?;
+    Ok((storage.get_store(&parsed)?, parsed.object_path()))
+}
+
+/// Files resolved for one scan.
+#[derive(Debug)]
+struct FilesTable {
+    schema: Vec<ColumnInfo>,
+    format: FilesFormat,
+    paths: Vec<String>,
+    row_count: u64,
+    size_bytes: u64,
+}
+
+impl TableProvider for FilesTable {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    fn properties(&self) -> HashMap<String, String> {
+        HashMap::from([
+            (PATHS_PROPERTY.to_string(), self.paths.join("\n")),
+            (FORMAT_PROPERTY.to_string(), self.format.name().to_string()),
+            (
+                parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
+                parquet_scan::local_scan_parallelism().to_string(),
+            ),
+        ])
+    }
+
+    fn statistics(&self) -> Option<TableStatistics> {
+        Some(TableStatistics {
+            row_count: Some(self.row_count),
+            size_bytes: Some(self.size_bytes),
+            columns: Default::default(),
+        })
+    }
+
+    fn canonical_name(&self) -> Option<(String, String)> {
+        None
+    }
+}
+
+/// Builds the data source of a file scan, on any node, from the files its
+/// planned properties list.
+pub struct FilesConnectorFactory {
+    storage: Arc<StorageRegistry>,
+}
+
+impl FilesConnectorFactory {
+    /// A factory that reads files through `storage`.
+    pub fn new(storage: Arc<StorageRegistry>) -> Self {
+        Self { storage }
+    }
+}
+
+impl fmt::Debug for FilesConnectorFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilesConnectorFactory").finish()
+    }
+}
+
+#[async_trait]
+impl ConnectorFactory for FilesConnectorFactory {
+    fn name(&self) -> &str {
+        FILES_CATALOG
+    }
+
+    async fn create_data_source(
+        &self,
+        table: &TableReference,
+        schema: &[ColumnInfo],
+        properties: &HashMap<String, String>,
+    ) -> Result<Arc<dyn DataSource>, ConnectorError> {
+        let missing = |what: &str| {
+            ConnectorError::ReadError(format!("file scan {table} has no {what} property"))
+        };
+        let format = properties
+            .get(FORMAT_PROPERTY)
+            .and_then(|f| FilesFormat::from_name(f))
+            .ok_or_else(|| missing(FORMAT_PROPERTY))?;
+        let paths = properties
+            .get(PATHS_PROPERTY)
+            .ok_or_else(|| missing(PATHS_PROPERTY))?;
+        let files = paths
+            .lines()
+            .map(|uri| open(&self.storage, uri))
+            .collect::<Result<Vec<_>, _>>()?;
+        match format {
+            FilesFormat::Parquet => {
+                let splits_per_file = parquet_scan::splits_per_file(
+                    files.len(),
+                    parquet_scan::scan_parallelism(properties),
+                );
+                Ok(Arc::new(ParquetFilesDataSource {
+                    schema: schema.to_vec(),
+                    files,
+                    splits_per_file,
+                }))
+            }
+        }
+    }
+}
+
+/// Reads Parquet files with one schema, each as `splits_per_file`
+/// partitions.
+struct ParquetFilesDataSource {
+    schema: Vec<ColumnInfo>,
+    files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
+    splits_per_file: usize,
+}
+
+impl fmt::Debug for ParquetFilesDataSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParquetFilesDataSource")
+            .field("files", &self.files.len())
+            .field("splits_per_file", &self.splits_per_file)
+            .finish()
+    }
+}
+
+#[async_trait]
+impl DataSource for ParquetFilesDataSource {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    fn partition_count(&self) -> usize {
+        (self.files.len() * self.splits_per_file).max(1)
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext,
+        partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let full_schema = arneb_execution::column_info_to_arrow_schema(&self.schema);
+        let output_schema = match &ctx.projection {
+            Some(projection) => Arc::new(full_schema.project(projection).map_err(|e| {
+                ExecutionError::InvalidOperation(format!("file scan projection: {e}"))
+            })?),
+            None => full_schema,
+        };
+        if self.files.is_empty() {
+            return Ok(stream_from_batches(output_schema, vec![]));
+        }
+        let (file_idx, split_idx) = parquet_scan::split_index(
+            "ParquetFilesDataSource",
+            partition,
+            self.files.len(),
+            self.splits_per_file,
+        )?;
+        let (store, path) = &self.files[file_idx];
+        let builder = parquet_scan::open_parquet_builder(store, path).await?;
+        let buffer_bytes = parquet_scan::split_buffer_bytes(
+            builder.metadata(),
+            ctx.projection.as_deref(),
+            split_idx,
+            self.splits_per_file,
+        ) + crate::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
+        let stream = parquet_scan::build_split_stream(
+            builder,
+            path,
+            &ctx.filters,
+            &ctx.dynamic_filter_domains,
+            ctx.projection.as_deref(),
+            ctx.batch_size,
+            split_idx,
+            self.splits_per_file,
+        )?;
+        let stream = ParquetBatchStream::new(output_schema, stream, path.to_string());
+        Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_match_within_and_across_segments() {
+        assert!(glob_matches("data/*.parquet", "data/a.parquet"));
+        assert!(!glob_matches("data/*.parquet", "data/sub/a.parquet"));
+        assert!(!glob_matches("data/*.parquet", "data/a.csv"));
+        assert!(glob_matches("data/**/*.parquet", "data/a.parquet"));
+        assert!(glob_matches("data/**/*.parquet", "data/x/y/a.parquet"));
+        assert!(glob_matches("data/part-?.parquet", "data/part-1.parquet"));
+        assert!(!glob_matches("data/part-?.parquet", "data/part-10.parquet"));
+        assert!(glob_matches("data/[ab].parquet", "data/b.parquet"));
+        assert!(!glob_matches("data/[ab].parquet", "data/c.parquet"));
+    }
+
+    #[test]
+    fn the_format_comes_from_the_function_or_the_extension() {
+        let request = |path: &str, format: Option<&str>| FileScanRequest {
+            path: path.to_string(),
+            format: format.map(str::to_string),
+            options: Vec::new(),
+        };
+        assert_eq!(
+            requested_format(&request("x/*.PARQUET", None)).unwrap(),
+            FilesFormat::Parquet
+        );
+        assert_eq!(
+            requested_format(&request("x/data", Some("parquet"))).unwrap(),
+            FilesFormat::Parquet
+        );
+        let unknown = requested_format(&request("x/data.bin", None)).unwrap_err();
+        assert!(unknown.to_string().contains("read_parquet"), "{unknown}");
+        let csv = requested_format(&request("x.csv", None)).unwrap_err();
+        assert!(csv.to_string().contains("not supported yet"), "{csv}");
+    }
+
+    #[test]
+    fn local_files_get_absolute_uris() {
+        let uri = StorageUri::parse("/tmp/x/a.parquet").unwrap();
+        assert_eq!(
+            file_uri(&uri, &ObjectPath::from("tmp/x/a.parquet")),
+            "/tmp/x/a.parquet"
+        );
+        let uri = StorageUri::parse("s3://bucket/x/*.parquet").unwrap();
+        assert_eq!(
+            file_uri(&uri, &ObjectPath::from("x/a.parquet")),
+            "s3://bucket/x/a.parquet"
+        );
+        assert!(absolute("data/a.parquet").starts_with('/'));
+        assert_eq!(absolute("s3://b/a"), "s3://b/a");
+    }
+}

@@ -703,7 +703,9 @@ fn column_info_to_arrow_schema(columns: &[ColumnInfo]) -> Arc<Schema> {
     Arc::new(Schema::new(fields))
 }
 
-fn arrow_schema_to_column_info(schema: &Schema) -> Result<Vec<ColumnInfo>, ConnectorError> {
+pub(crate) fn arrow_schema_to_column_info(
+    schema: &Schema,
+) -> Result<Vec<ColumnInfo>, ConnectorError> {
     schema
         .fields()
         .iter()

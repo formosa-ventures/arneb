@@ -2535,6 +2535,45 @@ impl<'a> QueryPlanner<'a> {
 
                 Ok((plan, ctx))
             }
+            ast::TableFactor::Files {
+                scan,
+                alias,
+                column_aliases,
+            } => {
+                let request = arneb_catalog::FileScanRequest {
+                    path: scan.path.clone(),
+                    format: scan.format.map(|f| {
+                        match f {
+                            ast::FileScanFormat::Parquet => "parquet",
+                            ast::FileScanFormat::Csv => "csv",
+                            ast::FileScanFormat::Json => "json",
+                        }
+                        .to_string()
+                    }),
+                    options: scan.options.clone(),
+                };
+                let (table, provider) =
+                    self.catalog
+                        .resolve_files(&request)
+                        .await
+                        .map_err(|e| match e {
+                            CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+                            CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                            other => PlanError::Files(other.to_string()),
+                        })?;
+                let qualifier = alias.clone().unwrap_or_else(|| scan.default_qualifier());
+                let plan = LogicalPlan::TableScan {
+                    table,
+                    schema: provider.schema(),
+                    alias: Some(qualifier.clone()),
+                    properties: provider.properties(),
+                    dynamic_filters_consumed: Vec::new(),
+                };
+                let plan = apply_table_column_aliases(plan, column_aliases, &qualifier)?;
+                let mut ctx = PlanningContext::new();
+                ctx.add_table_columns(Some(&qualifier), &plan.schema());
+                Ok((plan, ctx))
+            }
             ast::TableFactor::Subquery {
                 query,
                 alias,

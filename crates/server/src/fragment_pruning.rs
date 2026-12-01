@@ -1097,11 +1097,18 @@ mod tests {
                     [vec!["l_quantity", "l_suppkey"]],
                     "{workers} workers"
                 );
+                // No exchange carries a lineitem column the query does not use.
                 for schema in all_exchanges(&root) {
-                    assert!(
-                        !schema.is_empty() && schema.len() <= 2,
-                        "{workers} workers: {schema:?}"
-                    );
+                    assert!(!schema.is_empty(), "{workers} workers");
+                    for (unused, _) in LINEITEM
+                        .iter()
+                        .filter(|(name, _)| !["l_suppkey", "l_quantity"].contains(name))
+                    {
+                        assert!(
+                            !schema.iter().any(|column| column == unused),
+                            "{workers} workers: {unused} in {schema:?}"
+                        );
+                    }
                 }
             }
         }

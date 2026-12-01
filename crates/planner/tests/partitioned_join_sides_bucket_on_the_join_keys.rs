@@ -498,6 +498,21 @@ async fn not_exists_over_a_joined_build_keeps_one_join_task_per_bucket() {
     assert_one_join_task_per_bucket(&fragments);
 }
 
+/// `EXISTS` over a joined build with a `<>` residual (TPC-H q21's shape): the
+/// reduced build keeps the residual's column next to the key.
+#[tokio::test]
+async fn exists_with_a_residual_over_a_joined_build_keeps_one_join_task_per_bucket() {
+    let fragments = fragment(&format!(
+        "SELECT count(*) FROM {IN_TABLE_ORDER} a WHERE EXISTS \
+         (SELECT 1 FROM (SELECT inv_date_sk, inv_item_sk FROM inventory \
+                         JOIN customer ON inv_item_sk = c_customer_sk \
+                         WHERE inv_warehouse_sk = 2) b \
+          WHERE b.inv_item_sk = a.inv_item_sk AND b.inv_date_sk <> a.inv_date_sk)"
+    ))
+    .await;
+    assert_one_join_task_per_bucket(&fragments);
+}
+
 async fn fragment(sql: &str) -> PlanFragment {
     fragment_with_broadcast_limit(Some(BROADCAST_MAX_BUILD_BYTES), sql).await
 }

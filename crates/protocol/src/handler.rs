@@ -5025,6 +5025,38 @@ mod tests {
             count_of(&run_sql(&sql, &cm, &reg).await)
         }
 
+        async fn explain(predicate: &str) -> String {
+            let (cm, reg) = env();
+            let sql = format!("EXPLAIN SELECT count(*) FROM s WHERE {predicate}");
+            let batch = run_sql(&sql, &cm, &reg).await;
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("EXPLAIN returns text")
+                .value(0)
+                .to_string()
+        }
+
+        /// The tests below run through the reduction: the joined build is
+        /// grouped on the columns the join reads (with a second condition,
+        /// on that column too), and a build over one table is not.
+        #[tokio::test]
+        async fn explain_shows_the_joined_build_grouped_on_the_columns_it_reads() {
+            let joined = explain(&format!("EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k)")).await;
+            assert!(joined.contains("Aggregate: group_by=[k]\n"), "{joined}");
+            let with_residual = explain(&format!(
+                "EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k AND b.w <> s.w)"
+            ))
+            .await;
+            assert!(
+                with_residual.contains("Aggregate: group_by=[k, w]\n"),
+                "{with_residual}"
+            );
+            let one_table = explain("EXISTS (SELECT 1 FROM b WHERE b.k = s.k)").await;
+            assert!(!one_table.contains("Aggregate: group_by=[k"), "{one_table}");
+        }
+
         #[tokio::test]
         async fn exists_keeps_each_matching_row_once() {
             // Keys 1, 2 and 3 have build rows; 4 and NULL do not.

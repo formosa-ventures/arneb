@@ -1,18 +1,24 @@
 //! GROUP BY ROLLUP(...) and GROUPING(...), as TPC-DS q05 q14a q18 q22 q27
 //! q36 q67 q70 q77 q80 q86 use them. Expected rows were taken from Trino 484.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Int32Array};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 
 use arneb_catalog::CatalogManager;
+use arneb_common::error::ArnebError;
+use arneb_common::stream::collect_stream;
 use arneb_common::types::{ColumnInfo, DataType};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable};
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use arneb_execution::{CoalescePartitionsExec, ExecutionContext, ExecutionPlan};
+use arneb_planner::{LogicalPlan, PlanFragment, PlanFragmenter};
+use arneb_protocol::DistributedExecutor;
+use arrow::record_batch::RecordBatch;
 
 /// | a    | b    | v |
 /// |------|------|---|
@@ -69,15 +75,84 @@ fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     (catalog_manager, Arc::new(registry))
 }
 
-/// Run `sql`; return every cell as text (`NULL` for nulls).
-async fn rows(sql: &str) -> Vec<Vec<String>> {
-    let (cm, cr) = setup();
-    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
-    let (_plan, batches) = arneb_protocol::__private::execute_query(sql, &cm, &cr, None, &pool)
-        .await
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n{e}"));
+/// Runs a plan the way a cluster splits it: the fragmenter cuts it into
+/// stages, then every stage is put back in place of the exchange that reads
+/// it and the whole plan runs in this process. Partial and final aggregates
+/// run as plain aggregates here, so the rows match a cluster's.
+#[derive(Default)]
+struct Fragmented {
+    /// Each executed plan, after fragmenting and inlining (`{:?}`).
+    plans: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl DistributedExecutor for Fragmented {
+    async fn execute(
+        &self,
+        plan: LogicalPlan,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<Vec<RecordBatch>, ArnebError> {
+        let inlined = inline(PlanFragmenter::new().fragment(plan));
+        self.plans.lock().unwrap().push(format!("{inlined:?}"));
+        let physical = exec_ctx.create_physical_plan(&inlined)?;
+        let physical: Arc<dyn ExecutionPlan> =
+            if physical.output_partitioning().partition_count() > 1 {
+                Arc::new(CoalescePartitionsExec::new(physical))
+            } else {
+                physical
+            };
+        collect_stream(physical.execute(0).await?).await
+    }
+
+    fn has_workers(&self) -> bool {
+        true
+    }
+}
+
+/// `fragment`'s root with every exchange replaced by the plan of the stage
+/// it reads, recursively. Goes through the plans' serde form, which every
+/// node already has (fragments are shipped to workers that way).
+fn inline(fragment: PlanFragment) -> LogicalPlan {
+    fn stage_roots(fragments: &[PlanFragment], roots: &mut HashMap<u64, serde_json::Value>) {
+        for fragment in fragments {
+            roots.insert(
+                u64::from(fragment.id.0),
+                serde_json::to_value(&fragment.root).unwrap(),
+            );
+            stage_roots(&fragment.source_fragments, roots);
+        }
+    }
+    fn substitute(value: &mut serde_json::Value, roots: &HashMap<u64, serde_json::Value>) {
+        if let Some(stage) = value
+            .get("ExchangeNode")
+            .and_then(|exchange| exchange["stage_id"].as_u64())
+        {
+            let mut root = roots[&stage].clone();
+            substitute(&mut root, roots);
+            *value = root;
+            return;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                map.values_mut().for_each(|v| substitute(v, roots));
+            }
+            serde_json::Value::Array(items) => {
+                items.iter_mut().for_each(|v| substitute(v, roots));
+            }
+            _ => {}
+        }
+    }
+    let mut roots = HashMap::new();
+    stage_roots(&fragment.source_fragments, &mut roots);
+    let mut root = serde_json::to_value(&fragment.root).unwrap();
+    substitute(&mut root, &roots);
+    serde_json::from_value(root).unwrap()
+}
+
+/// Every cell as text (`NULL` for nulls).
+fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    for batch in &batches {
+    for batch in batches {
         for r in 0..batch.num_rows() {
             out.push(
                 batch
@@ -95,6 +170,38 @@ async fn rows(sql: &str) -> Vec<Vec<String>> {
         }
     }
     out
+}
+
+/// Run `sql` through `executor`, or standalone with `None`.
+async fn run(sql: &str, executor: Option<&dyn DistributedExecutor>) -> Vec<Vec<String>> {
+    let (cm, cr) = setup();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+    let (_plan, batches) = arneb_protocol::__private::execute_query(sql, &cm, &cr, executor, &pool)
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {sql}\n{e}"));
+    cells(&batches)
+}
+
+/// Run `sql`; return every cell as text (`NULL` for nulls). The query also
+/// runs split into stages as on a cluster, and must return the same rows.
+async fn rows(sql: &str) -> Vec<Vec<String>> {
+    let standalone = run(sql, None).await;
+    let fragmented = Fragmented::default();
+    assert_eq!(
+        run(sql, Some(&fragmented)).await,
+        standalone,
+        "fragmented plan: {:?}",
+        fragmented.plans.lock().unwrap()
+    );
+    standalone
+}
+
+/// The plans `sql` ran as once fragmented and inlined.
+async fn fragmented_plans(sql: &str) -> Vec<String> {
+    let fragmented = Fragmented::default();
+    run(sql, Some(&fragmented)).await;
+    let plans = fragmented.plans.lock().unwrap().clone();
+    plans
 }
 
 fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
@@ -367,5 +474,71 @@ async fn rollup_without_aggregates() {
     assert_eq!(
         rows("SELECT a, grouping(a) FROM s WHERE v > 100 GROUP BY ROLLUP(a)").await,
         table(&[&["NULL", "1"]])
+    );
+}
+
+// Split as on a cluster (#232): a ROLLUP whose aggregates all decompose is
+// aggregated once at the finest level, which the workers pre-aggregate, and
+// every level is rolled up from those groups. `rows` already checks each
+// query above against standalone; these check which plan it took.
+
+const PRE_AGGREGATED: &str = "PartialAggregate";
+
+#[tokio::test]
+async fn a_decomposable_rollup_is_pre_aggregated_below_the_rollup() {
+    let sql = format!(
+        "SELECT a, b, sum(v), count(*), min(v), max(v), {LVL} FROM s GROUP BY ROLLUP(a, b)"
+    );
+    let plans = fragmented_plans(&sql).await;
+    assert!(plans[0].contains(PRE_AGGREGATED), "{plans:?}");
+}
+
+#[tokio::test]
+async fn avg_over_a_rollup_is_summed_and_counted_per_level() {
+    let sql = format!("SELECT a, b, avg(v), {LVL} FROM s GROUP BY ROLLUP(a, b) {ORDER}");
+    assert!(
+        fragmented_plans(&sql).await[0].contains(PRE_AGGREGATED),
+        "AVG should be split into SUM and COUNT"
+    );
+    assert_eq!(
+        rows(&sql).await,
+        table(&[
+            &["NULL", "30", "1.0", "0"],
+            &["1", "10", "5.0", "0"],
+            &["1", "20", "7.0", "0"],
+            &["2", "NULL", "4.0", "0"],
+            &["2", "10", "3.0", "0"],
+            &["NULL", "NULL", "1.0", "1"],
+            &["1", "NULL", "6.0", "1"],
+            &["2", "NULL", "3.5", "1"],
+            &["NULL", "NULL", "4.0", "3"],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn avg_and_count_over_no_rows_keep_their_grand_total() {
+    let sql = "SELECT a, avg(v), count(v), count(*) FROM s WHERE v > 100 GROUP BY ROLLUP(a)";
+    assert!(fragmented_plans(sql).await[0].contains(PRE_AGGREGATED));
+    assert_eq!(rows(sql).await, table(&[&["NULL", "NULL", "0", "0"]]));
+}
+
+#[tokio::test]
+async fn a_distinct_aggregate_keeps_the_rollup_over_the_raw_rows() {
+    let sql = format!("SELECT a, b, count(DISTINCT v), {LVL} FROM s GROUP BY ROLLUP(a, b) {ORDER}");
+    assert!(!fragmented_plans(&sql).await[0].contains(PRE_AGGREGATED));
+    assert_eq!(
+        rows(&sql).await,
+        table(&[
+            &["NULL", "30", "1", "0"],
+            &["1", "10", "1", "0"],
+            &["1", "20", "1", "0"],
+            &["2", "NULL", "1", "0"],
+            &["2", "10", "1", "0"],
+            &["NULL", "NULL", "1", "1"],
+            &["1", "NULL", "2", "1"],
+            &["2", "NULL", "2", "1"],
+            &["NULL", "NULL", "5", "3"],
+        ])
     );
 }

@@ -2006,7 +2006,7 @@ impl ExecutionPlan for HashJoinExec {
                 let right_batch = match right_combined {
                     Some(b) if b.num_rows() > 0 => b,
                     _ => {
-                        return self.handle_empty_right_partition(partition).await;
+                        return self.handle_empty_right_partition(left_stream).await;
                     }
                 };
                 if stream_hash_probe_enabled() {
@@ -3764,15 +3764,17 @@ impl HashJoinExec {
 
     /// LEFT join with empty right: each partition emits its own left
     /// rows padded with NULLs on the right side. INNER returns empty.
+    ///
+    /// Takes the probe partition's stream the caller already opened: a
+    /// read-once input (a `RepartitionExec`) cannot be executed twice.
     async fn handle_empty_right_partition(
         &self,
-        partition: usize,
+        left_stream: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let schema = column_info_to_arrow_schema(&self.schema());
         if !matches!(self.join_type, ast::JoinType::Left) {
             return Ok(stream_from_batches(schema, vec![]));
         }
-        let left_stream = self.left.execute(partition).await?;
         let left_batches = collect_stream(left_stream)
             .await
             .map_err(|e| ExecutionError::upstream("hash join left collect", e))?;

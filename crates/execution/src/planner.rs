@@ -2262,6 +2262,12 @@ fn rewrite_column_indices(expr: &PlanExpr, mapping: &HashMap<usize, usize>) -> P
 /// - Join (INNER, LEFT, CROSS): splits needed into per-side, recurses each,
 ///   combines the per-side mappings into a joined mapping. RIGHT/FULL
 ///   joins bail out.
+/// - Distinct: needs every input column, since all of them take part in
+///   the comparison.
+/// - UnionAll: every branch is pruned to the same needed set (column 0
+///   when only the row count is needed) and projected to the same layout.
+/// - Window: child needed = parent needed below the window outputs ∪ the
+///   functions' argument, partition and order columns.
 /// - Other variants: identity bail-out.
 pub fn prune_for_columns(
     plan: &arneb_planner::LogicalPlan,

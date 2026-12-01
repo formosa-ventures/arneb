@@ -887,13 +887,6 @@ impl Analyzer {
     /// cardinalities (e.g., `WHERE r_name = 'AMERICA'` collapses
     /// `region` from 5 rows to 1 before the reorder picks an order).
     pub fn default_pipeline() -> Self {
-        // SemiJoinDedupBuild was prototyped here but bench (Q21:
-        // 5.5s → 7.1s) showed the Aggregate cost over 6M lineitem
-        // rows exceeded the dedup savings (the dedup ratio is ~1.5×,
-        // not the 200× we hoped for). The pass is kept in the
-        // codebase under `analyzer::semi_join_dedup` for future use
-        // when we have cardinality-aware gating; not in the default
-        // pipeline. See bench `arneb_20260518_023446.json`.
         // Pipeline ordering:
         //   1. TypeCoercion              — align operand types
         //   2. PredicatePushdown         — push filters down so
@@ -928,6 +921,7 @@ impl Analyzer {
             Box::new(PullupSemiAnti::new()),
             Box::new(DecorrelateExists::new()),
             Box::new(MinimalJoinCarry::new()),
+            Box::new(SemiJoinDedupBuild::new()),
             // Annotates eligible joins + probe-side scans with cross-
             // fragment dynamic filter IDs. Runtime is currently a no-op
             // (consumers wired in A1.4, producers in A1.5, default ON

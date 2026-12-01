@@ -555,8 +555,7 @@ tokio::task_local! {
 }
 
 /// Walk a logical plan and resolve any scalar subqueries in expressions.
-#[doc(hidden)]
-pub async fn resolve_plan_subqueries(
+async fn resolve_plan_subqueries(
     ctx: &ExecutionContext,
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
@@ -1148,8 +1147,7 @@ fn scalar_cache_key(plan: &LogicalPlan) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
-#[doc(hidden)]
-pub fn is_uncorrelated(plan: &LogicalPlan) -> bool {
+fn is_uncorrelated(plan: &LogicalPlan) -> bool {
     plan_columns_in_range(plan)
 }
 

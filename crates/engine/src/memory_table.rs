@@ -14,16 +14,20 @@ use arrow::datatypes::{Field, Schema};
 
 /// A cell of a metadata row.
 #[derive(Debug, Clone)]
-pub(crate) enum Cell {
+pub enum Cell {
+    /// A varchar cell.
     Str(Option<String>),
+    /// A bigint cell.
     Int(Option<i64>),
+    /// A boolean cell.
     Bool(Option<bool>),
 }
 
 /// A NULL cell, for a column of any kind (an array column holds only NULLs).
-pub(crate) const NULL: Cell = Cell::Str(None);
+pub const NULL: Cell = Cell::Str(None);
 
-pub(crate) fn s(v: impl Into<String>) -> Cell {
+/// A non-NULL varchar cell.
+pub fn s(v: impl Into<String>) -> Cell {
     Cell::Str(Some(v.into()))
 }
 
@@ -49,7 +53,7 @@ impl Kind {
 }
 
 /// Column-typed row buffer that turns into an Arrow batch / memory table.
-pub(crate) struct TableBuilder {
+pub struct TableBuilder {
     columns: Vec<(&'static str, Kind)>,
     rows: Vec<Vec<Cell>>,
 }
@@ -59,7 +63,7 @@ impl TableBuilder {
     /// one, and the rest are varchar. A `[]` before that marker (`indkey[]#`,
     /// `reloptions[]`) makes the column an array of that type; booleans have
     /// no array form here.
-    pub(crate) fn new(columns: &[&'static str]) -> Self {
+    pub fn new(columns: &[&'static str]) -> Self {
         Self {
             columns: columns
                 .iter()
@@ -83,12 +87,14 @@ impl TableBuilder {
         }
     }
 
-    pub(crate) fn push(&mut self, row: Vec<Cell>) {
+    /// Appends one row; it has one cell per column.
+    pub fn push(&mut self, row: Vec<Cell>) {
         debug_assert_eq!(row.len(), self.columns.len());
         self.rows.push(row);
     }
 
-    pub(crate) fn column_infos(&self) -> Vec<ColumnInfo> {
+    /// The columns' names and types.
+    pub fn column_infos(&self) -> Vec<ColumnInfo> {
         self.columns
             .iter()
             .map(|(name, kind)| ColumnInfo {
@@ -99,7 +105,8 @@ impl TableBuilder {
             .collect()
     }
 
-    pub(crate) fn batch(&self) -> RecordBatch {
+    /// The rows as one Arrow batch.
+    pub fn batch(&self) -> RecordBatch {
         let fields: Vec<Field> = self
             .columns
             .iter()
@@ -142,7 +149,8 @@ impl TableBuilder {
             .expect("metadata batch columns match schema")
     }
 
-    pub(crate) fn into_memory_table(self) -> Arc<MemoryTable> {
+    /// The rows as an in-memory table.
+    pub fn into_memory_table(self) -> Arc<MemoryTable> {
         let batch = self.batch();
         Arc::new(MemoryTable::new(self.column_infos(), vec![batch]))
     }

@@ -3,7 +3,9 @@
 //! binary. It has no wire-protocol dependencies.
 
 mod engine;
+pub mod memory_table;
 mod pipeline;
+pub mod runtime_queries;
 
 pub use engine::{node_memory_pool, Engine, EngineBuilder};
 

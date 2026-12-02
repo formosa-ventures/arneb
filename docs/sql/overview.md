@@ -9,12 +9,42 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 | [`SELECT`](/sql/expressions) | Query data with filtering, grouping, ordering, and joins |
 | `EXPLAIN` | Display the query execution plan |
 | `CREATE TABLE` | Create a new table |
-| `DROP TABLE` | Remove a table |
+| `DROP TABLE [IF EXISTS]` | Remove a table |
 | `CREATE TABLE AS SELECT` | Create a table from a query result |
-| `INSERT INTO` | Insert rows into a table |
-| `DELETE FROM` | Delete rows from a table |
-| `CREATE VIEW` | Create a named view |
-| `DROP VIEW` | Remove a view |
+| `INSERT INTO` | Insert rows: `VALUES (...), (...)` or a query, with an optional column list |
+| `DELETE FROM` | Delete rows, all of them or those a `WHERE` selects |
+
+## Writing Tables
+
+`CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
+`memory` catalog: in-memory tables that live until the server stops. Other
+catalogs (Hive, Iceberg, PostgreSQL, files) are read-only, and writing them
+is an error naming the catalog.
+
+```sql
+CREATE TABLE memory.default.events (id BIGINT NOT NULL, kind VARCHAR, score DOUBLE);
+INSERT INTO memory.default.events VALUES (1, 'click', 0.5), (2, 'view', NULL);
+INSERT INTO memory.default.events (kind, id) VALUES ('click', 3);   -- score is NULL
+INSERT INTO memory.default.events SELECT id + 10, kind, score FROM memory.default.events;
+DELETE FROM memory.default.events WHERE score IS NULL;
+CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.default.events GROUP BY kind;
+```
+
+- Inserted values are cast to the table's column types; a value that does
+  not fit, or a `NULL` in a `NOT NULL` column, fails the statement.
+- `DELETE ... WHERE` keeps the rows for which the condition is false or
+  `NULL`.
+- Over pgwire the result is PostgreSQL's command tag (`INSERT 0 2`,
+  `DELETE 1`, `SELECT 3` for CTAS), so `executeUpdate` and friends see the
+  row count. Over the Trino protocol the statement reports its `updateType`,
+  and DML returns a `rows` column.
+- Access rules apply: `INSERT` and `DELETE` need those privileges, and
+  creating or dropping a table needs `OWNERSHIP`
+  (see [Access Control](/guide/access-control)).
+- Statements are not transactional: a failed `INSERT` writes nothing, but
+  a `DELETE` with a condition rewrites the table and is not atomic with
+  concurrent writers.
+- `CREATE VIEW` and `DROP VIEW` are parsed but not supported yet.
 
 ## Query Capabilities
 

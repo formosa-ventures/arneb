@@ -354,6 +354,52 @@ pub async fn execute_query_capped(
 
     check_write_privileges(&logical_plan, catalog_manager)?;
 
+    // DDL and DML run their statement against the target's connector; a
+    // source query (INSERT ... SELECT, CTAS) runs through
+    // `execute_logical_plan` below.
+    if crate::command::is_command(&logical_plan) {
+        return crate::command::execute(
+            logical_plan,
+            &analyzer_ctx,
+            catalog_manager,
+            connector_registry,
+            distributed_executor,
+            memory_pool,
+        )
+        .await;
+    }
+
+    execute_logical_plan(
+        logical_plan,
+        &analyzer_ctx,
+        catalog_manager,
+        connector_registry,
+        distributed_executor,
+        memory_pool,
+        row_cap,
+    )
+    .await
+}
+
+/// Optimize, plan physically and run a planned statement: locally, or on
+/// the workers when `distributed_executor` has any. `memory_pool` is the
+/// statement's (already capped) pool, and the catalogs and connectors are
+/// the ones the statement was pinned to.
+pub(crate) async fn execute_logical_plan(
+    logical_plan: LogicalPlan,
+    analyzer_ctx: &arneb_planner::AnalyzerContext,
+    catalog_manager: &CatalogManager,
+    connector_registry: &ConnectorRegistry,
+    distributed_executor: Option<&dyn DistributedExecutor>,
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+    row_cap: Option<RowCap<'_>>,
+) -> Result<
+    (
+        Arc<dyn ExecutionPlan>,
+        Vec<arrow::record_batch::RecordBatch>,
+    ),
+    ArnebError,
+> {
     // Step 2.5: Optimize logical plan
     let optimizer = LogicalOptimizer::default_rules();
     let logical_plan = optimizer.optimize(logical_plan)?;
@@ -405,6 +451,10 @@ pub async fn execute_query_capped(
     )
     .await?;
 
+    // The plan before its scalar subqueries are resolved: on the distributed
+    // path, a local physical plan of it gives the result's schema.
+    let schema_plan = logical_plan.clone();
+
     // Step 3.5: Resolve scalar subqueries in expressions (pre-evaluate them)
     let logical_plan =
         resolve_plan_subqueries(&exec_ctx, distributed_executor, logical_plan).await?;
@@ -432,9 +482,7 @@ pub async fn execute_query_capped(
             };
             // Create local physical plan just for schema (not executed)
             // Fall through to local if distributed fails
-            let local_plan = exec_ctx.create_physical_plan(
-                &optimizer.optimize(planner.plan_statement(&statement).await?)?,
-            )?;
+            let local_plan = exec_ctx.create_physical_plan(&schema_plan)?;
             let batches = pad_char_columns(&local_plan.schema(), batches)?;
             return Ok((local_plan, batches));
         }

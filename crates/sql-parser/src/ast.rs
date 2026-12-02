@@ -30,9 +30,8 @@ pub struct ColumnDef {
 /// Source for INSERT INTO.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InsertSource {
-    /// INSERT INTO ... VALUES (...)
-    Values(Vec<Vec<Expr>>),
-    /// INSERT INTO ... SELECT ...
+    /// INSERT INTO ... SELECT ..., and INSERT INTO ... VALUES (...) as the
+    /// query the parser turns VALUES into.
     Query(Box<Query>),
 }
 

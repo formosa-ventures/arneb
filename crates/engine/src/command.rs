@@ -1,0 +1,289 @@
+//! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `INSERT INTO` and
+//! `DELETE FROM`, run against the target catalog's connector through its
+//! [`DDLProvider`]. A source query (`INSERT ... SELECT`, CTAS) runs through
+//! the same pipeline as any query.
+//!
+//! The result is a [`CommandExec`]: pgwire answers it with a command tag
+//! (`CREATE TABLE`, `INSERT 0 3`, ...); other entry points see its rows
+//! (`rows`, the affected row count, for DML; nothing for DDL).
+
+use std::sync::Arc;
+
+use arneb_catalog::CatalogManager;
+use arneb_common::error::{ArnebError, ConnectorError, ExecutionError};
+use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
+use arneb_common::types::{ColumnInfo, DataType, TableReference};
+use arneb_connectors::{ConnectorRegistry, DDLProvider};
+use arneb_execution::ExecutionPlan;
+use arneb_planner::{Analyzer, AnalyzerContext, LogicalPlan};
+use arrow::array::{ArrayRef, Int64Array};
+use arrow::record_batch::RecordBatch;
+use async_trait::async_trait;
+
+use crate::pipeline::{execute_logical_plan, DistributedExecutor};
+
+/// Whether `plan` is DDL or DML, which [`execute`] runs.
+pub(crate) fn is_command(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::CreateTable { .. }
+            | LogicalPlan::DropTable { .. }
+            | LogicalPlan::CreateTableAsSelect { .. }
+            | LogicalPlan::InsertInto { .. }
+            | LogicalPlan::DeleteFrom { .. }
+            | LogicalPlan::CreateView { .. }
+            | LogicalPlan::DropView { .. }
+    )
+}
+
+/// What a DDL or DML statement did. Its [`ExecutionPlan::schema`] is
+/// `rows BIGINT` for DML (one row: the affected count) and empty for DDL,
+/// so a caller that only reads results still sees the count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandExec {
+    /// The statement, as PostgreSQL's command tag names it: `CREATE TABLE`,
+    /// `DROP TABLE`, `INSERT`, `DELETE` or `SELECT` (for CTAS).
+    pub tag: &'static str,
+    /// The rows inserted or deleted; `None` for DDL.
+    pub rows: Option<u64>,
+}
+
+impl CommandExec {
+    /// The command a statement's result plan reports, when it ran DDL or
+    /// DML.
+    pub fn of(plan: &Arc<dyn ExecutionPlan>) -> Option<&CommandExec> {
+        let plan: &dyn std::any::Any = plan.as_ref();
+        plan.downcast_ref::<CommandExec>()
+    }
+
+    /// The batches a statement with this outcome returns.
+    fn batches(&self) -> Vec<RecordBatch> {
+        match self.rows {
+            Some(rows) => vec![RecordBatch::try_new(
+                arneb_execution::column_info_to_arrow_schema(&self.schema()),
+                vec![Arc::new(Int64Array::from(vec![rows as i64])) as ArrayRef],
+            )
+            .expect("one BIGINT column")],
+            None => Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl ExecutionPlan for CommandExec {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        match self.rows {
+            Some(_) => vec![ColumnInfo {
+                name: "rows".to_string(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        Ok(stream_from_batches(
+            arneb_execution::column_info_to_arrow_schema(&self.schema()),
+            self.batches(),
+        ))
+    }
+
+    fn display_name(&self) -> &str {
+        "CommandExec"
+    }
+}
+
+type Outcome = Result<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>), ArnebError>;
+
+fn done(tag: &'static str, rows: Option<u64>) -> Outcome {
+    let command = CommandExec { tag, rows };
+    let batches = command.batches();
+    Ok((Arc::new(command), batches))
+}
+
+/// Run a DDL or DML plan ([`is_command`]).
+pub(crate) async fn execute(
+    plan: LogicalPlan,
+    analyzer_ctx: &AnalyzerContext,
+    catalogs: &CatalogManager,
+    connectors: &ConnectorRegistry,
+    distributed_executor: Option<&dyn DistributedExecutor>,
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+) -> Outcome {
+    let run_source = |source: LogicalPlan| {
+        execute_logical_plan(
+            source,
+            analyzer_ctx,
+            catalogs,
+            connectors,
+            distributed_executor,
+            memory_pool,
+            None,
+        )
+    };
+    match plan {
+        LogicalPlan::CreateTable { name, schema } => {
+            let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE")?;
+            provider.create_table(&table, &schema)?;
+            done("CREATE TABLE", None)
+        }
+        LogicalPlan::DropTable { name, if_exists } => {
+            let (provider, table) = writable(&name, catalogs, connectors, "DROP TABLE")?;
+            match provider.drop_table(&table) {
+                Err(ConnectorError::TableNotFound(_)) if if_exists => {}
+                result => result?,
+            }
+            done("DROP TABLE", None)
+        }
+        LogicalPlan::CreateTableAsSelect { name, source } => {
+            let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE AS")?;
+            let schema = source.schema();
+            let (_, batches) = Box::pin(run_source(*source)).await?;
+            provider.create_table(&table, &schema)?;
+            let rows = provider.insert_into(&table, batches)?;
+            // PostgreSQL tags CREATE TABLE AS with the rows it selected.
+            done("SELECT", Some(rows))
+        }
+        LogicalPlan::InsertInto {
+            table: name,
+            source,
+        } => {
+            let (provider, table) = writable(&name, catalogs, connectors, "INSERT")?;
+            let target = catalogs.resolve_table(&name).await?.schema();
+            let (_, batches) = Box::pin(run_source(*source)).await?;
+            let batches = batches
+                .into_iter()
+                .map(|batch| conform(batch, &target, &name))
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = provider.insert_into(&table, batches)?;
+            done("INSERT", Some(rows))
+        }
+        LogicalPlan::DeleteFrom {
+            table: name, keep, ..
+        } => {
+            let (provider, table) = writable(&name, catalogs, connectors, "DELETE")?;
+            let rows = match keep {
+                None => provider.delete_from(&table, None)?,
+                Some(keep) => {
+                    // The planner left the kept-rows query unanalyzed (it
+                    // sits outside the plan tree the passes walk).
+                    let mut ctx = AnalyzerContext::new();
+                    ctx.catalog_stats = analyzer_ctx.catalog_stats.clone();
+                    let keep = Analyzer::default_pipeline().run(*keep, &mut ctx)?;
+                    // Read the rows that stay, empty the table, put them back.
+                    let (_, kept) = Box::pin(execute_logical_plan(
+                        keep,
+                        &ctx,
+                        catalogs,
+                        connectors,
+                        distributed_executor,
+                        memory_pool,
+                        None,
+                    ))
+                    .await?;
+                    let before = provider.delete_from(&table, None)?;
+                    let kept_rows = provider.insert_into(&table, kept)?;
+                    before.saturating_sub(kept_rows)
+                }
+            };
+            done("DELETE", Some(rows))
+        }
+        LogicalPlan::CreateView { .. } | LogicalPlan::DropView { .. } => {
+            Err(ExecutionError::InvalidOperation(
+                "CREATE VIEW and DROP VIEW are not supported yet".to_string(),
+            )
+            .into())
+        }
+        _ => Err(ExecutionError::InvalidOperation("not a DDL or DML statement".to_string()).into()),
+    }
+}
+
+/// `name` with the catalog and schema it resolves to filled in.
+fn qualified(name: &TableReference, catalogs: &CatalogManager) -> TableReference {
+    TableReference {
+        catalog: Some(
+            name.catalog
+                .clone()
+                .unwrap_or_else(|| catalogs.default_catalog().to_string()),
+        ),
+        schema: Some(
+            name.schema
+                .clone()
+                .unwrap_or_else(|| catalogs.default_schema().to_string()),
+        ),
+        table: name.table.clone(),
+    }
+}
+
+/// The DDL provider of the catalog `name` is in, and the table's name
+/// there. Fails when that catalog cannot be written.
+fn writable(
+    name: &TableReference,
+    catalogs: &CatalogManager,
+    connectors: &ConnectorRegistry,
+    statement: &str,
+) -> Result<(Arc<dyn DDLProvider>, String), ArnebError> {
+    let name = catalogs.qualify_table_reference(&qualified(name, catalogs));
+    let catalog = name.catalog.as_deref().unwrap_or_default();
+    connectors
+        .get(catalog)
+        .and_then(|factory| factory.ddl_provider())
+        .map(|provider| (provider, name.table.clone()))
+        .ok_or_else(|| {
+            ExecutionError::InvalidOperation(format!(
+                "{statement}: catalog {catalog} is read-only (only the memory catalog \
+                 takes writes)"
+            ))
+            .into()
+        })
+}
+
+/// `batch` with its columns cast to `target`'s types and named as its
+/// columns, after checking the column count.
+fn conform(
+    batch: RecordBatch,
+    target: &[ColumnInfo],
+    name: &TableReference,
+) -> Result<RecordBatch, ArnebError> {
+    if batch.num_columns() != target.len() {
+        return Err(ExecutionError::InvalidOperation(format!(
+            "INSERT into {}: the source has {} columns, the table has {}",
+            name.table,
+            batch.num_columns(),
+            target.len()
+        ))
+        .into());
+    }
+    let strict = arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let schema = arneb_execution::column_info_to_arrow_schema(target);
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                return Ok(column.clone());
+            }
+            arrow::compute::cast_with_options(column, field.data_type(), &strict).map_err(|e| {
+                ArnebError::from(ExecutionError::InvalidOperation(format!(
+                    "INSERT into {}: column {} is {}: cannot store {} in it: {e}",
+                    name.table,
+                    field.name(),
+                    field.data_type(),
+                    column.data_type()
+                )))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Nullability comes from the table; a NULL into a NOT NULL column fails.
+    RecordBatch::try_new(schema, columns).map_err(|e| {
+        ExecutionError::InvalidOperation(format!("INSERT into {}: {e}", name.table)).into()
+    })
+}

@@ -251,7 +251,7 @@ SQL String
 CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, BETWEEN, IN, LIKE, IS NULL/NOT NULL, arithmetic, comparison, logical operators, subqueries (IN/EXISTS/scalar)
 
 ### Statements
-SELECT, EXPLAIN, CREATE TABLE, DROP TABLE, CREATE TABLE AS SELECT, INSERT INTO, DELETE FROM, CREATE VIEW, DROP VIEW
+SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog, run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE VIEW / DROP VIEW parse but are not supported yet
 
 ### Advanced DQL
 CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, SUM/AVG/COUNT/MIN/MAX OVER, `ROWS UNBOUNDED PRECEDING` frames), GROUP BY with HAVING, GROUP BY ROLLUP with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases

@@ -1204,7 +1204,15 @@ fn remove_dynamic_filter_consumers_for_join(
             table,
             source: Box::new(remove_dynamic_filter_consumers_for_join(*source, producers)),
         },
-        L::DeleteFrom { table, predicate } => L::DeleteFrom { table, predicate },
+        L::DeleteFrom {
+            table,
+            predicate,
+            keep,
+        } => L::DeleteFrom {
+            table,
+            predicate,
+            keep,
+        },
         L::CreateView { name, sql, plan } => L::CreateView {
             name,
             sql,

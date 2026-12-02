@@ -298,6 +298,23 @@ impl Engine {
         )
         .await
         .map_err(|e| TrinoError::from_arneb(&e, Some(&SourceFile::new("<query>", sql))))?;
+        // DDL and DML: Trino's updateType, plus the `rows` count column for
+        // DML as Trino returns it.
+        if let Some(command) = arneb_engine::CommandExec::of(&plan) {
+            let kind = match command.tag {
+                "SELECT" => "CREATE TABLE AS",
+                tag => tag,
+            };
+            let mut output = QueryOutput::update(kind);
+            if command.rows.is_some() {
+                output.columns = Some(vec![OutputColumn {
+                    name: "rows".to_string(),
+                    ty: trino_type_of(&DataType::Int64),
+                }]);
+                output.batches = batches;
+            }
+            return Ok(output);
+        }
         let infos = plan.schema();
         // Prefer the physical Arrow type of the produced data (it is what
         // gets encoded); fall back to the planned type for empty results.

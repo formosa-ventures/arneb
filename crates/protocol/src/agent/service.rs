@@ -1797,14 +1797,17 @@ mod tests {
         }
     }
 
-    /// The Trino engine is read-only: DDL such as CTAS fails as a statement
-    /// error, it does not finish with an `update_type`.
+    /// DDL runs like on pgwire and finishes with Trino's `update_type`;
+    /// CTAS also returns the `rows` it wrote.
     #[tokio::test]
-    async fn ddl_statement_fails_with_error_body() {
+    async fn ddl_statement_finishes_with_its_update_type() {
         let (svc, _) = service();
         let s = run_to_end(&svc, "CREATE TABLE memory.default.t AS SELECT 1 AS x", None).await;
-        assert_eq!(s.state, StatementState::Failed);
-        assert!(s.error.is_some() && s.first_page.is_none());
+        assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+        assert_eq!(s.update_type.as_deref(), Some("CREATE TABLE AS"));
+        let s = run_to_end(&svc, "DROP TABLE memory.default.t", None).await;
+        assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+        assert_eq!(s.update_type.as_deref(), Some("DROP TABLE"));
     }
 
     /// A user without OWNERSHIP on the target is refused with `forbidden`.

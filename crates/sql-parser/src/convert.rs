@@ -118,38 +118,9 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                 .map(insert_column_name)
                 .collect::<Result<Vec<String>, ParseError>>()?;
             let source = if let Some(src) = insert.source {
-                match *src.body {
-                    sp::SetExpr::Values(values) => {
-                        let rows = values
-                            .rows
-                            .into_iter()
-                            .map(|row| {
-                                row.content
-                                    .into_iter()
-                                    .map(convert_expr)
-                                    .collect::<Result<Vec<_>, _>>()
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        ast::InsertSource::Values(rows)
-                    }
-                    other => {
-                        // Reconstruct a query for non-VALUES sources
-                        let rebuilt = sp::Query {
-                            body: Box::new(other),
-                            with: src.with,
-                            order_by: src.order_by,
-                            limit_clause: src.limit_clause,
-                            fetch: src.fetch,
-                            locks: src.locks,
-                            for_clause: src.for_clause,
-                            settings: src.settings,
-                            format_clause: src.format_clause,
-                            pipe_operators: src.pipe_operators,
-                        };
-                        let q = convert_query(rebuilt)?;
-                        ast::InsertSource::Query(Box::new(q))
-                    }
-                }
+                // VALUES too becomes a query (a UNION ALL of one-row
+                // SELECTs), planned like any INSERT ... SELECT.
+                ast::InsertSource::Query(Box::new(convert_query(*src)?))
             } else {
                 return Err(ParseError::InvalidSyntax(
                     "INSERT requires a source".to_string(),

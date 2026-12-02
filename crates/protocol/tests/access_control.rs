@@ -520,15 +520,17 @@ async fn pgwire_refuses_writes_without_the_privilege() {
     assert_eq!(code, "42501", "{message}");
     assert!(message.contains("requires INSERT"), "{message}");
 
+    // A user with the privilege writes.
     let writer = pg(port, "writer").await;
-    let (code, message) = pg_error(&writer, INSERT_SQL).await;
-    assert_ne!(code, "42501", "{message}");
+    writer.simple_query(INSERT_SQL).await.unwrap();
     let (code, message) = pg_error(&writer, "CREATE TABLE memory.default.t4 (n BIGINT)").await;
     assert_eq!(code, "42501", "{message}");
 
     let owner = pg(port, "owner").await;
-    let (code, message) = pg_error(&owner, "CREATE TABLE memory.default.t5 (n BIGINT)").await;
-    assert_ne!(code, "42501", "{message}");
+    owner
+        .simple_query("CREATE TABLE memory.default.t5 (n BIGINT)")
+        .await
+        .unwrap();
     let (code, message) = pg_error(&owner, "CREATE TABLE lake.sales.x (n BIGINT)").await;
     assert_eq!(code, "42501", "{message}");
     assert!(message.contains("catalog lake is read-only"), "{message}");
@@ -549,10 +551,10 @@ async fn trino_refuses_writes_without_the_privilege() {
     assert!(message.contains("memory.default.t2"), "{message}");
     assert!(message.contains("OWNERSHIP"), "{message}");
 
-    let err = trino(&base, "owner", "CREATE TABLE memory.default.t6 (n BIGINT)")
+    // The owner creates it.
+    trino(&base, "owner", "CREATE TABLE memory.default.t6 (n BIGINT)")
         .await
-        .unwrap_err();
-    assert_ne!(err["errorName"], "PERMISSION_DENIED", "{err}");
+        .unwrap();
 }
 
 #[tokio::test]

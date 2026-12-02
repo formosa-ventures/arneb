@@ -327,3 +327,77 @@ async fn a_csv_file_larger_than_one_read_chunk_reads_every_row() {
         .unwrap();
     assert_eq!(rows(&got), [["60000", "1799970000", "60000"]]);
 }
+
+/// Newline-delimited JSON: types come from the first file's objects, every
+/// file is read by key (another key order or a missing key is fine), and a
+/// large file streams across read chunks.
+#[tokio::test]
+async fn read_json_reads_objects_by_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.ndjson"),
+        "{\"id\": 1, \"city\": \"Taipei\", \"amount\": 10.5, \"vip\": true, \"note\": null}\n\
+         {\"id\": 2, \"city\": \"Tainan\", \"amount\": 4, \"vip\": false}\n",
+    )
+    .unwrap();
+    // Another key order, a missing key, and an extra key the first file's
+    // sample lacks (not read).
+    std::fs::write(
+        dir.path().join("b.ndjson"),
+        "{\"amount\": 1.25, \"id\": 3, \"city\": \"Hsinchu\", \"extra\": 9}\n",
+    )
+    .unwrap();
+    let client = client(true).await;
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(id), sum(amount), count(vip), min(city), max(note) \
+             FROM read_json('{}/*.ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["3", "6", "15.75", "2", "Hsinchu", "NULL"]]);
+
+    // A quoted path with a JSON extension, a filter and a projection.
+    let got = client
+        .simple_query(&format!(
+            "SELECT city FROM '{}/a.ndjson' WHERE vip ORDER BY id",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["Taipei"]]);
+
+    let mut big = String::new();
+    for i in 0..50_000 {
+        big.push_str(&format!(
+            "{{\"k\": {i}, \"s\": \"row {i}, with \\\"quotes\\\"\"}}\n"
+        ));
+    }
+    std::fs::write(dir.path().join("big.json"), big).unwrap();
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(k), count(DISTINCT s) FROM '{}/big.json'",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["50000", "1249975000", "50000"]]);
+
+    // A line that is not an object fails the query, naming the file.
+    std::fs::write(dir.path().join("bad.ndjson"), "{\"id\": 1}\nnot json\n").unwrap();
+    let err = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM '{}/bad.ndjson'",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("bad.ndjson"), "{message}");
+}

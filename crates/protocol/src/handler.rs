@@ -3116,6 +3116,183 @@ mod tests {
         assert_eq!(bind_parameters("SELECT '$1", &params), "SELECT '$1");
     }
 
+    /// Semi and anti joins whose build reads a join, over keys with
+    /// duplicates and NULLs, answer as the SQL says whether or not the build
+    /// is reduced to distinct rows first.
+    mod semi_and_anti_joins_over_a_joined_build {
+        use super::*;
+
+        /// `s(k, w)` is probed; `b(k, w)` joined to `d(w)` is the build. `d`
+        /// lists 20 twice, so the join repeats `b`'s rows for that value.
+        fn env() -> (CatalogManager, ConnectorRegistry) {
+            use arneb_connectors::memory::{
+                MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable,
+            };
+            fn table(names: &[&str], columns: Vec<Vec<Option<i32>>>) -> Arc<MemoryTable> {
+                let fields: Vec<_> = names
+                    .iter()
+                    .map(|n| Field::new(*n, arrow::datatypes::DataType::Int32, true))
+                    .collect();
+                let arrays: Vec<arrow::array::ArrayRef> = columns
+                    .into_iter()
+                    .map(|c| Arc::new(arrow::array::Int32Array::from(c)) as _)
+                    .collect();
+                let batch = arrow::record_batch::RecordBatch::try_new(
+                    Arc::new(Schema::new(fields)),
+                    arrays,
+                )
+                .unwrap();
+                Arc::new(MemoryTable::new(
+                    names.iter().map(|n| col(n, DataType::Int32)).collect(),
+                    vec![batch],
+                ))
+            }
+            let schema = Arc::new(MemorySchema::new());
+            schema.register_table(
+                "s",
+                table(
+                    &["k", "w"],
+                    vec![
+                        vec![Some(1), Some(2), Some(3), None, Some(4)],
+                        vec![Some(10), Some(20), Some(30), Some(40), Some(50)],
+                    ],
+                ),
+            );
+            schema.register_table(
+                "b",
+                table(
+                    &["k", "w"],
+                    vec![
+                        vec![
+                            Some(1),
+                            Some(1),
+                            Some(1),
+                            Some(2),
+                            Some(2),
+                            Some(3),
+                            None,
+                            Some(5),
+                        ],
+                        vec![
+                            Some(10),
+                            Some(11),
+                            Some(11),
+                            Some(20),
+                            Some(20),
+                            Some(31),
+                            Some(99),
+                            Some(10),
+                        ],
+                    ],
+                ),
+            );
+            schema.register_table(
+                "d",
+                table(
+                    &["w"],
+                    vec![vec![
+                        Some(10),
+                        Some(11),
+                        Some(20),
+                        Some(20),
+                        Some(31),
+                        Some(99),
+                    ]],
+                ),
+            );
+            let catalog = Arc::new(MemoryCatalog::new());
+            catalog.register_schema("default", schema);
+            let factory = MemoryConnectorFactory::new(catalog.clone(), "default");
+            let catalog_manager = CatalogManager::new("memory", "default");
+            catalog_manager.register_catalog("memory", catalog);
+            let registry = ConnectorRegistry::new();
+            registry.register("memory", Arc::new(factory));
+            (catalog_manager, registry)
+        }
+
+        const BUILD: &str = "b JOIN d ON b.w = d.w";
+
+        async fn count(predicate: &str) -> i64 {
+            let (cm, reg) = env();
+            let sql = format!("SELECT count(*) FROM s WHERE {predicate}");
+            count_of(&run_sql(&sql, &cm, &reg).await)
+        }
+
+        async fn explain(predicate: &str) -> String {
+            let (cm, reg) = env();
+            let sql = format!("EXPLAIN SELECT count(*) FROM s WHERE {predicate}");
+            let batch = run_sql(&sql, &cm, &reg).await;
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("EXPLAIN returns text")
+                .value(0)
+                .to_string()
+        }
+
+        /// The tests below run through the reduction: the joined build is
+        /// grouped on the columns the join reads (with a second condition,
+        /// on that column too), and a build over one table is not.
+        #[tokio::test]
+        async fn explain_shows_the_joined_build_grouped_on_the_columns_it_reads() {
+            let joined = explain(&format!("EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k)")).await;
+            assert!(joined.contains("Aggregate: group_by=[k]\n"), "{joined}");
+            let with_residual = explain(&format!(
+                "EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k AND b.w <> s.w)"
+            ))
+            .await;
+            assert!(
+                with_residual.contains("Aggregate: group_by=[k, w]\n"),
+                "{with_residual}"
+            );
+            let one_table = explain("EXISTS (SELECT 1 FROM b WHERE b.k = s.k)").await;
+            assert!(!one_table.contains("Aggregate: group_by=[k"), "{one_table}");
+        }
+
+        #[tokio::test]
+        async fn exists_keeps_each_matching_row_once() {
+            // Keys 1, 2 and 3 have build rows; 4 and NULL do not.
+            let predicate = format!("EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k)");
+            assert_eq!(count(&predicate).await, 3);
+        }
+
+        #[tokio::test]
+        async fn not_exists_keeps_the_rows_without_a_match() {
+            let predicate = format!("NOT EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k)");
+            assert_eq!(count(&predicate).await, 2);
+        }
+
+        #[tokio::test]
+        async fn in_matches_the_keys_the_build_has() {
+            let predicate = format!("s.k IN (SELECT b.k FROM {BUILD})");
+            assert_eq!(count(&predicate).await, 3);
+        }
+
+        /// The build holds a NULL key, so `NOT IN` is never true.
+        #[tokio::test]
+        async fn not_in_over_a_build_with_a_null_key_keeps_no_row() {
+            let predicate = format!("s.k NOT IN (SELECT b.k FROM {BUILD})");
+            assert_eq!(count(&predicate).await, 0);
+        }
+
+        /// (1, 10) has a build row with w 11 and (3, 30) one with w 31; (2,
+        /// 20) has only build rows with w 20.
+        #[tokio::test]
+        async fn exists_with_a_second_condition_compares_that_column() {
+            let predicate =
+                format!("EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k AND b.w <> s.w)");
+            assert_eq!(count(&predicate).await, 2);
+        }
+
+        #[tokio::test]
+        async fn not_exists_with_a_second_condition_compares_that_column() {
+            let predicate =
+                format!("NOT EXISTS (SELECT 1 FROM {BUILD} WHERE b.k = s.k AND b.w <> s.w)");
+            assert_eq!(count(&predicate).await, 3);
+        }
+    }
+
     /// Inner joins after a LEFT JOIN, over keys with duplicates and NULLs,
     /// answer as the SQL says wherever the planner places them.
     mod inner_joins_after_a_left_join {
@@ -3316,6 +3493,69 @@ mod tests {
                  JOIN dim ON fact.x = dim.x AND dim.t > 1"
             );
             assert_eq!(cells(&sql).await, expect(&[&["5", "3"]]));
+        }
+
+        /// The joins run in the rewritten order: the LEFT JOIN above the
+        /// join to `dim`.
+        #[tokio::test]
+        async fn explain_shows_the_dimension_joined_below_the_left_join() {
+            let (cm, reg) = env();
+            let sql = format!("EXPLAIN SELECT count(*) FROM {LEFT} JOIN dim ON fact.x = dim.x");
+            let batch = run_sql(&sql, &cm, &reg).await;
+            let plan = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("EXPLAIN returns text")
+                .value(0)
+                .to_string();
+            let left = plan.find("Join: Left").unwrap_or_else(|| panic!("{plan}"));
+            let inner = plan.find("Join: Inner").unwrap_or_else(|| panic!("{plan}"));
+            assert!(left < inner, "{plan}");
+        }
+
+        /// A derived table over the LEFT JOIN that drops `k` and lists `v`
+        /// before `x`.
+        #[tokio::test]
+        async fn a_projection_that_drops_and_reorders_columns_keeps_its_rows() {
+            let sql = "SELECT s.v, s.x, dim.t FROM \
+                       (SELECT ret.v, fact.x FROM fact LEFT JOIN ret ON fact.k = ret.k) s \
+                       JOIN dim ON s.x = dim.x ORDER BY s.x, s.v, dim.t";
+            assert_eq!(
+                cells(sql).await,
+                expect(&[
+                    &["10", "100", "1"],
+                    &["10", "100", "2"],
+                    &["11", "100", "1"],
+                    &["11", "100", "2"],
+                    &["30", "300", "3"],
+                    &["NULL", "400", "4"],
+                    &["NULL", "500", "5"],
+                ])
+            );
+        }
+
+        /// Two LEFT JOINs to `ret`: key 1 matches two rows in each (four
+        /// rows), and x = 100 has two `dim` rows: eight, plus one each for
+        /// x = 300, 400 and 500.
+        #[tokio::test]
+        async fn nested_left_joins_keep_every_combination() {
+            let sql = "SELECT count(*), count(r1.k), count(r2.v) FROM fact \
+                       LEFT JOIN ret r1 ON fact.k = r1.k \
+                       LEFT JOIN ret r2 ON fact.k = r2.k \
+                       JOIN dim ON fact.x = dim.x";
+            assert_eq!(cells(sql).await, expect(&[&["11", "9", "9"]]));
+        }
+
+        /// A condition on `fact` inside the LEFT JOIN's ON (x > 150) only
+        /// decides which fact rows look for returns: key 1 (x = 100) keeps
+        /// its row with no return, key 3 (x = 300) matches.
+        #[tokio::test]
+        async fn a_fact_condition_inside_the_on_clause_keeps_the_unmatched_rows() {
+            let sql = "SELECT count(*), count(ret.k) FROM fact \
+                       LEFT JOIN ret ON fact.k = ret.k AND fact.x > 150 \
+                       JOIN dim ON fact.x = dim.x";
+            assert_eq!(cells(sql).await, expect(&[&["5", "1"]]));
         }
 
         /// A condition on `ret` inside the LEFT JOIN's ON only decides which

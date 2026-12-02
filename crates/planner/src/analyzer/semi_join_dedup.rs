@@ -1,23 +1,21 @@
-//! `SemiJoinDedupBuild` — collapse SemiJoin/AntiJoin build sides to
-//! the distinct combinations of columns the join key + residual
-//! actually read.
+//! `SemiJoinDedupBuild`: reduce a semi or anti join build that reads a join
+//! to the distinct rows of the columns the join reads.
 //!
-//! Trino-inspired (per `TransformFilteringSemiJoinToInnerJoin` +
-//! decorrelation pipeline research): for a non-trivial residual the
-//! build side is often a high-row-count table whose useful
-//! contribution is a much smaller set of distinct (key, residual-col)
-//! tuples. Q21's `EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey
-//! = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey)` reads only
-//! `(l_orderkey, l_suppkey)` of 6M lineitem rows → ~30K distinct pairs.
+//! The build is wrapped in an aggregate that groups on the build columns the
+//! join key and the residual read, with no aggregate expressions, and
+//! `right_key` and the residual are rewritten to the new layout. A build that
+//! joins tables can repeat each key many times (TPC-DS q95's builds join
+//! `web_sales` to itself on the order number: 103.9 M and 136.3 M rows), so
+//! the hash table is built over far fewer rows. With a residual, the build
+//! keeps the residual's columns next to the key, so the reduction groups on
+//! both.
 //!
-//! This pass wraps the right child in an empty-aggregate (GROUP BY the
-//! referenced cols, no agg expressions) so the SemiJoinExec hash build
-//! probes a much smaller, deduped set. Indices in `right_key` and the
-//! residual are rewritten to point at the projected layout.
-//!
-//! Only fires when `residual.is_some()` — for the bare hash-set semi
-//! path the build is already a cheap u64-set probe; adding an
-//! aggregation would re-hash without payoff.
+//! Only builds that read a join are reduced. On a build over one table the
+//! extra aggregate cost more than it saved: TPC-DS q16 went from 2.4 s to
+//! 20.2 s, q94 and TPC-H q04 slowed down, and TPC-H q21 ran a worker out of
+//! memory at SF30. A build that is already distinct on those columns is left
+//! alone, and so is one the join reads no column of (an empty GROUP BY would
+//! return one row for an empty build).
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +25,8 @@ use arneb_common::types::ColumnInfo;
 use crate::analyzer::{AnalysisPass, AnalyzerContext};
 use crate::plan::{LogicalPlan, PlanExpr};
 
+/// Analysis pass that reduces semi and anti join builds that read a join to
+/// distinct rows; see the module documentation.
 pub struct SemiJoinDedupBuild;
 
 impl SemiJoinDedupBuild {
@@ -65,33 +65,20 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             left_key,
             right_key,
             residual,
-            ..
+            dynamic_filter_ids,
+            probe_side_filter_ids,
         } => {
             let left = Box::new(rewrite(*left));
-            let right = Box::new(rewrite(*right));
-            match residual {
-                None => L::SemiJoin {
-                    left,
-                    right,
-                    left_key,
-                    right_key,
-                    residual: None,
-                    dynamic_filter_ids: Vec::new(),
-                    probe_side_filter_ids: Vec::new(),
-                },
-                Some(r) => {
-                    let (new_right, new_right_key, new_residual) =
-                        dedup_build_side(*right, &left_key, right_key, r, left.schema().len());
-                    L::SemiJoin {
-                        left,
-                        right: Box::new(new_right),
-                        left_key,
-                        right_key: new_right_key,
-                        residual: Some(new_residual),
-                        dynamic_filter_ids: Vec::new(),
-                        probe_side_filter_ids: Vec::new(),
-                    }
-                }
+            let (right, right_key, residual) =
+                dedup_build_side(rewrite(*right), right_key, residual, left.schema().len());
+            L::SemiJoin {
+                left,
+                right: Box::new(right),
+                left_key,
+                right_key,
+                residual,
+                dynamic_filter_ids,
+                probe_side_filter_ids,
             }
         }
         L::AntiJoin {
@@ -100,31 +87,18 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             left_key,
             right_key,
             residual,
-            ..
+            probe_side_filter_ids,
         } => {
             let left = Box::new(rewrite(*left));
-            let right = Box::new(rewrite(*right));
-            match residual {
-                None => L::AntiJoin {
-                    left,
-                    right,
-                    left_key,
-                    right_key,
-                    residual: None,
-                    probe_side_filter_ids: Vec::new(),
-                },
-                Some(r) => {
-                    let (new_right, new_right_key, new_residual) =
-                        dedup_build_side(*right, &left_key, right_key, r, left.schema().len());
-                    L::AntiJoin {
-                        left,
-                        right: Box::new(new_right),
-                        left_key,
-                        right_key: new_right_key,
-                        residual: Some(new_residual),
-                        probe_side_filter_ids: Vec::new(),
-                    }
-                }
+            let (right, right_key, residual) =
+                dedup_build_side(rewrite(*right), right_key, residual, left.schema().len());
+            L::AntiJoin {
+                left,
+                right: Box::new(right),
+                left_key,
+                right_key,
+                residual,
+                probe_side_filter_ids,
             }
         }
         L::Filter { input, predicate } => L::Filter {
@@ -205,13 +179,13 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             right,
             join_type,
             condition,
-            ..
+            dynamic_filter_ids,
         } => L::Join {
             left: Box::new(rewrite(*left)),
             right: Box::new(rewrite(*right)),
             join_type,
             condition,
-            dynamic_filter_ids: Vec::new(),
+            dynamic_filter_ids,
         },
         L::UnionAll { inputs } => L::UnionAll {
             inputs: inputs.into_iter().map(rewrite).collect(),
@@ -240,27 +214,67 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             input: Box::new(rewrite(*input)),
             analyze,
         },
+        L::AssignUniqueId { input, id_column } => L::AssignUniqueId {
+            input: Box::new(rewrite(*input)),
+            id_column,
+        },
+        L::CreateTableAsSelect { name, source } => L::CreateTableAsSelect {
+            name,
+            source: Box::new(rewrite(*source)),
+        },
+        L::InsertInto { table, source } => L::InsertInto {
+            table,
+            source: Box::new(rewrite(*source)),
+        },
+        L::CreateView { name, sql, plan } => L::CreateView {
+            name,
+            sql,
+            plan: Box::new(rewrite(*plan)),
+        },
         // Leaves and non-recursive variants.
         other => other,
     }
 }
 
-/// Build the deduplicated right side and the rewritten right_key /
-/// residual. The output schema of the new right is
-/// `[right_key_col, ...other residual-referenced right cols]` —
-/// right_key_col always first so the rewritten right_key is
-/// `Column { index: 0 }`.
+fn reads_join(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::Join { .. })
+        || crate::plan_children(plan).into_iter().any(reads_join)
+}
+
+fn distinct_on(plan: &LogicalPlan, columns: &HashSet<usize>) -> bool {
+    match plan {
+        LogicalPlan::Aggregate { group_by, .. } => {
+            (0..group_by.len()).all(|i| columns.contains(&i))
+        }
+        LogicalPlan::Distinct { input } => (0..input.schema().len()).all(|i| columns.contains(&i)),
+        LogicalPlan::Filter { input, .. } => distinct_on(input, columns),
+        LogicalPlan::Projection { input, exprs, .. } => {
+            let source_columns = columns
+                .iter()
+                .filter_map(|i| match exprs.get(*i) {
+                    Some(PlanExpr::Column { index, .. }) => Some(*index),
+                    _ => None,
+                })
+                .collect();
+            distinct_on(input, &source_columns)
+        }
+        _ => false,
+    }
+}
+
 fn dedup_build_side(
     right: LogicalPlan,
-    _left_key: &PlanExpr,
     right_key: PlanExpr,
-    residual: PlanExpr,
+    residual: Option<PlanExpr>,
     left_width: usize,
-) -> (LogicalPlan, PlanExpr, PlanExpr) {
+) -> (LogicalPlan, PlanExpr, Option<PlanExpr>) {
+    if !reads_join(&right) {
+        return (right, right_key, residual);
+    }
     let right_schema = right.schema();
     let right_width = right_schema.len();
 
-    // Indices in `right` that the right_key references.
+    // Indices in `right` that the right_key and the residual reference.
     let mut needed_right: Vec<usize> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
     let mut push = |idx: usize| {
@@ -268,31 +282,28 @@ fn dedup_build_side(
             needed_right.push(idx);
         }
     };
-    collect_indices(&right_key, &mut |idx| push(idx));
+    collect_indices(&right_key, &mut push);
 
     // Indices the residual references (in the joined layout). Keep
     // only the right-side portion; left-side indices are unchanged.
-    collect_indices(&residual, &mut |idx| {
-        if idx >= left_width {
-            let r = idx - left_width;
-            if r < right_width {
-                push(r);
+    if let Some(expr) = &residual {
+        collect_indices(expr, &mut |idx| {
+            if idx >= left_width {
+                let r = idx - left_width;
+                if r < right_width {
+                    push(r);
+                }
             }
-        }
-    });
-
-    needed_right.sort();
-    // If the right_key is a multi-column expression that hits the
-    // same column twice, dedup. Already covered by `seen`.
-
-    // If we'd keep ALL columns there's nothing to gain — bail out
-    // (avoids inserting a no-op aggregate).
-    if needed_right.len() == right_width {
+        });
+    }
+    needed_right.sort_unstable();
+    // An empty GROUP BY would produce one row even for an empty build.
+    if needed_right.is_empty() || distinct_on(&right, &seen) {
         return (right, right_key, residual);
     }
 
-    // Build the project list — one Column per needed_right index,
-    // in needed_right order.
+    // Group-by expressions: one Column per needed_right index, in
+    // needed_right order.
     let mut proj_exprs: Vec<PlanExpr> = Vec::with_capacity(needed_right.len());
     let mut proj_schema: Vec<ColumnInfo> = Vec::with_capacity(needed_right.len());
     let mut old_to_new: HashMap<usize, usize> = HashMap::new();
@@ -306,27 +317,9 @@ fn dedup_build_side(
         old_to_new.insert(old_idx, new_pos);
     }
 
-    // Wrap right in a Projection so the dedup aggregate has only the
-    // needed columns. Then GROUP BY all of them (empty agg list ⇒
-    // DISTINCT semantics).
-    let projected = LogicalPlan::Projection {
-        input: Box::new(right),
-        exprs: proj_exprs,
-        schema: proj_schema.clone(),
-    };
-
-    // GROUP BY references the projected layout (post-Projection
-    // indices are 0..n in needed_right order).
-    let group_by: Vec<PlanExpr> = (0..needed_right.len())
-        .map(|i| PlanExpr::Column {
-            index: i,
-            name: proj_schema[i].name.clone(),
-            span: None,
-        })
-        .collect();
     let aggregated = LogicalPlan::Aggregate {
-        input: Box::new(projected),
-        group_by: group_by.clone(),
+        input: Box::new(right),
+        group_by: proj_exprs,
         aggr_exprs: Vec::new(),
         schema: proj_schema,
     };
@@ -338,7 +331,7 @@ fn dedup_build_side(
     // Rewrite residual: split into left part (indices < left_width,
     // unchanged) and right part (indices >= left_width, remapped to
     // left_width + new_pos).
-    let new_residual = remap_residual(residual, left_width, &old_to_new);
+    let new_residual = residual.map(|expr| remap_residual(expr, left_width, &old_to_new));
 
     (aggregated, new_right_key, new_residual)
 }
@@ -549,5 +542,123 @@ fn walk_remap(expr: PlanExpr, f: &dyn Fn(usize) -> Option<usize>) -> PlanExpr {
             span,
         },
         PlanExpr::ScalarSubquery { .. } => expr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::JoinCondition;
+    use arneb_common::types::{DataType, TableReference};
+    use arneb_sql_parser::ast::{BinaryOp, JoinType};
+
+    fn scan(name: &str, columns: &[&str]) -> LogicalPlan {
+        LogicalPlan::TableScan {
+            table: TableReference::table(name),
+            schema: columns
+                .iter()
+                .map(|c| ColumnInfo {
+                    name: c.to_string(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                })
+                .collect(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        }
+    }
+
+    fn col(index: usize, name: &str) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: name.to_string(),
+            span: None,
+        }
+    }
+
+    /// `ws1.o1 IN (SELECT ws2.o2 FROM ws2 JOIN ws3 ON ws2.o2 = ws3.o3)`: a
+    /// semi join whose build reads a join, as in TPC-DS q95.
+    fn semi_join_over_a_joined_build() -> LogicalPlan {
+        let build = LogicalPlan::Join {
+            left: Box::new(scan("ws2", &["o2", "w2"])),
+            right: Box::new(scan("ws3", &["o3", "w3"])),
+            join_type: JoinType::Inner,
+            condition: JoinCondition::On(PlanExpr::BinaryOp {
+                left: Box::new(col(0, "o2")),
+                op: BinaryOp::Eq,
+                right: Box::new(col(2, "o3")),
+                span: None,
+            }),
+            dynamic_filter_ids: Vec::new(),
+        };
+        LogicalPlan::SemiJoin {
+            left: Box::new(scan("ws1", &["o1"])),
+            right: Box::new(build),
+            left_key: col(0, "o1"),
+            right_key: col(0, "o2"),
+            residual: None,
+            dynamic_filter_ids: Vec::new(),
+            probe_side_filter_ids: Vec::new(),
+        }
+    }
+
+    /// Semi joins in `plan` whose build starts with the reducing aggregate.
+    fn reduced_builds(plan: &LogicalPlan) -> usize {
+        let here = match plan {
+            LogicalPlan::SemiJoin { right, .. } => matches!(
+                right.as_ref(),
+                LogicalPlan::Aggregate { aggr_exprs, .. } if aggr_exprs.is_empty()
+            ) as usize,
+            _ => 0,
+        };
+        here + crate::plan_children(plan)
+            .into_iter()
+            .map(reduced_builds)
+            .sum::<usize>()
+    }
+
+    /// A q95-shaped body is reduced wherever it sits: under `INSERT INTO ...
+    /// SELECT`, a CTAS, a view definition, or the unique-id column a
+    /// decorrelated subquery adds.
+    #[test]
+    fn a_joined_build_is_reduced_under_statements_and_unique_ids() {
+        let table = || TableReference::table("t");
+        let cases = [
+            ("bare", semi_join_over_a_joined_build()),
+            (
+                "INSERT INTO ... SELECT",
+                LogicalPlan::InsertInto {
+                    table: table(),
+                    source: Box::new(semi_join_over_a_joined_build()),
+                },
+            ),
+            (
+                "CREATE TABLE ... AS SELECT",
+                LogicalPlan::CreateTableAsSelect {
+                    name: table(),
+                    source: Box::new(semi_join_over_a_joined_build()),
+                },
+            ),
+            (
+                "CREATE VIEW",
+                LogicalPlan::CreateView {
+                    name: table(),
+                    sql: String::new(),
+                    plan: Box::new(semi_join_over_a_joined_build()),
+                },
+            ),
+            (
+                "AssignUniqueId",
+                LogicalPlan::AssignUniqueId {
+                    input: Box::new(semi_join_over_a_joined_build()),
+                    id_column: "uid".to_string(),
+                },
+            ),
+        ];
+        for (label, plan) in cases {
+            let out = rewrite(plan);
+            assert_eq!(reduced_builds(&out), 1, "{label}: {out:?}");
+        }
     }
 }

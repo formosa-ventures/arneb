@@ -216,39 +216,144 @@ fn file_uri(uri: &StorageUri, location: &ObjectPath) -> String {
 }
 
 /// Whether `path` matches the glob `pattern`: `*` matches within one path
-/// segment, `?` one character in a segment, `[abc]` one of a set, and a
-/// `**` segment any number of segments.
+/// segment, `?` one character in a segment, `[abc]` / `[a-z]` one character
+/// of a set (`[!abc]` or `[^abc]` one character outside it), and a `**`
+/// segment any number of segments.
+///
+/// Both levels match by dynamic programming, so the time is the product of
+/// the pattern and path lengths however many wildcards the pattern has.
 fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern: Vec<&str> = pattern.split('/').collect();
-    let path: Vec<&str> = path.split('/').collect();
-    segments_match(&pattern, &path)
-}
-
-fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
-        Some((segment, rest)) => path.split_first().is_some_and(|(first, path_rest)| {
-            segment_matches(segment.as_bytes(), first.as_bytes()) && segments_match(rest, path_rest)
-        }),
-    }
-}
-
-fn segment_matches(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|skip| segment_matches(rest, &name[skip..])),
-        Some((b'?', rest)) => !name.is_empty() && segment_matches(rest, &name[1..]),
-        Some((b'[', rest)) => {
-            let Some(close) = rest.iter().position(|&b| b == b']') else {
-                return name.first() == Some(&b'[') && segment_matches(rest, &name[1..]);
-            };
-            let (set, after) = (&rest[..close], &rest[close + 1..]);
-            name.split_first()
-                .is_some_and(|(c, name_rest)| set.contains(c) && segment_matches(after, name_rest))
+    let pattern: Vec<GlobSegment> = pattern.split('/').map(GlobSegment::parse).collect();
+    let path: Vec<Vec<char>> = path.split('/').map(|s| s.chars().collect()).collect();
+    // matched[j]: pattern[..i] matches path[..j].
+    let mut matched = vec![false; path.len() + 1];
+    matched[0] = true;
+    for segment in &pattern {
+        let mut next = vec![false; path.len() + 1];
+        match segment {
+            GlobSegment::AnyDepth => {
+                let mut reachable = false;
+                for j in 0..=path.len() {
+                    reachable |= matched[j];
+                    next[j] = reachable;
+                }
+            }
+            GlobSegment::Name(tokens) => {
+                for j in 1..=path.len() {
+                    next[j] = matched[j - 1] && tokens_match(tokens, &path[j - 1]);
+                }
+            }
         }
-        Some((c, rest)) => name.first() == Some(c) && segment_matches(rest, &name[1..]),
+        matched = next;
     }
+    matched[path.len()]
+}
+
+enum GlobSegment {
+    /// `**`: any number of segments, including none.
+    AnyDepth,
+    Name(Vec<GlobToken>),
+}
+
+enum GlobToken {
+    Char(char),
+    /// `?`
+    AnyChar,
+    /// `*`
+    AnyRun,
+    /// `[...]`: inclusive character ranges (a single character is `(c, c)`).
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+impl GlobSegment {
+    fn parse(segment: &str) -> Self {
+        if segment == "**" {
+            return Self::AnyDepth;
+        }
+        let chars: Vec<char> = segment.chars().collect();
+        let mut tokens = Vec::with_capacity(chars.len());
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '*' => tokens.push(GlobToken::AnyRun),
+                '?' => tokens.push(GlobToken::AnyChar),
+                '[' => match parse_class(&chars[i + 1..]) {
+                    Some((token, used)) => {
+                        tokens.push(token);
+                        i += used;
+                    }
+                    // No closing bracket: a literal `[`.
+                    None => tokens.push(GlobToken::Char('[')),
+                },
+                c => tokens.push(GlobToken::Char(c)),
+            }
+            i += 1;
+        }
+        Self::Name(tokens)
+    }
+}
+
+/// Parse the class after a `[`. Returns the token and how many characters it
+/// used, including the closing `]`. A `]` right after `[` or `[!` is a member,
+/// and so is a `-` at either end.
+fn parse_class(chars: &[char]) -> Option<(GlobToken, usize)> {
+    let mut i = 0;
+    let negated = matches!(chars.first(), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let first = i;
+    let mut ranges = Vec::new();
+    loop {
+        let c = *chars.get(i)?;
+        if c == ']' && i > first {
+            return Some((GlobToken::Class { negated, ranges }, i + 1));
+        }
+        match (chars.get(i + 1), chars.get(i + 2)) {
+            (Some('-'), Some(&end)) if end != ']' => {
+                ranges.push((c, end));
+                i += 3;
+            }
+            _ => {
+                ranges.push((c, c));
+                i += 1;
+            }
+        }
+    }
+}
+
+fn tokens_match(tokens: &[GlobToken], name: &[char]) -> bool {
+    // matched[j]: tokens[..i] match name[..j].
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    for token in tokens {
+        let mut next = vec![false; name.len() + 1];
+        if let GlobToken::AnyRun = token {
+            let mut reachable = false;
+            for j in 0..=name.len() {
+                reachable |= matched[j];
+                next[j] = reachable;
+            }
+        } else {
+            for j in 1..=name.len() {
+                let c = name[j - 1];
+                next[j] = matched[j - 1]
+                    && match token {
+                        GlobToken::Char(p) => *p == c,
+                        GlobToken::AnyChar => true,
+                        GlobToken::Class { negated, ranges } => {
+                            ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c)) != *negated
+                        }
+                        GlobToken::AnyRun => unreachable!("handled above"),
+                    };
+            }
+        }
+        matched = next;
+    }
+    matched[name.len()]
 }
 
 fn files_error(e: ConnectorError) -> CatalogError {
@@ -526,6 +631,42 @@ mod tests {
         assert!(!glob_matches("data/part-?.parquet", "data/part-10.parquet"));
         assert!(glob_matches("data/[ab].parquet", "data/b.parquet"));
         assert!(!glob_matches("data/[ab].parquet", "data/c.parquet"));
+        assert!(glob_matches(
+            "data/part-[0-9].parquet",
+            "data/part-5.parquet"
+        ));
+        assert!(!glob_matches(
+            "data/part-[0-9].parquet",
+            "data/part--.parquet"
+        ));
+        assert!(!glob_matches(
+            "data/part-[0-9].parquet",
+            "data/part-a.parquet"
+        ));
+        assert!(glob_matches(
+            "data/part-[!0-9].parquet",
+            "data/part-a.parquet"
+        ));
+        assert!(!glob_matches(
+            "data/part-[^0-9].parquet",
+            "data/part-5.parquet"
+        ));
+        assert!(glob_matches("data/[a-].parquet", "data/-.parquet"));
+        assert!(glob_matches("data/[]].parquet", "data/].parquet"));
+        assert!(glob_matches("data/[x.parquet", "data/[x.parquet"));
+        assert!(glob_matches("data/caf?.parquet", "data/café.parquet"));
+        assert!(glob_matches("**", "a/b/c"));
+        assert!(glob_matches("a/**/**/c", "a/c"));
+    }
+
+    #[test]
+    fn many_stars_against_a_long_name_return_quickly() {
+        let pattern = format!("{}b", "*a".repeat(30));
+        let name = "a".repeat(200);
+        assert!(!glob_matches(&pattern, &name));
+        let deep = format!("{}x", "**/".repeat(30));
+        let path = vec!["d"; 200].join("/");
+        assert!(!glob_matches(&deep, &path));
     }
 
     #[test]

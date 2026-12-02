@@ -808,26 +808,39 @@ impl AgentApiConfig {
 /// `read_parquet('data/*.parquet')` or `FROM 'data/*.parquet'`, through the
 /// same storage settings as `[[tables]]` (local paths, S3, GCS, Azure).
 ///
-/// Off by default: when on, every user who may run queries can read any
-/// file the server process can, so turn it on only where that is intended.
+/// Off by default: a user who may read files can read any file the server
+/// process can, including the files behind tables that access rules hide
+/// from them. `users` limits who may; without it, every user may when no
+/// access rules are configured and nobody may when they are.
 ///
 /// ```toml
 /// [files]
-/// enabled = false   # ARNEB_FILES_ENABLED
+/// enabled = false          # ARNEB_FILES_ENABLED
+/// users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FilesConfig {
     /// Let queries read files directly (coordinator and standalone).
     pub enabled: bool,
+    /// The users who may read files. `None`: every user when no access
+    /// rules are configured, nobody when they are.
+    pub users: Option<Vec<String>>,
 }
 
 impl FilesConfig {
-    /// Apply `ARNEB_FILES_ENABLED` (looked up through `env`) over the file
-    /// value (env > file > default).
+    /// Apply `ARNEB_FILES_ENABLED` and `ARNEB_FILES_USERS` (looked up
+    /// through `env`) over the file values (env > file > default).
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
         if let Some(v) = env("ARNEB_FILES_ENABLED") {
             self.enabled = parse_env_bool("ARNEB_FILES_ENABLED", &v)?;
+        }
+        if let Some(v) = env("ARNEB_FILES_USERS").filter(|v| !v.trim().is_empty()) {
+            let users = non_blank(v.split(','));
+            if users.is_empty() {
+                bail!("ARNEB_FILES_USERS '{v}' lists no users; unset it for the default");
+            }
+            self.users = Some(users);
         }
         Ok(())
     }
@@ -2611,6 +2624,23 @@ mod tests {
         assert!(files.enabled);
         assert!(FilesConfig::default()
             .apply_env(|_| Some("maybe".to_string()))
+            .is_err());
+
+        assert_eq!(parsed("").users, None);
+        assert_eq!(
+            parsed("[files]\nusers = [\"etl\"]").users,
+            Some(vec!["etl".to_string()])
+        );
+        let mut files = FilesConfig::default();
+        files
+            .apply_env(|k| (k == "ARNEB_FILES_USERS").then(|| "etl, ana ,".to_string()))
+            .unwrap();
+        assert_eq!(
+            files.users,
+            Some(vec!["etl".to_string(), "ana".to_string()])
+        );
+        assert!(FilesConfig::default()
+            .apply_env(|k| (k == "ARNEB_FILES_USERS").then(|| " , ".to_string()))
             .is_err());
     }
 

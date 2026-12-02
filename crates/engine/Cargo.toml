@@ -1,0 +1,27 @@
+[package]
+name = "arneb-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The query pipeline shared by every entry point. No wire-protocol
+# dependencies (pgwire, axum, rmcp): those stay in arneb-protocol and the
+# server binary.
+[dependencies]
+arneb-common = { path = "../common" }
+arneb-sql-parser = { path = "../sql-parser" }
+arneb-catalog = { path = "../catalog" }
+arneb-planner = { path = "../planner" }
+arneb-execution = { path = "../execution" }
+arneb-connectors = { path = "../connectors" }
+
+arrow = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+async-trait = { workspace = true }
+async-recursion = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

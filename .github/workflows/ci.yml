@@ -56,6 +56,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -- -D warnings
 
+  embedded:
+    name: Embedded crate (arneb)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The embedding crate links no server, wire-protocol or remote-connector
+      # crates (pgwire, axum, rmcp, Flight, HMS, PostgreSQL driver).
+      - run: scripts/check-embedded-deps.sh
+      - run: cargo clippy -p arneb --all-features --all-targets -- -D warnings
+      - run: cargo clippy -p arneb-execution --no-default-features -- -D warnings
+      - run: cargo test -p arneb --all-features
+      - run: cargo doc -p arneb --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

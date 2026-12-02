@@ -181,6 +181,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb"
+version = "0.2.4"
+dependencies = [
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-engine",
+ "arneb-execution",
+ "arrow",
+ "arrow-csv",
+ "async-trait",
+ "futures",
+ "object_store",
+ "parquet",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arneb-catalog"
 version = "0.2.4"
 dependencies = [

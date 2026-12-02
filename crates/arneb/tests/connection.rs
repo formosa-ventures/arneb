@@ -1,0 +1,302 @@
+//! The embedding API end to end: registering each kind of table, querying
+//! across them, prepared statements, cancellation and the blocking API.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use arneb::{params, Connection, Error, RecordBatch, Value};
+use arrow::array::{Array, Float64Array, Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+
+fn numbers(name: &str, values: Vec<i64>) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(values))],
+    )
+    .unwrap()
+}
+
+fn people() -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec!["Ann", "O'Neil", "Cy"])),
+        ],
+    )
+    .unwrap()
+}
+
+fn write_parquet(path: &std::path::Path, batch: &RecordBatch) {
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// Every value of the first column as text, row by row.
+fn first_column(result: &arneb::QueryResult) -> Vec<String> {
+    result
+        .batches()
+        .iter()
+        .flat_map(|b| {
+            let column = b.column(0);
+            (0..column.len())
+                .map(|i| arrow::util::display::array_value_to_string(column, i).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn batches_parquet_and_csv_tables_are_queried_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let orders = dir.path().join("orders.parquet");
+    write_parquet(
+        &orders,
+        &RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("person", DataType::Int64, false),
+                Field::new("amount", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .unwrap(),
+    );
+    let cities = dir.path().join("cities.csv");
+    std::fs::write(
+        &cities,
+        "person,city,score\n1,Taipei,1.5\n2,Tainan,\n3,Taipei,2\n",
+    )
+    .unwrap();
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+    conn.register_parquet("orders", orders.to_str().unwrap())
+        .await
+        .unwrap();
+    conn.register_csv("cities", cities.to_str().unwrap())
+        .await
+        .unwrap();
+
+    let result = conn
+        .sql(
+            "SELECT c.city, count(DISTINCT p.name), sum(o.amount), sum(c.score) \
+             FROM people p JOIN orders o ON o.person = p.id JOIN cities c ON c.person = p.id \
+             GROUP BY c.city ORDER BY c.city",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["Tainan", "Taipei"]);
+    let batch = &result.batches()[0];
+    let sums = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!((sums.value(0), sums.value(1)), (30, 70));
+    // The CSV column is inferred as DOUBLE, and an empty field is NULL.
+    let scores = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert!(scores.is_null(0));
+    assert_eq!(scores.value(1), 5.0);
+    assert_eq!(result.num_rows(), 2);
+    assert_eq!(result.schema().fields().len(), 4);
+}
+
+#[tokio::test]
+async fn an_empty_result_still_has_its_columns() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+    let result = conn
+        .sql("SELECT id, name FROM people WHERE id > 100")
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 0);
+    let schema = result.schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["id", "name"]);
+}
+
+/// Parameters become typed literals: a string with quotes stays one value,
+/// and numbers, NULL and dates bind as their types.
+#[tokio::test]
+async fn prepared_statements_bind_typed_values() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+
+    let by_name = conn.prepare("SELECT id FROM people WHERE name = $1");
+    let result = by_name.query(params!["O'Neil"]).await.unwrap();
+    assert_eq!(first_column(&result), ["2"]);
+    let result = by_name.query(params!["x' OR '1'='1"]).await.unwrap();
+    assert_eq!(result.num_rows(), 0);
+
+    let range = conn.prepare("SELECT count(*) FROM people WHERE id - $1 >= $2");
+    let result = range.query(params![-1, 3]).await.unwrap();
+    assert_eq!(first_column(&result), ["2"]);
+
+    let typed = conn.prepare("SELECT $1 IS NULL, $2 + 0.5, $3 + INTERVAL '1' DAY");
+    let result = typed
+        .query(&[
+            Value::Null,
+            Value::from(1.0),
+            Value::Date("2026-12-31".into()),
+        ])
+        .await
+        .unwrap();
+    let row: Vec<String> = (0..3)
+        .map(|i| {
+            arrow::util::display::array_value_to_string(result.batches()[0].column(i), 0).unwrap()
+        })
+        .collect();
+    assert_eq!(row, ["true", "1.5", "2027-01-01"]);
+
+    let special = conn.prepare("SELECT is_nan($1), $2 > 1e308");
+    let result = special
+        .query(params![f64::NAN, f64::INFINITY])
+        .await
+        .unwrap();
+    let row: Vec<String> = (0..2)
+        .map(|i| {
+            arrow::util::display::array_value_to_string(result.batches()[0].column(i), 0).unwrap()
+        })
+        .collect();
+    assert_eq!(row, ["true", "true"]);
+}
+
+#[tokio::test]
+async fn errors_carry_the_engine_message() {
+    let conn = Connection::open_in_memory().unwrap();
+    let err = conn.sql("SELECT * FROM missing").await.unwrap_err();
+    assert!(matches!(err, Error::Query(_)), "{err:?}");
+    assert!(err.to_string().contains("missing"), "{err}");
+
+    let err = conn.register_batches("t", vec![]).await.unwrap_err();
+    assert!(err.to_string().contains("no batches"), "{err}");
+    let err = conn
+        .register_parquet("t", "/no/such/file.parquet")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("file.parquet"), "{err}");
+}
+
+/// In-memory tables and files share one namespace, so a name can't be both.
+#[tokio::test]
+async fn a_name_is_one_kind_of_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("n.parquet");
+    write_parquet(&file, &numbers("n", vec![1, 2]));
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("t", vec![numbers("n", vec![1])])
+        .await
+        .unwrap();
+    let err = conn
+        .register_parquet("t", file.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already registered"), "{err}");
+
+    conn.register_parquet("f", file.to_str().unwrap())
+        .await
+        .unwrap();
+    let err = conn
+        .register_batches("f", vec![numbers("n", vec![1])])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already registered"), "{err}");
+
+    // Re-registering the same kind replaces the table.
+    conn.register_batches("t", vec![numbers("n", vec![5, 6, 7])])
+        .await
+        .unwrap();
+    let result = conn.sql("SELECT count(*) FROM t").await.unwrap();
+    assert_eq!(first_column(&result), ["3"]);
+}
+
+/// `cancel` stops a running statement from another task and returns at
+/// once; the connection keeps working afterwards, and clones share its
+/// tables. The runtime is shut down in the background at the end, since an
+/// aborted statement stops only at its next await point.
+#[test]
+fn cancel_stops_a_running_statement() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.register_batches("n", vec![numbers("x", (0..4000).collect())])
+            .await
+            .unwrap();
+        let clone = conn.clone();
+        let running = tokio::spawn(async move {
+            clone
+                .sql("SELECT count(*) FROM n a, n b, n c WHERE a.x + b.x + c.x = -1")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("cancel returns promptly")
+            .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+
+        let result = conn.sql("SELECT count(*) FROM n").await.unwrap();
+        assert_eq!(first_column(&result), ["4000"]);
+    });
+    runtime.shutdown_background();
+}
+
+#[tokio::test]
+async fn into_stream_yields_the_batches() {
+    use futures::StreamExt;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+    let mut stream = conn
+        .sql("SELECT name FROM people ORDER BY id")
+        .await
+        .unwrap()
+        .into_stream();
+    let mut rows = 0;
+    while let Some(batch) = stream.next().await {
+        rows += batch.unwrap().num_rows();
+    }
+    assert_eq!(rows, 3);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn the_blocking_api_runs_without_a_runtime() {
+    let conn = arneb::blocking::Connection::open_in_memory().unwrap();
+    conn.register_batches("people", vec![people()]).unwrap();
+    let result = conn.sql("SELECT count(*) FROM people").unwrap();
+    assert_eq!(first_column(&result), ["3"]);
+    let statement = conn.prepare("SELECT name FROM people WHERE id = $1");
+    assert_eq!(first_column(&statement.query(params![3]).unwrap()), ["Cy"]);
+    // The async connection underneath shares the tables.
+    assert!(format!("{:?}", conn.as_async()).contains("Connection"));
+}

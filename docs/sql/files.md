@@ -76,8 +76,30 @@ of them, with their types inferred from the values. Every file is read by
 key, so the key order may differ between files, a missing key is `NULL`, and
 a key the sample did not see is not read. Like CSV, each file is one stream.
 
-Combining Parquet or CSV files with different columns (`union_by_name`) is
-planned (#368).
+### Files with different columns
+
+By default, every Parquet file a glob matches must have the same columns,
+and every CSV file the same header. `union_by_name => true` reads files
+whose columns differ, matching them by name:
+
+```sql
+SELECT id, name, score
+FROM read_parquet('events/*.parquet', union_by_name => true);
+```
+
+- The columns are the first file's, then each column a later file adds, in
+  the order it first appears.
+- A column a file lacks reads as `NULL` for that file's rows.
+- A column with different numeric types in two files takes the wider type:
+  integers widen to the widest integer, and integers with floats become
+  `DOUBLE`. Any other type difference is an error naming both files.
+- For CSV, it needs `header => true`, and the types of every file are
+  inferred (from each file's first 8 MiB), so planning reads the start of
+  every file.
+- Filters are pushed into a Parquet file only for columns whose type in that
+  file is the table's type.
+
+JSON files are always read by key, so `read_json` needs no option.
 
 ### CSV options
 
@@ -88,6 +110,7 @@ planned (#368).
 | `quote` | `"` | The quote character |
 | `escape` | none | The escape character inside quotes; without one, a quote is escaped by doubling it |
 | `sample_size` | `20480` | Rows of the first file the column types are inferred from |
+| `union_by_name` | `false` | Match files' columns by header name ([Files with different columns](#files-with-different-columns)) |
 
 ```sql
 SELECT column_1, column_2

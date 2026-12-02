@@ -401,3 +401,109 @@ async fn read_json_reads_objects_by_key() {
         .to_string();
     assert!(message.contains("bad.ndjson"), "{message}");
 }
+
+/// Writes one batch of `columns` to a Parquet file.
+fn write_columns(path: &Path, columns: Vec<(&str, arrow::array::ArrayRef)>) {
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// `union_by_name => true` reads files whose columns differ: by name, with
+/// a column a file lacks as NULL and integer types widened.
+#[tokio::test]
+async fn union_by_name_reads_files_with_different_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    write_columns(
+        &dir.path().join("a.parquet"),
+        vec![
+            (
+                "id",
+                Arc::new(arrow::array::Int32Array::from(vec![1, 2])) as _,
+            ),
+            ("name", Arc::new(StringArray::from(vec!["a", "b"])) as _),
+        ],
+    );
+    write_columns(
+        &dir.path().join("b.parquet"),
+        vec![
+            (
+                "score",
+                Arc::new(arrow::array::Float64Array::from(vec![0.5])) as _,
+            ),
+            ("id", Arc::new(Int64Array::from(vec![3_000_000_000])) as _),
+        ],
+    );
+    std::fs::write(dir.path().join("a.csv"), "x,y\n1,10\n").unwrap();
+    std::fs::write(dir.path().join("b.csv"), "y,z,x\n20,zz,2\n").unwrap();
+    let client = client(true).await;
+    let parquet = format!("{}/*.parquet", dir.path().display());
+    let csv = format!("{}/*.csv", dir.path().display());
+
+    // Without the option, different columns are an error that names it.
+    let err = client
+        .simple_query(&format!("SELECT count(*) FROM read_parquet('{parquet}')"))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("union_by_name"), "{message}");
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT id, name, score FROM read_parquet('{parquet}', union_by_name => true) \
+             ORDER BY id"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&got),
+        [
+            ["1", "a", "NULL"],
+            ["2", "b", "NULL"],
+            ["3000000000", "NULL", "0.5"]
+        ]
+    );
+    // A filter and count(*) (no columns read) over the union.
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), count(name) FROM read_parquet('{parquet}', union_by_name => true) \
+             WHERE id > 1"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["2", "1"]]);
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT x, y, z FROM read_csv('{csv}', union_by_name => true) ORDER BY x"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["1", "10", "NULL"], ["2", "20", "zz"]]);
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM read_csv('{csv}', union_by_name => true)"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["2"]]);
+
+    let err = client
+        .simple_query(&format!(
+            "SELECT * FROM read_csv('{csv}', header => false, union_by_name => true)"
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("needs header => true"), "{message}");
+}

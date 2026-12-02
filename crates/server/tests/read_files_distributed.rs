@@ -252,6 +252,17 @@ async fn workers_read_the_files_the_coordinator_planned() {
     )
     .await;
 
+    // Read by name on the workers: the same rows.
+    let union_rows = run(
+        &client,
+        &cluster,
+        format!(
+            "SELECT g, count(*), sum(k) FROM read_parquet('{data}/part-*.parquet', \
+             union_by_name => true) WHERE k >= 500 GROUP BY g ORDER BY g"
+        ),
+    )
+    .await;
+
     // k = 500..3999, grouped by k % 5.
     let expected: Vec<Vec<String>> = (0..5i64)
         .map(|g| {
@@ -266,6 +277,7 @@ async fn workers_read_the_files_the_coordinator_planned() {
     assert_eq!(rows, expected, "{}", cluster.logs());
     assert_eq!(csv_rows, expected, "{}", cluster.logs());
     assert_eq!(json_rows, expected, "{}", cluster.logs());
+    assert_eq!(union_rows, expected, "{}", cluster.logs());
 
     // The query ran across the workers, not on the coordinator alone.
     let distributed = cluster

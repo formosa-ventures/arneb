@@ -61,7 +61,11 @@ name (`read_parquet`) or the file name up to its first `.` (`events` for
 Every Parquet file a glob matches must have the same column names and types.
 CSV column names and types are inferred from the first file, and the other
 files are read with them; a value that does not fit its column fails the
-query. Combining files with different columns (`union_by_name`) and
+query. Columns are matched by position, so with `header => true` every file's
+header must name the same columns in the same order; a file that differs is
+an error naming both files. Each CSV file is read as one stream, so a large
+file takes little memory but is decoded on one core; split large CSV data
+into several files to read it in parallel. Combining files with different columns (`union_by_name`) and
 `read_json` (newline-delimited JSON) are planned (#368).
 
 ### CSV options

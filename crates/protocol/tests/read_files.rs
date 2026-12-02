@@ -269,3 +269,61 @@ async fn read_csv_infers_types_and_honors_its_options() {
         .unwrap();
     assert_eq!(rows(&got), [["b"]]);
 }
+
+/// Files are decoded by position, so CSV files whose headers name the
+/// columns in another order are rejected at planning, naming both files.
+#[tokio::test]
+async fn csv_files_must_share_one_header() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.csv"), "x,y\n1,10\n").unwrap();
+    std::fs::write(dir.path().join("b.csv"), "y,x\n20,2\n").unwrap();
+    let client = client(true).await;
+
+    let err = client
+        .simple_query(&format!(
+            "SELECT sum(x), sum(y) FROM read_csv('{}/*.csv')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("do not share one header"), "{message}");
+    assert!(message.contains("a.csv has (x, y)"), "{message}");
+    assert!(message.contains("b.csv has (y, x)"), "{message}");
+
+    // Without headers there are no names to compare: columns are numbered.
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM read_csv('{}/*.csv', header => false)",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["4"]]);
+}
+
+/// A CSV file is decoded as its bytes stream in, so rows that straddle the
+/// store's read chunks still come back whole.
+#[tokio::test]
+async fn a_csv_file_larger_than_one_read_chunk_reads_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = String::from("id,label\n");
+    for i in 0..60_000 {
+        text.push_str(&format!("{i},\"row {i}, quoted\"\n"));
+    }
+    std::fs::write(dir.path().join("big.csv"), &text).unwrap();
+    let client = client(true).await;
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(id), count(DISTINCT label) FROM '{}/big.csv'",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["60000", "1799970000", "60000"]]);
+}

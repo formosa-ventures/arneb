@@ -20,7 +20,7 @@ use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_execution::{DataSource, ScanContext};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use futures::{FutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 
@@ -846,6 +846,33 @@ async fn csv_table(
             first.uri
         )));
     }
+    // Every file is decoded by position against the first file's columns,
+    // so with headers, every file must name the same columns in the same
+    // order.
+    if options.header && files.len() > 1 {
+        let names: Vec<String> = inferred.fields().iter().map(|f| f.name().clone()).collect();
+        let mut headers: Vec<Vec<String>> = Vec::with_capacity(files.len() - 1);
+        for chunk in files[1..].chunks(FOOTER_CONCURRENCY) {
+            let reads: Vec<BoxFuture<'static, Result<Vec<String>, CatalogError>>> = chunk
+                .iter()
+                .map(|file| {
+                    let opened = open(storage, &file.uri).map_err(files_error);
+                    let (file, options) = (file.clone(), options.clone());
+                    async move { csv_header(opened?, &file, &options).await }.boxed()
+                })
+                .collect();
+            headers.extend(futures::future::try_join_all(reads).await?);
+        }
+        if let Some((i, other)) = headers.iter().enumerate().find(|(_, h)| **h != names) {
+            return Err(CatalogError::Files(format!(
+                "the CSV files do not share one header: {} has ({}), {} has ({})",
+                first.uri,
+                names.join(", "),
+                files[i + 1].uri,
+                other.join(", ")
+            )));
+        }
+    }
     Ok(FilesTable {
         schema,
         format: FilesFormat::Csv(options.clone()),
@@ -853,6 +880,43 @@ async fn csv_table(
         size_bytes: files.iter().map(|f| f.size).sum(),
         paths: files.into_iter().map(|f| f.uri).collect(),
     })
+}
+
+/// The longest header line [`csv_header`] reads.
+const CSV_HEADER_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The column names in `file`'s header line, read with a small range read.
+async fn csv_header(
+    (store, location): (Arc<dyn ObjectStore>, ObjectPath),
+    file: &FoundFile,
+    options: &CsvOptions,
+) -> Result<Vec<String>, CatalogError> {
+    let read =
+        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.uri));
+    let mut want = 64 * 1024;
+    loop {
+        let end = want.min(file.size);
+        let head = store.get_range(&location, 0..end).await.map_err(read)?;
+        let line = match head.iter().position(|&b| b == b'\n') {
+            Some(i) => head.slice(..=i),
+            None if end == file.size => head,
+            None if want >= CSV_HEADER_MAX_BYTES => {
+                return Err(CatalogError::Files(format!(
+                    "the header line of '{}' is longer than {CSV_HEADER_MAX_BYTES} bytes",
+                    file.uri
+                )))
+            }
+            None => {
+                want *= 4;
+                continue;
+            }
+        };
+        let (header, _) = options
+            .format()
+            .infer_schema(std::io::Cursor::new(line), Some(0))
+            .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.uri)))?;
+        return Ok(header.fields().iter().map(|f| f.name().clone()).collect());
+    }
 }
 
 /// Reads CSV files with one schema, one file per partition.
@@ -900,20 +964,13 @@ impl DataSource for CsvFilesDataSource {
                 "CsvFilesDataSource: partition {partition} out of range"
             )));
         };
-        let read = |e: object_store::Error| {
-            ExecutionError::InvalidOperation(format!("failed to read CSV '{path}': {e}"))
-        };
-        let bytes = store
-            .get(path)
-            .await
-            .map_err(read)?
-            .bytes()
-            .await
-            .map_err(read)?;
         let mut builder = arrow_csv::ReaderBuilder::new(full_schema)
             .with_header(self.options.header)
             .with_delimiter(self.options.delimiter)
             .with_quote(self.options.quote)
+            // Planning checked that every header matches; this catches a
+            // file rewritten since.
+            .with_header_validation(self.options.header)
             .with_batch_size(
                 ctx.batch_size
                     .unwrap_or_else(crate::file::scan_default_batch_size),
@@ -924,43 +981,91 @@ impl DataSource for CsvFilesDataSource {
         if let Some(projection) = &ctx.projection {
             builder = builder.with_projection(projection.clone());
         }
-        let reader = builder
-            .build(std::io::Cursor::new(bytes))
-            .map_err(|e| ExecutionError::InvalidOperation(format!("CSV reader error: {e}")))?;
+        let path_name = path.to_string();
+        let bytes = store
+            .get(path)
+            .await
+            .map_err(|e| {
+                ExecutionError::InvalidOperation(format!("failed to read CSV '{path_name}': {e}"))
+            })?
+            .into_stream();
+        let state = CsvDecodeState {
+            bytes,
+            buffered: bytes::Bytes::new(),
+            eof: false,
+            decoder: builder.build_decoder(),
+        };
+        let batches = futures::stream::try_unfold(state, decode_next_batch).map_err(
+            move |e| -> arneb_common::error::ArnebError {
+                ExecutionError::InvalidOperation(format!("cannot read CSV '{path_name}': {e}"))
+                    .into()
+            },
+        );
         Ok(Box::pin(CsvBatchStream {
             schema: output_schema,
-            reader,
-            path: path.to_string(),
+            inner: batches.boxed(),
         }))
     }
 }
 
-/// Decodes a CSV file's batches one at a time as they are polled.
-struct CsvBatchStream<R> {
-    schema: arrow::datatypes::SchemaRef,
-    reader: arrow_csv::Reader<R>,
-    path: String,
+/// A CSV file being decoded as its bytes arrive.
+struct CsvDecodeState {
+    bytes: futures::stream::BoxStream<'static, object_store::Result<bytes::Bytes>>,
+    /// Bytes fetched but not yet consumed by the decoder.
+    buffered: bytes::Bytes,
+    eof: bool,
+    decoder: arrow_csv::reader::Decoder,
 }
 
-impl<R: std::io::Read + Unpin> futures::Stream for CsvBatchStream<R> {
+/// The next batch of the file, fetching only as many bytes as it needs:
+/// memory stays at one fetched chunk plus one batch, whatever the file size.
+async fn decode_next_batch(
+    mut state: CsvDecodeState,
+) -> Result<Option<(arrow::array::RecordBatch, CsvDecodeState)>, String> {
+    loop {
+        while state.buffered.is_empty() && !state.eof {
+            match state.bytes.next().await {
+                Some(chunk) => state.buffered = chunk.map_err(|e| e.to_string())?,
+                None => state.eof = true,
+            }
+        }
+        let decoded = state
+            .decoder
+            .decode(&state.buffered)
+            .map_err(|e| e.to_string())?;
+        state.buffered = state.buffered.slice(decoded..);
+        if state.decoder.capacity() == 0 || (state.eof && decoded == 0) {
+            break;
+        }
+    }
+    Ok(state
+        .decoder
+        .flush()
+        .map_err(|e| e.to_string())?
+        .map(|batch| (batch, state)))
+}
+
+/// Decodes a CSV file's batches one at a time as they are polled.
+struct CsvBatchStream {
+    schema: arrow::datatypes::SchemaRef,
+    inner: futures::stream::BoxStream<
+        'static,
+        Result<arrow::array::RecordBatch, arneb_common::error::ArnebError>,
+    >,
+}
+
+impl futures::Stream for CsvBatchStream {
     type Item = Result<arrow::array::RecordBatch, arneb_common::error::ArnebError>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let path = self.path.clone();
-        std::task::Poll::Ready(self.reader.next().map(|batch| {
-            batch.map_err(|e| {
-                ExecutionError::InvalidOperation(format!("cannot read CSV '{path}': {e}")).into()
-            })
-        }))
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
-impl<R: std::io::Read + Send + Unpin> arneb_common::stream::RecordBatchStream
-    for CsvBatchStream<R>
-{
+impl arneb_common::stream::RecordBatchStream for CsvBatchStream {
     fn schema(&self) -> arrow::datatypes::SchemaRef {
         self.schema.clone()
     }

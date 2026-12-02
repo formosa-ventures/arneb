@@ -44,6 +44,28 @@ pub struct ProtocolServer {
 }
 
 impl ProtocolServer {
+    /// A server over `engine`'s shared state: catalogs, connectors, memory
+    /// pool and per-query limit, admission, default statement timeout,
+    /// query tracker, access rules and distributed executor. Authentication
+    /// and TLS are pgwire's own and are set separately.
+    pub fn from_engine(config: ProtocolConfig, engine: &arneb_engine::Engine) -> Self {
+        let server = Self::new(
+            config,
+            Arc::clone(engine.catalog_manager()),
+            Arc::clone(engine.connector_registry()),
+        )
+        .with_memory_pool(Arc::clone(engine.memory_pool()))
+        .with_query_memory_limit(engine.query_memory_limit())
+        .with_admission(engine.admission().cloned())
+        .with_statement_timeout(engine.statement_timeout())
+        .with_query_tracker(Arc::clone(engine.query_tracker()))
+        .with_access_rules(engine.access_rules().clone());
+        match engine.distributed_executor() {
+            Some(executor) => server.with_distributed_executor(Arc::clone(executor)),
+            None => server,
+        }
+    }
+
     pub fn new(
         config: ProtocolConfig,
         catalog_manager: Arc<CatalogManager>,

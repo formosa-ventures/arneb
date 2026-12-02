@@ -104,9 +104,7 @@ use arneb_catalog::CatalogManager;
 use arneb_connectors::file::{FileCatalog, FileConnectorFactory, FileFormat, FileSchema};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
 use arneb_connectors::{ConnectorRegistry, StorageRegistry};
-use arneb_execution::memory_pool::{
-    GreedyMemoryPool, MemoryPool, TrackConsumersPool, UnboundedMemoryPool,
-};
+use arneb_execution::memory_pool::MemoryPool;
 use arneb_protocol::{
     PgwireTls, ProtocolConfig, ProtocolServer, ServerTls, TrinoConfig, TrinoServer,
 };
@@ -711,17 +709,10 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
     // Wired into ProtocolServer (handles standalone + coordinator
     // root-plan execution) and TaskManager (worker tasks).
     let (budget, budget_source) = config.memory.resolve_budget();
-    let global_pool: Arc<dyn MemoryPool> = match budget {
-        // D4 (exec-memory-accounting): wrap the bounded pool so an OOM error
-        // names the top consumers — the fastest way to see the SF30 memory
-        // hog. No effect on the success path. (Unbounded never OOMs, so it
-        // is left unwrapped.)
-        Some(bytes) => Arc::new(TrackConsumersPool::new(
-            Arc::new(GreedyMemoryPool::new(bytes)),
-            5,
-        )),
-        None => Arc::new(UnboundedMemoryPool::new()),
-    };
+    // D4 (exec-memory-accounting): a bounded pool's OOM error names the top
+    // consumers — the fastest way to see the SF30 memory hog. No effect on
+    // the success path. (Unbounded never OOMs, so it is left unwrapped.)
+    let global_pool = arneb_engine::node_memory_pool(budget);
     // admission-control D1: `query_max_memory_per_node` is enforced per
     // query. The node pool stays shared; each query gets its own
     // `QueryMemoryPool` over it — per statement on the coordinator /
@@ -1296,22 +1287,22 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
         );
     }
 
-    let mut server = ProtocolServer::new(
-        protocol_config,
-        catalog_manager.clone(),
-        connector_registry.clone(),
-    )
-    .with_memory_pool(Arc::clone(&memory_pool))
-    .with_query_memory_limit(query_memory_limit)
-    .with_admission(admission.clone())
-    .with_statement_timeout(config.admission.statement_timeout)
-    .with_auth(auth_method)
-    .with_tls(pgwire_tls)
-    .with_query_tracker(query_tracker.clone())
-    .with_access_rules(access_rules.clone());
-    if let Some(ref executor) = distributed_executor {
-        server = server.with_distributed_executor(Arc::clone(executor));
-    }
+    // One engine for every entry point: pgwire, the Trino listener and the
+    // agent API plan and execute against the same catalogs, connectors,
+    // memory pool, admission control, tracker and access rules.
+    let engine = arneb_engine::Engine::builder(catalog_manager.clone(), connector_registry.clone())
+        .memory_pool(Arc::clone(&memory_pool))
+        .query_memory_limit(query_memory_limit)
+        .admission(admission.clone())
+        .statement_timeout(config.admission.statement_timeout)
+        .query_tracker(query_tracker.clone())
+        .access_rules(access_rules.clone())
+        .distributed_executor(distributed_executor.clone())
+        .build();
+
+    let server = ProtocolServer::from_engine(protocol_config, &engine)
+        .with_auth(auth_method)
+        .with_tls(pgwire_tls);
 
     // Trino client REST protocol: coordinator/standalone only, same engine
     // state (catalogs, connectors, memory pool, distributed executor) as
@@ -1327,25 +1318,15 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
         "Trino client protocol effective settings ([trino] / ARNEB_TRINO_ENABLED / ARNEB_TRINO_PORT / --trino-port / --no-trino)"
     );
     let trino_server = if trino_enabled {
-        let mut trino = TrinoServer::new(
+        let trino = TrinoServer::from_engine(
             TrinoConfig {
                 bind_address: trino_addr.clone(),
                 ..TrinoConfig::default()
             },
-            catalog_manager.clone(),
-            connector_registry.clone(),
+            &engine,
         )
-        .with_memory_pool(Arc::clone(&memory_pool))
-        .with_query_memory_limit(query_memory_limit)
-        .with_admission(admission.clone())
-        .with_statement_timeout(config.admission.statement_timeout)
-        .with_query_tracker(query_tracker.clone())
-        .with_access_rules(access_rules.clone())
         .with_tls(server_tls.as_ref().map(ServerTls::trino_acceptor))
         .with_authenticator(basic_auth.as_ref().map(|a| a.sibling()));
-        if let Some(ref executor) = distributed_executor {
-            trino = trino.with_distributed_executor(Arc::clone(executor));
-        }
         Some(trino)
     } else {
         None
@@ -1356,20 +1337,7 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
     // protocols; statements show in the tracker with source "api".
     let agent_service = if serves_clients {
         let limits = config.agent_api.limits();
-        let mut service = arneb_protocol::agent::AgentQueryService::new(
-            catalog_manager.clone(),
-            connector_registry.clone(),
-            query_tracker.clone(),
-            limits,
-        )
-        .with_memory_pool(Arc::clone(&memory_pool))
-        .with_query_memory_limit(query_memory_limit)
-        .with_admission(admission.clone())
-        .with_statement_timeout(config.admission.statement_timeout)
-        .with_access_rules(access_rules.clone());
-        if let Some(ref executor) = distributed_executor {
-            service = service.with_distributed_executor(Arc::clone(executor));
-        }
+        let service = arneb_protocol::agent::AgentQueryService::from_engine(&engine, limits);
         service.spawn_reaper();
         Some(service)
     } else {

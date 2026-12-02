@@ -55,6 +55,16 @@ pub struct QueryPlanner<'a> {
     /// plan, so the analyzer never sees them; they are seeded into the
     /// analyzer context as int8, which is what PostgreSQL reports.
     limit_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
+    /// Statistics of the file scans planned so far. Files are not tables of
+    /// a registered catalog, so [`Self::collect_catalog_statistics`] cannot
+    /// look them up by reference; the provider the resolver returned is
+    /// asked when the scan is planned.
+    file_stats: std::sync::Mutex<
+        std::collections::HashMap<
+            arneb_common::types::TableReference,
+            arneb_catalog::TableStatistics,
+        >,
+    >,
 }
 
 /// Tracks the available columns from resolved tables during planning.
@@ -241,6 +251,7 @@ impl<'a> QueryPlanner<'a> {
             catalog,
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
             limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
+            file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -292,7 +303,16 @@ impl<'a> QueryPlanner<'a> {
         let mut refs: Vec<arneb_common::types::TableReference> = Vec::new();
         collect_table_scan_refs(plan, &mut refs);
         let mut stats = crate::CatalogStats::new();
+        let file_stats = self
+            .file_stats
+            .lock()
+            .map(|files| files.clone())
+            .unwrap_or_default();
         for reference in refs {
+            if let Some(t_stats) = file_stats.get(&reference) {
+                stats.insert(reference, t_stats.clone());
+                continue;
+            }
             match self.catalog.resolve_table(&reference).await {
                 Ok(provider) => {
                     if let Some(t_stats) = provider.statistics() {
@@ -2533,6 +2553,50 @@ impl<'a> QueryPlanner<'a> {
                 let mut ctx = PlanningContext::new();
                 ctx.add_table_columns(Some(qualifier), &plan.schema());
 
+                Ok((plan, ctx))
+            }
+            ast::TableFactor::Files {
+                scan,
+                alias,
+                column_aliases,
+            } => {
+                let request = arneb_catalog::FileScanRequest {
+                    path: scan.path.clone(),
+                    format: scan.format.map(|f| {
+                        match f {
+                            ast::FileScanFormat::Parquet => "parquet",
+                            ast::FileScanFormat::Csv => "csv",
+                            ast::FileScanFormat::Json => "json",
+                        }
+                        .to_string()
+                    }),
+                    options: scan.options.clone(),
+                };
+                let (table, provider) =
+                    self.catalog
+                        .resolve_files(&request)
+                        .await
+                        .map_err(|e| match e {
+                            CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+                            CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                            other => PlanError::Files(other.to_string()),
+                        })?;
+                if let (Some(t_stats), Ok(mut file_stats)) =
+                    (provider.statistics(), self.file_stats.lock())
+                {
+                    file_stats.insert(table.clone(), t_stats);
+                }
+                let qualifier = alias.clone().unwrap_or_else(|| scan.default_qualifier());
+                let plan = LogicalPlan::TableScan {
+                    table,
+                    schema: provider.schema(),
+                    alias: Some(qualifier.clone()),
+                    properties: provider.properties(),
+                    dynamic_filters_consumed: Vec::new(),
+                };
+                let plan = apply_table_column_aliases(plan, column_aliases, &qualifier)?;
+                let mut ctx = PlanningContext::new();
+                ctx.add_table_columns(Some(&qualifier), &plan.schema());
                 Ok((plan, ctx))
             }
             ast::TableFactor::Subquery {
@@ -8112,5 +8176,72 @@ mod tests {
         // Verify structure preserved
         let schema = deserialized.schema();
         assert_eq!(schema.len(), plan.schema().len());
+    }
+
+    #[derive(Debug)]
+    struct SizedFiles;
+
+    impl arneb_catalog::TableProvider for SizedFiles {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            vec![ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }]
+        }
+
+        fn statistics(&self) -> Option<arneb_catalog::TableStatistics> {
+            Some(arneb_catalog::TableStatistics {
+                row_count: Some(5_000_000),
+                size_bytes: Some(40_000_000),
+                ..Default::default()
+            })
+        }
+
+        fn canonical_name(&self) -> Option<(String, String)> {
+            None
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arneb_catalog::FileResolver for SizedFiles {
+        async fn resolve(
+            &self,
+            request: &arneb_catalog::FileScanRequest,
+        ) -> Result<
+            (
+                arneb_common::types::TableReference,
+                Arc<dyn arneb_catalog::TableProvider>,
+            ),
+            CatalogError,
+        > {
+            let reference = arneb_common::types::TableReference {
+                catalog: Some("$files".into()),
+                schema: Some("parquet".into()),
+                table: request.path.clone(),
+            };
+            Ok((reference, Arc::new(SizedFiles)))
+        }
+    }
+
+    /// File scans are not tables of a registered catalog, so their
+    /// statistics come from the provider the resolver returned.
+    #[tokio::test]
+    async fn file_scans_carry_their_statistics_to_the_cost_model() {
+        let catalog = test_catalog().with_file_resolver(Arc::new(SizedFiles), None);
+        let planner = QueryPlanner::new(&catalog);
+        let stmt = arneb_sql_parser::parse(
+            "SELECT count(*) FROM read_parquet('/big/*.parquet') f JOIN users u ON f.id = u.id",
+        )
+        .unwrap();
+        let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+        let reference = arneb_common::types::TableReference {
+            catalog: Some("$files".into()),
+            schema: Some("parquet".into()),
+            table: "/big/*.parquet".into(),
+        };
+        let stats = ctx.catalog_stats.get(&reference).expect("file statistics");
+        assert_eq!(stats.row_count, Some(5_000_000));
+        assert_eq!(stats.size_bytes, Some(40_000_000));
     }
 }

@@ -1676,6 +1676,21 @@ fn convert_table_alias_columns(alias: &sp::TableAlias) -> Result<Vec<String>, Pa
 /// Convert a `sqlparser` [`sp::TableFactor`] into a arneb [`ast::TableFactor`].
 fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, ParseError> {
     match factor {
+        sp::TableFactor::Table {
+            name, alias, args, ..
+        } if args.is_some() || is_quoted_path(&name) => {
+            let scan = convert_file_scan(&name, args)?;
+            let column_aliases = alias
+                .as_ref()
+                .map(convert_table_alias_columns)
+                .transpose()?
+                .unwrap_or_default();
+            Ok(ast::TableFactor::Files {
+                scan,
+                alias: alias.map(|a| a.name.value),
+                column_aliases,
+            })
+        }
         sp::TableFactor::Table { name, alias, .. } => {
             let table_ref = object_name_to_table_reference(&name)?;
             let column_aliases = alias
@@ -1743,6 +1758,121 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
         _ => Err(ParseError::UnsupportedFeature(
             "unsupported table factor".to_string(),
         )),
+    }
+}
+
+/// `FROM 'path'`: a one-part name written as a single-quoted string.
+fn is_quoted_path(name: &sp::ObjectName) -> bool {
+    matches!(
+        name.0.as_slice(),
+        [sp::ObjectNamePart::Identifier(ident)] if ident.quote_style == Some('\'')
+    )
+}
+
+/// The files a `read_*(...)` call or a quoted path reads.
+fn convert_file_scan(
+    name: &sp::ObjectName,
+    args: Option<sp::TableFunctionArgs>,
+) -> Result<ast::FileScan, ParseError> {
+    let Some(args) = args else {
+        let [sp::ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+            unreachable!("is_quoted_path checked a one-part name");
+        };
+        return Ok(ast::FileScan {
+            path: ident.value.clone(),
+            format: None,
+            options: Vec::new(),
+        });
+    };
+    let function = name.to_string();
+    let format = match name.0.as_slice() {
+        [sp::ObjectNamePart::Identifier(ident)] => ast::FileScanFormat::from_function(&ident.value),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        ParseError::UnsupportedFeature(format!(
+            "table function {function}: the supported table functions are read_parquet, \
+             read_csv and read_json"
+        ))
+    })?;
+    if args.settings.is_some() {
+        return Err(ParseError::InvalidSyntax(format!(
+            "{function} does not take SETTINGS"
+        )));
+    }
+    let mut path = None;
+    let mut options = Vec::new();
+    for arg in args.args {
+        match arg {
+            sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(expr)) if path.is_none() => {
+                path = Some(string_literal(&function, "the path", expr)?);
+            }
+            sp::FunctionArg::Unnamed(_) => {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "{function} takes one path; give options by name (header => true)"
+                )));
+            }
+            sp::FunctionArg::Named {
+                name,
+                arg: sp::FunctionArgExpr::Expr(expr),
+                ..
+            } => {
+                let option = name.value.to_ascii_lowercase();
+                let value = option_literal(&function, &option, expr)?;
+                if options.iter().any(|(o, _)| *o == option) {
+                    return Err(ParseError::InvalidSyntax(format!(
+                        "{function}: option {option} is given twice"
+                    )));
+                }
+                options.push((option, value));
+            }
+            other => {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "{function}: unsupported argument {other}"
+                )));
+            }
+        }
+    }
+    let path = path.ok_or_else(|| {
+        ParseError::InvalidSyntax(format!(
+            "{function} needs a path: {function}('data/*.parquet')"
+        ))
+    })?;
+    Ok(ast::FileScan {
+        path,
+        format: Some(format),
+        options,
+    })
+}
+
+fn string_literal(function: &str, what: &str, expr: sp::Expr) -> Result<String, ParseError> {
+    match expr {
+        sp::Expr::Value(v) => match v.value {
+            sp::Value::SingleQuotedString(s) => Ok(s),
+            other => Err(ParseError::InvalidSyntax(format!(
+                "{function}: {what} must be a string literal, got {other}"
+            ))),
+        },
+        other => Err(ParseError::InvalidSyntax(format!(
+            "{function}: {what} must be a string literal, got {other}"
+        ))),
+    }
+}
+
+fn option_literal(function: &str, option: &str, expr: sp::Expr) -> Result<String, ParseError> {
+    let invalid = |got: String| {
+        ParseError::InvalidSyntax(format!(
+            "{function}: option {option} must be a string, number or boolean literal, got {got}"
+        ))
+    };
+    match expr {
+        sp::Expr::Value(v) => match v.value {
+            sp::Value::SingleQuotedString(s) => Ok(s),
+            sp::Value::Number(n, _) => Ok(n),
+            sp::Value::Boolean(b) => Ok(b.to_string()),
+            other => Err(invalid(other.to_string())),
+        },
+        other => Err(invalid(other.to_string())),
     }
 }
 

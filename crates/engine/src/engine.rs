@@ -44,6 +44,13 @@ impl Engine {
         EngineBuilder::new(catalog_manager, connector_registry)
     }
 
+    /// A builder that starts from this engine's state, to change some of it.
+    pub fn to_builder(&self) -> EngineBuilder {
+        EngineBuilder {
+            engine: self.clone(),
+        }
+    }
+
     /// The catalogs queries resolve names against.
     pub fn catalog_manager(&self) -> &Arc<CatalogManager> {
         &self.catalog_manager

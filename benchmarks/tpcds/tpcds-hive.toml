@@ -5,7 +5,7 @@
 #   docker compose run --rm tpcds-seed          # seed TPC-DS SF1 into hive.tpcds
 #
 # Usage:
-#   cargo run --release --bin arneb -- --config benchmarks/tpcds/tpcds-hive.toml
+#   cargo run --release --bin arneb -- serve --config benchmarks/tpcds/tpcds-hive.toml
 #
 # The queries under benchmarks/tpcds/queries/ use unqualified table names,
 # resolved against datalake.tpcds.

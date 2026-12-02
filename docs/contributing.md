@@ -70,7 +70,7 @@ docker compose up -d
 docker compose run --rm tpch-seed
 
 # Start Arneb with Hive catalog
-cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml
+cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml
 
 # Query
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"

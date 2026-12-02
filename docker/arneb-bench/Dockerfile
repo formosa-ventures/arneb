@@ -45,4 +45,4 @@ COPY docker/arneb-bench/worker-2.toml /etc/arneb/worker-2.toml
 EXPOSE 5432 6432 9090
 
 ENTRYPOINT ["/usr/local/bin/arneb"]
-CMD ["--config", "/etc/arneb/config.toml"]
+CMD ["serve", "--config", "/etc/arneb/config.toml"]

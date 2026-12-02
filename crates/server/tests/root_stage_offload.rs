@@ -103,10 +103,15 @@ fn tables_toml(dir: &Path) -> String {
 
 fn spawn(dir: &Path, name: &str, role: &str, include_coordinator: bool) -> Child {
     let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_arneb"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arneb"));
+    match role {
+        "worker" => command.arg("worker"),
+        role => command.args(["serve", "--role", role]),
+    };
+    command
         .args(["--config"])
         .arg(dir.join(format!("{name}.toml")))
-        .args(["--role", role, "--no-trino"])
+        .arg("--no-trino")
         .env(
             "ARNEB_INCLUDE_COORDINATOR",
             if include_coordinator { "true" } else { "false" },

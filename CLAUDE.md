@@ -26,12 +26,12 @@ cargo fmt                                # auto-format
 cargo clippy -- -D warnings              # lint with warnings as errors
 
 # Run the server (standalone — single process, default)
-cargo run --bin arneb
-cargo run --bin arneb -- --config path/to/config.toml
+cargo run --bin arneb -- serve
+cargo run --bin arneb -- serve --config path/to/config.toml
 
 # Run as coordinator + worker (distributed mode)
-cargo run --bin arneb -- --config arneb.toml --port 5432 --role coordinator
-cargo run --bin arneb -- --config worker.toml --role worker
+cargo run --bin arneb -- serve --config arneb.toml --port 5432 --role coordinator
+cargo run --bin arneb -- worker --config worker.toml
 
 # Run TPC-H benchmark
 cd benchmarks/tpch && cargo run --release -- --engine arneb --port 5432
@@ -42,8 +42,8 @@ docker compose run --rm tpch-seed                           # seed TPC-H SF1 dat
 docker compose run --rm iceberg-seed                        # seed Iceberg tables (<hive catalog>.ice.*)
 docker compose up -d postgres                               # PostgreSQL on :5433 for the postgresql connector
 docker compose run --rm pg-tpch-seed                        # TPC-H dims into postgresql.tpch_mixed (mixed layout; same TPCH_SF as tpch-seed)
-cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml  # start Arneb with hive catalog
-cargo run --release --bin arneb -- --config benchmarks/tpch/tpch-mixed.toml  # hive facts + postgresql dims (queries-mixed/)
+cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml  # start Arneb with hive catalog
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed.toml  # hive facts + postgresql dims (queries-mixed/)
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```

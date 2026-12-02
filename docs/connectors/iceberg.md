@@ -115,7 +115,7 @@ schema, including partitioned, schema-evolved, and delete-file cases:
 ```bash
 docker compose up -d
 docker compose run --rm iceberg-seed            # TPCH_SF=sf1 for 1.5M-row orders
-cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml
+cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml
 psql -h 127.0.0.1 -p 5432 -c "SELECT o_orderpriority, count(*) FROM datalake.ice.orders GROUP BY 1 ORDER BY 1"
 psql -h 127.0.0.1 -p 5432 -c "SELECT * FROM datalake.ice.nation_evolved ORDER BY n_nationkey"
 ```

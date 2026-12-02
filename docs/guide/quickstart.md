@@ -49,13 +49,13 @@ format = "parquet"
 Start Arneb:
 
 ```bash
-cargo run --bin arneb -- --config arneb.toml
+cargo run --bin arneb -- serve --config arneb.toml
 ```
 
 Without a config file, Arneb starts with defaults (bind to `127.0.0.1:5432`, no tables registered):
 
 ```bash
-cargo run --bin arneb
+cargo run --bin arneb -- serve
 ```
 
 ## Connect and Query

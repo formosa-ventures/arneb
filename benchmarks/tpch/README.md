@@ -297,7 +297,7 @@ docker compose up -d
 docker compose run --rm tpch-seed
 
 # 3. Start arneb with Hive config
-cargo run --release --bin arneb -- --config benchmarks/tpch/tpch-hive.toml
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml
 
 # 4. Run benchmark
 cd benchmarks/tpch
@@ -368,7 +368,7 @@ TPCH_SF=0.1 ./benchmarks/tpch/scripts/generate_sf001.sh
 TPCH_SF=1   ./benchmarks/tpch/scripts/generate_sf001.sh
 
 # 2. Start arneb against the local files
-cargo run --release --bin arneb -- --config benchmarks/tpch/tpch-sf001.toml
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-sf001.toml
 ```
 
 > `tpch-sf001.toml` uses repo-relative paths. Run `arneb` with the

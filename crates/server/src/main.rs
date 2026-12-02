@@ -112,10 +112,47 @@ use clap::Parser;
 
 use crate::config::{parse_data_type, AppConfig, ServerRole};
 
-/// Arneb — Distributed SQL query engine
+/// Arneb — distributed SQL query engine
 #[derive(Parser)]
-#[command(name = "arneb", version, about)]
-struct CliArgs {
+#[command(
+    name = "arneb",
+    version,
+    about,
+    args_conflicts_with_subcommands = true,
+    after_help = LEGACY_FORM_NOTE
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Starting the server without a subcommand (deprecated).
+    #[command(
+        flatten,
+        next_help_heading = "Server options without a subcommand (deprecated)"
+    )]
+    legacy: LegacyServeArgs,
+}
+
+/// Shown under `arneb --help`.
+const LEGACY_FORM_NOTE: &str = "\
+Deprecated: `arneb [--role standalone|coordinator|worker] [OPTIONS]` without a \
+subcommand still starts the server. Use `arneb serve [--role coordinator]` or \
+`arneb worker` instead; the options are the same.";
+
+/// The bare `arneb [--role ...]` form, kept so existing deployments start.
+#[derive(clap::Args)]
+struct LegacyServeArgs {
+    /// Server role: standalone (default), coordinator, or worker
+    #[arg(long, default_value = "standalone")]
+    role: String,
+
+    #[command(flatten)]
+    server: ServerArgs,
+}
+
+/// Options shared by `arneb serve`, `arneb worker` and the bare form.
+#[derive(clap::Args, Clone, Default)]
+struct ServerArgs {
     /// Path to TOML config file
     #[arg(long)]
     config: Option<std::path::PathBuf>,
@@ -127,10 +164,6 @@ struct CliArgs {
     /// Override listen port
     #[arg(long)]
     port: Option<u16>,
-
-    /// Server role: standalone (default), coordinator, or worker
-    #[arg(long, default_value = "standalone")]
-    role: String,
 
     /// Trino client protocol HTTP port (overrides `[trino] port` and
     /// `ARNEB_TRINO_PORT`; default 8080).
@@ -161,13 +194,46 @@ struct CliArgs {
     /// tombstones are cleared. Only meaningful with `[auth] type = "password"`.
     #[arg(long)]
     reseed_state: bool,
+}
 
-    #[command(subcommand)]
-    command: Option<Command>,
+/// The roles `arneb serve` starts; workers have their own subcommand.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ServeRole {
+    /// One process that plans and executes every query.
+    Standalone,
+    /// Accepts clients and plans queries; workers execute them.
+    Coordinator,
+}
+
+/// Any server role, for `arneb config check`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckRole {
+    Standalone,
+    Coordinator,
+    Worker,
 }
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Start a standalone server (the default) or a coordinator.
+    Serve {
+        /// standalone: one process; coordinator: plans queries for workers.
+        #[arg(long, value_enum, default_value_t = ServeRole::Standalone)]
+        role: ServeRole,
+
+        #[command(flatten)]
+        server: ServerArgs,
+    },
+    /// Start a worker that executes tasks for a coordinator.
+    Worker {
+        #[command(flatten)]
+        server: ServerArgs,
+    },
+    /// Configuration commands.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Read a password from stdin and print a SCRAM-SHA-256 verifier for
     /// the `password_hash` field of an `[[auth.users]]` entry.
     HashPassword {
@@ -177,148 +243,118 @@ enum Command {
               value_parser = clap::value_parser!(u32).range(1..))]
         iterations: u32,
     },
+    /// Print a shell completion script to stdout.
+    Completions {
+        /// The shell to complete for.
+        shell: clap_complete::Shell,
+    },
 }
 
-/// `arneb hash-password`: read one line from stdin, print its verifier.
-fn hash_password(iterations: u32) -> Result<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if std::io::stdin().is_terminal() {
-        eprint!("Password (input is echoed): ");
-        std::io::stderr().flush()?;
-    }
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    let password = line.trim_end_matches(['\r', '\n']);
-    if password.is_empty() {
-        bail!("password must not be empty");
-    }
-    println!(
-        "{}",
-        arneb_protocol::ScramVerifier::generate_with_iterations(password, iterations)?
-    );
-    Ok(())
+#[derive(clap::Subcommand)]
+enum ConfigCommand {
+    /// Load and validate a configuration, with the same checks a start
+    /// runs before it binds a port, without starting anything. Prints a
+    /// summary on success; exits non-zero naming the problem otherwise.
+    Check {
+        /// Path to TOML config file (env overrides apply as at startup).
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+
+        /// The role to check the configuration for.
+        #[arg(long, value_enum, default_value_t = CheckRole::Standalone)]
+        role: CheckRole,
+    },
 }
 
-fn main() -> Result<()> {
-    // Set jemalloc page-decay while still single-threaded — BEFORE building
-    // the tokio runtime. A runtime decay-set purges all arenas and races
-    // with concurrent allocation on the worker threads, which SIGSEGVs
-    // intermittently. See configure_jemalloc_decay's doc comment.
-    #[cfg(not(target_env = "msvc"))]
-    configure_jemalloc_decay();
-
-    // Flight is served on its own small runtime (#244), so query operators
-    // that hold every execution thread cannot delay heartbeats, probes or
-    // cancels. Built before the execution runtime so neither starts work
-    // while the other is half built.
-    let control = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(CONTROL_RUNTIME_THREADS)
-        .thread_name("arneb-control")
-        .enable_all()
-        .build()?;
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run(control.handle().clone()));
-    control.shutdown_background();
-    result
+/// What the parsed command line asks for.
+enum Invocation {
+    /// Start a server in `role` (`standalone`, `coordinator` or `worker`).
+    Serve {
+        role: String,
+        server: ServerArgs,
+        legacy: bool,
+    },
+    HashPassword(u32),
+    ConfigCheck {
+        config: Option<std::path::PathBuf>,
+        role: ServerRole,
+    },
+    Completions(clap_complete::Shell),
 }
 
-/// Threads of the control runtime that serves Flight. Requests there are
-/// small and their heavy work runs on the execution runtime, so two keep
-/// one free while the other moves a large `do_get` frame.
-const CONTROL_RUNTIME_THREADS: usize = 2;
-
-/// Serve Flight on the `control` runtime, with the work behind requests
-/// on the calling (execution) runtime. Dropping the returned future stops
-/// the server, as it did when Flight ran inline.
-async fn serve_flight_on_control(
-    control: &tokio::runtime::Handle,
-    addr: String,
-    mut state: arneb_rpc::FlightState,
-) -> Result<(), String> {
-    struct AbortOnDrop(tokio::task::AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
+impl Cli {
+    fn invocation(self) -> Invocation {
+        match self.command {
+            None => Invocation::Serve {
+                role: self.legacy.role,
+                server: self.legacy.server,
+                legacy: true,
+            },
+            Some(Command::Serve { role, server }) => Invocation::Serve {
+                role: match role {
+                    ServeRole::Standalone => "standalone",
+                    ServeRole::Coordinator => "coordinator",
+                }
+                .to_string(),
+                server,
+                legacy: false,
+            },
+            Some(Command::Worker { server }) => Invocation::Serve {
+                role: "worker".to_string(),
+                server,
+                legacy: false,
+            },
+            Some(Command::Config {
+                command: ConfigCommand::Check { config, role },
+            }) => Invocation::ConfigCheck {
+                config,
+                role: match role {
+                    CheckRole::Standalone => ServerRole::Standalone,
+                    CheckRole::Coordinator => ServerRole::Coordinator,
+                    CheckRole::Worker => ServerRole::Worker,
+                },
+            },
+            Some(Command::HashPassword { iterations }) => Invocation::HashPassword(iterations),
+            Some(Command::Completions { shell }) => Invocation::Completions(shell),
         }
     }
-    state.set_execution_runtime(tokio::runtime::Handle::current());
-    let task = control.spawn(async move {
-        arneb_rpc::start_flight_server(&addr, state)
-            .await
-            .map_err(|e| e.to_string())
-    });
-    let _stop = AbortOnDrop(task.abort_handle());
-    match task.await {
-        Ok(result) => result,
-        Err(e) => Err(format!("flight server task ended: {e}")),
-    }
 }
 
-async fn run(control: tokio::runtime::Handle) -> Result<()> {
-    // 1. Parse CLI args
-    let args = CliArgs::parse();
-    if let Some(Command::HashPassword { iterations }) = args.command {
-        return hash_password(iterations);
-    }
+/// What the startup checks in [`preflight`] resolved, used by `run`.
+struct Preflight<'a> {
+    config_auth: arneb_protocol::AuthMethod,
+    verifiers: Vec<(String, arneb_protocol::ScramVerifier)>,
+    cluster_security: arneb_rpc::ClusterSecurity,
+    heartbeat: config::HeartbeatSettings,
+    drain_timeout_secs: u64,
+    query_retry: Option<coordinator::QueryRetry>,
+    include_coordinator: bool,
+    server_tls: Option<ServerTls>,
+    web_host: String,
+    web_reason: &'static str,
+    file_tables: Vec<FileTable<'a>>,
+}
 
-    // 2. Load config (file + env overrides)
-    let mut config =
-        AppConfig::load(args.config.as_deref()).context("failed to load configuration")?;
-    let reseed_state = args.reseed_state;
-    let args_config_path = args.config.clone();
-
-    // 3. Apply CLI overrides
-    if let Some(bind) = args.bind {
-        config.server.bind_address = bind;
-    }
-    if let Some(port) = args.port {
-        config.server.port = port;
-    }
-    config.cluster.role = args.role;
-    if let Some(port) = args.trino_port {
-        config.trino.port = port;
-    }
-    if args.no_trino {
-        config.trino.enabled = false;
-    }
+/// The configuration checks that can refuse a start, run before anything
+/// is bound or written. Shared by the server start and `arneb config
+/// check`, so the two cannot disagree. Reads certificate and key files but
+/// changes nothing.
+fn preflight(config: &AppConfig, role: ServerRole) -> Result<Preflight<'_>> {
     config
         .server
         .validate()
         .context("configuration validation failed")?;
-
-    let role = ServerRole::parse(&config.cluster.role).context("invalid server role")?;
-
-    // 4. Initialize tracing. `--profile` appends an `arneb::profile=info`
-    // directive after the base filter (defaults to `RUST_LOG`, else
-    // global `info`) so the flag works regardless of how the user
-    // configured the rest of the filter; `rmcp=warn` is appended the same
-    // way (see `log_filter_directives`).
-    let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
-    let env_filter = tracing_subscriber::EnvFilter::new(log_filter_directives(
-        rust_log.as_deref(),
-        args.profile,
-    ));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
     // Validate [auth] on every role (workers never open the state store).
     let (config_auth, verifiers) = config
         .auth
         .to_auth_method()
         .context("invalid [auth] configuration")?;
-    if matches!(config_auth, arneb_protocol::AuthMethod::ScramSha256(_)) {
-        // Fail startup, not the first unknown-user login, if the RNG is broken.
-        arneb_protocol::init_decoy_secret().context("cannot create the decoy secret for [auth]")?;
-    }
     // Cluster RPC security, read here so the startup checks below know
     // whether catalog secrets may be served; installed further down.
     let cluster_security = config
         .cluster
         .security(|k| std::env::var(k).ok())
         .context("invalid [cluster] security configuration")?;
-    let has_cluster_secret = cluster_security.secret.is_some();
-    // Config checks that can refuse the start run before the state store
-    // below is written, so a refused start leaves the state untouched.
     let heartbeat = config
         .cluster
         .heartbeat(|k| std::env::var(k).ok())
@@ -370,6 +406,274 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
         config.web.bind_address.as_deref(),
     )?;
     let file_tables = parse_file_tables(&config.tables)?;
+    Ok(Preflight {
+        config_auth,
+        verifiers,
+        cluster_security,
+        heartbeat,
+        drain_timeout_secs,
+        query_retry,
+        include_coordinator,
+        server_tls,
+        web_host,
+        web_reason,
+        file_tables,
+    })
+}
+
+/// `arneb config check`: load the configuration as a start would (file,
+/// then env overrides), run the [`preflight`] checks plus the ones a start
+/// runs later against the config file (access rules, `[oauth]`, catalog
+/// exposure), and print a summary. Opens no state store and binds nothing,
+/// so under password auth the users, catalogs and rules stored in the state
+/// store are not checked.
+fn config_check(path: Option<&std::path::Path>, role: ServerRole) -> Result<()> {
+    let config = AppConfig::load(path).context("failed to load configuration")?;
+    let checked = preflight(&config, role)?;
+    let serves_clients = matches!(role, ServerRole::Coordinator | ServerRole::Standalone);
+    let rules = config
+        .access_control
+        .load_rules_text()
+        .context("invalid [access_control] configuration")?;
+    if serves_clients && config.oauth.enabled() {
+        oauth::OAuthSettings::try_from(&config.oauth).context("invalid [oauth] configuration")?;
+    }
+    check_catalog_exposure(
+        &role,
+        checked.cluster_security.secret.is_some(),
+        &config.storage,
+        &config.catalogs,
+        false,
+        config.cluster.rpc_port,
+    )?;
+
+    let role_name = match role {
+        ServerRole::Standalone => "standalone",
+        ServerRole::Coordinator => "coordinator",
+        ServerRole::Worker => "worker",
+    };
+    println!(
+        "configuration OK for a {role_name} ({})",
+        match path {
+            Some(p) => p.display().to_string(),
+            None if std::path::Path::new("./arneb.toml").exists() => "./arneb.toml".to_string(),
+            None => "no config file; defaults and ARNEB_* variables".to_string(),
+        }
+    );
+    if serves_clients {
+        println!(
+            "  pgwire:     {}:{}{}",
+            config.server.bind_address,
+            config.server.port,
+            if checked.server_tls.is_some() {
+                " (TLS)"
+            } else {
+                ""
+            }
+        );
+        println!(
+            "  trino:      {}",
+            if config.trino.enabled {
+                format!("{}:{}", config.server.bind_address, config.trino.port)
+            } else {
+                "off".to_string()
+            }
+        );
+        println!(
+            "  web:        {}:{} ({})",
+            checked.web_host,
+            config.server.port + 1000,
+            checked.web_reason
+        );
+        println!("  auth:       {}", auth_summary(&checked.config_auth));
+        println!(
+            "  access:     {}",
+            match &rules {
+                Some(_) => "rules file loaded",
+                None => "no rules file (every user reads every table)",
+            }
+        );
+        println!("  catalogs:   {}", config.catalogs.len());
+        println!("  tables:     {}", checked.file_tables.len());
+    }
+    println!("  cluster rpc port: {}", config.cluster.rpc_port);
+    Ok(())
+}
+
+fn auth_summary(method: &arneb_protocol::AuthMethod) -> &'static str {
+    match method {
+        arneb_protocol::AuthMethod::ScramSha256(_) => "password",
+        _ => "none",
+    }
+}
+
+/// `arneb hash-password`: read one line from stdin, print its verifier.
+fn hash_password(iterations: u32) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if std::io::stdin().is_terminal() {
+        eprint!("Password (input is echoed): ");
+        std::io::stderr().flush()?;
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let password = line.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        bail!("password must not be empty");
+    }
+    println!(
+        "{}",
+        arneb_protocol::ScramVerifier::generate_with_iterations(password, iterations)?
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    // Commands that start nothing run before the allocator is tuned and a
+    // runtime is built, so their output is only what they print.
+    let (role, server, legacy) = match Cli::parse().invocation() {
+        Invocation::Serve {
+            role,
+            server,
+            legacy,
+        } => (role, server, legacy),
+        Invocation::HashPassword(iterations) => return hash_password(iterations),
+        Invocation::ConfigCheck { config, role } => return config_check(config.as_deref(), role),
+        Invocation::Completions(shell) => {
+            clap_complete::generate(
+                shell,
+                &mut <Cli as clap::CommandFactory>::command(),
+                "arneb",
+                &mut std::io::stdout(),
+            );
+            return Ok(());
+        }
+    };
+
+    // Set jemalloc page-decay while still single-threaded — BEFORE building
+    // the tokio runtime. A runtime decay-set purges all arenas and races
+    // with concurrent allocation on the worker threads, which SIGSEGVs
+    // intermittently. See configure_jemalloc_decay's doc comment.
+    #[cfg(not(target_env = "msvc"))]
+    configure_jemalloc_decay();
+
+    // Flight is served on its own small runtime (#244), so query operators
+    // that hold every execution thread cannot delay heartbeats, probes or
+    // cancels. Built before the execution runtime so neither starts work
+    // while the other is half built.
+    let control = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(CONTROL_RUNTIME_THREADS)
+        .thread_name("arneb-control")
+        .enable_all()
+        .build()?;
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(control.handle().clone(), role, server, legacy));
+    control.shutdown_background();
+    result
+}
+
+/// Threads of the control runtime that serves Flight. Requests there are
+/// small and their heavy work runs on the execution runtime, so two keep
+/// one free while the other moves a large `do_get` frame.
+const CONTROL_RUNTIME_THREADS: usize = 2;
+
+/// Serve Flight on the `control` runtime, with the work behind requests
+/// on the calling (execution) runtime. Dropping the returned future stops
+/// the server, as it did when Flight ran inline.
+async fn serve_flight_on_control(
+    control: &tokio::runtime::Handle,
+    addr: String,
+    mut state: arneb_rpc::FlightState,
+) -> Result<(), String> {
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    state.set_execution_runtime(tokio::runtime::Handle::current());
+    let task = control.spawn(async move {
+        arneb_rpc::start_flight_server(&addr, state)
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let _stop = AbortOnDrop(task.abort_handle());
+    match task.await {
+        Ok(result) => result,
+        Err(e) => Err(format!("flight server task ended: {e}")),
+    }
+}
+
+async fn run(
+    control: tokio::runtime::Handle,
+    role: String,
+    args: ServerArgs,
+    legacy: bool,
+) -> Result<()> {
+    // 2. Load config (file + env overrides)
+    let mut config =
+        AppConfig::load(args.config.as_deref()).context("failed to load configuration")?;
+    let reseed_state = args.reseed_state;
+    let args_config_path = args.config.clone();
+
+    // 3. Apply CLI overrides
+    if let Some(bind) = args.bind {
+        config.server.bind_address = bind;
+    }
+    if let Some(port) = args.port {
+        config.server.port = port;
+    }
+    config.cluster.role = role;
+    if let Some(port) = args.trino_port {
+        config.trino.port = port;
+    }
+    if args.no_trino {
+        config.trino.enabled = false;
+    }
+    let role = ServerRole::parse(&config.cluster.role).context("invalid server role")?;
+
+    // 4. Initialize tracing. `--profile` appends an `arneb::profile=info`
+    // directive after the base filter (defaults to `RUST_LOG`, else
+    // global `info`) so the flag works regardless of how the user
+    // configured the rest of the filter; `rmcp=warn` is appended the same
+    // way (see `log_filter_directives`).
+    let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+    let env_filter = tracing_subscriber::EnvFilter::new(log_filter_directives(
+        rust_log.as_deref(),
+        args.profile,
+    ));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    if legacy {
+        tracing::warn!(
+            target: "arneb::config",
+            "starting the server without a subcommand is deprecated: use `arneb serve \
+             [--role coordinator]` or `arneb worker` (same options)"
+        );
+    }
+    // Config checks that can refuse the start run before the state store
+    // below is written, so a refused start leaves the state untouched.
+    // `arneb config check` runs the same checks.
+    let Preflight {
+        config_auth,
+        verifiers,
+        cluster_security,
+        heartbeat,
+        drain_timeout_secs,
+        query_retry,
+        include_coordinator,
+        server_tls,
+        web_host,
+        web_reason,
+        file_tables,
+    } = preflight(&config, role)?;
+    if matches!(config_auth, arneb_protocol::AuthMethod::ScramSha256(_)) {
+        // Fail startup, not the first unknown-user login, if the RNG is broken.
+        arneb_protocol::init_decoy_secret().context("cannot create the decoy secret for [auth]")?;
+    }
+    let has_cluster_secret = cluster_security.secret.is_some();
+    let serves_clients = matches!(role, ServerRole::Coordinator | ServerRole::Standalone);
+    let trino_enabled = config.trino.enabled && serves_clients;
     // Password auth on a coordinator/standalone: users live in the state
     // store; config-seeded users follow the config file on every start
     // (a changed hash or a removed user revokes tokens). The same store
@@ -2429,6 +2733,119 @@ fn rmcp_directives(filter: &str) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invocation(args: &[&str]) -> Result<Invocation, clap::Error> {
+        Cli::try_parse_from(std::iter::once("arneb").chain(args.iter().copied()))
+            .map(Cli::invocation)
+    }
+
+    fn serve_role(args: &[&str]) -> (String, ServerArgs, bool) {
+        match invocation(args).unwrap() {
+            Invocation::Serve {
+                role,
+                server,
+                legacy,
+            } => (role, server, legacy),
+            _ => panic!("{args:?} does not start a server"),
+        }
+    }
+
+    #[test]
+    fn the_cli_definition_is_consistent() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+    }
+
+    /// Existing deployments keep starting: no subcommand is the server, with
+    /// the same options and `--role`, flagged as the deprecated form.
+    #[test]
+    fn the_bare_form_still_starts_the_server() {
+        let (role, server, legacy) = serve_role(&[]);
+        assert_eq!((role.as_str(), legacy), ("standalone", true));
+        assert!(server.config.is_none());
+
+        let (role, server, legacy) =
+            serve_role(&["--config", "w.toml", "--role", "worker", "--port", "6000"]);
+        assert_eq!((role.as_str(), legacy), ("worker", true));
+        assert_eq!(
+            server.config.as_deref(),
+            Some(std::path::Path::new("w.toml"))
+        );
+        assert_eq!(server.port, Some(6000));
+    }
+
+    #[test]
+    fn serve_and_worker_take_the_server_options() {
+        let (role, server, legacy) = serve_role(&["serve", "--no-trino", "--profile"]);
+        assert_eq!((role.as_str(), legacy), ("standalone", false));
+        assert!(server.no_trino && server.profile);
+
+        let (role, _, _) = serve_role(&["serve", "--role", "coordinator"]);
+        assert_eq!(role, "coordinator");
+
+        let (role, server, legacy) = serve_role(&["worker", "--config", "w.toml"]);
+        assert_eq!((role.as_str(), legacy), ("worker", false));
+        assert_eq!(
+            server.config.as_deref(),
+            Some(std::path::Path::new("w.toml"))
+        );
+    }
+
+    /// `arneb serve --role worker` is refused (workers have their own
+    /// subcommand), and the bare form's options do not mix with a
+    /// subcommand.
+    #[test]
+    fn roles_and_forms_do_not_mix() {
+        assert!(invocation(&["serve", "--role", "worker"]).is_err());
+        assert!(invocation(&["worker", "--role", "coordinator"]).is_err());
+        assert!(invocation(&["--port", "5", "serve"]).is_err());
+    }
+
+    #[test]
+    fn the_other_commands_parse() {
+        assert!(matches!(
+            invocation(&["config", "check", "--role", "worker"]).unwrap(),
+            Invocation::ConfigCheck {
+                config: None,
+                role: ServerRole::Worker
+            }
+        ));
+        assert!(matches!(
+            invocation(&["hash-password", "--iterations", "600000"]).unwrap(),
+            Invocation::HashPassword(600000)
+        ));
+        assert!(matches!(
+            invocation(&["completions", "bash"]).unwrap(),
+            Invocation::Completions(clap_complete::Shell::Bash)
+        ));
+    }
+
+    /// `arneb config check` runs the start's checks: a bad value fails it,
+    /// and a good file passes.
+    #[test]
+    fn config_check_reports_what_a_start_would_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.toml");
+        std::fs::write(&good, "port = 15999\n").unwrap();
+        config_check(Some(&good), ServerRole::Standalone).unwrap();
+
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(
+            &bad,
+            "[[tables]]\nname = \"t\"\npath = \"/x.csv\"\nformat = \"xlsx\"\n",
+        )
+        .unwrap();
+        let err = config_check(Some(&bad), ServerRole::Standalone).unwrap_err();
+        assert!(format!("{err:#}").contains("xlsx"), "{err:#}");
+
+        let missing_rules = dir.path().join("rules.toml");
+        std::fs::write(
+            &missing_rules,
+            "[access_control]\nrules_file = \"/nonexistent/rules.json\"\n",
+        )
+        .unwrap();
+        let err = config_check(Some(&missing_rules), ServerRole::Standalone).unwrap_err();
+        assert!(format!("{err:#}").contains("access"), "{err:#}");
+    }
 
     /// The `[[tables]]` refusals are pure and run before the state store is
     /// written, so a first start refused by one does not mark it seeded.

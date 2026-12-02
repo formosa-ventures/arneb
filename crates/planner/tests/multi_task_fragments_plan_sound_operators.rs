@@ -400,7 +400,7 @@ fn misplaced_references(
     // includes the subquery's own column references.
     let mut check = |exprs: &[&PlanExpr], schema: Vec<ColumnInfo>, by_name: bool| {
         for expr in exprs {
-            if format!("{expr:?}").contains("Subquery") {
+            if holds_a_subquery(expr) {
                 continue;
             }
             for (index, name) in column_references(expr) {
@@ -473,6 +473,46 @@ fn misplaced_references(
     }
     for input in plan_inputs(plan) {
         misplaced_references(input, fragment, found);
+    }
+}
+
+/// Whether `expr` holds a scalar subquery anywhere inside it.
+fn holds_a_subquery(expr: &PlanExpr) -> bool {
+    use PlanExpr as E;
+    match expr {
+        E::ScalarSubquery { .. } => true,
+        E::Column { .. } | E::Literal { .. } | E::Wildcard | E::Parameter { .. } => false,
+        E::BinaryOp { left, right, .. } => holds_a_subquery(left) || holds_a_subquery(right),
+        E::UnaryOp { expr, .. }
+        | E::IsNull { expr, .. }
+        | E::IsNotNull { expr, .. }
+        | E::Cast { expr, .. } => holds_a_subquery(expr),
+        E::Function { args, order_by, .. } => {
+            args.iter().any(holds_a_subquery)
+                || order_by
+                    .as_ref()
+                    .is_some_and(|keys| keys.iter().any(|key| holds_a_subquery(&key.expr)))
+        }
+        E::Between {
+            expr, low, high, ..
+        } => holds_a_subquery(expr) || holds_a_subquery(low) || holds_a_subquery(high),
+        E::InList { expr, list, .. } => holds_a_subquery(expr) || list.iter().any(holds_a_subquery),
+        E::CaseExpr {
+            operand,
+            when_clauses,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(holds_a_subquery)
+                || when_clauses
+                    .iter()
+                    .any(|(when, then)| holds_a_subquery(when) || holds_a_subquery(then))
+                || else_result.as_deref().is_some_and(holds_a_subquery)
+        }
+        E::Array { elements, .. } => elements.iter().any(holds_a_subquery),
+        E::ArrayContains { expr, array, .. } => holds_a_subquery(expr) || holds_a_subquery(array),
+        E::ArrayElement(pair) => holds_a_subquery(&pair.0) || holds_a_subquery(&pair.1),
+        E::GetField(field) => holds_a_subquery(&field.0),
     }
 }
 

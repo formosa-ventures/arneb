@@ -2565,3 +2565,197 @@ fn a_join_that_reads_the_returns_side_stays_above_the_left_join() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Semi and anti join builds that read a join are reduced to distinct rows.
+// ---------------------------------------------------------------------------
+//
+// Measured on TPC-DS SF30 (coordinator and two workers) with every semi and
+// anti join build reduced to the distinct rows of the columns the join reads:
+// q95, whose builds join `web_sales` to itself on the order number (103.9 M
+// and 136.3 M rows), ran in 39.0 s and 4.4 GB instead of 58.5 s and 10.1 GB;
+// q35 and q10, whose builds join `store_sales` to `date_dim`, peaked at 926
+// and 502 MB instead of 1,497 and 701. Builds that read one table got slower:
+// q16 20.2 s instead of 2.4, q94 8.6 instead of 3.4, TPC-H q04 32.1 instead
+// of 13.4, and TPC-H q21 ran a worker out of memory (it peaked at 19.9 GB and
+// died mid-stream, so the query failed with a body error; no planner or
+// execution error). So only a build that reads a join is reduced.
+
+/// The optimized logical plan of each named benchmark query.
+fn benchmark_logical_plans(
+    which: &'static str,
+    names: &'static [&'static str],
+) -> Vec<(String, LogicalPlan)> {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../benchmarks")
+                        .join(which)
+                        .join("queries");
+                    let catalog = benchmark_catalog(which);
+                    let mut plans = Vec::new();
+                    for name in names {
+                        let text = std::fs::read_to_string(root.join(format!("{name}.sql")))
+                            .expect("query file");
+                        let sql = text.trim().trim_end_matches(';');
+                        plans.push((format!("{which} {name}"), logical_in(&catalog, sql).await));
+                    }
+                    plans
+                })
+        })
+        .expect("planning thread")
+        .join()
+        .expect("planning benchmark queries")
+}
+
+async fn logical_in(catalog: &CatalogManager, sql: &str) -> LogicalPlan {
+    let stmt = arneb_sql_parser::parse(sql).expect("parse");
+    let (plan, _) = QueryPlanner::new(catalog)
+        .plan_statement_with_context(&stmt)
+        .await
+        .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
+    LogicalOptimizer::default_rules()
+        .optimize(plan)
+        .expect("optimize")
+}
+
+/// The build (right) input of every semi and anti join in the plan.
+fn semi_and_anti_builds(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
+    let mut builds = Vec::new();
+    collect_builds(plan, &mut builds);
+    builds
+}
+
+fn collect_builds<'a>(plan: &'a LogicalPlan, builds: &mut Vec<&'a LogicalPlan>) {
+    if let LogicalPlan::SemiJoin { right, .. } | LogicalPlan::AntiJoin { right, .. } = plan {
+        builds.push(right);
+    }
+    for child in arneb_planner::plan_children(plan) {
+        collect_builds(child, builds);
+    }
+}
+
+fn reads_a_join(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::Join { .. })
+        || arneb_planner::plan_children(plan)
+            .into_iter()
+            .any(reads_a_join)
+}
+
+/// A step that keeps one row per distinct combination of its input columns.
+fn is_distinct_step(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Aggregate { aggr_exprs, .. } => aggr_exprs.is_empty(),
+        LogicalPlan::Distinct { .. } => true,
+        _ => false,
+    }
+}
+
+/// The distinct step a build starts with, looking through projections and
+/// filters above it.
+fn leading_distinct_step(build: &LogicalPlan) -> Option<&LogicalPlan> {
+    match build {
+        plan if is_distinct_step(plan) => Some(plan),
+        LogicalPlan::Projection { input, .. } | LogicalPlan::Filter { input, .. } => {
+            leading_distinct_step(input)
+        }
+        _ => None,
+    }
+}
+
+fn distinct_steps(plan: &LogicalPlan) -> usize {
+    usize::from(is_distinct_step(plan))
+        + arneb_planner::plan_children(plan)
+            .into_iter()
+            .map(distinct_steps)
+            .sum::<usize>()
+}
+
+#[test]
+fn a_semi_or_anti_join_build_that_reads_a_join_starts_with_its_distinct_rows() {
+    for (name, plan) in benchmark_logical_plans("tpcds", &["q10", "q35", "q69", "q95"]) {
+        let builds: Vec<_> = semi_and_anti_builds(&plan)
+            .into_iter()
+            .filter(|build| reads_a_join(build))
+            .collect();
+        assert!(!builds.is_empty(), "{name}: no build reads a join:\n{plan}");
+        for build in builds {
+            assert!(
+                leading_distinct_step(build).is_some(),
+                "{name}: a build that reads a join is not reduced to distinct rows:\n{build}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_semi_or_anti_join_build_over_one_table_is_left_as_it_is() {
+    let mut plans = benchmark_logical_plans("tpch", &["q04", "q21", "q22"]);
+    plans.extend(benchmark_logical_plans("tpcds", &["q16", "q94"]));
+    for (name, plan) in plans {
+        let builds = semi_and_anti_builds(&plan);
+        assert!(!builds.is_empty(), "{name}: no semi or anti join:\n{plan}");
+        for build in builds {
+            assert_eq!(
+                distinct_steps(build),
+                0,
+                "{name}: a build over one table gained a distinct step:\n{build}"
+            );
+        }
+    }
+}
+
+/// Plans a query against the TPC-DS catalog on a thread with a large stack.
+fn tpcds_logical_plan(sql: &'static str) -> LogicalPlan {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async move { logical_in(&benchmark_catalog("tpcds"), sql).await })
+        })
+        .expect("planning thread")
+        .join()
+        .expect("planning")
+}
+
+/// A build already grouped on its key is not grouped a second time. (Under
+/// `IN` such a build becomes an inner join, so this uses `NOT EXISTS`.)
+#[test]
+fn a_build_that_reads_a_join_and_is_already_distinct_is_not_reduced_again() {
+    let plan = tpcds_logical_plan(
+        "SELECT count(*) FROM item WHERE NOT EXISTS \
+         (SELECT 1 FROM (SELECT ss_item_sk FROM store_sales \
+                         JOIN date_dim ON ss_sold_date_sk = d_date_sk \
+                         WHERE d_year = 2000 GROUP BY ss_item_sk) g \
+          WHERE g.ss_item_sk = i_item_sk)",
+    );
+    let builds = semi_and_anti_builds(&plan);
+    assert_eq!(builds.len(), 1, "{plan}");
+    assert_eq!(distinct_steps(builds[0]), 1, "{}", builds[0]);
+}
+
+/// A semi join that also compares a non-key column (`<>`) keeps that column
+/// in its distinct rows, and nothing else.
+#[test]
+fn a_build_with_a_residual_keeps_the_key_and_the_compared_column() {
+    let plan = tpcds_logical_plan(
+        "SELECT count(*) FROM web_sales ws1 WHERE EXISTS \
+         (SELECT 1 FROM web_sales ws2 JOIN date_dim ON ws2.ws_sold_date_sk = d_date_sk \
+          WHERE d_year = 2000 AND ws2.ws_order_number = ws1.ws_order_number \
+          AND ws2.ws_warehouse_sk <> ws1.ws_warehouse_sk)",
+    );
+    let builds = semi_and_anti_builds(&plan);
+    assert_eq!(builds.len(), 1, "{plan}");
+    let step = leading_distinct_step(builds[0])
+        .unwrap_or_else(|| panic!("not reduced to distinct rows:\n{}", builds[0]));
+    let mut columns: Vec<_> = step.schema().into_iter().map(|c| c.name).collect();
+    columns.sort();
+    assert_eq!(columns, ["ws_order_number", "ws_warehouse_sk"], "{step}");
+}

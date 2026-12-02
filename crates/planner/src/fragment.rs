@@ -166,6 +166,7 @@ fn starts_with_whole_input_operator(plan: &LogicalPlan) -> bool {
         LogicalPlan::Projection { input, .. }
         | LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. } => starts_with_whole_input_operator(input),
+        LogicalPlan::UnionAll { inputs, .. } => inputs.iter().any(starts_with_whole_input_operator),
         _ => false,
     }
 }
@@ -2575,11 +2576,14 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
                 join_type,
                 arneb_sql_parser::ast::JoinType::Right | arneb_sql_parser::ast::JoinType::Full
             );
-        let (mut right_plan, mut right_frags) = if would_partition && !broadcast_build {
-            self.isolate_whole_input_join_child(right_plan, right_frags)
-        } else {
-            (right_plan, right_frags)
-        };
+        // A build-side swap can put the union on the right of the inlined join.
+        let inline_build_union = would_inline && matches!(right_plan, LogicalPlan::UnionAll { .. });
+        let (mut right_plan, mut right_frags) =
+            if inline_build_union || (would_partition && !broadcast_build) {
+                self.isolate_whole_input_join_child(right_plan, right_frags)
+            } else {
+                (right_plan, right_frags)
+            };
 
         // Broadcast v2b (2026-06-03): INLINE a broadcast-build join
         // into the probe fragment when the probe is already a
@@ -5837,7 +5841,78 @@ mod tests {
             })
             .collect();
         assert_eq!(scans_of_b.len(), 1);
-        assert!(scans_under_a_union(&result).is_empty());
+        for fragment in all_fragments(&result) {
+            if fragment.fragment_type != FragmentType::Source {
+                assert!(
+                    scans_under_a_union(fragment).is_empty(),
+                    "a scan under a union outside a SOURCE fragment: {}",
+                    fragment.root
+                );
+            }
+        }
+    }
+
+    /// SQL never produces a UNION ALL with one input, but if a rule left one
+    /// over a DISTINCT or a LIMIT, inlining a broadcast join into the
+    /// multi-task probe fragment would run that operator once per task, each
+    /// on its share of the rows: duplicates, or too many rows. The union
+    /// starts with that operator, so it stays out of the probe fragment like
+    /// the bare operator does.
+    #[test]
+    fn a_single_input_union_over_a_whole_input_operator_stays_out_of_a_multi_task_probe() {
+        let distinct = LogicalPlan::Distinct {
+            input: Box::new(scan_with_columns("fact_t", &["f_id"])),
+        };
+        let limit = LogicalPlan::Limit {
+            input: Box::new(scan_with_columns("fact_t", &["f_id"])),
+            limit: Some(10),
+            offset: None,
+        };
+        for (operator, start) in [("Distinct", distinct), ("Limit", limit)] {
+            let probe = LogicalPlan::UnionAll {
+                inputs: vec![start],
+            };
+            let plan = LogicalPlan::Join {
+                left: Box::new(probe),
+                right: Box::new(scan_with_columns("dim_t", &["d_id"])),
+                join_type: ast::JoinType::Inner,
+                condition: crate::plan::JoinCondition::On(PlanExpr::BinaryOp {
+                    left: Box::new(PlanExpr::Column {
+                        index: 0,
+                        name: "f_id".into(),
+                        span: None,
+                    }),
+                    op: ast::BinaryOp::Eq,
+                    right: Box::new(PlanExpr::Column {
+                        index: 1,
+                        name: "d_id".into(),
+                        span: None,
+                    }),
+                    span: None,
+                }),
+                dynamic_filter_ids: Vec::new(),
+            };
+            let result = PlanFragmenter::new()
+                .with_broadcast_threshold(Some(1024))
+                .with_stats(Some(std::sync::Arc::new(
+                    stats_for_inline_broadcast_df_regen(),
+                )))
+                .fragment(plan);
+
+            let holding: Vec<_> = all_fragments(&result)
+                .into_iter()
+                .filter(|f| f.root.to_string().contains(operator))
+                .collect();
+            assert_eq!(holding.len(), 1, "{operator}: {result:?}");
+            assert!(
+                !matches!(
+                    holding[0].fragment_type,
+                    FragmentType::Source | FragmentType::HashPartitioned
+                ),
+                "{operator} runs in a multi-task fragment: {}",
+                holding[0].root
+            );
+        }
     }
 
     #[test]

@@ -190,6 +190,9 @@ crates/
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
+├── engine/        # The query pipeline every entry point shares: parse → plan →
+│                  # optimize → resolve scalar subqueries → execute locally or via
+│                  # DistributedExecutor. No pgwire/axum/rmcp dependency (v0.3 E1).
 ├── protocol/      # PostgreSQL wire protocol v3 (Simple + Extended Query) via pgwire,
 │                  # pg_catalog/information_schema metadata handler,
 │                  # type encoding (Arrow → PG), error mapping, SET/SHOW handling;
@@ -282,7 +285,7 @@ Adding a function: implement `ScalarFunction` in `crates/execution/src/functions
 - M1 safe to share: memory accounting + spill (validation left), admission control (done, #138), TLS/auth (done, #136)
 - M2 federation MVP: RDBMS connector framework + PostgreSQL connector (done, #158), cross-source join (done, #167)
 - M3 survives failure: fault tolerance stage 1 fail-clean (done, #171) + stage 2 query retry (done, #184; off by default), Prometheus metrics + slow-query log (done, #172), query history + `system.runtime.queries` (done, #173), worker drain + version handshake (done, #178/#179), GHCR images + Helm (done, #182)
-- M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319); left: MySQL connector, TopN/join pushdown
+- M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319; per-catalog switch #344, `BOOL_AND`/`BOOL_OR` #350, keys-only `GROUP BY` #352) and TopN pushdown (done, #355); left: MySQL connector, join pushdown
 - Path to production (v0.1.6 → v0.2.0): concurrency fix + soak test, worker drain + version handshake, Helm, authorization, query retry, client smoke + queryable pg_catalog (all done by v0.1.7); the headless agent interface (H1–H6, `docs/superpowers/specs/2026-10-30-headless-agent-interface-design.md`) shipped in v0.2.0 and its acceptance scenario runs on kind in CI (#255); G6 stage 2b is done (arrays in v0.2.2, SQLAlchemy reflection over pgwire in #276, Metabase over pgwire in #277); the production checklist is `docs/guide/production-checklist.md` (#315); left: P1 SF30 validation and walking the checklist on a real deployment — see "Path to production" in the roadmap doc
 
 ### OpenSpec Structure

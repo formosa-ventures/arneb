@@ -457,6 +457,35 @@ async fn table_in_table_order_joined_to_customer_keeps_one_join_task_per_bucket(
     assert_one_join_task_per_bucket(&fragments);
 }
 
+/// A LEFT JOIN on both keys followed by a join to `customer` on a column of
+/// the preserved side: wherever the `customer` join runs, the LEFT JOIN still
+/// compares the columns both of its sides are bucketed on.
+#[tokio::test]
+async fn left_join_followed_by_a_join_on_the_preserved_side_keeps_one_join_task_per_bucket() {
+    let fragments = fragment(&format!(
+        "SELECT count(*), count(*) - count(b.inv_item_sk) \
+         FROM {KEYS_SWAPPED} a LEFT JOIN {IN_TABLE_ORDER} b \
+         ON a.inv_item_sk = b.inv_item_sk AND a.inv_date_sk = b.inv_date_sk \
+         JOIN customer ON a.inv_item_sk = c_customer_sk"
+    ))
+    .await;
+    assert_one_join_task_per_bucket(&fragments);
+}
+
+/// The same with the swapped columns on the side the LEFT JOIN fills.
+#[tokio::test]
+async fn left_join_of_swapped_keys_followed_by_a_join_on_the_preserved_side_keeps_one_join_task_per_bucket(
+) {
+    let fragments = fragment(&format!(
+        "SELECT count(*), count(*) - count(b.inv_item_sk) \
+         FROM {IN_TABLE_ORDER} a LEFT JOIN {KEYS_SWAPPED} b \
+         ON a.inv_item_sk = b.inv_item_sk AND a.inv_date_sk = b.inv_date_sk \
+         JOIN customer ON a.inv_date_sk = c_customer_sk"
+    ))
+    .await;
+    assert_one_join_task_per_bucket(&fragments);
+}
+
 /// A build that reads a join is reduced to its distinct rows; the semi join
 /// above it still compares the columns both sides are bucketed on.
 #[tokio::test]

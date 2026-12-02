@@ -38,10 +38,18 @@ fn write_parquet(path: &Path, ids: &[i64]) {
 }
 
 async fn client(files: bool) -> tokio_postgres::Client {
+    client_with(files, None).await
+}
+
+/// A client connected as `ann`; `users` is the `[files] users` list.
+async fn client_with(files: bool, users: Option<&[&str]>) -> tokio_postgres::Client {
     let storage = Arc::new(StorageRegistry::new());
     let mut cm = CatalogManager::new("memory", "default");
     if files {
-        cm = cm.with_file_resolver(Arc::new(FilesResolver::new(storage.clone())));
+        cm = cm.with_file_resolver(
+            Arc::new(FilesResolver::new(storage.clone())),
+            users.map(|u| u.iter().map(|s| s.to_string()).collect()),
+        );
     }
     let registry = ConnectorRegistry::new();
     registry.register(FILES_CATALOG, Arc::new(FilesConnectorFactory::new(storage)));
@@ -87,6 +95,26 @@ fn dataset() -> tempfile::TempDir {
     write_parquet(&dir.path().join("b.parquet"), &[4, 5]);
     std::fs::write(dir.path().join("notes.txt"), "not parquet").unwrap();
     dir
+}
+
+/// `[files] users` limits file reads to the users it lists; the pgwire
+/// connection's user is the one checked.
+#[tokio::test]
+async fn only_listed_users_read_files() {
+    let dir = dataset();
+    let sql = format!(
+        "SELECT count(*) FROM read_parquet('{}/*.parquet')",
+        dir.path().display()
+    );
+
+    let listed = client_with(true, Some(&["ann"])).await;
+    assert_eq!(rows(&listed.simple_query(&sql).await.unwrap()), [["5"]]);
+
+    let unlisted = client_with(true, Some(&["bob"])).await;
+    let err = unlisted.simple_query(&sql).await.unwrap_err();
+    let db = err.as_db_error().expect("a server error");
+    assert_eq!(db.code().code(), "42501", "{db:?}");
+    assert!(db.message().contains("[files] users"), "{db:?}");
 }
 
 #[tokio::test]

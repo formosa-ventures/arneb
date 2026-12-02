@@ -375,8 +375,17 @@ pub struct CatalogManager {
     /// [`CatalogManager::with_session_privileges`]).
     session_privileges: Option<Arc<SessionPrivileges>>,
     /// Resolves files a query reads directly (`read_parquet`, `FROM
-    /// 'path'`). `None`: reading files is turned off.
-    files: Option<Arc<dyn FileResolver>>,
+    /// 'path'`) and says who may. `None`: reading files is turned off.
+    files: Option<Arc<FileAccess>>,
+}
+
+/// The resolver behind direct file reads and the users allowed to use it.
+#[derive(Debug)]
+struct FileAccess {
+    resolver: Arc<dyn FileResolver>,
+    /// `Some`: only these users may read files. `None`: every user may,
+    /// unless access rules are configured.
+    users: Option<Vec<String>>,
 }
 
 /// Files a query reads directly, as the planner asks for them.
@@ -438,25 +447,50 @@ impl CatalogManager {
 
     /// Lets queries read files directly through `resolver`. Views made from
     /// this manager keep it.
-    pub fn with_file_resolver(mut self, resolver: Arc<dyn FileResolver>) -> Self {
-        self.files = Some(resolver);
+    ///
+    /// File reads bypass the table rules of every catalog (a path can name
+    /// the files behind any table), so who may read them is set here:
+    /// `users` lists the users who may. Without a list, every user may when
+    /// no access rules are configured, and nobody may when they are.
+    pub fn with_file_resolver(
+        mut self,
+        resolver: Arc<dyn FileResolver>,
+        users: Option<Vec<String>>,
+    ) -> Self {
+        self.files = Some(Arc::new(FileAccess { resolver, users }));
         self
     }
 
     /// Resolves files a query reads directly. Fails when reading files is
-    /// turned off.
+    /// turned off, and with [`CatalogError::AccessDenied`] when the session
+    /// user may not read files (see [`Self::with_file_resolver`]).
     pub async fn resolve_files(
         &self,
         request: &FileScanRequest,
     ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
-        let Some(resolver) = &self.files else {
+        let Some(files) = &self.files else {
             return Err(CatalogError::Files(format!(
                 "cannot read {}: reading files directly is turned off on this server \
                  ([files] enabled = true turns it on)",
                 request.path
             )));
         };
-        resolver.resolve(request).await
+        let user = self
+            .access
+            .as_ref()
+            .map(|a| a.user.as_str())
+            .or(self.session_user.as_deref());
+        let allowed = match &files.users {
+            Some(users) => user.is_some_and(|u| users.iter().any(|allowed| allowed == u)),
+            None => self.access.is_none(),
+        };
+        if !allowed {
+            return Err(CatalogError::AccessDenied(format!(
+                "Cannot read files directly: {} is not listed in [files] users",
+                user.map_or_else(|| "the session user".to_string(), |u| format!("user {u}"))
+            )));
+        }
+        files.resolver.resolve(request).await
     }
 
     /// Returns a session view of this manager that shares every registered
@@ -2566,5 +2600,59 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TableStatistics>();
         assert_send_sync::<ColumnStatistics>();
+    }
+
+    #[derive(Debug)]
+    struct OneFile;
+
+    #[async_trait]
+    impl FileResolver for OneFile {
+        async fn resolve(
+            &self,
+            request: &FileScanRequest,
+        ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
+            let reference = TableReference::table(request.path.clone());
+            Ok((reference, Arc::new(MemoryTable::new(test_columns()))))
+        }
+    }
+
+    /// File reads bypass table rules, so with access rules configured a
+    /// user needs to be listed in `[files] users`; without rules, a list
+    /// still restricts and no list lets everyone read.
+    #[tokio::test]
+    async fn who_may_read_files() {
+        let manager = |users: Option<Vec<&str>>| {
+            CatalogManager::new("memory", "default").with_file_resolver(
+                Arc::new(OneFile),
+                users.map(|u| u.into_iter().map(String::from).collect()),
+            )
+        };
+        let rules =
+            || Arc::new(AccessRules::from_json(r#"{"catalogs": [{"allow": "all"}]}"#).unwrap());
+        async fn allowed(m: &CatalogManager) -> bool {
+            let request = FileScanRequest {
+                path: "/data/x.parquet".to_string(),
+                format: None,
+                options: Vec::new(),
+            };
+            match m.resolve_files(&request).await {
+                Ok(_) => true,
+                Err(CatalogError::AccessDenied(_)) => false,
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        // No rules, no list: everyone.
+        assert!(allowed(&manager(None)).await);
+        assert!(allowed(&manager(None).with_session_user("bob")).await);
+        // Rules, no list: nobody, even with a catch-all rule.
+        assert!(!allowed(&manager(None).with_access("alice", rules())).await);
+        // A list: only the users on it, with or without rules.
+        let listed = manager(Some(vec!["alice"]));
+        assert!(allowed(&listed.with_access("alice", rules())).await);
+        assert!(!allowed(&listed.with_access("bob", rules())).await);
+        assert!(allowed(&listed.with_session_user("alice")).await);
+        assert!(!allowed(&listed.with_session_user("bob")).await);
+        assert!(!allowed(&listed).await, "no known user");
     }
 }

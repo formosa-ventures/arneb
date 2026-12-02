@@ -394,13 +394,18 @@ format = "csv"
 
 `read_parquet('data/*.parquet')` and `FROM 'data/x.parquet'` read files
 without registering them (see [Reading Files](/sql/files)). They are off by
-default, because they let every user who may run queries read any file the
-server process can read.
+default, because a user who may read files can read any file the server
+process can read, including the files behind tables that access rules hide
+from them.
 
 ```toml
 [files]
-enabled = true   # ARNEB_FILES_ENABLED; coordinator and standalone only
+enabled = true          # ARNEB_FILES_ENABLED; coordinator and standalone only
+users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 ```
+
+`users` lists who may read files. Without it, every user may when no access
+rules are configured, and nobody may when they are.
 
 ## Object Store Configuration
 

@@ -35,10 +35,16 @@ server's working directory.
 |---|---|
 | `*` | Any characters within one path segment |
 | `?` | One character within a segment |
-| `[abc]` | One of the listed characters |
+| `[abc]`, `[a-z]` | One of the listed characters, or one in a range |
+| `[!abc]`, `[^a-z]` | One character not listed or not in the range |
 | `**` | Any number of segments, including none |
 
 Files are read in path order. A glob that matches no file is an error.
+
+In a cluster, the coordinator lists the files and each worker opens the ones
+it is given on its own. A local path must therefore name the same files at
+the same path on every worker (a shared mount, for example); otherwise use an
+object-store URI.
 
 ## Formats
 
@@ -78,14 +84,21 @@ Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 
 ## Turning it on
 
-Reading files lets a user read any file the server process can read, so a
-server keeps it off unless you turn it on:
+A user who may read files can read any file the server process can,
+including the files behind tables that [access rules](/guide/access-control)
+hide from them. A server therefore keeps it off unless you turn it on:
 
 ```toml
 [files]
-enabled = true   # ARNEB_FILES_ENABLED
+enabled = true          # ARNEB_FILES_ENABLED
+users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 ```
 
-Only the coordinator (or a standalone server) needs the setting. When it is
-off, `read_parquet` and quoted paths fail with
+`users` lists the users who may read files. Without it, every user may when
+no access rules are configured, and nobody may when they are, so a server
+with access rules needs the list. Other users get a permission error
+(`42501`) naming `[files] users`.
+
+Only the coordinator (or a standalone server) needs the settings. When
+reading files is off, `read_parquet` and quoted paths fail with
 `reading files directly is turned off on this server`.

@@ -62,6 +62,10 @@ so `RUST_LOG=info` plus a grep is usually the check.
 - [ ] **Admins are named.**
   - `admin_users` (`ARNEB_ADMIN_USERS`) grants the manage API.
   - Nothing grants it by default, and under `none` every manage call is refused.
+- [ ] **Reading files is off, or limited to named users.**
+  - `[files] enabled` (`ARNEB_FILES_ENABLED`) lets SQL read any file the server can, through its storage credentials, including the files behind tables the rules hide.
+  - With access rules loaded, only the users in `[files] users` (`ARNEB_FILES_USERS`) may read files. List only users who may read everything the server's storage credentials reach.
+  - See [Reading Files](/sql/files#turning-it-on).
 - [ ] **PostgreSQL catalogs use a least-privilege database role.** Arneb's rules cover the tables a user names, but a PostgreSQL view's underlying tables are governed only by the catalog's own role.
 
 **Check:**

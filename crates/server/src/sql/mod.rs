@@ -50,6 +50,12 @@ pub(crate) struct SqlArgs {
     /// Print each statement's run time.
     #[arg(long)]
     timing: bool,
+
+    /// Cap the memory statements use (e.g. 4GB, 512MiB, or bytes); joins,
+    /// aggregations and sorts spill to disk to stay under it. Unlimited
+    /// by default.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    memory_limit: Option<usize>,
 }
 
 /// Exit status after a failed statement or command.
@@ -76,6 +82,19 @@ pub(crate) fn run(args: SqlArgs) -> i32 {
         eprintln!("Error: --format parquet writes a file: name it with -o PATH");
         return EXIT_USAGE;
     }
+    // Two files with one name would replace each other's table.
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for file in &args.files {
+        let name = table_name(file);
+        if let Some((_, other)) = seen.iter().find(|(n, _)| *n == name) {
+            eprintln!(
+                "Error: both {other} and {file} would be table {name}: open one of them, \
+                 or query the other with read_parquet / read_csv / read_json"
+            );
+            return EXIT_USAGE;
+        }
+        seen.push((name, file));
+    }
     let mut session = match Session::open(&args) {
         Ok(session) => session,
         Err(e) => {
@@ -99,13 +118,17 @@ pub(crate) fn run(args: SqlArgs) -> i32 {
                     return EXIT_ERROR;
                 }
             };
-            if let Err(code) = session.run_script(&text) {
-                return code;
+            match session.run_script(&text) {
+                Ok(Flow::Continue) => {}
+                Ok(Flow::Quit) => return 0,
+                Err(code) => return code,
             }
         }
         for command in &args.commands {
-            if let Err(code) = session.run_script(command) {
-                return code;
+            match session.run_script(command) {
+                Ok(Flow::Continue) => {}
+                Ok(Flow::Quit) => return 0,
+                Err(code) => return code,
             }
         }
         return 0;
@@ -117,10 +140,7 @@ pub(crate) fn run(args: SqlArgs) -> i32 {
             eprintln!("Error: cannot read stdin: {e}");
             return EXIT_ERROR;
         }
-        return match session.run_script(&text) {
-            Ok(()) => 0,
-            Err(code) => code,
-        };
+        return session.run_script(&text).err().unwrap_or(0);
     }
 
     session.repl();
@@ -163,7 +183,11 @@ impl Session {
         // The connection's statements run as tasks on this runtime.
         let conn = {
             let _guard = runtime.enter();
-            arneb::Connection::open_in_memory().map_err(|e| e.to_string())?
+            let mut options = arneb::OpenOptions::default();
+            if let Some(bytes) = args.memory_limit {
+                options = options.with_memory_limit(bytes);
+            }
+            arneb::Connection::open_in_memory_with(options).map_err(|e| e.to_string())?
         };
         Ok(Self {
             conn,
@@ -229,17 +253,22 @@ impl Session {
     }
 
     /// Runs every statement and command in `text`, stopping at the first
-    /// failure with the exit status to return.
-    fn run_script(&mut self, text: &str) -> Result<(), i32> {
+    /// failure with the exit status to return, or at `.quit` (returned so
+    /// the caller stops too).
+    fn run_script(&mut self, text: &str) -> Result<Flow, i32> {
         let mut parts = split(text);
         if let Some(rest) = parts.rest.take() {
             // The last statement may leave out its `;`.
             parts.items.push(Item::Sql(rest));
         }
+        let mut flow = Flow::Continue;
         for item in parts.items {
             match self.run_item(&item) {
                 Ok(Flow::Continue) => {}
-                Ok(Flow::Quit) => return Ok(()),
+                Ok(Flow::Quit) => {
+                    flow = Flow::Quit;
+                    break;
+                }
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return Err(EXIT_ERROR);
@@ -249,7 +278,8 @@ impl Session {
         self.flush().map_err(|e| {
             eprintln!("Error: {e}");
             EXIT_ERROR
-        })
+        })?;
+        Ok(flow)
     }
 
     fn run_item(&mut self, item: &Item) -> Result<Flow, String> {
@@ -307,11 +337,25 @@ impl Session {
         schema: &SchemaRef,
         batches: &[RecordBatch],
     ) -> Result<(), String> {
+        self.with_output(|out| format::write_text(format, schema, batches, out))
+    }
+
+    /// Writes plain text (help, the format name, `.schema`) where results go.
+    fn emit_plain(&mut self, text: &str) -> Result<(), String> {
+        self.with_output(|out| out.write_all(text.as_bytes()).map_err(|e| e.to_string()))
+    }
+
+    /// Runs `write` against the current output: stdout, or the `\o` file,
+    /// opened on first use.
+    fn with_output(
+        &mut self,
+        write: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+    ) -> Result<(), String> {
         match &mut self.output {
             Output::Stdout => {
                 let stdout = std::io::stdout();
                 let mut out = stdout.lock();
-                format::write_text(format, schema, batches, &mut out)?;
+                write(&mut out)?;
                 out.flush().map_err(|e| e.to_string())
             }
             Output::File { path, writer } => {
@@ -321,7 +365,7 @@ impl Session {
                     *writer = Some(std::io::BufWriter::new(file));
                 }
                 let out = writer.as_mut().expect("opened above");
-                format::write_text(format, schema, batches, out)
+                write(out)
             }
         }
     }
@@ -364,7 +408,7 @@ impl Session {
         }
         match command {
             ".quit" | ".exit" | "\\q" => return Ok(Flow::Quit),
-            ".help" | "\\?" | "\\h" => println!("{HELP}"),
+            ".help" | "\\?" | "\\h" => self.emit_plain(&format!("{HELP}\n"))?,
             ".tables" | "\\dt" => self.list_tables()?,
             "\\d" => match argument {
                 None => self.list_tables()?,
@@ -372,7 +416,10 @@ impl Session {
             },
             ".schema" => self.show_schema(argument)?,
             ".mode" => match argument {
-                None => println!("{}", self.format.name()),
+                None => {
+                    let name = format!("{}\n", self.format.name());
+                    self.emit_plain(&name)?;
+                }
                 Some(name) => {
                     self.format = OutputFormat::parse(name).ok_or_else(|| {
                         format!(
@@ -460,8 +507,7 @@ impl Session {
                 columns.join(",\n")
             ));
         }
-        print!("{text}");
-        std::io::stdout().flush().map_err(|e| e.to_string())
+        self.emit_plain(&text)
     }
 
     /// The interactive loop: reads statements until `.quit` or Ctrl-D.
@@ -590,9 +636,54 @@ fn table_name(path: &str) -> String {
     name
 }
 
+/// Parses a size for `--memory-limit`: bytes, or a number with a unit.
+/// KB, MB, GB and TB are powers of 1000; KiB, MiB, GiB and TiB of 1024.
+fn parse_size(text: &str) -> Result<usize, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number
+        .parse()
+        .map_err(|_| format!("{text} is not a size: use bytes or e.g. 4GB, 512MiB"))?;
+    let scale: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "tb" => 1e12,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        other => {
+            return Err(format!(
+                "unknown size unit {other}: use B, KB, MB, GB, TB, KiB, MiB, GiB or TiB"
+            ))
+        }
+    };
+    let bytes = number * scale;
+    if bytes < 1.0 || bytes > usize::MAX as f64 {
+        return Err(format!("{text} is out of range"));
+    }
+    Ok(bytes as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_parse_with_decimal_and_binary_units() {
+        assert_eq!(parse_size("1024"), Ok(1024));
+        assert_eq!(parse_size("4GB"), Ok(4_000_000_000));
+        assert_eq!(parse_size("512MiB"), Ok(512 * 1024 * 1024));
+        assert_eq!(parse_size("1.5 kib"), Ok(1536));
+        assert!(parse_size("0").is_err());
+        assert!(parse_size("4 parsecs").is_err());
+        assert!(parse_size("GB").is_err());
+    }
 
     #[test]
     fn tables_are_named_after_their_files() {

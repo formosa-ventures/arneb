@@ -17,6 +17,10 @@ GROUP BY 1 ORDER BY 2 DESC;
 
 Each file named on the command line becomes a table named after the file:
 `data/trips.parquet` is `trips`, and `Sales-2024.csv` is `sales_2024`.
+Two files that would get the same name (`a/sales.csv` and `b/sales.csv`) are
+an error (exit status 2): open one, and query the other with `read_csv(...)`.
+A path with `[` or `%` in its file name cannot be opened this way, since
+those characters are read as a glob or URL escape.
 
 | Extension | Read as |
 |---|---|
@@ -46,7 +50,8 @@ REPL carries on.
 
 In the REPL a statement can span lines: input is read until a `;`. History
 is kept in `~/.arneb_history`. Ctrl-C cancels a running statement, or
-clears the line being typed. Ctrl-D or `.quit` exits.
+clears the line being typed. Ctrl-D or `.quit` exits. In a script, `.quit`
+ends the whole run, including any `-c` or `-f` after it, with status 0.
 
 ## Output
 
@@ -63,7 +68,8 @@ session:
 | `parquet` | A Parquet file; needs `-o` or `\o` |
 
 `-o PATH` (or `\o PATH` in a session) writes results to a file instead of
-stdout. Text results are appended to it in turn. A Parquet result replaces
+stdout. Text results, and the text of `.schema`, `.mode` and `.help`, are
+appended to it in turn. A Parquet result replaces
 the file. `\o` with no file goes back to stdout.
 
 ```text
@@ -93,6 +99,9 @@ A meta command starts a line, where a statement would start.
 - Tables live in memory for the session. `CREATE TABLE`, CTAS, `INSERT`,
   `DELETE` and `DROP TABLE` work on in-memory tables, which are gone when
   `arneb sql` exits. Opened files are read-only.
-- A result is held in memory before it is written.
+- A result is held in memory before it is written. `--memory-limit SIZE`
+  (`4GB`, `512MiB`, or bytes) caps what statements use, so joins,
+  aggregations and sorts spill to disk; the final result still has to fit.
+  Streaming results as they arrive is planned.
 - Statements run on this machine. Remote mode (`arneb sql --server ...`) is
   planned.

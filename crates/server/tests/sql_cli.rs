@@ -152,3 +152,62 @@ fn a_failing_statement_stops_with_a_non_zero_exit() {
     let usage = arneb_sql(&["--format", "parquet", "-c", "SELECT 1"], None);
     assert_eq!(usage.status.code(), Some(2));
 }
+
+#[test]
+fn two_files_with_one_table_name_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    std::fs::create_dir(dir.path().join("b")).unwrap();
+    std::fs::write(dir.path().join("a/sales.csv"), "x\n1\n").unwrap();
+    std::fs::write(dir.path().join("b/sales.csv"), "x\n2\n").unwrap();
+    let out = arneb_sql(
+        &[
+            path(&dir.path().join("a/sales.csv")),
+            path(&dir.path().join("b/sales.csv")),
+            "-c",
+            "SELECT 1",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("would be table sales"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn quit_stops_the_whole_run() {
+    let out = arneb_sql(&["-c", ".quit", "-c", "SELECT 42"], None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "");
+
+    let out = arneb_sql(&[], Some("SELECT 1;\n.quit\nSELECT 42;\n"));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!text(&out.stdout).contains("42"), "{}", text(&out.stdout));
+}
+
+#[test]
+fn output_file_captures_meta_command_text() {
+    let dir = tempfile::tempdir().unwrap();
+    data(dir.path());
+    let file = dir.path().join("schema.sql");
+    let script = format!("\\o {}\n.schema orders\n.mode\n\\o\n", path(&file));
+    let out = arneb_sql(&[path(&dir.path().join("orders.csv"))], Some(&script));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.starts_with("CREATE TABLE orders ("), "{written}");
+    assert!(written.ends_with("table\n"), "{written}");
+}
+
+#[test]
+fn memory_limit_takes_a_size() {
+    let out = arneb_sql(&["--memory-limit", "512MiB", "-c", "SELECT 42 AS x"], None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("42"));
+
+    let out = arneb_sql(&["--memory-limit", "lots", "-c", "SELECT 1"], None);
+    assert_eq!(out.status.code(), Some(2));
+}

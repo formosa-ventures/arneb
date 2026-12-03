@@ -8,7 +8,7 @@ mod params;
 mod pipeline;
 pub mod runtime_queries;
 
-pub use engine::{node_memory_pool, Engine, EngineBuilder};
+pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
 pub use params::{bind_parameters, parameter_count};
 
 pub use pipeline::{

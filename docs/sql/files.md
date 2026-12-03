@@ -1,7 +1,7 @@
 # Reading Files
 
-Arneb can query Parquet and CSV files directly, without registering a table
-first.
+Arneb can query Parquet, CSV and newline-delimited JSON files directly,
+without registering a table first.
 This is an extension to Trino SQL, modeled on DuckDB:
 
 ```sql
@@ -13,6 +13,9 @@ SELECT * FROM 'data/events/2026-12-01.parquet' AS e WHERE e.user_id = 42;
 
 -- CSV, with its options named
 SELECT city, sum(amount) FROM read_csv('sales/*.csv', delim => ';') GROUP BY city;
+
+-- Newline-delimited JSON: one object per line
+SELECT level, count(*) FROM read_json('logs/2026-12-*.ndjson') GROUP BY level;
 
 -- Object stores work the same way
 SELECT region, sum(amount)
@@ -52,7 +55,8 @@ object-store URI.
 |---|---|
 | `read_parquet('path')` | Parquet |
 | `read_csv('path', ...)` | CSV, with the options below |
-| `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet, `.csv` / `.tsv` is CSV with the default options |
+| `read_json('path', ...)` | Newline-delimited JSON (one object per line) |
+| `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet, `.csv` / `.tsv` is CSV with the default options, `.json` / `.jsonl` / `.ndjson` is newline-delimited JSON |
 
 The columns are qualified with the alias, or without one, with the function
 name (`read_parquet`) or the file name up to its first `.` (`events` for
@@ -65,8 +69,15 @@ query. Columns are matched by position, so with `header => true` every file's
 header must name the same columns in the same order; a file that differs is
 an error naming both files. Each CSV file is read as one stream, so a large
 file takes little memory but is decoded on one core; split large CSV data
-into several files to read it in parallel. Combining files with different columns (`union_by_name`) and
-`read_json` (newline-delimited JSON) are planned (#368).
+into several files to read it in parallel.
+
+JSON columns are the keys of the first file's objects, up to `sample_size`
+of them, with their types inferred from the values. Every file is read by
+key, so the key order may differ between files, a missing key is `NULL`, and
+a key the sample did not see is not read. Like CSV, each file is one stream.
+
+Combining Parquet or CSV files with different columns (`union_by_name`) is
+planned (#368).
 
 ### CSV options
 
@@ -85,6 +96,17 @@ FROM read_csv('exports/*.txt', header => false, delim => '|')
 
 Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 `VARCHAR` for each column. An empty field is `NULL`.
+
+### JSON options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `sample_size` | `20480` | Objects of the first file the keys and types are inferred from |
+
+A number is `BIGINT`, or `DOUBLE` once any sampled value has a fraction; `true`
+/ `false` is `BOOLEAN`; a string is `VARCHAR`; an array is an `ARRAY` and a
+nested object a `ROW`. A key that is only ever `null` in the sample is
+`VARCHAR`.
 
 ## Turning it on
 

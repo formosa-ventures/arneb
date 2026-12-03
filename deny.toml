@@ -53,10 +53,10 @@ confidence-threshold = 0.8
 # data license; allow it for this crate only rather than workspace-wide.
 exceptions = [
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
-    # The `arneb sql` line editor (rustyline 19) and its Windows clipboard
-    # dependency's error-code crate are under the Boost Software License 1.0,
-    # a permissive license; allow it for these two crates only.
-    { allow = ["BSL-1.0"], crate = "rustyline" },
+    # The Windows clipboard support of the `arneb sql` line editor
+    # (rustyline -> clipboard-win -> error-code) is under the Boost Software
+    # License 1.0, a permissive license; allow it for these two crates only.
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
     { allow = ["BSL-1.0"], crate = "error-code" },
 ]
 

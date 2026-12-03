@@ -1209,27 +1209,37 @@ fn null_columns_as_text(schema: &arrow::datatypes::Schema) -> arrow::datatypes::
 }
 
 /// The table over newline-delimited JSON `files`: the keys and value types
-/// of up to `sample_rows` objects of the first file. Every file is read by
-/// key, so key order may differ between files and a missing key is NULL;
-/// keys the first file's sample lacks are not read.
+/// of up to `sample_rows` objects of the first file that has any (files
+/// with no objects, such as empty ones, are skipped). Every file is read
+/// by key, so key order may differ between files and a missing key is
+/// NULL; keys that sample lacks are not read.
 async fn json_table(
     storage: &StorageRegistry,
     options: &JsonOptions,
     files: Vec<FoundFile>,
 ) -> Result<FilesTable, CatalogError> {
-    let first = &files[0];
-    let sample = sample_lines(storage, first).await?;
-    let (inferred, _) = arrow_json::reader::infer_json_schema(
-        std::io::Cursor::new(sample),
-        Some(options.sample_rows),
-    )
-    .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", first.uri)))?;
-    let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
-        .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", first.uri)))?;
+    let mut schema = Vec::new();
+    for file in &files {
+        let sample = sample_lines(storage, file).await?;
+        let (inferred, _) = arrow_json::reader::infer_json_schema(
+            std::io::Cursor::new(sample),
+            Some(options.sample_rows),
+        )
+        .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
+        schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
+            .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
+        if !schema.is_empty() {
+            break;
+        }
+    }
     if schema.is_empty() {
+        let which = match files.len() {
+            1 => format!("'{}' has", files[0].uri),
+            n => format!("none of the {n} files has"),
+        };
         return Err(CatalogError::Files(format!(
-            "'{}' has no keys in its first {} objects",
-            first.uri, options.sample_rows
+            "{which} keys in its first {} objects",
+            options.sample_rows
         )));
     }
     Ok(FilesTable {
@@ -1363,9 +1373,12 @@ impl DataSource for TextFilesDataSource {
             FilesFormat::Json(_) => {
                 // Objects are read by key: decoding into the projected
                 // schema reads only those keys, and others are skipped.
+                // A key inferred as text because its values mix numbers,
+                // booleans and strings reads them all as text (`1` as '1').
                 let decoder = arrow_json::ReaderBuilder::new(output_schema.clone())
                     .with_batch_size(batch_size)
                     .with_strict_mode(false)
+                    .with_coerce_primitive(true)
                     .build_decoder()
                     .map_err(decoder_error)?;
                 ("JSON", TextDecoder::Json(Box::new(decoder)))
@@ -1394,8 +1407,16 @@ impl DataSource for TextFilesDataSource {
         };
         let batches = futures::stream::try_unfold(state, decode_next_batch).map_err(
             move |e| -> arneb_common::error::ArnebError {
-                ExecutionError::InvalidOperation(format!("cannot read {label} '{path_name}': {e}"))
-                    .into()
+                let message = format!("cannot read {label} '{path_name}': {}", e.message());
+                match e {
+                    TextReadError::Fetch(_) => ExecutionError::InvalidOperation(message),
+                    // Bad content is the data's fault, not the server's.
+                    TextReadError::Decode(_) => ExecutionError::Data {
+                        kind: arneb_common::error::DataErrorKind::InvalidTextRepresentation,
+                        message,
+                    },
+                }
+                .into()
             },
         );
         let inner = match adapter {
@@ -1516,6 +1537,22 @@ impl TextDecoder {
     }
 }
 
+/// Why reading a text file stopped.
+enum TextReadError {
+    /// Its bytes could not be fetched.
+    Fetch(String),
+    /// Its bytes do not decode as the format and columns planned.
+    Decode(String),
+}
+
+impl TextReadError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Fetch(m) | Self::Decode(m) => m,
+        }
+    }
+}
+
 /// A text file being decoded as its bytes arrive.
 struct TextDecodeState {
     bytes: futures::stream::BoxStream<'static, object_store::Result<bytes::Bytes>>,
@@ -1529,11 +1566,13 @@ struct TextDecodeState {
 /// memory stays at one fetched chunk plus one batch, whatever the file size.
 async fn decode_next_batch(
     mut state: TextDecodeState,
-) -> Result<Option<(arrow::array::RecordBatch, TextDecodeState)>, String> {
+) -> Result<Option<(arrow::array::RecordBatch, TextDecodeState)>, TextReadError> {
     loop {
         while state.buffered.is_empty() && !state.eof {
             match state.bytes.next().await {
-                Some(chunk) => state.buffered = chunk.map_err(|e| e.to_string())?,
+                Some(chunk) => {
+                    state.buffered = chunk.map_err(|e| TextReadError::Fetch(e.to_string()))?
+                }
                 None => state.eof = true,
             }
         }
@@ -1541,7 +1580,7 @@ async fn decode_next_batch(
         let decoded = state
             .decoder
             .decode(&state.buffered)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TextReadError::Decode(e.to_string()))?;
         state.buffered = state.buffered.slice(decoded..);
         if state.decoder.is_full(decoded, offered) || (state.eof && decoded == 0) {
             break;
@@ -1550,7 +1589,7 @@ async fn decode_next_batch(
     Ok(state
         .decoder
         .flush()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| TextReadError::Decode(e.to_string()))?
         .map(|batch| (batch, state)))
 }
 

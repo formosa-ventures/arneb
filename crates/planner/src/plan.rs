@@ -822,6 +822,8 @@ pub enum LogicalPlan {
     CreateTable {
         name: TableReference,
         schema: Vec<ColumnInfo>,
+        /// `IF NOT EXISTS`: an existing table is left as it is.
+        if_not_exists: bool,
     },
     /// DROP TABLE statement.
     DropTable {
@@ -841,7 +843,11 @@ pub enum LogicalPlan {
     /// DELETE FROM with optional predicate.
     DeleteFrom {
         table: TableReference,
+        /// The WHERE predicate as written, for display.
         predicate: Option<String>,
+        /// With a predicate: the query reading the rows that stay (those
+        /// for which the predicate is not true, NULL included).
+        keep: Option<Box<LogicalPlan>>,
     },
     /// CREATE VIEW.
     CreateView {

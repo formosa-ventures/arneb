@@ -308,6 +308,8 @@ fn live_batch_stream(
 /// N2-Q18 (2026-05-29): Q18 SF10's 30M-row ExchangeExec→ProjectionExec
 /// path ran 35257 batches @ ~850 rows; ProjectionExec spent 7.2 s mostly
 /// on per-batch overhead. Coalescing to 8192 cuts the batch count ~10×.
+// Only ExchangeExec uses the coalescing stream (and its tests).
+#[cfg_attr(not(feature = "distributed"), allow(dead_code))]
 pub(crate) const COALESCE_TARGET_ROWS: usize = 8192;
 
 /// Buffers consecutive small `RecordBatch`es from `inner` and emits them
@@ -317,6 +319,8 @@ pub(crate) const COALESCE_TARGET_ROWS: usize = 8192;
 /// dropped. On `Pending` it yields `Pending` (keeping the buffer) rather
 /// than emitting a partial batch — safe for pull-based upstreams like
 /// `ExchangeExec`'s Flight stream where batches arrive back-to-back.
+// Only ExchangeExec uses the coalescing stream (and its tests).
+#[cfg_attr(not(feature = "distributed"), allow(dead_code))]
 pub(crate) struct CoalescingStream {
     inner: SendableRecordBatchStream,
     schema: arrow::datatypes::SchemaRef,
@@ -326,6 +330,8 @@ pub(crate) struct CoalescingStream {
     done: bool,
 }
 
+// Only ExchangeExec uses the coalescing stream (and its tests).
+#[cfg_attr(not(feature = "distributed"), allow(dead_code))]
 impl CoalescingStream {
     fn new(inner: SendableRecordBatchStream, target_rows: usize) -> Self {
         let schema = inner.schema();
@@ -401,6 +407,8 @@ impl RecordBatchStream for CoalescingStream {
 /// Wrap `inner` so consecutive small batches are merged up to
 /// `COALESCE_TARGET_ROWS` rows before being emitted. See
 /// [`CoalescingStream`].
+// Only ExchangeExec uses the coalescing stream (and its tests).
+#[cfg_attr(not(feature = "distributed"), allow(dead_code))]
 pub(crate) fn coalesce_stream(inner: SendableRecordBatchStream) -> SendableRecordBatchStream {
     Box::pin(CoalescingStream::new(inner, COALESCE_TARGET_ROWS))
 }

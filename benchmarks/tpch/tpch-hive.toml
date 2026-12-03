@@ -5,7 +5,7 @@
 #   docker compose run tpch-seed  # seed TPC-H SF1 data
 #
 # Usage:
-#   cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml
+#   cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml
 #
 # Queries use fully-qualified names: datalake.tpch.<table>
 # Or set default catalog/schema for unqualified table names.

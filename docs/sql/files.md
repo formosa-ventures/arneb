@@ -72,9 +72,12 @@ file takes little memory but is decoded on one core; split large CSV data
 into several files to read it in parallel.
 
 JSON columns are the keys of the first file's objects, up to `sample_size`
-of them, with their types inferred from the values. Every file is read by
-key, so the key order may differ between files, a missing key is `NULL`, and
-a key the sample did not see is not read. Like CSV, each file is one stream.
+of them, with their types inferred from the values. Files with no objects
+(empty, or blank lines only) are skipped, so the sample comes from the first
+file that has any. Every file is read by key, so the key order may differ
+between files and a missing key is `NULL`. A key the sample did not see is
+not read, silently: when later files add keys, list the files explicitly or
+raise `sample_size` past the first file. Like CSV, each file is one stream.
 
 ### Files with different columns
 
@@ -129,7 +132,12 @@ Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 A number is `BIGINT`, or `DOUBLE` once any sampled value has a fraction; `true`
 / `false` is `BOOLEAN`; a string is `VARCHAR`; an array is an `ARRAY` and a
 nested object a `ROW`. A key that is only ever `null` in the sample is
-`VARCHAR`.
+`VARCHAR`. A key whose values mix types (a number in one object, a string in
+another) is `VARCHAR`, and every value reads as text: `1` as `'1'`, `true`
+as `'true'`.
+
+A value that does not fit its column (an object where the sample saw
+numbers) fails the query with SQLSTATE `22P02`, naming the file.
 
 ## Turning it on
 

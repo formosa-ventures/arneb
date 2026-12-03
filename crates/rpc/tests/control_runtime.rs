@@ -2,7 +2,8 @@
 //! every execution thread is busy, and the work behind a request still
 //! runs on the execution runtime.
 
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arneb_rpc::{BroadcastOutputBuffer, ExchangeClient, FlightState};
@@ -52,16 +53,32 @@ fn serve(
 
 /// Block every thread of `exec` for `hold`, as CPU-bound operators that
 /// never yield do. Returns once all of them are held.
+///
+/// Blockers are spawned one at a time until `EXEC_THREADS` of them run.
+/// A blocking barrier inside the runtime could hang forever: a worker can
+/// pull two blockers into its local queue and block on the first, while the
+/// other worker, parked, never steals the second. Each new spawn from
+/// outside wakes a parked worker, so this always fills every thread.
 fn saturate(exec: &tokio::runtime::Runtime, hold: Duration) {
-    let all_held = Arc::new(Barrier::new(EXEC_THREADS + 1));
-    for _ in 0..EXEC_THREADS {
-        let all_held = all_held.clone();
+    let started = Arc::new(AtomicUsize::new(0));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while started.load(Ordering::SeqCst) < EXEC_THREADS {
+        assert!(
+            Instant::now() < deadline,
+            "the execution threads never all started a blocker"
+        );
+        let before = started.load(Ordering::SeqCst);
+        let started_here = started.clone();
         exec.spawn(async move {
-            all_held.wait();
+            started_here.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(hold);
         });
+        // Give the blocker a moment to start before spawning another.
+        let wait_until = Instant::now() + Duration::from_millis(100);
+        while started.load(Ordering::SeqCst) == before && Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
-    all_held.wait();
 }
 
 fn client() -> tokio::runtime::Runtime {

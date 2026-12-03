@@ -1194,7 +1194,15 @@ fn remove_dynamic_filter_consumers_for_join(
             left: Box::new(remove_dynamic_filter_consumers_for_join(*left, producers)),
             right: Box::new(remove_dynamic_filter_consumers_for_join(*right, producers)),
         },
-        L::CreateTable { name, schema } => L::CreateTable { name, schema },
+        L::CreateTable {
+            name,
+            schema,
+            if_not_exists,
+        } => L::CreateTable {
+            name,
+            schema,
+            if_not_exists,
+        },
         L::DropTable { name, if_exists } => L::DropTable { name, if_exists },
         L::CreateTableAsSelect { name, source } => L::CreateTableAsSelect {
             name,
@@ -1204,7 +1212,15 @@ fn remove_dynamic_filter_consumers_for_join(
             table,
             source: Box::new(remove_dynamic_filter_consumers_for_join(*source, producers)),
         },
-        L::DeleteFrom { table, predicate } => L::DeleteFrom { table, predicate },
+        L::DeleteFrom {
+            table,
+            predicate,
+            keep,
+        } => L::DeleteFrom {
+            table,
+            predicate,
+            keep,
+        },
         L::CreateView { name, sql, plan } => L::CreateView {
             name,
             sql,

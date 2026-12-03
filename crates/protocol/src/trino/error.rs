@@ -151,6 +151,9 @@ impl TrinoError {
             ArnebError::Connector(ConnectorError::TableNotFound(_)) => {
                 (46, "TABLE_NOT_FOUND", USER_ERROR)
             }
+            ArnebError::Connector(ConnectorError::TableAlreadyExists(_)) => {
+                (50, "TABLE_ALREADY_EXISTS", USER_ERROR)
+            }
             ArnebError::Connector(ConnectorError::UnsupportedOperation(_)) => {
                 (13, "NOT_SUPPORTED", USER_ERROR)
             }
@@ -209,6 +212,7 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
         | DataErrorKind::InvalidDatetimeFormat
         | DataErrorKind::NanToInteger => (9, "INVALID_CAST_ARGUMENT"),
         DataErrorKind::DivisionByZero => (8, "DIVISION_BY_ZERO"),
+        DataErrorKind::NotNullViolation => (16, "CONSTRAINT_VIOLATION"),
         _ => (0, "GENERIC_USER_ERROR"),
     }
 }

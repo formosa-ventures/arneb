@@ -2,12 +2,16 @@
 //! pgwire, the Trino listener, the HTTP agent API, MCP and the server
 //! binary. It has no wire-protocol dependencies.
 
+mod command;
 mod engine;
 pub mod memory_table;
+mod params;
 mod pipeline;
 pub mod runtime_queries;
 
+pub use command::CommandExec;
 pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
+pub use params::{bind_parameters, parameter_count};
 
 pub use pipeline::{
     admission_label, check_write_privileges, execute_query, execute_query_capped,

@@ -26,12 +26,12 @@ cargo fmt                                # auto-format
 cargo clippy -- -D warnings              # lint with warnings as errors
 
 # Run the server (standalone — single process, default)
-cargo run --bin arneb
-cargo run --bin arneb -- --config path/to/config.toml
+cargo run --bin arneb -- serve
+cargo run --bin arneb -- serve --config path/to/config.toml
 
 # Run as coordinator + worker (distributed mode)
-cargo run --bin arneb -- --config arneb.toml --port 5432 --role coordinator
-cargo run --bin arneb -- --config worker.toml --role worker
+cargo run --bin arneb -- serve --config arneb.toml --port 5432 --role coordinator
+cargo run --bin arneb -- worker --config worker.toml
 
 # Run TPC-H benchmark
 cd benchmarks/tpch && cargo run --release -- --engine arneb --port 5432
@@ -42,8 +42,8 @@ docker compose run --rm tpch-seed                           # seed TPC-H SF1 dat
 docker compose run --rm iceberg-seed                        # seed Iceberg tables (<hive catalog>.ice.*)
 docker compose up -d postgres                               # PostgreSQL on :5433 for the postgresql connector
 docker compose run --rm pg-tpch-seed                        # TPC-H dims into postgresql.tpch_mixed (mixed layout; same TPCH_SF as tpch-seed)
-cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml  # start Arneb with hive catalog
-cargo run --release --bin arneb -- --config benchmarks/tpch/tpch-mixed.toml  # hive facts + postgresql dims (queries-mixed/)
+cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml  # start Arneb with hive catalog
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed.toml  # hive facts + postgresql dims (queries-mixed/)
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -193,6 +193,11 @@ crates/
 ├── engine/        # The query pipeline every entry point shares: parse → plan →
 │                  # optimize → resolve scalar subqueries → execute locally or via
 │                  # DistributedExecutor. No pgwire/axum/rmcp dependency (v0.3 E1).
+├── arneb/         # Public embedding crate (v0.3 E2): Connection::open_in_memory,
+│                  # sql(), register_batches/parquet/csv, prepared $N statements,
+│                  # cancel(); `blocking` feature. Links no pgwire/axum/rmcp/Flight
+│                  # (scripts/check-embedded-deps.sh; arneb-execution's `distributed`
+│                  # feature gates the Flight ExchangeExec client).
 ├── protocol/      # PostgreSQL wire protocol v3 (Simple + Extended Query) via pgwire,
 │                  # pg_catalog/information_schema metadata handler,
 │                  # type encoding (Arrow → PG), error mapping, SET/SHOW handling;
@@ -251,7 +256,7 @@ SQL String
 CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, BETWEEN, IN, LIKE, IS NULL/NOT NULL, arithmetic, comparison, logical operators, subqueries (IN/EXISTS/scalar)
 
 ### Statements
-SELECT, EXPLAIN, CREATE TABLE, DROP TABLE, CREATE TABLE AS SELECT, INSERT INTO, DELETE FROM, CREATE VIEW, DROP VIEW
+SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog, run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE VIEW / DROP VIEW parse but are not supported yet
 
 ### Advanced DQL
 CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, SUM/AVG/COUNT/MIN/MAX OVER, `ROWS UNBOUNDED PRECEDING` frames), GROUP BY with HAVING, GROUP BY ROLLUP with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases

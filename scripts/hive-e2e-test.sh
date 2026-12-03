@@ -146,7 +146,7 @@ EOF
 
 AWS_ACCESS_KEY_ID=s3admin \
 AWS_SECRET_ACCESS_KEY=s3adminsecret \
-"$ARNEB_BIN" --config /tmp/arneb-e2e-config.toml &
+"$ARNEB_BIN" serve --config /tmp/arneb-e2e-config.toml &
 ARNEB_PID=$!
 
 # Wait for Arneb to be ready

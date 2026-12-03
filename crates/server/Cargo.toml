@@ -44,6 +44,7 @@ uuid.workspace = true
 
 # CLI argument parsing
 clap = { workspace = true }
+clap_complete = { workspace = true }
 
 # Logging
 tracing = { workspace = true }

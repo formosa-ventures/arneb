@@ -2,7 +2,7 @@
 
 Arneb loads configuration from three sources with the following precedence (highest wins):
 
-1. **CLI arguments** (`--port`, `--config`, `--role`)
+1. **CLI arguments** (`--port`, `--config`, `--role`; see [CLI Arguments](#cli-arguments))
 2. **Environment variables** (`ARNEB_PORT`, `ARNEB_BIND_ADDRESS`, etc.)
 3. **Configuration file** (`arneb.toml`)
 4. **Built-in defaults**
@@ -12,7 +12,7 @@ Arneb loads configuration from three sources with the following precedence (high
 By default, Arneb looks for `arneb.toml` in the current directory. Specify a different path with:
 
 ```bash
-cargo run --bin arneb -- --config /path/to/config.toml
+cargo run --bin arneb -- serve --config /path/to/config.toml
 ```
 
 ## Server Settings
@@ -1172,21 +1172,49 @@ value fails startup, and the effective values are logged on `arneb::config`.
 ## CLI Arguments
 
 ```
-arneb [OPTIONS] [COMMAND]
+arneb <COMMAND>
 
 Commands:
-  hash-password      Read a password from stdin and print a SCRAM-SHA-256
-                     verifier for [[auth.users]] password_hash
-
-Options:
-  --config <PATH>    Path to configuration file
-  --port <PORT>      Override the pgwire port
-  --role <ROLE>      Server role: standalone, coordinator, or worker
-  --reseed-state     Re-seed the state from the config file, like
-                     POST /api/v2/state/reseed: catalogs, access rules and
-                     settings, and let [[auth.users]] overwrite
-                     state-created users of the same name
+  serve          Start a standalone server (the default) or a coordinator
+  worker         Start a worker that executes tasks for a coordinator
+  config check   Validate a configuration without starting anything
+  hash-password  Read a password from stdin and print a SCRAM-SHA-256
+                 verifier for [[auth.users]] password_hash
+  completions    Print a shell completion script (bash, zsh, fish, ...)
 ```
+
+`arneb serve` and `arneb worker` take the same options:
+
+```
+  --config <PATH>        Path to configuration file
+  --bind <ADDR>          Override the bind address
+  --port <PORT>          Override the pgwire port
+  --trino-port <PORT>    Override the Trino client protocol port
+  --no-trino             Turn the Trino listener off
+  --profile              Per-operator timing on the arneb::profile target
+  --reseed-state         Re-seed the state from the config file, like
+                         POST /api/v2/state/reseed: catalogs, access rules and
+                         settings, and let [[auth.users]] overwrite
+                         state-created users of the same name
+```
+
+`arneb serve` also takes `--role standalone|coordinator` (default
+`standalone`).
+
+`arneb config check [--config <PATH>] [--role standalone|coordinator|worker]`
+loads the configuration the way a start does (the file, then `ARNEB_*`
+variables) and runs the checks a start runs before it binds a port: values,
+`[auth]`, `[tls]` certificate and key, cluster transport, access rules file,
+`[oauth]` and catalog exposure. It prints a summary and exits 0, or names the
+problem and exits 1. It opens no state store, so users, catalogs and rules
+stored there under password auth are not checked.
+
+`arneb completions zsh > ~/.zfunc/_arneb` (or `bash`, `fish`, `elvish`,
+`powershell`) installs shell completion.
+
+The older form without a subcommand, `arneb [--role
+standalone|coordinator|worker] [OPTIONS]`, still starts the server with the
+same options, and logs a deprecation warning.
 
 ## Example: Standalone with Local Files
 

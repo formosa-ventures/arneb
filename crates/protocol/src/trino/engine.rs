@@ -8,7 +8,6 @@ use arneb_catalog::CatalogManager;
 use arneb_common::diagnostic::SourceFile;
 use arneb_common::types::DataType;
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::memory_pool::MemoryPool;
 use arrow::array::RecordBatch;
 
 use super::error::TrinoError;
@@ -70,19 +69,16 @@ struct StatementScope {
     virtual_registry: Option<ConnectorRegistry>,
 }
 
-/// Shared engine handles (the same ones the pgwire server holds).
+/// Runs Trino-protocol statements over the shared [`arneb_engine::Engine`].
 pub(crate) struct Engine {
-    pub(crate) catalog_manager: Arc<CatalogManager>,
-    pub(crate) connector_registry: Arc<ConnectorRegistry>,
-    pub(crate) distributed_executor: Option<Arc<dyn DistributedExecutor>>,
-    pub(crate) memory_pool: Arc<dyn MemoryPool>,
-    /// Per-query memory limit on this node (`query_max_memory_per_node`).
-    pub(crate) query_memory_limit: Option<usize>,
-    /// Backs `system.runtime.queries`.
-    pub(crate) query_tracker: Arc<arneb_scheduler::QueryTracker>,
-    /// Access rules checked for the session user; empty allows all
-    /// (file-based-access-control). Live (runtime-config D3).
-    pub(crate) access_rules: arneb_catalog::RulesHandle,
+    pub(crate) core: arneb_engine::Engine,
+}
+
+/// The engine session for a Trino client session.
+fn engine_session(session: &ClientSession) -> arneb_engine::Session {
+    arneb_engine::Session::new(session.user.clone())
+        .with_catalog(session.catalog.clone())
+        .with_schema(session.schema.clone())
 }
 
 fn filter_like(names: Vec<String>, like: &Option<String>) -> Vec<String> {
@@ -127,33 +123,14 @@ impl Engine {
         &self,
         session: &ClientSession,
     ) -> Result<Arc<CatalogManager>, TrinoError> {
-        // One snapshot per statement (runtime-config D3).
-        let Some(rules) = self.access_rules.current() else {
-            return Ok(Arc::clone(&self.catalog_manager));
-        };
-        let view = self
-            .catalog_manager
-            .with_access(session.user.clone(), rules);
-        view.check_execute()
-            .map_err(|e| TrinoError::from_arneb(&e.into(), None))?;
-        Ok(Arc::new(view))
+        self.core
+            .session_catalogs(&arneb_engine::Session::new(session.user.clone()))
+            .map_err(|e| TrinoError::from_arneb(&e, None))
     }
 
     /// Session catalog/schema, falling back to the server defaults.
     fn session_defaults(&self, session: &ClientSession) -> (String, String) {
-        let root = &self.catalog_manager;
-        let catalog = session
-            .catalog
-            .clone()
-            .unwrap_or_else(|| root.default_catalog().to_string());
-        let schema = session.schema.clone().unwrap_or_else(|| {
-            if catalog == root.default_catalog() {
-                root.default_schema().to_string()
-            } else {
-                "default".to_string()
-            }
-        });
-        (catalog, schema)
+        self.core.session_defaults(&engine_session(session))
     }
 
     /// Runs one client statement to completion.
@@ -216,8 +193,8 @@ impl Engine {
                 self.run_sql(
                     sql,
                     &scope.catalogs,
-                    &self.connector_registry,
-                    self.distributed_executor.as_deref(),
+                    self.core.connector_registry(),
+                    self.core.distributed_executor().map(|e| e.as_ref()),
                     row_cap,
                 )
                 .await
@@ -235,28 +212,27 @@ impl Engine {
         session: &ClientSession,
         sql: &str,
     ) -> Result<StatementScope, TrinoError> {
-        let (catalog, schema) = self.session_defaults(session);
-        let root = self.session_root(session)?;
         let virtual_scope = |(cm, registry): (CatalogManager, ConnectorRegistry)| StatementScope {
             catalogs: Arc::new(cm),
             virtual_registry: Some(registry),
         };
-        if crate::runtime_queries::references_runtime_queries(sql) {
-            return Ok(virtual_scope(crate::runtime_queries::runtime_catalog(
-                &self.query_tracker,
-                &root,
-            )));
+        if arneb_engine::runtime_queries::references_runtime_queries(sql) {
+            let root = self.session_root(session)?;
+            return Ok(virtual_scope(
+                arneb_engine::runtime_queries::runtime_catalog(self.core.query_tracker(), &root),
+            ));
         }
         if metadata::references_virtual_metadata(sql) {
+            let (catalog, _) = self.session_defaults(session);
+            let root = self.session_root(session)?;
             return Ok(virtual_scope(
                 metadata::build_virtual_catalogs(&root, &catalog, sql).await,
             ));
         }
-        let catalogs = if catalog == root.default_catalog() && schema == root.default_schema() {
-            root
-        } else {
-            Arc::new(root.with_session_defaults(catalog, schema))
-        };
+        let catalogs = self
+            .core
+            .session_catalogs(&engine_session(session))
+            .map_err(|e| TrinoError::from_arneb(&e, None))?;
         Ok(StatementScope {
             catalogs,
             virtual_registry: None,
@@ -299,8 +275,8 @@ impl Engine {
             catalog_manager,
             registry,
             distributed,
-            &self.memory_pool,
-            self.query_memory_limit,
+            self.core.memory_pool(),
+            self.core.query_memory_limit(),
             tap.as_mut().map(|(rows, sink)| RowCap {
                 rows: *rows,
                 sink: sink as &mut dyn BatchSink,

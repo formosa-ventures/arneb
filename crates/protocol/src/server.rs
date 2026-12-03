@@ -4,7 +4,7 @@ use tokio::net::TcpListener;
 
 use arneb_catalog::CatalogManager;
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use arneb_execution::memory_pool::MemoryPool;
 
 use crate::auth::AuthMethod;
 use crate::handler::{DistributedExecutor, HandlerFactory};
@@ -30,45 +30,40 @@ impl Default for ProtocolConfig {
 /// arneb pipeline: parse → plan → execute → encode results.
 pub struct ProtocolServer {
     config: ProtocolConfig,
-    catalog_manager: Arc<CatalogManager>,
-    connector_registry: Arc<ConnectorRegistry>,
-    distributed_executor: Option<Arc<dyn DistributedExecutor>>,
-    memory_pool: Arc<dyn MemoryPool>,
+    engine: arneb_engine::Engine,
     auth: AuthMethod,
     tls: Option<PgwireTls>,
-    query_memory_limit: Option<usize>,
-    admission: Option<arneb_scheduler::AdmissionController>,
-    statement_timeout: Option<std::time::Duration>,
-    query_tracker: Arc<arneb_scheduler::QueryTracker>,
-    access_rules: arneb_catalog::RulesHandle,
 }
 
 impl ProtocolServer {
+    /// A server over `engine`'s shared state: catalogs, connectors, memory
+    /// pool and per-query limit, admission, default statement timeout,
+    /// query tracker, access rules and distributed executor. Authentication
+    /// and TLS are pgwire's own and are set separately.
+    pub fn from_engine(config: ProtocolConfig, engine: &arneb_engine::Engine) -> Self {
+        Self {
+            config,
+            engine: engine.clone(),
+            auth: AuthMethod::None,
+            tls: None,
+        }
+    }
+
     pub fn new(
         config: ProtocolConfig,
         catalog_manager: Arc<CatalogManager>,
         connector_registry: Arc<ConnectorRegistry>,
     ) -> Self {
-        Self {
+        Self::from_engine(
             config,
-            catalog_manager,
-            connector_registry,
-            distributed_executor: None,
-            memory_pool: Arc::new(UnboundedMemoryPool::new()),
-            auth: AuthMethod::None,
-            tls: None,
-            query_memory_limit: None,
-            admission: None,
-            statement_timeout: None,
-            query_tracker: Arc::new(arneb_scheduler::QueryTracker::new()),
-            access_rules: Default::default(),
-        }
+            &arneb_engine::Engine::builder(catalog_manager, connector_registry).build(),
+        )
     }
 
     /// Record statements in `tracker` (Web UI, `system.runtime.queries`,
     /// `/metrics`) instead of a private one.
     pub fn with_query_tracker(mut self, tracker: Arc<arneb_scheduler::QueryTracker>) -> Self {
-        self.query_tracker = tracker;
+        self.engine = self.engine.to_builder().query_tracker(tracker).build();
         self
     }
 
@@ -87,7 +82,11 @@ impl ProtocolServer {
 
     /// Set the distributed executor for coordinator mode.
     pub fn with_distributed_executor(mut self, executor: Arc<dyn DistributedExecutor>) -> Self {
-        self.distributed_executor = Some(executor);
+        self.engine = self
+            .engine
+            .to_builder()
+            .distributed_executor(Some(executor))
+            .build();
         self
     }
 
@@ -97,14 +96,14 @@ impl ProtocolServer {
     /// startup and threads it here; if unset, defaults to
     /// [`UnboundedMemoryPool`] (no budget enforcement).
     pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>) -> Self {
-        self.memory_pool = pool;
+        self.engine = self.engine.to_builder().memory_pool(pool).build();
         self
     }
 
     /// Limit each statement to `limit` bytes of the memory pool on this node
     /// (`query_max_memory_per_node`; default: no per-query limit).
     pub fn with_query_memory_limit(mut self, limit: Option<usize>) -> Self {
-        self.query_memory_limit = limit;
+        self.engine = self.engine.to_builder().query_memory_limit(limit).build();
         self
     }
 
@@ -114,14 +113,14 @@ impl ProtocolServer {
         mut self,
         admission: Option<arneb_scheduler::AdmissionController>,
     ) -> Self {
-        self.admission = admission;
+        self.engine = self.engine.to_builder().admission(admission).build();
         self
     }
 
     /// Server default `statement_timeout` for sessions that set none
     /// (`[admission] statement_timeout`; default: off).
     pub fn with_statement_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.statement_timeout = timeout;
+        self.engine = self.engine.to_builder().statement_timeout(timeout).build();
         self
     }
 
@@ -130,7 +129,7 @@ impl ProtocolServer {
     /// to share live rules: each statement uses the rules current when it
     /// starts. Default: none, every user reads all.
     pub fn with_access_rules(mut self, rules: impl Into<arneb_catalog::RulesHandle>) -> Self {
-        self.access_rules = rules.into();
+        self.engine = self.engine.to_builder().access_rules(rules.into()).build();
         self
     }
 
@@ -157,10 +156,7 @@ impl ProtocolServer {
         );
 
         let handler_factory = Arc::new(HandlerFactory {
-            catalog_manager: Arc::clone(&self.catalog_manager),
-            connector_registry: Arc::clone(&self.connector_registry),
-            distributed_executor: self.distributed_executor.clone(),
-            memory_pool: Arc::clone(&self.memory_pool),
+            engine: self.engine.clone(),
             auth: self.auth.clone(),
             tls_required: matches!(
                 self.tls,
@@ -169,11 +165,6 @@ impl ProtocolServer {
                     ..
                 })
             ),
-            query_memory_limit: self.query_memory_limit,
-            admission: self.admission.clone(),
-            statement_timeout: self.statement_timeout,
-            query_tracker: self.query_tracker.clone(),
-            access_rules: self.access_rules.clone(),
             backend_keys: Arc::default(),
         });
         let acceptor = self.tls.as_ref().map(|t| t.acceptor.clone());

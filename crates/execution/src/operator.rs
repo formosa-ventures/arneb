@@ -2166,47 +2166,35 @@ impl AggrInfo {
     }
 }
 
+fn agg_spill_from_env(value: Option<&str>) -> bool {
+    matches!(
+        value,
+        None | Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+    )
+}
+
 fn agg_spill_enabled() -> bool {
-    #[cfg(test)]
-    {
-        if let Some(forced) = AGG_SPILL_TEST_OVERRIDE.with(|c| c.get()) {
-            return forced;
-        }
-        let enabled = std::env::var("ARNEB_AGG_SPILL")
-            .map(|v| {
-                matches!(
-                    v.as_str(),
-                    "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
-                )
-            })
-            .unwrap_or(false);
+    let read_env = || {
+        let enabled = agg_spill_from_env(std::env::var("ARNEB_AGG_SPILL").ok().as_deref());
         tracing::info!(
             target: "arneb::config",
             enabled,
             "ARNEB_AGG_SPILL"
         );
         enabled
+    };
+
+    #[cfg(test)]
+    {
+        AGG_SPILL_TEST_OVERRIDE
+            .with(|c| c.get())
+            .unwrap_or_else(read_env)
     }
 
     #[cfg(not(test))]
     {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            let enabled = std::env::var("ARNEB_AGG_SPILL")
-                .map(|v| {
-                    matches!(
-                        v.as_str(),
-                        "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
-                    )
-                })
-                .unwrap_or(false);
-            tracing::info!(
-                target: "arneb::config",
-                enabled,
-                "ARNEB_AGG_SPILL"
-            );
-            enabled
-        })
+        *ENABLED.get_or_init(read_env)
     }
 }
 
@@ -6615,6 +6603,62 @@ mod tests {
         fn drop(&mut self) {
             set_agg_spill_for_test(None);
         }
+    }
+
+    /// Aggregate spill is on unless `ARNEB_AGG_SPILL` turns it off. At TPC-DS
+    /// SF30 it is what lets q78 finish, and an aggregate that fits in the pool
+    /// never spills, so leaving it on costs nothing elsewhere.
+    #[test]
+    fn agg_spill_is_on_when_the_variable_is_unset() {
+        assert!(agg_spill_from_env(None));
+    }
+
+    #[test]
+    fn agg_spill_stays_on_for_every_on_spelling() {
+        for v in ["1", "true", "TRUE", "yes", "YES", "on", "ON"] {
+            assert!(agg_spill_from_env(Some(v)), "{v}");
+        }
+    }
+
+    /// The opt-out: every spelling of "off" turns it off, not only `0`, so a
+    /// deployment that set `ARNEB_AGG_SPILL=false` keeps spill off.
+    #[test]
+    fn agg_spill_turns_off_for_every_off_spelling() {
+        for v in ["0", "false", "FALSE", "no", "NO", "off", "OFF"] {
+            assert!(!agg_spill_from_env(Some(v)), "{v}");
+        }
+    }
+
+    /// The gate the operator consults has the same default: with no override
+    /// and the variable unset, aggregate spill is on.
+    #[test]
+    fn agg_spill_gate_defaults_on_without_the_variable() {
+        if std::env::var_os("ARNEB_AGG_SPILL").is_some() {
+            return; // a value was chosen; the spelling tests cover it
+        }
+        set_agg_spill_for_test(None);
+        assert!(agg_spill_enabled());
+    }
+
+    /// With nothing set, an aggregate whose state outgrows a small pool spills
+    /// and returns every group once with the right totals, instead of failing
+    /// with out-of-memory.
+    #[tokio::test]
+    async fn aggregate_over_a_small_pool_spills_by_default() {
+        if std::env::var_os("ARNEB_AGG_SPILL").is_some() {
+            return; // a value was chosen; the default is not under test
+        }
+        set_agg_spill_for_test(None);
+        let _reset = AggSpillGuard;
+        let n = 20_000;
+        let batches = vec![(0..n).rev().collect::<Vec<i32>>(), (0..n).collect()];
+        let expected: Vec<(i32, i64, i64)> = (0..n).map(|k| (k, 2, 2 * i64::from(k))).collect();
+        // Far below the ~0.5 MB the 20 000 groups need in memory.
+        let tight = count_sum_by_key(
+            batches,
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(64 * 1024)),
+        );
+        assert_eq!(count_sum_rows(&tight).await.unwrap(), expected);
     }
 
     /// With aggregation spill enabled, a GROUP BY whose state fits in the

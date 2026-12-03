@@ -416,7 +416,8 @@ mod tests {
 
     /// A derived table that renames the LEFT JOIN's columns keeps its names
     /// after the dimension moves below: the column order is unchanged, but
-    /// the plan under it names the columns after the tables.
+    /// the plan under it names the columns after the tables. The types match
+    /// the scans', so only the names differ.
     #[test]
     fn a_renaming_projection_over_the_left_join_keeps_its_names() {
         let renamed = LogicalPlan::Projection {
@@ -426,7 +427,7 @@ mod tests {
                 .iter()
                 .map(|n| ColumnInfo {
                     name: n.to_string(),
-                    data_type: DataType::Int64,
+                    data_type: DataType::Int32,
                     nullable: true,
                 })
                 .collect(),

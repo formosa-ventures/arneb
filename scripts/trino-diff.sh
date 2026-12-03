@@ -89,7 +89,7 @@ echo "✓ psql"
 # ---- arneb ----------------------------------------------------------------
 ARNEB_PID=""
 start_arneb() {
-    "$BIN" --config "$CONFIG" --port "$PORT" --no-trino >>"$OUT/arneb.log" 2>&1 &
+    "$BIN" serve --config "$CONFIG" --port "$PORT" --no-trino >>"$OUT/arneb.log" 2>&1 &
     ARNEB_PID=$!
     for _ in $(seq 1 30); do
         psql -h 127.0.0.1 -p "$PORT" -U test -d test -c "SELECT 1" >/dev/null 2>&1 && return 0

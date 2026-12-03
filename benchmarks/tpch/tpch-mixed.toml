@@ -7,7 +7,7 @@
 #   docker compose run --rm pg-tpch-seed         # dims into postgresql.tpch_mixed
 #
 # Usage (standalone; for distributed see docker/arneb-bench/docker-compose.mixed.yml):
-#   cargo run --release --bin arneb -- --config benchmarks/tpch/tpch-mixed.toml
+#   cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed.toml
 #
 # The catalogs are named like the bundled Trino's (`hive`, `postgresql`), so
 # benchmarks/tpch/queries-mixed runs unchanged on both engines.

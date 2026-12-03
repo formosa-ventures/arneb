@@ -45,11 +45,11 @@ start() {
         } >"$run/worker-$n.toml"
     done
 
-    "$ARNEB" --config "$run/coordinator.toml" --role coordinator >"$run/coordinator.log" 2>&1 &
+    "$ARNEB" serve --config "$run/coordinator.toml" --role coordinator >"$run/coordinator.log" 2>&1 &
     echo $! >"$run/coordinator.pid"
     sleep 1
     for n in 1 2; do
-        "$ARNEB" --config "$run/worker-$n.toml" --role worker >"$run/worker-$n.log" 2>&1 &
+        "$ARNEB" worker --config "$run/worker-$n.toml" >"$run/worker-$n.log" 2>&1 &
         echo $! >"$run/worker-$n.pid"
     done
 

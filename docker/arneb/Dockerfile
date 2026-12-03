@@ -5,7 +5,7 @@
 #
 # The image carries no config. Mount one and pass it with --config, e.g.
 #   docker run -v $PWD/arneb.toml:/etc/arneb/config.toml \
-#     ghcr.io/formosa-ventures/arneb --config /etc/arneb/config.toml
+#     ghcr.io/formosa-ventures/arneb serve --config /etc/arneb/config.toml
 # The Web UI bundle is committed under crates/server/frontend, so the build
 # needs no Node toolchain.
 
@@ -34,3 +34,4 @@ WORKDIR /var/lib/arneb
 EXPOSE 5432 6432 8080 9090
 
 ENTRYPOINT ["/usr/local/bin/arneb"]
+CMD ["serve"]

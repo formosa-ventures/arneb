@@ -189,7 +189,7 @@ cargo build --release
 ./target/release/arneb
 
 # Start with data tables
-./target/release/arneb --config arneb.toml
+./target/release/arneb serve --config arneb.toml
 
 # Connect with psql
 psql -h 127.0.0.1 -p 5432
@@ -269,10 +269,10 @@ Coordinator handles SQL parsing, planning, and task dispatch. Workers execute pl
 
 ```bash
 # Start coordinator (accepts SQL on port 5432, Web UI on 6432)
-./target/release/arneb --config arneb.toml --port 5432 --role coordinator
+./target/release/arneb serve --config arneb.toml --port 5432 --role coordinator
 
 # Start worker (separate terminal — Flight RPC only, no pgwire)
-./target/release/arneb --config worker.toml --role worker
+./target/release/arneb worker --config worker.toml
 ```
 
 Worker config (`worker.toml` — no `port` needed since worker has no pgwire):
@@ -341,7 +341,7 @@ docker compose up -d
 docker compose run --rm tpch-seed
 
 # 3. Start Arneb with Hive catalog config
-cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml
+cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml
 
 # 4. Query via psql (or DBeaver / any Postgres client)
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"

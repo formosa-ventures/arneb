@@ -283,7 +283,7 @@ the same column definitions as the Hive seed:
 ```bash
 docker compose run --rm tpch-seed                       # hive.tpch
 docker compose run --rm pg-tpch-seed                    # postgresql.tpch_mixed
-cargo run --release --bin arneb -- --config benchmarks/tpch/tpch-mixed.toml
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed.toml
 python3 benchmarks/tpch/scripts/blast_radius_oracle.py --layout mixed --arneb-host-run
 python3 benchmarks/tpch/scripts/pg_pushdown_evidence.py --queries q05,q11
 ```

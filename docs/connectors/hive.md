@@ -158,7 +158,7 @@ This creates 8 TPC-H tables in the `tpch` schema on RustFS via Trino CTAS.
 ### Step 3: Start Arneb
 
 ```bash
-cargo run --bin arneb -- --config benchmarks/tpch/tpch-hive.toml
+cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml
 ```
 
 The config (`benchmarks/tpch/tpch-hive.toml`) connects to the local HMS and RustFS:

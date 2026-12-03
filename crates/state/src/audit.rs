@@ -313,10 +313,13 @@ impl AuditLog {
     /// turned unwritable just before it.
     fn refused_by_hook(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
-        if self.refuse_next_append.swap(false, Ordering::SeqCst) {
-            return true;
+        {
+            self.refuse_next_append.swap(false, Ordering::SeqCst)
         }
-        false
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            false
+        }
     }
 
     /// Appends `record` as one complete entry (no intent) and syncs it to

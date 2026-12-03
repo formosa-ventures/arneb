@@ -4,10 +4,12 @@
 
 mod engine;
 pub mod memory_table;
+mod params;
 mod pipeline;
 pub mod runtime_queries;
 
 pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
+pub use params::{bind_parameters, parameter_count};
 
 pub use pipeline::{
     admission_label, check_write_privileges, execute_query, execute_query_capped,

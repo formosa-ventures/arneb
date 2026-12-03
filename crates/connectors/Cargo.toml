@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arneb-common = { path = "../common" }
 arneb-catalog = { path = "../catalog" }
-arneb-execution = { path = "../execution" }
+arneb-execution = { path = "../execution", default-features = false }
 arneb-planner = { path = "../planner" }
 arneb-sql-parser = { path = "../sql-parser" }
 arrow.workspace = true

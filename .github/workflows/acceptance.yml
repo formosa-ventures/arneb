@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - "crates/server/**"
+      - "crates/engine/**"
       - "crates/protocol/**"
       - "crates/rpc/**"
       - "crates/scheduler/**"

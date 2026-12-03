@@ -195,6 +195,12 @@ pub enum PlanError {
     #[error("source unavailable: {0}")]
     SourceUnavailable(String),
 
+    /// Files a query reads directly (`read_parquet`, `FROM 'path'`) could
+    /// not be read: none match, a format is unknown, schemas disagree, or
+    /// reading files is turned off.
+    #[error("{0}")]
+    Files(String),
+
     /// An internal planner invariant was violated. These errors carry no
     /// location because they point at engine-internal state rather than
     /// user SQL.
@@ -220,6 +226,7 @@ impl PlanError {
             PlanError::TableNotFound(_)
             | PlanError::AccessDenied(_)
             | PlanError::SourceUnavailable(_)
+            | PlanError::Files(_)
             | PlanError::InternalError(_) => None,
         }
     }
@@ -435,6 +442,11 @@ pub enum CatalogError {
     /// caller does not mistake an outage for a missing object.
     #[error("catalog unavailable: {0}")]
     Unavailable(String),
+
+    /// Files a query reads directly could not be resolved (see
+    /// [`PlanError::Files`]).
+    #[error("{0}")]
+    Files(String),
 }
 
 /// Errors from configuration loading.

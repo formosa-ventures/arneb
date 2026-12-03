@@ -693,6 +693,83 @@ pub enum TableFactor {
         /// Optional replacement names for its columns.
         column_aliases: Vec<String>,
     },
+    /// Files read directly: `read_parquet('data/*.parquet')`,
+    /// `read_csv('x.csv', header => true)`, `read_json('x.ndjson')`, or a
+    /// quoted path such as `'data/*.parquet'`.
+    Files {
+        /// What to read, and how.
+        scan: FileScan,
+        /// Optional alias for the files' rows.
+        alias: Option<String>,
+        /// Column names supplied with the alias.
+        column_aliases: Vec<String>,
+    },
+}
+
+/// Files a query reads directly, without a catalog table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileScan {
+    /// A local path or an object-store URI (`s3://`, `gs://`, `az://`), with
+    /// optional `*`, `?` and `**` wildcards.
+    pub path: String,
+    /// The table function's format; `None` for a quoted path, whose format
+    /// comes from its extension.
+    pub format: Option<FileScanFormat>,
+    /// Named options (`header => true`), names lower-cased, values as their
+    /// literal text (`'|'` is `|`, `true` is `true`).
+    pub options: Vec<(String, String)>,
+}
+
+impl FileScan {
+    /// The name the files' columns are qualified with when there is no
+    /// alias: the table function's name, or the path's last segment up to
+    /// its first `.` (`events` for `'data/events.parquet'`).
+    pub fn default_qualifier(&self) -> String {
+        match self.format {
+            Some(format) => format.function_name().to_string(),
+            None => {
+                let last = self.path.rsplit('/').next().unwrap_or(&self.path);
+                let stem = last.split('.').next().unwrap_or(last);
+                if stem.is_empty() {
+                    last.to_string()
+                } else {
+                    stem.to_string()
+                }
+            }
+        }
+    }
+}
+
+/// A file format a table function reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileScanFormat {
+    /// `read_parquet`.
+    Parquet,
+    /// `read_csv`.
+    Csv,
+    /// `read_json` (newline-delimited JSON).
+    Json,
+}
+
+impl FileScanFormat {
+    /// The format named by table function `name` (case-insensitive).
+    pub fn from_function(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "read_parquet" => Some(Self::Parquet),
+            "read_csv" => Some(Self::Csv),
+            "read_json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    /// The table function that reads this format.
+    pub fn function_name(self) -> &'static str {
+        match self {
+            Self::Parquet => "read_parquet",
+            Self::Csv => "read_csv",
+            Self::Json => "read_json",
+        }
+    }
 }
 
 /// A JOIN clause.

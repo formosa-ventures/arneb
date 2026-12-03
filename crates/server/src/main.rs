@@ -454,7 +454,30 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
         "default catalog and schema (the first [[catalogs]] entry if served, else the \
          first served catalog by name, else file or memory)"
     );
-    let catalog_manager = CatalogManager::new(default_catalog, default_schema);
+    // 5.1. Files read directly in SQL. Every node registers the connector
+    // that reads them, so workers can scan what the coordinator planned;
+    // only a coordinator or standalone node with `[files] enabled` lets
+    // queries name files.
+    let files_storage = Arc::new(StorageRegistry::with_config(
+        config.storage.to_cloud_config(),
+    ));
+    let files_enabled = config.files.enabled && !matches!(role, ServerRole::Worker);
+    let mut catalog_manager = CatalogManager::new(default_catalog, default_schema);
+    if files_enabled {
+        catalog_manager = catalog_manager.with_file_resolver(
+            Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
+                &files_storage,
+            ))),
+            config.files.users.clone(),
+        );
+    }
+    tracing::info!(
+        target: "arneb::config",
+        files_enabled,
+        files_users = ?config.files.users,
+        "reading files directly in SQL ([files] enabled / ARNEB_FILES_ENABLED; \
+         coordinator and standalone only)"
+    );
 
     // Register memory catalog (empty)
     let mem_schema = Arc::new(MemorySchema::new());
@@ -465,6 +488,12 @@ async fn run(control: tokio::runtime::Handle) -> Result<()> {
 
     let connector_registry = ConnectorRegistry::new();
     connector_registry.register("memory", Arc::new(mem_factory));
+    connector_registry.register(
+        arneb_connectors::files::FILES_CATALOG,
+        Arc::new(arneb_connectors::files::FilesConnectorFactory::new(
+            files_storage,
+        )),
+    );
 
     // 6. Register file tables from config
     let global_cloud_config = config.storage.to_cloud_config();

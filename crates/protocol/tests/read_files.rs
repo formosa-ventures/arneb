@@ -1,0 +1,222 @@
+//! Reading files directly: `read_parquet('glob')` and `FROM 'path'`, over
+//! pgwire, with the files resolver on and off.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use arneb_catalog::CatalogManager;
+use arneb_connectors::files::{FilesConnectorFactory, FilesResolver, FILES_CATALOG};
+use arneb_connectors::{ConnectorRegistry, StorageRegistry};
+use arneb_protocol::{ProtocolConfig, ProtocolServer};
+use arrow::array::{Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use tokio::net::TcpListener;
+use tokio_postgres::{NoTls, SimpleQueryMessage};
+
+/// Writes `ids` (with `name` = `n<id>`) to a Parquet file at `path`.
+fn write_parquet(path: &Path, ids: &[i64]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(
+                ids.iter().map(|i| format!("n{i}")).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+async fn client(files: bool) -> tokio_postgres::Client {
+    client_with(files, None).await
+}
+
+/// A client connected as `ann`; `users` is the `[files] users` list.
+async fn client_with(files: bool, users: Option<&[&str]>) -> tokio_postgres::Client {
+    let storage = Arc::new(StorageRegistry::new());
+    let mut cm = CatalogManager::new("memory", "default");
+    if files {
+        cm = cm.with_file_resolver(
+            Arc::new(FilesResolver::new(storage.clone())),
+            users.map(|u| u.iter().map(|s| s.to_string()).collect()),
+        );
+    }
+    let registry = ConnectorRegistry::new();
+    registry.register(FILES_CATALOG, Arc::new(FilesConnectorFactory::new(storage)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = ProtocolServer::new(
+        ProtocolConfig {
+            bind_address: format!("127.0.0.1:{port}"),
+        },
+        Arc::new(cm),
+        Arc::new(registry),
+    );
+    tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+    let (client, conn) =
+        tokio_postgres::connect(&format!("host=127.0.0.1 port={port} user=ann"), NoTls)
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    client
+}
+
+fn rows(messages: &[SimpleQueryMessage]) -> Vec<Vec<String>> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(
+                (0..r.len())
+                    .map(|i| r.get(i).unwrap_or("NULL").to_string())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A directory with `a.parquet` (ids 1-3), `b.parquet` (ids 4-5) and an
+/// unrelated `notes.txt`.
+fn dataset() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_parquet(&dir.path().join("a.parquet"), &[1, 2, 3]);
+    write_parquet(&dir.path().join("b.parquet"), &[4, 5]);
+    std::fs::write(dir.path().join("notes.txt"), "not parquet").unwrap();
+    dir
+}
+
+/// `[files] users` limits file reads to the users it lists; the pgwire
+/// connection's user is the one checked.
+#[tokio::test]
+async fn only_listed_users_read_files() {
+    let dir = dataset();
+    let sql = format!(
+        "SELECT count(*) FROM read_parquet('{}/*.parquet')",
+        dir.path().display()
+    );
+
+    let listed = client_with(true, Some(&["ann"])).await;
+    assert_eq!(rows(&listed.simple_query(&sql).await.unwrap()), [["5"]]);
+
+    let unlisted = client_with(true, Some(&["bob"])).await;
+    let err = unlisted.simple_query(&sql).await.unwrap_err();
+    let db = err.as_db_error().expect("a server error");
+    assert_eq!(db.code().code(), "42501", "{db:?}");
+    assert!(db.message().contains("[files] users"), "{db:?}");
+}
+
+#[tokio::test]
+async fn read_parquet_reads_every_file_a_glob_matches() {
+    let dir = dataset();
+    let client = client(true).await;
+    let glob = format!("{}/*.parquet", dir.path().display());
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(id), min(name), max(name) FROM read_parquet('{glob}')"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["5", "15", "n1", "n5"]]);
+
+    // Filters, an alias and its qualifier work as on any table.
+    let got = client
+        .simple_query(&format!(
+            "SELECT f.name FROM read_parquet('{glob}') AS f WHERE f.id > 3 ORDER BY f.id"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["n4"], ["n5"]]);
+}
+
+#[tokio::test]
+async fn a_quoted_path_reads_one_file_by_its_extension() {
+    let dir = dataset();
+    let client = client(true).await;
+    let file = dir.path().join("b.parquet");
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT b.id FROM '{}' ORDER BY b.id",
+            file.display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["4"], ["5"]]);
+}
+
+#[tokio::test]
+async fn file_reads_join_each_other() {
+    let dir = dataset();
+    let client = client(true).await;
+    let (a, b) = (dir.path().join("a.parquet"), dir.path().join("b.parquet"));
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM '{}' x CROSS JOIN '{}' y",
+            a.display(),
+            b.display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["6"]]);
+}
+
+#[tokio::test]
+async fn reading_files_fails_clearly() {
+    let dir = dataset();
+    let on = client(true).await;
+    let off = client(false).await;
+    let glob = format!("{}/*.parquet", dir.path().display());
+    let message = |result: Result<Vec<SimpleQueryMessage>, tokio_postgres::Error>| {
+        result
+            .unwrap_err()
+            .as_db_error()
+            .map(|e| e.message().to_string())
+            .unwrap_or_default()
+    };
+
+    let disabled = message(
+        off.simple_query(&format!("SELECT * FROM read_parquet('{glob}')"))
+            .await,
+    );
+    assert!(disabled.contains("turned off"), "{disabled}");
+
+    let none = message(
+        on.simple_query(&format!(
+            "SELECT * FROM read_parquet('{}/*.nothing')",
+            dir.path().display()
+        ))
+        .await,
+    );
+    assert!(none.contains("no files match"), "{none}");
+
+    let unknown = message(
+        on.simple_query(&format!(
+            "SELECT * FROM '{}/notes.txt'",
+            dir.path().display()
+        ))
+        .await,
+    );
+    assert!(unknown.contains("extension"), "{unknown}");
+
+    // `"$files"` names no catalog: files are reached only through read_* and
+    // quoted paths.
+    let hidden = message(
+        on.simple_query(&format!("SELECT * FROM \"$files\".parquet.\"{glob}\""))
+            .await,
+    );
+    assert!(!hidden.is_empty(), "{hidden}");
+}

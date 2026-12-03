@@ -1059,6 +1059,84 @@ mod tests {
         }
     }
 
+    // -- Files read directly --
+
+    fn files_of(sql: &str) -> (FileScan, Option<String>) {
+        let Statement::Query { query, .. } = parse(sql).unwrap() else {
+            panic!("expected Query");
+        };
+        match &select_body(&query).from[0].relation {
+            TableFactor::Files { scan, alias, .. } => (scan.clone(), alias.clone()),
+            other => panic!("expected files, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_quoted_path_as_files() {
+        let (scan, alias) = files_of("SELECT * FROM 'data/events.parquet' AS e");
+        assert_eq!(scan.path, "data/events.parquet");
+        assert_eq!(scan.format, None);
+        assert!(scan.options.is_empty());
+        assert_eq!(alias.as_deref(), Some("e"));
+        assert_eq!(scan.default_qualifier(), "events");
+    }
+
+    #[test]
+    fn a_double_quoted_name_stays_a_table() {
+        let Statement::Query { query, .. } = parse("SELECT * FROM \"data.parquet\"").unwrap()
+        else {
+            panic!("expected Query");
+        };
+        assert!(matches!(
+            &select_body(&query).from[0].relation,
+            TableFactor::Table { .. }
+        ));
+    }
+
+    #[test]
+    fn parse_read_functions_with_options() {
+        let (scan, _) = files_of("SELECT * FROM read_parquet('s3://b/x/*.parquet')");
+        assert_eq!(scan.path, "s3://b/x/*.parquet");
+        assert_eq!(scan.format, Some(FileScanFormat::Parquet));
+        assert_eq!(scan.default_qualifier(), "read_parquet");
+
+        let (scan, _) =
+            files_of("SELECT * FROM READ_CSV('a.csv', Header => true, delim => '|', skip => 2)");
+        assert_eq!(scan.format, Some(FileScanFormat::Csv));
+        assert_eq!(
+            scan.options,
+            [
+                ("header".to_string(), "true".to_string()),
+                ("delim".to_string(), "|".to_string()),
+                ("skip".to_string(), "2".to_string()),
+            ]
+        );
+
+        let (scan, _) = files_of("SELECT * FROM read_json('logs/*.ndjson')");
+        assert_eq!(scan.format, Some(FileScanFormat::Json));
+    }
+
+    #[test]
+    fn bad_table_function_calls_are_rejected() {
+        for (sql, message) in [
+            (
+                "SELECT * FROM generate_series(1, 3)",
+                "supported table functions",
+            ),
+            ("SELECT * FROM read_parquet()", "needs a path"),
+            ("SELECT * FROM read_parquet(1)", "string literal"),
+            ("SELECT * FROM read_parquet('a', 'b')", "one path"),
+            ("SELECT * FROM read_csv('a', header => x)", "literal"),
+            (
+                "SELECT * FROM read_csv('a', header => true, header => false)",
+                "twice",
+            ),
+        ] {
+            let err = parse(sql).unwrap_err().to_string();
+            assert!(err.contains(message), "{sql}: {err}");
+        }
+    }
+
     // -- Multi-part table name --
 
     #[test]

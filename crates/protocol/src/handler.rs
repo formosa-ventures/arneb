@@ -320,12 +320,13 @@ impl ConnectionHandler {
             tracked.running();
             // Snapshot after admission, so the reading statement shows
             // itself as RUNNING.
-            let runtime = crate::runtime_queries::references_runtime_queries(sql).then(|| {
-                crate::runtime_queries::runtime_catalog(
-                    self.engine.query_tracker(),
-                    catalog_manager,
-                )
-            });
+            let runtime =
+                arneb_engine::runtime_queries::references_runtime_queries(sql).then(|| {
+                    arneb_engine::runtime_queries::runtime_catalog(
+                        self.engine.query_tracker(),
+                        catalog_manager,
+                    )
+                });
             let (cm, registry, executor) = match &runtime {
                 Some((cm, registry)) => (cm, registry, None),
                 None => (

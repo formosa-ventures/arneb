@@ -744,6 +744,9 @@ fn declared_names(factor: &ast::TableFactor, out: &mut Vec<String>) {
             out.push(alias.clone().unwrap_or_else(|| name.table.clone()));
         }
         ast::TableFactor::Subquery { alias, .. } => out.push(alias.clone()),
+        ast::TableFactor::Files { scan, alias, .. } => {
+            out.push(alias.clone().unwrap_or_else(|| scan.default_qualifier()));
+        }
         ast::TableFactor::NestedJoin {
             relation, alias, ..
         } => {

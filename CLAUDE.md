@@ -261,6 +261,9 @@ SELECT, EXPLAIN, CREATE TABLE, DROP TABLE, CREATE TABLE AS SELECT, INSERT INTO, 
 ### Advanced DQL
 CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, SUM/AVG/COUNT/MIN/MAX OVER, `ROWS UNBOUNDED PRECEDING` frames), GROUP BY with HAVING, GROUP BY ROLLUP with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
+### Reading files
+`read_parquet('glob')` and `FROM 'path.parquet'` query Parquet files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3)
+
 ### Arrays
 `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
 

@@ -9,6 +9,7 @@
 //! tables and local CSV/Parquet files.
 
 pub mod file;
+pub mod files;
 pub mod memory;
 pub mod parquet_pushdown;
 pub mod parquet_scan;

@@ -1,0 +1,234 @@
+//! Files read directly in a cluster: a coordinator with `[files] enabled`
+//! and two workers that know no tables run `read_parquet` over a glob as
+//! separate `arneb` processes. The workers read the files the coordinator
+//! listed, and the result matches the data.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arrow::array::Int64Array;
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A pgwire port whose Web UI port (`+ 1000`) is free too.
+fn free_pg_port() -> u16 {
+    loop {
+        let port = free_port();
+        if port < 60_000 && TcpListener::bind(("127.0.0.1", port + 1000)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// The node processes; killed when dropped so a failed test leaves none.
+struct Cluster {
+    nodes: Vec<Child>,
+    pg_port: u16,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for node in &mut self.nodes {
+            let _ = node.kill();
+            let _ = node.wait();
+        }
+    }
+}
+
+impl Cluster {
+    fn log(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(format!("{name}.log"))).unwrap_or_default()
+    }
+
+    fn logs(&self) -> String {
+        ["coordinator", "worker-1", "worker-2"]
+            .iter()
+            .map(|name| {
+                let log = self.log(name);
+                let tail: Vec<&str> = log.lines().rev().take(20).collect();
+                format!(
+                    "--- {name}\n{}\n",
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                )
+            })
+            .collect()
+    }
+}
+
+/// Four Parquet files of `(k BIGINT, g BIGINT)`: file `i` holds
+/// `k = i*1000 .. i*1000+999`, `g = k % 5`.
+fn write_data(dir: &Path) {
+    let data = dir.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("g", DataType::Int64, false),
+    ]));
+    for i in 0..4i64 {
+        let k: Vec<i64> = (i * 1000..i * 1000 + 1000).collect();
+        let g: Vec<i64> = k.iter().map(|k| k % 5).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(k)), Arc::new(Int64Array::from(g))],
+        )
+        .unwrap();
+        let file = std::fs::File::create(data.join(format!("part-{i}.parquet"))).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+}
+
+fn spawn(dir: &Path, name: &str, role: &str) -> Child {
+    let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["--config"])
+        .arg(dir.join(format!("{name}.toml")))
+        .args(["--role", role, "--no-trino"])
+        .env("RUST_LOG", "info")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("start arneb")
+}
+
+/// Active, alive workers the coordinator's Web UI reports.
+fn active_workers(web_port: u16) -> usize {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", web_port)) else {
+        return 0;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let request = "GET /api/v1/cluster/workers HTTP/1.0\r\nHost: localhost\r\n\r\n";
+    if stream.write_all(request.as_bytes()).is_err() {
+        return 0;
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let Some((_, body)) = response.split_once("\r\n\r\n") else {
+        return 0;
+    };
+    serde_json::from_str::<Vec<serde_json::Value>>(body)
+        .map(|workers| {
+            workers
+                .iter()
+                .filter(|w| w["state"] == "active" && w["alive"] == true)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn start_cluster() -> Cluster {
+    let dir = tempfile::tempdir().unwrap();
+    write_data(dir.path());
+    let pg_port = free_pg_port();
+    let coord_rpc = free_port();
+    std::fs::write(
+        dir.path().join("coordinator.toml"),
+        format!(
+            "bind_address = \"127.0.0.1\"\nport = {pg_port}\n\n[cluster]\nrole = \"coordinator\"\n\
+             rpc_port = {coord_rpc}\n\n[files]\nenabled = true\n"
+        ),
+    )
+    .unwrap();
+    for n in 1..=2 {
+        std::fs::write(
+            dir.path().join(format!("worker-{n}.toml")),
+            format!(
+                "bind_address = \"127.0.0.1\"\n\n[cluster]\nrole = \"worker\"\nrpc_port = {}\n\
+                 coordinator_address = \"127.0.0.1:{coord_rpc}\"\nworker_id = \"worker-{n}\"\n",
+                free_port()
+            ),
+        )
+        .unwrap();
+    }
+    let mut cluster = Cluster {
+        nodes: Vec::new(),
+        pg_port,
+        dir,
+    };
+    let path = cluster.dir.path().to_path_buf();
+    cluster
+        .nodes
+        .push(spawn(&path, "coordinator", "coordinator"));
+    for n in 1..=2 {
+        cluster
+            .nodes
+            .push(spawn(&path, &format!("worker-{n}"), "worker"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while active_workers(pg_port + 1000) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "workers did not register\n{}",
+            cluster.logs()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    cluster
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_read_the_files_the_coordinator_planned() {
+    let cluster = start_cluster();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let glob = format!("{}/data/part-*.parquet", cluster.dir.path().display());
+    let sql = format!(
+        "SELECT g, count(*), sum(k) FROM read_parquet('{glob}') WHERE k >= 500 \
+         GROUP BY g ORDER BY g"
+    );
+    let rows: Vec<Vec<String>> = client
+        .simple_query(&sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}\n{}", cluster.logs()))
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|i| row.get(i).unwrap_or("NULL").to_string())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+
+    // k = 500..3999, grouped by k % 5.
+    let expected: Vec<Vec<String>> = (0..5i64)
+        .map(|g| {
+            let ks: Vec<i64> = (500..4000).filter(|k| k % 5 == g).collect();
+            vec![
+                g.to_string(),
+                ks.len().to_string(),
+                ks.iter().sum::<i64>().to_string(),
+            ]
+        })
+        .collect();
+    assert_eq!(rows, expected, "{}", cluster.logs());
+
+    // The query ran across the workers, not on the coordinator alone.
+    let distributed = cluster
+        .log("coordinator")
+        .lines()
+        .any(|line| line.contains("starting distributed execution"));
+    assert!(distributed, "{}", cluster.logs());
+}

@@ -855,10 +855,8 @@ impl ScanExec {
         }
     }
 
-    /// A1.4 helper: gather any cross-fragment DF Domains that have
-    /// arrived (or wait up to the configured timeout for them) and
-    /// convert each into pushdown state ready to merge with
-    /// `scan_context`.
+    /// Gather cross-fragment DF domains for pushdown into `scan_context`.
+    /// All awaited filters share one deadline based on the configured timeout.
     ///
     /// Returns nothing when:
     /// - the feature flag is off and no probe-side DFs are declared,
@@ -888,6 +886,7 @@ impl ScanExec {
             return out;
         };
         let timeout = self.dynamic_filtering_wait_timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         for consumer in awaited {
             tracing::debug!(
                 target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
@@ -898,7 +897,7 @@ impl ScanExec {
                 continue;
             };
             let mut recv = collector.take_receiver(consumer.id).await;
-            match tokio::time::timeout(timeout, &mut recv).await {
+            match tokio::time::timeout_at(deadline, &mut recv).await {
                 Ok(Ok(domain)) => {
                     tracing::debug!(
                         target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
@@ -7890,6 +7889,162 @@ mod tests {
         let filters = scan.collect_cross_fragment_filters().await;
         assert!(filters.resolved.is_empty());
         assert!(filters.late.is_empty());
+    }
+
+    // A scan waits for all of its consumed filters under ONE deadline. Waiting
+    // for each in turn with a fresh timeout stalls a scan whose producers are
+    // all late for N x timeout (SF30 TPC-DS q65: three filters, 30 s idle).
+
+    fn insert_after(
+        collector: &crate::dynamic_filter_collector::DynamicFilterCollector,
+        df_id: u32,
+        delay_ms: u64,
+        value: i32,
+    ) {
+        let collector = collector.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            collector
+                .insert(
+                    arneb_common::DynamicFilterId(df_id),
+                    arneb_common::Domain::DistinctValues(vec![ScalarValue::Int32(value)]),
+                )
+                .await;
+        });
+    }
+
+    #[tokio::test]
+    async fn df_unresolved_filters_share_one_wait() {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        let scan = build_scan_with_df(
+            vec![
+                consumer(0, 0, "id"),
+                consumer(1, 0, "id"),
+                consumer(2, 0, "id"),
+            ],
+            Some(collector),
+            true,
+            std::time::Duration::from_millis(300),
+        );
+        let start = std::time::Instant::now();
+        let filters = scan.collect_cross_fragment_filters().await;
+        let elapsed = start.elapsed();
+        assert!(filters.resolved.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "three unresolved filters waited {elapsed:?}; one 300 ms deadline expected"
+        );
+    }
+
+    #[tokio::test]
+    async fn df_probe_side_filters_share_one_wait_and_stay_late() {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        let mut a = consumer(0, 0, "id");
+        a.probe_side = true;
+        let mut b = consumer(1, 0, "id");
+        b.probe_side = true;
+        let scan = build_scan_with_df(
+            vec![a, b],
+            Some(collector.clone()),
+            true,
+            std::time::Duration::from_millis(300),
+        );
+        let start = std::time::Instant::now();
+        let filters = scan.collect_cross_fragment_filters().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "two unresolved probe-side filters waited {elapsed:?}"
+        );
+        assert!(filters.resolved.is_empty());
+        assert_eq!(filters.late.len(), 2);
+
+        // Both still resolve once published.
+        let domain = arneb_common::Domain::DistinctValues(vec![ScalarValue::Int32(2)]);
+        collector
+            .insert(arneb_common::DynamicFilterId(1), domain.clone())
+            .await;
+        let late_b = filters
+            .late
+            .iter()
+            .find(|l| l.domain.df_id == arneb_common::DynamicFilterId(1))
+            .expect("late filter for df 1");
+        assert_eq!(late_b.domain.get(), Some(&domain));
+    }
+
+    #[tokio::test]
+    async fn df_filter_published_within_the_deadline_is_applied_behind_an_unresolved_one() {
+        // df 0 never resolves; df 1 arrives at 100 ms, inside the 300 ms deadline.
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        insert_after(&collector, 1, 100, 7);
+        let scan = build_scan_with_df(
+            vec![consumer(0, 0, "id"), consumer(1, 0, "id")],
+            Some(collector),
+            true,
+            std::time::Duration::from_millis(300),
+        );
+        let start = std::time::Instant::now();
+        let filters = scan.collect_cross_fragment_filters().await.resolved;
+        let elapsed = start.elapsed();
+        assert_eq!(filters.len(), 1, "{filters:?}");
+        assert_eq!(
+            filters[0].domain,
+            arneb_common::Domain::DistinctValues(vec![ScalarValue::Int32(7)])
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn df_filter_published_after_the_deadline_does_not_extend_the_wait() {
+        // df 0 never resolves; df 1 arrives at 450 ms, after the 300 ms deadline.
+        // The scan must start at the deadline, not wait on for df 1.
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        insert_after(&collector, 1, 450, 7);
+        let scan = build_scan_with_df(
+            vec![consumer(0, 0, "id"), consumer(1, 0, "id")],
+            Some(collector),
+            true,
+            std::time::Duration::from_millis(300),
+        );
+        let start = std::time::Instant::now();
+        let _ = scan.collect_cross_fragment_filters().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(420),
+            "waited {elapsed:?}: a filter after the deadline extended the wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn df_filters_resolving_in_reverse_order_are_all_applied() {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        insert_after(&collector, 1, 30, 11);
+        insert_after(&collector, 0, 80, 10);
+        let scan = build_scan_with_df(
+            vec![consumer(0, 0, "id"), consumer(1, 0, "id")],
+            Some(collector),
+            true,
+            std::time::Duration::from_millis(1000),
+        );
+        let start = std::time::Instant::now();
+        let filters = scan.collect_cross_fragment_filters().await.resolved;
+        let elapsed = start.elapsed();
+        let mut values: Vec<_> = filters.iter().map(|f| f.domain.clone()).collect();
+        values.sort_by_key(|d| format!("{d:?}"));
+        assert_eq!(
+            values,
+            vec![
+                arneb_common::Domain::DistinctValues(vec![ScalarValue::Int32(10)]),
+                arneb_common::Domain::DistinctValues(vec![ScalarValue::Int32(11)]),
+            ]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
     }
 
     #[tokio::test]

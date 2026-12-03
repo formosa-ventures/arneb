@@ -158,4 +158,13 @@ async fn both_protocols_run_against_the_engine_they_were_built_from() {
     // pgwire's session default comes from the engine.
     let timeout = client.simple_query("SHOW statement_timeout").await.unwrap();
     assert_eq!(pg_values(&timeout), [Some("90s".to_string())]);
+
+    // Both protocols plan with the session user, so `current_user` is the
+    // connection's user even without access rules.
+    let me = client.simple_query("SELECT current_user").await.unwrap();
+    assert_eq!(pg_values(&me), [Some("ann".to_string())]);
+    assert_eq!(
+        trino_rows(&base, "SELECT current_user").await,
+        [vec![Value::from("bob")]]
+    );
 }

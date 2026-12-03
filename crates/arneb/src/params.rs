@@ -4,7 +4,10 @@
 ///
 /// Each becomes a typed SQL literal: a string is quoted with its quotes
 /// doubled, so it stays one value whatever it contains.
+///
+/// New variants may be added, so a `match` needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     /// SQL `NULL`.
     Null,

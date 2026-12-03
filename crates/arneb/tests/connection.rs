@@ -270,6 +270,53 @@ fn cancel_stops_a_running_statement() {
 }
 
 #[tokio::test]
+async fn a_statement_takes_exactly_its_parameters() {
+    let conn = Connection::open_in_memory().unwrap();
+    let statement = conn.prepare("SELECT $1 + 1, '$2' -- $3");
+    for wrong in [params![], params![1, 2]] {
+        let err = statement.query(wrong).await.unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("takes 1 parameters"), "{err}");
+    }
+    assert_eq!(
+        first_column(&statement.query(params![41]).await.unwrap()),
+        ["42"]
+    );
+}
+
+#[tokio::test]
+async fn a_zero_row_result_registers_as_an_empty_table() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+    let none = conn
+        .sql("SELECT id, name FROM people WHERE id < 0")
+        .await
+        .unwrap();
+    let schema = none.schema();
+    conn.register_batches_with_schema("nobody", schema, none.into_batches())
+        .await
+        .unwrap();
+    let count = conn.sql("SELECT count(*) FROM nobody").await.unwrap();
+    assert_eq!(first_column(&count), ["0"]);
+}
+
+#[tokio::test]
+async fn a_memory_limit_is_applied_to_statements() {
+    let options = arneb::OpenOptions::default().with_memory_limit(64 * 1024 * 1024);
+    let conn = Connection::open_in_memory_with(options).unwrap();
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+    let result = conn
+        .sql("SELECT name FROM people ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 3);
+}
+
+#[tokio::test]
 async fn into_stream_yields_the_batches() {
     use futures::StreamExt;
     let conn = Connection::open_in_memory().unwrap();

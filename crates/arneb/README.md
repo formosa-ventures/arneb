@@ -29,13 +29,15 @@ async fn demo() -> arneb::Result<()> {
 ## API
 
 - **`Connection::open_in_memory()`** opens an engine with no tables. Clones share the tables.
-- **`register_batches`, `register_parquet` and `register_csv`** add tables.
+  - Memory is unlimited by default. `open_in_memory_with(OpenOptions::default().with_memory_limit(bytes))` caps it: joins, aggregations and sorts spill to stay under it.
+- **`register_batches`, `register_parquet` and `register_csv`** add tables. `register_batches_with_schema` also takes an empty table, such as a zero-row result.
   - Parquet and CSV files are read when queried; Parquet gets row-group pruning and predicate pushdown.
   - CSV columns are inferred from the header and the first 8 MiB.
-  - Paths are local, or `s3://`, `gs://` or `az://` URIs, with credentials from the environment.
+  - Paths are local, or `s3://` URIs, with credentials from the standard AWS environment variables.
 - **`sql(&str)`** returns a `QueryResult`: its schema and batches, also available as a stream.
-- **`prepare(sql)` and `Statement::query(&[Value])`** bind `$1`, `$2`, ... as typed literals. A string stays one value whatever it contains.
-- **`cancel()`** stops the running statements. Dropping a `sql()` future also stops its statement.
+- **`prepare(sql)` and `Statement::query(&[Value])`** bind `$1`, `$2`, ... as typed literals. A string stays one value whatever it contains. The number of values must match the highest `$N`.
+- **`cancel()`** stops every running statement on the connection and its clones. To stop one statement, drop its `sql()` future.
+- **`Error`** and **`Value`** are `#[non_exhaustive]`: a `match` on them needs a wildcard arm. A failed statement is `Error::Query(QueryError)`, whose message is the one the server sends.
 - **The `blocking` feature** adds `arneb::blocking::Connection`, the same calls without async.
 
 Queries and `EXPLAIN` work as on the server. DDL and DML (`CREATE TABLE`,

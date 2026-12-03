@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use crate::{QueryResult, RecordBatch, Result, Value};
+use crate::{OpenOptions, QueryResult, RecordBatch, Result, Value};
 
 /// A [`crate::Connection`] whose calls block until they finish.
 ///
@@ -39,13 +39,18 @@ impl Connection {
     /// See [`crate::Connection::open_in_memory`]. Starts a runtime with one
     /// thread per core for query execution.
     pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_with(OpenOptions::default())
+    }
+
+    /// See [`crate::Connection::open_in_memory_with`].
+    pub fn open_in_memory_with(options: OpenOptions) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name("arneb-embedded")
             .enable_all()
             .build()
             .map_err(|e| crate::Error::Invalid(format!("cannot start a runtime: {e}")))?;
         Ok(Self {
-            inner: crate::Connection::open_in_memory()?,
+            inner: crate::Connection::open_in_memory_with(options)?,
             runtime: Arc::new(runtime),
         })
     }
@@ -77,6 +82,19 @@ impl Connection {
     pub fn register_batches(&self, name: &str, batches: Vec<RecordBatch>) -> Result<()> {
         self.runtime
             .block_on(self.inner.register_batches(name, batches))
+    }
+
+    /// See [`crate::Connection::register_batches_with_schema`].
+    pub fn register_batches_with_schema(
+        &self,
+        name: &str,
+        schema: arrow::datatypes::SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Result<()> {
+        self.runtime.block_on(
+            self.inner
+                .register_batches_with_schema(name, schema, batches),
+        )
     }
 
     /// See [`crate::Connection::register_parquet`].

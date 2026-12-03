@@ -9,9 +9,18 @@ forbidden='^(pgwire|axum|rmcp|tonic|arrow-flight|volo|volo-thrift|pilota|hive-me
 
 status=0
 for features in "" "--features blocking"; do
+    # cargo tree runs on its own so its failure (a renamed package, no
+    # index) fails the check instead of reading as "nothing forbidden".
     # shellcheck disable=SC2086
-    found=$(cargo tree -p arneb -e normal --prefix none $features 2>/dev/null \
-        | sed 's/ (\*)$//' | sort -u | grep -E "$forbidden" || true)
+    if ! tree=$(cargo tree -p arneb -e normal --prefix none $features); then
+        echo "cargo tree failed for arneb ${features:-(default features)}" >&2
+        exit 2
+    fi
+    if [ -z "$tree" ]; then
+        echo "cargo tree printed nothing for arneb ${features:-(default features)}" >&2
+        exit 2
+    fi
+    found=$(printf '%s\n' "$tree" | sed 's/ (\*)$//' | sort -u | grep -E "$forbidden" || true)
     if [ -n "$found" ]; then
         echo "arneb ${features:-(default features)} links crates the embedded build must not:"
         echo "$found" | sed 's/^/  /'

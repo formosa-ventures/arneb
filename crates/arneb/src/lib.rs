@@ -22,9 +22,9 @@
 //! With the `blocking` feature, [`blocking::Connection`] offers the same
 //! calls without async, over a private runtime.
 //!
-//! Embedded mode is local: it reads local files, object stores (S3, GCS,
-//! Azure, through the standard credential environment variables) and
-//! in-memory batches. Reach a cluster through its SQL endpoints instead.
+//! Embedded mode is local: it reads local files, S3 (through the standard
+//! AWS credential environment variables) and in-memory batches. Reach a
+//! cluster through its SQL endpoints instead.
 
 #![warn(missing_docs)]
 
@@ -47,25 +47,75 @@ use arrow::datatypes::SchemaRef;
 use object_store::ObjectStoreExt;
 use tokio::sync::watch;
 
-pub use arneb_common::stream::SendableRecordBatchStream;
 pub use arrow::record_batch::RecordBatch;
 pub use params::Value;
 
 use local::LocalTables;
 
 /// What can go wrong running SQL or registering a table.
+///
+/// New variants may be added, so a `match` needs a wildcard arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// The statement failed to parse, plan or execute. The error carries
-    /// the same message the server would send.
+    /// The statement failed to parse, plan or execute.
     #[error(transparent)]
-    Query(#[from] ArnebError),
+    Query(QueryError),
     /// [`Connection::cancel`] stopped the statement.
     #[error("the statement was cancelled")]
     Cancelled,
     /// A table could not be registered, or an argument was invalid.
     #[error("{0}")]
     Invalid(String),
+}
+
+/// A statement that failed to parse, plan or execute. Its message is the
+/// one the server would send.
+#[derive(Debug)]
+pub struct QueryError(ArnebError);
+
+impl QueryError {
+    /// The error's message.
+    pub fn message(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for QueryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+impl From<ArnebError> for Error {
+    fn from(err: ArnebError) -> Self {
+        Error::Query(QueryError(err))
+    }
+}
+
+/// How to open a [`Connection`]: `OpenOptions::default()` and the `with_`
+/// methods.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct OpenOptions {
+    memory_limit: Option<usize>,
+}
+
+impl OpenOptions {
+    /// Caps the memory all statements on the connection may hold at once,
+    /// in bytes. Joins, aggregations and sorts spill to disk to stay under
+    /// it; a statement that cannot fails with an out-of-memory error. The
+    /// default is no limit.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = Some(bytes);
+        self
+    }
 }
 
 /// `Result` with this crate's [`Error`].
@@ -98,9 +148,15 @@ impl Connection {
     /// A connection with no tables, whose data lives in memory and is gone
     /// when the connection is dropped.
     ///
-    /// Object stores read their credentials from the environment
-    /// (`AWS_ACCESS_KEY_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, ...).
+    /// S3 reads its credentials from the environment
+    /// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, ...). Memory is not
+    /// limited; see [`Self::open_in_memory_with`].
     pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_with(OpenOptions::default())
+    }
+
+    /// [`Self::open_in_memory`] with `options`.
+    pub fn open_in_memory_with(options: OpenOptions) -> Result<Self> {
         let storage = Arc::new(StorageRegistry::new());
         let tables = Arc::new(LocalTables::new(Arc::new(FileConnectorFactory::new(
             Arc::clone(&storage),
@@ -110,7 +166,7 @@ impl Connection {
         let connectors = ConnectorRegistry::new();
         connectors.register(local::CATALOG, tables.connector());
         let engine = Engine::builder(Arc::new(catalogs), Arc::new(connectors))
-            .memory_pool(arneb_engine::node_memory_pool(None))
+            .memory_pool(arneb_engine::node_memory_pool(options.memory_limit))
             .build();
         Ok(Self {
             inner: Arc::new(Inner {
@@ -179,20 +235,39 @@ impl Connection {
     /// each returns [`Error::Cancelled`] at once. The work behind it stops
     /// at its next await point. Statements started afterwards run normally.
     ///
-    /// Dropping the future [`Self::sql`] returned stops that statement the
-    /// same way.
+    /// This is connection-wide by design and stays so. To stop one
+    /// statement, drop the future [`Self::sql`] returned: that stops it the
+    /// same way, and leaves the others running.
     pub fn cancel(&self) {
         self.inner.cancel.send_modify(|generation| *generation += 1);
     }
 
     /// Registers `batches` as the in-memory table `name`, replacing an
     /// in-memory table of that name. Every batch must have the same schema,
-    /// and there must be at least one.
+    /// and there must be at least one; use
+    /// [`Self::register_batches_with_schema`] for a table that may be
+    /// empty.
     pub async fn register_batches(&self, name: &str, batches: Vec<RecordBatch>) -> Result<()> {
         let first = batches.first().ok_or_else(|| {
-            Error::Invalid(format!("register_batches({name}): no batches to register"))
+            Error::Invalid(format!(
+                "register_batches({name}): no batches to register (use \
+                 register_batches_with_schema for an empty table)"
+            ))
         })?;
         let schema = first.schema();
+        self.register_batches_with_schema(name, schema, batches)
+            .await
+    }
+
+    /// Registers `batches`, each with schema `schema`, as the in-memory
+    /// table `name`, replacing an in-memory table of that name. `batches`
+    /// may be empty, as a zero-row [`QueryResult`]'s are.
+    pub async fn register_batches_with_schema(
+        &self,
+        name: &str,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Result<()> {
         if let Some(other) = batches.iter().find(|b| b.schema() != schema) {
             return Err(Error::Invalid(format!(
                 "register_batches({name}): batches differ in schema: {schema} and {}",
@@ -209,8 +284,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Registers the Parquet file at `path` (a local path or an `s3://`,
-    /// `gs://` or `az://` URI) as the table `name`. The file is read when
+    /// Registers the Parquet file at `path` (a local path or an `s3://`
+    /// URI) as the table `name`. The file is read when
     /// queried, with row-group pruning and predicate pushdown.
     pub async fn register_parquet(&self, name: &str, path: &str) -> Result<()> {
         self.register_file(name, path, FileFormat::Parquet, None)
@@ -349,10 +424,10 @@ impl QueryResult {
         self.batches.iter().map(RecordBatch::num_rows).sum()
     }
 
-    /// The result as a stream of batches, for code that consumes Arneb's
-    /// or DataFusion-style streams.
-    pub fn into_stream(self) -> SendableRecordBatchStream {
-        arneb_common::stream::stream_from_batches(self.schema, self.batches)
+    /// The result as a stream of batches, for code that consumes a
+    /// `Stream` of record batches.
+    pub fn into_stream(self) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
+        Box::pin(futures::stream::iter(self.batches.into_iter().map(Ok)))
     }
 }
 
@@ -368,7 +443,18 @@ impl Statement {
     /// Runs the statement with `params` bound to its placeholders in
     /// order. Each value becomes a typed SQL literal, so a string can never
     /// change the statement's structure.
+    ///
+    /// `params` must have one value per placeholder, up to the highest
+    /// `$N` the SQL uses; more or fewer is [`Error::Invalid`].
     pub async fn query(&self, params: &[Value]) -> Result<QueryResult> {
+        if let Some(expected) = arneb_engine::parameter_count(&self.sql) {
+            if params.len() != expected {
+                return Err(Error::Invalid(format!(
+                    "the statement takes {expected} parameters, {} given",
+                    params.len()
+                )));
+            }
+        }
         let literals: Vec<String> = params.iter().map(Value::to_sql_literal).collect();
         let bound = arneb_engine::bind_parameters(&self.sql, &literals);
         self.connection.sql(&bound).await

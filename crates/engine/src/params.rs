@@ -32,9 +32,25 @@ pub fn bind_parameters(sql: &str, params: &[String]) -> String {
     bound
 }
 
+/// How many parameters `sql` takes: the highest `$N` it uses outside
+/// string literals, quoted identifiers and comments (`$1` and `$3` take
+/// three, as in PostgreSQL). `None` when the SQL does not tokenize.
+pub fn parameter_count(sql: &str) -> Option<usize> {
+    let placeholders = arneb_sql_parser::dollar_placeholders(sql).ok()?;
+    Some(placeholders.iter().map(|p| p.number).max().unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_count_is_the_highest_placeholder() {
+        assert_eq!(parameter_count("SELECT 1"), Some(0));
+        assert_eq!(parameter_count("SELECT $1, $1"), Some(1));
+        assert_eq!(parameter_count("SELECT $3 + $1"), Some(3));
+        assert_eq!(parameter_count("SELECT '$2', $1 -- $4"), Some(1));
+    }
 
     #[test]
     fn bind_parameters_substitutes_each_placeholder_once() {

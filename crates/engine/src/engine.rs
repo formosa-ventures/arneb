@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arneb_catalog::{CatalogManager, RulesHandle};
+use arneb_common::error::ArnebError;
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::memory_pool::{
     GreedyMemoryPool, MemoryPool, TrackConsumersPool, UnboundedMemoryPool,
@@ -95,6 +96,83 @@ impl Engine {
     /// on this node.
     pub fn distributed_executor(&self) -> Option<&Arc<dyn DistributedExecutor>> {
         self.distributed_executor.as_ref()
+    }
+}
+
+/// Who runs a statement, and where its unqualified names resolve.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    /// The user statements run as: access rules are checked for this user,
+    /// and `current_user` returns it.
+    pub user: String,
+    /// The catalog unqualified names resolve in; `None` is the engine's
+    /// default catalog.
+    pub catalog: Option<String>,
+    /// The schema unqualified names resolve in; `None` is the default
+    /// catalog's default schema, or `default` in any other catalog.
+    pub schema: Option<String>,
+}
+
+impl Session {
+    /// A session for `user` over the engine's default catalog and schema.
+    pub fn new(user: impl Into<String>) -> Self {
+        Self {
+            user: user.into(),
+            catalog: None,
+            schema: None,
+        }
+    }
+
+    /// Resolves unqualified names in `catalog` (`None`: the default).
+    pub fn with_catalog(mut self, catalog: Option<String>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Resolves unqualified names in `schema` (`None`: the default).
+    pub fn with_schema(mut self, schema: Option<String>) -> Self {
+        self.schema = schema;
+        self
+    }
+}
+
+impl Engine {
+    /// The catalog and schema `session`'s unqualified names resolve in.
+    pub fn session_defaults(&self, session: &Session) -> (String, String) {
+        let root = &self.catalog_manager;
+        let catalog = session
+            .catalog
+            .clone()
+            .unwrap_or_else(|| root.default_catalog().to_string());
+        let schema = session.schema.clone().unwrap_or_else(|| {
+            if catalog == root.default_catalog() {
+                root.default_schema().to_string()
+            } else {
+                "default".to_string()
+            }
+        });
+        (catalog, schema)
+    }
+
+    /// The catalogs a statement of `session` plans against: the engine's
+    /// catalogs with `session`'s defaults and user, checked against the
+    /// access rules current now (one snapshot per statement). Fails when
+    /// the rules do not let the user run statements.
+    pub fn session_catalogs(&self, session: &Session) -> Result<Arc<CatalogManager>, ArnebError> {
+        let root = &self.catalog_manager;
+        let (catalog, schema) = self.session_defaults(session);
+        let scoped = if catalog == root.default_catalog() && schema == root.default_schema() {
+            root.with_session_user(session.user.as_str())
+        } else {
+            root.with_session_defaults(catalog, schema)
+                .with_session_user(session.user.as_str())
+        };
+        let Some(rules) = self.access_rules.current() else {
+            return Ok(Arc::new(scoped));
+        };
+        let view = scoped.with_access(session.user.clone(), rules);
+        view.check_execute()?;
+        Ok(Arc::new(view))
     }
 }
 
@@ -206,6 +284,39 @@ mod tests {
         assert!(engine.admission().is_none());
         assert!(engine.statement_timeout().is_none());
         assert!(engine.distributed_executor().is_none());
+    }
+
+    #[test]
+    fn a_session_without_defaults_resolves_in_the_engine_defaults() {
+        let engine = builder().build();
+        let catalogs = engine.session_catalogs(&Session::new("ann")).unwrap();
+        assert_eq!(catalogs.default_catalog(), "memory");
+        assert_eq!(catalogs.default_schema(), "default");
+        assert_eq!(catalogs.session_user(), Some("ann"));
+    }
+
+    #[test]
+    fn a_session_catalog_defaults_its_schema_to_default() {
+        let engine = Engine::builder(
+            Arc::new(CatalogManager::new("memory", "main")),
+            Arc::new(ConnectorRegistry::new()),
+        )
+        .build();
+        let session = Session::new("ann").with_catalog(Some("hive".into()));
+        assert_eq!(
+            engine.session_defaults(&session),
+            ("hive".to_string(), "default".to_string())
+        );
+        let same = Session::new("ann").with_catalog(Some("memory".into()));
+        assert_eq!(
+            engine.session_defaults(&same),
+            ("memory".to_string(), "main".to_string())
+        );
+        let catalogs = engine
+            .session_catalogs(&session.with_schema(Some("sales".into())))
+            .unwrap();
+        assert_eq!(catalogs.default_catalog(), "hive");
+        assert_eq!(catalogs.default_schema(), "sales");
     }
 
     #[test]

@@ -366,26 +366,22 @@ impl ConnectionHandler {
     /// checked against the access rules for the connection's user. Fails
     /// when the rules do not let the user run statements.
     fn session_catalog<C: ClientInfo>(&self, client: &C) -> PgWireResult<Arc<CatalogManager>> {
-        let base = client.session_extensions().get::<SearchPath>().map_or_else(
-            || Arc::clone(self.engine.catalog_manager()),
-            |p| Arc::clone(&p.catalog_manager),
-        );
         let user = client
             .metadata()
             .get(pgwire::api::METADATA_USER)
             .cloned()
             .unwrap_or_default();
-        // The connection's user, for `current_user` and `has_*_privilege`.
-        let base = base.with_session_user(user.as_str());
-        // One snapshot per statement: planning and the privilege checks
-        // all see the rules current when the statement started.
-        let Some(rules) = self.engine.access_rules().current() else {
-            return Ok(Arc::new(base));
-        };
-        let view = base.with_access(user, rules);
-        view.check_execute()
-            .map_err(|e| arneb_error_to_pg_error(&e.into()))?;
-        Ok(Arc::new(view))
+        let (catalog, schema) = client
+            .session_extensions()
+            .get::<SearchPath>()
+            .and_then(|p| p.defaults.clone())
+            .unzip();
+        let session = arneb_engine::Session::new(user)
+            .with_catalog(catalog)
+            .with_schema(schema);
+        self.engine
+            .session_catalogs(&session)
+            .map_err(|e| arneb_error_to_pg_error(&e))
     }
 
     /// Answer a metadata statement: a `pg_catalog` or `information_schema`

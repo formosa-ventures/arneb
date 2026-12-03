@@ -9,7 +9,7 @@ mod pipeline;
 pub mod runtime_queries;
 
 pub use command::CommandExec;
-pub use engine::{node_memory_pool, Engine, EngineBuilder};
+pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
 
 pub use pipeline::{
     admission_label, check_write_privileges, execute_query, execute_query_capped,

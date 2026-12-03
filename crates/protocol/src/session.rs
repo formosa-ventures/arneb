@@ -25,8 +25,9 @@ use crate::metadata::{MetadataResponse, MetadataResult};
 pub(crate) struct SearchPath {
     /// Value reported by `SHOW search_path`.
     display: String,
-    /// Catalog manager that resolves unqualified names for this connection.
-    pub(crate) catalog_manager: Arc<CatalogManager>,
+    /// The catalog and schema unqualified names resolve in; `None` is the
+    /// server default.
+    pub(crate) defaults: Option<(String, String)>,
 }
 
 enum Command {
@@ -72,7 +73,7 @@ pub(crate) async fn handle_search_path(
 fn default_path(root: &Arc<CatalogManager>) -> SearchPath {
     SearchPath {
         display: root.default_schema().to_string(),
-        catalog_manager: Arc::clone(root),
+        defaults: None,
     }
 }
 
@@ -103,11 +104,11 @@ async fn resolve(
     Ok(match chosen {
         Some((c, s)) if c != root.default_catalog() || s != root.default_schema() => SearchPath {
             display,
-            catalog_manager: Arc::new(root.with_session_defaults(c, s)),
+            defaults: Some((c, s)),
         },
         _ => SearchPath {
             display,
-            catalog_manager: Arc::clone(root),
+            defaults: None,
         },
     })
 }

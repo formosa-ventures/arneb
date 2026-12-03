@@ -2166,21 +2166,35 @@ impl AggrInfo {
     }
 }
 
+fn parse_agg_spill(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "" | "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn agg_spill_from_env(value: Option<&str>) -> bool {
-    let value = value.unwrap_or_default().trim().to_ascii_lowercase();
-    !matches!(value.as_str(), "0" | "false" | "no" | "off")
+    value.and_then(parse_agg_spill).unwrap_or(true)
+}
+
+fn read_agg_spill_env(value: Option<&str>) -> bool {
+    let enabled = value.is_none_or(|raw| {
+        parse_agg_spill(raw).unwrap_or_else(|| {
+            tracing::warn!(
+                target: "arneb::config",
+                "Unrecognized ARNEB_AGG_SPILL value '{raw}', keeping spill enabled"
+            );
+            true
+        })
+    });
+    tracing::info!(target: "arneb::config", enabled, "ARNEB_AGG_SPILL");
+    enabled
 }
 
 fn agg_spill_enabled() -> bool {
-    let read_env = || {
-        let enabled = agg_spill_from_env(std::env::var("ARNEB_AGG_SPILL").ok().as_deref());
-        tracing::info!(
-            target: "arneb::config",
-            enabled,
-            "ARNEB_AGG_SPILL"
-        );
-        enabled
-    };
+    let read_env = || read_agg_spill_env(std::env::var("ARNEB_AGG_SPILL").ok().as_deref());
 
     #[cfg(test)]
     {
@@ -6639,12 +6653,93 @@ mod tests {
         }
     }
 
-    /// A value that is no spelling at all (a typo, an empty value) keeps the
-    /// default instead of silently turning spill off.
+    /// A value that is no spelling at all (a typo) keeps the default
+    /// instead of silently turning spill off; reading it warns (below).
     #[test]
     fn agg_spill_keeps_the_default_for_an_unrecognized_value() {
-        for v in ["flase", "", "2", "enable"] {
+        for v in ["flase", "2", "enable", "disabled", "n"] {
             assert!(agg_spill_from_env(Some(v)), "{v:?}");
+        }
+    }
+
+    /// An empty value turns spill off, as it did before spellings were
+    /// widened and as the other execution switches read it
+    /// (`ARNEB_COMPACT_SEMI_NE`, `ARNEB_PARTITIONED_SEMI_JOIN`), so a
+    /// deployment with `ARNEB_AGG_SPILL: ""` keeps spill off on upgrade.
+    #[test]
+    fn agg_spill_turns_off_for_an_empty_value() {
+        for v in ["", " ", "\t"] {
+            assert!(!agg_spill_from_env(Some(v)), "{v:?}");
+        }
+    }
+
+    /// Captures this thread's `arneb::config` log lines.
+    #[derive(Clone, Default)]
+    struct ConfigLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for ConfigLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ConfigLog {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("arneb::config=info"))
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn warnings(&self) -> Vec<String> {
+            let buf = self.0.lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .filter(|line| line.contains("WARN"))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// Reading a value that is neither an on nor an off spelling warns on
+    /// `arneb::config`, naming the value, so a typo such as `flase` is not
+    /// silent; spill keeps its default.
+    #[test]
+    fn agg_spill_warns_naming_an_unrecognized_value() {
+        for v in ["flase", "disabled", "2"] {
+            let log = ConfigLog::default();
+            let _guard = log.install();
+            assert!(read_agg_spill_env(Some(v)), "{v:?}");
+            let warnings = log.warnings();
+            assert_eq!(warnings.len(), 1, "{v:?}: {warnings:?}");
+            assert!(warnings[0].contains("ARNEB_AGG_SPILL"), "{warnings:?}");
+            assert!(warnings[0].contains(v), "{v:?}: {warnings:?}");
+        }
+    }
+
+    /// Unset, empty, or any on or off spelling reads without a warning.
+    #[test]
+    fn agg_spill_reads_spellings_and_unset_without_a_warning() {
+        let cases = [
+            (None, true),
+            (Some(""), false),
+            (Some(" TRUE "), true),
+            (Some("off"), false),
+            (Some("0"), false),
+            (Some("Yes"), true),
+        ];
+        for (v, expected) in cases {
+            let log = ConfigLog::default();
+            let _guard = log.install();
+            assert_eq!(read_agg_spill_env(v), expected, "{v:?}");
+            assert_eq!(log.warnings(), Vec::<String>::new(), "{v:?}");
         }
     }
 

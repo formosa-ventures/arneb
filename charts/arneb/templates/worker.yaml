@@ -35,8 +35,8 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           args:
+            - worker
             - --config=/etc/arneb/config.toml
-            - --role=worker
             - --bind=0.0.0.0
             {{- with .Values.worker.extraArgs }}
             {{- toYaml . | nindent 12 }}

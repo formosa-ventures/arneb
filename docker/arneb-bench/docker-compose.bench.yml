@@ -43,7 +43,7 @@ services:
     # Workers connect at arneb-coord:9090 via docker DNS. Keep
     # network alias `arneb-coord` so worker configs don't need to
     # know the compose-generated container name.
-    command: ["--config", "/etc/arneb/coord.toml", "--role", "coordinator"]
+    command: ["serve", "--config", "/etc/arneb/coord.toml", "--role", "coordinator"]
     # Not a tuning lever: fault_injection.sh sets it to check query retry.
     environment:
       ARNEB_RETRY_POLICY: "${ARNEB_RETRY_POLICY:-none}"
@@ -70,7 +70,7 @@ services:
     # default. docs/guide/configuration.md lists each knob with its default
     # and the `=0` kill switch; set one here only for an A/B experiment.
     # MALLOC_CONF is intentionally never set (tikv-jemalloc ignores it).
-    command: ["--config", "/etc/arneb/worker-1.toml", "--role", "worker"]
+    command: ["worker", "--config", "/etc/arneb/worker-1.toml"]
     depends_on:
       arneb:
         condition: service_started
@@ -92,7 +92,7 @@ services:
     # default. docs/guide/configuration.md lists each knob with its default
     # and the `=0` kill switch; set one here only for an A/B experiment.
     # MALLOC_CONF is intentionally never set (tikv-jemalloc ignores it).
-    command: ["--config", "/etc/arneb/worker-2.toml", "--role", "worker"]
+    command: ["worker", "--config", "/etc/arneb/worker-2.toml"]
     depends_on:
       arneb:
         condition: service_started

@@ -322,6 +322,10 @@ pub enum DataErrorKind {
     InvalidDatetimeFormat,
     /// Division (or modulo) by zero. pgwire `22012`, Trino `DIVISION_BY_ZERO`.
     DivisionByZero,
+    /// A NULL written into a `NOT NULL` column. pgwire `23502`
+    /// (`not_null_violation`, class 23 rather than 22), Trino
+    /// `CONSTRAINT_VIOLATION`.
+    NotNullViolation,
     /// A floating-point NaN cast to an integer type. pgwire `22003`, as
     /// PostgreSQL reports `'NaN'::float8::int`; Trino `INVALID_CAST_ARGUMENT`.
     NanToInteger,
@@ -368,6 +372,7 @@ impl DataErrorKind {
             Self::InvalidDatetimeFormat => "invalid-datetime-format",
             Self::DivisionByZero => "division-by-zero",
             Self::NanToInteger => "nan-to-integer",
+            Self::NotNullViolation => "not-null-violation",
         }
     }
 
@@ -379,6 +384,7 @@ impl DataErrorKind {
             Self::InvalidDatetimeFormat,
             Self::DivisionByZero,
             Self::NanToInteger,
+            Self::NotNullViolation,
         ]
         .into_iter()
         .find(|kind| kind.tag() == tag)
@@ -396,6 +402,10 @@ pub enum ConnectorError {
     /// The requested table does not exist in the data source.
     #[error("table not found: {0}")]
     TableNotFound(String),
+
+    /// A table being created already exists in the data source.
+    #[error("table already exists: {0}")]
+    TableAlreadyExists(String),
 
     /// An error occurred while reading data from the source.
     #[error("read error: {0}")]

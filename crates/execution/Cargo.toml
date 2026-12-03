@@ -9,9 +9,10 @@ arneb-common = { path = "../common" }
 arneb-planner = { path = "../planner" }
 arneb-sql-parser = { path = "../sql-parser" }
 # rpc gives us the ExchangeClient + Flight do_get protocol so
-# `ExchangeExec::execute` can actually stream from remote workers
-# instead of returning the placeholder error.
-arneb-rpc = { path = "../rpc" }
+# `ExchangeExec::execute` can stream from remote workers. Behind the
+# `distributed` feature so the embedded build (`arneb`) links no Flight,
+# tonic or axum.
+arneb-rpc = { path = "../rpc", optional = true }
 serde_json.workspace = true
 arrow = { workspace = true, features = ["ipc", "ipc_compression"] }
 async-trait.workspace = true
@@ -19,7 +20,7 @@ futures.workspace = true
 async-stream = "0.3"
 ahash.workspace = true
 hashbrown = "0.17"
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
 num_cpus.workspace = true
 libc = "0.2"
@@ -28,6 +29,11 @@ libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # regexp_like / regexp_extract / regexp_replace / regexp_count.
 regex = "1"
+
+[features]
+default = ["distributed"]
+# ExchangeExec reads remote workers' output over Arrow Flight.
+distributed = ["dep:arneb-rpc"]
 
 [dev-dependencies]
 arneb-catalog = { path = "../catalog" }

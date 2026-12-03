@@ -27,7 +27,7 @@ format = "parquet"
 Start the coordinator:
 
 ```bash
-cargo run --bin arneb -- --config coordinator.toml --role coordinator
+cargo run --bin arneb -- serve --config coordinator.toml --role coordinator
 ```
 
 The coordinator listens on:
@@ -56,7 +56,7 @@ worker_id = "worker-1"
 Start the worker:
 
 ```bash
-cargo run --bin arneb -- --config worker.toml --role worker
+cargo run --bin arneb -- worker --config worker.toml
 ```
 
 Workers do not expose pgwire or Web UI ports. They communicate with the coordinator via Flight RPC only.
@@ -326,17 +326,17 @@ Start a coordinator and two workers on a single machine:
 
 **Terminal 1 — Coordinator:**
 ```bash
-cargo run --bin arneb -- --config coordinator.toml --port 5432 --role coordinator
+cargo run --bin arneb -- serve --config coordinator.toml --port 5432 --role coordinator
 ```
 
 **Terminal 2 — Worker 1:**
 ```bash
-cargo run --bin arneb -- --config worker-1.toml --role worker
+cargo run --bin arneb -- worker --config worker-1.toml
 ```
 
 **Terminal 3 — Worker 2:**
 ```bash
-cargo run --bin arneb -- --config worker-2.toml --role worker
+cargo run --bin arneb -- worker --config worker-2.toml
 ```
 
 **Terminal 4 — Query:**

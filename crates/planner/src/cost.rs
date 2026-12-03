@@ -777,9 +777,12 @@ where
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Explain { input, .. }
-        | LogicalPlan::Window { input, .. }
         | LogicalPlan::Distinct { input } => walk_scans(input, index, null_extended, callback),
-        LogicalPlan::AssignUniqueId { input, .. }
+        // Both append columns after their input's: a position past the
+        // input is a window result or the unique id, which no table column
+        // supplies, so it stops here (falls to `None` below) rather than
+        // borrowing statistics by name.
+        LogicalPlan::Window { input, .. } | LogicalPlan::AssignUniqueId { input, .. }
             if index.is_none_or(|i| i < input.schema().len()) =>
         {
             walk_scans(input, index, null_extended, callback)
@@ -2583,6 +2586,37 @@ mod tests {
                 selectivity::DEFAULT_NULL_SELECTIVITY,
                 "max(refunds.order_id) IS NULL",
             );
+        }
+
+        #[test]
+        fn a_window_result_does_not_borrow_a_same_named_columns_statistics() {
+            // SELECT *, rank() OVER (ORDER BY r.order_id) AS id ...
+            // WHERE id IS NULL (output 3, past the join's three columns):
+            // the rank is no table's `id`, so its NULL share is the default,
+            // not refunds.id's 40 % or orders.id's 0 %.
+            let plan = LogicalPlan::Window {
+                input: Box::new(orders_refunds(JoinType::Inner, None)),
+                functions: vec![crate::plan::WindowFunctionDef {
+                    name: "rank".to_string(),
+                    args: vec![],
+                    partition_by: vec![],
+                    order_by: vec![crate::plan::SortExpr {
+                        expr: col_expr(2, "order_id"),
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                    rows_frame: false,
+                    output_name: "id".to_string(),
+                }],
+            };
+            assert_share(
+                kept(plan.clone(), is_null(3, "id")),
+                selectivity::DEFAULT_NULL_SELECTIVITY,
+                "rank() IS NULL",
+            );
+            // An input column passed through the window keeps its own
+            // statistics: refunds.id (output 1) is 40 % NULL.
+            assert_share(kept(plan, is_null(1, "id")), 0.4, "refunds.id IS NULL");
         }
     }
 

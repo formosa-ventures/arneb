@@ -331,6 +331,113 @@ impl<'a> QueryPlanner<'a> {
         stats
     }
 
+    /// `SELECT * FROM table WHERE CASE WHEN predicate THEN FALSE ELSE TRUE
+    /// END`: the rows `DELETE FROM table WHERE predicate` leaves, including
+    /// those for which the predicate is NULL.
+    async fn plan_rows_kept_by_delete(
+        &self,
+        table: &arneb_common::types::TableReference,
+        predicate: &ast::Expr,
+    ) -> Result<LogicalPlan, PlanError> {
+        let template = "SELECT * FROM t WHERE CASE WHEN TRUE THEN FALSE ELSE TRUE END";
+        let Ok(ast::Statement::Query { mut query, .. }) = arneb_sql_parser::parse(template) else {
+            unreachable!("the template parses as a query");
+        };
+        let ast::QueryBody::Select(body) = &mut query.body else {
+            unreachable!("the template is a SELECT");
+        };
+        body.from[0].relation = ast::TableFactor::Table {
+            name: table.clone(),
+            alias: None,
+            column_aliases: Vec::new(),
+        };
+        match body.selection.as_deref_mut() {
+            Some(ast::Expr::Case { conditions, .. }) => conditions[0] = predicate.clone(),
+            _ => unreachable!("the template filters on a CASE"),
+        }
+        self.plan_query(&query).await
+    }
+
+    /// The source of `INSERT INTO table (columns) ...` reshaped to the
+    /// table's columns, in table order: each listed column takes the source
+    /// column at its position in the list, and an unlisted one is NULL.
+    async fn insert_column_list(
+        &self,
+        table: &arneb_common::types::TableReference,
+        columns: &[String],
+        source: LogicalPlan,
+    ) -> Result<LogicalPlan, PlanError> {
+        let target = self
+            .catalog
+            .resolve_table_for(table, arneb_catalog::TablePrivilege::Insert, "insert into")
+            .await
+            .map_err(|e| match e {
+                CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+                CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                _ => PlanError::TableNotFound(table.to_string()),
+            })?
+            .schema();
+        let source_schema = source.schema();
+        if columns.len() != source_schema.len() {
+            return Err(PlanError::invalid_expression(format!(
+                "INSERT into {} lists {} columns but its source has {}",
+                table.table,
+                columns.len(),
+                source_schema.len()
+            )));
+        }
+        for (i, column) in columns.iter().enumerate() {
+            if !target.iter().any(|c| c.name.eq_ignore_ascii_case(column)) {
+                // PostgreSQL: column "x" of relation "t" does not exist
+                // (42703).
+                return Err(PlanError::column_not_found(format!(
+                    "{column} (of table {})",
+                    table.table
+                )));
+            }
+            if columns[..i].iter().any(|c| c.eq_ignore_ascii_case(column)) {
+                return Err(PlanError::invalid_expression(format!(
+                    "INSERT into {} lists column {column} twice",
+                    table.table
+                )));
+            }
+        }
+        let exprs = target
+            .iter()
+            .map(
+                |c| match columns.iter().position(|l| l.eq_ignore_ascii_case(&c.name)) {
+                    Some(i) => PlanExpr::Column {
+                        index: i,
+                        name: source_schema[i].name.clone(),
+                        span: None,
+                    },
+                    None => PlanExpr::Literal {
+                        value: ScalarValue::Null,
+                        span: None,
+                    },
+                },
+            )
+            .collect();
+        let schema = target
+            .iter()
+            .map(
+                |c| match columns.iter().position(|l| l.eq_ignore_ascii_case(&c.name)) {
+                    Some(i) => source_schema[i].clone(),
+                    None => ColumnInfo {
+                        name: c.name.clone(),
+                        data_type: DataType::Null,
+                        nullable: true,
+                    },
+                },
+            )
+            .collect();
+        Ok(LogicalPlan::Projection {
+            input: Box::new(source),
+            exprs,
+            schema,
+        })
+    }
+
     /// Raw AST → LogicalPlan translation. Runs the analyzer — callers
     /// use [`Self::plan_statement`] or [`Self::plan_statement_with_context`].
     #[allow(clippy::double_must_use)] // async_recursion emits a bare #[must_use]
@@ -349,7 +456,12 @@ impl<'a> QueryPlanner<'a> {
                     analyze: *analyze,
                 })
             }
-            ast::Statement::CreateTable { name, columns, .. } => {
+            ast::Statement::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+                ..
+            } => {
                 let schema: Vec<ColumnInfo> = columns
                     .iter()
                     .map(|c| ColumnInfo {
@@ -361,6 +473,7 @@ impl<'a> QueryPlanner<'a> {
                 Ok(LogicalPlan::CreateTable {
                     name: name.clone(),
                     schema,
+                    if_not_exists: *if_not_exists,
                 })
             }
             ast::Statement::DropTable {
@@ -378,18 +491,16 @@ impl<'a> QueryPlanner<'a> {
             }
             ast::Statement::InsertInto {
                 table,
-                columns: _,
+                columns,
                 source,
                 ..
             } => {
-                let source_plan = match source {
-                    ast::InsertSource::Query(q) => self.plan_query(q).await?,
-                    ast::InsertSource::Values(_rows) => {
-                        return Err(PlanError::invalid_expression(
-                            "INSERT INTO ... VALUES not yet supported in planner; use INSERT INTO ... SELECT"
-                                .to_string(),
-                        ));
-                    }
+                let ast::InsertSource::Query(query) = source;
+                let source_plan = self.plan_query(query).await?;
+                let source_plan = if columns.is_empty() {
+                    source_plan
+                } else {
+                    self.insert_column_list(table, columns, source_plan).await?
                 };
                 Ok(LogicalPlan::InsertInto {
                     table: table.clone(),
@@ -400,9 +511,16 @@ impl<'a> QueryPlanner<'a> {
                 table, predicate, ..
             } => {
                 let pred_str = predicate.as_ref().map(|p| format!("{p}"));
+                let keep = match predicate {
+                    None => None,
+                    Some(predicate) => Some(Box::new(
+                        self.plan_rows_kept_by_delete(table, predicate).await?,
+                    )),
+                };
                 Ok(LogicalPlan::DeleteFrom {
                     table: table.clone(),
                     predicate: pred_str,
+                    keep,
                 })
             }
             ast::Statement::CreateView { name, query, .. } => {

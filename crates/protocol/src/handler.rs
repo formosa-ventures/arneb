@@ -1,3 +1,4 @@
+use arneb_engine::bind_parameters;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -609,6 +610,10 @@ impl SimpleQueryHandler for ConnectionHandler {
             .await?;
 
         match result {
+            Ok((plan, _)) if arneb_engine::CommandExec::of(&plan).is_some() => {
+                let command = arneb_engine::CommandExec::of(&plan).expect("checked above");
+                Ok(vec![command_response(command)])
+            }
             Ok((plan, batches)) => {
                 let columns = plan.schema();
                 let field_info = column_info_to_field_info(&columns);
@@ -629,37 +634,6 @@ impl SimpleQueryHandler for ConnectionHandler {
 // ---------------------------------------------------------------------------
 // Extended Query protocol (Parse → Bind → Describe → Execute → Sync)
 // ---------------------------------------------------------------------------
-
-/// Substitute `$1`, `$2`, ... placeholders with parameter values, each
-/// already a SQL literal (see [`extract_params`]).
-///
-/// One pass over the placeholders the SQL tokenizer finds, so a `$N` inside
-/// a string literal, a quoted identifier or a comment stays as written, and
-/// a parameter value is never scanned again (a value containing `$1` cannot
-/// pull another parameter into the statement). A `$N` with no matching
-/// parameter is left for the parser to reject. SQL that does not tokenize is
-/// returned unchanged so the parser reports the syntax error.
-fn bind_parameters(sql: &str, params: &[String]) -> String {
-    let Ok(placeholders) = arneb_sql_parser::dollar_placeholders(sql) else {
-        return sql.to_string();
-    };
-    let mut bound = String::with_capacity(sql.len());
-    let mut copied = 0;
-    for placeholder in placeholders {
-        let Some(literal) = placeholder
-            .number
-            .checked_sub(1)
-            .and_then(|i| params.get(i))
-        else {
-            continue;
-        };
-        bound.push_str(&sql[copied..placeholder.range.start]);
-        bound.push_str(literal);
-        copied = placeholder.range.end;
-    }
-    bound.push_str(&sql[copied..]);
-    bound
-}
 
 /// A portal's parameters as SQL literals. A parameter is decoded by the type
 /// the client declared and the format it chose: psycopg 3 sends integers,
@@ -1167,6 +1141,10 @@ impl ExtendedQueryHandler for ConnectionHandler {
             .await?;
 
         match result {
+            Ok((plan, _)) if arneb_engine::CommandExec::of(&plan).is_some() => {
+                let command = arneb_engine::CommandExec::of(&plan).expect("checked above");
+                Ok(command_response(command))
+            }
             Ok((plan, batches)) => {
                 let columns = plan.schema();
                 let field_info = with_result_formats(column_info_to_field_info(&columns), format)?;
@@ -1280,6 +1258,18 @@ fn describe_formats(fields: Vec<FieldInfo>, format: &Format) -> Vec<FieldInfo> {
         Ok(formatted) => formatted,
         Err(_) => fields,
     }
+}
+
+/// A DDL or DML statement's result as PostgreSQL's command tag:
+/// `CREATE TABLE`, `INSERT 0 3`, `DELETE 2`, `SELECT 5` (CTAS), ...
+fn command_response(command: &arneb_engine::CommandExec) -> Response {
+    let tag = pgwire::api::results::Tag::new(command.tag);
+    let tag = match command.rows {
+        Some(rows) if command.tag == "INSERT" => tag.with_oid(0).with_rows(rows as usize),
+        Some(rows) => tag.with_rows(rows as usize),
+        None => tag,
+    };
+    Response::Execution(tag)
 }
 
 /// A session command's result as a pgwire response, in the result
@@ -1471,7 +1461,6 @@ mod tests {
         assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");
     }
     use arneb_common::types::{ColumnInfo, DataType};
-    use arneb_sql_parser::ast;
     use arrow::array::Int64Array;
     use arrow::datatypes::{Field, Schema};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3060,50 +3049,6 @@ mod tests {
         }
         let sink = run_capped("SELECT cat FROM t", Some(&Retrying)).await;
         assert_eq!(sink_cats(&sink), vec![format!("{:<10}", "Books")]);
-    }
-
-    // -- `$N` parameter binding --
-
-    #[test]
-    fn bind_parameters_substitutes_each_placeholder_once() {
-        let params = ["'x'".to_string(), "2".to_string()];
-        assert_eq!(
-            bind_parameters("SELECT $1, $2, $1", &params),
-            "SELECT 'x', 2, 'x'"
-        );
-    }
-
-    /// A parameter value is never rescanned: a value that contains `$1`
-    /// stays inside its literal, so a quote in another parameter cannot
-    /// close that literal and inject SQL.
-    #[test]
-    fn a_parameter_value_containing_a_placeholder_is_not_rebound() {
-        let params = ["'''); DROP TABLE t; --'".to_string(), "'$1'".to_string()];
-        let bound = bind_parameters("SELECT * FROM t WHERE a = $1 AND b = $2", &params);
-        assert_eq!(
-            bound,
-            "SELECT * FROM t WHERE a = '''); DROP TABLE t; --' AND b = '$1'"
-        );
-        let Ok(ast::Statement::Query { .. }) = arneb_sql_parser::parse(&bound) else {
-            panic!("bound SQL must stay a single query: {bound}");
-        };
-    }
-
-    #[test]
-    fn placeholders_inside_quotes_and_comments_are_left_alone() {
-        let params = ["1".to_string()];
-        assert_eq!(
-            bind_parameters("SELECT '$1' AS \"$1\" -- $1\n , $1", &params),
-            "SELECT '$1' AS \"$1\" -- $1\n , 1"
-        );
-    }
-
-    #[test]
-    fn a_placeholder_beyond_the_parameters_is_left_for_the_parser() {
-        let params = ["1".to_string()];
-        assert_eq!(bind_parameters("SELECT $1, $2", &params), "SELECT 1, $2");
-        assert_eq!(bind_parameters("SELECT $0", &params), "SELECT $0");
-        assert_eq!(bind_parameters("SELECT $10", &params), "SELECT $10");
     }
 
     #[test]

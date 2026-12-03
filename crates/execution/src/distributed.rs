@@ -490,23 +490,34 @@ impl ExecutionPlan for ExchangeExec {
         // worker registered its buffer on `flight_state` at the end
         // of `task_manager::execute_task`; this call now produces the
         // actual cross-node stream that distributed coord plans need.
-        let client = arneb_rpc::ExchangeClient::new(self.remote_address.clone());
-        let inner = client
-            .fetch_partition(&self.task_id, self.partition_id as usize)
-            .await?;
-        // N2-Q18 (2026-05-29): coalesce the tiny batches that arrive over
-        // Flight (a join→filter→exchange pipeline fragments lineitem-scale
-        // intermediates down to ~850 rows/batch). Without this, downstream
-        // ProjectionExec/Aggregate pay per-batch overhead on tens of
-        // thousands of micro-batches (Q18 SF10: 35257 batches, 7.2 s in
-        // ProjectionExec alone). Coalescing to ~8192 rows cuts the batch
-        // count ~10×. Pure batching transform — preserves order + content.
-        let coalesced = crate::operator::coalesce_stream(inner);
-        Ok(crate::operator::profile_stream(
-            "ExchangeExec",
-            self.partition_id as usize,
-            coalesced,
-        ))
+        #[cfg(not(feature = "distributed"))]
+        {
+            Err(ExecutionError::InvalidOperation(format!(
+                "ExchangeExec({}): this build reads no remote workers (the \
+                 `distributed` feature of arneb-execution is off)",
+                self.remote_address
+            )))
+        }
+        #[cfg(feature = "distributed")]
+        {
+            let client = arneb_rpc::ExchangeClient::new(self.remote_address.clone());
+            let inner = client
+                .fetch_partition(&self.task_id, self.partition_id as usize)
+                .await?;
+            // N2-Q18 (2026-05-29): coalesce the tiny batches that arrive over
+            // Flight (a join→filter→exchange pipeline fragments lineitem-scale
+            // intermediates down to ~850 rows/batch). Without this, downstream
+            // ProjectionExec/Aggregate pay per-batch overhead on tens of
+            // thousands of micro-batches (Q18 SF10: 35257 batches, 7.2 s in
+            // ProjectionExec alone). Coalescing to ~8192 rows cuts the batch
+            // count ~10×. Pure batching transform — preserves order + content.
+            let coalesced = crate::operator::coalesce_stream(inner);
+            Ok(crate::operator::profile_stream(
+                "ExchangeExec",
+                self.partition_id as usize,
+                coalesced,
+            ))
+        }
     }
 
     fn display_name(&self) -> &str {

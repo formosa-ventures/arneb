@@ -34,6 +34,7 @@ export default defineConfig({
             { text: 'Quickstart', link: '/guide/quickstart' },
             { text: 'Configuration', link: '/guide/configuration' },
             { text: 'Distributed Mode', link: '/guide/distributed' },
+            { text: 'SQL from the Command Line', link: '/guide/sql-cli' },
             { text: 'Embedding in Rust', link: '/guide/embedding' },
             { text: 'Kubernetes', link: '/guide/kubernetes' },
             { text: 'Access Control', link: '/guide/access-control' },

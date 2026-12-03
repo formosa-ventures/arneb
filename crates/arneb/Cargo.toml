@@ -1,0 +1,44 @@
+[package]
+name = "arneb"
+description = "Arneb's SQL engine embedded in a Rust program: query Parquet, CSV and in-memory Arrow data with Trino SQL, no server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/formosa-ventures/arneb"
+readme = "README.md"
+keywords = ["sql", "arrow", "parquet", "query-engine", "trino"]
+categories = ["database", "database-implementations"]
+
+# The default build links the engine and the local connectors only: no
+# pgwire, axum, rmcp, HMS Thrift client or PostgreSQL driver
+# (scripts/check-embedded-deps.sh enforces it in CI).
+[features]
+default = []
+# A synchronous API over a private runtime: `arneb::blocking::Connection`.
+blocking = ["tokio/rt-multi-thread"]
+
+[dependencies]
+arneb-common = { path = "../common" }
+arneb-catalog = { path = "../catalog" }
+arneb-connectors = { path = "../connectors" }
+arneb-engine = { path = "../engine" }
+arneb-execution = { path = "../execution", default-features = false }
+
+arrow = { workspace = true }
+arrow-csv = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+
+[dev-dependencies]
+arrow = { workspace = true, features = ["prettyprint"] }
+parquet = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[example]]
+name = "blocking"
+required-features = ["blocking"]

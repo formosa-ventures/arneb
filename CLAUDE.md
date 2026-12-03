@@ -193,6 +193,11 @@ crates/
 ├── engine/        # The query pipeline every entry point shares: parse → plan →
 │                  # optimize → resolve scalar subqueries → execute locally or via
 │                  # DistributedExecutor. No pgwire/axum/rmcp dependency (v0.3 E1).
+├── arneb/         # Public embedding crate (v0.3 E2): Connection::open_in_memory,
+│                  # sql(), register_batches/parquet/csv, prepared $N statements,
+│                  # cancel(); `blocking` feature. Links no pgwire/axum/rmcp/Flight
+│                  # (scripts/check-embedded-deps.sh; arneb-execution's `distributed`
+│                  # feature gates the Flight ExchangeExec client).
 ├── protocol/      # PostgreSQL wire protocol v3 (Simple + Extended Query) via pgwire,
 │                  # pg_catalog/information_schema metadata handler,
 │                  # type encoding (Arrow → PG), error mapping, SET/SHOW handling;

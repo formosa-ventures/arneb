@@ -12,7 +12,7 @@ arneb-common = { path = "../common" }
 arneb-sql-parser = { path = "../sql-parser" }
 arneb-catalog = { path = "../catalog" }
 arneb-planner = { path = "../planner" }
-arneb-execution = { path = "../execution" }
+arneb-execution = { path = "../execution", default-features = false }
 arneb-connectors = { path = "../connectors" }
 arneb-scheduler = { path = "../scheduler" }
 

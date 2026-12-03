@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Arneb** — A Trino alternative built in Rust. Distributed SQL query engine for federated queries across heterogeneous data sources.
 
-**Status**: Phases 1, 2 and 2.5 complete; Phase 3 (production readiness + federation) in progress. TPC-H 22/22 cell-identical to Trino at SF10 and SF30; TPC-DS 103/103 cell-identical at SF1.
+**Status**: Phases 1, 2 and 2.5 complete; Phase 3 (production readiness + federation) and v0.3.x (embedded engine, CLI, agent layer) in progress. TPC-H 22/22 cell-identical to Trino at SF10 and SF30; TPC-DS 103/103 cell-identical at SF1.
 
 ## Build & Development Commands
 
@@ -295,6 +295,12 @@ Adding a function: implement `ScalarFunction` in `crates/execution/src/functions
 - M3 survives failure: fault tolerance stage 1 fail-clean (done, #171) + stage 2 query retry (done, #184; off by default), Prometheus metrics + slow-query log (done, #172), query history + `system.runtime.queries` (done, #173), worker drain + version handshake (done, #178/#179), GHCR images + Helm (done, #182)
 - M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319; per-catalog switch #344, `BOOL_AND`/`BOOL_OR` #350, keys-only `GROUP BY` #352) and TopN pushdown (done, #355); left: MySQL connector, join pushdown
 - Path to production (v0.1.6 → v0.2.0): concurrency fix + soak test, worker drain + version handshake, Helm, authorization, query retry, client smoke + queryable pg_catalog (all done by v0.1.7); the headless agent interface (H1–H6, `docs/superpowers/specs/2026-10-30-headless-agent-interface-design.md`) shipped in v0.2.0 and its acceptance scenario runs on kind in CI (#255); G6 stage 2b is done (arrays in v0.2.2, SQLAlchemy reflection over pgwire in #276, Metabase over pgwire in #277); the production checklist is `docs/guide/production-checklist.md` (#315); left: P1 SF30 validation and walking the checklist on a real deployment — see "Path to production" in the roadmap doc
+
+### v0.3.x (CLI, agent layer, embedded engine) — in progress
+Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking issue #365:
+- v0.3.0: E1 `arneb-engine` extracted (#397–#401), E2 the `arneb` embedding crate (#411), E3 `read_parquet` / `read_csv` / `FROM 'path'` (#402, #403), C1 subcommand layout (#409), DDL/DML executed in the engine (#415), aggregates spill by default (#407)
+- v0.3.1: the rest of E3 (`read_json` #410, `union_by_name` #412), C2 `arneb sql` local REPL (#417), then E4 `COPY ... TO`, A1/A2/A7 (MCP over stdio)
+- later: E5 Python, C3 remote REPL, C4/C5, A3–A6, E6
 
 ### OpenSpec Structure
 

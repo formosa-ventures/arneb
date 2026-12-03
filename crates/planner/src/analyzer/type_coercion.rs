@@ -1318,6 +1318,23 @@ fn unify_case(
 pub(crate) fn align_set_op_branches(
     branches: Vec<LogicalPlan>,
 ) -> Result<Vec<LogicalPlan>, PlanError> {
+    align_branches(branches, false)
+}
+
+/// [`align_set_op_branches`] for the columns some branch has a type for:
+/// an untyped (NULL or parameter) column takes the other branches' type,
+/// and a column untyped in every branch is left for the analyzer, which
+/// infers its type first.
+pub(crate) fn align_typed_set_op_columns(
+    branches: Vec<LogicalPlan>,
+) -> Result<Vec<LogicalPlan>, PlanError> {
+    align_branches(branches, true)
+}
+
+fn align_branches(
+    branches: Vec<LogicalPlan>,
+    leave_untyped: bool,
+) -> Result<Vec<LogicalPlan>, PlanError> {
     if branches.is_empty() {
         return Ok(branches);
     }
@@ -1328,9 +1345,13 @@ pub(crate) fn align_set_op_branches(
             "set operation branches have differing column counts",
         ));
     }
-    // Per-column supertype across all branches.
-    let mut target_types: Vec<DataType> = Vec::with_capacity(width);
+    // Per-column supertype across all branches (None: left as it is).
+    let mut target_types: Vec<Option<DataType>> = Vec::with_capacity(width);
     for col in 0..width {
+        if leave_untyped && schemas.iter().all(|s| s[col].data_type == DataType::Null) {
+            target_types.push(None);
+            continue;
+        }
         let mut acc: Option<DataType> = None;
         for s in &schemas {
             let t = s[col].data_type.clone();
@@ -1347,19 +1368,20 @@ pub(crate) fn align_set_op_branches(
                 }
             });
         }
-        target_types.push(acc.unwrap_or(DataType::Null));
+        target_types.push(Some(acc.unwrap_or(DataType::Null)));
     }
+    let target = |i: usize, schema: &[ColumnInfo]| -> DataType {
+        target_types[i]
+            .clone()
+            .unwrap_or_else(|| schema[i].data_type.clone())
+    };
     // For any branch whose schema differs from target, wrap in a
     // Projection that casts per-column.
     Ok(branches
         .into_iter()
         .zip(schemas)
         .map(|(branch, schema)| {
-            if schema
-                .iter()
-                .zip(&target_types)
-                .all(|(c, t)| c.data_type == *t)
-            {
+            if (0..width).all(|i| schema[i].data_type == target(i, &schema)) {
                 return branch;
             }
             let projected: Vec<PlanExpr> = (0..width)
@@ -1369,12 +1391,13 @@ pub(crate) fn align_set_op_branches(
                         name: schema[i].name.clone(),
                         span: None,
                     };
-                    if schema[i].data_type == target_types[i] {
+                    let target = target(i, &schema);
+                    if schema[i].data_type == target {
                         col
                     } else {
                         PlanExpr::Cast {
                             expr: Box::new(col),
-                            data_type: target_types[i].clone(),
+                            data_type: target,
                             span: None,
                         }
                     }
@@ -1382,10 +1405,10 @@ pub(crate) fn align_set_op_branches(
                 .collect();
             let output_schema: Vec<ColumnInfo> = schema
                 .iter()
-                .zip(&target_types)
-                .map(|(c, t)| ColumnInfo {
+                .enumerate()
+                .map(|(i, c)| ColumnInfo {
                     name: c.name.clone(),
-                    data_type: t.clone(),
+                    data_type: target(i, &schema),
                     nullable: c.nullable,
                 })
                 .collect();

@@ -640,16 +640,19 @@ mod tests {
     fn parse_insert_with_column_list() {
         let stmt = parse("INSERT INTO t (a, b) VALUES (1, 2), (3, 4)").unwrap();
         match stmt {
+            // VALUES becomes a query: a UNION ALL of one-row SELECTs.
             Statement::InsertInto {
                 columns,
-                source: ast::InsertSource::Values(rows),
+                source: ast::InsertSource::Query(query),
                 ..
             } => {
                 assert_eq!(columns, vec!["a".to_string(), "b".to_string()]);
-                assert_eq!(rows.len(), 2);
-                assert!(rows.iter().all(|row| row.len() == 2));
+                assert!(
+                    matches!(query.body, ast::QueryBody::SetOperation { .. }),
+                    "{query:?}"
+                );
             }
-            other => panic!("expected InsertInto with VALUES, got {other:?}"),
+            other => panic!("expected InsertInto with a query, got {other:?}"),
         }
     }
 

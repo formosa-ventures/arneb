@@ -82,6 +82,24 @@ fn files_open_as_tables_and_a_join_writes_a_file() {
 }
 
 #[test]
+fn ddl_and_dml_write_in_memory_tables() {
+    let out = arneb_sql(
+        &["--format", "csv"],
+        Some(
+            "CREATE TABLE t (id BIGINT NOT NULL, name VARCHAR);\n\
+             INSERT INTO t VALUES (1, 'a'), (2, 'b');\n\
+             DELETE FROM t WHERE id = 1;\n\
+             SELECT * FROM t;\n\
+             DROP TABLE t;\n\
+             .tables\n",
+        ),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // CREATE and DROP print nothing; INSERT and DELETE print their counts.
+    assert_eq!(text(&out.stdout), "rows\n2\nrows\n1\nid,name\n2,b\nname\n");
+}
+
+#[test]
 fn stdin_runs_statements_and_meta_commands() {
     let dir = tempfile::tempdir().unwrap();
     data(dir.path());

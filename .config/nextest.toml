@@ -1,0 +1,5 @@
+# A test that hangs is killed after 10 minutes (10 × 60 s) and reported as
+# failed, instead of holding the CI job until GitHub's 6-hour limit. The
+# slowest tests take well under a minute.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }

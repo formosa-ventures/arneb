@@ -90,8 +90,9 @@ A meta command starts a line, where a statement would start.
 
 ## Limits
 
-- Tables live in memory for the session. `CREATE TABLE`, `INSERT` and other
-  DDL and DML are not executed yet.
+- Tables live in memory for the session. `CREATE TABLE`, CTAS, `INSERT`,
+  `DELETE` and `DROP TABLE` work on in-memory tables, which are gone when
+  `arneb sql` exits. Opened files are read-only.
 - A result is held in memory before it is written.
 - Statements run on this machine. Remote mode (`arneb sql --server ...`) is
   planned.

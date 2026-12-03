@@ -1076,9 +1076,24 @@ impl CatalogManager {
     /// - Three-part (`catalog.schema.table`): use all parts as-is
     /// - Two-part (`schema.table`): use default catalog + provided schema
     /// - One-part (`table`): use default catalog + default schema
+    ///
+    /// The session user needs `SELECT` on the table.
     pub async fn resolve_table(
         &self,
         reference: &TableReference,
+    ) -> Result<Arc<dyn TableProvider>, CatalogError> {
+        self.resolve_table_for(reference, TablePrivilege::Select, "select from")
+            .await
+    }
+
+    /// [`Self::resolve_table`] for a statement that needs `privilege` on
+    /// the table rather than `SELECT` (an `INSERT` reading the target's
+    /// columns). `action` words the denial: `Cannot {action} table ...`.
+    pub async fn resolve_table_for(
+        &self,
+        reference: &TableReference,
+        privilege: TablePrivilege,
+        action: &str,
     ) -> Result<Arc<dyn TableProvider>, CatalogError> {
         let catalog_name = reference
             .catalog
@@ -1089,12 +1104,15 @@ impl CatalogManager {
         // Checked before the lookup, so a denied name reads the same
         // whether or not the table exists.
         if let Some(a) = &self.access {
-            if !a
-                .rules
-                .can_select(&a.user, catalog_name, schema_name, table_name)
-            {
+            if !a.rules.has_table_privilege(
+                &a.user,
+                catalog_name,
+                schema_name,
+                table_name,
+                privilege,
+            ) {
                 return Err(CatalogError::AccessDenied(format!(
-                    "Cannot select from table {catalog_name}.{schema_name}.{table_name}"
+                    "Cannot {action} table {catalog_name}.{schema_name}.{table_name}"
                 )));
             }
         }
@@ -1122,7 +1140,10 @@ impl CatalogManager {
         // too, before the connector loads the table where it can and once
         // more here. A denial reads as a missing table: the name as
         // written was allowed, and the stored one must not be revealed.
-        let allowed = |s: &str, t: &str| a.rules.can_select(&a.user, catalog_name, s, t);
+        let allowed = |s: &str, t: &str| {
+            a.rules
+                .has_table_privilege(&a.user, catalog_name, s, t, privilege)
+        };
         let table = schema
             .table_if_allowed(table_name, &allowed)
             .await?

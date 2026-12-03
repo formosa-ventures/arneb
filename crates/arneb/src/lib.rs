@@ -192,10 +192,10 @@ impl Connection {
     /// [`blocking::Connection`] (feature `blocking`) without one.
     ///
     /// Queries (`SELECT`, `WITH`, set operations, `VALUES`) and `EXPLAIN`
-    /// run as on the server. DDL and DML (`CREATE TABLE`, `INSERT`, ...)
-    /// are not executed yet, here or on the server: register data with
-    /// [`Self::register_batches`], [`Self::register_parquet`] and
-    /// [`Self::register_csv`] instead.
+    /// run as on the server. DDL and DML (`CREATE TABLE`, CTAS, `INSERT`,
+    /// `DELETE`, `DROP TABLE`) write in-memory tables of this connection;
+    /// files are added with [`Self::register_parquet`] and
+    /// [`Self::register_csv`].
     pub async fn sql(&self, sql: &str) -> Result<QueryResult> {
         let mut cancelled = self.inner.cancel.subscribe();
         let engine = self.inner.engine.clone();

@@ -44,7 +44,8 @@ async fn demo() -> arneb::Result<()> {
 - **The `blocking` feature** adds `arneb::blocking::Connection`, the same calls without async.
 
 Queries and `EXPLAIN` work as on the server. DDL and DML (`CREATE TABLE`,
-`INSERT`) are not executed yet, here or on the server.
+CTAS, `INSERT`, `DELETE`, `DROP TABLE`) write in-memory tables of the
+connection, gone when it is dropped (see [SQL overview](/sql/overview)).
 
 ## Lean by default
 

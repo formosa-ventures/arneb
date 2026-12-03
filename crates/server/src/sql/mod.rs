@@ -280,6 +280,11 @@ impl Session {
 
     /// Writes a result in the current format to the current output.
     fn emit(&mut self, schema: &SchemaRef, batches: &[RecordBatch]) -> Result<(), String> {
+        // A statement with no result columns (`CREATE TABLE`, `DROP TABLE`)
+        // has nothing to show.
+        if schema.fields().is_empty() {
+            return Ok(());
+        }
         if self.format == OutputFormat::Parquet {
             return match &self.output {
                 Output::File { path, .. } => {

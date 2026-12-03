@@ -580,3 +580,94 @@ async fn read_json_infers_keys_from_the_first_file_that_has_objects() {
         "{message}"
     );
 }
+
+/// `union_by_name` on JSON merges every file's keys (not only the first
+/// file's); a key with different types in two files reads as text.
+#[tokio::test]
+async fn union_by_name_merges_the_keys_of_every_json_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.ndjson"), "{\"x\": 1, \"k\": 5}\n").unwrap();
+    std::fs::write(dir.path().join("b.ndjson"), "").unwrap();
+    std::fs::write(
+        dir.path().join("c.ndjson"),
+        "{\"x\": 2, \"y\": 3, \"k\": \"five\"}\n",
+    )
+    .unwrap();
+    let client = client(true).await;
+    let glob = format!("{}/*.ndjson", dir.path().display());
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(x), sum(y), min(k), max(k) \
+             FROM read_json('{glob}', union_by_name => true)"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["2", "3", "3", "5", "five"]]);
+
+    // Without the option, `y` (only in c.ndjson) is not a column.
+    let err = client
+        .simple_query(&format!("SELECT sum(y) FROM read_json('{glob}')"))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("y"), "{message}");
+}
+
+/// A CSV column with no values in one file takes the other files' type,
+/// and names match ignoring case, as the planner resolves them.
+#[tokio::test]
+async fn union_by_name_lets_empty_columns_and_case_differences_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.csv"), "id,v\n1,x\n").unwrap();
+    std::fs::write(dir.path().join("b.csv"), "id,v\n,y\n").unwrap();
+    std::fs::write(dir.path().join("c.csv"), "ID,w\n7,z\n").unwrap();
+    write_columns(
+        &dir.path().join("a.parquet"),
+        vec![("ID", Arc::new(Int64Array::from(vec![1, 2])) as _)],
+    );
+    write_columns(
+        &dir.path().join("b.parquet"),
+        vec![("id", Arc::new(Int64Array::from(vec![40])) as _)],
+    );
+    let client = client(true).await;
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), count(id), sum(id), max(v), max(w) \
+             FROM read_csv('{}/*.csv', union_by_name => true)",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["3", "2", "8", "y", "z"]]);
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(id) FROM read_parquet('{}/*.parquet', union_by_name => true)",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["3", "43"]]);
+
+    // One file naming two columns that differ only in case is ambiguous.
+    std::fs::write(dir.path().join("d.csv"), "id,ID\n1,2\n").unwrap();
+    let err = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM read_csv('{}/*.csv', union_by_name => true)",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("has both id and ID"), "{message}");
+}

@@ -76,8 +76,8 @@ of them, with their types inferred from the values. Files with no objects
 (empty, or blank lines only) are skipped, so the sample comes from the first
 file that has any. Every file is read by key, so the key order may differ
 between files and a missing key is `NULL`. A key the sample did not see is
-not read, silently: when later files add keys, list the files explicitly or
-raise `sample_size` past the first file. Like CSV, each file is one stream.
+not read, silently: when later files add keys, use `union_by_name => true`
+(below), which samples every file. Like CSV, each file is one stream.
 
 ### Files with different columns
 
@@ -95,14 +95,24 @@ FROM read_parquet('events/*.parquet', union_by_name => true);
 - A column a file lacks reads as `NULL` for that file's rows.
 - A column with different numeric types in two files takes the wider type:
   integers widen to the widest integer, and integers with floats become
-  `DOUBLE`. Any other type difference is an error naming both files.
+  `DOUBLE`. Any other type difference is an error naming both files (for
+  JSON, the column is `VARCHAR` instead).
+- A column with no values in one file (an empty CSV column) takes the other
+  files' type.
+- Parquet and CSV column names match ignoring case, as SQL resolves them:
+  `ID` in one file and `id` in another are one column, named as the first
+  file spells it. A file with two names that differ only in case is an
+  error. JSON keys match exactly, as they are read: `ID` and `id` are two
+  columns, and naming either in SQL is ambiguous.
 - For CSV, it needs `header => true`, and the types of every file are
   inferred (from each file's first 8 MiB), so planning reads the start of
   every file.
 - Filters are pushed into a Parquet file only for columns whose type in that
   file is the table's type.
 
-JSON files are always read by key, so `read_json` needs no option.
+- For JSON, the keys and types of every file's sample are merged, so
+  planning reads the start of every file. Files are always read by key, so
+  only the columns change.
 
 ### CSV options
 

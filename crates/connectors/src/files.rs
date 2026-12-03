@@ -349,9 +349,12 @@ impl FileResolver for FilesResolver {
             FilesFormat::Csv(options) => {
                 csv_table(&self.storage, options, files, union_by_name).await?
             }
-            // JSON is always read by key.
-            FilesFormat::Json(options) => json_table(&self.storage, options, files).await?,
+            FilesFormat::Json(options) => {
+                json_table(&self.storage, options, files, union_by_name).await?
+            }
         };
+        // JSON is always read by key, so only its columns depend on the
+        // option, not how a file is scanned.
         table.union_by_name = union_by_name && !matches!(format, FilesFormat::Json(_));
         // The options are part of the name, so two reads of one path with
         // different options are two scans.
@@ -401,21 +404,62 @@ fn split_union_option(request: &FileScanRequest) -> Result<(bool, FileScanReques
     Ok((union_by_name, rest))
 }
 
+/// How [`merge_columns`] matches and combines columns.
+#[derive(Clone, Copy)]
+struct MergeRules {
+    /// Match names ignoring case, as the planner resolves them (Parquet,
+    /// CSV). JSON keys are matched exactly: the decoder reads them so.
+    fold_case: bool,
+    /// Types with no wider common type read as VARCHAR instead of failing
+    /// (JSON, whose decoder reads any scalar as text).
+    text_fallback: bool,
+}
+
+/// Whether two column names are the same name under `rules`.
+fn same_name(a: &str, b: &str, rules: MergeRules) -> bool {
+    if rules.fold_case {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 /// The columns of every file merged by name: the first file's columns in
-/// order, then each column a later file adds, in the order it first
-/// appears. A column some file lacks, or that is nullable in any file, is
-/// nullable. A name with different types in two files takes the wider
-/// numeric type (integers widen, and integers with floats become DOUBLE);
-/// other differences are an error naming both files.
-fn merge_columns(files: &[(&str, Vec<ColumnInfo>)]) -> Result<Vec<ColumnInfo>, CatalogError> {
+/// order (with the first spelling of each name), then each column a later
+/// file adds, in the order it first appears. A column some file lacks, or
+/// that is nullable in any file, is nullable. A column with no values in a
+/// file (type NULL) takes the other files' type, and one with no values in
+/// any file is VARCHAR. A name with different types in two files takes the
+/// wider numeric type (integers widen, and integers with floats become
+/// DOUBLE); other differences are VARCHAR with `text_fallback`, and an
+/// error naming both files otherwise.
+fn merge_columns(
+    files: &[(&str, Vec<ColumnInfo>)],
+    rules: MergeRules,
+) -> Result<Vec<ColumnInfo>, CatalogError> {
     let mut merged: Vec<ColumnInfo> = Vec::new();
     let mut origin: Vec<&str> = Vec::new();
     for (file_idx, (uri, columns)) in files.iter().enumerate() {
+        for (i, column) in columns.iter().enumerate() {
+            if let Some(twin) = columns[..i]
+                .iter()
+                .find(|c| same_name(&c.name, &column.name, rules))
+            {
+                return Err(CatalogError::Files(format!(
+                    "union_by_name: {uri} has both {} and {}, which match one column name",
+                    twin.name, column.name
+                )));
+            }
+        }
         for column in columns {
-            match merged.iter().position(|c| c.name == column.name) {
+            match merged
+                .iter()
+                .position(|c| same_name(&c.name, &column.name, rules))
+            {
                 Some(i) => {
-                    let widened =
-                        wider_type(&merged[i].data_type, &column.data_type).ok_or_else(|| {
+                    let widened = wider_type(&merged[i].data_type, &column.data_type)
+                        .or_else(|| rules.text_fallback.then_some(DataType::Utf8))
+                        .ok_or_else(|| {
                             CatalogError::Files(format!(
                                 "union_by_name: column {} is {} in {} but {} in {uri}",
                                 column.name, merged[i].data_type, origin[i], column.data_type
@@ -435,9 +479,14 @@ fn merge_columns(files: &[(&str, Vec<ColumnInfo>)]) -> Result<Vec<ColumnInfo>, C
         }
         // A column of the union this file lacks reads as NULL here.
         for c in merged.iter_mut() {
-            if !columns.iter().any(|f| f.name == c.name) {
+            if !columns.iter().any(|f| same_name(&f.name, &c.name, rules)) {
                 c.nullable = true;
             }
+        }
+    }
+    for c in merged.iter_mut() {
+        if c.data_type == DataType::Null {
+            c.data_type = DataType::Utf8;
         }
     }
     Ok(merged)
@@ -459,6 +508,8 @@ fn wider_type(a: &DataType, b: &DataType) -> Option<DataType> {
         return Some(a.clone());
     }
     match (a, b) {
+        // No values in one file: the other file's type.
+        (Null, other) | (other, Null) => Some(other.clone()),
         _ if int_rank(a).is_some() && int_rank(b).is_some() => Some(if int_rank(a) > int_rank(b) {
             a.clone()
         } else {
@@ -727,7 +778,13 @@ async fn parquet_table(
             .zip(&footers)
             .map(|(f, (columns, _))| (f.uri.as_str(), columns.clone()))
             .collect();
-        merge_columns(&per_file)?
+        merge_columns(
+            &per_file,
+            MergeRules {
+                fold_case: true,
+                text_fallback: false,
+            },
+        )?
     } else {
         footers[0].0.clone()
     };
@@ -1008,8 +1065,14 @@ impl ParquetFilesDataSource {
             Some(p) => p.clone(),
             None => (0..self.schema.len()).collect(),
         };
-        let file_root_of =
-            |table_idx: usize| file_schema.index_of(&self.schema.get(table_idx)?.name).ok();
+        // Names match ignoring case, as the columns were merged.
+        let file_root_of = |table_idx: usize| {
+            let name = self.schema.get(table_idx)?.name.to_lowercase();
+            file_schema
+                .fields()
+                .iter()
+                .position(|f| f.name().to_lowercase() == name)
+        };
         let roots: Vec<usize> = projection
             .iter()
             .filter_map(|&i| file_root_of(i))
@@ -1081,16 +1144,24 @@ async fn csv_table(
                 .map(|file| csv_inferred(storage, options, file));
             per_file.extend(futures::future::try_join_all(reads).await?);
         }
+        // Merged before an all-empty column turns into text, so it takes
+        // the other files' type.
         let columns = per_file
             .iter()
             .zip(&files)
             .map(|(schema, file)| {
-                crate::file::arrow_schema_to_column_info(&null_columns_as_text(schema))
+                crate::file::arrow_schema_to_column_info(schema)
                     .map(|columns| (file.uri.as_str(), columns))
                     .map_err(files_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let schema = merge_columns(&columns)?;
+        let schema = merge_columns(
+            &columns,
+            MergeRules {
+                fold_case: true,
+                text_fallback: false,
+            },
+        )?;
         return Ok(FilesTable {
             schema,
             format: FilesFormat::Csv(options.clone()),
@@ -1210,28 +1281,54 @@ fn null_columns_as_text(schema: &arrow::datatypes::Schema) -> arrow::datatypes::
 
 /// The table over newline-delimited JSON `files`: the keys and value types
 /// of up to `sample_rows` objects of the first file that has any (files
-/// with no objects, such as empty ones, are skipped). Every file is read
-/// by key, so key order may differ between files and a missing key is
-/// NULL; keys that sample lacks are not read.
+/// with no objects, such as empty ones, are skipped), or with
+/// `union_by_name`, of every file's sample merged by key. Every file is
+/// read by key, so key order may differ between files and a missing key is
+/// NULL; keys no sample has are not read.
 async fn json_table(
     storage: &StorageRegistry,
     options: &JsonOptions,
     files: Vec<FoundFile>,
+    union_by_name: bool,
 ) -> Result<FilesTable, CatalogError> {
-    let mut schema = Vec::new();
-    for file in &files {
-        let sample = sample_lines(storage, file).await?;
-        let (inferred, _) = arrow_json::reader::infer_json_schema(
-            std::io::Cursor::new(sample),
-            Some(options.sample_rows),
-        )
-        .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
-        schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
-            .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
-        if !schema.is_empty() {
-            break;
+    let schema = if union_by_name {
+        let mut per_file: Vec<Vec<ColumnInfo>> = Vec::with_capacity(files.len());
+        for chunk in files.chunks(FOOTER_CONCURRENCY) {
+            let reads = chunk.iter().map(|file| json_keys(storage, options, file));
+            per_file.extend(futures::future::try_join_all(reads).await?);
         }
-    }
+        let with_keys: Vec<(&str, Vec<ColumnInfo>)> = files
+            .iter()
+            .zip(per_file)
+            .filter(|(_, keys)| !keys.is_empty())
+            .map(|(file, keys)| (file.uri.as_str(), keys))
+            .collect();
+        merge_columns(
+            &with_keys,
+            MergeRules {
+                fold_case: false,
+                text_fallback: true,
+            },
+        )?
+    } else {
+        let mut schema = Vec::new();
+        for file in &files {
+            schema = json_keys(storage, options, file).await?;
+            if !schema.is_empty() {
+                break;
+            }
+        }
+        schema
+            .into_iter()
+            .map(|c| match c.data_type {
+                DataType::Null => ColumnInfo {
+                    data_type: DataType::Utf8,
+                    ..c
+                },
+                _ => c,
+            })
+            .collect()
+    };
     if schema.is_empty() {
         let which = match files.len() {
             1 => format!("'{}' has", files[0].uri),
@@ -1250,6 +1347,25 @@ async fn json_table(
         size_bytes: files.iter().map(|f| f.size).sum(),
         paths: files.into_iter().map(|f| f.uri).collect(),
     })
+}
+
+/// The keys and value types in the sample of one JSON file; a key that is
+/// only ever `null` there is type NULL. Empty when the file has no objects.
+async fn json_keys(
+    storage: &StorageRegistry,
+    options: &JsonOptions,
+    file: &FoundFile,
+) -> Result<Vec<ColumnInfo>, CatalogError> {
+    let failed = |e: &dyn std::fmt::Display| {
+        CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri))
+    };
+    let sample = sample_lines(storage, file).await?;
+    let (inferred, _) = arrow_json::reader::infer_json_schema(
+        std::io::Cursor::new(sample),
+        Some(options.sample_rows),
+    )
+    .map_err(|e| failed(&e))?;
+    crate::file::arrow_schema_to_column_info(&inferred).map_err(|e| failed(&e))
 }
 
 /// The longest header line [`csv_header`] reads.
@@ -1465,9 +1581,21 @@ impl TextFilesDataSource {
             .map_err(|e| failed(e.to_string()))?;
         let file_fields: Vec<arrow::datatypes::Field> = header
             .iter()
-            .map(|name| match self.schema.iter().find(|c| &c.name == name) {
-                Some(column) => arrow::datatypes::Field::from(column.clone()).with_nullable(true),
-                None => arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
+            .map(|name| {
+                match self
+                    .schema
+                    .iter()
+                    .find(|c| c.name.to_lowercase() == name.to_lowercase())
+                {
+                    // The file's own spelling, which the header check
+                    // compares against.
+                    Some(column) => arrow::datatypes::Field::from(column.clone())
+                        .with_name(name.clone())
+                        .with_nullable(true),
+                    None => {
+                        arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true)
+                    }
+                }
             })
             .collect();
         let projection: Vec<usize> = match &ctx.projection {
@@ -1475,8 +1603,8 @@ impl TextFilesDataSource {
             None => (0..self.schema.len()).collect(),
         };
         let file_col_of = |table_idx: usize| {
-            let name = &self.schema.get(table_idx)?.name;
-            header.iter().position(|h| h == name)
+            let name = self.schema.get(table_idx)?.name.to_lowercase();
+            header.iter().position(|h| h.to_lowercase() == name)
         };
         let read: Vec<usize> = projection
             .iter()
@@ -1710,24 +1838,32 @@ mod tests {
         }
     }
 
+    const STRICT: MergeRules = MergeRules {
+        fold_case: true,
+        text_fallback: false,
+    };
+
     #[test]
     fn union_by_name_merges_columns_by_name() {
-        let merged = merge_columns(&[
-            (
-                "a",
-                vec![
-                    column("id", DataType::Int32, false),
-                    column("name", DataType::Utf8, false),
-                ],
-            ),
-            (
-                "b",
-                vec![
-                    column("score", DataType::Float32, false),
-                    column("id", DataType::Int64, false),
-                ],
-            ),
-        ])
+        let merged = merge_columns(
+            &[
+                (
+                    "a",
+                    vec![
+                        column("id", DataType::Int32, false),
+                        column("name", DataType::Utf8, false),
+                    ],
+                ),
+                (
+                    "b",
+                    vec![
+                        column("score", DataType::Float32, false),
+                        column("id", DataType::Int64, false),
+                    ],
+                ),
+            ],
+            STRICT,
+        )
         .unwrap();
         assert_eq!(
             merged,
@@ -1740,10 +1876,13 @@ mod tests {
             ]
         );
 
-        let err = merge_columns(&[
-            ("a.parquet", vec![column("k", DataType::Utf8, false)]),
-            ("b.parquet", vec![column("k", DataType::Int64, false)]),
-        ])
+        let err = merge_columns(
+            &[
+                ("a.parquet", vec![column("k", DataType::Utf8, false)]),
+                ("b.parquet", vec![column("k", DataType::Int64, false)]),
+            ],
+            STRICT,
+        )
         .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("column k is"), "{message}");
@@ -1759,6 +1898,80 @@ mod tests {
             Some(DataType::Float64)
         );
         assert_eq!(wider_type(&DataType::Boolean, &DataType::Int64), None);
+        assert_eq!(
+            wider_type(&DataType::Null, &DataType::Int64),
+            Some(DataType::Int64)
+        );
+    }
+
+    #[test]
+    fn merging_lets_empty_columns_case_and_json_types_give_way() {
+        // An all-empty column takes the other file's type; one empty in
+        // every file is text. Names fold case; the first spelling wins.
+        let merged = merge_columns(
+            &[
+                (
+                    "a",
+                    vec![
+                        column("ID", DataType::Null, true),
+                        column("e", DataType::Null, true),
+                    ],
+                ),
+                ("b", vec![column("id", DataType::Int64, false)]),
+            ],
+            STRICT,
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                column("ID", DataType::Int64, true),
+                column("e", DataType::Utf8, true),
+            ]
+        );
+
+        // JSON: exact names, and a type clash reads as text.
+        let json = MergeRules {
+            fold_case: false,
+            text_fallback: true,
+        };
+        let merged = merge_columns(
+            &[
+                ("a", vec![column("k", DataType::Int64, false)]),
+                (
+                    "b",
+                    vec![
+                        column("k", DataType::Boolean, false),
+                        column("K", DataType::Int64, false),
+                    ],
+                ),
+            ],
+            json,
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                column("k", DataType::Utf8, false),
+                column("K", DataType::Int64, true),
+            ]
+        );
+
+        let err = merge_columns(
+            &[(
+                "x.csv",
+                vec![
+                    column("id", DataType::Int64, false),
+                    column("Id", DataType::Int64, false),
+                ],
+            )],
+            STRICT,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("x.csv has both id and Id"),
+            "{err}"
+        );
     }
 
     #[test]

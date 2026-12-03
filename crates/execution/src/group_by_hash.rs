@@ -1522,15 +1522,14 @@ mod tests {
         use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
         use std::collections::BTreeMap;
 
-        let spill_enabled = std::env::var("ARNEB_AGG_SPILL")
-            .map(|v| {
-                matches!(
-                    v.as_str(),
-                    "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
-                )
-            })
-            .unwrap_or(false);
-        if !spill_enabled {
+        // Aggregate spill is on unless the variable turns it off.
+        let spill_disabled = std::env::var("ARNEB_AGG_SPILL").is_ok_and(|v| {
+            matches!(
+                v.as_str(),
+                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+            )
+        });
+        if spill_disabled {
             return;
         }
 

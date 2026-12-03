@@ -62,6 +62,10 @@ so `RUST_LOG=info` plus a grep is usually the check.
 - [ ] **Admins are named.**
   - `admin_users` (`ARNEB_ADMIN_USERS`) grants the manage API.
   - Nothing grants it by default, and under `none` every manage call is refused.
+- [ ] **Reading files is off, or limited to named users.**
+  - `[files] enabled` (`ARNEB_FILES_ENABLED`) lets SQL read any file the server can, through its storage credentials, including the files behind tables the rules hide.
+  - With access rules loaded, only the users in `[files] users` (`ARNEB_FILES_USERS`) may read files. List only users who may read everything the server's storage credentials reach.
+  - See [Reading Files](/sql/files#turning-it-on).
 - [ ] **PostgreSQL catalogs use a least-privilege database role.** Arneb's rules cover the tables a user names, but a PostgreSQL view's underlying tables are governed only by the catalog's own role.
 
 **Check:**
@@ -223,7 +227,7 @@ before relying on the cluster.
   - At SF30, TPC-DS q04, q11 and q78 get 12 GiB workers OOM-killed while the pool counts 2-3 GB.
   - The growth in #258 most likely came from the same place, on the Hive + S3 scan path.
   - Size container limits with headroom well above the pool.
-- **Aggregate spill is partial.** Aggregate spill is off unless `ARNEB_AGG_SPILL=1` is set. When it is on:
+- **Aggregate spill is partial.** Aggregate spill is on by default; `ARNEB_AGG_SPILL=0` (or `false`, `off`) turns it off. An aggregate whose state fits in the pool never spills. Its limits:
   - Only an aggregate whose input arrives as a single partition can spill. An aggregate over several input partitions, the usual case on a cluster, fails with `53200` when the pool is full, as it does with spill off.
   - A single group whose state outgrows the whole pool (a huge `ARRAY_AGG`, say) still fails with `53200`.
 - **A semi or anti join can fail on a small memory pool instead of spilling.** On a cluster, when the compact build of a semi or anti join with a `<>` condition (TPC-H q21) outgrows its budget, the query fails with `53200` and a message that its input can't be read again. Standalone falls back to the spilling build. Pools sized for production are far larger, but treat this error as a sign that the pool is too small.

@@ -289,7 +289,7 @@ user must exist in Arneb, or every call is `403`.
 
 ## Tools
 
-Forty-four tools. The server also sends `instructions` on connect, which tell
+Forty-five tools. The server also sends `instructions` on connect, which tell
 the agent the intended order: discover, describe or sample, explain, submit,
 poll, fetch, cancel.
 
@@ -300,11 +300,12 @@ poll, fetch, cancel.
 | `list_schemas` | `catalog`, `prefix?`, `limit?` | same | `GET /catalogs/{c}/schemas` |
 | `list_tables` | `catalog`, `schema`, `prefix?`, `limit?` | same | `GET …/tables` |
 | `describe_table` | `catalog`, `schema`, `table`, `limit?` | columns, `truncated`, row count, size | `GET …/tables/{t}` |
-| `sample_table` | `catalog`, `schema`, `table`, `rows?` | a finished statement with a first page | `GET …/sample` |
+| `sample_table` | `catalog`, `schema`, `table`, `rows?`, `format?` | a finished statement with a first page | `GET …/sample` |
+| `profile_table` | `catalog`, `schema`, `table`, `rows?`, `limit?` | per column: `nulls`, `distinct`, `min`, `max`; `rows`, `whole_table` | `GET …/profile` |
 | `explain_query` | `sql`, `catalog?`, `schema?` | plan text, `plan_truncated`, scan estimates | `POST /explain` |
-| `submit_query` | `sql`, `catalog?`, `schema?`, `max_rows?`, `wait_ms?` | statement status | `POST /statements` |
-| `get_query_status` | `id`, `wait_ms?` | statement status | `GET /statements/{id}` |
-| `fetch_results` | `id`, `cursor?`, `max_bytes?` | a page of rows and `next_cursor` | `GET /statements/{id}/results` |
+| `submit_query` | `sql`, `catalog?`, `schema?`, `max_rows?`, `wait_ms?`, `format?` | statement status | `POST /statements` |
+| `get_query_status` | `id`, `wait_ms?`, `format?` | statement status | `GET /statements/{id}` |
+| `fetch_results` | `id`, `cursor?`, `max_bytes?`, `format?` | a page of rows and `next_cursor` | `GET /statements/{id}/results` |
 | `cancel_query` | `id`, `dry_run?` | your own statement: its status after cancelling (an ended one is released, no rows); any other id, or a dry run: the manage envelope | `DELETE /statements/{id}` or `DELETE /queries/{id}` |
 | `list_queries` | `state?`, `user?`, `min_elapsed_ms?`, `limit?` | `{queries, truncated}` | `GET /queries`, bounded |
 | `get_query` | `id` | one tracked query | `GET /queries/{id}` |
@@ -346,8 +347,8 @@ description in the tool's input schema.
 
 Annotations tell a client which calls are safe to auto-approve. All tools set
 `openWorldHint = false`. `whoami`, the `list_*` and `get_*` tools,
-`describe_table`, `sample_table`, `explain_query` and `fetch_results` are
-read-only. `revoke_token`, `cordon_worker`, `drain_worker`,
+`describe_table`, `sample_table`, `profile_table`, `explain_query` and
+`fetch_results` are read-only. `revoke_token`, `cordon_worker`, `drain_worker`,
 `set_admission_limits`, `reset_admission_limits`, `set_access_rules`,
 `clear_access_rules`, `set_user_password`, `delete_user`,
 `revoke_user_token`, `update_catalog`, `drop_catalog`, `update_settings` and
@@ -359,10 +360,45 @@ it, a call on an ended one releases it with its rows, and a call after that
 only finds the tracked query that already ended (`changed: false`).
 `submit_query` and `create_token` carry no read-only hint.
 
+### Rows as CSV or markdown
+
+`sample_table`, `submit_query`, `get_query_status` and `fetch_results` take
+`format`: `json` (the default, arrays of values), `csv` or `markdown`. With
+`csv` or `markdown`, the page's `rows` becomes `text`, the rows with a
+header line, and the body says `format`. The text content block is the body
+without `text` on one line, then the rows as they are, unescaped:
+
+```text
+{"id":"0b9f…","state":"finished","columns":[…],"first_page":{"next_cursor":null,…},"format":"csv"}
+id,name
+1,widget
+2,
+```
+
+CSV is the compact one: it drops the brackets and the quotes around
+strings (a 200-row, four-column test page is 14% smaller than as JSON
+arrays). NULL is an empty field, and a field with a comma, quote or line
+break is quoted. Markdown is for a reader rather than for size: its padding
+makes it larger than JSON. NULL is `NULL` there. In both, an array, map or
+row value is its JSON text. The page byte budget still counts the JSON form
+of the rows, so a CSV page holds the same rows as a JSON one.
+
+### Profiling a table
+
+`profile_table` runs one query over the first `rows` rows of a table
+(default 50000, at most 5000000) and reports, per column, the NULLs, the
+distinct non-NULL values and the smallest and largest value; `whole_table`
+says whether those were all of its rows. A boolean, array, map or row column
+has no `min` / `max`, and an array, map or row column no `distinct`. The
+counts are exact over the rows read, so raise `rows` for a larger table, or
+lower it, or `limit` the columns, when the query runs past `wait_ms`'s
+ceiling (`exceeded_time`).
+
 ### Typical session
 
 1. `list_catalogs`, `list_schemas`, `list_tables` to find the table.
-2. `describe_table` for columns, `sample_table` for a few real rows.
+2. `describe_table` for columns, `sample_table` for a few real rows,
+   `profile_table` for their NULLs, distinct values and ranges.
 3. `explain_query` to check the SQL and see how much it would scan.
 4. `submit_query` with `wait_ms` (up to 10000). A short query comes back
    finished with its first page.
@@ -437,6 +473,7 @@ never clamped. The ceilings come from `[agent_api]`.
 | `limit` of `describe_table` (columns) | 1000 | 10000 | `[agent_api] default_max_rows`, `max_rows` |
 | plan text of `explain_query` | 32768 bytes, cut and flagged `plan_truncated` | none | `[mcp] default_page_bytes` |
 | `rows` of `sample_table` | 10 | 100 | fixed |
+| `rows` of `profile_table` | 50000 | 5000000 | fixed |
 | `max_rows` of `submit_query` | 1000 | 10000 | `[agent_api] default_max_rows`, `max_rows` |
 | `wait_ms` | 0 | 10000 | ceiling is `[agent_api] max_wait_ms` |
 | `max_bytes` of `fetch_results` | 32768 | 4194304 | default is `[mcp] default_page_bytes`, ceiling is `[agent_api] max_page_bytes` |

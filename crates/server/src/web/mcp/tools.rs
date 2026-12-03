@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arneb_protocol::agent::discovery::{DEFAULT_SAMPLE_ROWS, MAX_SAMPLE_ROWS};
+use arneb_protocol::agent::discovery::{
+    DEFAULT_PROFILE_ROWS, DEFAULT_SAMPLE_ROWS, MAX_PROFILE_ROWS, MAX_SAMPLE_ROWS,
+};
 use arneb_protocol::agent::{
     AgentLimits, AgentQueryService, ExplainRequest, Explanation, ListRequest, SubmitRequest,
 };
@@ -18,6 +20,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::format::{rows_result, RowFormat};
 use super::{identity, ok, tool_error, ArnebMcp};
 use crate::web::admission::{self, AdmissionUpdate};
 use crate::web::agent::{service, wait};
@@ -86,6 +89,25 @@ struct SampleArgs {
     table: String,
     /// Rows to return (default {sample_rows}, at most {max_sample_rows}).
     rows: Option<usize>,
+    /// How rows come back: `json` (arrays of values, the default), `csv`
+    /// or `markdown`. csv and markdown put the rows in the page's `text`
+    /// and take fewer tokens to read.
+    format: Option<RowFormat>,
+}
+
+/// Arguments of `profile_table`.
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ProfileArgs {
+    /// The catalog holding the table.
+    catalog: String,
+    /// The schema holding the table.
+    schema: String,
+    /// The table to profile.
+    table: String,
+    /// Most rows to read (default {profile_rows}, at most {max_profile_rows}).
+    rows: Option<usize>,
+    /// Most columns to profile (default {default_max_rows}, at most {max_rows}).
+    limit: Option<usize>,
 }
 
 /// Arguments of `explain_query`.
@@ -113,6 +135,10 @@ struct SubmitArgs {
     /// Milliseconds to wait for the statement to finish before answering
     /// (default 0, at most {max_wait_ms}).
     wait_ms: Option<u64>,
+    /// How rows come back: `json` (arrays of values, the default), `csv`
+    /// or `markdown`. csv and markdown put the rows in the page's `text`
+    /// and take fewer tokens to read.
+    format: Option<RowFormat>,
 }
 
 /// Arguments of `get_query_status`.
@@ -123,6 +149,10 @@ struct StatusArgs {
     /// Milliseconds to wait for the statement to finish before answering
     /// (default 0, at most {max_wait_ms}).
     wait_ms: Option<u64>,
+    /// How rows come back: `json` (arrays of values, the default), `csv`
+    /// or `markdown`. csv and markdown put the rows in the page's `text`
+    /// and take fewer tokens to read.
+    format: Option<RowFormat>,
 }
 
 /// Arguments of `fetch_results`.
@@ -136,6 +166,10 @@ struct FetchArgs {
     /// Most bytes of rows in the page (default {page_bytes}, at most
     /// {max_page_bytes}).
     max_bytes: Option<usize>,
+    /// How rows come back: `json` (arrays of values, the default), `csv`
+    /// or `markdown`. csv and markdown put the rows in the page's `text`
+    /// and take fewer tokens to read.
+    format: Option<RowFormat>,
 }
 
 /// Arguments of `cancel_query`.
@@ -270,6 +304,8 @@ pub(super) fn copy_values(limits: &AgentLimits, page_bytes: usize) -> Vec<(&'sta
             "{max_sample_rows}",
             MAX_SAMPLE_ROWS.min(limits.max_rows).to_string(),
         ),
+        ("{profile_rows}", DEFAULT_PROFILE_ROWS.to_string()),
+        ("{max_profile_rows}", MAX_PROFILE_ROWS.to_string()),
         ("{query_limit}", api::DEFAULT_QUERY_LIMIT.to_string()),
         ("{max_query_limit}", api::MAX_QUERY_LIMIT.to_string()),
         ("{worker_limit}", workers::DEFAULT_WORKER_LIMIT.to_string()),
@@ -430,6 +466,17 @@ struct UpdateSettingsArgs {
 fn respond<T: Serialize>(outcome: Result<T, ApiError>) -> Result<CallToolResult, ErrorData> {
     match outcome {
         Ok(body) => ok(&body),
+        Err(e) => Ok(tool_error(e)),
+    }
+}
+
+/// [`respond`] for a body with rows, in `format` (see [`rows_result`]).
+fn respond_rows<T: Serialize>(
+    outcome: Result<(T, Option<Vec<String>>), ApiError>,
+    format: Option<RowFormat>,
+) -> Result<CallToolResult, ErrorData> {
+    match outcome {
+        Ok((body, columns)) => rows_result(&body, format.unwrap_or_default(), columns),
         Err(e) => Ok(tool_error(e)),
     }
 }
@@ -624,14 +671,40 @@ impl ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = identity(&ctx)?;
-        respond(
+        respond_rows(
             async {
                 let svc = service(&self.state)?;
                 let page_bytes = Some(self.page_bytes(svc));
-                Ok(svc
+                let status = svc
                     .sample(
                         &who.user, &a.catalog, &a.schema, &a.table, a.rows, page_bytes,
                     )
+                    .await?;
+                Ok((status, None))
+            }
+            .await,
+            a.format,
+        )
+    }
+
+    /// `profile_table`: `GET …/tables/{t}/profile`.
+    #[tool(
+        description = "Profile a table in one query: per column, its NULLs, distinct values \
+                       and min/max, over at most `rows` rows (default {profile_rows}; \
+                       `whole_table` says whether that was every row). Use it to learn a \
+                       table's shape before writing a query; then submit_query.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn profile_table(
+        &self,
+        Parameters(a): Parameters<ProfileArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let who = identity(&ctx)?;
+        respond(
+            async {
+                Ok(service(&self.state)?
+                    .profile_table(&who.user, &a.catalog, &a.schema, &a.table, a.rows, a.limit)
                     .await?)
             }
             .await,
@@ -689,7 +762,7 @@ impl ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = identity(&ctx)?;
-        respond(
+        respond_rows(
             async {
                 let svc = service(&self.state)?;
                 let wait: Duration = wait(svc, a.wait_ms)?;
@@ -700,9 +773,10 @@ impl ArnebMcp {
                     max_rows: a.max_rows,
                 };
                 let page_bytes = Some(self.page_bytes(svc));
-                Ok(svc.submit(&who.user, req, wait, page_bytes).await?)
+                Ok((svc.submit(&who.user, req, wait, page_bytes).await?, None))
             }
             .await,
+            a.format,
         )
     }
 
@@ -720,14 +794,15 @@ impl ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = identity(&ctx)?;
-        respond(
+        respond_rows(
             async {
                 let svc = service(&self.state)?;
                 let wait: Duration = wait(svc, a.wait_ms)?;
                 let page_bytes = Some(self.page_bytes(svc));
-                Ok(svc.status(&who.user, &a.id, wait, page_bytes).await?)
+                Ok((svc.status(&who.user, &a.id, wait, page_bytes).await?, None))
             }
             .await,
+            a.format,
         )
     }
 
@@ -744,13 +819,24 @@ impl ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = identity(&ctx)?;
-        respond(
+        respond_rows(
             async {
                 let svc = service(&self.state)?;
                 let max_bytes = a.max_bytes.or_else(|| Some(self.page_bytes(svc)));
-                Ok(svc.results(&who.user, &a.id, a.cursor.unwrap_or(0), max_bytes)?)
+                let page = svc.results(&who.user, &a.id, a.cursor.unwrap_or(0), max_bytes)?;
+                // The page has no columns: name them from the statement.
+                let columns = match a.format.unwrap_or_default() {
+                    RowFormat::Json => None,
+                    _ => svc
+                        .status(&who.user, &a.id, Duration::ZERO, Some(1))
+                        .await?
+                        .columns
+                        .map(|columns| columns.into_iter().map(|c| c.name).collect()),
+                };
+                Ok((page, columns))
             }
             .await,
+            a.format,
         )
     }
 
@@ -1903,6 +1989,99 @@ mod tests {
         assert_eq!(s["first_page"]["rows"].as_array().unwrap().len(), 1);
     }
 
+    /// `format` turns a page's rows into `text` on every tool that returns
+    /// rows, and the text block carries them unescaped after the body.
+    #[tokio::test]
+    async fn rows_come_back_as_csv_or_markdown() {
+        let f = fixture(false);
+        let s = tool_ok(
+            &f,
+            "alice",
+            "sample_table",
+            json!({"catalog":"memory","schema":"default","table":"small","format":"csv"}),
+        )
+        .await;
+        assert_eq!(s["format"], "csv");
+        assert_eq!(s["first_page"]["text"], "n\na\nb\n");
+        assert!(s["first_page"].get("rows").is_none());
+
+        let r = tool(
+            &f,
+            "alice",
+            "submit_query",
+            json!({"sql":"SELECT n FROM small ORDER BY n DESC","wait_ms":5000,
+                   "format":"markdown"}),
+        )
+        .await;
+        assert_eq!(
+            r["structuredContent"]["first_page"]["text"],
+            "| n |\n| --- |\n| b |\n| a |\n"
+        );
+        let shown = r["content"][0]["text"].as_str().unwrap();
+        assert!(
+            shown.ends_with("\n| n |\n| --- |\n| b |\n| a |\n"),
+            "{shown}"
+        );
+        let id = r["structuredContent"]["id"].as_str().unwrap().to_string();
+
+        for (name, args) in [
+            ("get_query_status", json!({"id": id, "format": "csv"})),
+            (
+                "fetch_results",
+                json!({"id": id, "cursor": 1, "format": "csv"}),
+            ),
+        ] {
+            let page = tool_ok(&f, "alice", name, args).await;
+            let text = page.get("first_page").map_or(&page["text"], |p| &p["text"]);
+            let expected = if name == "fetch_results" {
+                "n\na\n"
+            } else {
+                "n\nb\na\n"
+            };
+            assert_eq!(text, expected, "{name}: {page}");
+        }
+        // json is the default and unchanged.
+        let page = tool_ok(&f, "alice", "fetch_results", json!({"id": id})).await;
+        assert_eq!(page["rows"], json!([["b"], ["a"]]));
+        assert!(page.get("format").is_none());
+    }
+
+    #[tokio::test]
+    async fn profile_table_counts_nulls_distinct_values_and_the_range() {
+        let f = fixture(false);
+        let p = tool_ok(
+            &f,
+            "alice",
+            "profile_table",
+            json!({"catalog":"memory","schema":"default","table":"big","rows":1000}),
+        )
+        .await;
+        assert_eq!(p["rows"], 1000);
+        assert_eq!(p["whole_table"], false);
+        let n = &p["columns"][0];
+        assert_eq!(n["name"], "n");
+        assert_eq!(n["nulls"], 0);
+        assert_eq!(n["distinct"], 1000);
+        assert!(n["min"].as_str().unwrap().starts_with("000000-"), "{n}");
+        assert_eq!(
+            p,
+            api_get(
+                &f,
+                "alice",
+                "/api/v2/catalogs/memory/schemas/default/tables/big/profile?rows=1000"
+            )
+            .await
+        );
+        let e = tool_err(
+            &f,
+            "alice",
+            "profile_table",
+            json!({"catalog":"memory","schema":"default","table":"nope"}),
+        )
+        .await;
+        assert_eq!(e["code"], "table_not_found");
+    }
+
     /// Walks `fetch_results` from `cursor`, returning all rows.
     async fn walk(f: &Fixture, id: &str, mut cursor: Option<u64>) -> Vec<Value> {
         let mut rows = Vec::new();
@@ -2357,7 +2536,7 @@ mod tests {
     }
 
     /// The exact tool set (D5), sorted.
-    const TOOL_NAMES: [&str; 44] = [
+    const TOOL_NAMES: [&str; 45] = [
         "cancel_query",
         "clear_access_rules",
         "cordon_worker",
@@ -2389,6 +2568,7 @@ mod tests {
         "list_user_tokens",
         "list_users",
         "list_workers",
+        "profile_table",
         "reseed_state",
         "reset_admission_limits",
         "revoke_token",
@@ -2467,6 +2647,7 @@ mod tests {
                 || [
                     "describe_table",
                     "sample_table",
+                    "profile_table",
                     "explain_query",
                     "fetch_results",
                 ]
@@ -3045,14 +3226,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_list_has_44_tools() {
+    async fn tool_list_has_45_tools() {
         let f = fixture(false);
         let v = rpc_raw(
             &f,
             json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
         )
         .await;
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 44);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 45);
     }
 
     const RULES: &str =

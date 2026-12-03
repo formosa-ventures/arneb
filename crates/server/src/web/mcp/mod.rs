@@ -5,6 +5,7 @@
 //! [`authenticate`](super::auth::authenticate) middleware, which wraps the
 //! mount; a tool reads the resulting [`Identity`] from the request parts.
 
+mod format;
 mod tools;
 
 use std::sync::Arc;

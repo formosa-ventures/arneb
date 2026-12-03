@@ -401,3 +401,76 @@ async fn read_json_reads_objects_by_key() {
         .to_string();
     assert!(message.contains("bad.ndjson"), "{message}");
 }
+
+/// A key whose values mix numbers and strings is text, and every value
+/// reads as text; a value that can't be read is a data error (22P02), not
+/// an internal one.
+#[tokio::test]
+async fn read_json_reads_mixed_values_as_text_and_reports_bad_data() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mixed.ndjson"),
+        "{\"a\": 1}\n{\"a\": \"x\"}\n{\"a\": true}\n",
+    )
+    .unwrap();
+    let client = client(true).await;
+    let got = client
+        .simple_query(&format!(
+            "SELECT a FROM read_json('{}/mixed.ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["1"], ["x"], ["true"]]);
+
+    // The sample says `n` is a number; a later object holds an object.
+    let mut lines: String = (0..10).map(|i| format!("{{\"n\": {i}}}\n")).collect();
+    lines.push_str("{\"n\": {\"nested\": 1}}\n");
+    std::fs::write(dir.path().join("bad.ndjson"), lines).unwrap();
+    let err = client
+        .simple_query(&format!(
+            "SELECT sum(n) FROM read_json('{}/bad.ndjson', sample_size => 5)",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let db = err.as_db_error().expect("a server error");
+    assert_eq!(db.code().code(), "22P02", "{}", db.message());
+    assert!(db.message().contains("bad.ndjson"), "{}", db.message());
+}
+
+/// Files with no objects (empty, or blank lines only) are skipped when
+/// the keys are inferred; only a glob where no file has any fails.
+#[tokio::test]
+async fn read_json_infers_keys_from_the_first_file_that_has_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.ndjson"), "").unwrap();
+    std::fs::write(dir.path().join("b.ndjson"), "\n\n").unwrap();
+    std::fs::write(dir.path().join("c.ndjson"), "{\"x\": 1}\n{\"x\": 2}\n").unwrap();
+    let client = client(true).await;
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(x) FROM read_json('{}/*.ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["2", "3"]]);
+
+    let err = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM read_json('{}/[ab].ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(
+        message.contains("none of the 2 files has keys"),
+        "{message}"
+    );
+}

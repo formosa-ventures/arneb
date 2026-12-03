@@ -225,6 +225,7 @@ dependencies = [
  "arrow",
  "arrow-csv",
  "async-trait",
+ "bytes",
  "futures",
  "object_store",
  "parquet",

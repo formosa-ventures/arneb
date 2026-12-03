@@ -1,6 +1,7 @@
 # Reading Files
 
-Arneb can query Parquet files directly, without registering a table first.
+Arneb can query Parquet and CSV files directly, without registering a table
+first.
 This is an extension to Trino SQL, modeled on DuckDB:
 
 ```sql
@@ -10,6 +11,9 @@ SELECT count(*) FROM read_parquet('data/events/*.parquet');
 -- A quoted path in FROM; the format comes from the extension
 SELECT * FROM 'data/events/2026-12-01.parquet' AS e WHERE e.user_id = 42;
 
+-- CSV, with its options named
+SELECT city, sum(amount) FROM read_csv('sales/*.csv', delim => ';') GROUP BY city;
+
 -- Object stores work the same way
 SELECT region, sum(amount)
 FROM read_parquet('s3://analytics/sales/**/*.parquet')
@@ -17,7 +21,7 @@ GROUP BY region;
 ```
 
 A file read behaves like a table: it can be filtered, joined, aggregated and
-aliased. Parquet row-group pruning and predicate pushdown apply. In a cluster,
+aliased. For Parquet, row-group pruning and predicate pushdown apply. In a cluster,
 the coordinator lists the files once, and the workers split them between them.
 
 ## Paths and globs
@@ -47,17 +51,40 @@ object-store URI.
 | Form | Format |
 |---|---|
 | `read_parquet('path')` | Parquet |
-| `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet |
+| `read_csv('path', ...)` | CSV, with the options below |
+| `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet, `.csv` / `.tsv` is CSV with the default options |
 
-Every file a glob matches must have the same column names and types. The
-columns are qualified with the alias, or without one, with the function name
-(`read_parquet`) or the file name up to its first `.` (`events` for
+The columns are qualified with the alias, or without one, with the function
+name (`read_parquet`) or the file name up to its first `.` (`events` for
 `'data/events.parquet'`).
 
-`read_csv` and `read_json` (newline-delimited JSON), CSV options such as
-`header => true`, and combining files with different columns
-(`union_by_name`) are planned (#368); until then they are rejected with an
-error.
+Every Parquet file a glob matches must have the same column names and types.
+CSV column names and types are inferred from the first file, and the other
+files are read with them; a value that does not fit its column fails the
+query. Columns are matched by position, so with `header => true` every file's
+header must name the same columns in the same order; a file that differs is
+an error naming both files. Each CSV file is read as one stream, so a large
+file takes little memory but is decoded on one core; split large CSV data
+into several files to read it in parallel. Combining files with different columns (`union_by_name`) and
+`read_json` (newline-delimited JSON) are planned (#368).
+
+### CSV options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `header` | `true` | The first line names the columns. Without one, they are `column_1`, `column_2`, ... |
+| `delim` (or `sep`) | `,` | The field separator; `'\t'` is a tab |
+| `quote` | `"` | The quote character |
+| `escape` | none | The escape character inside quotes; without one, a quote is escaped by doubling it |
+| `sample_size` | `20480` | Rows of the first file the column types are inferred from |
+
+```sql
+SELECT column_1, column_2
+FROM read_csv('exports/*.txt', header => false, delim => '|')
+```
+
+Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
+`VARCHAR` for each column. An empty field is `NULL`.
 
 ## Turning it on
 

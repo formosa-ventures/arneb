@@ -2166,11 +2166,9 @@ impl AggrInfo {
     }
 }
 
-fn agg_spill_from_env(value: Option<&str>) -> bool {
-    matches!(
-        value,
-        None | Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
-    )
+pub(crate) fn agg_spill_from_env(value: Option<&str>) -> bool {
+    let value = value.unwrap_or_default().trim().to_ascii_lowercase();
+    !matches!(value.as_str(), "0" | "false" | "no" | "off")
 }
 
 fn agg_spill_enabled() -> bool {
@@ -6626,6 +6624,27 @@ mod tests {
     fn agg_spill_turns_off_for_every_off_spelling() {
         for v in ["0", "false", "FALSE", "no", "NO", "off", "OFF"] {
             assert!(!agg_spill_from_env(Some(v)), "{v}");
+        }
+    }
+
+    /// The spellings are read the way the server reads its other switches:
+    /// trimmed and in any case, so `True` or ` 0` mean what they say.
+    #[test]
+    fn agg_spill_reads_spellings_trimmed_and_in_any_case() {
+        for v in ["True", "On", "Yes", " 1", "yes ", "\ton"] {
+            assert!(agg_spill_from_env(Some(v)), "{v:?}");
+        }
+        for v in ["False", "Off", "No", " 0", "no ", "\tOFF"] {
+            assert!(!agg_spill_from_env(Some(v)), "{v:?}");
+        }
+    }
+
+    /// A value that is no spelling at all (a typo, an empty value) keeps the
+    /// default instead of silently turning spill off.
+    #[test]
+    fn agg_spill_keeps_the_default_for_an_unrecognized_value() {
+        for v in ["flase", "", "2", "enable"] {
+            assert!(agg_spill_from_env(Some(v)), "{v:?}");
         }
     }
 

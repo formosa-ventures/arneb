@@ -1523,12 +1523,8 @@ mod tests {
         use std::collections::BTreeMap;
 
         // Aggregate spill is on unless the variable turns it off.
-        let spill_disabled = std::env::var("ARNEB_AGG_SPILL").is_ok_and(|v| {
-            matches!(
-                v.as_str(),
-                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
-            )
-        });
+        let spill_disabled =
+            !crate::operator::agg_spill_from_env(std::env::var("ARNEB_AGG_SPILL").ok().as_deref());
         if spill_disabled {
             return;
         }

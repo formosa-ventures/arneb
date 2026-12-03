@@ -396,3 +396,12 @@ milestone, v0.3.x (CLI, agent layer, embedded engine), is planned in
 `2026-12-01-v0.3-milestone-design.md` (#364, tracking issue #365). Left for
 the production-ready v0.2.x is unchanged: the P1 SF30 validation (Tier 3)
 and walking the checklist on a real deployment.
+
+**Status (2026-12-04, v0.3.0):** v0.3.0 is the first release of the v0.3.x
+milestone (`2026-12-01-v0.3-milestone-design.md`). The query pipeline is
+its own crate, `arneb-engine`, that every entry point shares; the `arneb`
+crate embeds it in a Rust program; `read_parquet`, `read_csv` and
+`FROM 'path'` query files directly; the binary has subcommands; and
+`CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` run on in-memory
+tables. Aggregates spill by default (#407). The Phase 3 items left above
+are unchanged.

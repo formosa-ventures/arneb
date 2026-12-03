@@ -1,6 +1,6 @@
 # Architecture Overview
 
-Arneb is organized as a Rust workspace with 13 crates, each responsible for a distinct layer of the query engine.
+Arneb is organized as a Rust workspace with 18 crates, each responsible for a distinct layer of the query engine.
 
 ## Crate Map
 
@@ -15,11 +15,18 @@ crates/
 ├── hive/            Hive Metastore catalog provider and HiveDataSource
 ├── iceberg/         Read-only Iceberg reader (Hive catalogs redirect Iceberg tables here)
 ├── hive-metastore/  Auto-generated Thrift bindings for HMS 4.x
+├── rdbms/           Remote-SQL connector framework: dialects, filter translation, splits
+├── postgresql/      Read-only PostgreSQL catalogs on rdbms
+├── engine/          The query pipeline every entry point shares: parse, plan,
+│                    optimize, execute locally or across workers
+├── arneb/           Public embedding crate: Connection, sql(), register_*;
+│                    no network listeners
 ├── protocol/        PostgreSQL wire protocol (pgwire), pg_catalog, type encoding,
 │                    Trino client REST protocol
 ├── scheduler/       Query state machine, node registry, resource groups
 ├── rpc/             Arrow Flight RPC server/client, heartbeat, output buffers
-└── server/          Main binary, CLI, config loading, Web UI, shutdown
+├── state/           State store: query history, catalogs and settings changed at runtime
+└── server/          The arneb binary: subcommands, config loading, Web UI, HTTP API, MCP
 ```
 
 ## Query Data Flow

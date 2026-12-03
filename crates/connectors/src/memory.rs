@@ -226,82 +226,96 @@ pub struct MemoryDDLProvider {
 }
 
 impl MemoryDDLProvider {
-    fn get_schema(&self) -> Result<Arc<MemorySchema>, ConnectorError> {
+    /// The schema `table` is in (the default one when it names none).
+    fn get_schema(&self, table: &TableReference) -> Result<Arc<MemorySchema>, ConnectorError> {
+        let schema = table.schema.as_deref().unwrap_or(&self.default_schema);
         self.catalog
-            .get_memory_schema(&self.default_schema)
-            .ok_or_else(|| {
-                ConnectorError::TableNotFound(format!("schema '{}' not found", self.default_schema))
-            })
+            .get_memory_schema(schema)
+            .ok_or_else(|| ConnectorError::TableNotFound(format!("schema '{schema}' not found")))
     }
 }
 
-impl DDLProvider for MemoryDDLProvider {
-    fn create_table(&self, name: &str, schema: &[ColumnInfo]) -> Result<(), ConnectorError> {
-        let mem_schema = self.get_schema()?;
-        {
-            let tables = mem_schema.tables.read().unwrap();
-            if tables.contains_key(name) {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "table '{name}' already exists"
-                )));
-            }
-        }
-        let table = Arc::new(MemoryTable::new(schema.to_vec(), vec![]));
-        mem_schema.register_table(name, table);
-        Ok(())
-    }
+fn not_found(table: &TableReference) -> ConnectorError {
+    ConnectorError::TableNotFound(format!("table '{}' not found", table.table))
+}
 
-    fn drop_table(&self, name: &str) -> Result<(), ConnectorError> {
-        let mem_schema = self.get_schema()?;
+impl DDLProvider for MemoryDDLProvider {
+    fn create_table(
+        &self,
+        table: &TableReference,
+        schema: &[ColumnInfo],
+    ) -> Result<(), ConnectorError> {
+        let mem_schema = self.get_schema(table)?;
         let mut tables = mem_schema.tables.write().unwrap();
-        if tables.remove(name).is_none() {
-            return Err(ConnectorError::TableNotFound(format!(
-                "table '{name}' not found"
+        if tables.contains_key(&table.table) {
+            return Err(ConnectorError::TableAlreadyExists(format!(
+                "table '{}' already exists",
+                table.table
             )));
         }
+        tables.insert(
+            table.table.clone(),
+            Arc::new(MemoryTable::new(schema.to_vec(), vec![])),
+        );
         Ok(())
     }
 
-    fn insert_into(&self, name: &str, batches: Vec<RecordBatch>) -> Result<u64, ConnectorError> {
-        let mem_schema = self.get_schema()?;
+    fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        let mem_schema = self.get_schema(table)?;
         let mut tables = mem_schema.tables.write().unwrap();
-        let table = tables
-            .get_mut(name)
-            .ok_or_else(|| ConnectorError::TableNotFound(format!("table '{name}' not found")))?;
+        tables
+            .remove(&table.table)
+            .map(|_| ())
+            .ok_or_else(|| not_found(table))
+    }
+
+    fn insert_into(
+        &self,
+        table: &TableReference,
+        batches: Vec<RecordBatch>,
+    ) -> Result<u64, ConnectorError> {
+        let mem_schema = self.get_schema(table)?;
+        let mut tables = mem_schema.tables.write().unwrap();
+        let stored = tables
+            .get_mut(&table.table)
+            .ok_or_else(|| not_found(table))?;
 
         let row_count: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let mut existing = table.batches.clone();
+        let mut existing = stored.batches.clone();
         existing.extend(batches);
-        *table = Arc::new(MemoryTable::new(table.schema.clone(), existing));
+        *stored = Arc::new(MemoryTable::new(stored.schema.clone(), existing));
         Ok(row_count)
     }
 
-    fn delete_from(&self, name: &str, _predicate: Option<&str>) -> Result<u64, ConnectorError> {
-        let mem_schema = self.get_schema()?;
+    fn delete_from(
+        &self,
+        table: &TableReference,
+        _predicate: Option<&str>,
+    ) -> Result<u64, ConnectorError> {
+        let mem_schema = self.get_schema(table)?;
         let mut tables = mem_schema.tables.write().unwrap();
-        let table = tables
-            .get_mut(name)
-            .ok_or_else(|| ConnectorError::TableNotFound(format!("table '{name}' not found")))?;
+        let stored = tables
+            .get_mut(&table.table)
+            .ok_or_else(|| not_found(table))?;
 
         // Simple implementation: if no predicate, delete all rows
-        let row_count: u64 = table.batches.iter().map(|b| b.num_rows() as u64).sum();
-        *table = Arc::new(MemoryTable::new(table.schema.clone(), vec![]));
+        let row_count: u64 = stored.batches.iter().map(|b| b.num_rows() as u64).sum();
+        *stored = Arc::new(MemoryTable::new(stored.schema.clone(), vec![]));
         Ok(row_count)
     }
 
     fn create_table_as_select(
         &self,
-        name: &str,
+        table: &TableReference,
         batches: Vec<RecordBatch>,
     ) -> Result<(), ConnectorError> {
-        let mem_schema = self.get_schema()?;
-        {
-            let tables = mem_schema.tables.read().unwrap();
-            if tables.contains_key(name) {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "table '{name}' already exists"
-                )));
-            }
+        let mem_schema = self.get_schema(table)?;
+        let mut tables = mem_schema.tables.write().unwrap();
+        if tables.contains_key(&table.table) {
+            return Err(ConnectorError::TableAlreadyExists(format!(
+                "table '{}' already exists",
+                table.table
+            )));
         }
         let schema = if batches.is_empty() {
             vec![]
@@ -317,8 +331,10 @@ impl DDLProvider for MemoryDDLProvider {
                 })
                 .collect()
         };
-        let table = Arc::new(MemoryTable::new(schema, batches));
-        mem_schema.register_table(name, table);
+        tables.insert(
+            table.table.clone(),
+            Arc::new(MemoryTable::new(schema, batches)),
+        );
         Ok(())
     }
 }

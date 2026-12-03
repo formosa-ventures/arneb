@@ -9,12 +9,55 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 | [`SELECT`](/sql/expressions) | Query data with filtering, grouping, ordering, and joins |
 | `EXPLAIN` | Display the query execution plan |
 | `CREATE TABLE` | Create a new table |
-| `DROP TABLE` | Remove a table |
+| `DROP TABLE [IF EXISTS]` | Remove a table |
 | `CREATE TABLE AS SELECT` | Create a table from a query result |
-| `INSERT INTO` | Insert rows into a table |
-| `DELETE FROM` | Delete rows from a table |
-| `CREATE VIEW` | Create a named view |
-| `DROP VIEW` | Remove a view |
+| `INSERT INTO` | Insert rows: `VALUES (...), (...)` or a query, with an optional column list |
+| `DELETE FROM` | Delete rows, all of them or those a `WHERE` selects |
+
+## Writing Tables
+
+`CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
+`memory` catalog: in-memory tables that live until the server stops. Other
+catalogs (Hive, Iceberg, PostgreSQL, files) are read-only, and writing them
+is an error naming the catalog.
+
+```sql
+CREATE TABLE memory.default.events (id BIGINT NOT NULL, kind VARCHAR, score DOUBLE);
+INSERT INTO memory.default.events VALUES (1, 'click', 0.5), (2, 'view', NULL);
+INSERT INTO memory.default.events (kind, id) VALUES ('click', 3);   -- score is NULL
+INSERT INTO memory.default.events SELECT id + 10, kind, score FROM memory.default.events;
+DELETE FROM memory.default.events WHERE score IS NULL;
+CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.default.events GROUP BY kind;
+```
+
+- A table goes in the schema its name gives (`memory.s2.t`, `s2.t`), or
+  the default schema; the schema must exist. `CREATE TABLE IF NOT EXISTS`
+  and `DROP TABLE IF EXISTS` leave an existing (or missing) table alone.
+- Inserted values are cast to the table's column types. A value that does
+  not fit fails the statement with a data error (`22P02`, `22003`, ...), and
+  a `NULL` in a `NOT NULL` column with `23502`. The columns of a table made
+  by CTAS all take `NULL`.
+- Other failures have PostgreSQL's codes too: an existing table is `42P07`,
+  a missing one `42P01`, and a wrong number of values `42601`.
+- `DELETE ... WHERE` keeps the rows for which the condition is false or
+  `NULL`.
+- Over pgwire the result is PostgreSQL's command tag (`INSERT 0 2`,
+  `DELETE 1`, `SELECT 3` for CTAS), so `executeUpdate` and friends see the
+  row count. Over the Trino protocol the statement reports its `updateType`,
+  and DML returns a `rows` column.
+- Access rules apply: `INSERT` needs `INSERT` on the table (not `SELECT`),
+  `DELETE` needs `DELETE` (and `SELECT` when it has a condition, which reads
+  the table), and creating or dropping a table needs `OWNERSHIP`
+  (see [Access Control](/guide/access-control)).
+- Statements are not transactional. `BEGIN`, `COMMIT` and `ROLLBACK` are
+  accepted, for drivers that open a transaction by default (psycopg2,
+  SQLAlchemy), but do nothing: a write is kept as soon as its statement
+  succeeds, and `ROLLBACK` does not undo it. A failed `INSERT` writes
+  nothing.
+- A `DELETE` with a condition reads the rows to keep, empties the table and
+  writes them back. A row another session inserts in between is lost,
+  without an error, so don't run it alongside other writers to the table.
+- `CREATE VIEW` and `DROP VIEW` are parsed but not supported yet.
 
 ## Query Capabilities
 

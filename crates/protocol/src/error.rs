@@ -62,12 +62,21 @@ pub fn arneb_error_to_pg_error_with_source(
             (data_error_sqlstate(*kind).to_string(), e.to_string())
         }
         ArnebError::Execution(e) => ("XX000".to_string(), e.to_string()),
+        ArnebError::Connector(e @ arneb_common::error::ConnectorError::TableNotFound(_)) => {
+            ("42P01".to_string(), e.to_string())
+        }
+        ArnebError::Connector(e @ arneb_common::error::ConnectorError::TableAlreadyExists(_)) => {
+            ("42P07".to_string(), e.to_string())
+        }
         ArnebError::Connector(e) => ("58030".to_string(), e.to_string()),
         ArnebError::Catalog(e @ arneb_common::error::CatalogError::AccessDenied(_)) => {
             ("42501".to_string(), e.to_string())
         }
         ArnebError::Catalog(e @ arneb_common::error::CatalogError::Unavailable(_)) => {
             ("58030".to_string(), e.to_string())
+        }
+        ArnebError::Catalog(e @ arneb_common::error::CatalogError::TableAlreadyExists(_)) => {
+            ("42P07".to_string(), e.to_string())
         }
         ArnebError::Catalog(e) => ("3D000".to_string(), e.to_string()),
         ArnebError::Config(e) => ("F0000".to_string(), e.to_string()),
@@ -91,6 +100,7 @@ fn data_error_sqlstate(kind: arneb_common::error::DataErrorKind) -> &'static str
         DataErrorKind::InvalidTextRepresentation => "22P02",
         DataErrorKind::InvalidDatetimeFormat => "22007",
         DataErrorKind::DivisionByZero => "22012",
+        DataErrorKind::NotNullViolation => "23502",
         _ => "22000",
     }
 }

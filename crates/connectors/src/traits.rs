@@ -15,26 +15,36 @@ use async_trait::async_trait;
 /// Connectors that support write operations implement this trait.
 /// Read-only connectors do not need to implement it.
 pub trait DDLProvider: Send + Sync + Debug {
-    /// Create a new table with the given schema.
-    fn create_table(&self, name: &str, schema: &[ColumnInfo]) -> Result<(), ConnectorError>;
+    /// Create a new table with the given schema. `table` names the schema
+    /// to create it in (the connector's default when unset); a table that
+    /// already exists is [`ConnectorError::TableAlreadyExists`].
+    fn create_table(
+        &self,
+        table: &TableReference,
+        schema: &[ColumnInfo],
+    ) -> Result<(), ConnectorError>;
 
     /// Drop an existing table.
-    fn drop_table(&self, name: &str) -> Result<(), ConnectorError>;
+    fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError>;
 
     /// Insert record batches into an existing table. Returns the number of rows inserted.
     fn insert_into(
         &self,
-        name: &str,
+        table: &TableReference,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<u64, ConnectorError>;
 
     /// Delete rows matching a predicate. None means delete all. Returns the number of rows deleted.
-    fn delete_from(&self, name: &str, predicate: Option<&str>) -> Result<u64, ConnectorError>;
+    fn delete_from(
+        &self,
+        table: &TableReference,
+        predicate: Option<&str>,
+    ) -> Result<u64, ConnectorError>;
 
     /// Create a table and populate it with the given record batches.
     fn create_table_as_select(
         &self,
-        name: &str,
+        table: &TableReference,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<(), ConnectorError>;
 }

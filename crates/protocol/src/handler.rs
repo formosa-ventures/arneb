@@ -610,6 +610,10 @@ impl SimpleQueryHandler for ConnectionHandler {
             .await?;
 
         match result {
+            Ok((plan, _)) if arneb_engine::CommandExec::of(&plan).is_some() => {
+                let command = arneb_engine::CommandExec::of(&plan).expect("checked above");
+                Ok(vec![command_response(command)])
+            }
             Ok((plan, batches)) => {
                 let columns = plan.schema();
                 let field_info = column_info_to_field_info(&columns);
@@ -1137,6 +1141,10 @@ impl ExtendedQueryHandler for ConnectionHandler {
             .await?;
 
         match result {
+            Ok((plan, _)) if arneb_engine::CommandExec::of(&plan).is_some() => {
+                let command = arneb_engine::CommandExec::of(&plan).expect("checked above");
+                Ok(command_response(command))
+            }
             Ok((plan, batches)) => {
                 let columns = plan.schema();
                 let field_info = with_result_formats(column_info_to_field_info(&columns), format)?;
@@ -1250,6 +1258,18 @@ fn describe_formats(fields: Vec<FieldInfo>, format: &Format) -> Vec<FieldInfo> {
         Ok(formatted) => formatted,
         Err(_) => fields,
     }
+}
+
+/// A DDL or DML statement's result as PostgreSQL's command tag:
+/// `CREATE TABLE`, `INSERT 0 3`, `DELETE 2`, `SELECT 5` (CTAS), ...
+fn command_response(command: &arneb_engine::CommandExec) -> Response {
+    let tag = pgwire::api::results::Tag::new(command.tag);
+    let tag = match command.rows {
+        Some(rows) if command.tag == "INSERT" => tag.with_oid(0).with_rows(rows as usize),
+        Some(rows) => tag.with_rows(rows as usize),
+        None => tag,
+    };
+    Response::Execution(tag)
 }
 
 /// A session command's result as a pgwire response, in the result

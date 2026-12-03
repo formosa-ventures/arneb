@@ -50,10 +50,14 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                         DataType::Char(_) => DataType::Utf8,
                         dt => dt,
                     };
+                    let not_null = col
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, sp::ColumnOption::NotNull));
                     Ok(ast::ColumnDef {
                         name: col.name.value,
                         data_type: dt,
-                        nullable: true,
+                        nullable: !not_null,
                     })
                 })
                 .collect::<Result<Vec<_>, ParseError>>()?;

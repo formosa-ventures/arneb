@@ -30,20 +30,33 @@ DELETE FROM memory.default.events WHERE score IS NULL;
 CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.default.events GROUP BY kind;
 ```
 
-- Inserted values are cast to the table's column types; a value that does
-  not fit, or a `NULL` in a `NOT NULL` column, fails the statement.
+- A table goes in the schema its name gives (`memory.s2.t`, `s2.t`), or
+  the default schema; the schema must exist. `CREATE TABLE IF NOT EXISTS`
+  and `DROP TABLE IF EXISTS` leave an existing (or missing) table alone.
+- Inserted values are cast to the table's column types. A value that does
+  not fit fails the statement with a data error (`22P02`, `22003`, ...), and
+  a `NULL` in a `NOT NULL` column with `23502`. The columns of a table made
+  by CTAS all take `NULL`.
+- Other failures have PostgreSQL's codes too: an existing table is `42P07`,
+  a missing one `42P01`, and a wrong number of values `42601`.
 - `DELETE ... WHERE` keeps the rows for which the condition is false or
   `NULL`.
 - Over pgwire the result is PostgreSQL's command tag (`INSERT 0 2`,
   `DELETE 1`, `SELECT 3` for CTAS), so `executeUpdate` and friends see the
   row count. Over the Trino protocol the statement reports its `updateType`,
   and DML returns a `rows` column.
-- Access rules apply: `INSERT` and `DELETE` need those privileges, and
-  creating or dropping a table needs `OWNERSHIP`
+- Access rules apply: `INSERT` needs `INSERT` on the table (not `SELECT`),
+  `DELETE` needs `DELETE` (and `SELECT` when it has a condition, which reads
+  the table), and creating or dropping a table needs `OWNERSHIP`
   (see [Access Control](/guide/access-control)).
-- Statements are not transactional: a failed `INSERT` writes nothing, but
-  a `DELETE` with a condition rewrites the table and is not atomic with
-  concurrent writers.
+- Statements are not transactional. `BEGIN`, `COMMIT` and `ROLLBACK` are
+  accepted, for drivers that open a transaction by default (psycopg2,
+  SQLAlchemy), but do nothing: a write is kept as soon as its statement
+  succeeds, and `ROLLBACK` does not undo it. A failed `INSERT` writes
+  nothing.
+- A `DELETE` with a condition reads the rows to keep, empties the table and
+  writes them back. A row another session inserts in between is lost,
+  without an error, so don't run it alongside other writers to the table.
 - `CREATE VIEW` and `DROP VIEW` are parsed but not supported yet.
 
 ## Query Capabilities

@@ -10,7 +10,10 @@
 use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
-use arneb_common::error::{ArnebError, ConnectorError, ExecutionError};
+use arneb_catalog::TablePrivilege;
+use arneb_common::error::{
+    ArnebError, CatalogError, ConnectorError, DataErrorKind, ExecutionError, PlanError,
+};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_connectors::{ConnectorRegistry, DDLProvider};
@@ -126,9 +129,16 @@ pub(crate) async fn execute(
         )
     };
     match plan {
-        LogicalPlan::CreateTable { name, schema } => {
+        LogicalPlan::CreateTable {
+            name,
+            schema,
+            if_not_exists,
+        } => {
             let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE")?;
-            provider.create_table(&table, &schema)?;
+            match provider.create_table(&table, &schema) {
+                Err(ConnectorError::TableAlreadyExists(_)) if if_not_exists => {}
+                result => result?,
+            }
             done("CREATE TABLE", None)
         }
         LogicalPlan::DropTable { name, if_exists } => {
@@ -141,8 +151,21 @@ pub(crate) async fn execute(
         }
         LogicalPlan::CreateTableAsSelect { name, source } => {
             let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE AS")?;
-            let schema = source.schema();
+            // As in PostgreSQL, a created table's columns all take NULL,
+            // whatever the query's column nullability.
+            let schema: Vec<ColumnInfo> = source
+                .schema()
+                .into_iter()
+                .map(|column| ColumnInfo {
+                    nullable: true,
+                    ..column
+                })
+                .collect();
             let (_, batches) = Box::pin(run_source(*source)).await?;
+            let batches = batches
+                .into_iter()
+                .map(|batch| conform(batch, &schema, &name))
+                .collect::<Result<Vec<_>, _>>()?;
             provider.create_table(&table, &schema)?;
             let rows = provider.insert_into(&table, batches)?;
             // PostgreSQL tags CREATE TABLE AS with the rows it selected.
@@ -153,7 +176,15 @@ pub(crate) async fn execute(
             source,
         } => {
             let (provider, table) = writable(&name, catalogs, connectors, "INSERT")?;
-            let target = catalogs.resolve_table(&name).await?.schema();
+            let target = catalogs
+                .resolve_table_for(&name, TablePrivilege::Insert, "insert into")
+                .await
+                .map_err(|e| match e {
+                    CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+                    CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                    _ => PlanError::TableNotFound(name.to_string()),
+                })?
+                .schema();
             let (_, batches) = Box::pin(run_source(*source)).await?;
             let batches = batches
                 .into_iter()
@@ -219,20 +250,20 @@ fn qualified(name: &TableReference, catalogs: &CatalogManager) -> TableReference
     }
 }
 
-/// The DDL provider of the catalog `name` is in, and the table's name
-/// there. Fails when that catalog cannot be written.
+/// The DDL provider of the catalog `name` is in, and `name` with its
+/// catalog and schema filled in. Fails when that catalog cannot be written.
 fn writable(
     name: &TableReference,
     catalogs: &CatalogManager,
     connectors: &ConnectorRegistry,
     statement: &str,
-) -> Result<(Arc<dyn DDLProvider>, String), ArnebError> {
+) -> Result<(Arc<dyn DDLProvider>, TableReference), ArnebError> {
     let name = catalogs.qualify_table_reference(&qualified(name, catalogs));
-    let catalog = name.catalog.as_deref().unwrap_or_default();
+    let catalog = name.catalog.clone().unwrap_or_default();
     connectors
-        .get(catalog)
+        .get(&catalog)
         .and_then(|factory| factory.ddl_provider())
-        .map(|provider| (provider, name.table.clone()))
+        .map(|provider| (provider, name))
         .ok_or_else(|| {
             ExecutionError::InvalidOperation(format!(
                 "{statement}: catalog {catalog} is read-only (only the memory catalog \
@@ -243,14 +274,17 @@ fn writable(
 }
 
 /// `batch` with its columns cast to `target`'s types and named as its
-/// columns, after checking the column count.
+/// columns, after checking the column count. A value the column's type
+/// cannot hold, or a NULL in a `NOT NULL` column, is a data error.
 fn conform(
     batch: RecordBatch,
     target: &[ColumnInfo],
     name: &TableReference,
 ) -> Result<RecordBatch, ArnebError> {
     if batch.num_columns() != target.len() {
-        return Err(ExecutionError::InvalidOperation(format!(
+        // PostgreSQL: "INSERT has more expressions than target columns"
+        // (42601).
+        return Err(PlanError::invalid_expression(format!(
             "INSERT into {}: the source has {} columns, the table has {}",
             name.table,
             batch.num_columns(),
@@ -268,21 +302,40 @@ fn conform(
         .iter()
         .zip(schema.fields())
         .map(|(column, field)| {
-            if column.data_type() == field.data_type() {
-                return Ok(column.clone());
+            let column = if column.data_type() == field.data_type() {
+                column.clone()
+            } else {
+                arrow::compute::cast_with_options(column, field.data_type(), &strict).map_err(
+                    |e| ExecutionError::Data {
+                        kind: DataErrorKind::of_cast_error(
+                            column.data_type(),
+                            field.data_type(),
+                            &e,
+                        ),
+                        message: format!(
+                            "INSERT into {}: column {} is {}: cannot store {} in it: {e}",
+                            name.table,
+                            field.name(),
+                            field.data_type(),
+                            column.data_type()
+                        ),
+                    },
+                )?
+            };
+            if !field.is_nullable() && column.null_count() > 0 {
+                return Err(ExecutionError::Data {
+                    kind: DataErrorKind::NotNullViolation,
+                    message: format!(
+                        "null value in column \"{}\" of relation \"{}\" violates not-null \
+                         constraint",
+                        field.name(),
+                        name.table
+                    ),
+                });
             }
-            arrow::compute::cast_with_options(column, field.data_type(), &strict).map_err(|e| {
-                ArnebError::from(ExecutionError::InvalidOperation(format!(
-                    "INSERT into {}: column {} is {}: cannot store {} in it: {e}",
-                    name.table,
-                    field.name(),
-                    field.data_type(),
-                    column.data_type()
-                )))
-            })
+            Ok(column)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // Nullability comes from the table; a NULL into a NOT NULL column fails.
     RecordBatch::try_new(schema, columns).map_err(|e| {
         ExecutionError::InvalidOperation(format!("INSERT into {}: {e}", name.table)).into()
     })

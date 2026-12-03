@@ -15,6 +15,7 @@ use tokio_postgres::{NoTls, SimpleQueryMessage};
 async fn client() -> tokio_postgres::Client {
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema("default", Arc::new(MemorySchema::new()));
+    catalog.register_schema("s2", Arc::new(MemorySchema::new()));
     let cm = CatalogManager::new("memory", "default");
     cm.register_catalog("memory", catalog.clone());
     let registry = ConnectorRegistry::new();
@@ -170,34 +171,69 @@ async fn the_extended_protocol_reports_row_counts() {
     assert_eq!(left, [1, 3]);
 }
 
+/// The SQLSTATE and message a failing simple-protocol statement returns.
+async fn failure(client: &tokio_postgres::Client, sql: &str) -> (String, String) {
+    let err = client
+        .simple_query(sql)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{sql} succeeded"));
+    let db = err.as_db_error().expect("a server error");
+    (db.code().code().to_string(), db.message().to_string())
+}
+
 #[tokio::test]
-async fn bad_writes_fail_clearly() {
+async fn bad_writes_fail_with_user_error_codes() {
     let client = client().await;
     tag(&client, "CREATE TABLE w (id BIGINT NOT NULL, name VARCHAR)").await;
-    let message = |sql: &'static str| {
-        let client = &client;
-        async move {
-            let err = client.simple_query(sql).await.unwrap_err();
-            err.as_db_error()
-                .expect("a server error")
-                .message()
-                .to_string()
-        }
-    };
-    assert!(message("INSERT INTO w VALUES (1)")
-        .await
-        .contains("columns"));
-    assert!(message("INSERT INTO w (nope) VALUES (1)")
-        .await
-        .contains("nope"));
-    assert!(message("INSERT INTO w VALUES ('x', 'y')")
-        .await
-        .contains("id"));
-    assert!(message("CREATE TABLE w (a BIGINT)")
-        .await
-        .contains("already exists"));
-    assert!(message("CREATE VIEW v AS SELECT 1")
-        .await
-        .contains("not supported yet"));
-    assert!(message("DROP TABLE missing").await.contains("missing"));
+    let cases = [
+        // Wrong column count: PostgreSQL's "more expressions than target
+        // columns".
+        ("INSERT INTO w VALUES (1)", "42601", "columns"),
+        ("INSERT INTO w VALUES (1, 'a', 2)", "42601", "columns"),
+        ("INSERT INTO w (nope) VALUES (1)", "42703", "nope"),
+        ("INSERT INTO w VALUES ('x', 'y')", "22P02", "id"),
+        ("INSERT INTO w VALUES (NULL, 'y')", "23502", "id"),
+        ("INSERT INTO w (name) VALUES ('y')", "23502", "id"),
+        ("CREATE TABLE w (a BIGINT)", "42P07", "already exists"),
+        ("DROP TABLE missing", "42P01", "missing"),
+        ("INSERT INTO missing VALUES (1)", "42P01", "missing"),
+    ];
+    for (sql, code, text) in cases {
+        let (got, message) = failure(&client, sql).await;
+        assert_eq!(got, code, "{sql}: {message}");
+        assert!(message.contains(text), "{sql}: {message}");
+    }
+    let (_, message) = failure(&client, "CREATE VIEW v AS SELECT 1").await;
+    assert!(message.contains("not supported yet"), "{message}");
+    // None of the failed writes left a row behind.
+    assert_eq!(select(&client, "SELECT count(*) FROM w").await, [["0"]]);
+}
+
+#[tokio::test]
+async fn if_not_exists_and_if_exists_leave_tables_alone() {
+    let client = client().await;
+    tag(&client, "CREATE TABLE t (id BIGINT)").await;
+    tag(&client, "INSERT INTO t VALUES (1)").await;
+    tag(&client, "CREATE TABLE IF NOT EXISTS t (other VARCHAR)").await;
+    assert_eq!(select(&client, "SELECT id FROM t").await, [["1"]]);
+    tag(&client, "DROP TABLE IF EXISTS gone").await;
+}
+
+#[tokio::test]
+async fn a_schema_in_the_name_is_where_the_table_goes() {
+    let client = client().await;
+    tag(&client, "CREATE TABLE memory.s2.t (id BIGINT)").await;
+    tag(&client, "CREATE TABLE t (id BIGINT)").await;
+    tag(&client, "INSERT INTO s2.t VALUES (1), (2)").await;
+    tag(&client, "INSERT INTO t VALUES (3)").await;
+    tag(&client, "DELETE FROM memory.s2.t WHERE id = 1").await;
+    assert_eq!(select(&client, "SELECT id FROM s2.t").await, [["2"]]);
+    assert_eq!(select(&client, "SELECT id FROM t").await, [["3"]]);
+    tag(&client, "DROP TABLE s2.t").await;
+    assert_eq!(failure(&client, "SELECT * FROM s2.t").await.0, "42P01");
+    assert_eq!(select(&client, "SELECT id FROM t").await, [["3"]]);
+    // A schema the catalog does not have is refused, not created.
+    let (code, _) = failure(&client, "CREATE TABLE memory.nope.t (id BIGINT)").await;
+    assert_ne!(code, "XX000");
 }

@@ -349,9 +349,13 @@ impl<'a> QueryPlanner<'a> {
     ) -> Result<LogicalPlan, PlanError> {
         let target = self
             .catalog
-            .resolve_table(table)
+            .resolve_table_for(table, arneb_catalog::TablePrivilege::Insert, "insert into")
             .await
-            .map_err(|e| PlanError::TableNotFound(e.to_string()))?
+            .map_err(|e| match e {
+                CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+                CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                _ => PlanError::TableNotFound(table.to_string()),
+            })?
             .schema();
         let source_schema = source.schema();
         if columns.len() != source_schema.len() {
@@ -364,8 +368,10 @@ impl<'a> QueryPlanner<'a> {
         }
         for (i, column) in columns.iter().enumerate() {
             if !target.iter().any(|c| c.name.eq_ignore_ascii_case(column)) {
-                return Err(PlanError::invalid_expression(format!(
-                    "INSERT into {}: {column} is not one of its columns",
+                // PostgreSQL: column "x" of relation "t" does not exist
+                // (42703).
+                return Err(PlanError::column_not_found(format!(
+                    "{column} (of table {})",
                     table.table
                 )));
             }
@@ -430,7 +436,12 @@ impl<'a> QueryPlanner<'a> {
                     analyze: *analyze,
                 })
             }
-            ast::Statement::CreateTable { name, columns, .. } => {
+            ast::Statement::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+                ..
+            } => {
                 let schema: Vec<ColumnInfo> = columns
                     .iter()
                     .map(|c| ColumnInfo {
@@ -442,6 +453,7 @@ impl<'a> QueryPlanner<'a> {
                 Ok(LogicalPlan::CreateTable {
                     name: name.clone(),
                     schema,
+                    if_not_exists: *if_not_exists,
                 })
             }
             ast::Statement::DropTable {

@@ -358,18 +358,21 @@ pub async fn execute_query_capped(
     // source query (INSERT ... SELECT, CTAS) runs through
     // `execute_logical_plan` below.
     if crate::command::is_command(&logical_plan) {
-        return crate::command::execute(
+        // Boxed, as is the query below: inlined, both futures would sit in
+        // this one's frame and push its callers past the 2 MiB test-thread
+        // stack.
+        return Box::pin(crate::command::execute(
             logical_plan,
             &analyzer_ctx,
             catalog_manager,
             connector_registry,
             distributed_executor,
             memory_pool,
-        )
+        ))
         .await;
     }
 
-    execute_logical_plan(
+    Box::pin(execute_logical_plan(
         logical_plan,
         &analyzer_ctx,
         catalog_manager,
@@ -377,7 +380,7 @@ pub async fn execute_query_capped(
         distributed_executor,
         memory_pool,
         row_cap,
-    )
+    ))
     .await
 }
 

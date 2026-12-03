@@ -822,6 +822,8 @@ pub enum LogicalPlan {
     CreateTable {
         name: TableReference,
         schema: Vec<ColumnInfo>,
+        /// `IF NOT EXISTS`: an existing table is left as it is.
+        if_not_exists: bool,
     },
     /// DROP TABLE statement.
     DropTable {

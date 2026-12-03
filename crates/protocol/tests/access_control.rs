@@ -36,12 +36,13 @@ const RULES: &str = r#"{
     "tables": [
         {"user": "alice", "catalog": "memory", "table": "open_t", "privileges": ["SELECT"]},
         {"user": "writer", "catalog": "memory", "privileges": ["SELECT", "INSERT", "DELETE"]},
+        {"user": "inserter", "catalog": "memory", "privileges": ["INSERT"]},
         {"user": "owner", "catalog": "memory", "privileges": ["OWNERSHIP"]},
         {"user": "admin", "privileges": ["SELECT"]}
     ],
     "queries": [
         {"user": "admin", "allow": ["execute", "view"]},
-        {"user": "alice|writer|owner", "allow": ["execute"]}
+        {"user": "alice|writer|inserter|owner", "allow": ["execute"]}
     ]
 }"#;
 
@@ -524,6 +525,21 @@ async fn pgwire_refuses_writes_without_the_privilege() {
     let writer = pg(port, "writer").await;
     writer.simple_query(INSERT_SQL).await.unwrap();
     let (code, message) = pg_error(&writer, "CREATE TABLE memory.default.t4 (n BIGINT)").await;
+    assert_eq!(code, "42501", "{message}");
+
+    // INSERT needs INSERT on the target, not SELECT (with or without a
+    // column list), as in PostgreSQL; reading it back needs SELECT.
+    let inserter = pg(port, "inserter").await;
+    for sql in [
+        "INSERT INTO memory.default.open_t VALUES (7)",
+        "INSERT INTO memory.default.open_t (n) VALUES (8)",
+    ] {
+        inserter
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let (code, message) = pg_error(&inserter, "SELECT n FROM memory.default.open_t").await;
     assert_eq!(code, "42501", "{message}");
 
     let owner = pg(port, "owner").await;

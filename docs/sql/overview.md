@@ -13,6 +13,7 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 | `CREATE TABLE AS SELECT` | Create a table from a query result |
 | `INSERT INTO` | Insert rows: `VALUES (...), (...)` or a query, with an optional column list |
 | `DELETE FROM` | Delete rows, all of them or those a `WHERE` selects |
+| `COPY ... TO` | Write a query's rows to a Parquet, CSV or JSON file; see [Writing files](/sql/files#writing-files) |
 
 ## Writing Tables
 

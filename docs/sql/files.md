@@ -86,6 +86,39 @@ FROM read_csv('exports/*.txt', header => false, delim => '|')
 Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 `VARCHAR` for each column. An empty field is `NULL`.
 
+## Writing files
+
+`COPY` writes a query's rows to one file, local or in an object store:
+
+```sql
+COPY (SELECT * FROM orders WHERE day = DATE '2026-12-01') TO 'out/orders.parquet';
+COPY (SELECT city, sum(amount) FROM sales GROUP BY city) TO 's3://reports/by-city.csv';
+COPY orders (id, total) TO 'out/orders.tsv';
+COPY (SELECT * FROM events) TO 'out/events.data' (FORMAT json);
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `FORMAT` | from the extension | `parquet`, `csv` or `json` (newline-delimited) |
+| `HEADER [boolean]` | `true` | CSV only: write the column names first |
+| `DELIMITER 'c'` | `,` (a tab for `.tsv`) | CSV only: the field separator |
+
+The format comes from the extension when `FORMAT` is left out: `.parquet`
+/ `.parq`, `.csv` / `.tsv`, and `.json` / `.jsonl` / `.ndjson`. Over pgwire
+the result is PostgreSQL's `COPY n` tag, with the rows written. Parquet
+files are Snappy-compressed. In JSON, a `NULL` value leaves its key out of
+the object.
+
+Rows are written as the query produces them, to a temporary file, so a
+large result takes little memory. The destination is replaced only once the
+whole result is written: a query that fails leaves it as it was. A local
+file's directory must exist. The path names one file, so it may not have
+wildcards.
+
+`COPY ... FROM`, `COPY ... TO STDOUT` and the other PostgreSQL options are
+not supported; load a file with `INSERT INTO t SELECT * FROM
+read_parquet('path')`.
+
 ## Turning it on
 
 A user who may read files can read any file the server process can,
@@ -95,8 +128,15 @@ hide from them. A server therefore keeps it off unless you turn it on:
 ```toml
 [files]
 enabled = true          # ARNEB_FILES_ENABLED
+writes  = false         # ARNEB_FILES_WRITES: also allow COPY ... TO
 users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 ```
+
+Writing files is more dangerous still: a user who may write can overwrite
+any file the server process can, its configuration and rules files
+included. `writes = true` turns `COPY ... TO` on for the same users, and it
+needs `enabled`; without it, `COPY` fails with `writing files is turned off
+on this server`.
 
 `users` lists the users who may read files. Without it, every user may when
 no access rules are configured, and nobody may when they are, so a server

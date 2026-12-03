@@ -8,6 +8,7 @@
 //! dynamic data source creation, plus concrete connectors for in-memory
 //! tables and local CSV/Parquet files.
 
+mod copy;
 pub mod file;
 pub mod files;
 pub mod memory;

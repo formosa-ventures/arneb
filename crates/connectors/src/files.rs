@@ -300,6 +300,17 @@ impl FileResolver for FilesResolver {
         };
         Ok((reference, Arc::new(table)))
     }
+
+    async fn create(
+        &self,
+        request: &arneb_catalog::FileWriteRequest,
+    ) -> Result<Box<dyn arneb_catalog::FileSink>, CatalogError> {
+        let request = arneb_catalog::FileWriteRequest {
+            path: absolute(&request.path),
+            ..request.clone()
+        };
+        crate::copy::create(&self.storage, &request)
+    }
 }
 
 fn request_name(request: &FileScanRequest) -> String {

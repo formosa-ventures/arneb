@@ -445,6 +445,12 @@ impl<'a> QueryPlanner<'a> {
     async fn plan_statement_inner(&self, stmt: &ast::Statement) -> Result<LogicalPlan, PlanError> {
         match stmt {
             ast::Statement::Query { query, .. } => self.plan_query(query).await,
+            // The engine runs COPY itself: it plans the query and writes
+            // the rows as they come. Nothing else plans one (EXPLAIN COPY).
+            ast::Statement::CopyTo { .. } => Err(PlanError::UnsupportedExpression {
+                message: "COPY ... TO runs only as a statement of its own".to_string(),
+                location: None,
+            }),
             ast::Statement::Explain {
                 stmt: inner,
                 analyze,

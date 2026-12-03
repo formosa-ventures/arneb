@@ -816,6 +816,7 @@ impl AgentApiConfig {
 /// ```toml
 /// [files]
 /// enabled = false          # ARNEB_FILES_ENABLED
+/// writes  = false          # ARNEB_FILES_WRITES
 /// users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -823,17 +824,24 @@ impl AgentApiConfig {
 pub struct FilesConfig {
     /// Let queries read files directly (coordinator and standalone).
     pub enabled: bool,
+    /// Let the same users write files with `COPY ... TO` (needs
+    /// `enabled`).
+    pub writes: bool,
     /// The users who may read files. `None`: every user when no access
     /// rules are configured, nobody when they are.
     pub users: Option<Vec<String>>,
 }
 
 impl FilesConfig {
-    /// Apply `ARNEB_FILES_ENABLED` and `ARNEB_FILES_USERS` (looked up
-    /// through `env`) over the file values (env > file > default).
+    /// Apply `ARNEB_FILES_ENABLED`, `ARNEB_FILES_WRITES` and
+    /// `ARNEB_FILES_USERS` (looked up through `env`) over the file values
+    /// (env > file > default).
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
         if let Some(v) = env("ARNEB_FILES_ENABLED") {
             self.enabled = parse_env_bool("ARNEB_FILES_ENABLED", &v)?;
+        }
+        if let Some(v) = env("ARNEB_FILES_WRITES") {
+            self.writes = parse_env_bool("ARNEB_FILES_WRITES", &v)?;
         }
         if let Some(v) = env("ARNEB_FILES_USERS").filter(|v| !v.trim().is_empty()) {
             let users = non_blank(v.split(','));
@@ -2616,6 +2624,13 @@ mod tests {
         };
         assert!(!parsed("").enabled);
         assert!(parsed("[files]\nenabled = true").enabled);
+        assert!(!parsed("[files]\nenabled = true").writes);
+        assert!(parsed("[files]\nenabled = true\nwrites = true").writes);
+        let mut files = FilesConfig::default();
+        files
+            .apply_env(|k| (k == "ARNEB_FILES_WRITES").then(|| "on".to_string()))
+            .unwrap();
+        assert!(files.writes);
 
         let mut files = FilesConfig::default();
         files

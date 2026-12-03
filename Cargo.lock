@@ -205,6 +205,7 @@ name = "arneb-catalog"
 version = "0.3.0"
 dependencies = [
  "arneb-common",
+ "arrow",
  "async-trait",
  "regex",
  "serde",
@@ -244,6 +245,7 @@ dependencies = [
  "arneb-sql-parser",
  "arrow",
  "arrow-csv",
+ "arrow-json",
  "async-trait",
  "bytes",
  "futures",
@@ -414,6 +416,7 @@ dependencies = [
  "futures",
  "hex",
  "hyper-util",
+ "object_store",
  "parquet",
  "percent-encoding",
  "pgwire",

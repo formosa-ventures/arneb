@@ -65,6 +65,7 @@ so `RUST_LOG=info` plus a grep is usually the check.
 - [ ] **Reading files is off, or limited to named users.**
   - `[files] enabled` (`ARNEB_FILES_ENABLED`) lets SQL read any file the server can, through its storage credentials, including the files behind tables the rules hide.
   - With access rules loaded, only the users in `[files] users` (`ARNEB_FILES_USERS`) may read files. List only users who may read everything the server's storage credentials reach.
+  - `[files] writes` (`ARNEB_FILES_WRITES`) lets the same users write any file the server can with `COPY ... TO`, including its configuration and rules files. Leave it off unless those users may.
   - See [Reading Files](/sql/files#turning-it-on).
 - [ ] **PostgreSQL catalogs use a least-privilege database role.** Arneb's rules cover the tables a user names, but a PostgreSQL view's underlying tables are governed only by the catalog's own role.
 

@@ -45,9 +45,9 @@ pub(crate) fn is_command(plan: &LogicalPlan) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandExec {
     /// The statement, as PostgreSQL's command tag names it: `CREATE TABLE`,
-    /// `DROP TABLE`, `INSERT`, `DELETE` or `SELECT` (for CTAS).
+    /// `DROP TABLE`, `INSERT`, `DELETE`, `SELECT` (for CTAS) or `COPY`.
     pub tag: &'static str,
-    /// The rows inserted or deleted; `None` for DDL.
+    /// The rows inserted, deleted or copied; `None` for DDL.
     pub rows: Option<u64>,
 }
 
@@ -102,7 +102,7 @@ impl ExecutionPlan for CommandExec {
 
 type Outcome = Result<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>), ArnebError>;
 
-fn done(tag: &'static str, rows: Option<u64>) -> Outcome {
+pub(crate) fn done(tag: &'static str, rows: Option<u64>) -> Outcome {
     let command = CommandExec { tag, rows };
     let batches = command.batches();
     Ok((Arc::new(command), batches))

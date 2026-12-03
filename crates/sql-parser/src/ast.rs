@@ -127,6 +127,30 @@ pub enum Statement {
         /// Source span.
         span: Span,
     },
+    /// `COPY (query) TO 'path' [(options)]`, or `COPY table [(columns)] TO
+    /// 'path'`: writes a query's rows to a file.
+    CopyTo {
+        /// The rows to write (`COPY table` becomes `SELECT ... FROM table`).
+        query: Box<Query>,
+        /// A local path or object-store URI.
+        path: String,
+        /// The options in parentheses.
+        options: CopyOptions,
+        /// Source span.
+        span: Span,
+    },
+}
+
+/// The options of a `COPY ... TO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyOptions {
+    /// `FORMAT name` (`parquet`, `csv` or `json`); without it, the format
+    /// comes from the path's extension.
+    pub format: Option<String>,
+    /// `HEADER [boolean]`, for CSV.
+    pub header: Option<bool>,
+    /// `DELIMITER 'c'`, for CSV.
+    pub delimiter: Option<char>,
 }
 
 impl Statement {
@@ -141,7 +165,8 @@ impl Statement {
             | Statement::InsertInto { span, .. }
             | Statement::DeleteFrom { span, .. }
             | Statement::CreateView { span, .. }
-            | Statement::DropView { span, .. } => *span,
+            | Statement::DropView { span, .. }
+            | Statement::CopyTo { span, .. } => *span,
         }
     }
 }
@@ -875,6 +900,7 @@ impl fmt::Display for Statement {
             Statement::DeleteFrom { table, .. } => write!(f, "DELETE FROM {table}"),
             Statement::CreateView { name, .. } => write!(f, "CREATE VIEW {name}"),
             Statement::DropView { name, .. } => write!(f, "DROP VIEW {name}"),
+            Statement::CopyTo { path, .. } => write!(f, "COPY (...) TO '{path}'"),
         }
     }
 }

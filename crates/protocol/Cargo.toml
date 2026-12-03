@@ -73,4 +73,5 @@ fallible-iterator = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tokio-postgres-rustls = "0.14"
 parquet = { workspace = true }
+object_store = { workspace = true }
 tempfile = "3"

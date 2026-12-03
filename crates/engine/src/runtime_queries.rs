@@ -193,7 +193,7 @@ mod tests {
         let (cm, registry) = runtime_catalog(&tracker, &CatalogManager::new("memory", "default"));
         let pool: Arc<dyn arneb_execution::memory_pool::MemoryPool> =
             Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
-        let (_, batches) = crate::handler::execute_query(
+        let (_, batches) = crate::execute_query(
             "SELECT state, source, rows, error_message FROM system.runtime.queries \
              WHERE state <> 'RUNNING' ORDER BY state, rows NULLS FIRST, error_message",
             &cm,

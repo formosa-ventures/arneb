@@ -14,7 +14,7 @@ use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
 use arneb_connectors::ConnectorRegistry;
 
-pub(crate) use crate::memory_table::{s, Cell, TableBuilder};
+pub(crate) use arneb_engine::memory_table::{s, Cell, TableBuilder};
 
 use super::types::{trino_type_of, TrinoType};
 

@@ -120,6 +120,76 @@ async fn batches_parquet_and_csv_tables_are_queried_together() {
 }
 
 #[tokio::test]
+async fn queries_read_files_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let numbers_file = dir.path().join("n.parquet");
+    write_parquet(&numbers_file, &numbers("n", vec![1, 2, 3]));
+    let csv = dir.path().join("c.csv");
+    std::fs::write(&csv, "a,b\n1,x\n2,y\n").unwrap();
+    let json = dir.path().join("j.ndjson");
+    std::fs::write(&json, "{\"k\":1}\n{\"k\":2}\n").unwrap();
+
+    let conn = Connection::open_in_memory().unwrap();
+    let sum = conn
+        .sql(&format!(
+            "SELECT sum(n) FROM read_parquet('{}')",
+            numbers_file.display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first_column(&sum), ["6"]);
+    let rows = conn
+        .sql(&format!("SELECT b FROM '{}' ORDER BY a", csv.display()))
+        .await
+        .unwrap();
+    assert_eq!(first_column(&rows), ["x", "y"]);
+    let count = conn
+        .sql(&format!(
+            "SELECT count(*) FROM read_json('{}')",
+            json.display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first_column(&count), ["2"]);
+}
+
+#[tokio::test]
+async fn tables_lists_and_describes_registered_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("n.parquet");
+    write_parquet(&file, &numbers("n", vec![1]));
+
+    let conn = Connection::open_in_memory().unwrap();
+    assert!(conn.tables().await.is_empty());
+    conn.register_batches("people", vec![people()])
+        .await
+        .unwrap();
+    conn.register_parquet("numbers", file.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(conn.tables().await, ["numbers", "people"]);
+
+    let schema = conn.table_schema("people").await.unwrap();
+    let columns: Vec<(&str, &DataType)> = schema
+        .fields()
+        .iter()
+        .map(|f| (f.name().as_str(), f.data_type()))
+        .collect();
+    assert_eq!(
+        columns,
+        [("id", &DataType::Int64), ("name", &DataType::Utf8)]
+    );
+    assert_eq!(
+        conn.table_schema("numbers").await.unwrap().field(0).name(),
+        "n"
+    );
+    assert!(matches!(
+        conn.table_schema("nope").await,
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[tokio::test]
 async fn an_empty_result_still_has_its_columns() {
     let conn = Connection::open_in_memory().unwrap();
     conn.register_batches("people", vec![people()])

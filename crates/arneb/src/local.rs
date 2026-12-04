@@ -52,6 +52,11 @@ impl LocalTables {
         })
     }
 
+    /// The schema every table of the connection sits in.
+    pub(crate) fn schema(self: &Arc<Self>) -> Arc<dyn SchemaProvider> {
+        Arc::new(LocalSchema(Arc::clone(self)))
+    }
+
     pub(crate) fn has_memory_table(&self, name: &str) -> bool {
         self.memory.get_memory_table(name).is_some()
     }
@@ -79,7 +84,7 @@ impl CatalogProvider for LocalCatalog {
     }
 
     async fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        (name == SCHEMA).then(|| Arc::new(LocalSchema(Arc::clone(&self.0))) as _)
+        (name == SCHEMA).then(|| self.0.schema())
     }
 }
 

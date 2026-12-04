@@ -29,6 +29,10 @@ cargo clippy -- -D warnings              # lint with warnings as errors
 cargo run --bin arneb -- serve
 cargo run --bin arneb -- serve --config path/to/config.toml
 
+# SQL on the embedded engine: no server, no config (docs/guide/sql-cli.md)
+cargo run --bin arneb -- sql data.parquet other.csv          # REPL with both files as tables
+cargo run --bin arneb -- sql -c "SELECT 1" --format json     # run and exit (also -f FILE or stdin)
+
 # Run as coordinator + worker (distributed mode)
 cargo run --bin arneb -- serve --config arneb.toml --port 5432 --role coordinator
 cargo run --bin arneb -- worker --config worker.toml

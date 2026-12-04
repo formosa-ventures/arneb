@@ -179,6 +179,8 @@ no access rules are configured, and nobody may when they are, so a server
 with access rules needs the list. Other users get a permission error
 (`42501`) naming `[files] users`.
 
-Only the coordinator (or a standalone server) needs the settings. When
+Only the coordinator (or a standalone server) needs the settings. Embedded
+mode (the `arneb` crate and `arneb sql`) runs in your own process, so
+reading files is always on there. When
 reading files is off, `read_parquet` and quoted paths fail with
 `reading files directly is turned off on this server`.

@@ -32,7 +32,9 @@ arneb-rpc = { path = "../rpc" }
 arneb-sql-parser = { path = "../sql-parser" }
 arneb-hive = { path = "../hive" }
 arneb-postgresql = { path = "../postgresql" }
-arrow = { workspace = true }
+arrow = { workspace = true, features = ["prettyprint"] }
+arrow-csv = { workspace = true }
+arrow-json = { workspace = true }
 url = "2"
 async-trait.workspace = true
 async-recursion = { workspace = true }
@@ -45,6 +47,10 @@ uuid.workspace = true
 # CLI argument parsing
 clap = { workspace = true }
 clap_complete = { workspace = true }
+
+# `arneb sql`: the embedded engine and the REPL's line editor
+arneb = { path = "../arneb" }
+rustyline = { version = "19", default-features = false, features = ["with-file-history", "derive"] }
 
 # Logging
 tracing = { workspace = true }

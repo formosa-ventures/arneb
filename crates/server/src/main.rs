@@ -94,6 +94,7 @@ mod liveness;
 pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
+mod sql;
 pub mod task_manager;
 mod web;
 
@@ -229,6 +230,10 @@ enum Command {
         #[command(flatten)]
         server: ServerArgs,
     },
+    /// Run SQL on the embedded engine, with no server: a REPL, or the
+    /// statements from -c, -f or stdin. Data files given as arguments are
+    /// opened as tables.
+    Sql(sql::SqlArgs),
     /// Configuration commands.
     Config {
         #[command(subcommand)]
@@ -275,6 +280,7 @@ enum Invocation {
         legacy: bool,
     },
     HashPassword(u32),
+    Sql(sql::SqlArgs),
     ConfigCheck {
         config: Option<std::path::PathBuf>,
         role: ServerRole,
@@ -315,6 +321,7 @@ impl Cli {
                 },
             },
             Some(Command::HashPassword { iterations }) => Invocation::HashPassword(iterations),
+            Some(Command::Sql(args)) => Invocation::Sql(args),
             Some(Command::Completions { shell }) => Invocation::Completions(shell),
         }
     }
@@ -537,6 +544,7 @@ fn main() -> Result<()> {
             legacy,
         } => (role, server, legacy),
         Invocation::HashPassword(iterations) => return hash_password(iterations),
+        Invocation::Sql(args) => std::process::exit(sql::run(args)),
         Invocation::ConfigCheck { config, role } => return config_check(config.as_deref(), role),
         Invocation::Completions(shell) => {
             clap_complete::generate(

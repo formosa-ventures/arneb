@@ -15,7 +15,7 @@ use arneb_common::TableReference;
 
 use super::error::{AgentError, AgentErrorCode};
 use super::service::AgentQueryService;
-use super::statement::{StatementStatus, SubmitRequest};
+use super::statement::{StatementState, StatementStatus, SubmitRequest};
 use crate::trino::{
     build_virtual_catalogs, catalog_names, schema_names, table_columns, table_names, trino_type_of,
     INFORMATION_SCHEMA, SYSTEM_CATALOG,
@@ -27,6 +27,76 @@ pub const DEFAULT_SAMPLE_ROWS: usize = 10;
 pub const MAX_SAMPLE_ROWS: usize = 100;
 /// Nearest names offered in a not-found error.
 const MAX_CANDIDATES: usize = 3;
+
+/// Rows `profile_table` reads when the request names none.
+pub const DEFAULT_PROFILE_ROWS: usize = 50_000;
+
+/// The most rows `profile_table` reads.
+pub const MAX_PROFILE_ROWS: usize = 5_000_000;
+
+/// One column of a [`TableProfile`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ColumnProfile {
+    /// Column name.
+    pub name: String,
+    /// Trino type, e.g. `bigint` or `decimal(12,2)`.
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// NULLs among the rows read.
+    pub nulls: u64,
+    /// Distinct non-NULL values among the rows read.
+    pub distinct: Option<u64>,
+    /// Smallest value read; null for a type without an order (boolean,
+    /// array, map, row) or when every value is NULL.
+    pub min: Option<serde_json::Value>,
+    /// Largest value read (as `min`).
+    pub max: Option<serde_json::Value>,
+}
+
+/// What `profile_table` reports.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TableProfile {
+    /// Catalog name.
+    pub catalog: String,
+    /// Schema name.
+    pub schema: String,
+    /// Table name.
+    pub table: String,
+    /// Rows the profile read.
+    pub rows: u64,
+    /// Whether those were all of the table's rows; false when it stopped at
+    /// the request's `rows`.
+    pub whole_table: bool,
+    /// Per column, in table order (at most the request's `limit`).
+    pub columns: Vec<ColumnProfile>,
+    /// Whether columns beyond `limit` were left out.
+    pub truncated: bool,
+}
+
+/// Whether min and max apply to a column of Trino type `type_name`.
+fn ordered(type_name: &str) -> bool {
+    let t = type_name.to_ascii_lowercase();
+    !["boolean", "array", "map", "row", "json", "varbinary"]
+        .iter()
+        .any(|unordered| t.starts_with(unordered))
+}
+
+/// Whether `count(DISTINCT ...)` applies to a column of type `type_name`.
+fn countable(type_name: &str) -> bool {
+    let t = type_name.to_ascii_lowercase();
+    !["array", "map", "row", "json"]
+        .iter()
+        .any(|nested| t.starts_with(nested))
+}
+
+/// A cell of the profile query's one row as a count.
+fn count_of(cell: Option<&serde_json::Value>) -> u64 {
+    match cell {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
 
 /// Query parameters of a listing.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -353,6 +423,124 @@ impl AgentQueryService {
             }
         }
         Ok(status)
+    }
+}
+
+impl AgentQueryService {
+    /// Profiles `user`'s table: per column, the NULLs, distinct values and
+    /// min and max, over at most `rows` rows (default
+    /// [`DEFAULT_PROFILE_ROWS`]) in one query. `limit` caps the columns as
+    /// in [`Self::describe_table`].
+    pub async fn profile_table(
+        &self,
+        user: &str,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        rows: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<TableProfile, AgentError> {
+        let rows = match rows {
+            None => DEFAULT_PROFILE_ROWS,
+            Some(n) if (1..=MAX_PROFILE_ROWS).contains(&n) => n,
+            Some(n) => {
+                return Err(AgentError::new(
+                    AgentErrorCode::InvalidArgument,
+                    format!("rows {n} is out of range"),
+                )
+                .with_hint(format!("rows must be in 1..={MAX_PROFILE_ROWS}")))
+            }
+        };
+        let described = self
+            .describe_table(user, catalog, schema, table, limit)
+            .await?;
+        let mut select = vec!["count(*)".to_string()];
+        for column in &described.columns {
+            let c = quote(&column.name);
+            select.push(format!("count({c})"));
+            if countable(&column.type_name) {
+                select.push(format!("count(DISTINCT {c})"));
+            }
+            if ordered(&column.type_name) {
+                select.push(format!("min({c})"));
+                select.push(format!("max({c})"));
+            }
+        }
+        // The last cell tells a table of exactly `rows` rows from a longer
+        // one, without profiling the extra row.
+        let name = format!("{}.{}.{}", quote(catalog), quote(schema), quote(table));
+        select.push(format!(
+            "(SELECT count(*) FROM (SELECT 1 AS one FROM {name} LIMIT {}) AS probe)",
+            rows + 1
+        ));
+        let sql = format!(
+            "SELECT {} FROM (SELECT * FROM {name} LIMIT {rows}) AS profiled",
+            select.join(", ")
+        );
+        let status = self
+            .submit(
+                user,
+                SubmitRequest {
+                    sql,
+                    catalog: None,
+                    schema: None,
+                    max_rows: Some(1),
+                },
+                self.limits.max_wait,
+                None,
+            )
+            .await?;
+        let id = status.id.clone();
+        let outcome = match (status.state, status.error, status.first_page) {
+            (StatementState::Finished, _, Some(page)) => Ok(page.rows),
+            (_, Some(error), _) => Err(error),
+            _ => Err(AgentError::new(
+                AgentErrorCode::ExceededTime,
+                format!(
+                    "profiling {} rows of {catalog}.{schema}.{table} did not finish in time",
+                    rows
+                ),
+            )
+            .with_hint("profile fewer rows (rows), or fewer columns (limit)")),
+        };
+        if status.state.is_terminal() {
+            self.forget(user, &id);
+        } else {
+            let _ = self.cancel(user, &id).await;
+        }
+        let row = outcome?.into_iter().next().unwrap_or_default();
+        let mut cells = row.into_iter();
+        let total = count_of(cells.next().as_ref());
+        let mut columns = Vec::with_capacity(described.columns.len());
+        for column in described.columns {
+            let non_null = count_of(cells.next().as_ref());
+            let distinct = countable(&column.type_name).then(|| count_of(cells.next().as_ref()));
+            let (min, max) = if ordered(&column.type_name) {
+                let min = cells.next().filter(|v| !v.is_null());
+                let max = cells.next().filter(|v| !v.is_null());
+                (min, max)
+            } else {
+                (None, None)
+            };
+            columns.push(ColumnProfile {
+                name: column.name,
+                type_name: column.type_name,
+                nulls: total.saturating_sub(non_null),
+                distinct,
+                min,
+                max,
+            });
+        }
+        let probed = count_of(cells.next().as_ref());
+        Ok(TableProfile {
+            catalog: described.catalog,
+            schema: described.schema,
+            table: described.table,
+            rows: total,
+            whole_table: probed <= total,
+            columns,
+            truncated: described.truncated,
+        })
     }
 }
 

@@ -78,6 +78,16 @@ impl Connection {
         self.inner.cancel();
     }
 
+    /// See [`crate::Connection::tables`].
+    pub fn tables(&self) -> Vec<String> {
+        self.runtime.block_on(self.inner.tables())
+    }
+
+    /// See [`crate::Connection::table_schema`].
+    pub fn table_schema(&self, name: &str) -> Result<arrow::datatypes::SchemaRef> {
+        self.runtime.block_on(self.inner.table_schema(name))
+    }
+
     /// See [`crate::Connection::register_batches`].
     pub fn register_batches(&self, name: &str, batches: Vec<RecordBatch>) -> Result<()> {
         self.runtime

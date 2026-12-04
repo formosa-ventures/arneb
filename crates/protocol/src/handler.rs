@@ -3488,6 +3488,29 @@ mod tests {
             assert_eq!(cells(sql).await, expect(&[&["11", "9", "9"]]));
         }
 
+        /// The rewrite fires on the nested shape too: the join to `dim`
+        /// runs below both LEFT JOINs.
+        #[tokio::test]
+        async fn explain_shows_the_dimension_joined_below_nested_left_joins() {
+            let (cm, reg) = env();
+            let sql = "EXPLAIN SELECT count(*) FROM fact \
+                       LEFT JOIN ret r1 ON fact.k = r1.k \
+                       LEFT JOIN ret r2 ON fact.k = r2.k \
+                       JOIN dim ON fact.x = dim.x";
+            let batch = run_sql(sql, &cm, &reg).await;
+            let plan = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("EXPLAIN returns text")
+                .value(0)
+                .to_string();
+            let inner = plan.find("Join: Inner").unwrap_or_else(|| panic!("{plan}"));
+            let lefts: Vec<_> = plan.match_indices("Join: Left").map(|(i, _)| i).collect();
+            assert_eq!(lefts.len(), 2, "{plan}");
+            assert!(lefts.iter().all(|&left| left < inner), "{plan}");
+        }
+
         /// A condition on `fact` inside the LEFT JOIN's ON (x > 150) only
         /// decides which fact rows look for returns: key 1 (x = 100) keeps
         /// its row with no return, key 3 (x = 300) matches.

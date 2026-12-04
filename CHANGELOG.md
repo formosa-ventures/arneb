@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.3.0](https://github.com/formosa-ventures/arneb/compare/v0.2.4...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* **cli:** subcommand layout for the arneb binary ([#409](https://github.com/formosa-ventures/arneb/issues/409)) ([8557ef0](https://github.com/formosa-ventures/arneb/commit/8557ef0329ef6e9d9fb892b88368722ff57e70e7))
+* execute DDL and DML in the engine ([#415](https://github.com/formosa-ventures/arneb/issues/415)) ([890ec53](https://github.com/formosa-ventures/arneb/commit/890ec5305cfc37e724db6b1f1216aa80744d2846))
+* public Rust embedding API (the arneb crate) ([#411](https://github.com/formosa-ventures/arneb/issues/411)) ([3b03720](https://github.com/formosa-ventures/arneb/commit/3b03720ce4d7ad9cea45e75b12d814302a91ea28))
+* **sql:** read CSV files directly with read_csv ([#403](https://github.com/formosa-ventures/arneb/issues/403)) ([5cd80a3](https://github.com/formosa-ventures/arneb/commit/5cd80a3a7ce56d81bf17f4a0149f7a03f8de9da3))
+* **sql:** read Parquet files directly with read_parquet and FROM 'path' ([#402](https://github.com/formosa-ventures/arneb/issues/402)) ([9ed3632](https://github.com/formosa-ventures/arneb/commit/9ed36328a876907bb2826e1b8a77cc5d0cf01830))
+
+
+### Bug Fixes
+
+* **execution:** one wait deadline for a scan's dynamic filters ([#420](https://github.com/formosa-ventures/arneb/issues/420)) ([f3bb296](https://github.com/formosa-ventures/arneb/commit/f3bb296ba733ea3cf6cb43804c641bf050872add))
+* **execution:** publish join filters while a blocking probe runs ([#421](https://github.com/formosa-ventures/arneb/issues/421)) ([834325d](https://github.com/formosa-ventures/arneb/commit/834325deaeba6ef082803c7c66dfd9a862a1be14))
+* **planner:** follow up the [#388](https://github.com/formosa-ventures/arneb/issues/388) and [#390](https://github.com/formosa-ventures/arneb/issues/390) reviews ([#406](https://github.com/formosa-ventures/arneb/issues/406)) ([30e02a6](https://github.com/formosa-ventures/arneb/commit/30e02a619bfed01aab4cbb28b8bc76730c2eacde))
+* **planner:** stop at window results when walking positions to scans ([#418](https://github.com/formosa-ventures/arneb/issues/418)) ([92d2921](https://github.com/formosa-ventures/arneb/commit/92d29217fa0dd042962089f537f9c8f21331885f))
+* **state:** satisfy clippy needless_bool in refused_by_hook ([#416](https://github.com/formosa-ventures/arneb/issues/416)) ([d5c89fb](https://github.com/formosa-ventures/arneb/commit/d5c89fb22de92970eed68df1d7c4b6cdcc5e7f2d))
+
+
+### Performance Improvements
+
+* **execution:** spill aggregates by default ([#407](https://github.com/formosa-ventures/arneb/issues/407)) ([301bbfa](https://github.com/formosa-ventures/arneb/commit/301bbfad1462896d86db07f6eb6a8bbeff85de35))
+* **planner:** dedup semi and anti join builds that read a join ([#387](https://github.com/formosa-ventures/arneb/issues/387)) ([274f268](https://github.com/formosa-ventures/arneb/commit/274f2683b99de7bb6668995aa1b95327f433afcf))
+
 ## [0.2.4](https://github.com/formosa-ventures/arneb/compare/v0.2.3...v0.2.4) (2026-12-01)
 
 

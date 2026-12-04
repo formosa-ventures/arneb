@@ -146,9 +146,12 @@ claimed are in [benchmark methodology](#benchmark-methodology);
 
 ## Features
 
-- **SQL Support**: SELECT, JOIN (INNER/LEFT/RIGHT/FULL/CROSS), GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, CASE/COALESCE/NULLIF, CTEs, UNION/INTERSECT/EXCEPT, window functions, subqueries (IN/EXISTS/scalar), `GROUP BY ROLLUP` with `GROUPING`, arrays (`ARRAY[...]`, `= ANY`, `ARRAY_AGG`, `UNNEST`), DDL/DML (CREATE/DROP TABLE, INSERT, DELETE, views)
+- **SQL Support**: SELECT, JOIN (INNER/LEFT/RIGHT/FULL/CROSS), GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, CASE/COALESCE/NULLIF, CTEs, UNION/INTERSECT/EXCEPT, window functions, subqueries (IN/EXISTS/scalar), `GROUP BY ROLLUP` with `GROUPING`, arrays (`ARRAY[...]`, `= ANY`, `ARRAY_AGG`, `UNNEST`), DDL/DML on in-memory tables (CREATE TABLE, CTAS, INSERT, DELETE, DROP TABLE)
 - **90 Trino-compatible Scalar Functions**: conditional (IF, TRY, GREATEST, LEAST), string (SPLIT_PART, STRPOS, LPAD/RPAD, CONCAT_WS, `||`, ...), regex (REGEXP_LIKE/EXTRACT/REPLACE/COUNT), math (SQRT, LN, LOG, TRUNCATE, RANDOM, trig, ...), date/time (DATE_ADD, DATE_DIFF, DATE_TRUNC, DATE_FORMAT, DATE_PARSE, FORMAT_DATETIME, YEAR/MONTH/DAY_OF_WEEK/..., FROM_UNIXTIME, NOW) — see [docs/sql/functions.md](docs/sql/functions.md)
 - **Arrow-native Execution**: Vectorized columnar processing using Apache Arrow
+- **Query Files Directly**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'path'` query Parquet and CSV files on local disk or S3/GCS/Azure with no `[[tables]]` entry, with globs, row-group pruning and pushdown; off on a server unless `[files] enabled = true` — see [Reading Files](docs/sql/files.md)
+- **Embedding in Rust**: the `arneb` crate runs the engine in your own process with no server: `Connection::open_in_memory()`, `sql()`, register Arrow batches, Parquet or CSV as tables, prepared `$1` statements, and a `blocking` feature — see [Embedding in Rust](docs/guide/embedding.md)
+- **Command Line**: one `arneb` binary with subcommands (`serve`, `worker`, `config check`, `hash-password`, `completions`); bare `arneb --role ...` still starts a server — see [CLI Arguments](docs/guide/configuration.md#cli-arguments)
 - **Connectors**: In-memory tables, CSV/Parquet files, S3/GCS/Azure object stores, Hive Metastore catalog (HMS 4.x via `_req` API) with Parquet and ORC tables and partitioned tables (partitions read from HMS, as in Trino), Apache Iceberg tables in the same HMS via table redirection (read-only; field-ID schema evolution), PostgreSQL databases as read-only catalogs with filter/projection/limit pushdown, single-table aggregate pushdown (`COUNT`, `SUM`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`, `AVG` over integers, and a `GROUP BY` with no aggregates), `ORDER BY ... LIMIT` (TopN) pushdown, and parallel key-range reads; a registered Parquet file is read as parallel splits with row-group pruning and row-level filters — see [Hive](docs/connectors/hive.md), [PostgreSQL](docs/connectors/postgresql.md)
 - **Cross-source Joins**: one statement joins PostgreSQL tables with Hive, Iceberg or file tables; join keys known only at runtime reach PostgreSQL's `WHERE` as an `IN` list, or a range when the list is large. TPC-H 22/22 cell-identical to Trino on a mixed layout (dimensions in PostgreSQL, facts in Hive) — see [Cross-source joins](docs/connectors/postgresql.md#cross-source-joins)
 - **PostgreSQL Wire Protocol**: Compatible with psql, DBeaver, JDBC, psycopg2, node-postgres, and all standard PostgreSQL clients; per-connection `SET search_path`; SCRAM-SHA-256 password authentication; TLS (`sslmode=require` / `verify-full`); a queryable `pg_catalog` (`pg_class`, `pg_attribute`, `pg_type`, `::regclass`, …) for client introspection
@@ -170,10 +173,10 @@ claimed are in [benchmark methodology](#benchmark-methodology);
 
 ## Releases
 
-The latest release is **v0.2.4** <!-- x-release-please-version --> — see the [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and [`CHANGELOG.md`](CHANGELOG.md). Releases are source releases (no prebuilt binaries yet); build one from its tag:
+The latest release is **v0.3.0** <!-- x-release-please-version --> — see the [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and [`CHANGELOG.md`](CHANGELOG.md). Releases are source releases (no prebuilt binaries yet); build one from its tag:
 
 ```bash
-git clone --branch v0.2.4 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.0 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

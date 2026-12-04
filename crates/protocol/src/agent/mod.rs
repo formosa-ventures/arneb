@@ -11,7 +11,10 @@ pub mod results;
 pub mod service;
 pub mod statement;
 
-pub use discovery::{ColumnDescription, ListRequest, Listing, Named, TableDescription, TableStats};
+pub use discovery::{
+    ColumnDescription, ColumnProfile, ListRequest, Listing, Named, TableDescription, TableProfile,
+    TableStats,
+};
 pub use error::{AgentError, AgentErrorCode, SqlLocation};
 pub use explain::{ExplainRequest, Explanation, ScanEstimate};
 pub use limits::AgentLimits;

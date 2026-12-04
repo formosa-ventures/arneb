@@ -247,6 +247,7 @@ Only the submitting user can poll, fetch or cancel a statement.
 | `GET /api/v2/catalogs/{c}/schemas/{s}/tables` | List tables. |
 | `GET /api/v2/catalogs/{c}/schemas/{s}/tables/{t}?limit=` | Columns (with Trino types) and statistics. |
 | `GET /api/v2/catalogs/{c}/schemas/{s}/tables/{t}/sample?rows=` | Sample rows, as a statement status (default 10, at most 100; never more than the server's `max_rows`). |
+| `GET /api/v2/catalogs/{c}/schemas/{s}/tables/{t}/profile?rows=&limit=` | Per column, the NULLs, distinct values and min/max over the first `rows` rows (default 50000, at most 5000000), and whether that was the `whole_table`; `limit` caps the columns as for describe. See [Profiling a table](/guide/mcp#profiling-a-table). |
 | `POST /api/v2/explain` | Plan a query without running it. |
 | `POST /api/v2/statements` | Submit a statement. `201` with a `Location` header. |
 | `GET /api/v2/statements/{id}?wait_ms=` | Poll a statement. |

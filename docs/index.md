@@ -33,6 +33,10 @@ features:
     details: Query CSV and Parquet files, S3/GCS/Azure object stores, Hive Metastore catalogs (Parquet, ORC, partitioned and Iceberg tables) and PostgreSQL databases from a single SQL interface, and join across them in one statement.
     link: /connectors/postgresql#cross-source-joins
     linkText: Cross-source joins
+  - title: Query Files, or Embed It
+    details: read_parquet, read_csv and FROM 'path' query Parquet and CSV files on disk or in an object store with no table to register. The arneb crate runs the same engine inside a Rust program, with no server.
+    link: /sql/files
+    linkText: Reading files
   - title: Distributed Execution
     details: Coordinator-worker architecture with Apache Arrow Flight RPC. Release images and a Helm chart; workers drain on SIGTERM for rolling upgrades.
     link: /guide/kubernetes

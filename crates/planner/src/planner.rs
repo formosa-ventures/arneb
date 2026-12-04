@@ -187,18 +187,19 @@ impl PlanningContext {
 /// planning time, so whatever is planned on top of it (an outer query over
 /// a `UNION ALL` in a derived table, say) sees the unified type rather than
 /// the left input's. The analyzer aligns them again after coercion; that
-/// pass is then a no-op. Inputs with an untyped (NULL or parameter) column
-/// are left for the analyzer, which infers those types first.
+/// pass is then a no-op. An untyped (NULL or parameter) column takes the
+/// other input's type, so a NULL in one column neither leaves another at
+/// the left input's type nor freezes its own as NULL (#426); a column
+/// untyped in both is left for the analyzer, which infers its type first.
 fn align_set_op_inputs(
     left: LogicalPlan,
     right: LogicalPlan,
 ) -> Result<(LogicalPlan, LogicalPlan), PlanError> {
-    let untyped = |plan: &LogicalPlan| plan.schema().iter().any(|c| c.data_type == DataType::Null);
-    if untyped(&left) || untyped(&right) || left.schema().len() != right.schema().len() {
+    if left.schema().len() != right.schema().len() {
         return Ok((left, right));
     }
     let mut aligned =
-        crate::analyzer::type_coercion::align_set_op_branches(vec![left, right])?.into_iter();
+        crate::analyzer::type_coercion::align_typed_set_op_columns(vec![left, right])?.into_iter();
     let left = aligned.next().expect("two inputs");
     let right = aligned.next().expect("two inputs");
     Ok((left, right))

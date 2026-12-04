@@ -8,6 +8,8 @@ Arneb is a distributed SQL query engine built in Rust — a Trino alternative de
 - **PostgreSQL Compatible**: Full Simple and Extended Query wire protocol (v3) and a queryable `pg_catalog`. Connect with `psql`, DBeaver, JDBC drivers, `psycopg2`, psycopg 3, SQLAlchemy or dbt-postgres — no special client needed.
 - **Trino Client Compatible**: Trino's client REST protocol for the `trino` CLI, Trino JDBC, `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino. See [Trino Clients](/guide/trino-clients), and [Client Compatibility](/guide/clients) for what CI checks and what is not supported yet.
 - **Federated Queries**: Query data across CSV files, Parquet files, S3/GCS/Azure object stores, Hive Metastore catalogs (including Iceberg tables) and PostgreSQL databases from a single SQL interface, and join across them in one statement. See [Cross-source joins](/connectors/postgresql#cross-source-joins).
+- **Query Files Directly**: `read_parquet`, `read_csv` and `FROM 'path'` read Parquet and CSV files, local or in an object store, with globs and no table to register. See [Reading Files](/sql/files).
+- **Embeddable**: The `arneb` crate runs the same engine inside a Rust program, with no server and no network listeners. See [Embedding in Rust](/guide/embedding).
 - **Distributed Execution**: Coordinator-worker architecture with [Apache Arrow Flight](https://arrow.apache.org/docs/format/Flight.html) RPC for high-throughput data exchange between nodes.
 - **Async Streaming**: Operators return async record batch streams, enabling pipelined execution without materializing full intermediate results.
 - **Pushdown Optimization**: Filters, projections, and limits are pushed into connectors when supported.
@@ -33,7 +35,7 @@ Arneb is a distributed SQL query engine built in Rust — a Trino alternative de
 
 ## Current Status
 
-The latest release is **v0.2.4** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Releases are source releases; see [Quickstart](/guide/quickstart#build-a-release).
+The latest release is **v0.3.0** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Releases are source releases; see [Quickstart](/guide/quickstart#build-a-release).
 
 All 22 TPC-H queries return results cell-identical to Trino, single-node and distributed. Against Trino on the same hardware, Arneb is faster on all 22 at SF10 (2.3× warm, geomean) at about a seventh of the peak memory, and faster on all 22 at SF30 cold (3.5× at 0.22× the memory); see [Performance](/guide/performance). With dimensions in PostgreSQL and facts in Hive, all 22 are still cell-identical to Trino on the same layout. SQL support includes SELECT, DDL/DML, CTEs, window functions, subqueries, set operations and 90 Trino-compatible scalar functions.
 
@@ -45,4 +47,5 @@ All 22 TPC-H queries return results cell-identical to Trino, single-node and dis
 - [Client Compatibility](/guide/clients) — which clients are checked, and the known gaps
 - [Performance](/guide/performance) — TPC-H results against Trino at SF10 and SF30
 - [Observability](/guide/observability) — metrics, the slow-query log and the query history
+- [Embedding in Rust](/guide/embedding) — run the engine inside your own program
 - [SQL Reference](/sql/overview) — see supported SQL statements and functions

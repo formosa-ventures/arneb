@@ -3864,7 +3864,12 @@ impl HashJoinExec {
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let t_execute = Instant::now();
-        let left_stream = self.left.execute(0).await?;
+        // A blocking probe can drain a scan waiting for this build's filter.
+        let left_stream = if self.publishes_cross_fragment_dfs() {
+            None
+        } else {
+            Some(self.left.execute(0).await?)
+        };
         let right_stream = self.right.execute(0).await?;
 
         if !self.multipass_supported() {
@@ -3881,39 +3886,47 @@ impl HashJoinExec {
             return self.execute_grace_single(left_stream, right_stream).await;
         }
 
-        let t_build = Instant::now();
-        let mut build_result = build_with_spill(
-            right_stream,
-            Arc::clone(&self.memory_pool),
-            "HashJoinExec.single_build",
-        )
-        .await?;
-        let build_ms = t_build.elapsed().as_millis() as u64;
+        let build = async {
+            let t_build = Instant::now();
+            let mut build_result = build_with_spill(
+                right_stream,
+                Arc::clone(&self.memory_pool),
+                "HashJoinExec.single_build",
+            )
+            .await?;
+            let build_ms = t_build.elapsed().as_millis() as u64;
 
-        let mut right_combined = None;
-        if let BuildChunksResult::Single {
-            batches,
-            schema: right_schema,
-            ..
-        } = &mut build_result
-        {
-            right_combined = if batches.is_empty() {
-                None
-            } else if batches.len() == 1 {
-                Some(batches.pop().unwrap())
-            } else {
-                let rs = right_schema
-                    .clone()
-                    .expect("schema set when batches non-empty");
-                Some(compute::concat_batches(&rs, batches.iter())?)
-            };
-            if let Some(right_batch) = &right_combined {
-                self.publish_broadcast_cross_fragment_dfs(0, right_batch)
-                    .await;
-            } else {
-                self.emit_cross_fragment_dfs(None);
+            let mut right_combined = None;
+            if let BuildChunksResult::Single {
+                batches,
+                schema: right_schema,
+                ..
+            } = &mut build_result
+            {
+                right_combined = if batches.is_empty() {
+                    None
+                } else if batches.len() == 1 {
+                    Some(batches.pop().unwrap())
+                } else {
+                    let rs = right_schema
+                        .clone()
+                        .expect("schema set when batches non-empty");
+                    Some(compute::concat_batches(&rs, batches.iter())?)
+                };
+                if let Some(right_batch) = &right_combined {
+                    self.publish_broadcast_cross_fragment_dfs(0, right_batch)
+                        .await;
+                } else {
+                    self.emit_cross_fragment_dfs(None);
+                }
+            } else if self.publishes_cross_fragment_dfs() {
+                // Spilled chunks have no combined key domain.
+                self.publish_all_cross_fragment_dfs();
             }
-        }
+            Ok((build_result, right_combined, build_ms))
+        };
+        let ((build_result, right_combined, build_ms), left_stream) =
+            self.join_single_probe(build, left_stream).await?;
 
         let t_left = Instant::now();
         // exec-memory-accounting D3: track the probe-side collect against the
@@ -4174,37 +4187,23 @@ impl HashJoinExec {
         }
     }
 
-    /// Grace Hash Join entry point for the single-partition execute
-    /// path (Phase 3b.5d). Builds with `build_with_partitioned_spill`,
-    /// then dispatches to `execute_grace_inner` for the streaming Pass
-    /// 1 + Pass 2 join. Falls through to the non-grace `Single` fast
-    /// path if the build fit entirely in memory.
-    async fn execute_grace_single(
+    async fn join_single_probe<T>(
         &self,
-        left_stream: SendableRecordBatchStream,
-        right_stream: SendableRecordBatchStream,
-    ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        self.execute_grace(left_stream, right_stream, ProbeDfInjection::Inject)
-            .await
+        build: impl std::future::Future<Output = Result<T, ExecutionError>>,
+        left_stream: Option<SendableRecordBatchStream>,
+    ) -> Result<(T, SendableRecordBatchStream), ExecutionError> {
+        match left_stream {
+            Some(stream) => Ok((build.await?, stream)),
+            None => futures::try_join!(build, self.left.execute(0)),
+        }
     }
 
-    /// Shared body of `execute_grace_single` and the copartitioned
-    /// per-partition Grace path; `probe_df` says whether the build's keys
-    /// may be injected into the (shared) probe subtree.
-    async fn execute_grace(
+    async fn build_grace(
         &self,
-        left_stream: SendableRecordBatchStream,
         right_stream: SendableRecordBatchStream,
+        n_partitions: usize,
         probe_df: ProbeDfInjection,
-    ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let (path, single_path) = match probe_df {
-            ProbeDfInjection::Inject => ("execute_grace_single", "execute_grace_single.single"),
-            ProbeDfInjection::Skip => (
-                "execute_grace.per_partition",
-                "execute_grace.per_partition.single",
-            ),
-        };
-        let n_partitions = grace_partition_count();
+    ) -> Result<BuildChunksResult, ExecutionError> {
         let build_partitioner =
             Arc::new(HashPartitioner::new(self.right_key_exprs(), n_partitions)?);
         let outcome = build_with_partitioned_spill_collecting_df(
@@ -4235,6 +4234,43 @@ impl HashJoinExec {
                 self.inject_grace_dynamic_filters(df_collectors, true);
             }
         }
+
+        Ok(build_result)
+    }
+
+    /// Grace Hash Join entry point for the single-partition execute
+    /// path (Phase 3b.5d). Builds with `build_with_partitioned_spill`,
+    /// then dispatches to `execute_grace_inner` for the streaming Pass
+    /// 1 + Pass 2 join. Falls through to the non-grace `Single` fast
+    /// path if the build fit entirely in memory.
+    async fn execute_grace_single(
+        &self,
+        left_stream: impl Into<Option<SendableRecordBatchStream>>,
+        right_stream: SendableRecordBatchStream,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        self.execute_grace(left_stream, right_stream, ProbeDfInjection::Inject)
+            .await
+    }
+
+    /// Shared body of `execute_grace_single` and the copartitioned
+    /// per-partition Grace path; `probe_df` says whether the build's keys
+    /// may be injected into the (shared) probe subtree.
+    async fn execute_grace(
+        &self,
+        left_stream: impl Into<Option<SendableRecordBatchStream>>,
+        right_stream: SendableRecordBatchStream,
+        probe_df: ProbeDfInjection,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let (path, single_path) = match probe_df {
+            ProbeDfInjection::Inject => ("execute_grace_single", "execute_grace_single.single"),
+            ProbeDfInjection::Skip => (
+                "execute_grace.per_partition",
+                "execute_grace.per_partition.single",
+            ),
+        };
+        let n_partitions = grace_partition_count();
+        let build = self.build_grace(right_stream, n_partitions, probe_df);
+        let (build_result, left_stream) = self.join_single_probe(build, left_stream.into()).await?;
 
         match build_result {
             BuildChunksResult::Partitioned {
@@ -4516,43 +4552,41 @@ impl HashJoinExec {
     /// multipass spill path can't yet support (outer joins, residual).
     async fn execute_single_no_spill(
         &self,
-        left_stream: SendableRecordBatchStream,
+        left_stream: Option<SendableRecordBatchStream>,
         right_stream: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let publish_before_probe = self.publishes_cross_fragment_dfs();
-        let mut left_stream = Some(left_stream);
-        let left_batches = if publish_before_probe {
-            None
-        } else {
-            Some(
-                collect_stream(left_stream.take().unwrap())
-                    .await
-                    .map_err(|e| ExecutionError::upstream("hash join left collect", e))?,
-            )
-        };
-        let right_batches = collect_stream(right_stream)
-            .await
-            .map_err(|e| ExecutionError::upstream("hash join right collect", e))?;
-
-        let right_combined = if right_batches.is_empty() {
-            None
-        } else if right_batches.len() == 1 {
-            Some(right_batches.into_iter().next().unwrap())
-        } else {
-            Some(compute::concat_batches(
-                &right_batches[0].schema(),
-                right_batches.iter(),
-            )?)
-        };
-        // A1.7 (2026-05-27): single-partition non-multipass path
-        // (residual / outer joins). Same emit contract as the other
-        // build paths.
-        self.emit_cross_fragment_dfs(right_combined.as_ref());
-        let left_batches = match left_batches {
-            Some(batches) => batches,
-            None => collect_stream(left_stream.take().unwrap())
+        let collect_left = |stream| async {
+            collect_stream(stream)
                 .await
-                .map_err(|e| ExecutionError::upstream("hash join left collect", e))?,
+                .map_err(|e| ExecutionError::upstream("hash join left collect", e))
+        };
+        let build = async {
+            let right_batches = collect_stream(right_stream)
+                .await
+                .map_err(|e| ExecutionError::upstream("hash join right collect", e))?;
+
+            let right_combined = if right_batches.is_empty() {
+                None
+            } else if right_batches.len() == 1 {
+                Some(right_batches.into_iter().next().unwrap())
+            } else {
+                Some(compute::concat_batches(
+                    &right_batches[0].schema(),
+                    right_batches.iter(),
+                )?)
+            };
+            // A1.7 (2026-05-27): single-partition non-multipass path
+            // (residual / outer joins). Same emit contract as the other
+            // build paths.
+            self.emit_cross_fragment_dfs(right_combined.as_ref());
+            Ok(right_combined)
+        };
+        let (left_batches, right_combined) = match left_stream {
+            Some(stream) => (collect_left(stream).await?, build.await?),
+            None => {
+                let (right, stream) = self.join_single_probe(build, None).await?;
+                (collect_left(stream).await?, right)
+            }
         };
         self.execute_single_finish(left_batches, right_combined)
     }
@@ -11432,5 +11466,294 @@ mod tests {
 
         assert_eq!(rows, Ok(2));
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    // ---- a producer publishes even when its probe child blocks in `execute()` ----
+    //
+    // A blocking operator (HashAggregateExec) drains its whole input inside
+    // `execute()`. When the DF consumer scan sits under such a probe child, a
+    // join that calls `left.execute()` before building cannot publish until
+    // that scan finishes, and the scan waits for the filter: every wait runs
+    // out the dynamic-filter timeout (SF30 TPC-DS q65 with the filter traced
+    // through the aggregate, q59's df_6).
+
+    /// Probe child whose `execute()` returns only after the build side has
+    /// published, the way a blocking aggregate over the consumer scan does.
+    #[derive(Debug)]
+    struct ProbeExecuteWaitsForPublish {
+        inner: Arc<dyn ExecutionPlan>,
+        calls: PublishCalls,
+    }
+
+    #[async_trait]
+    impl ExecutionPlan for ProbeExecuteWaitsForPublish {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.inner.schema()
+        }
+
+        async fn execute(
+            &self,
+            partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            for _ in 0..300 {
+                if !self.calls.lock().unwrap().is_empty() {
+                    return self.inner.execute(partition).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(ExecutionError::InvalidOperation(
+                "probe executed before the build side published its filter".into(),
+            ))
+        }
+
+        fn display_name(&self) -> &str {
+            "ProbeExecuteWaitsForPublish"
+        }
+    }
+
+    /// Build child that fails on its first poll.
+    #[derive(Debug)]
+    struct FailingBuild {
+        inner: Arc<dyn ExecutionPlan>,
+    }
+
+    #[async_trait]
+    impl ExecutionPlan for FailingBuild {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.inner.schema()
+        }
+
+        async fn execute(
+            &self,
+            _partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            let schema = column_info_to_arrow_schema(&self.inner.schema());
+            let items: Vec<Result<RecordBatch, ExecutionError>> = vec![Err(
+                ExecutionError::InvalidOperation("build side failed".into()),
+            )];
+            Ok(Box::pin(AsyncBatchStream {
+                schema,
+                inner: Box::pin(futures::stream::iter(items)),
+            }))
+        }
+
+        fn display_name(&self) -> &str {
+            "FailingBuild"
+        }
+    }
+
+    /// Build child that yields its batches only after a delay, so the probe
+    /// child's `execute()` returns first.
+    #[derive(Debug)]
+    struct SlowBuild {
+        inner: Arc<dyn ExecutionPlan>,
+    }
+
+    #[async_trait]
+    impl ExecutionPlan for SlowBuild {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.inner.schema()
+        }
+
+        async fn execute(
+            &self,
+            partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            let inner = Arc::clone(&self.inner);
+            let schema = column_info_to_arrow_schema(&self.inner.schema());
+            let stream = async_stream::try_stream! {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let mut s = inner.execute(partition).await?;
+                while let Some(batch) = s.next().await {
+                    let batch = batch.map_err(|e| ExecutionError::upstream("slow build", e))?;
+                    yield batch;
+                }
+            };
+            Ok(Box::pin(AsyncBatchStream {
+                schema,
+                inner: Box::pin(stream),
+            }))
+        }
+
+        fn display_name(&self) -> &str {
+            "SlowBuild"
+        }
+    }
+
+    fn blocking_probe_join(residual: Option<PlanExpr>) -> (HashJoinExec, PublishCalls) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let publisher = Arc::new(CapturingDynamicFilterPublisher {
+            calls: Arc::clone(&calls),
+        });
+        let mut join = broadcast_df_join(publisher);
+        join.left = Arc::new(ProbeExecuteWaitsForPublish {
+            inner: left_source(),
+            calls: Arc::clone(&calls),
+        });
+        join.residual = residual;
+        (join, calls)
+    }
+
+    async fn run_blocking_probe_case(
+        grace: Option<&str>,
+        residual: Option<PlanExpr>,
+        right: Option<Arc<dyn ExecutionPlan>>,
+    ) -> (Result<usize, String>, Vec<(DynamicFilterId, Domain)>) {
+        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _grace = env_test_guard().await;
+        std::env::set_var("ARNEB_BROADCAST_DF", "true");
+        std::env::remove_var("ARNEB_DISABLE_DF");
+        match grace {
+            Some(v) => std::env::set_var("ARNEB_GRACE_HJ", v),
+            None => std::env::remove_var("ARNEB_GRACE_HJ"),
+        }
+
+        let (mut join, calls) = blocking_probe_join(residual);
+        if let Some(right) = right {
+            join.right = right;
+        }
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(10), run_gated_join(join))
+            .await
+            .unwrap_or_else(|_| Err("join did not finish within 10 s".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        std::env::remove_var("ARNEB_BROADCAST_DF");
+        std::env::remove_var("ARNEB_GRACE_HJ");
+        let calls = calls.lock().unwrap().clone();
+        (rows, calls)
+    }
+
+    #[tokio::test]
+    async fn residual_join_publishes_while_its_probe_execute_blocks() {
+        let (rows, calls) = run_blocking_probe_case(None, Some(always_true_residual()), None).await;
+        assert_eq!(rows, Ok(2));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, DynamicFilterId(7));
+    }
+
+    #[tokio::test]
+    async fn non_grace_join_publishes_while_its_probe_execute_blocks() {
+        let (rows, calls) = run_blocking_probe_case(Some("0"), None, None).await;
+        assert_eq!(rows, Ok(2));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, DynamicFilterId(7));
+    }
+
+    #[tokio::test]
+    async fn grace_join_publishes_while_its_probe_execute_blocks() {
+        let (rows, calls) = run_blocking_probe_case(Some("1"), None, None).await;
+        assert_eq!(rows, Ok(2));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, DynamicFilterId(7));
+    }
+
+    #[tokio::test]
+    async fn empty_build_publishes_while_its_probe_execute_blocks() {
+        let (rows, calls) = run_blocking_probe_case(
+            None,
+            Some(always_true_residual()),
+            Some(right_source_multi_batch(Vec::new())),
+        )
+        .await;
+        assert_eq!(rows, Ok(0));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, DynamicFilterId(7));
+    }
+
+    #[tokio::test]
+    async fn failed_build_is_reported_while_its_probe_execute_blocks() {
+        for (grace, residual) in [
+            (None, Some(always_true_residual())),
+            (Some("0"), None),
+            (Some("1"), None),
+        ] {
+            let right: Arc<dyn ExecutionPlan> = Arc::new(FailingBuild {
+                inner: right_source(),
+            });
+            let (rows, calls) = run_blocking_probe_case(grace, residual, Some(right)).await;
+            let err = rows.expect_err("a failed build must fail the join");
+            assert!(err.contains("build side failed"), "grace={grace:?}: {err}");
+            assert!(calls.is_empty(), "grace={grace:?}: {calls:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn build_finishing_after_the_probe_execute_still_publishes_once() {
+        for (grace, residual) in [
+            (None, Some(always_true_residual())),
+            (Some("0"), None),
+            (Some("1"), None),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let publisher = Arc::new(CapturingDynamicFilterPublisher {
+                calls: Arc::clone(&calls),
+            });
+            let mut join = broadcast_df_join(publisher);
+            join.right = Arc::new(SlowBuild {
+                inner: right_source(),
+            });
+            join.residual = residual;
+
+            let _env = BROADCAST_DF_TEST_ENV.lock().await;
+            let _grace = env_test_guard().await;
+            std::env::set_var("ARNEB_BROADCAST_DF", "true");
+            std::env::remove_var("ARNEB_DISABLE_DF");
+            match grace {
+                Some(v) => std::env::set_var("ARNEB_GRACE_HJ", v),
+                None => std::env::remove_var("ARNEB_GRACE_HJ"),
+            }
+            let rows = run_gated_join(join).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            std::env::remove_var("ARNEB_BROADCAST_DF");
+            std::env::remove_var("ARNEB_GRACE_HJ");
+
+            assert_eq!(rows, Ok(2), "grace={grace:?}");
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "grace={grace:?}: {calls:?}");
+            assert_eq!(calls[0].0, DynamicFilterId(7));
+        }
+    }
+
+    /// A build that spills (non-grace multipass) has no combined key domain to
+    /// publish. It must still publish `Domain::All` before the probe child's
+    /// blocking `execute()` returns: otherwise a scan under that probe waits
+    /// out the dynamic-filter timeout for a filter that never comes.
+    #[tokio::test]
+    async fn spilled_build_publishes_all_while_its_probe_execute_blocks() {
+        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _grace = env_test_guard().await;
+        std::env::set_var("ARNEB_BROADCAST_DF", "true");
+        std::env::remove_var("ARNEB_DISABLE_DF");
+        std::env::set_var("ARNEB_GRACE_HJ", "0");
+
+        let mut b1: Vec<i32> = (1000..1100).collect();
+        b1[10] = 2;
+        let b2: Vec<i32> = (2000..2100).collect();
+        let mut b3: Vec<i32> = (3000..3100).collect();
+        b3[25] = 3;
+        let b4: Vec<i32> = (4000..4100).collect();
+        let calls: PublishCalls = Arc::new(Mutex::new(Vec::new()));
+        let publisher = Arc::new(CapturingDynamicFilterPublisher {
+            calls: Arc::clone(&calls),
+        });
+        let mut join = broadcast_df_join(publisher);
+        join.left = Arc::new(ProbeExecuteWaitsForPublish {
+            inner: left_source(),
+            calls: Arc::clone(&calls),
+        });
+        join.right = right_source_multi_batch(vec![b1, b2, b3, b4]);
+        join.memory_pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(700));
+
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(10), run_gated_join(join))
+            .await
+            .unwrap_or_else(|_| Err("join did not finish within 10 s".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        std::env::remove_var("ARNEB_BROADCAST_DF");
+        std::env::remove_var("ARNEB_GRACE_HJ");
+        assert_eq!(rows, Ok(2));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0], (DynamicFilterId(7), Domain::All));
     }
 }

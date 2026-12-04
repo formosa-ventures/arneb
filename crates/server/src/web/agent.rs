@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arneb_protocol::agent::{
     AgentQueryService, ExplainRequest, Explanation, ListRequest, Listing, ResultPage,
-    StatementStatus, SubmitRequest, TableDescription,
+    StatementStatus, SubmitRequest, TableDescription, TableProfile,
 };
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
@@ -41,6 +41,10 @@ pub fn routes() -> Router<WebState> {
         .route(
             "/catalogs/{catalog}/schemas/{schema}/tables/{table}/sample",
             get(sample_table),
+        )
+        .route(
+            "/catalogs/{catalog}/schemas/{schema}/tables/{table}/profile",
+            get(profile_table),
         )
         .route("/explain", post(explain))
         .route("/statements", post(submit))
@@ -112,6 +116,12 @@ struct SampleParams {
     rows: Option<usize>,
 }
 
+#[derive(Deserialize, Default)]
+struct ProfileParams {
+    rows: Option<usize>,
+    limit: Option<usize>,
+}
+
 async fn list_catalogs(
     State(state): State<WebState>,
     Extension(who): Extension<Identity>,
@@ -173,6 +183,20 @@ async fn sample_table(
     Ok(Json(
         service(&state)?
             .sample(&who.user, &catalog, &schema, &table, rows, None)
+            .await?,
+    ))
+}
+
+async fn profile_table(
+    State(state): State<WebState>,
+    Extension(who): Extension<Identity>,
+    Path((catalog, schema, table)): Path<(String, String, String)>,
+    params: Result<Query<ProfileParams>, QueryRejection>,
+) -> Result<Json<TableProfile>, ApiError> {
+    let ProfileParams { rows, limit } = query(params)?;
+    Ok(Json(
+        service(&state)?
+            .profile_table(&who.user, &catalog, &schema, &table, rows, limit)
             .await?,
     ))
 }
@@ -428,6 +452,47 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["state"], "finished");
+
+        let (status, _, body) = call(
+            &state,
+            Method::GET,
+            "/api/v2/catalogs/memory/schemas/default/tables/lineitem/profile",
+            &me,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"], 2);
+        assert_eq!(body["whole_table"], true);
+        assert_eq!(
+            body["columns"][1],
+            json!({"name": "l_quantity", "type": "bigint", "nulls": 0, "distinct": 2,
+                   "min": 17, "max": 36})
+        );
+        let (status, _, body) = call(
+            &state,
+            Method::GET,
+            "/api/v2/catalogs/memory/schemas/default/tables/lineitem/profile?rows=1&limit=1",
+            &me,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"], 1);
+        assert_eq!(body["whole_table"], false);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["columns"].as_array().unwrap().len(), 1);
+        // Exactly `rows` rows is still the whole table.
+        let (_, _, body) = call(
+            &state,
+            Method::GET,
+            "/api/v2/catalogs/memory/schemas/default/tables/lineitem/profile?rows=2",
+            &me,
+            None,
+        )
+        .await;
+        assert_eq!(body["rows"], 2, "{body}");
+        assert_eq!(body["whole_table"], true, "{body}");
 
         let (status, _, page) = call(
             &state,

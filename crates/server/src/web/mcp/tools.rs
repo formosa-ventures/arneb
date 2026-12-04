@@ -21,7 +21,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use super::format::{rows_result, RowFormat};
-use super::{identity, ok, tool_error, ArnebMcp};
+use super::{ok, tool_error, ArnebMcp};
 use crate::web::admission::{self, AdmissionUpdate};
 use crate::web::agent::{service, wait};
 use crate::web::api::{self, BoundedParams, BoundedQuery};
@@ -520,7 +520,7 @@ impl ArnebMcp {
         ctx: RequestContext<RoleServer>,
         op: WorkerOp,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             workers::worker_action_for(&self.state, &who, &a.id, op, a.dry_run.unwrap_or(false))
                 .await,
@@ -546,7 +546,7 @@ impl ArnebMcp {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn whoami(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         ok(&serde_json::json!({
             "user": who.user,
             "via": who.via.as_str(),
@@ -568,7 +568,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListCatalogsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             async {
                 let req = ListRequest {
@@ -593,7 +593,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListSchemasArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             async {
                 let req = ListRequest {
@@ -620,7 +620,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListTablesArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             async {
                 let req = ListRequest {
@@ -646,7 +646,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<TableArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             async {
                 Ok(service(&self.state)?
@@ -670,7 +670,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<SampleArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond_rows(
             async {
                 let svc = service(&self.state)?;
@@ -700,7 +700,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ProfileArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             async {
                 Ok(service(&self.state)?
@@ -723,7 +723,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ExplainArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         // Like every tool, the text block repeats the JSON: MCP clients
         // that only show the model text content still see the plan, and
         // the MCP page budget bounds both copies.
@@ -761,7 +761,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<SubmitArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond_rows(
             async {
                 let svc = service(&self.state)?;
@@ -793,7 +793,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<StatusArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond_rows(
             async {
                 let svc = service(&self.state)?;
@@ -818,7 +818,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<FetchArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond_rows(
             async {
                 let svc = service(&self.state)?;
@@ -863,7 +863,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<CancelArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         let dry_run = a.dry_run.unwrap_or(false);
         if !dry_run {
             // The caller's own agent statement keeps the H3 behavior and
@@ -900,7 +900,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListQueriesArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         let params = BoundedParams {
             state: a.state,
             user: a.user,
@@ -926,7 +926,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<QueryIdArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             api::visible_query(&self.state, &who, &a.id)
                 .map(|info| BoundedQuery::new(info, self.cell_bytes()))
@@ -945,7 +945,7 @@ impl ArnebMcp {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             self.state
                 .authorizer
@@ -968,7 +968,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListWorkersArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(workers::list_workers_for(&self.state, &who, a.limit))
     }
 
@@ -983,7 +983,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<WorkerIdArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(workers::get_worker_for(&self.state, &who, &a.id))
     }
 
@@ -1056,7 +1056,7 @@ impl ArnebMcp {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(admission::get_admission_for(&self.state, &who))
     }
 
@@ -1078,7 +1078,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<AdmissionArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         // Validation (negatives, ranges, at least one field) lives in
         // `set_admission_for`, so MCP and HTTP refuse identically.
         let req = AdmissionUpdate {
@@ -1108,7 +1108,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<DryRunArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(admission::reset_admission_for(&self.state, &who, a.dry_run.unwrap_or(false)).await)
     }
 
@@ -1128,7 +1128,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<AuditArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         let params = AuditParams {
             limit: a.limit,
             cursor: a.cursor,
@@ -1148,7 +1148,7 @@ impl ArnebMcp {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(v2::list_tokens_for(&self.state, &who.user))
     }
 
@@ -1164,7 +1164,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<CreateTokenArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         let headers = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -1191,7 +1191,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<TokenIdArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             v2::revoke_token_for(&self.state, &who, v2::TokenTarget::Own, a.id.clone())
                 .await
@@ -1210,7 +1210,7 @@ impl ArnebMcp {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(rules::get_rules_for(&self.state, &who).await)
     }
 
@@ -1231,7 +1231,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<SetRulesArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             rules::set_rules_for(
                 &self.state,
@@ -1259,7 +1259,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<DryRunArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(rules::clear_rules_for(&self.state, &who, a.dry_run.unwrap_or(false)).await)
     }
 
@@ -1275,7 +1275,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListConfigArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(users::list_users_for(&self.state, &who, a.limit).await)
     }
 
@@ -1295,7 +1295,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<UserPasswordArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             users::create_user_for(
                 &self.state,
@@ -1325,7 +1325,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<UserPasswordArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             users::set_password_for(
                 &self.state,
@@ -1353,7 +1353,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<NameActionArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(users::delete_user_for(&self.state, &who, a.dry_run.unwrap_or(false), a.name).await)
     }
 
@@ -1369,7 +1369,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<UserTokensArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(users::list_user_tokens_for(&self.state, &who, a.name, a.limit).await)
     }
 
@@ -1389,7 +1389,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<IssueUserTokenArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         let headers = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -1428,7 +1428,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<RevokeUserTokenArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             users::revoke_user_token_for(
                 &self.state,
@@ -1453,7 +1453,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<ListConfigArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(catalogs::list_catalog_configs_for(&self.state, &who, a.limit).await)
     }
 
@@ -1469,7 +1469,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<CatalogNameArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(catalogs::get_catalog_config_for(&self.state, &who, a.name).await)
     }
 
@@ -1489,7 +1489,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<CreateCatalogArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             catalogs::create_catalog_for(&self.state, &who, a.dry_run.unwrap_or(false), a.spec)
                 .await,
@@ -1513,7 +1513,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<UpdateCatalogArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             catalogs::update_catalog_for(
                 &self.state,
@@ -1542,7 +1542,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<NameActionArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(
             catalogs::drop_catalog_for(&self.state, &who, a.dry_run.unwrap_or(false), a.name).await,
         )
@@ -1559,7 +1559,7 @@ impl ArnebMcp {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(settings::get_settings_for(&self.state, &who).await)
     }
 
@@ -1580,7 +1580,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<UpdateSettingsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         // Validation lives in `threshold_arg`, so MCP and HTTP refuse alike.
         let respond_err = |e| Ok(tool_error(e));
         let ms =
@@ -1617,7 +1617,7 @@ impl ArnebMcp {
         Parameters(a): Parameters<DryRunArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let who = identity(&ctx)?;
+        let who = self.identity(&ctx)?;
         respond(reseed::reseed_for(&self.state, &who, a.dry_run.unwrap_or(false)).await)
     }
 }

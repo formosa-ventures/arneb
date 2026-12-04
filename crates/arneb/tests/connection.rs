@@ -417,3 +417,44 @@ fn the_blocking_api_runs_without_a_runtime() {
     // The async connection underneath shares the tables.
     assert!(format!("{:?}", conn.as_async()).contains("Connection"));
 }
+
+#[tokio::test]
+async fn a_file_table_refuses_writes_by_name_and_is_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.csv");
+    std::fs::write(&path, "a,b\n1,x\n2,y\n").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_csv("t", path.to_str().unwrap())
+        .await
+        .unwrap();
+
+    for sql in [
+        "INSERT INTO t VALUES (3, 'z')",
+        "DELETE FROM t",
+        "DROP TABLE t",
+    ] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(
+            err.contains("table t is a read-only file table (t.csv)")
+                && err.contains("CREATE TABLE ... AS SELECT"),
+            "{sql}: {err}"
+        );
+    }
+    for sql in ["CREATE TABLE t (x INT)", "CREATE TABLE t AS SELECT 1 AS x"] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{sql}: {err}");
+    }
+    // The file is still the table, with its rows.
+    let n = conn.sql("SELECT count(*) FROM t").await.unwrap();
+    let counts = n.batches()[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(counts, 2);
+    // Other tables are written as before.
+    conn.sql("CREATE TABLE m AS SELECT a FROM t").await.unwrap();
+    conn.sql("INSERT INTO m VALUES (9)").await.unwrap();
+    conn.sql("DROP TABLE m").await.unwrap();
+}

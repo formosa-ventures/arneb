@@ -68,6 +68,11 @@ pub fn arneb_error_to_pg_error_with_source(
         ArnebError::Connector(e @ arneb_common::error::ConnectorError::TableAlreadyExists(_)) => {
             ("42P07".to_string(), e.to_string())
         }
+        // A table that cannot be written: read_only_sql_transaction, the
+        // class PostgreSQL uses for writes refused as read-only.
+        ArnebError::Connector(e @ arneb_common::error::ConnectorError::ReadOnly(_)) => {
+            ("25006".to_string(), e.to_string())
+        }
         ArnebError::Connector(e) => ("58030".to_string(), e.to_string()),
         ArnebError::Catalog(e @ arneb_common::error::CatalogError::AccessDenied(_)) => {
             ("42501".to_string(), e.to_string())
@@ -214,6 +219,22 @@ mod tests {
                 }
                 _ => panic!("expected UserError"),
             }
+        }
+    }
+
+    /// A read-only table refuses a write with 25006, not as a missing table
+    /// or an unreachable source.
+    #[test]
+    fn a_read_only_table_maps_to_25006() {
+        let err = ArnebError::Connector(arneb_common::error::ConnectorError::ReadOnly(
+            "table t is a read-only file table (t.csv)".into(),
+        ));
+        match arneb_error_to_pg_error(&err) {
+            PgWireError::UserError(info) => {
+                assert_eq!(info.code, "25006");
+                assert_eq!(info.message, "table t is a read-only file table (t.csv)");
+            }
+            _ => panic!("expected UserError"),
         }
     }
 }

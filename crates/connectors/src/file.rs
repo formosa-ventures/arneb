@@ -368,6 +368,15 @@ impl FileConnectorFactory {
         }
     }
 
+    /// The path of the file registered as `name`, if one is.
+    pub fn table_path(&self, name: &str) -> Option<String> {
+        self.tables
+            .read()
+            .unwrap()
+            .get(name)
+            .map(|e| e.path.to_string())
+    }
+
     /// Registers a file as a named table.
     ///
     /// The `path` can be a local path or a remote URI (s3://, gs://, etc.).

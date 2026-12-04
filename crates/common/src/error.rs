@@ -414,6 +414,11 @@ pub enum ConnectorError {
     /// The connector does not support the requested operation.
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
+
+    /// The table can be read but not written (a registered file, say). The
+    /// message names the table and what to do instead.
+    #[error("{0}")]
+    ReadOnly(String),
 }
 
 /// Errors from the catalog system.

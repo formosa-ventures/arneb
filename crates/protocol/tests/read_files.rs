@@ -327,3 +327,150 @@ async fn a_csv_file_larger_than_one_read_chunk_reads_every_row() {
         .unwrap();
     assert_eq!(rows(&got), [["60000", "1799970000", "60000"]]);
 }
+
+/// Newline-delimited JSON: types come from the first file's objects, every
+/// file is read by key (another key order or a missing key is fine), and a
+/// large file streams across read chunks.
+#[tokio::test]
+async fn read_json_reads_objects_by_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.ndjson"),
+        "{\"id\": 1, \"city\": \"Taipei\", \"amount\": 10.5, \"vip\": true, \"note\": null}\n\
+         {\"id\": 2, \"city\": \"Tainan\", \"amount\": 4, \"vip\": false}\n",
+    )
+    .unwrap();
+    // Another key order, a missing key, and an extra key the first file's
+    // sample lacks (not read).
+    std::fs::write(
+        dir.path().join("b.ndjson"),
+        "{\"amount\": 1.25, \"id\": 3, \"city\": \"Hsinchu\", \"extra\": 9}\n",
+    )
+    .unwrap();
+    let client = client(true).await;
+
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(id), sum(amount), count(vip), min(city), max(note) \
+             FROM read_json('{}/*.ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["3", "6", "15.75", "2", "Hsinchu", "NULL"]]);
+
+    // A quoted path with a JSON extension, a filter and a projection.
+    let got = client
+        .simple_query(&format!(
+            "SELECT city FROM '{}/a.ndjson' WHERE vip ORDER BY id",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["Taipei"]]);
+
+    let mut big = String::new();
+    for i in 0..50_000 {
+        big.push_str(&format!(
+            "{{\"k\": {i}, \"s\": \"row {i}, with \\\"quotes\\\"\"}}\n"
+        ));
+    }
+    std::fs::write(dir.path().join("big.json"), big).unwrap();
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(k), count(DISTINCT s) FROM '{}/big.json'",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["50000", "1249975000", "50000"]]);
+
+    // A line that is not an object fails the query, naming the file.
+    std::fs::write(dir.path().join("bad.ndjson"), "{\"id\": 1}\nnot json\n").unwrap();
+    let err = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM '{}/bad.ndjson'",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(message.contains("bad.ndjson"), "{message}");
+}
+
+/// A key whose values mix numbers and strings is text, and every value
+/// reads as text; a value that can't be read is a data error (22P02), not
+/// an internal one.
+#[tokio::test]
+async fn read_json_reads_mixed_values_as_text_and_reports_bad_data() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mixed.ndjson"),
+        "{\"a\": 1}\n{\"a\": \"x\"}\n{\"a\": true}\n",
+    )
+    .unwrap();
+    let client = client(true).await;
+    let got = client
+        .simple_query(&format!(
+            "SELECT a FROM read_json('{}/mixed.ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["1"], ["x"], ["true"]]);
+
+    // The sample says `n` is a number; a later object holds an object.
+    let mut lines: String = (0..10).map(|i| format!("{{\"n\": {i}}}\n")).collect();
+    lines.push_str("{\"n\": {\"nested\": 1}}\n");
+    std::fs::write(dir.path().join("bad.ndjson"), lines).unwrap();
+    let err = client
+        .simple_query(&format!(
+            "SELECT sum(n) FROM read_json('{}/bad.ndjson', sample_size => 5)",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let db = err.as_db_error().expect("a server error");
+    assert_eq!(db.code().code(), "22P02", "{}", db.message());
+    assert!(db.message().contains("bad.ndjson"), "{}", db.message());
+}
+
+/// Files with no objects (empty, or blank lines only) are skipped when
+/// the keys are inferred; only a glob where no file has any fails.
+#[tokio::test]
+async fn read_json_infers_keys_from_the_first_file_that_has_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.ndjson"), "").unwrap();
+    std::fs::write(dir.path().join("b.ndjson"), "\n\n").unwrap();
+    std::fs::write(dir.path().join("c.ndjson"), "{\"x\": 1}\n{\"x\": 2}\n").unwrap();
+    let client = client(true).await;
+    let got = client
+        .simple_query(&format!(
+            "SELECT count(*), sum(x) FROM read_json('{}/*.ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows(&got), [["2", "3"]]);
+
+    let err = client
+        .simple_query(&format!(
+            "SELECT count(*) FROM read_json('{}/[ab].ndjson')",
+            dir.path().display()
+        ))
+        .await
+        .unwrap_err();
+    let message = err
+        .as_db_error()
+        .expect("a server error")
+        .message()
+        .to_string();
+    assert!(
+        message.contains("none of the 2 files has keys"),
+        "{message}"
+    );
+}

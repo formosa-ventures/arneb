@@ -379,7 +379,8 @@ CSV is the compact one: it drops the brackets and the quotes around
 strings (a 200-row, four-column test page is 14% smaller than as JSON
 arrays). NULL is an empty field, and a field with a comma, quote or line
 break is quoted. Markdown is for a reader rather than for size: its padding
-makes it larger than JSON. NULL is `NULL` there. In both, an array, map or
+makes it larger than JSON. NULL is `NULL` there, the same as the string
+`'NULL'`; use CSV or JSON when the difference matters. In both, an array, map or
 row value is its JSON text. The page byte budget still counts the JSON form
 of the rows, so a CSV page holds the same rows as a JSON one.
 

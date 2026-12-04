@@ -482,6 +482,17 @@ mod tests {
         assert_eq!(body["whole_table"], false);
         assert_eq!(body["truncated"], true);
         assert_eq!(body["columns"].as_array().unwrap().len(), 1);
+        // Exactly `rows` rows is still the whole table.
+        let (_, _, body) = call(
+            &state,
+            Method::GET,
+            "/api/v2/catalogs/memory/schemas/default/tables/lineitem/profile?rows=2",
+            &me,
+            None,
+        )
+        .await;
+        assert_eq!(body["rows"], 2, "{body}");
+        assert_eq!(body["whole_table"], true, "{body}");
 
         let (status, _, page) = call(
             &state,

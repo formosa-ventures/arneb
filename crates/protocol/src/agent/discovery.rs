@@ -466,12 +466,16 @@ impl AgentQueryService {
                 select.push(format!("max({c})"));
             }
         }
+        // The last cell tells a table of exactly `rows` rows from a longer
+        // one, without profiling the extra row.
+        let name = format!("{}.{}.{}", quote(catalog), quote(schema), quote(table));
+        select.push(format!(
+            "(SELECT count(*) FROM (SELECT 1 AS one FROM {name} LIMIT {}) AS probe)",
+            rows + 1
+        ));
         let sql = format!(
-            "SELECT {} FROM (SELECT * FROM {}.{}.{} LIMIT {rows}) AS profiled",
-            select.join(", "),
-            quote(catalog),
-            quote(schema),
-            quote(table)
+            "SELECT {} FROM (SELECT * FROM {name} LIMIT {rows}) AS profiled",
+            select.join(", ")
         );
         let status = self
             .submit(
@@ -527,12 +531,13 @@ impl AgentQueryService {
                 max,
             });
         }
+        let probed = count_of(cells.next().as_ref());
         Ok(TableProfile {
             catalog: described.catalog,
             schema: described.schema,
             table: described.table,
             rows: total,
-            whole_table: (total as usize) < rows,
+            whole_table: probed <= total,
             columns,
             truncated: described.truncated,
         })

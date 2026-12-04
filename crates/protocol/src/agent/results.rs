@@ -205,6 +205,8 @@ pub(crate) struct Retained {
     pub(crate) bytes: usize,
     /// Why not even the first row was kept, when that happened.
     pub(crate) hint: Option<String>,
+    /// NULLs and extremes of the produced rows, when any were dropped.
+    pub(crate) summary: Option<ResultSummary>,
     _reservation: Option<Arc<Reservation>>,
 }
 
@@ -426,6 +428,8 @@ pub(crate) struct Collector {
     /// The byte limit that stopped retention, once one has.
     stopped_by: Option<TruncatedBy>,
     hint: Option<String>,
+    /// NULLs and extremes of every produced row, kept or not.
+    summary: Option<Summarizer>,
 }
 
 impl Collector {
@@ -453,6 +457,7 @@ impl Collector {
             produced: 0,
             stopped_by: None,
             hint: None,
+            summary: None,
         }
     }
 
@@ -524,8 +529,12 @@ impl Collector {
     pub(crate) fn finish(self) -> Retained {
         let truncated_by = (self.produced > self.kept_rows as u64)
             .then(|| self.stopped_by.unwrap_or(TruncatedBy::MaxRows));
+        let summary = truncated_by
+            .and(self.summary)
+            .map(|s| s.finish(self.max_cell_bytes));
         Retained {
             total_rows: (self.produced <= self.max_rows as u64).then_some(self.produced),
+            summary,
             truncated_by,
             produced: self.produced,
             bytes: self.reservation.bytes,
@@ -539,6 +548,20 @@ impl Collector {
 impl BatchSink for Collector {
     fn push(&mut self, batch: RecordBatch) {
         let n = batch.num_rows();
+        // Execution stops after `max_rows + 1` rows; a batch may overshoot.
+        let summarize = (self.max_rows as u64 + 1)
+            .saturating_sub(self.produced)
+            .min(n as u64) as usize;
+        if summarize > 0 {
+            let rows = if summarize == n {
+                batch.clone()
+            } else {
+                batch.slice(0, summarize)
+            };
+            self.summary
+                .get_or_insert_with(|| Summarizer::new(&rows))
+                .add(&rows);
+        }
         self.produced += n as u64;
         let take = n.min(self.max_rows.saturating_sub(self.kept_rows));
         if self.stopped_by.is_some() || take == 0 {
@@ -591,6 +614,156 @@ impl BatchSink for Collector {
         self.produced = 0;
         self.stopped_by = None;
         self.hint = None;
+        self.summary = None;
+    }
+}
+
+/// Per column of a truncated result: NULLs, smallest and largest value
+/// among the rows summarized, so a reader learns the shape of the rows it
+/// was not given without paging through them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ColumnSummary {
+    /// Column name.
+    pub name: String,
+    /// NULLs among the rows summarized.
+    pub nulls: u64,
+    /// Smallest value; null for a type without an order (boolean, array,
+    /// map, row) or when every value is NULL. Long values are cut as cells
+    /// are.
+    pub min: Option<Value>,
+    /// Largest value (as `min`).
+    pub max: Option<Value>,
+}
+
+/// What a truncated result's summary covers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResultSummary {
+    /// Rows summarized: every row the query produced before execution
+    /// stopped (at most `max_rows + 1`), including rows dropped for bytes.
+    pub rows: u64,
+    /// One entry per result column.
+    pub columns: Vec<ColumnSummary>,
+}
+
+/// Accumulates a [`ResultSummary`] batch by batch.
+#[derive(Debug)]
+struct Summarizer {
+    rows: u64,
+    columns: Vec<SummaryColumn>,
+}
+
+#[derive(Debug)]
+struct SummaryColumn {
+    name: String,
+    nulls: u64,
+    /// Whether the column's type has an order this summary reports.
+    ordered: bool,
+    /// One-row arrays holding the extremes so far.
+    min: Option<arrow::array::ArrayRef>,
+    max: Option<arrow::array::ArrayRef>,
+}
+
+impl Summarizer {
+    fn new(batch: &RecordBatch) -> Self {
+        Self {
+            rows: 0,
+            columns: batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| SummaryColumn {
+                    name: f.name().clone(),
+                    nulls: 0,
+                    ordered: summary_ordered(f.data_type()),
+                    min: None,
+                    max: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn add(&mut self, batch: &RecordBatch) {
+        self.rows += batch.num_rows() as u64;
+        for (column, array) in self.columns.iter_mut().zip(batch.columns()) {
+            column.nulls += array.null_count() as u64;
+            if !column.ordered {
+                continue;
+            }
+            let min = merge_extreme(column.min.take(), extreme(array, false), false);
+            let max = merge_extreme(column.max.take(), extreme(array, true), true);
+            match (min, max) {
+                (Ok(min), Ok(max)) => (column.min, column.max) = (min, max),
+                // A type the sort kernel cannot order: report NULLs only.
+                _ => column.ordered = false,
+            }
+        }
+    }
+
+    fn finish(self, max_cell_bytes: usize) -> ResultSummary {
+        let value = |array: Option<arrow::array::ArrayRef>| {
+            array.map(|a| {
+                let mut cell = encode_cell(materialize(&a).as_ref(), 0);
+                cut_cell(&mut cell, max_cell_bytes);
+                cell
+            })
+        };
+        ResultSummary {
+            rows: self.rows,
+            columns: self
+                .columns
+                .into_iter()
+                .map(|c| ColumnSummary {
+                    name: c.name,
+                    nulls: c.nulls,
+                    min: value(c.ordered.then_some(c.min).flatten()),
+                    max: value(c.ordered.then_some(c.max).flatten()),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Whether a summary reports the extremes of `data_type` (as
+/// `profile_table` does: not booleans or nested types).
+fn summary_ordered(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value) => summary_ordered(value),
+        DataType::Boolean | DataType::Null => false,
+        other => !other.is_nested(),
+    }
+}
+
+/// The smallest (`largest` false) or largest non-NULL value of `array` as
+/// a one-row array; `None` when every value is NULL.
+fn extreme(
+    array: &arrow::array::ArrayRef,
+    largest: bool,
+) -> Result<Option<arrow::array::ArrayRef>, arrow::error::ArrowError> {
+    if array.null_count() == array.len() {
+        return Ok(None);
+    }
+    let options = arrow::compute::SortOptions {
+        descending: largest,
+        nulls_first: false,
+    };
+    let index = arrow::compute::sort_to_indices(array, Some(options), Some(1))?;
+    Ok(Some(arrow::compute::take(array, &index, None)?))
+}
+
+/// The extreme of the one-row arrays `so_far` and `next`, as `extreme`
+/// would pick it from both.
+fn merge_extreme(
+    so_far: Option<arrow::array::ArrayRef>,
+    next: Result<Option<arrow::array::ArrayRef>, arrow::error::ArrowError>,
+    largest: bool,
+) -> Result<Option<arrow::array::ArrayRef>, arrow::error::ArrowError> {
+    match (so_far, next?) {
+        (None, next) => Ok(next),
+        (so_far, None) => Ok(so_far),
+        (Some(a), Some(b)) => {
+            let both = arrow::compute::concat(&[a.as_ref(), b.as_ref()])?;
+            extreme(&both, largest)
+        }
     }
 }
 
@@ -702,6 +875,7 @@ mod tests {
     use arrow::datatypes::{Field, Schema, UInt32Type};
 
     use arneb_common::memory_pool::batch_memory_size;
+    use serde_json::json;
 
     fn unbounded() -> Arc<RetainedBudget> {
         RetainedBudget::new(usize::MAX, usize::MAX)
@@ -772,6 +946,93 @@ mod tests {
         // Under the cap nothing is dropped.
         let r = retain(vec![wide_batch(5, 100)], 1000, 1 << 20, &budget);
         assert_eq!((r.truncated_by, r.total_rows), (None, Some(5)));
+    }
+
+    #[test]
+    fn a_truncated_result_summarizes_every_produced_row() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let make = |n: Vec<Option<i64>>, s: Vec<Option<&str>>| {
+            let len = n.len();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(n)) as ArrayRef,
+                    Arc::new(StringArray::from(s)),
+                    Arc::new(arrow::array::BooleanArray::from(vec![Some(true); len])),
+                ],
+            )
+            .unwrap()
+        };
+        let batches = vec![
+            make(
+                vec![Some(5), None, Some(-3)],
+                vec![Some("m"), Some("b"), None],
+            ),
+            make(
+                vec![Some(40), Some(7), None],
+                vec![None, Some("z"), Some("a")],
+            ),
+        ];
+        // Two rows kept; execution stops after max_rows + 1 = 3 rows, so the
+        // summary covers those three (the second batch's first row too).
+        let r = keep(batches.clone(), 2);
+        let summary = r.summary.expect("a truncated result has a summary");
+        assert_eq!(summary.rows, 3);
+        let n = &summary.columns[0];
+        assert_eq!((n.name.as_str(), n.nulls), ("n", 1));
+        assert_eq!(
+            (n.min.clone(), n.max.clone()),
+            (Some(json!(-3)), Some(json!(5)))
+        );
+        let s = &summary.columns[1];
+        assert_eq!(s.nulls, 1);
+        assert_eq!(
+            (s.min.clone(), s.max.clone()),
+            (Some(json!("b")), Some(json!("m")))
+        );
+        // Booleans have no order here, as in profile_table.
+        let b = &summary.columns[2];
+        assert_eq!((b.nulls, b.min.clone(), b.max.clone()), (0, None, None));
+
+        // A larger cap reaches the second batch: its extremes count.
+        let summary = keep(batches.clone(), 5).summary.unwrap();
+        assert_eq!(summary.rows, 6);
+        assert_eq!(summary.columns[0].max, Some(json!(40)));
+        assert_eq!(summary.columns[1].min, Some(json!("a")));
+        assert_eq!(summary.columns[1].max, Some(json!("z")));
+
+        // Nothing dropped: no summary.
+        assert!(keep(batches, 10).summary.is_none());
+    }
+
+    #[test]
+    fn rows_dropped_for_bytes_are_summarized_and_long_extremes_cut() {
+        // 100 rows of 10 KB each, capped at 100 KB: a few kept, all summarized.
+        let r = retain(vec![wide_batch(100, 10_000)], 1000, 100_000, &unbounded());
+        assert_eq!(r.truncated_by, Some(TruncatedBy::MaxRetainedBytes));
+        let summary = r.summary.unwrap();
+        assert_eq!(summary.rows, 100);
+        let mut c = Collector::new(
+            "alice",
+            1,
+            usize::MAX,
+            4,
+            &unbounded(),
+            Box::new(|_, _| false),
+        );
+        c.push(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
+                vec![Arc::new(StringArray::from(vec!["abcdefgh", "zzzzzzzz"])) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let summary = c.finish().summary.unwrap();
+        assert_eq!(summary.columns[0].max, Some(json!("zzzz…")));
     }
 
     #[test]

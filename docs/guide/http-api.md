@@ -282,7 +282,7 @@ The reply is a status:
 {"id":"…","state":"finished","queue_position":null,"elapsed_ms":41,
  "update_type":null,
  "columns":[{"name":"l_orderkey","type":"bigint"},{"name":"l_quantity","type":"bigint"}],
- "total_rows":2,"truncated":false,"truncated_by":null,"truncated_hint":null,"max_rows":100,
+ "total_rows":2,"truncated":false,"truncated_by":null,"truncated_hint":null,"truncated_summary":null,"max_rows":100,
  "first_page":{"rows":[[1,17],[2,36]],"…":"…"},"error":null}
 ```
 
@@ -382,6 +382,21 @@ string. That form still has to fit the limits. When it does not, the
 statement keeps no rows, and `truncated_hint` says the first row alone was
 too large. `truncated_by` says which limit cut the result, so an agent can
 react:
+
+A truncated result also has `truncated_summary`: for each column, its
+NULL count and smallest and largest value over every row the statement
+produced, kept or not. That is at most `max_rows + 1` rows, since
+execution stops there, and includes the rows dropped for bytes. `rows`
+says how many it covers. `min` and `max` are null for booleans and nested
+types, and long values are cut as cells are. It lets a reader see the
+range of the rows it was not given without paging through them, and pick
+the filter or aggregate to run next.
+
+```json
+"truncated_summary":{"rows":1001,"columns":[
+  {"name":"l_shipdate","nulls":0,"min":"1992-01-02","max":"1998-11-30"},
+  {"name":"l_comment","nulls":0,"min":" Tiresias ","max":"zzle? slyly fi…"}]}
+```
 
 | `truncated_by` | Cause | What to do |
 |---|---|---|

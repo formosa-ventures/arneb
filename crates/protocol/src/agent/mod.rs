@@ -18,7 +18,7 @@ pub use discovery::{
 pub use error::{AgentError, AgentErrorCode, SqlLocation};
 pub use explain::{ExplainRequest, Explanation, ScanEstimate};
 pub use limits::AgentLimits;
-pub use results::{ResultPage, TruncatedBy};
+pub use results::{ColumnSummary, ResultPage, ResultSummary, TruncatedBy};
 pub use service::AgentQueryService;
 pub use statement::{Column, StatementState, StatementStatus, SubmitRequest};
 

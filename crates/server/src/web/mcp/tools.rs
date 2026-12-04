@@ -750,7 +750,8 @@ impl ArnebMcp {
                        {max_wait_ms}) a short query is already finished, with a first page of \
                        rows. At most `max_rows` (default {default_max_rows}, at most {max_rows}) \
                        rows are kept and `truncated` says if more existed (`truncated_by` names \
-                       the limit; `truncated_hint` is set only when no row could be kept). A failed \
+                       the limit; `truncated_hint` if no row fit; `truncated_summary` has NULLs, \
+                       min and max per column of every produced row). A failed \
                        statement is a status with state `failed` and an error. Next: \
                        get_query_status until finished, then fetch_results starting from \
                        `first_page.next_cursor` (null means you have every row).",
@@ -2106,6 +2107,18 @@ mod tests {
         assert_eq!(s["state"], "finished", "{s}");
         assert_eq!(s["truncated"], true);
         assert!(s["total_rows"].is_null());
+        // The summary covers the 1001 rows produced before execution
+        // stopped, beyond the rows kept.
+        let summary = &s["truncated_summary"];
+        assert_eq!(summary["rows"], 1001, "{summary}");
+        assert_eq!(summary["columns"][0]["name"], "n", "{summary}");
+        assert_eq!(summary["columns"][0]["nulls"], 0, "{summary}");
+        assert!(
+            summary["columns"][0]["min"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("000000-")),
+            "{summary}"
+        );
         let first = &s["first_page"];
         let inline = first["rows"].as_array().unwrap();
         assert!(inline.len() < 1000, "{} rows inline", inline.len());

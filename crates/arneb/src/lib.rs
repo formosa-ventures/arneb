@@ -40,6 +40,7 @@ use arneb_catalog::CatalogManager;
 use arneb_common::error::ArnebError;
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::file::{FileConnectorFactory, FileFormat};
+use arneb_connectors::files::{FilesConnectorFactory, FilesResolver, FILES_CATALOG};
 use arneb_connectors::memory::MemoryTable;
 use arneb_connectors::{ConnectorRegistry, StorageRegistry, StorageUri};
 use arneb_engine::Engine;
@@ -161,10 +162,18 @@ impl Connection {
         let tables = Arc::new(LocalTables::new(Arc::new(FileConnectorFactory::new(
             Arc::clone(&storage),
         ))));
-        let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA);
+        // Queries may read files directly (`read_parquet('x.parquet')`,
+        // `FROM 'x.csv'`): embedded mode runs in the caller's process with
+        // the caller's file access, so there is no one else to gate.
+        let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
+            .with_file_resolver(Arc::new(FilesResolver::new(Arc::clone(&storage))), None);
         catalogs.register_catalog(local::CATALOG, tables.catalog());
         let connectors = ConnectorRegistry::new();
         connectors.register(local::CATALOG, tables.connector());
+        connectors.register(
+            FILES_CATALOG,
+            Arc::new(FilesConnectorFactory::new(Arc::clone(&storage))),
+        );
         let engine = Engine::builder(Arc::new(catalogs), Arc::new(connectors))
             .memory_pool(arneb_engine::node_memory_pool(options.memory_limit))
             .build();
@@ -183,10 +192,10 @@ impl Connection {
     /// [`blocking::Connection`] (feature `blocking`) without one.
     ///
     /// Queries (`SELECT`, `WITH`, set operations, `VALUES`) and `EXPLAIN`
-    /// run as on the server. DDL and DML (`CREATE TABLE`, `INSERT`, ...)
-    /// are not executed yet, here or on the server: register data with
-    /// [`Self::register_batches`], [`Self::register_parquet`] and
-    /// [`Self::register_csv`] instead.
+    /// run as on the server. DDL and DML (`CREATE TABLE`, CTAS, `INSERT`,
+    /// `DELETE`, `DROP TABLE`) write in-memory tables of this connection;
+    /// files are added with [`Self::register_parquet`] and
+    /// [`Self::register_csv`].
     pub async fn sql(&self, sql: &str) -> Result<QueryResult> {
         let mut cancelled = self.inner.cancel.subscribe();
         let engine = self.inner.engine.clone();
@@ -240,6 +249,27 @@ impl Connection {
     /// same way, and leaves the others running.
     pub fn cancel(&self) {
         self.inner.cancel.send_modify(|generation| *generation += 1);
+    }
+
+    /// The names of the tables registered on this connection (in-memory
+    /// tables and registered files), sorted.
+    pub async fn tables(&self) -> Vec<String> {
+        self.inner.tables.schema().table_names().await
+    }
+
+    /// The columns of the registered table `name`, as an Arrow schema.
+    /// Fails with [`Error::Invalid`] when no table has that name.
+    pub async fn table_schema(&self, name: &str) -> Result<SchemaRef> {
+        let table = self
+            .inner
+            .tables
+            .schema()
+            .table(name)
+            .await
+            .ok_or_else(|| Error::Invalid(format!("no table named {name}")))?;
+        Ok(arneb_execution::column_info_to_arrow_schema(
+            &table.schema(),
+        ))
     }
 
     /// Registers `batches` as the in-memory table `name`, replacing an

@@ -36,14 +36,16 @@ async fn demo() -> arneb::Result<()> {
   - Parquet and CSV files are read when queried; Parquet gets row-group pruning and predicate pushdown.
   - CSV columns are inferred from the header and the first 8 MiB.
   - Paths are local, or `s3://` URIs, with credentials from the standard AWS environment variables.
-- **`sql(&str)`** returns a `QueryResult`: its schema and batches, also available as a stream.
+- **`sql(&str)`** returns a `QueryResult`: its schema and batches, also available as a stream. Queries can also read files directly, with `read_parquet`, `read_csv`, `read_json` or `FROM 'path'` (see [Reading files](/sql/files)).
+- **`tables()` and `table_schema(name)`** list the registered tables and give a table's columns as an Arrow schema.
 - **`prepare(sql)` and `Statement::query(&[Value])`** bind `$1`, `$2`, ... as typed literals. A string stays one value whatever it contains. The number of values must match the highest `$N`.
 - **`cancel()`** stops every running statement on the connection and its clones. To stop one statement, drop its `sql()` future.
 - **`Error`** and **`Value`** are `#[non_exhaustive]`: a `match` on them needs a wildcard arm. A failed statement is `Error::Query(QueryError)`, whose message is the one the server sends.
 - **The `blocking` feature** adds `arneb::blocking::Connection`, the same calls without async.
 
 Queries and `EXPLAIN` work as on the server. DDL and DML (`CREATE TABLE`,
-`INSERT`) are not executed yet, here or on the server.
+CTAS, `INSERT`, `DELETE`, `DROP TABLE`) write in-memory tables of the
+connection, gone when it is dropped (see [SQL overview](/sql/overview)).
 
 ## Lean by default
 

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arneb_catalog::{FileResolver, FileScanRequest, TableProvider, TableStatistics};
 use arneb_common::error::{CatalogError, ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
-use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_execution::{DataSource, ScanContext};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -25,6 +25,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::parquet_scan::{self, ParquetBatchStream};
+use crate::scan_adapter::{adapt_batch, literal_types_match, remap_filter, ColumnSource};
 use crate::storage::{StorageRegistry, StorageScheme, StorageUri};
 use crate::ConnectorFactory;
 
@@ -37,6 +38,9 @@ pub const FILES_CATALOG: &str = "$files";
 const PATHS_PROPERTY: &str = "files.paths";
 /// Table property: the files' format.
 const FORMAT_PROPERTY: &str = "files.format";
+/// Table property: `true` when the files' columns are matched by name
+/// (`union_by_name => true`).
+const UNION_PROPERTY: &str = "files.union_by_name";
 
 /// How many file footers are read at once while resolving a glob.
 const FOOTER_CONCURRENCY: usize = 16;
@@ -326,13 +330,32 @@ impl FileResolver for FilesResolver {
         &self,
         request: &FileScanRequest,
     ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
-        let format = requested_format(request)?;
+        let (union_by_name, rest) = split_union_option(request)?;
+        let format = requested_format(&rest)?;
+        if union_by_name {
+            if let FilesFormat::Csv(CsvOptions { header: false, .. }) = format {
+                return Err(CatalogError::Files(format!(
+                    "{}: union_by_name needs header => true: without a header the \
+                     columns have no names to match",
+                    request_name(request)
+                )));
+            }
+        }
         let files = list_files(&self.storage, &request.path).await?;
-        let table = match &format {
-            FilesFormat::Parquet => parquet_table(&self.storage, &request.path, files).await?,
-            FilesFormat::Csv(options) => csv_table(&self.storage, options, files).await?,
-            FilesFormat::Json(options) => json_table(&self.storage, options, files).await?,
+        let mut table = match &format {
+            FilesFormat::Parquet => {
+                parquet_table(&self.storage, &request.path, files, union_by_name).await?
+            }
+            FilesFormat::Csv(options) => {
+                csv_table(&self.storage, options, files, union_by_name).await?
+            }
+            FilesFormat::Json(options) => {
+                json_table(&self.storage, options, files, union_by_name).await?
+            }
         };
+        // JSON is always read by key, so only its columns depend on the
+        // option, not how a file is scanned.
+        table.union_by_name = union_by_name && !matches!(format, FilesFormat::Json(_));
         // The options are part of the name, so two reads of one path with
         // different options are two scans.
         let table_name = if request.options.is_empty() {
@@ -351,6 +374,154 @@ impl FileResolver for FilesResolver {
             table: table_name,
         };
         Ok((reference, Arc::new(table)))
+    }
+}
+
+/// The request without its `union_by_name` option, and that option's value
+/// (default `false`). Every format takes it.
+fn split_union_option(request: &FileScanRequest) -> Result<(bool, FileScanRequest), CatalogError> {
+    let mut union_by_name = false;
+    let mut rest = FileScanRequest {
+        options: Vec::with_capacity(request.options.len()),
+        ..request.clone()
+    };
+    for (option, value) in &request.options {
+        if option != "union_by_name" {
+            rest.options.push((option.clone(), value.clone()));
+            continue;
+        }
+        union_by_name = match value.to_ascii_lowercase().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => {
+                return Err(CatalogError::Files(format!(
+                    "{}: option union_by_name must be true or false, got '{value}'",
+                    request_name(request)
+                )))
+            }
+        };
+    }
+    Ok((union_by_name, rest))
+}
+
+/// How [`merge_columns`] matches and combines columns.
+#[derive(Clone, Copy)]
+struct MergeRules {
+    /// Match names ignoring case, as the planner resolves them (Parquet,
+    /// CSV). JSON keys are matched exactly: the decoder reads them so.
+    fold_case: bool,
+    /// Types with no wider common type read as VARCHAR instead of failing
+    /// (JSON, whose decoder reads any scalar as text).
+    text_fallback: bool,
+}
+
+/// Whether two column names are the same name under `rules`.
+fn same_name(a: &str, b: &str, rules: MergeRules) -> bool {
+    if rules.fold_case {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// The columns of every file merged by name: the first file's columns in
+/// order (with the first spelling of each name), then each column a later
+/// file adds, in the order it first appears. A column some file lacks, or
+/// that is nullable in any file, is nullable. A column with no values in a
+/// file (type NULL) takes the other files' type, and one with no values in
+/// any file is VARCHAR. A name with different types in two files takes the
+/// wider numeric type (integers widen, and integers with floats become
+/// DOUBLE); other differences are VARCHAR with `text_fallback`, and an
+/// error naming both files otherwise.
+fn merge_columns(
+    files: &[(&str, Vec<ColumnInfo>)],
+    rules: MergeRules,
+) -> Result<Vec<ColumnInfo>, CatalogError> {
+    let mut merged: Vec<ColumnInfo> = Vec::new();
+    let mut origin: Vec<&str> = Vec::new();
+    for (file_idx, (uri, columns)) in files.iter().enumerate() {
+        for (i, column) in columns.iter().enumerate() {
+            if let Some(twin) = columns[..i]
+                .iter()
+                .find(|c| same_name(&c.name, &column.name, rules))
+            {
+                return Err(CatalogError::Files(format!(
+                    "union_by_name: {uri} has both {} and {}, which match one column name",
+                    twin.name, column.name
+                )));
+            }
+        }
+        for column in columns {
+            match merged
+                .iter()
+                .position(|c| same_name(&c.name, &column.name, rules))
+            {
+                Some(i) => {
+                    let widened = wider_type(&merged[i].data_type, &column.data_type)
+                        .or_else(|| rules.text_fallback.then_some(DataType::Utf8))
+                        .ok_or_else(|| {
+                            CatalogError::Files(format!(
+                                "union_by_name: column {} is {} in {} but {} in {uri}",
+                                column.name, merged[i].data_type, origin[i], column.data_type
+                            ))
+                        })?;
+                    merged[i].data_type = widened;
+                    merged[i].nullable |= column.nullable;
+                }
+                None => {
+                    merged.push(ColumnInfo {
+                        nullable: column.nullable || file_idx > 0,
+                        ..column.clone()
+                    });
+                    origin.push(uri);
+                }
+            }
+        }
+        // A column of the union this file lacks reads as NULL here.
+        for c in merged.iter_mut() {
+            if !columns.iter().any(|f| same_name(&f.name, &c.name, rules)) {
+                c.nullable = true;
+            }
+        }
+    }
+    for c in merged.iter_mut() {
+        if c.data_type == DataType::Null {
+            c.data_type = DataType::Utf8;
+        }
+    }
+    Ok(merged)
+}
+
+/// The type both `a` and `b` read as without loss of range, if any.
+fn wider_type(a: &DataType, b: &DataType) -> Option<DataType> {
+    use DataType::*;
+    fn int_rank(t: &DataType) -> Option<u8> {
+        match t {
+            Int8 => Some(1),
+            Int16 => Some(2),
+            Int32 => Some(3),
+            Int64 => Some(4),
+            _ => None,
+        }
+    }
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        // No values in one file: the other file's type.
+        (Null, other) | (other, Null) => Some(other.clone()),
+        _ if int_rank(a).is_some() && int_rank(b).is_some() => Some(if int_rank(a) > int_rank(b) {
+            a.clone()
+        } else {
+            b.clone()
+        }),
+        (Float32 | Float64, Float32 | Float64) => Some(Float64),
+        _ if (int_rank(a).is_some() && matches!(b, Float32 | Float64))
+            || (int_rank(b).is_some() && matches!(a, Float32 | Float64)) =>
+        {
+            Some(Float64)
+        }
+        _ => None,
     }
 }
 
@@ -586,6 +757,7 @@ async fn parquet_table(
     storage: &StorageRegistry,
     path: &str,
     files: Vec<FoundFile>,
+    union_by_name: bool,
 ) -> Result<FilesTable, CatalogError> {
     let opened = files
         .iter()
@@ -600,14 +772,30 @@ async fn parquet_table(
             .collect();
         footers.extend(futures::future::try_join_all(reads).await?);
     }
-    let schema = footers[0].0.clone();
+    let schema = if union_by_name {
+        let per_file: Vec<(&str, Vec<ColumnInfo>)> = files
+            .iter()
+            .zip(&footers)
+            .map(|(f, (columns, _))| (f.uri.as_str(), columns.clone()))
+            .collect();
+        merge_columns(
+            &per_file,
+            MergeRules {
+                fold_case: true,
+                text_fallback: false,
+            },
+        )?
+    } else {
+        footers[0].0.clone()
+    };
     if let Some((i, (other, _))) = footers
         .iter()
         .enumerate()
-        .find(|(_, (s, _))| !same_columns(s, &schema))
+        .find(|(_, (s, _))| !union_by_name && !same_columns(s, &schema))
     {
         return Err(CatalogError::Files(format!(
-            "the files '{path}' matches do not share one schema: {} has ({}), {} has ({})",
+            "the files '{path}' matches do not share one schema: {} has ({}), {} has ({}); \
+             union_by_name => true reads them by column name",
             files[0].uri,
             describe(&schema),
             files[i].uri,
@@ -617,6 +805,7 @@ async fn parquet_table(
     Ok(FilesTable {
         schema,
         format: FilesFormat::Parquet,
+        union_by_name,
         row_count: Some(footers.iter().map(|(_, rows)| rows).sum()),
         size_bytes: files.iter().map(|f| f.size).sum(),
         paths: files.into_iter().map(|f| f.uri).collect(),
@@ -670,6 +859,8 @@ fn open(
 struct FilesTable {
     schema: Vec<ColumnInfo>,
     format: FilesFormat,
+    /// Each file's columns are matched to the table's by name.
+    union_by_name: bool,
     paths: Vec<String>,
     /// Known for Parquet (from the footers), not for CSV.
     row_count: Option<u64>,
@@ -690,6 +881,9 @@ impl TableProvider for FilesTable {
             ),
         ]);
         properties.extend(self.format.properties());
+        if self.union_by_name {
+            properties.insert(UNION_PROPERTY.to_string(), "true".to_string());
+        }
         properties
     }
 
@@ -749,6 +943,7 @@ impl ConnectorFactory for FilesConnectorFactory {
             .lines()
             .map(|uri| open(&self.storage, uri))
             .collect::<Result<Vec<_>, _>>()?;
+        let union_by_name = properties.get(UNION_PROPERTY).is_some_and(|v| v == "true");
         match format {
             FilesFormat::Parquet => {
                 let splits_per_file = parquet_scan::splits_per_file(
@@ -759,6 +954,7 @@ impl ConnectorFactory for FilesConnectorFactory {
                     schema: schema.to_vec(),
                     files,
                     splits_per_file,
+                    union_by_name,
                 }))
             }
             format @ (FilesFormat::Csv(_) | FilesFormat::Json(_)) => {
@@ -766,6 +962,7 @@ impl ConnectorFactory for FilesConnectorFactory {
                     schema: schema.to_vec(),
                     files,
                     format,
+                    union_by_name,
                 }))
             }
         }
@@ -778,6 +975,8 @@ struct ParquetFilesDataSource {
     schema: Vec<ColumnInfo>,
     files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
     splits_per_file: usize,
+    /// Match each file's columns to the table's by name.
+    union_by_name: bool,
 }
 
 impl fmt::Debug for ParquetFilesDataSource {
@@ -822,6 +1021,11 @@ impl DataSource for ParquetFilesDataSource {
         )?;
         let (store, path) = &self.files[file_idx];
         let builder = parquet_scan::open_parquet_builder(store, path).await?;
+        if self.union_by_name {
+            return self
+                .scan_by_name(ctx, builder, path, output_schema, split_idx)
+                .await;
+        }
         let buffer_bytes = parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -843,6 +1047,83 @@ impl DataSource for ParquetFilesDataSource {
     }
 }
 
+impl ParquetFilesDataSource {
+    /// One split of a file whose columns are matched to the table's by
+    /// name: the file columns the projection needs are read, cast to the
+    /// table's (possibly wider) types, and a column the file lacks is NULL.
+    /// Filters are pushed only on columns whose file type is the table's.
+    async fn scan_by_name(
+        &self,
+        ctx: &ScanContext,
+        builder: parquet::arrow::ParquetRecordBatchStreamBuilder<parquet_scan::ParquetObjectReader>,
+        path: &ObjectPath,
+        output_schema: arrow::datatypes::SchemaRef,
+        split_idx: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let file_schema = builder.schema().clone();
+        let projection: Vec<usize> = match &ctx.projection {
+            Some(p) => p.clone(),
+            None => (0..self.schema.len()).collect(),
+        };
+        // Names match ignoring case, as the columns were merged.
+        let file_root_of = |table_idx: usize| {
+            let name = self.schema.get(table_idx)?.name.to_lowercase();
+            file_schema
+                .fields()
+                .iter()
+                .position(|f| f.name().to_lowercase() == name)
+        };
+        let roots: Vec<usize> = projection
+            .iter()
+            .filter_map(|&i| file_root_of(i))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sources: Vec<ColumnSource> = projection
+            .iter()
+            .map(|&i| match file_root_of(i) {
+                Some(root) => ColumnSource::File(roots.binary_search(&root).unwrap_or_default()),
+                None => ColumnSource::Null,
+            })
+            .collect();
+        let root_for = |table_idx: usize| -> Option<usize> {
+            let root = file_root_of(table_idx)?;
+            let target: arrow::datatypes::DataType =
+                self.schema.get(table_idx)?.data_type.clone().into();
+            (file_schema.field(root).data_type() == &target).then_some(root)
+        };
+        let filters: Vec<arneb_planner::PlanExpr> = ctx
+            .filters
+            .iter()
+            .filter(|f| literal_types_match(f, &self.schema))
+            .filter_map(|f| remap_filter(f, &root_for))
+            .collect();
+        let buffer_bytes = parquet_scan::split_buffer_bytes(
+            builder.metadata(),
+            Some(&roots),
+            split_idx,
+            self.splits_per_file,
+        ) + crate::parquet_pushdown::row_filter_set_bytes(&filters);
+        let stream = parquet_scan::build_split_stream(
+            builder,
+            path,
+            &filters,
+            // Domains are indexed by table column; not applied here.
+            &[],
+            Some(&roots),
+            ctx.batch_size,
+            split_idx,
+            self.splits_per_file,
+        )?;
+        let schema = output_schema.clone();
+        let file = path.to_string();
+        let stream = ParquetBatchStream::new(output_schema, stream, file.clone()).with_adapter(
+            Box::new(move |batch| adapt_batch(&schema, &sources, &file, batch)),
+        );
+        Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
+    }
+}
+
 /// The table over CSV `files`: the column names and types inferred from
 /// up to `sample_rows` rows of the first file. The other files are read
 /// with that schema; a row that does not fit fails the query.
@@ -850,13 +1131,46 @@ async fn csv_table(
     storage: &StorageRegistry,
     options: &CsvOptions,
     files: Vec<FoundFile>,
+    union_by_name: bool,
 ) -> Result<FilesTable, CatalogError> {
     let first = &files[0];
-    let sample = sample_lines(storage, first).await?;
-    let (inferred, _) = options
-        .format()
-        .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
-        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", first.uri)))?;
+    let inferred = csv_inferred(storage, options, first).await?;
+    if union_by_name {
+        // Every file's columns and types, merged by name.
+        let mut per_file: Vec<arrow::datatypes::Schema> = vec![inferred];
+        for chunk in files[1..].chunks(FOOTER_CONCURRENCY) {
+            let reads = chunk
+                .iter()
+                .map(|file| csv_inferred(storage, options, file));
+            per_file.extend(futures::future::try_join_all(reads).await?);
+        }
+        // Merged before an all-empty column turns into text, so it takes
+        // the other files' type.
+        let columns = per_file
+            .iter()
+            .zip(&files)
+            .map(|(schema, file)| {
+                crate::file::arrow_schema_to_column_info(schema)
+                    .map(|columns| (file.uri.as_str(), columns))
+                    .map_err(files_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let schema = merge_columns(
+            &columns,
+            MergeRules {
+                fold_case: true,
+                text_fallback: false,
+            },
+        )?;
+        return Ok(FilesTable {
+            schema,
+            format: FilesFormat::Csv(options.clone()),
+            union_by_name: true,
+            row_count: None,
+            size_bytes: files.iter().map(|f| f.size).sum(),
+            paths: files.into_iter().map(|f| f.uri).collect(),
+        });
+    }
     let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
         .map_err(files_error)?;
     if schema.is_empty() {
@@ -884,7 +1198,8 @@ async fn csv_table(
         }
         if let Some((i, other)) = headers.iter().enumerate().find(|(_, h)| **h != names) {
             return Err(CatalogError::Files(format!(
-                "the CSV files do not share one header: {} has ({}), {} has ({})",
+                "the CSV files do not share one header: {} has ({}), {} has ({}); \
+                 union_by_name => true reads them by column name",
                 first.uri,
                 names.join(", "),
                 files[i + 1].uri,
@@ -895,10 +1210,25 @@ async fn csv_table(
     Ok(FilesTable {
         schema,
         format: FilesFormat::Csv(options.clone()),
+        union_by_name: false,
         row_count: None,
         size_bytes: files.iter().map(|f| f.size).sum(),
         paths: files.into_iter().map(|f| f.uri).collect(),
     })
+}
+
+/// A CSV file's columns and types, inferred from its start.
+async fn csv_inferred(
+    storage: &StorageRegistry,
+    options: &CsvOptions,
+    file: &FoundFile,
+) -> Result<arrow::datatypes::Schema, CatalogError> {
+    let sample = sample_lines(storage, file).await?;
+    let (inferred, _) = options
+        .format()
+        .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
+        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.uri)))?;
+    Ok(inferred)
 }
 
 /// The start of `file`, up to [`TEXT_SAMPLE_BYTES`], ending at the last
@@ -951,28 +1281,54 @@ fn null_columns_as_text(schema: &arrow::datatypes::Schema) -> arrow::datatypes::
 
 /// The table over newline-delimited JSON `files`: the keys and value types
 /// of up to `sample_rows` objects of the first file that has any (files
-/// with no objects, such as empty ones, are skipped). Every file is read
-/// by key, so key order may differ between files and a missing key is
-/// NULL; keys that sample lacks are not read.
+/// with no objects, such as empty ones, are skipped), or with
+/// `union_by_name`, of every file's sample merged by key. Every file is
+/// read by key, so key order may differ between files and a missing key is
+/// NULL; keys no sample has are not read.
 async fn json_table(
     storage: &StorageRegistry,
     options: &JsonOptions,
     files: Vec<FoundFile>,
+    union_by_name: bool,
 ) -> Result<FilesTable, CatalogError> {
-    let mut schema = Vec::new();
-    for file in &files {
-        let sample = sample_lines(storage, file).await?;
-        let (inferred, _) = arrow_json::reader::infer_json_schema(
-            std::io::Cursor::new(sample),
-            Some(options.sample_rows),
-        )
-        .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
-        schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
-            .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
-        if !schema.is_empty() {
-            break;
+    let schema = if union_by_name {
+        let mut per_file: Vec<Vec<ColumnInfo>> = Vec::with_capacity(files.len());
+        for chunk in files.chunks(FOOTER_CONCURRENCY) {
+            let reads = chunk.iter().map(|file| json_keys(storage, options, file));
+            per_file.extend(futures::future::try_join_all(reads).await?);
         }
-    }
+        let with_keys: Vec<(&str, Vec<ColumnInfo>)> = files
+            .iter()
+            .zip(per_file)
+            .filter(|(_, keys)| !keys.is_empty())
+            .map(|(file, keys)| (file.uri.as_str(), keys))
+            .collect();
+        merge_columns(
+            &with_keys,
+            MergeRules {
+                fold_case: false,
+                text_fallback: true,
+            },
+        )?
+    } else {
+        let mut schema = Vec::new();
+        for file in &files {
+            schema = json_keys(storage, options, file).await?;
+            if !schema.is_empty() {
+                break;
+            }
+        }
+        schema
+            .into_iter()
+            .map(|c| match c.data_type {
+                DataType::Null => ColumnInfo {
+                    data_type: DataType::Utf8,
+                    ..c
+                },
+                _ => c,
+            })
+            .collect()
+    };
     if schema.is_empty() {
         let which = match files.len() {
             1 => format!("'{}' has", files[0].uri),
@@ -986,10 +1342,30 @@ async fn json_table(
     Ok(FilesTable {
         schema,
         format: FilesFormat::Json(options.clone()),
+        union_by_name: false,
         row_count: None,
         size_bytes: files.iter().map(|f| f.size).sum(),
         paths: files.into_iter().map(|f| f.uri).collect(),
     })
+}
+
+/// The keys and value types in the sample of one JSON file; a key that is
+/// only ever `null` there is type NULL. Empty when the file has no objects.
+async fn json_keys(
+    storage: &StorageRegistry,
+    options: &JsonOptions,
+    file: &FoundFile,
+) -> Result<Vec<ColumnInfo>, CatalogError> {
+    let failed = |e: &dyn std::fmt::Display| {
+        CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri))
+    };
+    let sample = sample_lines(storage, file).await?;
+    let (inferred, _) = arrow_json::reader::infer_json_schema(
+        std::io::Cursor::new(sample),
+        Some(options.sample_rows),
+    )
+    .map_err(|e| failed(&e))?;
+    crate::file::arrow_schema_to_column_info(&inferred).map_err(|e| failed(&e))
 }
 
 /// The longest header line [`csv_header`] reads.
@@ -1035,6 +1411,8 @@ struct TextFilesDataSource {
     schema: Vec<ColumnInfo>,
     files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
     format: FilesFormat,
+    /// CSV only: match each file's header to the table's columns by name.
+    union_by_name: bool,
 }
 
 impl fmt::Debug for TextFilesDataSource {
@@ -1081,7 +1459,16 @@ impl DataSource for TextFilesDataSource {
             .unwrap_or_else(crate::file::scan_default_batch_size);
         let decoder_error =
             |e: arrow::error::ArrowError| ExecutionError::InvalidOperation(e.to_string());
+        // CSV read by name: how each output column comes from the file.
+        let mut adapter: Option<Vec<ColumnSource>> = None;
         let (label, decoder) = match &self.format {
+            FilesFormat::Csv(options) if self.union_by_name => {
+                let (decoder, sources) = self
+                    .csv_by_name(store, path, options, ctx, batch_size)
+                    .await?;
+                adapter = Some(sources);
+                ("CSV", decoder)
+            }
             FilesFormat::Csv(options) => {
                 let mut builder = arrow_csv::ReaderBuilder::new(full_schema)
                     .with_header(options.header)
@@ -1148,10 +1535,102 @@ impl DataSource for TextFilesDataSource {
                 .into()
             },
         );
+        let inner = match adapter {
+            Some(sources) => {
+                let (schema, file) = (output_schema.clone(), path.to_string());
+                batches
+                    .and_then(move |batch| {
+                        futures::future::ready(adapt_batch(&schema, &sources, &file, batch))
+                    })
+                    .boxed()
+            }
+            None => batches.boxed(),
+        };
         Ok(Box::pin(TextBatchStream {
             schema: output_schema,
-            inner: batches.boxed(),
+            inner,
         }))
+    }
+}
+
+impl TextFilesDataSource {
+    /// A decoder for a CSV file read by name: its own header names the
+    /// columns it has, each read as the table's type (others as text and
+    /// not projected), and how each output column comes from the decoded
+    /// batch (a column the file lacks is NULL).
+    async fn csv_by_name(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        path: &ObjectPath,
+        options: &CsvOptions,
+        ctx: &ScanContext,
+        batch_size: usize,
+    ) -> Result<(TextDecoder, Vec<ColumnSource>), ExecutionError> {
+        let failed = |e: String| ExecutionError::InvalidOperation(format!("CSV '{path}': {e}"));
+        let size = store
+            .head(path)
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .size;
+        let file = FoundFile {
+            uri: path.to_string(),
+            size,
+        };
+        let header = csv_header((Arc::clone(store), path.clone()), &file, options)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let file_fields: Vec<arrow::datatypes::Field> = header
+            .iter()
+            .map(|name| {
+                match self
+                    .schema
+                    .iter()
+                    .find(|c| c.name.to_lowercase() == name.to_lowercase())
+                {
+                    // The file's own spelling, which the header check
+                    // compares against.
+                    Some(column) => arrow::datatypes::Field::from(column.clone())
+                        .with_name(name.clone())
+                        .with_nullable(true),
+                    None => {
+                        arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true)
+                    }
+                }
+            })
+            .collect();
+        let projection: Vec<usize> = match &ctx.projection {
+            Some(p) => p.clone(),
+            None => (0..self.schema.len()).collect(),
+        };
+        let file_col_of = |table_idx: usize| {
+            let name = self.schema.get(table_idx)?.name.to_lowercase();
+            header.iter().position(|h| h.to_lowercase() == name)
+        };
+        let read: Vec<usize> = projection
+            .iter()
+            .filter_map(|&i| file_col_of(i))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sources = projection
+            .iter()
+            .map(|&i| match file_col_of(i) {
+                Some(col) => ColumnSource::File(read.binary_search(&col).unwrap_or_default()),
+                None => ColumnSource::Null,
+            })
+            .collect();
+        let mut builder =
+            arrow_csv::ReaderBuilder::new(Arc::new(arrow::datatypes::Schema::new(file_fields)))
+                .with_header(true)
+                .with_delimiter(options.delimiter)
+                .with_quote(options.quote)
+                .with_header_validation(true)
+                .with_batch_size(batch_size)
+                .with_projection(read);
+        if let Some(escape) = options.escape {
+            builder = builder.with_escape(escape);
+        }
+        Ok((TextDecoder::Csv(Box::new(builder.build_decoder())), sources))
     }
 }
 
@@ -1349,6 +1828,171 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    fn column(name: &str, data_type: DataType, nullable: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type,
+            nullable,
+        }
+    }
+
+    const STRICT: MergeRules = MergeRules {
+        fold_case: true,
+        text_fallback: false,
+    };
+
+    #[test]
+    fn union_by_name_merges_columns_by_name() {
+        let merged = merge_columns(
+            &[
+                (
+                    "a",
+                    vec![
+                        column("id", DataType::Int32, false),
+                        column("name", DataType::Utf8, false),
+                    ],
+                ),
+                (
+                    "b",
+                    vec![
+                        column("score", DataType::Float32, false),
+                        column("id", DataType::Int64, false),
+                    ],
+                ),
+            ],
+            STRICT,
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                // Widened to the wider integer; present in both files.
+                column("id", DataType::Int64, false),
+                // Missing from b, and score from a: nullable.
+                column("name", DataType::Utf8, true),
+                column("score", DataType::Float32, true),
+            ]
+        );
+
+        let err = merge_columns(
+            &[
+                ("a.parquet", vec![column("k", DataType::Utf8, false)]),
+                ("b.parquet", vec![column("k", DataType::Int64, false)]),
+            ],
+            STRICT,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("column k is"), "{message}");
+        assert!(message.contains("in a.parquet but"), "{message}");
+        assert!(message.ends_with("in b.parquet"), "{message}");
+
+        assert_eq!(
+            wider_type(&DataType::Int16, &DataType::Float64),
+            Some(DataType::Float64)
+        );
+        assert_eq!(
+            wider_type(&DataType::Float32, &DataType::Float64),
+            Some(DataType::Float64)
+        );
+        assert_eq!(wider_type(&DataType::Boolean, &DataType::Int64), None);
+        assert_eq!(
+            wider_type(&DataType::Null, &DataType::Int64),
+            Some(DataType::Int64)
+        );
+    }
+
+    #[test]
+    fn merging_lets_empty_columns_case_and_json_types_give_way() {
+        // An all-empty column takes the other file's type; one empty in
+        // every file is text. Names fold case; the first spelling wins.
+        let merged = merge_columns(
+            &[
+                (
+                    "a",
+                    vec![
+                        column("ID", DataType::Null, true),
+                        column("e", DataType::Null, true),
+                    ],
+                ),
+                ("b", vec![column("id", DataType::Int64, false)]),
+            ],
+            STRICT,
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                column("ID", DataType::Int64, true),
+                column("e", DataType::Utf8, true),
+            ]
+        );
+
+        // JSON: exact names, and a type clash reads as text.
+        let json = MergeRules {
+            fold_case: false,
+            text_fallback: true,
+        };
+        let merged = merge_columns(
+            &[
+                ("a", vec![column("k", DataType::Int64, false)]),
+                (
+                    "b",
+                    vec![
+                        column("k", DataType::Boolean, false),
+                        column("K", DataType::Int64, false),
+                    ],
+                ),
+            ],
+            json,
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                column("k", DataType::Utf8, false),
+                column("K", DataType::Int64, true),
+            ]
+        );
+
+        let err = merge_columns(
+            &[(
+                "x.csv",
+                vec![
+                    column("id", DataType::Int64, false),
+                    column("Id", DataType::Int64, false),
+                ],
+            )],
+            STRICT,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("x.csv has both id and Id"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn union_by_name_is_an_option_of_every_format() {
+        let request = |options: &[(&str, &str)]| FileScanRequest {
+            path: "x/*.parquet".to_string(),
+            format: Some("parquet".to_string()),
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let (union, rest) = split_union_option(&request(&[("union_by_name", "TRUE")])).unwrap();
+        assert!(union);
+        assert!(rest.options.is_empty());
+        assert_eq!(requested_format(&rest).unwrap(), FilesFormat::Parquet);
+
+        let (union, _) = split_union_option(&request(&[])).unwrap();
+        assert!(!union);
+        let err = split_union_option(&request(&[("union_by_name", "yes")])).unwrap_err();
+        assert!(err.to_string().contains("true or false"), "{err}");
     }
 
     #[test]

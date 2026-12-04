@@ -402,12 +402,16 @@ pub struct FileWriteRequest {
     pub header: Option<bool>,
     /// For CSV: the field separator (default `,`, or a tab for `.tsv`).
     pub delimiter: Option<char>,
+    /// The result's columns, known before the query runs, so a file that
+    /// cannot hold them fails before any work is done.
+    pub schema: arrow::datatypes::SchemaRef,
 }
 
 /// Writes a query's rows to a file as they are produced.
 #[async_trait]
 pub trait FileSink: Send {
-    /// Writes the next batch.
+    /// Writes the next batch. Called on the thread that drives the query,
+    /// so it encodes the batch there (as a result sent to a client is).
     fn write(&mut self, batch: &arrow::record_batch::RecordBatch) -> Result<(), CatalogError>;
 
     /// Drops everything written so far: the query is starting over.

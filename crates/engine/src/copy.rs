@@ -66,6 +66,7 @@ pub(crate) async fn execute(
             format: options.format,
             header: options.header,
             delimiter: options.delimiter,
+            schema: Arc::clone(&schema),
         })
         .await?;
     let mut sink = FileBatches {

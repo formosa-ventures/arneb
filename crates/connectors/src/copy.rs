@@ -6,6 +6,10 @@
 //! renamed into place when the query finishes; an object-store file is
 //! uploaded then. Either way the destination is untouched until the whole
 //! result has been written, and a failed query leaves it as it was.
+//!
+//! Batches are encoded on the thread that drives the query, as rows sent
+//! to a client are; only reading the finished file for an upload is moved
+//! off the async threads.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom};
@@ -13,7 +17,7 @@ use std::sync::Arc;
 
 use arneb_catalog::{FileSink, FileWriteRequest};
 use arneb_common::error::CatalogError;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -89,6 +93,23 @@ impl Format {
                 "COPY: HEADER and DELIMITER apply only to FORMAT csv".to_string(),
             ));
         }
+        if matches!(format, Format::Csv { .. }) {
+            let nested = request.schema.fields().iter().find(|f| {
+                let data_type = match f.data_type() {
+                    DataType::Dictionary(_, value) => value.as_ref(),
+                    other => other,
+                };
+                data_type.is_nested()
+            });
+            if let Some(field) = nested {
+                return Err(CatalogError::Files(format!(
+                    "COPY: CSV cannot hold column {} of type {}: write Parquet or JSON, \
+                     or turn the column into text in the query",
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+        }
         Ok(format)
     }
 }
@@ -112,6 +133,14 @@ pub(crate) fn create(
     if request.path.contains(['*', '?', '[']) {
         return Err(CatalogError::Files(format!(
             "cannot write '{}': COPY writes one file, so its path has no wildcards",
+            request.path
+        )));
+    }
+    if request.path.contains('%') {
+        // Paths are read back percent-decoded, so a file named with `%`
+        // could not be opened by the name COPY was given.
+        return Err(CatalogError::Files(format!(
+            "cannot write '{}': COPY paths may not contain '%'",
             request.path
         )));
     }
@@ -146,20 +175,52 @@ fn temp_file(destination: &Destination, display: &str) -> Result<NamedTempFile, 
                 Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
                 _ => std::path::PathBuf::from("."),
             };
-            tempfile::Builder::new()
-                .prefix(".arneb-copy-")
-                .tempfile_in(dir)
+            let made = new_file_builder().tempfile_in(&dir);
+            if let Err(e) = &made {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Err(CatalogError::FileWrite(format!(
+                        "cannot write '{display}': directory '{}' does not exist",
+                        dir.display()
+                    )));
+                }
+            }
+            made
         }
+        // Private to the server until it is uploaded.
         Destination::Object { .. } => tempfile::Builder::new().prefix("arneb-copy-").tempfile(),
     };
-    made.map_err(|e| CatalogError::Files(format!("cannot write '{display}': {e}")))
+    // The error's own text names the temporary file, not the destination.
+    made.map_err(|e| {
+        CatalogError::FileWrite(format!(
+            "cannot write '{display}': {}",
+            std::io::Error::from(e.kind())
+        ))
+    })
 }
+
+/// A builder for the temporary file a local destination is renamed from:
+/// created with the mode any new file gets (`0666` less the umask), not
+/// the `0600` of a private temporary file, as it becomes the destination.
+fn new_file_builder() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".arneb-copy-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder
+}
+
+/// Parquet row groups are closed once their encoded data reaches this, so
+/// a wide result does not hold a whole row group of rows in memory.
+const PARQUET_ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
 
 /// The open writer of one format.
 enum Writer {
     Parquet(ArrowWriter<BufWriter<File>>),
     Csv(arrow_csv::Writer<BufWriter<File>>),
-    Json(arrow_json::LineDelimitedWriter<BufWriter<File>>),
+    Json(arrow_json::Writer<BufWriter<File>, arrow_json::writer::LineDelimited>),
 }
 
 struct CopySink {
@@ -173,7 +234,7 @@ struct CopySink {
 
 impl CopySink {
     fn error(&self, e: impl std::fmt::Display) -> CatalogError {
-        CatalogError::Files(format!("cannot write '{}': {e}", self.display))
+        CatalogError::FileWrite(format!("cannot write '{}': {e}", self.display))
     }
 
     fn open(&mut self, schema: SchemaRef) -> Result<(), CatalogError> {
@@ -196,7 +257,12 @@ impl CopySink {
                     .with_delimiter(delimiter)
                     .build(out),
             ),
-            Format::Json => Writer::Json(arrow_json::LineDelimitedWriter::new(out)),
+            // `null`s are written, so every object has every column.
+            Format::Json => Writer::Json(
+                arrow_json::WriterBuilder::new()
+                    .with_explicit_nulls(true)
+                    .build::<_, arrow_json::writer::LineDelimited>(out),
+            ),
         });
         Ok(())
     }
@@ -210,7 +276,7 @@ impl CopySink {
             if let Some(Writer::Csv(writer)) = &mut self.writer {
                 writer
                     .write(&RecordBatch::new_empty(schema))
-                    .map_err(|e| CatalogError::Files(e.to_string()))?;
+                    .map_err(|e| self.error(e))?;
             }
         }
         let out = match self.writer.take().expect("opened above") {
@@ -233,7 +299,16 @@ impl FileSink for CopySink {
             self.open(batch.schema())?;
         }
         let result = match self.writer.as_mut().expect("opened above") {
-            Writer::Parquet(writer) => writer.write(batch).map_err(|e| e.to_string()),
+            Writer::Parquet(writer) => writer
+                .write(batch)
+                .and_then(|()| {
+                    if writer.in_progress_size() >= PARQUET_ROW_GROUP_BYTES {
+                        writer.flush()
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|e| e.to_string()),
             Writer::Csv(writer) => writer.write(batch).map_err(|e| e.to_string()),
             Writer::Json(writer) => writer.write(batch).map_err(|e| e.to_string()),
         };
@@ -255,10 +330,16 @@ impl FileSink for CopySink {
             ..
         } = *self;
         let error = |e: &dyn std::fmt::Display| {
-            CatalogError::Files(format!("cannot write '{display}': {e}"))
+            CatalogError::FileWrite(format!("cannot write '{display}': {e}"))
         };
         match destination {
             Destination::Local(path) => {
+                // A replaced file keeps its mode; a new one has the mode it
+                // was created with.
+                if let Ok(existing) = std::fs::metadata(&path) {
+                    std::fs::set_permissions(temp.path(), existing.permissions())
+                        .map_err(|e| error(&e))?;
+                }
                 temp.persist(&path).map_err(|e| error(&e.error))?;
             }
             Destination::Object { store, path } => {

@@ -409,7 +409,8 @@ users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 rules are configured, and nobody may when they are.
 
 `writes = true` lets the same users write files with
-[`COPY ... TO`](/sql/files#writing-files). It needs `enabled`. A user who
+[`COPY ... TO`](/sql/files#writing-files). It needs `enabled` and `users`:
+the server refuses to start with `writes = true` and no `users` list. A user who
 may write files can overwrite any file the server process can write, so it
 is off unless you turn it on.
 

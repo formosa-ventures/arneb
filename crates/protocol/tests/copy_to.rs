@@ -131,12 +131,12 @@ async fn copy_writes_every_format_and_reads_back_the_same_rows() {
             .unwrap_or_else(|e| panic!("{file}: {e:?}"));
         assert_eq!(copied(&written), 3, "{file}");
         if file == "out.ndjson" {
-            // NULLs are left out of the objects.
+            // NULLs are written, so every object has every column.
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "{\"id\":1,\"name\":\"a\",\"price\":1.5,\"flag\":true}\n\
-                 {\"id\":2,\"price\":-2.5,\"flag\":false}\n\
-                 {\"id\":3,\"name\":\"c, \\\"q\\\"\"}\n"
+                 {\"id\":2,\"name\":null,\"price\":-2.5,\"flag\":false}\n\
+                 {\"id\":3,\"name\":\"c, \\\"q\\\"\",\"price\":null,\"flag\":null}\n"
             );
             continue;
         }
@@ -265,6 +265,14 @@ async fn copy_reports_what_it_cannot_do() {
     for (sql, expected) in [
         (format!("COPY (SELECT 1) TO '{d}/*.csv'"), "no wildcards"),
         (
+            format!("COPY (SELECT 1) TO '{d}/p%20q.csv'"),
+            "may not contain '%'",
+        ),
+        (
+            format!("COPY (SELECT ARRAY[1, 2] AS a) TO '{d}/x.csv'"),
+            "CSV cannot hold column a",
+        ),
+        (
             format!("COPY (SELECT 1) TO '{d}/x.unknown'"),
             "cannot tell the format",
         ),
@@ -278,7 +286,7 @@ async fn copy_reports_what_it_cannot_do() {
         ),
         (
             format!("COPY (SELECT 1) TO '{d}/no/such/dir/x.csv'"),
-            "cannot write",
+            "directory",
         ),
         ("COPY t FROM '/tmp/x.csv'".to_string(), "INSERT INTO"),
         ("COPY (SELECT 1) TO STDOUT".to_string(), "file path"),
@@ -291,9 +299,49 @@ async fn copy_reports_what_it_cannot_do() {
             "statement of its own",
         ),
     ] {
-        let (_, message) = error(&client, &sql).await;
+        let (code, message) = error(&client, &sql).await;
         assert!(message.contains(expected), "{sql}: {message}");
+        assert!(!message.contains(".arneb-copy-"), "{sql}: {message}");
+        if sql.contains("no/such/dir") {
+            assert_eq!(code, "58030", "{message}");
+        } else if !sql.contains("FROM")
+            && !sql.contains("STDOUT")
+            && !sql.contains("NULL")
+            && !sql.starts_with("EXPLAIN")
+        {
+            assert_eq!(code, "22023", "{sql}: {message}");
+        }
     }
+    // Nothing ran: the CSV check comes before the query.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_file_gets_the_usual_mode_and_a_replaced_file_keeps_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let client = client().await;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // A file made the ordinary way shows what this process's umask gives.
+    let probe = dir.path().join("probe");
+    std::fs::write(&probe, "").unwrap();
+    let new = dir.path().join("new.csv");
+    client
+        .simple_query(&format!("COPY (SELECT 1 AS x) TO '{}'", p(&new)))
+        .await
+        .unwrap();
+    assert_eq!(mode(&new), mode(&probe));
+
+    let old = dir.path().join("old.csv");
+    std::fs::write(&old, "old\n").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o640)).unwrap();
+    client
+        .simple_query(&format!("COPY (SELECT 1 AS x) TO '{}'", p(&old)))
+        .await
+        .unwrap();
+    assert_eq!(mode(&old), 0o640);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "x\n1\n");
 }
 
 #[tokio::test]

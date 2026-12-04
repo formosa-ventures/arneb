@@ -852,6 +852,17 @@ impl FilesConfig {
         }
         Ok(())
     }
+
+    /// `writes = true` needs `users`: writing files is never open to
+    /// every user by default.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.writes || self.users.is_some(),
+            "[files] writes = true (ARNEB_FILES_WRITES) needs [files] users \
+             (ARNEB_FILES_USERS): list the users who may write files"
+        );
+        Ok(())
+    }
 }
 
 /// `[mcp]` section: the MCP endpoint served at `/mcp` on the Web port.
@@ -2518,6 +2529,7 @@ impl AppConfig {
             .map_err(|e| anyhow::anyhow!("invalid [mcp] settings: {e}"))?;
         let mut files = config.files;
         files.apply_env(|k| std::env::var(k).ok())?;
+        files.validate()?;
         let mut oauth = config.oauth;
         oauth.apply_env(|k| std::env::var(k).ok())?;
         oauth
@@ -2657,6 +2669,18 @@ mod tests {
         assert!(FilesConfig::default()
             .apply_env(|k| (k == "ARNEB_FILES_USERS").then(|| " , ".to_string()))
             .is_err());
+
+        assert!(FilesConfig::default().validate().is_ok());
+        let err = parsed("[files]\nenabled = true\nwrites = true")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[files] users"), "{err}");
+        assert!(
+            parsed("[files]\nenabled = true\nwrites = true\nusers = [\"etl\"]")
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

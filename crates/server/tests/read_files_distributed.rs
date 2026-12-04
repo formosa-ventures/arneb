@@ -90,6 +90,10 @@ fn write_data(dir: &Path) {
             .map(|k| format!("{k}|{}\n", k % 5))
             .collect();
         std::fs::write(data.join(format!("part-{i}.txt")), csv).unwrap();
+        let json: String = (i * 1000..i * 1000 + 1000)
+            .map(|k| format!("{{\"g\": {}, \"k\": {k}}}\n", k % 5))
+            .collect();
+        std::fs::write(data.join(format!("part-{i}.ndjson")), json).unwrap();
         let file = std::fs::File::create(data.join(format!("part-{i}.parquet"))).unwrap();
         let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
         writer.write(&batch).unwrap();
@@ -237,6 +241,17 @@ async fn workers_read_the_files_the_coordinator_planned() {
     )
     .await;
 
+    // And as newline-delimited JSON, read by key.
+    let json_rows = run(
+        &client,
+        &cluster,
+        format!(
+            "SELECT g, count(*), sum(k) FROM read_json('{data}/part-*.ndjson') WHERE k >= 500 \
+         GROUP BY g ORDER BY g"
+        ),
+    )
+    .await;
+
     // k = 500..3999, grouped by k % 5.
     let expected: Vec<Vec<String>> = (0..5i64)
         .map(|g| {
@@ -250,6 +265,7 @@ async fn workers_read_the_files_the_coordinator_planned() {
         .collect();
     assert_eq!(rows, expected, "{}", cluster.logs());
     assert_eq!(csv_rows, expected, "{}", cluster.logs());
+    assert_eq!(json_rows, expected, "{}", cluster.logs());
 
     // The query ran across the workers, not on the coordinator alone.
     let distributed = cluster

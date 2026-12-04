@@ -1,7 +1,7 @@
 # Reading Files
 
-Arneb can query Parquet and CSV files directly, without registering a table
-first.
+Arneb can query Parquet, CSV and newline-delimited JSON files directly,
+without registering a table first.
 This is an extension to Trino SQL, modeled on DuckDB:
 
 ```sql
@@ -13,6 +13,9 @@ SELECT * FROM 'data/events/2026-12-01.parquet' AS e WHERE e.user_id = 42;
 
 -- CSV, with its options named
 SELECT city, sum(amount) FROM read_csv('sales/*.csv', delim => ';') GROUP BY city;
+
+-- Newline-delimited JSON: one object per line
+SELECT level, count(*) FROM read_json('logs/2026-12-*.ndjson') GROUP BY level;
 
 -- Object stores work the same way
 SELECT region, sum(amount)
@@ -52,7 +55,8 @@ object-store URI.
 |---|---|
 | `read_parquet('path')` | Parquet |
 | `read_csv('path', ...)` | CSV, with the options below |
-| `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet, `.csv` / `.tsv` is CSV with the default options |
+| `read_json('path', ...)` | Newline-delimited JSON (one object per line) |
+| `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet, `.csv` / `.tsv` is CSV with the default options, `.json` / `.jsonl` / `.ndjson` is newline-delimited JSON |
 
 The columns are qualified with the alias, or without one, with the function
 name (`read_parquet`) or the file name up to its first `.` (`events` for
@@ -65,8 +69,18 @@ query. Columns are matched by position, so with `header => true` every file's
 header must name the same columns in the same order; a file that differs is
 an error naming both files. Each CSV file is read as one stream, so a large
 file takes little memory but is decoded on one core; split large CSV data
-into several files to read it in parallel. Combining files with different columns (`union_by_name`) and
-`read_json` (newline-delimited JSON) are planned (#368).
+into several files to read it in parallel.
+
+JSON columns are the keys of the first file's objects, up to `sample_size`
+of them, with their types inferred from the values. Files with no objects
+(empty, or blank lines only) are skipped, so the sample comes from the first
+file that has any. Every file is read by key, so the key order may differ
+between files and a missing key is `NULL`. A key the sample did not see is
+not read, silently: when later files add keys, list the files explicitly or
+raise `sample_size` past the first file. Like CSV, each file is one stream.
+
+Combining Parquet or CSV files with different columns (`union_by_name`) is
+planned (#368).
 
 ### CSV options
 
@@ -85,6 +99,22 @@ FROM read_csv('exports/*.txt', header => false, delim => '|')
 
 Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 `VARCHAR` for each column. An empty field is `NULL`.
+
+### JSON options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `sample_size` | `20480` | Objects of the first file the keys and types are inferred from |
+
+A number is `BIGINT`, or `DOUBLE` once any sampled value has a fraction; `true`
+/ `false` is `BOOLEAN`; a string is `VARCHAR`; an array is an `ARRAY` and a
+nested object a `ROW`. A key that is only ever `null` in the sample is
+`VARCHAR`. A key whose values mix types (a number in one object, a string in
+another) is `VARCHAR`, and every value reads as text: `1` as `'1'`, `true`
+as `'true'`.
+
+A value that does not fit its column (an object where the sample saw
+numbers) fails the query with SQLSTATE `22P02`, naming the file.
 
 ## Writing files
 
@@ -106,14 +136,19 @@ COPY (SELECT * FROM events) TO 'out/events.data' (FORMAT json);
 The format comes from the extension when `FORMAT` is left out: `.parquet`
 / `.parq`, `.csv` / `.tsv`, and `.json` / `.jsonl` / `.ndjson`. Over pgwire
 the result is PostgreSQL's `COPY n` tag, with the rows written. Parquet
-files are Snappy-compressed. In JSON, a `NULL` value leaves its key out of
-the object.
+files are Snappy-compressed. In JSON, a `NULL` value is written as `null`.
 
 Rows are written as the query produces them, to a temporary file, so a
 large result takes little memory. The destination is replaced only once the
-whole result is written: a query that fails leaves it as it was. A local
-file's directory must exist. The path names one file, so it may not have
-wildcards.
+whole result is written: a query that fails leaves it as it was. A replaced
+file keeps its permissions; a new one gets the usual mode for a new file
+(`0666` less the server's umask). A local file's directory must exist. The
+path names one file, so it may not have wildcards or `%`. CSV holds no
+arrays or rows: a query with such a column fails before it runs.
+
+A path or option COPY cannot use fails with SQLSTATE `22023`; a write that
+fails part-way (a full disk, an object store refusing the upload) with
+`58030`.
 
 `COPY ... FROM`, `COPY ... TO STDOUT` and the other PostgreSQL options are
 not supported; load a file with `INSERT INTO t SELECT * FROM
@@ -135,7 +170,8 @@ users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 Writing files is more dangerous still: a user who may write can overwrite
 any file the server process can, its configuration and rules files
 included. `writes = true` turns `COPY ... TO` on for the same users, and it
-needs `enabled`; without it, `COPY` fails with `writing files is turned off
+needs `enabled` and a `users` list (the server will not start with `writes =
+true` and no `users`); without it, `COPY` fails with `writing files is turned off
 on this server`.
 
 `users` lists the users who may read files. Without it, every user may when

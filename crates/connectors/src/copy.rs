@@ -178,7 +178,8 @@ fn temp_file(destination: &Destination, display: &str) -> Result<NamedTempFile, 
             let made = new_file_builder().tempfile_in(&dir);
             if let Err(e) = &made {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err(CatalogError::FileWrite(format!(
+                    // The path is wrong, not the disk: the user's to fix.
+                    return Err(CatalogError::Files(format!(
                         "cannot write '{display}': directory '{}' does not exist",
                         dir.display()
                     )));

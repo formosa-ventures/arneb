@@ -167,6 +167,37 @@ fn local_mode_serves_the_server_tools_over_the_given_files() {
 }
 
 #[test]
+fn queries_read_files_only_under_the_given_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    orders(&data);
+    std::fs::write(data.join("extra.csv"), "x\n1\n").unwrap();
+    let outside = dir.path().join("secret.csv");
+    std::fs::write(&outside, "s\nhidden\n").unwrap();
+    let d = data.display();
+    let o = outside.display();
+
+    let mut mcp = Mcp::start(&[data.to_str().unwrap()], &[]);
+    let status = mcp.run(&format!("SELECT x FROM '{d}/extra.csv'"));
+    assert_eq!(status["first_page"]["text"], "x\n1\n", "{status}");
+    for sql in [
+        format!("SELECT * FROM '{o}'"),
+        format!("SELECT * FROM read_csv('{d}/../secret.csv')"),
+    ] {
+        let status = mcp.run(&sql);
+        assert_eq!(status["state"], "failed", "{sql}: {status}");
+        let message = status["error"]["message"].as_str().unwrap();
+        assert!(message.contains("only under"), "{sql}: {message}");
+    }
+    drop(mcp);
+
+    let mut mcp = Mcp::start(&["--allow-any-path", data.to_str().unwrap()], &[]);
+    let status = mcp.run(&format!("SELECT * FROM '{o}'"));
+    assert_eq!(status["first_page"]["text"], "s\nhidden\n", "{status}");
+}
+
+#[test]
 fn allow_write_lets_statements_create_tables() {
     let mut mcp = Mcp::start(&["--allow-write"], &[]);
     assert_eq!(

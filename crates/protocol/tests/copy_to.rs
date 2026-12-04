@@ -302,9 +302,7 @@ async fn copy_reports_what_it_cannot_do() {
         let (code, message) = error(&client, &sql).await;
         assert!(message.contains(expected), "{sql}: {message}");
         assert!(!message.contains(".arneb-copy-"), "{sql}: {message}");
-        if sql.contains("no/such/dir") {
-            assert_eq!(code, "58030", "{message}");
-        } else if !sql.contains("FROM")
+        if !sql.contains("FROM")
             && !sql.contains("STDOUT")
             && !sql.contains("NULL")
             && !sql.starts_with("EXPLAIN")

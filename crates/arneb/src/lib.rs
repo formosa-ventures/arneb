@@ -30,6 +30,7 @@
 
 mod local;
 mod params;
+mod roots;
 
 #[cfg(feature = "blocking")]
 pub mod blocking;
@@ -107,6 +108,7 @@ impl From<ArnebError> for Error {
 pub struct OpenOptions {
     memory_limit: Option<usize>,
     read_only: bool,
+    file_roots: Option<Vec<String>>,
 }
 
 impl OpenOptions {
@@ -125,6 +127,17 @@ impl OpenOptions {
     /// still add tables. Off by default.
     pub fn with_read_only(mut self, on: bool) -> Self {
         self.read_only = on;
+        self
+    }
+
+    /// Lets queries read files directly (`read_parquet('...')`, `FROM
+    /// 'path'`) only under `roots`: local files or directories, which must
+    /// exist, or object-store URI prefixes (`s3://bucket/data`). A path
+    /// outside them, through `..` or a symlink included, fails with an
+    /// access-denied error. An empty list allows none. By default any file
+    /// the process can read may be.
+    pub fn with_file_roots<S: Into<String>>(mut self, roots: impl IntoIterator<Item = S>) -> Self {
+        self.file_roots = Some(roots.into_iter().map(Into::into).collect());
         self
     }
 }
@@ -175,8 +188,16 @@ impl Connection {
         // Queries may read files directly (`read_parquet('x.parquet')`,
         // `FROM 'x.csv'`): embedded mode runs in the caller's process with
         // the caller's file access, so there is no one else to gate.
+        let mut resolver: Arc<dyn arneb_catalog::FileResolver> =
+            Arc::new(FilesResolver::new(Arc::clone(&storage)));
+        if let Some(roots) = &options.file_roots {
+            resolver = Arc::new(
+                roots::RootedResolver::new(resolver, roots)
+                    .map_err(|e| Error::Invalid(format!("file roots: {e}")))?,
+            );
+        }
         let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
-            .with_file_resolver(Arc::new(FilesResolver::new(Arc::clone(&storage))), None)
+            .with_file_resolver(resolver, None)
             .with_read_only(options.read_only);
         catalogs.register_catalog(local::CATALOG, tables.catalog());
         let connectors = ConnectorRegistry::new();

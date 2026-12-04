@@ -48,7 +48,11 @@ modes.
 With no server at all, `arneb mcp` runs the embedded engine over the data
 files and directories you name. Each Parquet, CSV (with a header) or NDJSON
 (`.json`, `.ndjson`, `.jsonl`) file becomes a table named after it in
-`memory.default`; a directory opens every such file directly inside it.
+`memory.default`; a directory opens every such file directly inside it
+(none is fine). Two files with the same name before the extension, such as
+`orders.csv` and `orders.parquet`, would both be `orders`, so startup fails with
+`a file table named orders is already registered`; pass the one you want
+instead of the directory.
 
 ```bash
 claude mcp add arneb -- arneb mcp --read-only ./data
@@ -60,9 +64,13 @@ claude mcp add arneb -- arneb mcp --read-only ./data
 | `--read-only` | Refuse statements that write. The default; the flag only says so |
 | `--allow-write` | Let statements create, fill and drop in-memory tables |
 | `--memory-limit SIZE` | Cap the memory statements use (`4GB`, `512MiB`); joins, aggregations and sorts spill to stay under it |
+| `--allow-any-path` | Let queries read any file the process can, not only under the given paths |
 
-Queries can still read any file the process can with `read_parquet`,
-`read_csv`, `read_json` or `FROM 'path'`. Read-only covers `CREATE TABLE`,
+Queries can also read files with `read_parquet`, `read_csv`, `read_json`
+or `FROM 'path'`, but only under the paths you named (the current
+directory when you name none). A path outside them, through `..` or a
+symlink included, fails with `Access Denied: Cannot read ...: files may be
+read directly only under ...`. `--allow-any-path` lifts that. Read-only covers `CREATE TABLE`,
 CTAS, `INSERT`, `DELETE` and `DROP TABLE`, which fail with `Access Denied:
 ... (this engine is read-only)`. Tables live in memory and are gone when
 the client stops the process.
@@ -84,7 +92,8 @@ claude mcp add arneb -e ARNEB_TOKEN="$ARNEB_TOKEN" -- arneb mcp --url https://db
 The token comes from `ARNEB_TOKEN`, or from a file with `--token-file
 PATH` (so it stays out of the client's configuration). The tools are the
 server's and run as the token's user. A request the server refuses (a bad
-token, an unreachable host) comes back as a JSON-RPC error on that request.
+token, an unreachable host) comes back as a JSON-RPC error on that request,
+as does one with no answer within `--timeout SECONDS` (300 by default).
 
 ### Other clients
 

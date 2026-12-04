@@ -244,6 +244,7 @@ dependencies = [
  "arneb-sql-parser",
  "arrow",
  "arrow-csv",
+ "arrow-json",
  "async-trait",
  "bytes",
  "futures",

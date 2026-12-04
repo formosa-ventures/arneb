@@ -47,8 +47,8 @@ const CSV_DELIMITER_PROPERTY: &str = "files.csv.delimiter";
 const CSV_QUOTE_PROPERTY: &str = "files.csv.quote";
 const CSV_ESCAPE_PROPERTY: &str = "files.csv.escape";
 
-/// How much of the first CSV file schema inference reads at most.
-const CSV_SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
+/// How much of the first CSV or JSON file schema inference reads at most.
+const TEXT_SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A format files can be read in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,8 @@ pub enum FilesFormat {
     Parquet,
     /// Delimited text.
     Csv(CsvOptions),
+    /// Newline-delimited JSON: one object per line.
+    Json(JsonOptions),
 }
 
 impl FilesFormat {
@@ -64,6 +66,7 @@ impl FilesFormat {
         match self {
             Self::Parquet => "parquet",
             Self::Csv(_) => "csv",
+            Self::Json(_) => "json",
         }
     }
 
@@ -78,8 +81,9 @@ impl FilesFormat {
                 None => Ok(Self::Parquet),
             },
             "csv" => CsvOptions::from_request(request).map(Self::Csv),
+            "json" => JsonOptions::from_request(request).map(Self::Json),
             other => Err(CatalogError::Files(format!(
-                "reading {other} files is not supported yet; read_parquet and read_csv are (#368)"
+                "cannot read {other} files; read_parquet, read_csv and read_json can"
             ))),
         }
     }
@@ -119,6 +123,7 @@ impl FilesFormat {
                     sample_rows: 0,
                 }))
             }
+            "json" => Some(Self::Json(JsonOptions { sample_rows: 0 })),
             _ => None,
         }
     }
@@ -217,6 +222,52 @@ impl CsvOptions {
     }
 }
 
+/// How newline-delimited JSON files are read: `read_json(path,
+/// sample_size => 20480)`. Each line is one object; keys name the columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonOptions {
+    /// Objects of the first file the column types are inferred from
+    /// (`sample_size`; default 20480). Only used while planning.
+    pub sample_rows: usize,
+}
+
+impl Default for JsonOptions {
+    fn default() -> Self {
+        Self {
+            sample_rows: 20_480,
+        }
+    }
+}
+
+impl JsonOptions {
+    fn from_request(request: &FileScanRequest) -> Result<Self, CatalogError> {
+        let name = request_name(request);
+        let mut options = Self::default();
+        for (option, value) in &request.options {
+            match option.as_str() {
+                "sample_size" => {
+                    options.sample_rows = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            CatalogError::Files(format!(
+                                "{name}: option {option} must be a positive number of rows, \
+                                 got '{value}'"
+                            ))
+                        })?
+                }
+                _ => {
+                    return Err(CatalogError::Files(format!(
+                        "{name}: unknown option {option}; read_json takes sample_size"
+                    )))
+                }
+            }
+        }
+        Ok(options)
+    }
+}
+
 /// `value` as one ASCII byte; `\t` is a tab.
 fn single_byte(value: &str) -> Option<u8> {
     match value {
@@ -280,6 +331,7 @@ impl FileResolver for FilesResolver {
         let table = match &format {
             FilesFormat::Parquet => parquet_table(&self.storage, &request.path, files).await?,
             FilesFormat::Csv(options) => csv_table(&self.storage, options, files).await?,
+            FilesFormat::Json(options) => json_table(&self.storage, options, files).await?,
         };
         // The options are part of the name, so two reads of one path with
         // different options are two scans.
@@ -709,11 +761,13 @@ impl ConnectorFactory for FilesConnectorFactory {
                     splits_per_file,
                 }))
             }
-            FilesFormat::Csv(options) => Ok(Arc::new(CsvFilesDataSource {
-                schema: schema.to_vec(),
-                files,
-                options,
-            })),
+            format @ (FilesFormat::Csv(_) | FilesFormat::Json(_)) => {
+                Ok(Arc::new(TextFilesDataSource {
+                    schema: schema.to_vec(),
+                    files,
+                    format,
+                }))
+            }
         }
     }
 }
@@ -798,47 +852,12 @@ async fn csv_table(
     files: Vec<FoundFile>,
 ) -> Result<FilesTable, CatalogError> {
     let first = &files[0];
-    let (store, location) = open(storage, &first.uri).map_err(files_error)?;
-    let read =
-        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", first.uri));
-    let sample = if first.size <= CSV_SAMPLE_BYTES {
-        store
-            .get(&location)
-            .await
-            .map_err(read)?
-            .bytes()
-            .await
-            .map_err(read)?
-    } else {
-        // A cut-off last line would infer wrong types: end at the last
-        // complete one.
-        let head = store
-            .get_range(&location, 0..CSV_SAMPLE_BYTES)
-            .await
-            .map_err(read)?;
-        let end = head
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(head.len(), |i| i + 1);
-        head.slice(..end)
-    };
+    let sample = sample_lines(storage, first).await?;
     let (inferred, _) = options
         .format()
         .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
         .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", first.uri)))?;
-    // A column with no values in the sample reads as text.
-    let fields: Vec<arrow::datatypes::Field> = inferred
-        .fields()
-        .iter()
-        .map(|f| match f.data_type() {
-            arrow::datatypes::DataType::Null => f
-                .as_ref()
-                .clone()
-                .with_data_type(arrow::datatypes::DataType::Utf8),
-            _ => f.as_ref().clone(),
-        })
-        .collect();
-    let schema = crate::file::arrow_schema_to_column_info(&arrow::datatypes::Schema::new(fields))
+    let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
         .map_err(files_error)?;
     if schema.is_empty() {
         return Err(CatalogError::Files(format!(
@@ -882,6 +901,97 @@ async fn csv_table(
     })
 }
 
+/// The start of `file`, up to [`TEXT_SAMPLE_BYTES`], ending at the last
+/// complete line, for inferring a text format's columns.
+async fn sample_lines(
+    storage: &StorageRegistry,
+    file: &FoundFile,
+) -> Result<bytes::Bytes, CatalogError> {
+    let (store, location) = open(storage, &file.uri).map_err(files_error)?;
+    let read =
+        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.uri));
+    if file.size <= TEXT_SAMPLE_BYTES {
+        return store
+            .get(&location)
+            .await
+            .map_err(read)?
+            .bytes()
+            .await
+            .map_err(read);
+    }
+    // A cut-off last line would infer wrong types: end at the last
+    // complete one.
+    let head = store
+        .get_range(&location, 0..TEXT_SAMPLE_BYTES)
+        .await
+        .map_err(read)?;
+    let end = head
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(head.len(), |i| i + 1);
+    Ok(head.slice(..end))
+}
+
+/// A column with no values in the sample reads as text.
+fn null_columns_as_text(schema: &arrow::datatypes::Schema) -> arrow::datatypes::Schema {
+    arrow::datatypes::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| match f.data_type() {
+                arrow::datatypes::DataType::Null => f
+                    .as_ref()
+                    .clone()
+                    .with_data_type(arrow::datatypes::DataType::Utf8),
+                _ => f.as_ref().clone(),
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The table over newline-delimited JSON `files`: the keys and value types
+/// of up to `sample_rows` objects of the first file that has any (files
+/// with no objects, such as empty ones, are skipped). Every file is read
+/// by key, so key order may differ between files and a missing key is
+/// NULL; keys that sample lacks are not read.
+async fn json_table(
+    storage: &StorageRegistry,
+    options: &JsonOptions,
+    files: Vec<FoundFile>,
+) -> Result<FilesTable, CatalogError> {
+    let mut schema = Vec::new();
+    for file in &files {
+        let sample = sample_lines(storage, file).await?;
+        let (inferred, _) = arrow_json::reader::infer_json_schema(
+            std::io::Cursor::new(sample),
+            Some(options.sample_rows),
+        )
+        .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
+        schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
+            .map_err(|e| CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri)))?;
+        if !schema.is_empty() {
+            break;
+        }
+    }
+    if schema.is_empty() {
+        let which = match files.len() {
+            1 => format!("'{}' has", files[0].uri),
+            n => format!("none of the {n} files has"),
+        };
+        return Err(CatalogError::Files(format!(
+            "{which} keys in its first {} objects",
+            options.sample_rows
+        )));
+    }
+    Ok(FilesTable {
+        schema,
+        format: FilesFormat::Json(options.clone()),
+        row_count: None,
+        size_bytes: files.iter().map(|f| f.size).sum(),
+        paths: files.into_iter().map(|f| f.uri).collect(),
+    })
+}
+
 /// The longest header line [`csv_header`] reads.
 const CSV_HEADER_MAX_BYTES: u64 = 1024 * 1024;
 
@@ -919,23 +1029,25 @@ async fn csv_header(
     }
 }
 
-/// Reads CSV files with one schema, one file per partition.
-struct CsvFilesDataSource {
+/// Reads CSV or newline-delimited JSON files with one schema, one file per
+/// partition, each streamed through its format's decoder.
+struct TextFilesDataSource {
     schema: Vec<ColumnInfo>,
     files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
-    options: CsvOptions,
+    format: FilesFormat,
 }
 
-impl fmt::Debug for CsvFilesDataSource {
+impl fmt::Debug for TextFilesDataSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CsvFilesDataSource")
+        f.debug_struct("TextFilesDataSource")
+            .field("format", &self.format.name())
             .field("files", &self.files.len())
             .finish()
     }
 }
 
 #[async_trait]
-impl DataSource for CsvFilesDataSource {
+impl DataSource for TextFilesDataSource {
     fn schema(&self) -> Vec<ColumnInfo> {
         self.schema.clone()
     }
@@ -961,92 +1073,177 @@ impl DataSource for CsvFilesDataSource {
                 return Ok(stream_from_batches(output_schema, vec![]));
             }
             return Err(ExecutionError::InvalidOperation(format!(
-                "CsvFilesDataSource: partition {partition} out of range"
+                "TextFilesDataSource: partition {partition} out of range"
             )));
         };
-        let mut builder = arrow_csv::ReaderBuilder::new(full_schema)
-            .with_header(self.options.header)
-            .with_delimiter(self.options.delimiter)
-            .with_quote(self.options.quote)
-            // Planning checked that every header matches; this catches a
-            // file rewritten since.
-            .with_header_validation(self.options.header)
-            .with_batch_size(
-                ctx.batch_size
-                    .unwrap_or_else(crate::file::scan_default_batch_size),
-            );
-        if let Some(escape) = self.options.escape {
-            builder = builder.with_escape(escape);
-        }
-        if let Some(projection) = &ctx.projection {
-            builder = builder.with_projection(projection.clone());
-        }
+        let batch_size = ctx
+            .batch_size
+            .unwrap_or_else(crate::file::scan_default_batch_size);
+        let decoder_error =
+            |e: arrow::error::ArrowError| ExecutionError::InvalidOperation(e.to_string());
+        let (label, decoder) = match &self.format {
+            FilesFormat::Csv(options) => {
+                let mut builder = arrow_csv::ReaderBuilder::new(full_schema)
+                    .with_header(options.header)
+                    .with_delimiter(options.delimiter)
+                    .with_quote(options.quote)
+                    // Planning checked that every header matches; this
+                    // catches a file rewritten since.
+                    .with_header_validation(options.header)
+                    .with_batch_size(batch_size);
+                if let Some(escape) = options.escape {
+                    builder = builder.with_escape(escape);
+                }
+                if let Some(projection) = &ctx.projection {
+                    builder = builder.with_projection(projection.clone());
+                }
+                ("CSV", TextDecoder::Csv(Box::new(builder.build_decoder())))
+            }
+            FilesFormat::Json(_) => {
+                // Objects are read by key: decoding into the projected
+                // schema reads only those keys, and others are skipped.
+                // A key inferred as text because its values mix numbers,
+                // booleans and strings reads them all as text (`1` as '1').
+                let decoder = arrow_json::ReaderBuilder::new(output_schema.clone())
+                    .with_batch_size(batch_size)
+                    .with_strict_mode(false)
+                    .with_coerce_primitive(true)
+                    .build_decoder()
+                    .map_err(decoder_error)?;
+                ("JSON", TextDecoder::Json(Box::new(decoder)))
+            }
+            FilesFormat::Parquet => {
+                return Err(ExecutionError::InvalidOperation(
+                    "TextFilesDataSource cannot read Parquet".to_string(),
+                ))
+            }
+        };
         let path_name = path.to_string();
         let bytes = store
             .get(path)
             .await
             .map_err(|e| {
-                ExecutionError::InvalidOperation(format!("failed to read CSV '{path_name}': {e}"))
+                ExecutionError::InvalidOperation(format!(
+                    "failed to read {label} '{path_name}': {e}"
+                ))
             })?
             .into_stream();
-        let state = CsvDecodeState {
+        let state = TextDecodeState {
             bytes,
             buffered: bytes::Bytes::new(),
             eof: false,
-            decoder: builder.build_decoder(),
+            decoder,
         };
         let batches = futures::stream::try_unfold(state, decode_next_batch).map_err(
             move |e| -> arneb_common::error::ArnebError {
-                ExecutionError::InvalidOperation(format!("cannot read CSV '{path_name}': {e}"))
-                    .into()
+                let message = format!("cannot read {label} '{path_name}': {}", e.message());
+                match e {
+                    TextReadError::Fetch(_) => ExecutionError::InvalidOperation(message),
+                    // Bad content is the data's fault, not the server's.
+                    TextReadError::Decode(_) => ExecutionError::Data {
+                        kind: arneb_common::error::DataErrorKind::InvalidTextRepresentation,
+                        message,
+                    },
+                }
+                .into()
             },
         );
-        Ok(Box::pin(CsvBatchStream {
+        Ok(Box::pin(TextBatchStream {
             schema: output_schema,
             inner: batches.boxed(),
         }))
     }
 }
 
-/// A CSV file being decoded as its bytes arrive.
-struct CsvDecodeState {
+/// A streaming decoder for one text format.
+enum TextDecoder {
+    Csv(Box<arrow_csv::reader::Decoder>),
+    Json(Box<arrow_json::reader::Decoder>),
+}
+
+impl TextDecoder {
+    fn decode(&mut self, buf: &[u8]) -> Result<usize, arrow::error::ArrowError> {
+        match self {
+            Self::Csv(d) => d.decode(buf),
+            Self::Json(d) => d.decode(buf),
+        }
+    }
+
+    /// Whether a full batch is buffered and must be flushed before more
+    /// bytes are decoded. Both decoders stop consuming once full.
+    fn is_full(&self, decoded: usize, offered: usize) -> bool {
+        match self {
+            Self::Csv(d) => d.capacity() == 0,
+            Self::Json(_) => decoded < offered,
+        }
+    }
+
+    fn flush(&mut self) -> Result<Option<arrow::array::RecordBatch>, arrow::error::ArrowError> {
+        match self {
+            Self::Csv(d) => d.flush(),
+            Self::Json(d) => d.flush(),
+        }
+    }
+}
+
+/// Why reading a text file stopped.
+enum TextReadError {
+    /// Its bytes could not be fetched.
+    Fetch(String),
+    /// Its bytes do not decode as the format and columns planned.
+    Decode(String),
+}
+
+impl TextReadError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Fetch(m) | Self::Decode(m) => m,
+        }
+    }
+}
+
+/// A text file being decoded as its bytes arrive.
+struct TextDecodeState {
     bytes: futures::stream::BoxStream<'static, object_store::Result<bytes::Bytes>>,
     /// Bytes fetched but not yet consumed by the decoder.
     buffered: bytes::Bytes,
     eof: bool,
-    decoder: arrow_csv::reader::Decoder,
+    decoder: TextDecoder,
 }
 
 /// The next batch of the file, fetching only as many bytes as it needs:
 /// memory stays at one fetched chunk plus one batch, whatever the file size.
 async fn decode_next_batch(
-    mut state: CsvDecodeState,
-) -> Result<Option<(arrow::array::RecordBatch, CsvDecodeState)>, String> {
+    mut state: TextDecodeState,
+) -> Result<Option<(arrow::array::RecordBatch, TextDecodeState)>, TextReadError> {
     loop {
         while state.buffered.is_empty() && !state.eof {
             match state.bytes.next().await {
-                Some(chunk) => state.buffered = chunk.map_err(|e| e.to_string())?,
+                Some(chunk) => {
+                    state.buffered = chunk.map_err(|e| TextReadError::Fetch(e.to_string()))?
+                }
                 None => state.eof = true,
             }
         }
+        let offered = state.buffered.len();
         let decoded = state
             .decoder
             .decode(&state.buffered)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TextReadError::Decode(e.to_string()))?;
         state.buffered = state.buffered.slice(decoded..);
-        if state.decoder.capacity() == 0 || (state.eof && decoded == 0) {
+        if state.decoder.is_full(decoded, offered) || (state.eof && decoded == 0) {
             break;
         }
     }
     Ok(state
         .decoder
         .flush()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| TextReadError::Decode(e.to_string()))?
         .map(|batch| (batch, state)))
 }
 
-/// Decodes a CSV file's batches one at a time as they are polled.
-struct CsvBatchStream {
+/// Decodes a text file's batches one at a time as they are polled.
+struct TextBatchStream {
     schema: arrow::datatypes::SchemaRef,
     inner: futures::stream::BoxStream<
         'static,
@@ -1054,7 +1251,7 @@ struct CsvBatchStream {
     >,
 }
 
-impl futures::Stream for CsvBatchStream {
+impl futures::Stream for TextBatchStream {
     type Item = Result<arrow::array::RecordBatch, arneb_common::error::ArnebError>;
 
     fn poll_next(
@@ -1065,7 +1262,7 @@ impl futures::Stream for CsvBatchStream {
     }
 }
 
-impl arneb_common::stream::RecordBatchStream for CsvBatchStream {
+impl arneb_common::stream::RecordBatchStream for TextBatchStream {
     fn schema(&self) -> arrow::datatypes::SchemaRef {
         self.schema.clone()
     }
@@ -1145,8 +1342,46 @@ mod tests {
             requested_format(&request("x.csv", None)).unwrap(),
             FilesFormat::Csv(CsvOptions::default())
         );
-        let json = requested_format(&request("x.ndjson", None)).unwrap_err();
-        assert!(json.to_string().contains("not supported yet"), "{json}");
+        for path in ["x.json", "x.jsonl", "x.NDJSON"] {
+            assert_eq!(
+                requested_format(&request(path, None)).unwrap(),
+                FilesFormat::Json(JsonOptions::default()),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_options_are_checked_and_carried_to_every_node() {
+        let request = |options: &[(&str, &str)]| FileScanRequest {
+            path: "x/*.ndjson".to_string(),
+            format: Some("json".to_string()),
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        assert_eq!(
+            requested_format(&request(&[("sample_size", "10")])).unwrap(),
+            FilesFormat::Json(JsonOptions { sample_rows: 10 })
+        );
+        let zero = requested_format(&request(&[("sample_size", "0")])).unwrap_err();
+        assert!(zero.to_string().contains("positive"), "{zero}");
+        let unknown = requested_format(&request(&[("header", "true")])).unwrap_err();
+        assert!(
+            unknown.to_string().contains("read_json takes sample_size"),
+            "{unknown}"
+        );
+
+        // Only the format travels: sample_size is a planning setting.
+        let properties: HashMap<String, String> = FilesFormat::Json(JsonOptions::default())
+            .properties()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            FilesFormat::from_properties(&properties),
+            Some(FilesFormat::Json(JsonOptions { sample_rows: 0 }))
+        );
     }
 
     #[test]

@@ -377,6 +377,9 @@ pub struct CatalogManager {
     /// Resolves files a query reads directly (`read_parquet`, `FROM
     /// 'path'`) and says who may. `None`: reading files is turned off.
     files: Option<Arc<FileAccess>>,
+    /// Set by [`CatalogManager::with_read_only`]: every write is refused,
+    /// whatever the access rules allow. Views keep it.
+    read_only: bool,
 }
 
 /// The resolver behind direct file reads and the users allowed to use it.
@@ -487,7 +490,21 @@ impl CatalogManager {
             session_user: None,
             session_privileges: None,
             files: None,
+            read_only: false,
         }
+    }
+
+    /// Refuses every write (`CREATE`, `DROP`, `INSERT`, `DELETE`) with
+    /// [`CatalogError::AccessDenied`], whatever the access rules allow, on
+    /// this manager and every view made from it.
+    pub fn with_read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
+        self
+    }
+
+    /// Whether [`Self::with_read_only`] is set.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Lets queries read files directly through `resolver`. Views made from
@@ -608,6 +625,7 @@ impl CatalogManager {
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 
@@ -628,6 +646,7 @@ impl CatalogManager {
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 
@@ -656,15 +675,20 @@ impl CatalogManager {
         privilege: TablePrivilege,
         action: &str,
     ) -> Result<(), CatalogError> {
-        let Some(a) = &self.access else {
-            return Ok(());
-        };
         let catalog = reference
             .catalog
             .as_deref()
             .unwrap_or(&self.default_catalog);
         let schema = reference.schema.as_deref().unwrap_or(&self.default_schema);
         let table = &reference.table;
+        if self.read_only && privilege != TablePrivilege::Select {
+            return Err(CatalogError::AccessDenied(format!(
+                "Cannot {action} {catalog}.{schema}.{table} (this engine is read-only)"
+            )));
+        }
+        let Some(a) = &self.access else {
+            return Ok(());
+        };
         if a.rules
             .has_table_privilege(&a.user, catalog, schema, table, privilege)
         {
@@ -899,6 +923,7 @@ impl CatalogManager {
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 
@@ -928,6 +953,7 @@ impl CatalogManager {
             session_user: Some(user.into()),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 

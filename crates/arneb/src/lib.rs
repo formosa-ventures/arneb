@@ -122,7 +122,8 @@ impl OpenOptions {
     }
 
     /// Refuses every statement that writes (`CREATE TABLE`, CTAS,
-    /// `INSERT`, `DELETE`, `DROP TABLE`) with an access-denied error.
+    /// `INSERT`, `DELETE`, `DROP TABLE`, `COPY ... TO`) with an
+    /// access-denied error.
     /// [`Connection::register_parquet`] and the other `register_` methods
     /// still add tables. Off by default.
     pub fn with_read_only(mut self, on: bool) -> Self {
@@ -131,11 +132,11 @@ impl OpenOptions {
     }
 
     /// Lets queries read files directly (`read_parquet('...')`, `FROM
-    /// 'path'`) only under `roots`: local files or directories, which must
+    /// 'path'`) and write them (`COPY ... TO`) only under `roots`: local files or directories, which must
     /// exist, or object-store URI prefixes (`s3://bucket/data`). A path
     /// outside them, through `..` or a symlink included, fails with an
     /// access-denied error. An empty list allows none. By default any file
-    /// the process can read may be.
+    /// the process can read or write may be.
     pub fn with_file_roots<S: Into<String>>(mut self, roots: impl IntoIterator<Item = S>) -> Self {
         self.file_roots = Some(roots.into_iter().map(Into::into).collect());
         self
@@ -186,8 +187,9 @@ impl Connection {
             Arc::clone(&storage),
         ))));
         // Queries may read files directly (`read_parquet('x.parquet')`,
-        // `FROM 'x.csv'`): embedded mode runs in the caller's process with
-        // the caller's file access, so there is no one else to gate.
+        // `FROM 'x.csv'`) and write them (`COPY ... TO`): embedded mode runs
+        // in the caller's process with the caller's file access, so there
+        // is no one else to gate. Read-only refuses the writes.
         let mut resolver: Arc<dyn arneb_catalog::FileResolver> =
             Arc::new(FilesResolver::new(Arc::clone(&storage)));
         if let Some(roots) = &options.file_roots {
@@ -198,6 +200,7 @@ impl Connection {
         }
         let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
             .with_file_resolver(resolver, None)
+            .with_file_writes(true)
             .with_read_only(options.read_only);
         catalogs.register_catalog(local::CATALOG, tables.catalog());
         let connectors = ConnectorRegistry::new();

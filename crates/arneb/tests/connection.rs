@@ -438,3 +438,65 @@ async fn a_read_only_connection_refuses_writes_but_registers_tables() {
         assert!(err.contains("read-only"), "{sql}: {err}");
     }
 }
+
+#[tokio::test]
+async fn copy_writes_a_file_that_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("n", vec![numbers("x", vec![1, 2, 3])])
+        .await
+        .unwrap();
+    for format in ["parquet", "csv", "ndjson"] {
+        let path = dir.path().join(format!("out.{format}"));
+        let p = path.display();
+        conn.sql(&format!("COPY (SELECT x FROM n WHERE x > 1) TO '{p}'"))
+            .await
+            .unwrap();
+        let back = conn
+            .sql(&format!("SELECT sum(x) FROM '{p}'"))
+            .await
+            .unwrap();
+        let sum = back.batches()[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(sum, 5, "{format}");
+    }
+}
+
+#[tokio::test]
+async fn copy_is_refused_when_read_only_or_outside_the_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let inside = dir.path().join("in");
+    std::fs::create_dir(&inside).unwrap();
+
+    let conn = Connection::open_in_memory_with(arneb::OpenOptions::default().with_read_only(true))
+        .unwrap();
+    let path = inside.join("x.csv");
+    let err = conn
+        .sql(&format!("COPY (SELECT 1 AS a) TO '{}'", path.display()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("read-only"), "{err}");
+    assert!(!path.exists());
+
+    let conn = Connection::open_in_memory_with(
+        arneb::OpenOptions::default().with_file_roots([inside.display().to_string()]),
+    )
+    .unwrap();
+    conn.sql(&format!("COPY (SELECT 1 AS a) TO '{}'", path.display()))
+        .await
+        .unwrap();
+    assert!(path.exists());
+    let outside = dir.path().join("x.csv");
+    let err = conn
+        .sql(&format!("COPY (SELECT 1 AS a) TO '{}'", outside.display()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("may be written directly only under"), "{err}");
+    assert!(!outside.exists());
+}

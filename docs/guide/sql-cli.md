@@ -98,7 +98,9 @@ A meta command starts a line, where a statement would start.
 
 - Tables live in memory for the session. `CREATE TABLE`, CTAS, `INSERT`,
   `DELETE` and `DROP TABLE` work on in-memory tables, which are gone when
-  `arneb sql` exits. Opened files are read-only.
+  `arneb sql` exits. Opened files are read-only; write a result to a file
+  with `COPY (SELECT ...) TO 'out.parquet'` ([Writing
+  files](/sql/files#writing-files)).
 - A result is held in memory before it is written. `--memory-limit SIZE`
   (`4GB`, `512MiB`, or bytes) caps what statements use, so joins,
   aggregations and sorts spill to disk; the final result still has to fit.

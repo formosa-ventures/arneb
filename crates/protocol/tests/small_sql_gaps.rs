@@ -264,6 +264,33 @@ async fn values_columns_are_named_like_trino_and_share_a_type() {
     assert_eq!(types[0], ArrowDataType::Decimal128(20, 1));
 }
 
+/// #426: a NULL in one column must not leave another column at the first
+/// row's type (a DECIMAL rounded to its scale).
+#[tokio::test]
+async fn a_null_in_one_values_column_leaves_the_others_typed_from_every_row() {
+    let (got, types) = rows(
+        "SELECT * FROM (VALUES (1, 'a', 1.5), (2, NULL, -2.25), (3, 'c', NULL)) \
+         AS t(i, s, x) ORDER BY i",
+    )
+    .await;
+    assert_eq!(
+        got,
+        vec![
+            row(&["1", "a", "1.50"]),
+            row(&["2", "NULL", "-2.25"]),
+            row(&["3", "c", "NULL"])
+        ]
+    );
+    assert_eq!(types[2], ArrowDataType::Decimal128(3, 2));
+    // The NULL first, and a UNION ALL written out.
+    let (got, _) = rows("SELECT * FROM (VALUES (NULL, 1.5), ('b', -2.25)) AS t(s, x)").await;
+    assert_eq!(got, vec![row(&["NULL", "1.50"]), row(&["b", "-2.25"])]);
+    let (got, _) =
+        rows("SELECT x FROM (SELECT NULL AS s, 1.5 AS x UNION ALL SELECT 'b', -2.25) t ORDER BY x")
+            .await;
+    assert_eq!(got, vec![row(&["-2.25"]), row(&["1.50"])]);
+}
+
 #[tokio::test]
 async fn values_joins_a_table_and_runs_as_a_whole_query() {
     let (got, _) = rows(

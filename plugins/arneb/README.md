@@ -3,7 +3,8 @@
 Gives Claude Code SQL over Parquet, CSV and newline-delimited JSON files.
 
 - **MCP server:** `arneb mcp --read-only`, an embedded engine in a local
-  process. Queries read files directly by path, and nothing is written.
+  process. Queries read files directly by path, only under the directory
+  Claude Code runs in, and nothing is written.
 - **Skill `query-data`:** how to read files, run and page through queries,
   and keep results small.
 
@@ -21,6 +22,16 @@ Then add this repository as a marketplace and install the plugin:
 ```bash
 claude plugin marketplace add formosa-ventures/arneb
 claude plugin install arneb@arneb
+```
+
+## Files outside the project
+
+The server may read only files under the project directory. To let it read
+anywhere the process can, S3/GCS/Azure included, register it yourself with
+`--allow-any-path` instead of installing the plugin:
+
+```bash
+claude mcp add arneb -- arneb mcp --read-only --allow-any-path
 ```
 
 ## A server instead of local files

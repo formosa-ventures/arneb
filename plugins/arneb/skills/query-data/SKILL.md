@@ -1,6 +1,6 @@
 ---
 name: query-data
-description: Query Parquet, CSV and newline-delimited JSON files with SQL through the arneb MCP tools. Use when asked to explore, summarize, join or check data in such files, local or in S3/GCS/Azure.
+description: Query Parquet, CSV and newline-delimited JSON files with SQL through the arneb MCP tools. Use when asked to explore, summarize, join or check data in such files in the project.
 ---
 
 # Querying data files with Arneb
@@ -8,18 +8,22 @@ description: Query Parquet, CSV and newline-delimited JSON files with SQL throug
 The `arneb` MCP server runs an embedded SQL engine (`arneb mcp --read-only`)
 in this session. It has no tables of its own: queries read files directly by
 path. It is read-only, so `CREATE TABLE`, `INSERT`, `DELETE` and `DROP` fail.
+It reads only files under the directory it was started in (the project);
+anything else, S3/GCS/Azure included, fails with `Access Denied: Cannot read
+...: files may be read directly only under ...`. Tell the user which file
+was refused instead of looking for a way around it.
 
 ## Reading files
 
-Name the file, or a glob, in `FROM`. Prefer absolute paths: relative ones are
-taken from the server's working directory.
+Name the file, or a glob, in `FROM`. Relative paths are taken from the
+project directory; absolute ones must be inside it.
 
 ```sql
-SELECT * FROM '/data/trips.parquet' LIMIT 5;
-SELECT count(*) FROM '/data/events/2026-*.parquet';
-SELECT * FROM read_csv('/data/export.txt', header => false, delim => '|');
-SELECT level, count(*) FROM read_json('/logs/*.ndjson') GROUP BY level;
-SELECT * FROM read_parquet('/data/events/*.parquet', union_by_name => true);
+SELECT * FROM 'data/trips.parquet' LIMIT 5;
+SELECT count(*) FROM 'data/events/2026-*.parquet';
+SELECT * FROM read_csv('data/export.txt', header => false, delim => '|');
+SELECT level, count(*) FROM read_json('logs/*.ndjson') GROUP BY level;
+SELECT * FROM read_parquet('data/events/*.parquet', union_by_name => true);
 ```
 
 - The extension picks the format: `.parquet`, `.csv` / `.tsv`, `.json` /

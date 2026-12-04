@@ -83,6 +83,15 @@ pub fn arneb_error_to_pg_error_with_source(
         ArnebError::Catalog(e @ arneb_common::error::CatalogError::TableAlreadyExists(_)) => {
             ("42P07".to_string(), e.to_string())
         }
+        // A file COPY cannot write as asked (format, options, path, or
+        // writes turned off): invalid_parameter_value.
+        ArnebError::Catalog(e @ arneb_common::error::CatalogError::Files(_)) => {
+            ("22023".to_string(), e.to_string())
+        }
+        // Writing the file failed: io_error, as for an unreachable source.
+        ArnebError::Catalog(e @ arneb_common::error::CatalogError::FileWrite(_)) => {
+            ("58030".to_string(), e.to_string())
+        }
         ArnebError::Catalog(e) => ("3D000".to_string(), e.to_string()),
         ArnebError::Config(e) => ("F0000".to_string(), e.to_string()),
         _ => ("XX000".to_string(), err.to_string()),

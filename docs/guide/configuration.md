@@ -402,11 +402,18 @@ from them.
 ```toml
 [files]
 enabled = true          # ARNEB_FILES_ENABLED; coordinator and standalone only
+writes  = false         # ARNEB_FILES_WRITES: also allow COPY ... TO
 users   = ["etl", "ana"] # ARNEB_FILES_USERS (comma-separated)
 ```
 
 `users` lists who may read files. Without it, every user may when no access
 rules are configured, and nobody may when they are.
+
+`writes = true` lets the same users write files with
+[`COPY ... TO`](/sql/files#writing-files). It needs `enabled` and `users`:
+the server refuses to start with `writes = true` and no `users` list. A user who
+may write files can overwrite any file the server process can write, so it
+is off unless you turn it on.
 
 ## Object Store Configuration
 

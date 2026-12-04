@@ -36,6 +36,77 @@ Under `[auth] type = "none"` there is nothing to prove: the caller is the
 `X-Arneb-User` header or `anonymous`, and `/mcp` accepts only loopback
 `Host` values by default (see [Host allow-list](#host-allow-list)).
 
+## Over stdio: `arneb mcp`
+
+Clients that start their tools as processes can run `arneb mcp` instead of
+connecting to a Web port. It speaks MCP on its stdin and stdout and serves
+the same tools as `/mcp`, with the same names and schemas, in one of two
+modes.
+
+### Local: an engine over your files
+
+With no server at all, `arneb mcp` runs the embedded engine over the data
+files and directories you name. Each Parquet, CSV (with a header) or NDJSON
+(`.json`, `.ndjson`, `.jsonl`) file becomes a table named after it in
+`memory.default`; a directory opens every such file directly inside it.
+
+```bash
+claude mcp add arneb -- arneb mcp --read-only ./data
+```
+
+| Option | Meaning |
+|---|---|
+| `PATH...` | Data files, or directories of them, to open as tables |
+| `--read-only` | Refuse statements that write. The default; the flag only says so |
+| `--allow-write` | Let statements create, fill and drop in-memory tables |
+| `--memory-limit SIZE` | Cap the memory statements use (`4GB`, `512MiB`); joins, aggregations and sorts spill to stay under it |
+
+Queries can still read any file the process can with `read_parquet`,
+`read_csv`, `read_json` or `FROM 'path'`. Read-only covers `CREATE TABLE`,
+CTAS, `INSERT`, `DELETE` and `DROP TABLE`, which fail with `Access Denied:
+... (this engine is read-only)`. Tables live in memory and are gone when
+the client stops the process.
+
+The tools run as `$USER`. With no cluster around it, the worker and
+admission tools report an empty cluster and the configuration tools have
+nothing to change.
+
+### Proxy: a server's tools over stdio
+
+`--url` relays every message to a server's `/mcp` with a bearer token, for
+clients that only start processes:
+
+```bash
+export ARNEB_TOKEN=arneb_...
+claude mcp add arneb -e ARNEB_TOKEN="$ARNEB_TOKEN" -- arneb mcp --url https://db.internal/mcp
+```
+
+The token comes from `ARNEB_TOKEN`, or from a file with `--token-file
+PATH` (so it stays out of the client's configuration). The tools are the
+server's and run as the token's user. A request the server refuses (a bad
+token, an unreachable host) comes back as a JSON-RPC error on that request.
+
+### Other clients
+
+Every client that starts stdio servers takes the same command and
+arguments. Claude Desktop (`claude_desktop_config.json`) and Cursor
+(`.cursor/mcp.json`) use:
+
+```json
+{
+  "mcpServers": {
+    "arneb": {
+      "command": "arneb",
+      "args": ["mcp", "--read-only", "/path/to/data"]
+    }
+  }
+}
+```
+
+For proxy mode, set `"args": ["mcp", "--url", "https://db.internal/mcp"]`
+and `"env": {"ARNEB_TOKEN": "arneb_..."}`. The MCP Inspector runs it
+directly: `npx @modelcontextprotocol/inspector arneb mcp ./data`.
+
 ## OAuth
 
 Clients that insist on an OAuth flow cannot send an API token. With an

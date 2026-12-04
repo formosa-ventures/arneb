@@ -145,6 +145,7 @@ impl TrinoError {
                 CatalogError::TableAlreadyExists(_) => (50, "TABLE_ALREADY_EXISTS", USER_ERROR),
                 CatalogError::AccessDenied(_) => (4, "PERMISSION_DENIED", USER_ERROR),
                 CatalogError::Unavailable(_) => SOURCE_UNAVAILABLE,
+                CatalogError::FileWrite(_) => (65536, "GENERIC_INTERNAL_ERROR", INTERNAL_ERROR),
                 #[allow(unreachable_patterns)]
                 _ => (0, "GENERIC_USER_ERROR", USER_ERROR),
             },

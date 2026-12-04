@@ -91,6 +91,7 @@ mod drain;
 pub mod dynamic_filter;
 mod fragment_pruning;
 mod liveness;
+mod mcp_cli;
 pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
@@ -234,6 +235,10 @@ enum Command {
     /// statements from -c, -f or stdin. Data files given as arguments are
     /// opened as tables.
     Sql(sql::SqlArgs),
+    /// Serve MCP over stdio, for agents that start their tools as
+    /// processes: an embedded engine over the data files given (read-only
+    /// unless --allow-write), or a relay to a server's /mcp with --url.
+    Mcp(mcp_cli::McpArgs),
     /// Configuration commands.
     Config {
         #[command(subcommand)]
@@ -281,6 +286,7 @@ enum Invocation {
     },
     HashPassword(u32),
     Sql(sql::SqlArgs),
+    Mcp(mcp_cli::McpArgs),
     ConfigCheck {
         config: Option<std::path::PathBuf>,
         role: ServerRole,
@@ -322,6 +328,7 @@ impl Cli {
             },
             Some(Command::HashPassword { iterations }) => Invocation::HashPassword(iterations),
             Some(Command::Sql(args)) => Invocation::Sql(args),
+            Some(Command::Mcp(args)) => Invocation::Mcp(args),
             Some(Command::Completions { shell }) => Invocation::Completions(shell),
         }
     }
@@ -545,6 +552,7 @@ fn main() -> Result<()> {
         } => (role, server, legacy),
         Invocation::HashPassword(iterations) => return hash_password(iterations),
         Invocation::Sql(args) => std::process::exit(sql::run(args)),
+        Invocation::Mcp(args) => std::process::exit(mcp_cli::run(args)),
         Invocation::ConfigCheck { config, role } => return config_check(config.as_deref(), role),
         Invocation::Completions(shell) => {
             clap_complete::generate(
@@ -776,16 +784,19 @@ async fn run(
     let files_enabled = config.files.enabled && !matches!(role, ServerRole::Worker);
     let mut catalog_manager = CatalogManager::new(default_catalog, default_schema);
     if files_enabled {
-        catalog_manager = catalog_manager.with_file_resolver(
-            Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
-                &files_storage,
-            ))),
-            config.files.users.clone(),
-        );
+        catalog_manager = catalog_manager
+            .with_file_resolver(
+                Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
+                    &files_storage,
+                ))),
+                config.files.users.clone(),
+            )
+            .with_file_writes(config.files.writes);
     }
     tracing::info!(
         target: "arneb::config",
         files_enabled,
+        files_writes = files_enabled && config.files.writes,
         files_users = ?config.files.users,
         "reading files directly in SQL ([files] enabled / ARNEB_FILES_ENABLED; \
          coordinator and standalone only)"

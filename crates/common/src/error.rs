@@ -449,9 +449,15 @@ pub enum CatalogError {
     Unavailable(String),
 
     /// Files a query reads directly could not be resolved (see
-    /// [`PlanError::Files`]).
+    /// [`PlanError::Files`]), or a `COPY ... TO` asked for a file that
+    /// cannot be written as asked (its format, options or path).
     #[error("{0}")]
     Files(String),
+
+    /// Writing a `COPY ... TO` file failed part-way (disk full, the
+    /// directory missing, the object store refusing the upload).
+    #[error("{0}")]
+    FileWrite(String),
 }
 
 /// Errors from configuration loading.

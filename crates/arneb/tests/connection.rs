@@ -458,3 +458,24 @@ async fn a_file_table_refuses_writes_by_name_and_is_not_hidden() {
     conn.sql("INSERT INTO m VALUES (9)").await.unwrap();
     conn.sql("DROP TABLE m").await.unwrap();
 }
+
+#[tokio::test]
+async fn a_read_only_connection_refuses_writes_but_registers_tables() {
+    let conn = Connection::open_in_memory_with(arneb::OpenOptions::default().with_read_only(true))
+        .unwrap();
+    conn.register_batches("n", vec![numbers("x", vec![1, 2])])
+        .await
+        .unwrap();
+    let result = conn.sql("SELECT sum(x) FROM n").await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    for sql in [
+        "CREATE TABLE t (x BIGINT)",
+        "CREATE TABLE t AS SELECT 1 AS x",
+        "INSERT INTO n VALUES (3)",
+        "DELETE FROM n",
+        "DROP TABLE n",
+    ] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(err.contains("read-only"), "{sql}: {err}");
+    }
+}

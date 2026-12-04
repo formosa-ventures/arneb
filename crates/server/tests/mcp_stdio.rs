@@ -1,0 +1,294 @@
+//! `arneb mcp` end to end: JSON-RPC over the process's stdin and stdout,
+//! in local mode (an embedded engine over files) and proxy mode (relayed
+//! to an HTTP `/mcp`).
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{json, Value};
+
+/// A running `arneb mcp`, spoken to one message at a time.
+struct Mcp {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn start(args: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
+            .arg("mcp")
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start arneb mcp");
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut mcp = Mcp {
+            child,
+            input,
+            output,
+            next_id: 1,
+        };
+        let init = mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }),
+        );
+        assert_eq!(init["result"]["serverInfo"]["name"], "arneb", "{init}");
+        mcp.notify("notifications/initialized");
+        mcp
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.input, "{message}").unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn notify(&mut self, method: &str) {
+        self.send(&json!({"jsonrpc": "2.0", "method": method}));
+    }
+
+    /// Sends a request and returns its reply (skipping anything else).
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let mut line = String::new();
+            let read = self.output.read_line(&mut line).unwrap();
+            assert!(
+                read > 0,
+                "arneb mcp closed stdout before replying to {method}"
+            );
+            let message: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("stdout is not JSON-RPC ({e}): {line}"));
+            if message["id"] == json!(id) {
+                return message;
+            }
+        }
+    }
+
+    /// A tool's `structuredContent`, and whether it is an error.
+    fn call(&mut self, tool: &str, arguments: Value) -> (Value, bool) {
+        let reply = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+        let result = &reply["result"];
+        assert!(result.is_object(), "{reply}");
+        (
+            result["structuredContent"].clone(),
+            result["isError"].as_bool().unwrap_or(false),
+        )
+    }
+
+    fn run(&mut self, sql: &str) -> Value {
+        let (status, is_error) = self.call(
+            "submit_query",
+            json!({"sql": sql, "wait_ms": 10000, "format": "csv"}),
+        );
+        assert!(!is_error, "{status}");
+        status
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn orders(dir: &Path) {
+    std::fs::write(
+        dir.join("orders.csv"),
+        "id,customer,amount\n1,ann,10.5\n2,bob,20\n3,ann,4.5\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.txt"), "not data").unwrap();
+}
+
+#[test]
+fn local_mode_serves_the_server_tools_over_the_given_files() {
+    let dir = tempfile::tempdir().unwrap();
+    orders(dir.path());
+    let mut mcp = Mcp::start(&["--read-only", dir.path().to_str().unwrap()], &[]);
+
+    let tools = mcp.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    // The same tool set as a server's /mcp (see the contract test there).
+    assert_eq!(names.len(), 45, "{names:?}");
+    for name in [
+        "submit_query",
+        "fetch_results",
+        "describe_table",
+        "profile_table",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+
+    let status = mcp.run(
+        "SELECT customer, sum(amount) AS total FROM orders GROUP BY customer ORDER BY customer",
+    );
+    assert_eq!(status["state"], "finished", "{status}");
+    assert_eq!(
+        status["first_page"]["text"], "customer,total\nann,15.0\nbob,20.0\n",
+        "{status}"
+    );
+
+    let (profile, is_error) = mcp.call(
+        "profile_table",
+        json!({"catalog": "memory", "schema": "default", "table": "orders"}),
+    );
+    assert!(!is_error, "{profile}");
+    assert_eq!(profile["rows"], 3, "{profile}");
+
+    // Read-only: a statement that writes fails, naming why.
+    let status = mcp.run("CREATE TABLE t AS SELECT 1 AS x");
+    assert_eq!(status["state"], "failed", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("read-only"),
+        "{status}"
+    );
+}
+
+#[test]
+fn allow_write_lets_statements_create_tables() {
+    let mut mcp = Mcp::start(&["--allow-write"], &[]);
+    assert_eq!(
+        mcp.run("CREATE TABLE t AS SELECT 1 AS x")["state"],
+        "finished"
+    );
+    let status = mcp.run("SELECT x FROM t");
+    assert_eq!(status["first_page"]["text"], "x\n1\n", "{status}");
+}
+
+#[test]
+fn bad_arguments_fail_before_serving() {
+    let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["mcp", "/no/such/file.parquet"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout is for MCP messages only");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot open /no/such/file.parquet"),
+        "{stderr}"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["mcp", "--url", "http://127.0.0.1:1/mcp"])
+        .env_remove("ARNEB_TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ARNEB_TOKEN"));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["mcp", "--url", "http://x/mcp", "data.csv"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "a path conflicts with --url");
+}
+
+/// A stand-in `/mcp`: answers `initialize` and one tool call when the
+/// token is right, 202 to notifications, 401 otherwise.
+async fn fake_server(
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> (axum::http::StatusCode, String) {
+    use axum::http::StatusCode;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if auth != "Bearer secret-token" {
+        return (StatusCode::UNAUTHORIZED, "bad token".into());
+    }
+    let message: Value = serde_json::from_str(&body).unwrap();
+    let Some(id) = message.get("id").cloned() else {
+        return (StatusCode::ACCEPTED, String::new());
+    };
+    let result = match message["method"].as_str().unwrap() {
+        "initialize" => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "arneb", "version": "remote"}
+        }),
+        // Pretty-printed, as a server may send it: the relay puts it on
+        // one line.
+        _ => json!({"structuredContent": {"remote": true}, "content": []}),
+    };
+    let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+    (
+        StatusCode::OK,
+        serde_json::to_string_pretty(&reply).unwrap(),
+    )
+}
+
+#[test]
+fn proxy_mode_relays_to_a_server_with_the_token() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    runtime.spawn(async move {
+        let app = axum::Router::new().route("/mcp", axum::routing::post(fake_server));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let token = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(token.path(), "secret-token\n").unwrap();
+    let mut mcp = Mcp::start(
+        &[
+            "--url",
+            &url,
+            "--token-file",
+            token.path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    let (content, is_error) = mcp.call("whoami", json!({}));
+    assert!(!is_error);
+    assert_eq!(content, json!({"remote": true}));
+
+    // A refused token comes back as a JSON-RPC error on the request.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["mcp", "--url", &url])
+        .env("ARNEB_TOKEN", "wrong")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        writeln!(
+            input,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["id"], 1);
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("refused the token"), "{message}");
+}

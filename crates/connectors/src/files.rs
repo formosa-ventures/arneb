@@ -375,6 +375,17 @@ impl FileResolver for FilesResolver {
         };
         Ok((reference, Arc::new(table)))
     }
+
+    async fn create(
+        &self,
+        request: &arneb_catalog::FileWriteRequest,
+    ) -> Result<Box<dyn arneb_catalog::FileSink>, CatalogError> {
+        let request = arneb_catalog::FileWriteRequest {
+            path: absolute(&request.path),
+            ..request.clone()
+        };
+        crate::copy::create(&self.storage, &request)
+    }
 }
 
 /// The request without its `union_by_name` option, and that option's value

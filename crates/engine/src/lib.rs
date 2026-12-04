@@ -3,6 +3,7 @@
 //! binary. It has no wire-protocol dependencies.
 
 mod command;
+mod copy;
 mod engine;
 pub mod memory_table;
 mod params;

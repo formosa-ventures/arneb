@@ -348,6 +348,27 @@ pub async fn execute_query_capped(
     // Step 1: Parse SQL
     let statement = arneb_sql_parser::parse(sql)?;
 
+    // COPY ... TO plans its query and streams the rows to a file.
+    if let arneb_sql_parser::ast::Statement::CopyTo {
+        query,
+        path,
+        options,
+        span,
+    } = statement
+    {
+        return Box::pin(crate::copy::execute(
+            *query,
+            span,
+            path,
+            options,
+            catalog_manager,
+            connector_registry,
+            distributed_executor,
+            memory_pool,
+        ))
+        .await;
+    }
+
     // Step 2: Plan
     //
     // A2.2 (2026-05-28): use `plan_statement_with_context` so the

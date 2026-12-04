@@ -106,6 +106,7 @@ impl From<ArnebError> for Error {
 #[non_exhaustive]
 pub struct OpenOptions {
     memory_limit: Option<usize>,
+    read_only: bool,
 }
 
 impl OpenOptions {
@@ -115,6 +116,15 @@ impl OpenOptions {
     /// default is no limit.
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit = Some(bytes);
+        self
+    }
+
+    /// Refuses every statement that writes (`CREATE TABLE`, CTAS,
+    /// `INSERT`, `DELETE`, `DROP TABLE`) with an access-denied error.
+    /// [`Connection::register_parquet`] and the other `register_` methods
+    /// still add tables. Off by default.
+    pub fn with_read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
         self
     }
 }
@@ -166,7 +176,8 @@ impl Connection {
         // `FROM 'x.csv'`): embedded mode runs in the caller's process with
         // the caller's file access, so there is no one else to gate.
         let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
-            .with_file_resolver(Arc::new(FilesResolver::new(Arc::clone(&storage))), None);
+            .with_file_resolver(Arc::new(FilesResolver::new(Arc::clone(&storage))), None)
+            .with_read_only(options.read_only);
         catalogs.register_catalog(local::CATALOG, tables.catalog());
         let connectors = ConnectorRegistry::new();
         connectors.register(local::CATALOG, tables.connector());
@@ -273,6 +284,13 @@ impl Connection {
             schema: None,
             cancelled: self.inner.cancel.subscribe(),
         }
+    }
+
+    /// The engine behind this connection, for serving it over another
+    /// interface (the `arneb mcp` command). Not a stable API.
+    #[doc(hidden)]
+    pub fn engine(&self) -> &Engine {
+        &self.inner.engine
     }
 
     /// Parses nothing yet: returns a statement whose `$1`, `$2`, ...

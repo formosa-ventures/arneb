@@ -213,43 +213,8 @@ impl Session {
 
     /// Registers the data file `path` as a table named after the file.
     fn open_file(&mut self, path: &str) -> Result<(), String> {
-        let remote = path.contains("://");
-        let resolved = if remote {
-            path.to_string()
-        } else {
-            std::fs::canonicalize(path)
-                .map_err(|e| format!("cannot open {path}: {e}"))?
-                .to_string_lossy()
-                .into_owned()
-        };
-        let name = table_name(path);
-        let extension = Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
         let conn = self.conn.clone();
-        let result = match extension.as_str() {
-            "parquet" | "parq" => self.block_on(conn.register_parquet(&name, &resolved)),
-            "csv" => self.block_on(conn.register_csv(&name, &resolved)),
-            "json" | "ndjson" | "jsonl" => self.block_on(async {
-                let sql = format!(
-                    "SELECT * FROM read_json('{}')",
-                    resolved.replace('\'', "''")
-                );
-                let result = conn.sql(&sql).await?;
-                let schema = result.schema();
-                conn.register_batches_with_schema(&name, schema, result.into_batches())
-                    .await
-            }),
-            _ => {
-                return Err(format!(
-                    "cannot open {path}: use a .parquet, .csv, .json, .ndjson or .jsonl file \
-                     (or query it with read_parquet / read_csv / read_json)"
-                ))
-            }
-        };
-        result.map_err(|e| format!("cannot open {path}: {e}"))
+        self.block_on(register_file(&conn, path))
     }
 
     /// Runs every statement and command in `text`, stopping at the first
@@ -630,6 +595,64 @@ fn history_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".arneb_history"))
 }
 
+/// Registers the data file `path` (Parquet, CSV with a header, or NDJSON,
+/// by extension) on `conn` as a table named after the file.
+pub(crate) async fn register_file(conn: &arneb::Connection, path: &str) -> Result<(), String> {
+    let remote = path.contains("://");
+    let resolved = if remote {
+        path.to_string()
+    } else {
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("cannot open {path}: {e}"))?
+            .to_string_lossy()
+            .into_owned()
+    };
+    let name = table_name(path);
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let result = match extension.as_str() {
+        "parquet" | "parq" => conn.register_parquet(&name, &resolved).await,
+        "csv" => conn.register_csv(&name, &resolved).await,
+        "json" | "ndjson" | "jsonl" => {
+            let sql = format!(
+                "SELECT * FROM read_json('{}')",
+                resolved.replace('\'', "''")
+            );
+            match conn.sql(&sql).await {
+                Ok(result) => {
+                    let schema = result.schema();
+                    conn.register_batches_with_schema(&name, schema, result.into_batches())
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        _ => {
+            return Err(format!(
+                "cannot open {path}: use a .parquet, .csv, .json, .ndjson or .jsonl file \
+                 (or query it with read_parquet / read_csv / read_json)"
+            ))
+        }
+    };
+    result.map_err(|e| format!("cannot open {path}: {e}"))
+}
+
+/// Whether `path` has an extension [`register_file`] opens.
+pub(crate) fn is_data_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "parquet" | "parq" | "csv" | "json" | "ndjson" | "jsonl"
+            )
+        })
+}
+
 /// The table name for a data file: its file name without extensions, with
 /// anything but letters, digits and `_` turned into `_`.
 fn table_name(path: &str) -> String {
@@ -653,7 +676,7 @@ fn table_name(path: &str) -> String {
 
 /// Parses a size for `--memory-limit`: bytes, or a number with a unit.
 /// KB, MB, GB and TB are powers of 1000; KiB, MiB, GiB and TiB of 1024.
-fn parse_size(text: &str) -> Result<usize, String> {
+pub(crate) fn parse_size(text: &str) -> Result<usize, String> {
     let text = text.trim();
     let split = text
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))

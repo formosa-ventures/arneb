@@ -2096,4 +2096,58 @@ mod tests {
             }
         }
     }
+
+    // -- COPY ... TO --
+
+    #[test]
+    fn parse_copy_query_to_a_file_with_options() {
+        let stmt = parse(
+            "COPY (SELECT a FROM t) TO 's3://b/x.csv' (FORMAT CSV, HEADER false, DELIMITER ';')",
+        )
+        .unwrap();
+        let Statement::CopyTo {
+            query,
+            path,
+            options,
+            ..
+        } = stmt
+        else {
+            panic!("expected CopyTo, got {stmt:?}");
+        };
+        assert_eq!(path, "s3://b/x.csv");
+        assert_eq!(
+            options,
+            CopyOptions {
+                format: Some("csv".to_string()),
+                header: Some(false),
+                delimiter: Some(';'),
+            }
+        );
+        assert_eq!(select_body(&query).projection.len(), 1);
+    }
+
+    #[test]
+    fn parse_copy_table_reads_its_columns() {
+        let Statement::CopyTo { query, options, .. } =
+            parse("COPY s.t (a, b) TO 'x.parquet'").unwrap()
+        else {
+            panic!("expected CopyTo");
+        };
+        assert_eq!(options, CopyOptions::default());
+        let body = select_body(&query);
+        assert_eq!(body.projection.len(), 2);
+        assert_eq!(body.from.len(), 1);
+    }
+
+    #[test]
+    fn copy_from_stdout_and_other_options_are_refused() {
+        for (sql, expected) in [
+            ("COPY t FROM 'x.csv'", "INSERT INTO"),
+            ("COPY t TO STDOUT", "file path"),
+            ("COPY t TO 'x.csv' (FREEZE)", "FORMAT, HEADER and DELIMITER"),
+        ] {
+            let err = parse(sql).unwrap_err().to_string();
+            assert!(err.contains(expected), "{sql}: {err}");
+        }
+    }
 }

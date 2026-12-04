@@ -84,6 +84,9 @@ pub struct ArnebMcp {
     tool_router: Arc<ToolRouter<Self>>,
     /// [`INSTRUCTIONS`] filled from the configured limits.
     instructions: Arc<str>,
+    /// Over stdio (`arneb mcp`): the caller every tool runs as, since there
+    /// is no HTTP request to authenticate. `None` over `/mcp`.
+    local: Option<Identity>,
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -152,23 +155,42 @@ pub(super) fn mcp_service(
         .enforce_origin_validation();
     config.legacy_session_mode = false;
     config.json_response = true;
-    // The copy quotes the configured limits; the agent service carries
-    // them on every node that serves `/mcp`.
-    let limits = state
-        .agent
-        .as_ref()
-        .map_or_else(AgentLimits::default, |a| a.limits().clone());
-    let values = tools::copy_values(&limits, settings.default_page_bytes);
-    let handler = ArnebMcp {
-        tool_router: Arc::new(ArnebMcp::configured_router(&values)),
-        instructions: tools::fill(INSTRUCTIONS, &values).into(),
-        state,
-    };
+    let handler = ArnebMcp::new(state, settings, None);
     StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(NeverSessionManager::default()),
         config,
     )
+}
+
+impl ArnebMcp {
+    /// The handler over `state`, its copy quoting the configured limits.
+    /// `local` is the caller of every tool over stdio (`None` over HTTP).
+    pub(crate) fn new(state: WebState, settings: &McpSettings, local: Option<Identity>) -> Self {
+        // The copy quotes the configured limits; the agent service carries
+        // them on every node that serves `/mcp`.
+        let limits = state
+            .agent
+            .as_ref()
+            .map_or_else(AgentLimits::default, |a| a.limits().clone());
+        let values = tools::copy_values(&limits, settings.default_page_bytes);
+        ArnebMcp {
+            tool_router: Arc::new(ArnebMcp::configured_router(&values)),
+            instructions: tools::fill(INSTRUCTIONS, &values).into(),
+            state,
+            local,
+        }
+    }
+
+    /// The caller: the stdio identity, or the one the Web auth middleware
+    /// set on the request. A missing one is an internal error, never an
+    /// anonymous caller.
+    pub(super) fn identity(&self, ctx: &RequestContext<RoleServer>) -> Result<Identity, ErrorData> {
+        if let Some(local) = &self.local {
+            return Ok(local.clone());
+        }
+        identity(ctx)
+    }
 }
 
 /// `/mcp` when it is not served (disabled, or no SQL on this node).

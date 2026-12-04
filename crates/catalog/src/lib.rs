@@ -377,6 +377,9 @@ pub struct CatalogManager {
     /// Resolves files a query reads directly (`read_parquet`, `FROM
     /// 'path'`) and says who may. `None`: reading files is turned off.
     files: Option<Arc<FileAccess>>,
+    /// Set by [`CatalogManager::with_read_only`]: every write is refused,
+    /// whatever the access rules allow. Views keep it.
+    read_only: bool,
 }
 
 /// The resolver behind direct file reads and the users allowed to use it.
@@ -386,6 +389,43 @@ struct FileAccess {
     /// `Some`: only these users may read files. `None`: every user may,
     /// unless access rules are configured.
     users: Option<Vec<String>>,
+    /// Whether `COPY ... TO` may write files too (the same users).
+    writes: bool,
+}
+
+/// A file `COPY ... TO` writes, as the engine asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileWriteRequest {
+    /// A local path or object-store URI, without wildcards.
+    pub path: String,
+    /// `parquet`, `csv` or `json`; `None` takes the format from the path's
+    /// extension.
+    pub format: Option<String>,
+    /// For CSV: whether the first line names the columns (default true).
+    pub header: Option<bool>,
+    /// For CSV: the field separator (default `,`, or a tab for `.tsv`).
+    pub delimiter: Option<char>,
+    /// The result's columns, known before the query runs, so a file that
+    /// cannot hold them fails before any work is done.
+    pub schema: arrow::datatypes::SchemaRef,
+}
+
+/// Writes a query's rows to a file as they are produced.
+#[async_trait]
+pub trait FileSink: Send {
+    /// Writes the next batch. Called on the thread that drives the query,
+    /// so it encodes the batch there (as a result sent to a client is).
+    fn write(&mut self, batch: &arrow::record_batch::RecordBatch) -> Result<(), CatalogError>;
+
+    /// Drops everything written so far: the query is starting over.
+    fn reset(&mut self) -> Result<(), CatalogError>;
+
+    /// Finishes the file and puts it at its path. Until then, the path is
+    /// untouched. `schema` is the result's, for a file with no rows.
+    async fn finish(
+        self: Box<Self>,
+        schema: arrow::datatypes::SchemaRef,
+    ) -> Result<(), CatalogError>;
 }
 
 /// Files a query reads directly, as the planner asks for them.
@@ -409,6 +449,14 @@ pub trait FileResolver: fmt::Debug + Send + Sync {
         &self,
         request: &FileScanRequest,
     ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError>;
+
+    /// Starts writing the file `request` names (`COPY ... TO`).
+    async fn create(&self, request: &FileWriteRequest) -> Result<Box<dyn FileSink>, CatalogError> {
+        Err(CatalogError::Files(format!(
+            "cannot write {}: writing files is not supported here",
+            request.path
+        )))
+    }
 }
 
 /// The privileges a session holds on the schemas and tables of its catalog
@@ -442,7 +490,21 @@ impl CatalogManager {
             session_user: None,
             session_privileges: None,
             files: None,
+            read_only: false,
         }
+    }
+
+    /// Refuses every write (`CREATE`, `DROP`, `INSERT`, `DELETE`) with
+    /// [`CatalogError::AccessDenied`], whatever the access rules allow, on
+    /// this manager and every view made from it.
+    pub fn with_read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
+        self
+    }
+
+    /// Whether [`Self::with_read_only`] is set.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Lets queries read files directly through `resolver`. Views made from
@@ -457,8 +519,67 @@ impl CatalogManager {
         resolver: Arc<dyn FileResolver>,
         users: Option<Vec<String>>,
     ) -> Self {
-        self.files = Some(Arc::new(FileAccess { resolver, users }));
+        self.files = Some(Arc::new(FileAccess {
+            resolver,
+            users,
+            writes: false,
+        }));
         self
+    }
+
+    /// Lets the users who may read files also write them with `COPY ...
+    /// TO`. Without a file resolver ([`Self::with_file_resolver`]) this
+    /// does nothing.
+    pub fn with_file_writes(mut self, on: bool) -> Self {
+        if let Some(files) = &self.files {
+            self.files = Some(Arc::new(FileAccess {
+                resolver: Arc::clone(&files.resolver),
+                users: files.users.clone(),
+                writes: on,
+            }));
+        }
+        self
+    }
+
+    /// Starts writing a file for `COPY ... TO`. Fails when reading or
+    /// writing files is turned off, and with [`CatalogError::AccessDenied`]
+    /// when the session user may not use files.
+    pub async fn create_file(
+        &self,
+        request: &FileWriteRequest,
+    ) -> Result<Box<dyn FileSink>, CatalogError> {
+        let files = match &self.files {
+            Some(files) if files.writes => files,
+            _ => {
+                return Err(CatalogError::Files(format!(
+                    "cannot write {}: writing files is turned off on this server \
+                     ([files] enabled = true and writes = true turn it on)",
+                    request.path
+                )))
+            }
+        };
+        self.check_file_user(files, "write")?;
+        files.resolver.create(request).await
+    }
+
+    /// Fails unless the session user may use files directly.
+    fn check_file_user(&self, files: &FileAccess, verb: &str) -> Result<(), CatalogError> {
+        let user = self
+            .access
+            .as_ref()
+            .map(|a| a.user.as_str())
+            .or(self.session_user.as_deref());
+        let allowed = match &files.users {
+            Some(users) => user.is_some_and(|u| users.iter().any(|allowed| allowed == u)),
+            None => self.access.is_none(),
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(CatalogError::AccessDenied(format!(
+            "Cannot {verb} files directly: {} is not listed in [files] users",
+            user.map_or_else(|| "the session user".to_string(), |u| format!("user {u}"))
+        )))
     }
 
     /// Resolves files a query reads directly. Fails when reading files is
@@ -475,21 +596,7 @@ impl CatalogManager {
                 request.path
             )));
         };
-        let user = self
-            .access
-            .as_ref()
-            .map(|a| a.user.as_str())
-            .or(self.session_user.as_deref());
-        let allowed = match &files.users {
-            Some(users) => user.is_some_and(|u| users.iter().any(|allowed| allowed == u)),
-            None => self.access.is_none(),
-        };
-        if !allowed {
-            return Err(CatalogError::AccessDenied(format!(
-                "Cannot read files directly: {} is not listed in [files] users",
-                user.map_or_else(|| "the session user".to_string(), |u| format!("user {u}"))
-            )));
-        }
+        self.check_file_user(files, "read")?;
         files.resolver.resolve(request).await
     }
 
@@ -518,6 +625,7 @@ impl CatalogManager {
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 
@@ -538,6 +646,7 @@ impl CatalogManager {
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 
@@ -566,15 +675,20 @@ impl CatalogManager {
         privilege: TablePrivilege,
         action: &str,
     ) -> Result<(), CatalogError> {
-        let Some(a) = &self.access else {
-            return Ok(());
-        };
         let catalog = reference
             .catalog
             .as_deref()
             .unwrap_or(&self.default_catalog);
         let schema = reference.schema.as_deref().unwrap_or(&self.default_schema);
         let table = &reference.table;
+        if self.read_only && privilege != TablePrivilege::Select {
+            return Err(CatalogError::AccessDenied(format!(
+                "Cannot {action} {catalog}.{schema}.{table} (this engine is read-only)"
+            )));
+        }
+        let Some(a) = &self.access else {
+            return Ok(());
+        };
         if a.rules
             .has_table_privilege(&a.user, catalog, schema, table, privilege)
         {
@@ -809,6 +923,7 @@ impl CatalogManager {
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 
@@ -838,6 +953,7 @@ impl CatalogManager {
             session_user: Some(user.into()),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
+            read_only: self.read_only,
         }
     }
 

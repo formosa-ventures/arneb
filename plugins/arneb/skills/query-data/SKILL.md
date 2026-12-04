@@ -30,7 +30,8 @@ SELECT * FROM read_parquet('data/events/*.parquet', union_by_name => true);
   `.ndjson` / `.jsonl`. Otherwise use `read_parquet`, `read_csv` or
   `read_json`.
 - When files in a glob have different columns, add `union_by_name => true`.
-  Without it, the first file's columns are read.
+  Without it, Parquet and CSV fail with an error naming both files, and JSON
+  silently drops keys the first file doesn't have.
 - `s3://`, `gs://` and `az://` URIs work when the credentials are in the
   environment the server started with (`AWS_ACCESS_KEY_ID`, ...).
 - Files can be joined to each other like tables.
@@ -48,8 +49,10 @@ SELECT * FROM read_parquet('data/events/*.parquet', union_by_name => true);
 
 A statement keeps at most `max_rows` rows (1000 by default). When
 `truncated` is true, do not page through everything. Read
-`truncated_summary` (NULLs, min and max per column over every row produced),
-then narrow the query with a filter, `GROUP BY` or `LIMIT`.
+`truncated_summary`: NULLs, min and max per column over the first `rows`
+rows produced. Unless its `complete` is true, that is not the whole result;
+use an aggregate query (below) for the full range. Then narrow the query
+with a filter, `GROUP BY` or `LIMIT`.
 
 ## Learning a file before querying it
 

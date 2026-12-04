@@ -16,9 +16,10 @@ arrow-json.workspace = true
 bytes.workspace = true
 parquet.workspace = true
 object_store.workspace = true
+tempfile = "3"
 async-trait.workspace = true
 futures.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 url = "2"
 

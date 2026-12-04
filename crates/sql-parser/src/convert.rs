@@ -28,6 +28,61 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                 span,
             })
         }
+        sp::Statement::Copy {
+            source,
+            to,
+            target,
+            options,
+            legacy_options,
+            payload: _,
+        } => {
+            if !to {
+                return Err(ParseError::UnsupportedFeature(
+                    "COPY ... FROM: load a file with INSERT INTO ... SELECT * FROM \
+                     read_parquet('path') (or read_csv / read_json)"
+                        .to_string(),
+                ));
+            }
+            let sp::CopyTarget::File { filename: path } = target else {
+                return Err(ParseError::UnsupportedFeature(
+                    "COPY ... TO STDOUT or PROGRAM: COPY writes to a file path".to_string(),
+                ));
+            };
+            if !legacy_options.is_empty() {
+                return Err(ParseError::UnsupportedFeature(
+                    "COPY options without parentheses: write them as (FORMAT csv, HEADER)"
+                        .to_string(),
+                ));
+            }
+            let query = match source {
+                sp::CopySource::Query(query) => *query,
+                sp::CopySource::Table {
+                    table_name,
+                    columns,
+                } => copy_table_query(&table_name, &columns)?,
+            };
+            let mut copy = ast::CopyOptions::default();
+            for option in options {
+                match option {
+                    sp::CopyOption::Format(name) => {
+                        copy.format = Some(name.value.to_ascii_lowercase())
+                    }
+                    sp::CopyOption::Header(on) => copy.header = Some(on),
+                    sp::CopyOption::Delimiter(c) => copy.delimiter = Some(c),
+                    other => {
+                        return Err(ParseError::UnsupportedFeature(format!(
+                            "COPY option {other}: COPY TO takes FORMAT, HEADER and DELIMITER"
+                        )))
+                    }
+                }
+            }
+            Ok(ast::Statement::CopyTo {
+                query: Box::new(convert_query(query)?),
+                path,
+                options: copy,
+                span,
+            })
+        }
         sp::Statement::Explain {
             statement, analyze, ..
         } => {
@@ -2222,6 +2277,28 @@ fn object_name_to_table_reference(name: &sp::ObjectName) -> Result<TableReferenc
             "object name with {n} parts"
         ))),
     }
+}
+
+/// `SELECT columns FROM table` for `COPY table [(columns)] TO ...`.
+fn copy_table_query(
+    table: &sp::ObjectName,
+    columns: &[sp::Ident],
+) -> Result<sp::Query, ParseError> {
+    let columns = if columns.is_empty() {
+        "*".to_string()
+    } else {
+        columns
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sql = format!("SELECT {columns} FROM {table}");
+    sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
+        .try_with_sql(&sql)
+        .and_then(|mut parser| parser.parse_query())
+        .map(|query| *query)
+        .map_err(|e| ParseError::InvalidSyntax(e.to_string()))
 }
 
 /// Return a human-readable name for a `sqlparser` statement variant.

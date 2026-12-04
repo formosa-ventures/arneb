@@ -776,16 +776,19 @@ async fn run(
     let files_enabled = config.files.enabled && !matches!(role, ServerRole::Worker);
     let mut catalog_manager = CatalogManager::new(default_catalog, default_schema);
     if files_enabled {
-        catalog_manager = catalog_manager.with_file_resolver(
-            Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
-                &files_storage,
-            ))),
-            config.files.users.clone(),
-        );
+        catalog_manager = catalog_manager
+            .with_file_resolver(
+                Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
+                    &files_storage,
+                ))),
+                config.files.users.clone(),
+            )
+            .with_file_writes(config.files.writes);
     }
     tracing::info!(
         target: "arneb::config",
         files_enabled,
+        files_writes = files_enabled && config.files.writes,
         files_users = ?config.files.users,
         "reading files directly in SQL ([files] enabled / ARNEB_FILES_ENABLED; \
          coordinator and standalone only)"

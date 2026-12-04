@@ -750,9 +750,9 @@ impl ArnebMcp {
                        {max_wait_ms}) a short query is already finished, with a first page of \
                        rows. At most `max_rows` (default {default_max_rows}, at most {max_rows}) \
                        rows are kept and `truncated` says if more existed (`truncated_by` names \
-                       the limit; `truncated_hint` if no row fit; `truncated_summary` has NULLs, \
-                       min and max per column of every produced row). A failed \
-                       statement is a status with state `failed` and an error. Next: \
+                       the limit; `truncated_hint` if no row fit; `truncated_summary`: NULLs, \
+                       min, max per column of the first `rows` rows only, unless `complete`). A failed \
+                       statement has state `failed` and an error. Next: \
                        get_query_status until finished, then fetch_results starting from \
                        `first_page.next_cursor` (null means you have every row).",
         annotations(open_world_hint = false)

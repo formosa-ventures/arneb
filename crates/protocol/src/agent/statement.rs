@@ -92,8 +92,8 @@ pub struct StatementStatus {
     /// What to do when not even the first row could be kept.
     pub truncated_hint: Option<String>,
     /// When `truncated`: NULLs and smallest / largest value per column of
-    /// every row produced (kept or not), so the shape of the dropped rows
-    /// is known without paging.
+    /// the first rows produced (kept or not, at most `max_rows + 1`).
+    /// `complete` says whether those are the whole result.
     pub truncated_summary: Option<super::results::ResultSummary>,
     /// Rows kept for the client at most (the request's `max_rows`).
     pub max_rows: usize,

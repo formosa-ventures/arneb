@@ -531,7 +531,7 @@ impl Collector {
             .then(|| self.stopped_by.unwrap_or(TruncatedBy::MaxRows));
         let summary = truncated_by
             .and(self.summary)
-            .map(|s| s.finish(self.max_cell_bytes));
+            .map(|s| s.finish(self.max_cell_bytes, self.produced <= self.max_rows as u64));
         Retained {
             total_rows: (self.produced <= self.max_rows as u64).then_some(self.produced),
             summary,
@@ -638,9 +638,14 @@ pub struct ColumnSummary {
 /// What a truncated result's summary covers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResultSummary {
-    /// Rows summarized: every row the query produced before execution
-    /// stopped (at most `max_rows + 1`), including rows dropped for bytes.
+    /// Rows summarized: the first rows the query produced, up to where
+    /// execution stopped (at most `max_rows + 1`), including rows dropped
+    /// for bytes.
     pub rows: u64,
+    /// Whether those are all of the result's rows. False when execution
+    /// stopped at `max_rows + 1`: the rest were never produced, so the
+    /// summary says nothing about them (their range may be wider).
+    pub complete: bool,
     /// One entry per result column.
     pub columns: Vec<ColumnSummary>,
 }
@@ -699,7 +704,7 @@ impl Summarizer {
         }
     }
 
-    fn finish(self, max_cell_bytes: usize) -> ResultSummary {
+    fn finish(self, max_cell_bytes: usize, complete: bool) -> ResultSummary {
         let value = |array: Option<arrow::array::ArrayRef>| {
             array.map(|a| {
                 let mut cell = encode_cell(materialize(&a).as_ref(), 0);
@@ -709,6 +714,7 @@ impl Summarizer {
         };
         ResultSummary {
             rows: self.rows,
+            complete,
             columns: self
                 .columns
                 .into_iter()
@@ -982,6 +988,7 @@ mod tests {
         let r = keep(batches.clone(), 2);
         let summary = r.summary.expect("a truncated result has a summary");
         assert_eq!(summary.rows, 3);
+        assert!(!summary.complete, "execution stopped at max_rows + 1");
         let n = &summary.columns[0];
         assert_eq!((n.name.as_str(), n.nulls), ("n", 1));
         assert_eq!(
@@ -1016,6 +1023,7 @@ mod tests {
         assert_eq!(r.truncated_by, Some(TruncatedBy::MaxRetainedBytes));
         let summary = r.summary.unwrap();
         assert_eq!(summary.rows, 100);
+        assert!(summary.complete, "every row was produced");
         let mut c = Collector::new(
             "alice",
             1,

@@ -384,17 +384,20 @@ too large. `truncated_by` says which limit cut the result, so an agent can
 react:
 
 A truncated result also has `truncated_summary`: for each column, its
-NULL count and smallest and largest value over every row the statement
-produced, kept or not. That is at most `max_rows + 1` rows, since
-execution stops there, and includes the rows dropped for bytes. `rows`
-says how many it covers. `min` and `max` are null for booleans and nested
-types, and long values are cut as cells are. It lets a reader see the
-range of the rows it was not given without paging through them, and pick
-the filter or aggregate to run next.
+NULL count and smallest and largest value over the first rows the
+statement produced, kept or not, including the rows dropped for bytes.
+`rows` says how many it covers. Execution stops after `max_rows + 1`
+rows, so for `truncated_by: max_rows` the summary covers only those, in
+the order they came, and `complete` is false: the rows never produced may
+have a wider range. Run an aggregate (`min`, `max`, `count`) for the whole
+result's. `complete` is true when every row was produced and some were
+dropped for bytes. `min` and `max` are null for booleans and nested types,
+and long values are cut as cells are; a cut `max` is a prefix, not an
+upper bound.
 
 ```json
-"truncated_summary":{"rows":1001,"columns":[
-  {"name":"l_shipdate","nulls":0,"min":"1992-01-02","max":"1998-11-30"},
+"truncated_summary":{"rows":1001,"complete":false,"columns":[
+  {"name":"l_shipdate","nulls":0,"min":"1996-01-02","max":"1996-03-14"},
   {"name":"l_comment","nulls":0,"min":" Tiresias ","max":"zzle? slyly fi…"}]}
 ```
 

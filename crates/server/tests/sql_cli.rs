@@ -211,3 +211,41 @@ fn memory_limit_takes_a_size() {
     let out = arneb_sql(&["--memory-limit", "lots", "-c", "SELECT 1"], None);
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// #423: rows are written as they are produced, so the first lines of a
+/// result far too large to hold arrive long before it could finish.
+#[test]
+fn a_huge_result_starts_printing_at_once() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("k.csv");
+    let mut text = String::from("k\n");
+    for i in 0..10_000 {
+        text.push_str(&format!("{i}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+    let started = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args([
+            "sql",
+            path(&file),
+            "--format",
+            "csv",
+            "-c",
+            // 10^8 rows; the join's build side is only 10^4 of them.
+            "SELECT a.k, b.k AS k2 FROM k a CROSS JOIN k b",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "k,k2");
+    assert_eq!(lines.next().unwrap().unwrap().split(',').count(), 2);
+    let waited = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    // Collecting 10^8 rows first would take far longer (and gigabytes).
+    assert!(waited < std::time::Duration::from_secs(20), "{waited:?}");
+}

@@ -417,3 +417,91 @@ fn the_blocking_api_runs_without_a_runtime() {
     // The async connection underneath shares the tables.
     assert!(format!("{:?}", conn.as_async()).contains("Connection"));
 }
+
+#[tokio::test]
+async fn sql_stream_returns_the_same_rows_batch_by_batch() {
+    let conn = Connection::open_in_memory().unwrap();
+    let batches: Vec<RecordBatch> = (0..20)
+        .map(|i| numbers("x", (i * 100..i * 100 + 100).collect()))
+        .collect();
+    conn.register_batches("t", batches).await.unwrap();
+
+    let mut stream = conn.sql_stream("SELECT x FROM t WHERE x % 2 = 0");
+    let (mut seen, mut rows) = (0, 0);
+    while let Some(batch) = stream.next().await.unwrap() {
+        seen += 1;
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, 1000);
+    assert!(seen > 1, "one batch at a time, not one collected result");
+    assert_eq!(stream.schema().unwrap().field(0).name(), "x");
+    // Past the end it stays at the end.
+    assert!(stream.next().await.unwrap().is_none());
+
+    // No rows: the columns are known once the end is reached.
+    let mut empty = conn.sql_stream("SELECT x AS y FROM t WHERE x < 0");
+    assert!(empty.schema().is_none());
+    assert!(empty.next().await.unwrap().is_none());
+    assert_eq!(empty.schema().unwrap().field(0).name(), "y");
+
+    // Statements that are not queries come through too.
+    let mut created = conn.sql_stream("CREATE TABLE u AS SELECT 1 AS a");
+    while created.next().await.unwrap().is_some() {}
+    let mut explain = conn.sql_stream("EXPLAIN SELECT a FROM u");
+    assert!(explain.next().await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn sql_stream_reports_a_failure_after_the_rows_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.csv");
+    // The cast fails only on the last row.
+    let mut text = String::from("w\n");
+    for i in 0..5000 {
+        text.push_str(&format!("{i}\n"));
+    }
+    text.push_str("three\n");
+    std::fs::write(&path, text).unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    let sql = format!(
+        "SELECT CAST(w AS BIGINT) AS n FROM read_csv('{}', sample_size => 1)",
+        path.display()
+    );
+    let mut stream = conn.sql_stream(&sql);
+    let mut rows = 0;
+    let err = loop {
+        match stream.next().await {
+            Ok(Some(batch)) => rows += batch.num_rows(),
+            Ok(None) => panic!("the statement should fail"),
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert!(err.contains("three"), "{err}");
+    assert!(rows < 5001, "{rows}");
+}
+
+#[tokio::test]
+async fn cancel_stops_a_streamed_statement() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("t", vec![numbers("x", (0..1000).collect())])
+        .await
+        .unwrap();
+    let mut stream = conn.sql_stream("SELECT a.x FROM t a CROSS JOIN t b CROSS JOIN t c");
+    conn.cancel();
+    assert!(matches!(stream.next().await, Err(Error::Cancelled)));
+}
+
+#[tokio::test]
+async fn a_stream_outlives_its_connection() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("t", vec![numbers("x", vec![1, 2, 3])])
+        .await
+        .unwrap();
+    let mut stream = conn.sql_stream("SELECT x FROM t");
+    drop(conn);
+    let mut rows = 0;
+    while let Some(batch) = stream.next().await.unwrap() {
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, 3);
+}

@@ -48,6 +48,7 @@ pub trait DistributedExecutor: Send + Sync {
     ) -> Result<(), ArnebError> {
         for batch in self.execute(plan, exec_ctx).await? {
             sink.push(batch);
+            sink.ready().await;
         }
         Ok(())
     }
@@ -249,6 +250,14 @@ pub trait BatchSink: Send {
     /// Forgets every batch taken so far: the query is being re-run from
     /// the start (retry after a lost worker), so its rows will come again.
     fn reset(&mut self);
+
+    /// Resolves once the sink can take another batch. The query waits on it
+    /// after each [`push`](Self::push), so a sink that hands batches to a
+    /// slower consumer holds the query back instead of buffering. Ready at
+    /// once by default.
+    fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 impl BatchSink for Vec<arrow::record_batch::RecordBatch> {
@@ -284,6 +293,10 @@ impl BatchSink for CharPaddingSink<'_> {
     fn reset(&mut self) {
         self.error = None;
         self.sink.reset();
+    }
+
+    fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
+        self.sink.ready()
     }
 }
 
@@ -517,6 +530,7 @@ pub(crate) async fn execute_logical_plan(
                 for batch in pad_char_columns(&physical_plan.schema(), vec![batch?])? {
                     cap.sink.push(batch);
                 }
+                cap.sink.ready().await;
             }
             Vec::new()
         }

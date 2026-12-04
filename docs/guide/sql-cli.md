@@ -99,9 +99,12 @@ A meta command starts a line, where a statement would start.
 - Tables live in memory for the session. `CREATE TABLE`, CTAS, `INSERT`,
   `DELETE` and `DROP TABLE` work on in-memory tables, which are gone when
   `arneb sql` exits. Opened files are read-only.
-- A result is held in memory before it is written. `--memory-limit SIZE`
-  (`4GB`, `512MiB`, or bytes) caps what statements use, so joins,
-  aggregations and sorts spill to disk; the final result still has to fit.
-  Streaming results as they arrive is planned.
+- Results are written as the engine produces them, in every format but
+  `table`, so a large `SELECT *` to `csv`, `json`, `ndjson`, `markdown` or
+  `parquet` never sits in memory whole. `table` needs every row to size its
+  columns, so it holds the result first. `--memory-limit SIZE` (`4GB`,
+  `512MiB`, or bytes) caps what statements use, so joins, aggregations and
+  sorts spill to disk. A statement that fails part-way has already written
+  the rows before the failure.
 - Statements run on this machine. Remote mode (`arneb sql --server ...`) is
   planned.

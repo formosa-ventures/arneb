@@ -31,6 +31,7 @@ async fn demo() -> arneb::Result<()> {
 ## API
 
 - **`Connection::open_in_memory()`** opens an engine with no tables. Clones share the tables.
+- **`sql()`** returns the whole result; **`sql_stream()`** returns a `ResultStream` whose `next()` yields batches as they are produced, holding the statement back while a few are unread. Dropping the stream stops the statement.
   - Memory is unlimited by default. `open_in_memory_with(OpenOptions::default().with_memory_limit(bytes))` caps it: joins, aggregations and sorts spill to stay under it.
 - **`register_batches`, `register_parquet` and `register_csv`** add tables. `register_batches_with_schema` also takes an empty table, such as a zero-row result.
   - Parquet and CSV files are read when queried; Parquet gets row-group pruning and predicate pushdown.

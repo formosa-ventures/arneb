@@ -1400,11 +1400,54 @@ async fn json_keys(
     };
     let sample = sample_lines(storage, file).await?;
     let (inferred, _) = arrow_json::reader::infer_json_schema(
-        std::io::Cursor::new(sample),
+        std::io::Cursor::new(sample.clone()),
         Some(options.sample_rows),
     )
     .map_err(|e| failed(&e))?;
-    crate::file::arrow_schema_to_column_info(&inferred).map_err(|e| failed(&e))
+    let mut columns =
+        crate::file::arrow_schema_to_column_info(&inferred).map_err(|e| failed(&e))?;
+    // Inference sorts the keys by name; a table has them in the order the
+    // file first has them, as `SELECT *` from the file wrote them.
+    let order = json_key_order(&sample, options.sample_rows);
+    columns.sort_by_key(|c| {
+        order
+            .iter()
+            .position(|k| *k == c.name)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(columns)
+}
+
+/// The top-level keys of the first `rows` objects in `sample`, in the
+/// order they first appear. Lines that are not objects are skipped
+/// (inference reports them).
+fn json_key_order(sample: &[u8], rows: usize) -> Vec<String> {
+    struct Keys<'a>(&'a mut Vec<String>);
+    impl<'de> serde::de::Visitor<'de> for Keys<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                if !self.0.contains(&key) {
+                    self.0.push(key);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut keys = Vec::new();
+    for line in sample
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+        .take(rows)
+    {
+        let mut de = serde_json::Deserializer::from_slice(line);
+        let _ = serde::Deserializer::deserialize_map(&mut de, Keys(&mut keys));
+    }
+    keys
 }
 
 /// The longest header line [`csv_header`] reads.
@@ -2032,6 +2075,15 @@ mod tests {
         assert!(!union);
         let err = split_union_option(&request(&[("union_by_name", "yes")])).unwrap_err();
         assert!(err.to_string().contains("true or false"), "{err}");
+    }
+
+    #[test]
+    fn json_keys_keep_the_order_the_file_has_them() {
+        let sample =
+            b"{\"b\":1,\"a\":{\"z\":1,\"y\":2}}\n\n{\"c\":3,\"a\":4}\nnot json\n{\"d\":5}\n";
+        assert_eq!(json_key_order(sample, 10), ["b", "a", "c", "d"]);
+        // Only the sampled objects count.
+        assert_eq!(json_key_order(sample, 2), ["b", "a", "c"]);
     }
 
     #[test]

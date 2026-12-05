@@ -607,7 +607,11 @@ Differences from the HTTP routes:
 - **Truncation and eviction.** The statement status is the `/api/v2` one, so
   a truncated result carries `truncated_by` (which limit cut it, including
   `user_budget` for your share of retained results); `truncated_hint` (what
-  to do) is set only when no row could be kept. An ended statement whose
+  to do) is set only when no row could be kept, and `truncated_summary`
+  gives each column's NULLs, min and max over the first `rows` rows
+  produced. Unless its `complete` is true, that is not the whole result
+  (execution stopped after `max_rows + 1` rows); run an aggregate for the
+  full range. An ended statement whose
   rows were evicted to make room answers `not_found` from `get_query_status`
   and `fetch_results` with a message saying so and a hint to resubmit; see
   [eviction](/guide/http-api#limits-and-truncation).

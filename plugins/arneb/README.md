@@ -34,6 +34,11 @@ anywhere the process can, S3/GCS/Azure included, register it yourself with
 claude mcp add arneb -- arneb mcp --read-only --allow-any-path
 ```
 
+Object stores read their credentials from the environment the server
+starts with (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, ...); pass them
+with `-e`, for example `claude mcp add arneb -e AWS_PROFILE=data -- arneb mcp
+--read-only --allow-any-path`.
+
 ## A server instead of local files
 
 To give Claude a running Arneb cluster's catalogs instead of local files,

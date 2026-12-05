@@ -32,8 +32,9 @@ SELECT * FROM read_parquet('data/events/*.parquet', union_by_name => true);
 - When files in a glob have different columns, add `union_by_name => true`.
   Without it, Parquet and CSV fail with an error naming both files, and JSON
   silently drops keys the first file doesn't have.
-- `s3://`, `gs://` and `az://` URIs work when the credentials are in the
-  environment the server started with (`AWS_ACCESS_KEY_ID`, ...).
+- `s3://`, `gs://` and `az://` URIs are refused by this plugin's server.
+  If the user needs them, point them to the plugin README, which registers
+  the server with `--allow-any-path` instead.
 - Files can be joined to each other like tables.
 
 ## Running a query

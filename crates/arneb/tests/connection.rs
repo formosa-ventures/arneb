@@ -480,6 +480,57 @@ async fn a_read_only_connection_refuses_writes_but_registers_tables() {
     }
 }
 
+/// A wildcard under a root can match a symlink (a file or a directory)
+/// that leads out of it; those matches are refused like a named one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wildcard_does_not_reach_out_of_the_roots_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(root.join("a.csv"), "x\n1\n").unwrap();
+    std::fs::write(root.join("sub/b.csv"), "x\n2\n").unwrap();
+    std::fs::write(outside.join("secret.csv"), "x\n42\n").unwrap();
+
+    let conn = Connection::open_in_memory_with(
+        arneb::OpenOptions::default().with_file_roots([root.display().to_string()]),
+    )
+    .unwrap();
+    let r = root.display();
+    let sum = conn
+        .sql(&format!("SELECT sum(x) FROM '{r}/**/*.csv'"))
+        .await
+        .unwrap();
+    assert_eq!(first_column(&sum), ["3"]);
+
+    // A symlinked file, then a symlinked directory.
+    std::os::unix::fs::symlink(outside.join("secret.csv"), root.join("link.csv")).unwrap();
+    for (sql, named) in [
+        (format!("SELECT sum(x) FROM '{r}/*.csv'"), "link.csv"),
+        (format!("SELECT sum(x) FROM '{r}/link.csv'"), "link.csv"),
+    ] {
+        let err = conn.sql(&sql).await.unwrap_err().to_string();
+        assert!(
+            err.contains(named) && err.contains("only under"),
+            "{sql}: {err}"
+        );
+    }
+    std::fs::remove_file(root.join("link.csv")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+    for sql in [
+        format!("SELECT sum(x) FROM '{r}/*/secret.csv'"),
+        format!("SELECT sum(x) FROM '{r}/**/*.csv'"),
+    ] {
+        let err = conn.sql(&sql).await.unwrap_err().to_string();
+        assert!(
+            err.contains("secret.csv") && err.contains("only under"),
+            "{sql}: {err}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn json_columns_keep_the_order_of_the_file_keys() {
     let dir = tempfile::tempdir().unwrap();

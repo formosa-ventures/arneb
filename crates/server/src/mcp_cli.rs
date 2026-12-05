@@ -47,6 +47,16 @@ pub(crate) struct McpArgs {
           conflicts_with = "url")]
     memory_limit: Option<usize>,
 
+    /// Let queries read any file the process can (`read_parquet('...')`,
+    /// `FROM 'path'`). By default they may read only under the given paths,
+    /// or the current directory when none is given. Local mode only.
+    #[arg(long, conflicts_with = "url")]
+    allow_any_path: bool,
+
+    /// Give up on a request to --url after this many seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = 300, requires = "url")]
+    timeout: u64,
+
     /// Relay to this server's MCP endpoint instead of running an engine
     /// (proxy mode), e.g. `https://db.internal:6432/mcp`. The token comes
     /// from `ARNEB_TOKEN` or --token-file.
@@ -74,7 +84,7 @@ pub(crate) fn run(args: McpArgs) -> i32 {
     };
     let result = runtime.block_on(async {
         match args.url.clone() {
-            Some(url) => proxy(&url, token(&args)?).await,
+            Some(url) => proxy(&url, token(&args)?, args.timeout).await,
             None => local(&args).await,
         }
     });
@@ -106,7 +116,8 @@ fn token(args: &McpArgs) -> Result<String, String> {
 }
 
 /// The data files `path` names: itself, or a directory's data files in
-/// name order (not its subdirectories).
+/// name order (not its subdirectories; none is fine, as the directory is
+/// still where queries may read files).
 fn data_files(path: &str) -> Result<Vec<String>, String> {
     if path.contains("://") || !Path::new(path).is_dir() {
         return Ok(vec![path.to_string()]);
@@ -116,11 +127,6 @@ fn data_files(path: &str) -> Result<Vec<String>, String> {
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && crate::sql::is_data_file(p))
         .collect();
-    if files.is_empty() {
-        return Err(format!(
-            "{path} has no .parquet, .csv, .json, .ndjson or .jsonl files"
-        ));
-    }
     files.sort();
     Ok(files
         .into_iter()
@@ -133,6 +139,13 @@ async fn local(args: &McpArgs) -> Result<(), String> {
     let mut options = arneb::OpenOptions::default().with_read_only(!args.allow_write);
     if let Some(bytes) = args.memory_limit {
         options = options.with_memory_limit(bytes);
+    }
+    if !args.allow_any_path {
+        options = options.with_file_roots(if args.paths.is_empty() {
+            vec![".".to_string()]
+        } else {
+            args.paths.clone()
+        });
     }
     let conn = arneb::Connection::open_in_memory_with(options).map_err(|e| e.to_string())?;
     for path in &args.paths {
@@ -230,8 +243,9 @@ fn local_state(
 /// server's replies to stdout, one per line. `/mcp` is stateless, so each
 /// message is its own POST; requests are sent as they arrive and their
 /// replies written as they come back.
-async fn proxy(url: &str, token: String) -> Result<(), String> {
+async fn proxy(url: &str, token: String, timeout_secs: u64) -> Result<(), String> {
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("cannot start an HTTP client: {e}"))?;
     let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
@@ -250,7 +264,7 @@ async fn proxy(url: &str, token: String) -> Result<(), String> {
         tasks.spawn(async move {
             let replies = match relay(&client, &url, &token, &line).await {
                 Ok(replies) => replies,
-                Err(message) => error_reply(&line, &message).into_iter().collect(),
+                Err(message) => error_replies(&line, &message),
             };
             let mut out = out.lock().await;
             for reply in replies {
@@ -303,40 +317,69 @@ async fn relay(
         });
     }
     if event_stream {
-        // Server-sent events: each `data:` line is one message.
-        return Ok(body
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-            .collect());
+        return Ok(sse_messages(&body).iter().map(|m| one_line(m)).collect());
     }
     let body = body.trim();
     Ok(if body.is_empty() {
         Vec::new()
     } else {
-        // One message per line on stdout: re-serialize to drop newlines.
-        vec![serde_json::from_str::<serde_json::Value>(body)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|_| body.replace('\n', " "))]
+        vec![one_line(body)]
     })
 }
 
-/// The JSON-RPC error reply to `request` when relaying it failed; `None`
-/// for a notification, which gets no reply.
-fn error_reply(request: &str, message: &str) -> Option<String> {
-    let id = serde_json::from_str::<serde_json::Value>(request)
-        .ok()?
-        .get("id")
-        .cloned()?;
-    Some(
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32603, "message": message},
+/// The messages in a server-sent event stream: one per event, its `data:`
+/// lines joined with newlines (events end at a blank line).
+fn sse_messages(body: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut data: Vec<&str> = Vec::new();
+    for line in body.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if !data.is_empty() {
+                let message = data.join("\n");
+                if !message.trim().is_empty() {
+                    messages.push(message);
+                }
+                data.clear();
+            }
+        } else if let Some(d) = line.strip_prefix("data:") {
+            data.push(d.strip_prefix(' ').unwrap_or(d));
+        }
+    }
+    messages
+}
+
+/// One message per line on stdout: re-serialize to drop newlines.
+fn one_line(message: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(message)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| message.replace(['\r', '\n'], " "))
+}
+
+/// The JSON-RPC error replies to `request` when relaying it failed: one
+/// for a request, none for a notification, and for a batch one array with
+/// a reply per request in it (none when it holds only notifications).
+fn error_replies(request: &str, message: &str) -> Vec<String> {
+    let reply = |item: &serde_json::Value| {
+        item.get("id").map(|id| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32603, "message": message},
+            })
         })
-        .to_string(),
-    )
+    };
+    match serde_json::from_str::<serde_json::Value>(request) {
+        Ok(serde_json::Value::Array(items)) => {
+            let replies: Vec<_> = items.iter().filter_map(reply).collect();
+            if replies.is_empty() {
+                Vec::new()
+            } else {
+                vec![serde_json::Value::Array(replies).to_string()]
+            }
+        }
+        Ok(item) => reply(&item).map(|r| r.to_string()).into_iter().collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -345,16 +388,44 @@ mod tests {
 
     #[test]
     fn a_failed_request_gets_an_error_reply_and_a_notification_none() {
-        let reply = error_reply(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#, "down")
-            .expect("a reply");
-        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let replies = error_replies(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#, "down");
+        assert_eq!(replies.len(), 1);
+        let reply: serde_json::Value = serde_json::from_str(&replies[0]).unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["error"]["message"], "down");
-        assert!(error_reply(
+        assert!(error_replies(
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             "x"
         )
-        .is_none());
+        .is_empty());
+    }
+
+    #[test]
+    fn a_failed_batch_gets_one_array_of_error_replies() {
+        let replies = error_replies(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"a"},
+                {"jsonrpc":"2.0","method":"notifications/x"},
+                {"jsonrpc":"2.0","id":"b","method":"c"}]"#,
+            "down",
+        );
+        assert_eq!(replies.len(), 1);
+        let reply: serde_json::Value = serde_json::from_str(&replies[0]).unwrap();
+        let ids: Vec<_> = reply
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect();
+        assert_eq!(ids, [serde_json::json!(1), serde_json::json!("b")]);
+        assert!(error_replies(r#"[{"jsonrpc":"2.0","method":"n"}]"#, "x").is_empty());
+    }
+
+    #[test]
+    fn an_event_s_data_lines_make_one_message() {
+        let body = "event: message\ndata: {\"a\":\ndata: 1}\n\ndata: {\"b\":2}\n\n: comment\n";
+        let messages = sse_messages(body);
+        assert_eq!(messages, ["{\"a\":\n1}", "{\"b\":2}"]);
+        assert_eq!(one_line(&messages[0]), r#"{"a":1}"#);
     }
 
     #[test]
@@ -377,6 +448,8 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.parquet", "b.csv"]);
         let empty = tempfile::tempdir().unwrap();
-        assert!(data_files(&empty.path().display().to_string()).is_err());
+        assert!(data_files(&empty.path().display().to_string())
+            .unwrap()
+            .is_empty());
     }
 }

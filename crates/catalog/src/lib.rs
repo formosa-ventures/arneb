@@ -548,6 +548,12 @@ impl CatalogManager {
         &self,
         request: &FileWriteRequest,
     ) -> Result<Box<dyn FileSink>, CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::AccessDenied(format!(
+                "Cannot write {} (this engine is read-only)",
+                request.path
+            )));
+        }
         let files = match &self.files {
             Some(files) if files.writes => files,
             _ => {

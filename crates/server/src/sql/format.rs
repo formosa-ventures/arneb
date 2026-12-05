@@ -112,15 +112,219 @@ pub(crate) fn write_text(
     }
 }
 
+/// Writes one result as its batches arrive. Every format but
+/// [`OutputFormat::Table`] (whose column widths depend on every row) writes
+/// each batch at once, so a large result is never held whole.
+pub(crate) struct ResultWriter {
+    format: OutputFormat,
+    /// Batches written so far.
+    batches: usize,
+    /// Rows written so far.
+    rows: usize,
+    /// [`OutputFormat::Json`]: whether an object (and so the `[`) has been
+    /// written.
+    json_objects: bool,
+    /// [`OutputFormat::Table`]: the rows, until the end.
+    held: Vec<RecordBatch>,
+    /// [`OutputFormat::Parquet`]: the file, and once opened, the
+    /// temporary file beside it that replaces it in [`Self::finish`] and
+    /// the writer into that.
+    parquet: Option<(std::path::PathBuf, Option<ParquetOut>)>,
+}
+
+/// A Parquet result being written: into a temporary file in the
+/// destination's directory, renamed over the destination only once the
+/// whole result is written, so a statement that fails or is stopped
+/// part-way leaves an existing file as it was (and no file with no
+/// footer). Dropped unfinished, the temporary file is removed.
+struct ParquetOut {
+    temp: tempfile::NamedTempFile,
+    writer: parquet::arrow::ArrowWriter<std::fs::File>,
+}
+
+impl ResultWriter {
+    /// A writer for `format`; Parquet needs `parquet_path`, the file to
+    /// replace.
+    pub(crate) fn new(format: OutputFormat, parquet_path: Option<&Path>) -> Self {
+        Self {
+            format,
+            batches: 0,
+            rows: 0,
+            json_objects: false,
+            held: Vec::new(),
+            parquet: parquet_path.map(|p| (p.to_path_buf(), None)),
+        }
+    }
+
+    /// Whether this writer writes its own file (Parquet) rather than text.
+    pub(crate) fn writes_file(&self) -> bool {
+        self.format == OutputFormat::Parquet
+    }
+
+    /// Writes the next batch (text formats to `out`).
+    pub(crate) fn write(&mut self, batch: &RecordBatch, out: &mut dyn Write) -> Result<(), String> {
+        let first = self.batches == 0;
+        self.batches += 1;
+        self.rows += batch.num_rows();
+        match self.format {
+            OutputFormat::Table => {
+                self.held.push(batch.clone());
+                Ok(())
+            }
+            OutputFormat::Parquet => self.write_parquet(&batch.schema(), Some(batch)),
+            OutputFormat::Csv | OutputFormat::Tsv => write_csv(self.format, batch, first, out),
+            OutputFormat::Ndjson => {
+                let mut writer = arrow_json::WriterBuilder::new()
+                    .with_explicit_nulls(true)
+                    .build::<_, arrow_json::writer::LineDelimited>(&mut *out);
+                writer.write(batch).map_err(|e| e.to_string())?;
+                writer.finish().map_err(|e| e.to_string())
+            }
+            OutputFormat::Json => {
+                // One array across batches: each batch's objects, joined.
+                let mut buffer = Vec::new();
+                {
+                    let mut writer = arrow_json::WriterBuilder::new()
+                        .with_explicit_nulls(true)
+                        .build::<_, arrow_json::writer::JsonArray>(&mut buffer);
+                    writer.write(batch).map_err(|e| e.to_string())?;
+                    writer.finish().map_err(|e| e.to_string())?;
+                }
+                let objects = buffer
+                    .strip_prefix(b"[")
+                    .and_then(|b| b.strip_suffix(b"]"))
+                    .unwrap_or(&buffer);
+                if objects.is_empty() {
+                    return Ok(());
+                }
+                let lead: &[u8] = if self.json_objects { b"," } else { b"[" };
+                self.json_objects = true;
+                out.write_all(lead).map_err(|e| e.to_string())?;
+                out.write_all(objects).map_err(|e| e.to_string())
+            }
+            OutputFormat::Markdown => {
+                if first {
+                    write_markdown_header(&batch.schema(), out)?;
+                }
+                write_markdown_rows(batch, out)
+            }
+        }
+    }
+
+    /// Ends the result; `schema` gives the header of a result with no rows.
+    pub(crate) fn finish(mut self, schema: &SchemaRef, out: &mut dyn Write) -> Result<(), String> {
+        let none = self.batches == 0;
+        match self.format {
+            OutputFormat::Table => write_text(OutputFormat::Table, schema, &self.held, out),
+            OutputFormat::Parquet => {
+                self.write_parquet(schema, None)?;
+                let (path, out) = self.parquet.take().expect("opened by write_parquet");
+                let out = out.expect("opened by write_parquet");
+                let err =
+                    |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
+                out.writer.close().map_err(|e| err(&e))?;
+                // An existing file keeps its permissions.
+                if let Ok(existing) = std::fs::metadata(&path) {
+                    std::fs::set_permissions(out.temp.path(), existing.permissions())
+                        .map_err(|e| err(&e))?;
+                }
+                out.temp.persist(&path).map_err(|e| err(&e.error))?;
+                Ok(())
+            }
+            OutputFormat::Csv | OutputFormat::Tsv if none => write_csv(
+                self.format,
+                &RecordBatch::new_empty(schema.clone()),
+                true,
+                out,
+            ),
+            OutputFormat::Csv | OutputFormat::Tsv | OutputFormat::Ndjson => Ok(()),
+            OutputFormat::Json => {
+                let text: &[u8] = if self.json_objects { b"]\n" } else { b"[]\n" };
+                out.write_all(text).map_err(|e| e.to_string())
+            }
+            OutputFormat::Markdown if none => write_markdown_header(schema, out),
+            OutputFormat::Markdown => Ok(()),
+        }
+    }
+
+    /// Opens the temporary Parquet file on first use, then writes `batch`.
+    fn write_parquet(
+        &mut self,
+        schema: &SchemaRef,
+        batch: Option<&RecordBatch>,
+    ) -> Result<(), String> {
+        let Some((path, out)) = &mut self.parquet else {
+            return Err("Parquet output goes to a file".to_string());
+        };
+        let err = |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
+        if out.is_none() {
+            let dir = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".arneb-sql-");
+            // The mode a new file gets (0666 less the umask), not 0600: it
+            // becomes the destination.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let temp = builder.tempfile_in(dir).map_err(|e| err(&e))?;
+            let file = temp.reopen().map_err(|e| err(&e))?;
+            let writer = parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None)
+                .map_err(|e| err(&e))?;
+            *out = Some(ParquetOut { temp, writer });
+        }
+        if let Some(batch) = batch {
+            let out = out.as_mut().expect("opened above");
+            out.writer.write(batch).map_err(|e| err(&e))?;
+        }
+        Ok(())
+    }
+}
+
+/// One batch of CSV (or TSV), with the header line when `header`.
+fn write_csv(
+    format: OutputFormat,
+    batch: &RecordBatch,
+    header: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let delimiter = if format == OutputFormat::Csv {
+        b','
+    } else {
+        b'\t'
+    };
+    let mut writer = arrow_csv::WriterBuilder::new()
+        .with_header(header)
+        .with_delimiter(delimiter)
+        .build(out);
+    writer.write(batch).map_err(|e| e.to_string())
+}
+
 fn write_markdown(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
+    write_markdown_header(schema, out)?;
+    for batch in batches {
+        write_markdown_rows(batch, out)?;
+    }
+    Ok(())
+}
+
+fn markdown_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ")
+}
+
+/// The header and alignment lines of a markdown table.
+fn write_markdown_header(schema: &SchemaRef, out: &mut dyn Write) -> Result<(), String> {
     let mut text = String::from("|");
     for field in schema.fields() {
-        text.push_str(&format!(" {} |", cell(field.name())));
+        text.push_str(&format!(" {} |", markdown_cell(field.name())));
     }
     text.push_str("\n|");
     for field in schema.fields() {
@@ -128,44 +332,31 @@ fn write_markdown(
         text.push_str(if numeric { " ---: |" } else { " --- |" });
     }
     text.push('\n');
-    let options = FormatOptions::default().with_null(NULL);
-    for batch in batches {
-        let formatters = batch
-            .columns()
-            .iter()
-            .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for row in 0..batch.num_rows() {
-            text.push('|');
-            for formatter in &formatters {
-                let value = formatter
-                    .value(row)
-                    .try_to_string()
-                    .map_err(|e| e.to_string())?;
-                text.push_str(&format!(" {} |", cell(&value)));
-            }
-            text.push('\n');
-        }
-    }
     out.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// Writes a result to the Parquet file at `path`, replacing it.
-pub(crate) fn write_parquet(
-    path: &Path,
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-) -> Result<(), String> {
-    let err = |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
-    let file = std::fs::File::create(path).map_err(|e| err(&e))?;
-    let mut writer =
-        parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None).map_err(|e| err(&e))?;
-    for batch in batches {
-        writer.write(batch).map_err(|e| err(&e))?;
+/// One batch's rows of a markdown table.
+fn write_markdown_rows(batch: &RecordBatch, out: &mut dyn Write) -> Result<(), String> {
+    let options = FormatOptions::default().with_null(NULL);
+    let formatters = batch
+        .columns()
+        .iter()
+        .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    for row in 0..batch.num_rows() {
+        text.push('|');
+        for formatter in &formatters {
+            let value = formatter
+                .value(row)
+                .try_to_string()
+                .map_err(|e| e.to_string())?;
+            text.push_str(&format!(" {} |", markdown_cell(&value)));
+        }
+        text.push('\n');
     }
-    writer.close().map_err(|e| err(&e))?;
-    Ok(())
+    out.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// The SQL (Trino) name of an Arrow type, as `\d` and `.schema` show it.
@@ -286,6 +477,47 @@ mod tests {
 
     use super::*;
 
+    /// Streaming a result batch by batch writes exactly what writing it
+    /// whole does, in every text format, with empty batches in between and
+    /// for a result with no rows.
+    #[test]
+    fn writing_batch_by_batch_matches_writing_the_whole_result() {
+        let (schema, batches) = sample();
+        let empty = RecordBatch::new_empty(schema.clone());
+        let mut split: Vec<RecordBatch> = vec![empty.clone()];
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                split.push(batch.slice(row, 1));
+                split.push(empty.clone());
+            }
+        }
+        for format in [
+            OutputFormat::Table,
+            OutputFormat::Csv,
+            OutputFormat::Tsv,
+            OutputFormat::Json,
+            OutputFormat::Ndjson,
+            OutputFormat::Markdown,
+        ] {
+            for (whole, pieces) in [(&batches[..], &split[..]), (&[][..], &[empty.clone()][..])] {
+                let mut expected = Vec::new();
+                write_text(format, &schema, whole, &mut expected).unwrap();
+                let mut streamed = Vec::new();
+                let mut writer = ResultWriter::new(format, None);
+                for piece in pieces {
+                    writer.write(piece, &mut streamed).unwrap();
+                }
+                writer.finish(&schema, &mut streamed).unwrap();
+                assert_eq!(
+                    String::from_utf8(streamed).unwrap(),
+                    String::from_utf8(expected).unwrap(),
+                    "{format:?} with {} rows",
+                    whole.iter().map(RecordBatch::num_rows).sum::<usize>()
+                );
+            }
+        }
+    }
+
     fn sample() -> (SchemaRef, Vec<RecordBatch>) {
         let schema: SchemaRef = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -356,7 +588,11 @@ mod tests {
         let (schema, batches) = sample();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.parquet");
-        write_parquet(&path, &schema, &batches).unwrap();
+        let mut writer = ResultWriter::new(OutputFormat::Parquet, Some(&path));
+        for batch in &batches {
+            writer.write(batch, &mut std::io::sink()).unwrap();
+        }
+        writer.finish(&schema, &mut std::io::sink()).unwrap();
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
             std::fs::File::open(&path).unwrap(),
         )

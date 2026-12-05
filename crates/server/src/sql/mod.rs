@@ -256,44 +256,59 @@ impl Session {
 
     fn run_sql(&mut self, sql: &str) -> Result<(), String> {
         let started = Instant::now();
-        let conn = self.conn.clone();
-        let sql = sql.to_string();
-        let result = self.block_on(async move {
-            tokio::select! {
-                result = conn.sql(&sql) => result.map_err(|e| e.to_string()),
-                // Dropping the statement's future stops it.
-                _ = tokio::signal::ctrl_c() => Err("statement cancelled".to_string()),
+        // Started now; dropping the stream (an error below, Ctrl-C) stops it.
+        let mut stream = {
+            let _guard = self.runtime.as_ref().map(|r| r.enter());
+            self.conn.sql_stream(sql)
+        };
+        let parquet_path = match (&self.format, &self.output) {
+            (OutputFormat::Parquet, Output::File { path, .. }) => Some(path.clone()),
+            _ => None,
+        };
+        let mut writer = format::ResultWriter::new(self.format, parquet_path.as_deref());
+        loop {
+            let next = self.block_on(async {
+                tokio::select! {
+                    next = stream.next() => next.map_err(|e| e.to_string()),
+                    _ = tokio::signal::ctrl_c() => Err("statement cancelled".to_string()),
+                }
+            })?;
+            let Some(batch) = next else { break };
+            self.check_parquet_output(&writer)?;
+            if writer.writes_file() {
+                writer.write(&batch, &mut std::io::sink())?;
+            } else {
+                self.with_output(|out| writer.write(&batch, out))?;
             }
-        })?;
+        }
         let elapsed = started.elapsed();
-        self.emit(&result.schema(), result.batches())?;
+        let schema = stream.schema().expect("an ended stream knows its columns");
+        // A statement with no result columns (`CREATE TABLE`, `DROP TABLE`)
+        // has nothing to show.
+        if !schema.fields().is_empty() {
+            self.check_parquet_output(&writer)?;
+            if writer.writes_file() {
+                writer.finish(&schema, &mut std::io::sink())?;
+            } else {
+                self.with_output(|out| writer.finish(&schema, out))?;
+            }
+        }
         if self.timing {
             eprintln!("Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
         }
         Ok(())
     }
 
-    /// Writes a result in the current format to the current output.
-    fn emit(&mut self, schema: &SchemaRef, batches: &[RecordBatch]) -> Result<(), String> {
-        // A statement with no result columns (`CREATE TABLE`, `DROP TABLE`)
-        // has nothing to show.
-        if schema.fields().is_empty() {
-            return Ok(());
+    /// Parquet output needs a file to write.
+    fn check_parquet_output(&self, writer: &format::ResultWriter) -> Result<(), String> {
+        if writer.writes_file() && matches!(self.output, Output::Stdout) {
+            return Err(
+                "parquet output writes a file: name it with \\o FILE, or pick a text \
+                 format with .mode"
+                    .to_string(),
+            );
         }
-        if self.format == OutputFormat::Parquet {
-            return match &self.output {
-                Output::File { path, .. } => {
-                    let path = path.clone();
-                    format::write_parquet(&path, schema, batches)
-                }
-                Output::Stdout => Err(
-                    "parquet output writes a file: name it with \\o FILE, or pick a text \
-                     format with .mode"
-                        .to_string(),
-                ),
-            };
-        }
-        self.emit_text(self.format, schema, batches)
+        Ok(())
     }
 
     fn emit_text(

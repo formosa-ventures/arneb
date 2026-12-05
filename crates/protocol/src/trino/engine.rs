@@ -113,6 +113,10 @@ impl BatchSink for FirstSchema<'_> {
     fn reset(&mut self) {
         self.sink.reset();
     }
+
+    fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
+        self.sink.ready()
+    }
 }
 
 impl Engine {

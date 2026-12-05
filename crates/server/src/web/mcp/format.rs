@@ -1,7 +1,9 @@
 //! Rows as CSV or a markdown table instead of JSON arrays, for the tools
 //! that return them (`format` on sample_table, submit_query,
-//! get_query_status and fetch_results). A model reads far fewer tokens for
-//! `a,b\n1,x` than for `[[1,"x"]]` with every page's keys around it.
+//! get_query_status and fetch_results). JSON rows are already arrays of
+//! values, so CSV saves only the brackets and quotes (about 4% of the
+//! tokens on a TPC-H SF1 transcript, `benchmarks/mcp-tokens`); markdown is
+//! for showing rows to a person and is larger.
 //!
 //! The JSON body is the same as with `format: json`, except that the page's
 //! `rows` becomes `text`, the rows in the requested format, and the body

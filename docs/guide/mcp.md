@@ -455,6 +455,12 @@ makes it larger than JSON. NULL is `NULL` there, the same as the string
 row value is its JSON text. The page byte budget still counts the JSON form
 of the rows, so a CSV page holds the same rows as a JSON one.
 
+Measured on an agent exploring TPC-H SF1 ([`benchmarks/mcp-tokens`](https://github.com/formosa-ventures/arneb/tree/main/benchmarks/mcp-tokens)),
+CSV takes 4% fewer tokens than JSON and markdown 16% more. What saves far
+more is not paging through a truncated result: asking with an aggregate
+instead (the first page's `truncated_summary` shows the shape of the rows)
+cut that transcript to a third of the tokens.
+
 ### Profiling a table
 
 `profile_table` runs one query over the first `rows` rows of a table

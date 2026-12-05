@@ -251,6 +251,8 @@ dependencies = [
  "futures",
  "object_store",
  "parquet",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

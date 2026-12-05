@@ -31,13 +31,13 @@ async fn demo() -> arneb::Result<()> {
 ## API
 
 - **`Connection::open_in_memory()`** opens an engine with no tables. Clones share the tables.
-- **`sql()`** returns the whole result; **`sql_stream()`** returns a `ResultStream` whose `next()` yields batches as they are produced, holding the statement back while a few are unread. Dropping the stream stops the statement.
   - Memory is unlimited by default. `open_in_memory_with(OpenOptions::default().with_memory_limit(bytes))` caps it: joins, aggregations and sorts spill to stay under it.
-- **`register_batches`, `register_parquet` and `register_csv`** add tables. `register_batches_with_schema` also takes an empty table, such as a zero-row result.
+- **`register_batches`, `register_parquet` and `register_csv`** add tables. A Parquet or CSV table is read-only: `INSERT`, `DELETE` and `DROP TABLE` on it fail naming the file, and `CREATE TABLE` with its name fails as already existing. `register_batches_with_schema` also takes an empty table, such as a zero-row result.
   - Parquet and CSV files are read when queried; Parquet gets row-group pruning and predicate pushdown.
   - CSV columns are inferred from the header and the first 8 MiB.
   - Paths are local, or `s3://` URIs, with credentials from the standard AWS environment variables.
 - **`sql(&str)`** returns a `QueryResult`: its schema and batches, also available as a stream. Queries can also read files directly, with `read_parquet`, `read_csv`, `read_json` or `FROM 'path'` (see [Reading files](/sql/files)).
+- **`sql_stream(&str)`** returns a `ResultStream` whose `next()` yields batches as they are produced, holding the statement back while a few are unread, so a large result never sits in memory whole. Dropping the stream stops the statement. After `Ok(None)` or an error the stream has ended, and later calls answer the same.
 - **`tables()` and `table_schema(name)`** list the registered tables and give a table's columns as an Arrow schema.
 - **`prepare(sql)` and `Statement::query(&[Value])`** bind `$1`, `$2`, ... as typed literals. A string stays one value whatever it contains. The number of values must match the highest `$N`.
 - **`cancel()`** stops every running statement on the connection and its clones. To stop one statement, drop its `sql()` future.

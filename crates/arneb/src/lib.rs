@@ -283,6 +283,7 @@ impl Connection {
             task: Some(task),
             schema: None,
             cancelled: self.inner.cancel.subscribe(),
+            ended: None,
         }
     }
 
@@ -518,6 +519,17 @@ pub struct ResultStream {
     task: Option<AbortOnDrop<std::result::Result<SchemaRef, ArnebError>>>,
     schema: Option<SchemaRef>,
     cancelled: watch::Receiver<u64>,
+    /// How the stream ended, once it has.
+    ended: Option<Ended>,
+}
+
+/// How a [`ResultStream`] ended, so later calls answer the same.
+#[derive(Debug, Clone)]
+enum Ended {
+    Done,
+    Cancelled,
+    /// The statement failed with this message.
+    Failed(String),
 }
 
 impl std::fmt::Debug for ResultStream {
@@ -529,8 +541,30 @@ impl std::fmt::Debug for ResultStream {
 impl ResultStream {
     /// The next batch; `Ok(None)` once every batch has been returned. A
     /// statement that fails part-way fails here, after the batches it
-    /// produced before.
+    /// produced before. The stream has ended after `Ok(None)` or an error,
+    /// and later calls answer the same way: `Ok(None)`, or an error again
+    /// ([`Error::Cancelled`], or [`Error::Invalid`] with the failure's
+    /// message), never a normal end after a failure.
     pub async fn next(&mut self) -> Result<Option<RecordBatch>> {
+        match &self.ended {
+            None => {}
+            Some(Ended::Done) => return Ok(None),
+            Some(Ended::Cancelled) => return Err(Error::Cancelled),
+            Some(Ended::Failed(message)) => {
+                return Err(Error::Invalid(format!("the statement failed: {message}")))
+            }
+        }
+        let result = self.advance().await;
+        match &result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.ended = Some(Ended::Done),
+            Err(Error::Cancelled) => self.ended = Some(Ended::Cancelled),
+            Err(e) => self.ended = Some(Ended::Failed(e.to_string())),
+        }
+        result
+    }
+
+    async fn advance(&mut self) -> Result<Option<RecordBatch>> {
         let received = tokio::select! {
             // A cancel wins over a batch that is already waiting.
             biased;

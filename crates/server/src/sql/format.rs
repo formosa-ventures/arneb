@@ -126,11 +126,20 @@ pub(crate) struct ResultWriter {
     json_objects: bool,
     /// [`OutputFormat::Table`]: the rows, until the end.
     held: Vec<RecordBatch>,
-    /// [`OutputFormat::Parquet`]: the file, and the writer once opened.
-    parquet: Option<(
-        std::path::PathBuf,
-        Option<parquet::arrow::ArrowWriter<std::fs::File>>,
-    )>,
+    /// [`OutputFormat::Parquet`]: the file, and once opened, the
+    /// temporary file beside it that replaces it in [`Self::finish`] and
+    /// the writer into that.
+    parquet: Option<(std::path::PathBuf, Option<ParquetOut>)>,
+}
+
+/// A Parquet result being written: into a temporary file in the
+/// destination's directory, renamed over the destination only once the
+/// whole result is written, so a statement that fails or is stopped
+/// part-way leaves an existing file as it was (and no file with no
+/// footer). Dropped unfinished, the temporary file is removed.
+struct ParquetOut {
+    temp: tempfile::NamedTempFile,
+    writer: parquet::arrow::ArrowWriter<std::fs::File>,
 }
 
 impl ResultWriter {
@@ -209,11 +218,17 @@ impl ResultWriter {
             OutputFormat::Table => write_text(OutputFormat::Table, schema, &self.held, out),
             OutputFormat::Parquet => {
                 self.write_parquet(schema, None)?;
-                let (path, writer) = self.parquet.take().expect("opened by write_parquet");
-                writer
-                    .expect("opened by write_parquet")
-                    .close()
-                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                let (path, out) = self.parquet.take().expect("opened by write_parquet");
+                let out = out.expect("opened by write_parquet");
+                let err =
+                    |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
+                out.writer.close().map_err(|e| err(&e))?;
+                // An existing file keeps its permissions.
+                if let Ok(existing) = std::fs::metadata(&path) {
+                    std::fs::set_permissions(out.temp.path(), existing.permissions())
+                        .map_err(|e| err(&e))?;
+                }
+                out.temp.persist(&path).map_err(|e| err(&e.error))?;
                 Ok(())
             }
             OutputFormat::Csv | OutputFormat::Tsv if none => write_csv(
@@ -232,27 +247,39 @@ impl ResultWriter {
         }
     }
 
-    /// Opens the Parquet file on first use (replacing it), then writes
-    /// `batch`.
+    /// Opens the temporary Parquet file on first use, then writes `batch`.
     fn write_parquet(
         &mut self,
         schema: &SchemaRef,
         batch: Option<&RecordBatch>,
     ) -> Result<(), String> {
-        let Some((path, writer)) = &mut self.parquet else {
+        let Some((path, out)) = &mut self.parquet else {
             return Err("Parquet output goes to a file".to_string());
         };
         let err = |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
-        if writer.is_none() {
-            let file = std::fs::File::create(&*path).map_err(|e| err(&e))?;
-            *writer = Some(
-                parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None)
-                    .map_err(|e| err(&e))?,
-            );
+        if out.is_none() {
+            let dir = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".arneb-sql-");
+            // The mode a new file gets (0666 less the umask), not 0600: it
+            // becomes the destination.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let temp = builder.tempfile_in(dir).map_err(|e| err(&e))?;
+            let file = temp.reopen().map_err(|e| err(&e))?;
+            let writer = parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None)
+                .map_err(|e| err(&e))?;
+            *out = Some(ParquetOut { temp, writer });
         }
         if let Some(batch) = batch {
-            let w = writer.as_mut().expect("opened above");
-            w.write(batch).map_err(|e| err(&e))?;
+            let out = out.as_mut().expect("opened above");
+            out.writer.write(batch).map_err(|e| err(&e))?;
         }
         Ok(())
     }

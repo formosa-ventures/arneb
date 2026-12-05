@@ -28,6 +28,13 @@ those characters are read as a glob or URL escape.
 | `.csv` | CSV with a header line; types inferred from the first 8 MiB |
 | `.json`, `.ndjson`, `.jsonl` | Newline-delimited JSON, loaded into memory |
 
+Parquet and CSV tables are read-only. `INSERT`, `DELETE` and `DROP TABLE` on
+one fail with `table t is a read-only file table (t.csv)` (SQLSTATE `25006`
+over pgwire), and `CREATE TABLE` with its name fails as already existing.
+Write to a new table instead: `CREATE TABLE t2 AS SELECT * FROM t`. A JSON
+file is copied into an in-memory table, so writes to it change that copy,
+never the file.
+
 Paths are local, or `s3://` URIs with credentials from the standard AWS
 environment variables. Queries can also read files without opening them first:
 `read_parquet('x/*.parquet')`, `read_csv(...)`, `read_json(...)` and
@@ -92,7 +99,9 @@ A meta command starts a line, where a statement would start.
 | `.help`, `\?` | List the commands |
 | `.quit`, `.exit`, `\q` | Exit |
 
-`--timing` turns timing on from the start.
+`--timing` turns timing on from the start. Rows are written as they are
+produced, so the time runs until the last row is written: with output
+piped to a pager, it includes the time spent reading.
 
 ## Limits
 

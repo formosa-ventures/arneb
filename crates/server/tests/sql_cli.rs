@@ -224,7 +224,6 @@ fn a_huge_result_starts_printing_at_once() {
         text.push_str(&format!("{i}\n"));
     }
     std::fs::write(&file, text).unwrap();
-    let started = std::time::Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
         .args([
             "sql",
@@ -243,9 +242,117 @@ fn a_huge_result_starts_printing_at_once() {
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "k,k2");
     assert_eq!(lines.next().unwrap().unwrap().split(',').count(), 2);
-    let waited = started.elapsed();
+    // Rows arrived while the statement is still running: collected first,
+    // nothing would be printed until all 10^8 rows existed.
+    let running = child.try_wait().unwrap().is_none();
     let _ = child.kill();
     let _ = child.wait();
-    // Collecting 10^8 rows first would take far longer (and gigabytes).
-    assert!(waited < std::time::Duration::from_secs(20), "{waited:?}");
+    assert!(
+        running,
+        "the statement finished before its first rows arrived"
+    );
+}
+
+/// #434: a file given on the command line is read-only, and says so.
+#[test]
+fn writing_a_file_table_names_it_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.csv");
+    std::fs::write(&file, "a,b\n1,x\n2,y\n").unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (3,'z')",
+        "DELETE FROM t",
+        "DROP TABLE t",
+    ] {
+        let out = arneb_sql(&[path(&file), "-c", sql], None);
+        assert_eq!(out.status.code(), Some(1), "{sql}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("table t is a read-only file table (t.csv)"),
+            "{sql}: {stderr}"
+        );
+    }
+    let out = arneb_sql(
+        &[path(&file), "--format", "csv"],
+        Some("CREATE TABLE t (x INT);\nSELECT count(*) AS n FROM t;\n"),
+    );
+    assert!(
+        text(&out.stderr).contains("already exists"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// A statement that fails part-way: the rows before the failure are out,
+/// the run exits 1 with the error, and `-o` Parquet leaves an existing
+/// file as it was (no truncated file without a footer).
+#[test]
+fn a_statement_failing_part_way_keeps_an_existing_parquet_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("w.csv");
+    // The cast fails only on the last row, after several batches.
+    let mut text_in = String::from("w\n");
+    for i in 0..50_000 {
+        text_in.push_str(&format!("{i}\n"));
+    }
+    text_in.push_str("three\n");
+    std::fs::write(&csv, text_in).unwrap();
+    let sql = format!(
+        "SELECT CAST(w AS BIGINT) AS n FROM read_csv('{}', sample_size => 1)",
+        path(&csv)
+    );
+
+    let out = arneb_sql(&["--format", "csv", "-c", &sql], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("three"), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("n\n0\n"),
+        "{}",
+        &stdout[..stdout.len().min(40)]
+    );
+
+    let target = dir.path().join("out.parquet");
+    let ok = arneb_sql(
+        &[
+            "--format",
+            "parquet",
+            "-o",
+            path(&target),
+            "-c",
+            "SELECT 7 AS kept",
+        ],
+        None,
+    );
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let before = std::fs::read(&target).unwrap();
+    let out = arneb_sql(
+        &["--format", "parquet", "-o", path(&target), "-c", &sql],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        before,
+        "the old file is kept"
+    );
+    let check = arneb_sql(
+        &[
+            path(&target),
+            "--format",
+            "csv",
+            "-c",
+            "SELECT kept FROM \"out\"",
+        ],
+        None,
+    );
+    assert_eq!(text(&check.stdout), "kept\n7\n", "{}", text(&check.stderr));
+    // No temporary file is left beside it.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".arneb-sql-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }

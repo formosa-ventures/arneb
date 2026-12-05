@@ -216,6 +216,8 @@ with access rules needs the list. Other users get a permission error
 
 Only the coordinator (or a standalone server) needs the settings. Embedded
 mode (the `arneb` crate and `arneb sql`) runs in your own process, so
-reading files is always on there. When
+reading and writing files are always on there (a read-only connection
+refuses `COPY ... TO`, and `arneb mcp` limits both to the paths it was
+given). When
 reading files is off, `read_parquet` and quoted paths fail with
 `reading files directly is turned off on this server`.

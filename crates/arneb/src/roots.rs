@@ -52,7 +52,8 @@ impl Roots {
             })
             .collect();
         Err(CatalogError::AccessDenied(format!(
-            "Cannot {verb} {path}: files may be read directly only under {}",
+            "Cannot {verb} {path}: files may be {} directly only under {}",
+            if verb == "write" { "written" } else { "read" },
             if roots.is_empty() {
                 "no path (none was given)".to_string()
             } else {

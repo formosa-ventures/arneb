@@ -90,8 +90,8 @@ struct SampleArgs {
     /// Rows to return (default {sample_rows}, at most {max_sample_rows}).
     rows: Option<usize>,
     /// How rows come back: `json` (arrays of values, the default), `csv`
-    /// or `markdown`. csv and markdown put the rows in the page's `text`
-    /// and take fewer tokens to read.
+    /// or `markdown`, both as the page's `text`. csv is a little smaller
+    /// than json; markdown is larger, for showing rows to a person.
     format: Option<RowFormat>,
 }
 
@@ -136,8 +136,8 @@ struct SubmitArgs {
     /// (default 0, at most {max_wait_ms}).
     wait_ms: Option<u64>,
     /// How rows come back: `json` (arrays of values, the default), `csv`
-    /// or `markdown`. csv and markdown put the rows in the page's `text`
-    /// and take fewer tokens to read.
+    /// or `markdown`, both as the page's `text`. csv is a little smaller
+    /// than json; markdown is larger, for showing rows to a person.
     format: Option<RowFormat>,
 }
 
@@ -150,8 +150,8 @@ struct StatusArgs {
     /// (default 0, at most {max_wait_ms}).
     wait_ms: Option<u64>,
     /// How rows come back: `json` (arrays of values, the default), `csv`
-    /// or `markdown`. csv and markdown put the rows in the page's `text`
-    /// and take fewer tokens to read.
+    /// or `markdown`, both as the page's `text`. csv is a little smaller
+    /// than json; markdown is larger, for showing rows to a person.
     format: Option<RowFormat>,
 }
 
@@ -167,8 +167,8 @@ struct FetchArgs {
     /// {max_page_bytes}).
     max_bytes: Option<usize>,
     /// How rows come back: `json` (arrays of values, the default), `csv`
-    /// or `markdown`. csv and markdown put the rows in the page's `text`
-    /// and take fewer tokens to read.
+    /// or `markdown`, both as the page's `text`. csv is a little smaller
+    /// than json; markdown is larger, for showing rows to a person.
     format: Option<RowFormat>,
 }
 

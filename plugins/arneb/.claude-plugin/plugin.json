@@ -1,0 +1,19 @@
+{
+  "name": "arneb",
+  "displayName": "Arneb",
+  "version": "0.1.0",
+  "description": "Query Parquet, CSV and JSON files with SQL through Arneb's MCP tools (read-only, on an embedded engine), with a skill for using them",
+  "author": {
+    "name": "Formosa Ventures"
+  },
+  "homepage": "https://github.com/formosa-ventures/arneb/blob/main/docs/guide/mcp.md",
+  "repository": "https://github.com/formosa-ventures/arneb",
+  "license": "Apache-2.0",
+  "keywords": [
+    "sql",
+    "parquet",
+    "csv",
+    "data",
+    "mcp"
+  ]
+}

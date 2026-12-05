@@ -26,6 +26,15 @@ way: point it at `https://<host>/mcp` and set
 `Authorization: Bearer arneb_…`. Basic credentials and Web UI session tokens
 are accepted too.
 
+To query local files from Claude Code without a server, install the `arneb`
+plugin from this repository instead. It starts `arneb mcp --read-only` (see
+[Over stdio](#over-stdio-arneb-mcp)) and adds a skill for using the tools:
+
+```bash
+claude plugin marketplace add formosa-ventures/arneb
+claude plugin install arneb@arneb
+```
+
 - **The Web port is plain HTTP.** The bearer token crosses the network in
   the clear. For anything beyond the same machine, put a TLS-terminating
   proxy in front of the Web port and connect to its `https://` address.
@@ -466,6 +475,12 @@ makes it larger than JSON. NULL is `NULL` there, the same as the string
 `'NULL'`; use CSV or JSON when the difference matters. In both, an array, map or
 row value is its JSON text. The page byte budget still counts the JSON form
 of the rows, so a CSV page holds the same rows as a JSON one.
+
+Measured on an agent exploring TPC-H SF1 ([`benchmarks/mcp-tokens`](https://github.com/formosa-ventures/arneb/tree/main/benchmarks/mcp-tokens)),
+CSV takes 4% fewer tokens than JSON and markdown 16% more. What saves far
+more is not paging through a truncated result: asking with an aggregate
+instead (the first page's `truncated_summary` shows the shape of the rows)
+cut that transcript to a third of the tokens.
 
 ### Profiling a table
 

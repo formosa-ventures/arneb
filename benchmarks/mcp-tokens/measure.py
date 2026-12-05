@@ -1,10 +1,12 @@
 """Token cost of an agent exploring TPC-H SF1 over `arneb mcp`, per row
 format. See README.md."""
 import json, sys, tiktoken
-from mcp import Mcp
+from arneb_mcp import Mcp
 enc = tiktoken.get_encoding("o200k_base")
 T = dict(catalog="memory", schema="default")
-DATA = sys.argv[1] if len(sys.argv) > 1 else "sf1"
+if len(sys.argv) != 2:
+    sys.exit("usage: measure.py DATA_DIR (a directory of TPC-H Parquet files)")
+DATA = sys.argv[1]
 QUERIES = [
     # Aggregates an agent runs while exploring (small results).
     "SELECT l_returnflag, l_linestatus, count(*) AS n, sum(l_quantity) AS qty, avg(l_extendedprice) AS avg_price FROM lineitem GROUP BY 1, 2 ORDER BY 1, 2",
@@ -47,7 +49,8 @@ def run(fmt, page_through):
             p = call("fetch_results", dict(id=s["id"], cursor=int(cur)))
             cur = p["next_cursor"]
     else:
-        # Read the summary, then ask the question with an aggregate.
+        # The first page carries `truncated_summary`; instead of paging,
+        # ask the question with an aggregate.
         call("submit_query", dict(sql="SELECT l_shipmode, count(*) AS n, min(l_shipdate) AS first, max(l_shipdate) AS last, round(sum(l_extendedprice), 2) AS revenue FROM lineitem WHERE l_shipdate >= DATE '1998-01-01' GROUP BY 1 ORDER BY 1", wait_ms=10000))
     m.close()
     return calls
@@ -61,7 +64,7 @@ runs = {
     "json, page through the large result": run(None, True),
     "csv, page through the large result": run("csv", True),
     "markdown, page through the large result": run("markdown", True),
-    "csv, summary + aggregate instead": run("csv", False),
+    "csv, first page + summary, then an aggregate (no paging)": run("csv", False),
 }
 base = tally(runs["json, page through the large result"])[2]
 print(f"| Transcript | Tool calls | Bytes | Tokens (o200k proxy) | vs JSON |")

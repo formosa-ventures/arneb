@@ -457,8 +457,9 @@ of the rows, so a CSV page holds the same rows as a JSON one.
 
 Measured on an agent exploring TPC-H SF1 ([`benchmarks/mcp-tokens`](https://github.com/formosa-ventures/arneb/tree/main/benchmarks/mcp-tokens)),
 CSV takes 4% fewer tokens than JSON and markdown 16% more. What saves far
-more is not paging through a truncated result: reading its summary and
-asking with an aggregate cut that transcript to a third of the tokens.
+more is not paging through a truncated result: asking with an aggregate
+instead (the first page's `truncated_summary` shows the shape of the rows)
+cut that transcript to a third of the tokens.
 
 ### Profiling a table
 

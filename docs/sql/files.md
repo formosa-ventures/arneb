@@ -72,7 +72,9 @@ file takes little memory but is decoded on one core; split large CSV data
 into several files to read it in parallel.
 
 JSON columns are the keys of the first file's objects, up to `sample_size`
-of them, with their types inferred from the values. Files with no objects
+of them, with their types inferred from the values, in the order the keys
+first appear (so a file `COPY` wrote reads back with the columns it was
+written with). Files with no objects
 (empty, or blank lines only) are skipped, so the sample comes from the first
 file that has any. Every file is read by key, so the key order may differ
 between files and a missing key is `NULL`. A key the sample did not see is

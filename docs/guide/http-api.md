@@ -282,7 +282,7 @@ The reply is a status:
 {"id":"…","state":"finished","queue_position":null,"elapsed_ms":41,
  "update_type":null,
  "columns":[{"name":"l_orderkey","type":"bigint"},{"name":"l_quantity","type":"bigint"}],
- "total_rows":2,"truncated":false,"truncated_by":null,"truncated_hint":null,"max_rows":100,
+ "total_rows":2,"truncated":false,"truncated_by":null,"truncated_hint":null,"truncated_summary":null,"max_rows":100,
  "first_page":{"rows":[[1,17],[2,36]],"…":"…"},"error":null}
 ```
 
@@ -382,6 +382,24 @@ string. That form still has to fit the limits. When it does not, the
 statement keeps no rows, and `truncated_hint` says the first row alone was
 too large. `truncated_by` says which limit cut the result, so an agent can
 react:
+
+A truncated result also has `truncated_summary`: for each column, its
+NULL count and smallest and largest value over the first rows the
+statement produced, kept or not, including the rows dropped for bytes.
+`rows` says how many it covers. Execution stops after `max_rows + 1`
+rows, so for `truncated_by: max_rows` the summary covers only those, in
+the order they came, and `complete` is false: the rows never produced may
+have a wider range. Run an aggregate (`min`, `max`, `count`) for the whole
+result's. `complete` is true when every row was produced and some were
+dropped for bytes. `min` and `max` are null for booleans and nested types,
+and long values are cut as cells are; a cut `max` is a prefix, not an
+upper bound.
+
+```json
+"truncated_summary":{"rows":1001,"complete":false,"columns":[
+  {"name":"l_shipdate","nulls":0,"min":"1996-01-02","max":"1996-03-14"},
+  {"name":"l_comment","nulls":0,"min":" Tiresias ","max":"zzle? slyly fi…"}]}
+```
 
 | `truncated_by` | Cause | What to do |
 |---|---|---|

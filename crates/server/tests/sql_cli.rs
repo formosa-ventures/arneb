@@ -211,3 +211,33 @@ fn memory_limit_takes_a_size() {
     let out = arneb_sql(&["--memory-limit", "lots", "-c", "SELECT 1"], None);
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// #434: a file given on the command line is read-only, and says so.
+#[test]
+fn writing_a_file_table_names_it_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.csv");
+    std::fs::write(&file, "a,b\n1,x\n2,y\n").unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (3,'z')",
+        "DELETE FROM t",
+        "DROP TABLE t",
+    ] {
+        let out = arneb_sql(&[path(&file), "-c", sql], None);
+        assert_eq!(out.status.code(), Some(1), "{sql}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("table t is a read-only file table (t.csv)"),
+            "{sql}: {stderr}"
+        );
+    }
+    let out = arneb_sql(
+        &[path(&file), "--format", "csv"],
+        Some("CREATE TABLE t (x INT);\nSELECT count(*) AS n FROM t;\n"),
+    );
+    assert!(
+        text(&out.stderr).contains("already exists"),
+        "{}",
+        text(&out.stderr)
+    );
+}

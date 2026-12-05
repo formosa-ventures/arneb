@@ -159,8 +159,98 @@ impl ConnectorFactory for LocalConnector {
         }
     }
 
-    /// `CREATE TABLE`, `INSERT INTO` and friends write in-memory tables.
+    /// `CREATE TABLE`, `INSERT INTO` and friends write in-memory tables;
+    /// a registered file's name is refused, not looked up as a missing
+    /// in-memory table.
     fn ddl_provider(&self) -> Option<Arc<dyn DDLProvider>> {
-        self.memory.ddl_provider()
+        let memory = self.memory.ddl_provider()?;
+        Some(Arc::new(LocalDdl {
+            files: Arc::clone(&self.tables.files),
+            memory,
+        }))
+    }
+}
+
+/// The in-memory tables' writes, refusing the names of registered files.
+struct LocalDdl {
+    files: Arc<FileConnectorFactory>,
+    memory: Arc<dyn DDLProvider>,
+}
+
+impl fmt::Debug for LocalDdl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LocalDdl")
+    }
+}
+
+impl LocalDdl {
+    /// Fails when `table` is a registered file: it can be read, not
+    /// written, dropped or replaced.
+    fn writable(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        let Some(path) = self.files.table_path(&table.table) else {
+            return Ok(());
+        };
+        let file = path.rsplit('/').next().unwrap_or(&path);
+        Err(ConnectorError::ReadOnly(format!(
+            "table {} is a read-only file table ({file}): write the result to a new \
+             table with CREATE TABLE ... AS SELECT",
+            table.table
+        )))
+    }
+
+    /// Fails when `table` names a registered file, which a new table would
+    /// hide.
+    fn free(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        match self.files.table_path(&table.table) {
+            Some(path) => Err(ConnectorError::TableAlreadyExists(format!(
+                "{} (a file table, {})",
+                table.table,
+                path.rsplit('/').next().unwrap_or(&path)
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl DDLProvider for LocalDdl {
+    fn create_table(
+        &self,
+        table: &TableReference,
+        schema: &[ColumnInfo],
+    ) -> Result<(), ConnectorError> {
+        self.free(table)?;
+        self.memory.create_table(table, schema)
+    }
+
+    fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        self.writable(table)?;
+        self.memory.drop_table(table)
+    }
+
+    fn insert_into(
+        &self,
+        table: &TableReference,
+        batches: Vec<arrow::record_batch::RecordBatch>,
+    ) -> Result<u64, ConnectorError> {
+        self.writable(table)?;
+        self.memory.insert_into(table, batches)
+    }
+
+    fn delete_from(
+        &self,
+        table: &TableReference,
+        predicate: Option<&str>,
+    ) -> Result<u64, ConnectorError> {
+        self.writable(table)?;
+        self.memory.delete_from(table, predicate)
+    }
+
+    fn create_table_as_select(
+        &self,
+        table: &TableReference,
+        batches: Vec<arrow::record_batch::RecordBatch>,
+    ) -> Result<(), ConnectorError> {
+        self.free(table)?;
+        self.memory.create_table_as_select(table, batches)
     }
 }

@@ -91,6 +91,10 @@ pub struct StatementStatus {
     pub truncated_by: Option<TruncatedBy>,
     /// What to do when not even the first row could be kept.
     pub truncated_hint: Option<String>,
+    /// When `truncated`: NULLs and smallest / largest value per column of
+    /// the first rows produced (kept or not, at most `max_rows + 1`).
+    /// `complete` says whether those are the whole result.
+    pub truncated_summary: Option<super::results::ResultSummary>,
     /// Rows kept for the client at most (the request's `max_rows`).
     pub max_rows: usize,
     /// The first page of rows, once finished.
@@ -285,6 +289,7 @@ impl Statement {
                 truncated: false,
                 truncated_by: None,
                 truncated_hint: None,
+                truncated_summary: None,
                 max_rows: self.max_rows,
                 first_page: None,
                 error: None,
@@ -302,6 +307,7 @@ impl Statement {
                     status.truncated = output.retained.truncated();
                     status.truncated_by = output.retained.truncated_by;
                     status.truncated_hint = output.retained.hint.clone();
+                    status.truncated_summary = output.retained.summary.clone();
                     retained = Some(output.retained.clone());
                 }
                 Phase::Failed(err) | Phase::Cancelled(err) => status.error = Some(err.clone()),

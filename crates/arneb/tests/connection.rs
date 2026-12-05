@@ -656,3 +656,29 @@ async fn json_columns_keep_the_order_of_the_file_keys() {
         .unwrap();
     assert_eq!(names(&all), ["b", "a", "c", "d"]);
 }
+
+/// #447: INTERSECT ALL and EXCEPT ALL fail with an error instead of
+/// returning the DISTINCT result.
+#[tokio::test]
+async fn intersect_all_and_except_all_fail_instead_of_dropping_all() {
+    let conn = Connection::open_in_memory().unwrap();
+    for (sql, named) in [
+        (
+            "SELECT x FROM (VALUES (1), (1), (2)) AS t(x) INTERSECT ALL SELECT x FROM (VALUES (1), (1)) AS u(x)",
+            "INTERSECT ALL",
+        ),
+        (
+            "SELECT x FROM (VALUES (1), (1), (2)) AS t(x) EXCEPT ALL SELECT x FROM (VALUES (1)) AS u(x)",
+            "EXCEPT ALL",
+        ),
+    ] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(err.contains(named), "{sql}: {err}");
+    }
+    // Without ALL the DISTINCT forms still answer.
+    let result = conn
+        .sql("SELECT x FROM (VALUES (1), (1), (2)) AS t(x) INTERSECT SELECT x FROM (VALUES (1), (1)) AS u(x)")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["1"]);
+}

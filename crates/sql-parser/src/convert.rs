@@ -314,6 +314,14 @@ fn convert_set_expr(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
             let ast_op = match (op, set_quantifier) {
                 (sp::SetOperator::Union, sp::SetQuantifier::All) => ast::SetOperator::UnionAll,
                 (sp::SetOperator::Union, _) => ast::SetOperator::Union,
+                (
+                    op @ (sp::SetOperator::Intersect
+                    | sp::SetOperator::Except
+                    | sp::SetOperator::Minus),
+                    sp::SetQuantifier::All | sp::SetQuantifier::AllByName,
+                ) => {
+                    return Err(ParseError::UnsupportedFeature(format!("{op} ALL")));
+                }
                 (sp::SetOperator::Intersect, _) => ast::SetOperator::Intersect,
                 (sp::SetOperator::Except, _) => ast::SetOperator::Except,
                 (sp::SetOperator::Minus, _) => ast::SetOperator::Except,

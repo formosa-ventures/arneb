@@ -479,3 +479,36 @@ async fn a_read_only_connection_refuses_writes_but_registers_tables() {
         assert!(err.contains("read-only"), "{sql}: {err}");
     }
 }
+
+#[tokio::test]
+async fn json_columns_keep_the_order_of_the_file_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.ndjson"),
+        "{\"b\":1,\"a\":2}\n{\"c\":3,\"b\":4}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.ndjson"), "{\"d\":5,\"a\":6}\n").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    let names = |result: &arneb::QueryResult| -> Vec<String> {
+        result
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    };
+    let d = dir.path().display();
+    let one = conn
+        .sql(&format!("SELECT * FROM '{d}/a.ndjson'"))
+        .await
+        .unwrap();
+    assert_eq!(names(&one), ["b", "a", "c"]);
+    let all = conn
+        .sql(&format!(
+            "SELECT * FROM read_json('{d}/*.ndjson', union_by_name => true)"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(names(&all), ["b", "a", "c", "d"]);
+}

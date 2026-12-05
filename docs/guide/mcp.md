@@ -26,6 +26,15 @@ way: point it at `https://<host>/mcp` and set
 `Authorization: Bearer arneb_…`. Basic credentials and Web UI session tokens
 are accepted too.
 
+To query local files from Claude Code without a server, install the `arneb`
+plugin from this repository instead. It starts `arneb mcp --read-only` (see
+[Over stdio](#over-stdio-arneb-mcp)) and adds a skill for using the tools:
+
+```bash
+claude plugin marketplace add formosa-ventures/arneb
+claude plugin install arneb@arneb
+```
+
 - **The Web port is plain HTTP.** The bearer token crosses the network in
   the clear. For anything beyond the same machine, put a TLS-terminating
   proxy in front of the Web port and connect to its `https://` address.

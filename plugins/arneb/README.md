@@ -36,8 +36,9 @@ claude mcp add arneb -- arneb mcp --read-only --allow-any-path
 
 Object stores read their credentials from the environment the server
 starts with (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, ...); pass them
-with `-e`, for example `claude mcp add arneb -e AWS_PROFILE=data -- arneb mcp
---read-only --allow-any-path`.
+with `-e`, for example `claude mcp add arneb -e AWS_ACCESS_KEY_ID=...
+-e AWS_SECRET_ACCESS_KEY=... -e AWS_REGION=us-east-1 -- arneb mcp --read-only
+--allow-any-path`.
 
 ## A server instead of local files
 

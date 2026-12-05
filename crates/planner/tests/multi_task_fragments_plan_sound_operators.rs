@@ -292,6 +292,78 @@ fn benchmark_queries_scan_union_all_branches_in_source_fragments() {
     }
 }
 
+/// INTERSECT and EXCEPT read their inputs where the scans run, as UNION ALL
+/// branches do: a table scanned under either is scanned in a source
+/// fragment, spread over the workers, not in a fragment of one task. TPC-DS
+/// q14a scans store, catalog and web sales three times under INTERSECT, and
+/// in one task that is most of its time at SF30 (one worker reads 10x the
+/// rows of the other).
+#[test]
+fn benchmark_queries_scan_intersect_and_except_inputs_in_source_fragments() {
+    let mut offenders = Vec::new();
+    for (key, root) in benchmark_plans() {
+        for_each_fragment(&root, &mut |fragment| {
+            let text = fragment.root.to_string();
+            let mut set_op_indent: Option<usize> = None;
+            for line in text.lines() {
+                let indent = line.len() - line.trim_start().len();
+                if set_op_indent.is_some_and(|u| indent <= u) {
+                    set_op_indent = None;
+                }
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("Intersect") || trimmed.starts_with("Except") {
+                    set_op_indent.get_or_insert(indent);
+                } else if set_op_indent.is_some()
+                    && trimmed.starts_with("TableScan")
+                    && fragment.fragment_type != FragmentType::Source
+                {
+                    offenders.push(format!("{key}: {}", line.trim()));
+                }
+            }
+        });
+    }
+    assert!(
+        offenders.is_empty(),
+        "{} scans under INTERSECT/EXCEPT outside source fragments:\n{}",
+        offenders.len(),
+        offenders.join("\n")
+    );
+    // Whatever INTERSECT and EXCEPT become, every scan of the sales tables
+    // in the queries that use them runs in a source fragment.
+    let plans = benchmark_plans();
+    for query in ["tpcds q14a", "tpcds q14b", "tpcds q38", "tpcds q87"] {
+        let (_, root) = plans.iter().find(|(key, _)| key == query).expect(query);
+        let mut sales_scans = 0;
+        let mut single_task = Vec::new();
+        for_each_fragment(root, &mut |fragment| {
+            for line in fragment.root.to_string().lines() {
+                let trimmed = line.trim_start();
+                if ["store_sales", "catalog_sales", "web_sales"]
+                    .iter()
+                    .any(|t| trimmed.starts_with(&format!("TableScan: {t} ")))
+                {
+                    sales_scans += 1;
+                    if fragment.fragment_type != FragmentType::Source {
+                        single_task.push(format!(
+                            "fragment {} ({:?}): {}",
+                            fragment.id,
+                            fragment.fragment_type,
+                            trimmed.split('[').next().unwrap_or(trimmed).trim()
+                        ));
+                    }
+                }
+            }
+        });
+        assert!(sales_scans >= 3, "{query}: {sales_scans} sales scans");
+        assert!(
+            single_task.is_empty(),
+            "{query}: {} of {sales_scans} sales scans outside source fragments:\n{}",
+            single_task.len(),
+            single_task.join("\n")
+        );
+    }
+}
+
 /// A union branch that reads no table (`SELECT 1`) yields its rows once. In a
 /// fragment that runs several tasks every task would yield them, so such a
 /// branch stays out of multi-task fragments however the union is used: as a

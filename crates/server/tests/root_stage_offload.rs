@@ -1,9 +1,10 @@
 //! Root-stage placement end to end: a coordinator and two workers run as
 //! separate `arneb` processes, once with the root stage on a worker (the
 //! default) and once with `ARNEB_INCLUDE_COORDINATOR=true`. A query whose
-//! top is a sort, a window, an aggregate or a join returns the same rows
-//! both ways, and its root work really moves (one more fragment); a plan
-//! that scans in its root stays on the coordinator.
+//! top is a sort, a window, an aggregate, a join or a set operation returns
+//! the same rows both ways, and its root work really moves (one more
+//! fragment). A root that scans a table stays on the coordinator; the
+//! planner's `root_placement` unit test covers that.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -295,11 +296,11 @@ const QUERIES: &[(&str, bool)] = &[
         "SELECT d.name, count(*) FROM t JOIN d ON t.g = d.g GROUP BY d.name ORDER BY d.name",
         true,
     ),
-    // A plan that scans in its root fragment stays on the coordinator:
-    // an INTERSECT over these small tables plans as one fragment.
+    // Set-operation root: INTERSECT reads its inputs in source fragments
+    // and meets them in one task, which moves like any other root work.
     (
         "SELECT g FROM t WHERE v < 100 INTERSECT SELECT g FROM d ORDER BY g",
-        false,
+        true,
     ),
 ];
 

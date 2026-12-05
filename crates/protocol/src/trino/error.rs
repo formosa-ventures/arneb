@@ -155,6 +155,7 @@ impl TrinoError {
             ArnebError::Connector(ConnectorError::TableAlreadyExists(_)) => {
                 (50, "TABLE_ALREADY_EXISTS", USER_ERROR)
             }
+            ArnebError::Connector(ConnectorError::ReadOnly(_)) => (13, "NOT_SUPPORTED", USER_ERROR),
             ArnebError::Connector(ConnectorError::UnsupportedOperation(_)) => {
                 (13, "NOT_SUPPORTED", USER_ERROR)
             }

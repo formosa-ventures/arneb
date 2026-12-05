@@ -70,10 +70,11 @@ Queries can also read files with `read_parquet`, `read_csv`, `read_json`
 or `FROM 'path'`, but only under the paths you named (the current
 directory when you name none). A path outside them, through `..` or a
 symlink included, fails with `Access Denied: Cannot read ...: files may be
-read directly only under ...`. `--allow-any-path` lifts that. With
-`--allow-write`, `COPY ... TO` writes files under the same paths. Read-only
-covers `CREATE TABLE`, CTAS, `INSERT`, `DELETE`, `DROP TABLE` and `COPY`,
-which fail with `Access Denied:
+read directly only under ...`, and so does a wildcard that matches a file
+outside them (through a symlinked file or directory). `--allow-any-path`
+lifts that. With `--allow-write`, `COPY ... TO` writes files under the same
+paths. Read-only covers `CREATE TABLE`, CTAS, `INSERT`, `DELETE`, `DROP
+TABLE` and `COPY`, which fail with `Access Denied:
 ... (this engine is read-only)`. Tables live in memory and are gone when
 the client stops the process.
 

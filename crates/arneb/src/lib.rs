@@ -135,8 +135,9 @@ impl OpenOptions {
     /// 'path'`) and write them (`COPY ... TO`) only under `roots`: local files or directories, which must
     /// exist, or object-store URI prefixes (`s3://bucket/data`). A path
     /// outside them, through `..` or a symlink included, fails with an
-    /// access-denied error. An empty list allows none. By default any file
-    /// the process can read or write may be.
+    /// access-denied error, as does a wildcard that matches a file outside
+    /// them through a symlinked file or directory. An empty list allows
+    /// none. By default any file the process can read or write may be.
     pub fn with_file_roots<S: Into<String>>(mut self, roots: impl IntoIterator<Item = S>) -> Self {
         self.file_roots = Some(roots.into_iter().map(Into::into).collect());
         self
@@ -190,14 +191,19 @@ impl Connection {
         // `FROM 'x.csv'`) and write them (`COPY ... TO`): embedded mode runs
         // in the caller's process with the caller's file access, so there
         // is no one else to gate. Read-only refuses the writes.
-        let mut resolver: Arc<dyn arneb_catalog::FileResolver> =
-            Arc::new(FilesResolver::new(Arc::clone(&storage)));
-        if let Some(roots) = &options.file_roots {
-            resolver = Arc::new(
-                roots::RootedResolver::new(resolver, roots)
-                    .map_err(|e| Error::Invalid(format!("file roots: {e}")))?,
-            );
-        }
+        let resolver: Arc<dyn arneb_catalog::FileResolver> = match &options.file_roots {
+            None => Arc::new(FilesResolver::new(Arc::clone(&storage))),
+            Some(roots) => {
+                let roots = Arc::new(
+                    roots::Roots::new(roots)
+                        .map_err(|e| Error::Invalid(format!("file roots: {e}")))?,
+                );
+                let each = Arc::clone(&roots);
+                let files = FilesResolver::new(Arc::clone(&storage))
+                    .with_file_check(Arc::new(move |file: &str| each.check(file, "read")));
+                Arc::new(roots::RootedResolver::new(Arc::new(files), roots))
+            }
+        };
         let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
             .with_file_resolver(resolver, None)
             .with_file_writes(true)

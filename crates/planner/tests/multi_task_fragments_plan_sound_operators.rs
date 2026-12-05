@@ -2638,6 +2638,104 @@ fn a_join_that_reads_the_returns_side_stays_above_the_left_join() {
     }
 }
 
+/// The predicates of every filter in a plan, as text.
+fn filter_predicates(plan: &LogicalPlan) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_filter_predicates(plan, &mut out);
+    out
+}
+
+fn collect_filter_predicates(plan: &LogicalPlan, out: &mut Vec<String>) {
+    if let LogicalPlan::Filter { predicate, .. } = plan {
+        out.push(predicate.to_string());
+    }
+    for child in arneb_planner::plan_children(plan) {
+        collect_filter_predicates(child, out);
+    }
+}
+
+/// q78 keeps the sales that were never returned (`LEFT JOIN returns ...
+/// WHERE r IS NULL`) and then joins `date_dim`: the filter between the two
+/// joins does not keep the date join above the LEFT JOIN, so the year
+/// selects the sales before they are matched to their returns.
+#[test]
+fn the_date_join_of_sales_never_returned_runs_below_the_left_join() {
+    for (name, plan) in optimized_benchmark_plans("tpcds", &["q78"]) {
+        let mut fact_sides = 0;
+        for side in outer_join_preserved_sides(&plan) {
+            let tables = scanned_tables(side);
+            if !tables.iter().any(|t| t.ends_with("_sales")) {
+                continue;
+            }
+            fact_sides += 1;
+            assert!(
+                tables.iter().any(|t| t == "date_dim"),
+                "{name}: date_dim is joined above the LEFT JOIN of {tables:?}:\n{plan}"
+            );
+        }
+        assert!(
+            fact_sides >= 3,
+            "{name}: {fact_sides} LEFT JOINs over sales:\n{plan}"
+        );
+    }
+}
+
+/// The same with the filter written in the query and with the dimension
+/// before a derived table; the filter on the returns column stays above the
+/// LEFT JOIN, which fills that column.
+#[test]
+fn a_dimension_over_a_filtered_left_join_runs_below_it() {
+    for sql in [
+        "SELECT count(*) FROM catalog_sales LEFT JOIN catalog_returns \
+         ON cs_order_number = cr_order_number AND cs_item_sk = cr_item_sk \
+         JOIN date_dim ON cs_sold_date_sk = d_date_sk \
+         WHERE cr_order_number IS NULL AND d_year = 2000",
+        "SELECT count(*) FROM date_dim JOIN \
+         (SELECT * FROM catalog_sales LEFT JOIN catalog_returns \
+          ON cs_order_number = cr_order_number AND cs_item_sk = cr_item_sk \
+          WHERE cr_order_number IS NULL) s \
+         ON d_date_sk = cs_sold_date_sk WHERE d_year = 2000",
+    ] {
+        let plan = optimized_tpcds_plan(sql);
+        let sides = outer_join_preserved_sides(&plan);
+        assert_eq!(sides.len(), 1, "{plan}");
+        assert!(
+            scanned_tables(sides[0]).iter().any(|t| t == "date_dim"),
+            "date_dim is joined above the LEFT JOIN:\n{plan}"
+        );
+        assert!(
+            !filter_predicates(sides[0])
+                .iter()
+                .any(|p| p.contains("cr_order_number")),
+            "the returns filter runs below the LEFT JOIN:\n{plan}"
+        );
+        assert!(
+            filter_predicates(&plan)
+                .iter()
+                .any(|p| p.contains("cr_order_number")),
+            "the returns filter is gone:\n{plan}"
+        );
+    }
+}
+
+/// A join on a returns column stays above a filtered LEFT JOIN too.
+#[test]
+fn a_join_on_the_returns_side_stays_above_a_filtered_left_join() {
+    let plan = optimized_tpcds_plan(
+        "SELECT count(*) FROM catalog_sales LEFT JOIN catalog_returns \
+         ON cs_order_number = cr_order_number AND cs_item_sk = cr_item_sk \
+         JOIN date_dim ON cr_returned_date_sk = d_date_sk \
+         WHERE (cr_return_quantity IS NULL OR cr_return_quantity < cs_quantity) \
+         AND d_year = 2000",
+    );
+    for side in outer_join_preserved_sides(&plan) {
+        assert!(
+            !scanned_tables(side).iter().any(|t| t == "date_dim"),
+            "date_dim, joined on a returns column, is joined below the LEFT JOIN:\n{plan}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Semi and anti join builds that read a join are reduced to distinct rows.
 // ---------------------------------------------------------------------------

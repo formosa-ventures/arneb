@@ -19,19 +19,15 @@ enum Root {
     Uri(String),
 }
 
-/// A [`FileResolver`] that refuses paths outside its roots.
+/// The places direct file access may reach.
 #[derive(Debug)]
-pub(crate) struct RootedResolver {
-    inner: Arc<dyn FileResolver>,
-    roots: Vec<Root>,
-}
+pub(crate) struct Roots(Vec<Root>);
 
-impl RootedResolver {
-    /// `inner`, limited to `roots` (local paths, which must exist, or
-    /// object-store URIs). Fails naming a local root that cannot be
-    /// opened.
-    pub(crate) fn new(inner: Arc<dyn FileResolver>, roots: &[String]) -> Result<Self, String> {
-        let roots = roots
+impl Roots {
+    /// `roots`: local paths, which must exist, or object-store URIs. Fails
+    /// naming a local root that cannot be opened.
+    pub(crate) fn new(roots: &[String]) -> Result<Self, String> {
+        roots
             .iter()
             .map(|r| match local_path(r) {
                 Some(path) => std::fs::canonicalize(path)
@@ -39,16 +35,16 @@ impl RootedResolver {
                     .map_err(|e| format!("cannot open {r}: {e}")),
                 None => Ok(Root::Uri(r.trim_end_matches('/').to_string())),
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { inner, roots })
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 
-    fn check(&self, path: &str, verb: &str) -> Result<(), CatalogError> {
+    pub(crate) fn check(&self, path: &str, verb: &str) -> Result<(), CatalogError> {
         if self.allows(path) {
             return Ok(());
         }
         let roots: Vec<String> = self
-            .roots
+            .0
             .iter()
             .map(|r| match r {
                 Root::Local(p) => p.display().to_string(),
@@ -67,7 +63,7 @@ impl RootedResolver {
 
     fn allows(&self, path: &str) -> bool {
         match local_path(path) {
-            None => self.roots.iter().any(|r| match r {
+            None => self.0.iter().any(|r| match r {
                 Root::Uri(prefix) => {
                     path == prefix
                         || path
@@ -80,12 +76,28 @@ impl RootedResolver {
                 let Some(resolved) = resolve_local(local) else {
                     return false;
                 };
-                self.roots.iter().any(|r| match r {
+                self.0.iter().any(|r| match r {
                     Root::Local(root) => resolved.starts_with(root),
                     Root::Uri(_) => false,
                 })
             }
         }
+    }
+}
+
+/// A [`FileResolver`] that refuses paths outside its roots. The path a
+/// statement names is checked here; the files its wildcards match are
+/// checked by the inner resolver, given [`Roots::check`] (see
+/// `FilesResolver::with_file_check`).
+#[derive(Debug)]
+pub(crate) struct RootedResolver {
+    inner: Arc<dyn FileResolver>,
+    roots: Arc<Roots>,
+}
+
+impl RootedResolver {
+    pub(crate) fn new(inner: Arc<dyn FileResolver>, roots: Arc<Roots>) -> Self {
+        Self { inner, roots }
     }
 }
 
@@ -141,12 +153,12 @@ impl FileResolver for RootedResolver {
         &self,
         request: &FileScanRequest,
     ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
-        self.check(&request.path, "read")?;
+        self.roots.check(&request.path, "read")?;
         self.inner.resolve(request).await
     }
 
     async fn create(&self, request: &FileWriteRequest) -> Result<Box<dyn FileSink>, CatalogError> {
-        self.check(&request.path, "write")?;
+        self.roots.check(&request.path, "write")?;
         self.inner.create(request).await
     }
 }
@@ -154,19 +166,6 @@ impl FileResolver for RootedResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Debug)]
-    struct Nothing;
-
-    #[async_trait]
-    impl FileResolver for Nothing {
-        async fn resolve(
-            &self,
-            _: &FileScanRequest,
-        ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
-            Err(CatalogError::Files("not here".into()))
-        }
-    }
 
     #[test]
     fn only_paths_under_a_root_are_allowed() {
@@ -186,7 +185,7 @@ mod tests {
             single.display().to_string(),
             "s3://bucket/prefix/".to_string(),
         ];
-        let r = RootedResolver::new(Arc::new(Nothing), &roots).unwrap();
+        let r = Roots::new(&roots).unwrap();
         let d = data.display();
         for ok in [
             format!("{d}/a.csv"),

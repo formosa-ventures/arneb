@@ -311,16 +311,39 @@ fn requested_format(request: &FileScanRequest) -> Result<FilesFormat, CatalogErr
     FilesFormat::with_options(&named, request)
 }
 
+/// Checks one file a scan would read (its URI, or local path); an error
+/// refuses the whole scan.
+pub type FileCheck = Arc<dyn Fn(&str) -> Result<(), CatalogError> + Send + Sync>;
+
 /// Resolves file scans on the planning node.
-#[derive(Debug)]
 pub struct FilesResolver {
     storage: Arc<StorageRegistry>,
+    check: Option<FileCheck>,
+}
+
+impl std::fmt::Debug for FilesResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilesResolver")
+            .field("check", &self.check.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FilesResolver {
     /// A resolver that reads files through `storage`.
     pub fn new(storage: Arc<StorageRegistry>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            check: None,
+        }
+    }
+
+    /// Runs `check` on every file a scan names or its wildcards match,
+    /// once the listing is known, so a match a wildcard reaches (through a
+    /// symlinked file or directory, say) is checked like a named file.
+    pub fn with_file_check(mut self, check: FileCheck) -> Self {
+        self.check = Some(check);
+        self
     }
 }
 
@@ -342,6 +365,11 @@ impl FileResolver for FilesResolver {
             }
         }
         let files = list_files(&self.storage, &request.path).await?;
+        if let Some(check) = &self.check {
+            for file in &files {
+                check(&file.uri)?;
+            }
+        }
         let mut table = match &format {
             FilesFormat::Parquet => {
                 parquet_table(&self.storage, &request.path, files, union_by_name).await?

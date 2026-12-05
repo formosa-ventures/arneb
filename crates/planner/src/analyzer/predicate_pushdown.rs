@@ -9,9 +9,10 @@
 //!
 //! Conservative on join semantics:
 //! - INNER: push to either side based on column ownership.
-//! - LEFT:  push to LEFT side only (right-side filters would discard
-//!   NULL-padded rows, changing semantics).
-//! - RIGHT: push to RIGHT side only (mirror of LEFT).
+//! - LEFT: push left-side conjuncts to the preserved input. Copy a nonvolatile,
+//!   non-failing conjunct on a single column to the right input when an ON
+//!   conjunct directly equates that column with a right-side column.
+//! - RIGHT: mirror LEFT, copying eligible right-side conjuncts to the left input.
 //! - CROSS: like INNER for single-side conjuncts; a conjunct spanning
 //!   both sides becomes the ON condition and the join becomes INNER.
 //! - FULL: leave alone.
@@ -414,6 +415,19 @@ fn try_push_into(
                 | (JoinType::Left, true, _, false) => {
                     match rewrite_join_child(&conjunct, &l_schema, 0) {
                         Some(resolved) => {
+                            let mut right = right;
+                            if join_type == JoinType::Left {
+                                if let Some(copy) = outer_key_filter(
+                                    &condition,
+                                    &col_indices,
+                                    &resolved,
+                                    &l_schema,
+                                    &r_schema,
+                                    l_len,
+                                ) {
+                                    right = Box::new(push_or_wrap(*right, copy));
+                                }
+                            }
                             let new_left = push_or_wrap(*left, resolved);
                             Ok(L::Join {
                                 left: Box::new(new_left),
@@ -439,6 +453,19 @@ fn try_push_into(
                 | (JoinType::Right, _, true, false) => {
                     match rewrite_join_child(&conjunct, &r_schema, l_len) {
                         Some(resolved) => {
+                            let mut left = left;
+                            if join_type == JoinType::Right {
+                                if let Some(copy) = outer_key_filter(
+                                    &condition,
+                                    &col_indices,
+                                    &resolved,
+                                    &r_schema,
+                                    &l_schema,
+                                    0,
+                                ) {
+                                    left = Box::new(push_or_wrap(*left, copy));
+                                }
+                            }
                             let new_right = push_or_wrap(*right, resolved);
                             Ok(L::Join {
                                 left,
@@ -1638,6 +1665,65 @@ fn rewrite_against(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<PlanExpr> {
     rewrite_expr(expr, schema)
 }
 
+/// Translate a preserved-input filter into filled-input coordinates.
+fn outer_key_filter(
+    condition: &JoinCondition,
+    join_indices: &[usize],
+    resolved: &PlanExpr,
+    preserved: &[ColumnInfo],
+    filled: &[ColumnInfo],
+    filled_offset: usize,
+) -> Option<PlanExpr> {
+    let JoinCondition::On(on) = condition else {
+        return None;
+    };
+    let key = *join_indices.first()?;
+    if !join_indices.iter().all(|&i| i == key) || can_fail_on_a_row(resolved, preserved) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    walk_and(on.clone(), &mut terms);
+    let (target_index, target_column) = terms.iter().find_map(|term| {
+        let PlanExpr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } = term
+        else {
+            return None;
+        };
+        let (PlanExpr::Column { index: a, .. }, PlanExpr::Column { index: b, .. }) =
+            (left.as_ref(), right.as_ref())
+        else {
+            return None;
+        };
+        let peer = if *a == key {
+            b
+        } else if *b == key {
+            a
+        } else {
+            return None;
+        };
+        let index = peer.checked_sub(filled_offset)?;
+        filled.get(index).map(|column| (index, column))
+    })?;
+    let mut safe = true;
+    let copy = super::type_coercion::walk_expr(resolved.clone(), &mut |mut expr| {
+        match &mut expr {
+            PlanExpr::Column { name, index, .. } => {
+                safe &= preserved[*index].data_type == target_column.data_type;
+                name.clone_from(&target_column.name);
+                *index = target_index;
+            }
+            PlanExpr::Function { name, .. } if super::is_volatile_function(name) => safe = false,
+            _ => {}
+        }
+        expr
+    });
+    safe.then_some(copy)
+}
+
 fn rewrite_join_child(expr: &PlanExpr, schema: &[ColumnInfo], offset: usize) -> Option<PlanExpr> {
     crate::analyzer::join_reorder::rewrite_expr(expr, &mut |name, index| {
         let child_index = index.checked_sub(offset)?;
@@ -2789,6 +2875,223 @@ mod tests {
                 let out = layout(&push_down(plan));
                 let aggregate = out.iter().position(|n| n == "Aggregate").unwrap();
                 assert_eq!(&out[aggregate..], ["Aggregate", "Scan t"], "{out:?}");
+            }
+        }
+
+        /// q78 keeps the store sales of one year and LEFT JOINs the web and
+        /// catalog sales of the same year (`ws_sold_year = ss_sold_year`):
+        /// a row of another year never matches, so the side the LEFT JOIN
+        /// fills can be filtered to that year before it is aggregated.
+        mod across_outer_join_keys {
+            use super::*;
+
+            /// `a(y, k, qa) <join_type> b(y2, k2, qb) ON <on>`; `b`'s columns
+            /// are 3..6 in the join's output.
+            fn joined(join_type: JoinType, on: PlanExpr) -> LogicalPlan {
+                LogicalPlan::Join {
+                    left: Box::new(scan("a", &["y", "k", "qa"])),
+                    right: Box::new(scan("b", &["y2", "k2", "qb"])),
+                    join_type,
+                    condition: JoinCondition::On(on),
+                    dynamic_filter_ids: Vec::new(),
+                }
+            }
+
+            /// The predicate of the filter directly over the scan of `table`,
+            /// looking through every other node.
+            fn filter_over_scan(plan: &LogicalPlan, table: &str) -> Option<String> {
+                if let LogicalPlan::Filter { input, predicate } = plan {
+                    if matches!(input.as_ref(), LogicalPlan::TableScan { table: t, .. } if t.table == table)
+                    {
+                        return Some(sig(predicate));
+                    }
+                }
+                crate::explain::plan_children(plan)
+                    .into_iter()
+                    .find_map(|child| filter_over_scan(child, table))
+            }
+
+            /// `y2 = y AND k2 = k`.
+            fn on_year_and_key() -> PlanExpr {
+                and(eq(col("y2", 3), col("y", 0)), eq(col("k2", 4), col("k", 1)))
+            }
+
+            fn year_2000() -> PlanExpr {
+                eq(col("y", 0), lit_i32(2000))
+            }
+
+            #[test]
+            fn a_key_constant_also_filters_the_side_the_left_join_fills() {
+                let plan = filter(joined(JoinType::Left, on_year_and_key()), year_2000());
+                assert_eq!(
+                    shape(&push_down(plan)),
+                    [
+                        "Join",
+                        "(",
+                        "Filter (y@0 = 2000)",
+                        "Scan a",
+                        ",",
+                        "Filter (y2@0 = 2000)",
+                        "Scan b",
+                        ")"
+                    ]
+                );
+            }
+
+            /// The same with each equality written the other way round and
+            /// the keys in the other order.
+            #[test]
+            fn the_equality_may_be_written_either_way() {
+                let on = and(eq(col("k", 1), col("k2", 4)), eq(col("y", 0), col("y2", 3)));
+                let plan = filter(joined(JoinType::Left, on), year_2000());
+                let out = shape(&push_down(plan));
+                assert!(out.contains(&"Filter (y2@0 = 2000)".to_string()), "{out:?}");
+            }
+
+            /// RIGHT JOIN fills its left side: the mirror image.
+            #[test]
+            fn a_right_join_filters_its_left_side() {
+                let plan = LogicalPlan::Join {
+                    left: Box::new(scan("b", &["y2", "k2", "qb"])),
+                    right: Box::new(scan("a", &["y", "k", "qa"])),
+                    join_type: JoinType::Right,
+                    condition: JoinCondition::On(eq(col("y2", 0), col("y", 3))),
+                    dynamic_filter_ids: Vec::new(),
+                };
+                let plan = filter(plan, eq(col("y", 3), lit_i32(2000)));
+                assert_eq!(
+                    shape(&push_down(plan)),
+                    [
+                        "Join",
+                        "(",
+                        "Filter (y2@0 = 2000)",
+                        "Scan b",
+                        ",",
+                        "Filter (y@0 = 2000)",
+                        "Scan a",
+                        ")"
+                    ]
+                );
+            }
+
+            /// Through the q78 shape: the filled side is a CTE that renames
+            /// the keys of an aggregate, and the year ends on its scan.
+            #[test]
+            fn the_filled_side_filter_goes_on_below_its_aggregate() {
+                let web = LogicalPlan::Projection {
+                    input: Box::new(grouped(
+                        scan("web", &["wy", "wk", "wq"]),
+                        vec![col("wy", 0), col("wk", 1)],
+                        col("wq", 2),
+                    )),
+                    exprs: vec![col("wy", 0), col("wk", 1), col("s", 2)],
+                    schema: vec![int("ws_year"), int("ws_key"), int("ws_q")],
+                };
+                let plan = LogicalPlan::Join {
+                    left: Box::new(scan("a", &["y", "k", "qa"])),
+                    right: Box::new(web),
+                    join_type: JoinType::Left,
+                    condition: JoinCondition::On(and(
+                        eq(col("ws_year", 3), col("y", 0)),
+                        eq(col("ws_key", 4), col("k", 1)),
+                    )),
+                    dynamic_filter_ids: Vec::new(),
+                };
+                let out = push_down(filter(plan, year_2000()));
+                assert_eq!(
+                    filter_over_scan(&out, "web").as_deref(),
+                    Some("(wy@0 = 2000)"),
+                    "{out}"
+                );
+            }
+
+            /// A conjunct on a column the ON condition does not equate stays
+            /// on the preserved side only.
+            #[test]
+            fn a_column_not_in_the_join_keys_filters_the_preserved_side_only() {
+                let plan = filter(
+                    joined(JoinType::Left, on_year_and_key()),
+                    eq(col("qa", 2), lit_i32(5)),
+                );
+                let out = shape(&push_down(plan));
+                let filters: Vec<_> = out.iter().filter(|n| n.starts_with("Filter")).collect();
+                assert_eq!(filters, ["Filter (qa@2 = 5)"], "{out:?}");
+            }
+
+            /// `y2 = y + 1` does not make `y2` equal to `y`.
+            #[test]
+            fn a_computed_equality_infers_nothing() {
+                let plus_one = PlanExpr::BinaryOp {
+                    left: Box::new(col("y", 0)),
+                    op: BinaryOp::Plus,
+                    right: Box::new(lit_i32(1)),
+                    span: None,
+                };
+                let plan = filter(
+                    joined(JoinType::Left, eq(col("y2", 3), plus_one)),
+                    year_2000(),
+                );
+                let out = shape(&push_down(plan));
+                let b_scan = out.iter().position(|n| n == "Scan b").unwrap();
+                assert!(!out[b_scan - 1].starts_with("Filter"), "{out:?}");
+            }
+
+            /// A copy that calls `random()` would draw again on the other
+            /// side, and one that can fail would fail on rows the query
+            /// never filtered: neither is copied.
+            #[test]
+            fn a_volatile_or_failing_conjunct_is_not_copied() {
+                let random = PlanExpr::Function {
+                    order_by: None,
+                    name: "random".to_string(),
+                    args: Vec::new(),
+                    distinct: false,
+                    span: None,
+                };
+                let narrowing = PlanExpr::Cast {
+                    expr: Box::new(col("y", 0)),
+                    data_type: DataType::Int8,
+                    span: None,
+                };
+                for conjunct in [
+                    PlanExpr::BinaryOp {
+                        left: Box::new(col("y", 0)),
+                        op: BinaryOp::Lt,
+                        right: Box::new(random),
+                        span: None,
+                    },
+                    eq(narrowing, lit_i32(1)),
+                ] {
+                    let plan = filter(joined(JoinType::Left, on_year_and_key()), conjunct);
+                    let out = shape(&push_down(plan));
+                    let b_scan = out.iter().position(|n| n == "Scan b").unwrap();
+                    assert!(!out[b_scan - 1].starts_with("Filter"), "{out:?}");
+                }
+            }
+
+            /// A FULL JOIN keeps both sides' rows: nothing moves.
+            #[test]
+            fn a_full_join_copies_nothing() {
+                let plan = filter(joined(JoinType::Full, on_year_and_key()), year_2000());
+                let out = shape(&push_down(plan));
+                assert_eq!(out[0], "Filter (y@0 = 2000)", "{out:?}");
+                assert_eq!(
+                    out.iter().filter(|n| n.starts_with("Filter")).count(),
+                    1,
+                    "{out:?}"
+                );
+            }
+
+            /// An INNER JOIN is out of scope here: its filter is not copied.
+            #[test]
+            fn an_inner_join_is_left_as_before() {
+                let plan = filter(joined(JoinType::Inner, on_year_and_key()), year_2000());
+                let out = shape(&push_down(plan));
+                assert_eq!(
+                    out.iter().filter(|n| n.starts_with("Filter")).count(),
+                    1,
+                    "{out:?}"
+                );
             }
         }
     }

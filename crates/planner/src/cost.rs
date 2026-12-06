@@ -33,9 +33,24 @@ pub const DEFAULT_TABLE_SIZE: u64 = 10_000;
 /// invoking `TableProvider::statistics()`. Threaded through
 /// `AnalyzerContext` so cost-using passes (notably `JoinReorder`) can read
 /// stats without re-hitting the catalog.
-#[derive(Debug, Clone, Default)]
+///
+/// The snapshot also carries the parallelism the cost model assumes
+/// ([`Self::parallelism`]). It is part of the planning input, not read from
+/// the planning host, so the same query with the same statistics gets the
+/// same join order on any coordinator (#442).
+#[derive(Debug, Clone)]
 pub struct CatalogStats {
     tables: HashMap<TableReference, Arc<TableStatistics>>,
+    parallelism: u64,
+}
+
+impl Default for CatalogStats {
+    fn default() -> Self {
+        Self {
+            tables: HashMap::new(),
+            parallelism: DEFAULT_PLANNING_PARALLELISM,
+        }
+    }
 }
 
 impl CatalogStats {
@@ -43,6 +58,19 @@ impl CatalogStats {
     /// are available; the cost model degrades to defaults.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the parallelism the cost model assumes. `0` is read as `1`.
+    pub fn with_parallelism(mut self, parallelism: u64) -> Self {
+        self.parallelism = parallelism.max(1);
+        self
+    }
+
+    /// The number of partitions the cost model assumes a scan, and the
+    /// left-deep join chain above it, runs on. Defaults to
+    /// [`DEFAULT_PLANNING_PARALLELISM`].
+    pub fn parallelism(&self) -> u64 {
+        self.parallelism
     }
 
     /// Returns the statistics for `reference`, or `None`.
@@ -363,27 +391,29 @@ pub fn estimated_bytes(plan: &LogicalPlan, stats: &CatalogStats) -> usize {
 /// reorder decisions for two-table queries (Q14/Q19).
 const BYTES_PER_PARTITION: u64 = 32 * 1024 * 1024;
 
-/// Hardware-aware cap on how many partitions a single TableScan is
-/// assumed to expose. Mirrors the executor's `num_cpus`-defaulted
-/// target_partitions for plan-time cost decisions.
-fn target_partitions() -> u64 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as u64)
-        .unwrap_or(8)
-}
+/// The parallelism the cost model assumes when the planner is not told the
+/// cluster's ([`CatalogStats::with_parallelism`]). A fixed value rather than
+/// the planning host's CPU count: execution parallelism comes from the
+/// workers, and reading the coordinator's cores made the join order depend
+/// on the machine that planned the query (#442).
+///
+/// `2` is what the SF30 benchmark coordinator (2-CPU container) has always
+/// planned with, so the join orders every remote benchmark run measured stay
+/// as they were; hosts with more cores now plan those same orders.
+pub const DEFAULT_PLANNING_PARALLELISM: u64 = 2;
 
 /// Estimate the number of parallel partitions a `TableStatistics` will
 /// produce at execution time. Approximated as `size_bytes /
-/// BYTES_PER_PARTITION`, clamped to `[1, target_partitions()]`. Returns
-/// `1` when `size_bytes` is unknown.
-pub fn estimate_partitions_for_stats(s: &TableStatistics) -> u64 {
+/// BYTES_PER_PARTITION`, clamped to `[1, max_partitions]` (normally
+/// [`CatalogStats::parallelism`]). Returns `1` when `size_bytes` is unknown.
+pub fn estimate_partitions_for_stats(s: &TableStatistics, max_partitions: u64) -> u64 {
     let bytes = s.size_bytes.unwrap_or(0);
     if bytes == 0 {
         return 1;
     }
     (bytes / BYTES_PER_PARTITION)
         .max(1)
-        .min(target_partitions())
+        .min(max_partitions.max(1))
 }
 
 /// Walks down the *left spine* of `plan` (Joins always recurse into
@@ -397,7 +427,7 @@ pub fn leftmost_leaf_partitions(plan: &LogicalPlan, stats: &CatalogStats) -> u64
         LogicalPlan::Join { left, .. } => leftmost_leaf_partitions(left, stats),
         LogicalPlan::TableScan { table, .. } => stats
             .get(table)
-            .map(estimate_partitions_for_stats)
+            .map(|s| estimate_partitions_for_stats(s, stats.parallelism()))
             .unwrap_or(1),
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Projection { input, .. }
@@ -430,8 +460,11 @@ pub fn leftmost_leaf_partitions(plan: &LogicalPlan, stats: &CatalogStats) -> u64
 /// 1.5M) over orders-LEFT/lineitem-RIGHT (build 245K) because orders'
 /// 50MB size mapped to a 1-partition estimate that inflated cost
 /// division for orderings with orders on the outer.
+///
+/// The uniform factor is [`CatalogStats::parallelism`], never the planning
+/// host's CPU count (#442).
 pub fn selinger_cost(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
-    let outermost = target_partitions().max(1) as f64;
+    let outermost = stats.parallelism().max(1) as f64;
     selinger_cost_inner(plan, stats, outermost)
 }
 
@@ -1085,6 +1118,34 @@ mod tests {
             right: Box::new(right),
             span: None,
         }
+    }
+
+    // -- Planning parallelism (#442) --
+
+    #[test]
+    fn planning_parallelism_comes_from_the_snapshot_not_the_host() {
+        assert_eq!(
+            CatalogStats::new().parallelism(),
+            DEFAULT_PLANNING_PARALLELISM
+        );
+        assert_eq!(CatalogStats::new().with_parallelism(0).parallelism(), 1);
+
+        let scan = make_scan("t", vec!["a"]);
+        let mut stats = CatalogStats::new();
+        stats.insert(TableReference::table("t"), make_stats(1_200));
+        assert_eq!(
+            selinger_cost(&scan, &stats.clone().with_parallelism(2)),
+            600.0
+        );
+        assert_eq!(selinger_cost(&scan, &stats.with_parallelism(12)), 100.0);
+
+        let big = TableStatistics {
+            size_bytes: Some(100 * BYTES_PER_PARTITION),
+            ..make_stats(1)
+        };
+        assert_eq!(estimate_partitions_for_stats(&big, 4), 4);
+        assert_eq!(estimate_partitions_for_stats(&big, 1_000), 100);
+        assert_eq!(estimate_partitions_for_stats(&make_stats(1), 4), 1);
     }
 
     // -- TableScan --

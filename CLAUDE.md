@@ -333,6 +333,7 @@ openspec/
 - Prefer `Arc<dyn Trait>` for polymorphic plan nodes and operators.
 - All public APIs get doc comments. Internal functions don't need them.
 - Tests live in `#[cfg(test)] mod tests` within source files for unit tests; `tests/` directory for integration tests.
+- `arneb-protocol`'s integration tests are modules of one test binary: add a file under `crates/protocol/tests/protocol/` and declare it in `main.rs` there, not a new `tests/*.rs` (each of those is a separate binary linking the whole engine). Only `tls.rs` and `metabase_corpus.rs` stay separate (see `main.rs`).
 - Use `tracing` (not `log`) for instrumentation.
 - Config: `serde` + `toml` for deserialization, `ARNEB_*` env vars for overrides.
 - Config knobs follow the build-time vs runtime split in `docs/guide/configuration.md`: never env-override a build-time parameter (change source/`Cargo.toml`/`.cargo/config.toml` instead); runtime-tunable knobs go through an `ARNEB_*` var that the binary reads, applies, and logs the effective value — never a third-party allocator/runtime env var like `MALLOC_CONF`/`_RJEM_MALLOC_CONF` (silent on typos/prefix mismatch).

@@ -62,7 +62,7 @@ docker compose down                                         # tear down
 `target/` grows unbounded — cargo never GCs `target/debug/deps` (old hash-versioned `.rlib`s + test binaries), and `target/debug/incremental` is an unbounded cache. One long session pushed it to ~290 GB. Two guards are in place:
 
 - **`.cargo/config.toml` sets `incremental = false`** — removes the `incremental/` half at the source (release builds + docker already disable it; only local debug rebuilds are slightly slower).
-- **`scripts/target-housekeeping.sh`** — reports size with a verdict (🟢 <40 GB · 🟡 ≥40 GB · 🔴 ≥80 GB). Run `--sweep` (`cargo sweep --time 14`, keeps last 14 days) at 🟡, or `--clean` (`cargo clean`) at 🔴. Requires `cargo install cargo-sweep` (one-time).
+- **`scripts/target-housekeeping.sh`** — reports size with a verdict (🟢 <40 GB · 🟡 ≥40 GB · 🔴 ≥80 GB). Run `--sweep` (`cargo sweep --time 3`, keeps the last 3 days: one busy day of builds can add tens of GB) at 🟡, or `--clean` (`cargo clean`) at 🔴. Requires `cargo install cargo-sweep` (one-time).
 
 **For Claude Code:** at the start of a build-heavy session, run `./scripts/target-housekeeping.sh`; if it reports 🟡 or 🔴, run `./scripts/target-housekeeping.sh --sweep` before doing more builds. No cron/launchd — this report-then-sweep is the whole "when to clean" process.
 

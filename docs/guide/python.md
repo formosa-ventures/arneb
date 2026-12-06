@@ -68,6 +68,10 @@ running statement and raises `KeyboardInterrupt`. `conn.interrupt()`, from
 another thread, stops every statement running on the connection; each
 raises `OperationalError`.
 
+A process forked after a query ran (`multiprocessing` with the `fork`
+start method, a pre-forking server) can run queries too: the child starts
+its own engine runtime on its first statement.
+
 ## Results
 
 A `Result` holds the statement's Arrow batches.
@@ -77,7 +81,7 @@ A `Result` holds the statement's Arrow batches.
 | `columns`, `types` | The column names, and their types as Trino spells them (`bigint`, `decimal(12,2)`). |
 | `fetchone()`, `fetchmany(n)`, `fetchall()`, iteration | Rows as tuples of Python values, from a cursor only these move. |
 | `to_arrow()` | A `pyarrow.Table` over the same buffers, no copy. |
-| `df()` | A pandas DataFrame (through pyarrow). |
+| `df()` | A pandas DataFrame (through pyarrow). Integer columns use pandas' nullable integer dtypes (`Int64`, `Int32`, ...), so a `bigint` column with NULLs stays exact instead of becoming `float64`. |
 | `pl()` | A polars DataFrame, no copy. |
 | `__arrow_c_stream__()` | The [Arrow PyCapsule](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) stream, for any Arrow consumer (`pyarrow.table(result)`, `polars.DataFrame(result)`, ...). |
 | `len(result)` | The number of rows. |
@@ -172,11 +176,20 @@ returns the same `Result` and supports the same cursor API.
 - `token` is an [API token](/guide/http-api#api-tokens). Under `[auth] type
   = "none"`, pass `user` (sent as `X-Arneb-User`) or nothing.
 - Each statement is submitted, long-polled until it ends, fetched page by
-  page, then released on the server. Ctrl-C cancels it on the server.
+  page, then released on the server. Ctrl-C cancels it on the server once
+  the submit request has answered with the statement's id; that request
+  waits up to a second for a fast statement to finish, and Ctrl-C during it
+  leaves the statement to run to its end (it is not tracked by the client).
 - Parameters are bound into the SQL as typed literals before it is sent.
 - A result keeps at most `max_rows` rows; the server's
   `[agent_api] max_rows` (10,000 by default) is the ceiling. When the
   server drops rows, `Result.truncated` is `True` and a warning says why.
+- The server cuts every value longer than its `[agent_api] max_cell_bytes`
+  (8192 bytes by default) and the client cannot ask for more. A cut string
+  ends with `…`, `Result.truncated` is `True` and a warning says how many
+  values were cut. A cut `array`, `map` or `row` value cannot be read as its
+  type, so the statement raises `DataError`. Raise `max_cell_bytes` on the
+  server, or run the query with `arneb.connect()`, to get long values whole.
 - The HTTP API runs queries, not DDL or DML, and refuses session statements
   (`USE`, `SET SESSION`): pass `catalog` and `schema` instead. `register`
   raises `NotSupportedError`.
@@ -187,4 +200,7 @@ returns the same `Result` and supports the same cursor API.
   `time` as text.
 
 The client uses only the standard library (`urllib`), so HTTPS uses
-Python's own TLS and certificate store.
+Python's own TLS and certificate store. A redirect to another scheme, host
+or port is followed without the token (and without `X-Arneb-User`). A token
+given with an `http://` URL to a host other than the loopback one raises a
+warning: it would travel unencrypted.

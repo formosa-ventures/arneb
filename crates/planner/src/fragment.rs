@@ -2039,6 +2039,23 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         result
     }
 
+    fn split_set_op(
+        &mut self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        build: impl FnOnce(Box<LogicalPlan>, Box<LogicalPlan>) -> LogicalPlan,
+    ) -> (LogicalPlan, Vec<PlanFragment>) {
+        let (left, mut fragments) = self.split(left);
+        let (right, right_fragments) = self.split(right);
+        fragments.extend(right_fragments);
+        let plan = build(Box::new(left), Box::new(right));
+        if fragments.is_empty() && !self.join_child {
+            return (plan, fragments);
+        }
+        // Both complete inputs must meet in one task, even under a distributed join.
+        self.split_fixed(plan, fragments)
+    }
+
     fn split_union_all(&mut self, inputs: Vec<LogicalPlan>) -> (LogicalPlan, Vec<PlanFragment>) {
         let mut local_inputs = Vec::new();
         let mut fragments = Vec::new();
@@ -2145,6 +2162,18 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             );
         }
         match plan {
+            LogicalPlan::Intersect { left, right } => {
+                self.split_set_op(*left, *right, |left, right| LogicalPlan::Intersect {
+                    left,
+                    right,
+                })
+            }
+            LogicalPlan::Except { left, right } => {
+                self.split_set_op(*left, *right, |left, right| LogicalPlan::Except {
+                    left,
+                    right,
+                })
+            }
             LogicalPlan::UnionAll { inputs } => self.split_union_all(inputs),
             LogicalPlan::Distinct { input } => {
                 let (input, fragments) = self.split(*input);

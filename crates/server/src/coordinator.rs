@@ -1974,9 +1974,6 @@ mod tests {
         }
     }
 
-    /// Runs `with_query_retry` over scripted attempts: each one either
-    /// loses `worker-2` and fails, or fails without losing a worker, or
-    /// succeeds. Returns the result and the number of runs.
     /// What one attempt of a scripted query does.
     #[derive(Clone, Copy)]
     enum Step {
@@ -1988,6 +1985,8 @@ mod tests {
         Ok,
     }
 
+    /// Runs `with_query_retry` over scripted attempts, one [`Step`] per
+    /// run (the last step repeats). Returns the result and the number of runs.
     async fn run_script(
         retry: Option<QueryRetry>,
         registry: &arneb_scheduler::NodeRegistry,

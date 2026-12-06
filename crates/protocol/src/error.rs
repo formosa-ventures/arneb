@@ -28,6 +28,11 @@ pub fn arneb_error_to_pg_error_with_source(
     source: Option<&SourceFile>,
 ) -> PgWireError {
     let (sqlstate, message) = match err {
+        // Valid SQL that Arneb does not run yet is feature_not_supported,
+        // as in PostgreSQL, not a syntax error a client would read as a typo.
+        ArnebError::Parse(e @ arneb_common::error::ParseError::UnsupportedFeature(_)) => {
+            ("0A000".to_string(), e.to_string())
+        }
         ArnebError::Parse(e) => ("42601".to_string(), e.to_string()),
         ArnebError::Plan(e) => {
             // Classify SQLSTATE by variant so we don't rely on `to_string().contains("column")`.
@@ -123,6 +128,18 @@ fn data_error_sqlstate(kind: arneb_common::error::DataErrorKind) -> &'static str
 mod tests {
     use super::*;
     use arneb_common::error::*;
+
+    #[test]
+    fn unsupported_sql_maps_to_feature_not_supported() {
+        let err = ArnebError::Parse(ParseError::UnsupportedFeature("INTERSECT ALL".to_string()));
+        match arneb_error_to_pg_error(&err) {
+            PgWireError::UserError(info) => {
+                assert_eq!(info.code, "0A000");
+                assert!(info.message.contains("INTERSECT ALL"), "{}", info.message);
+            }
+            other => panic!("expected a user error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_parse_error_maps_to_42601() {

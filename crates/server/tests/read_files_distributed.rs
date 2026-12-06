@@ -50,6 +50,18 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
+    /// A node has exited because its port was taken.
+    fn lost_a_port(&mut self) -> bool {
+        let exited = self
+            .nodes
+            .iter_mut()
+            .any(|node| matches!(node.try_wait(), Ok(Some(_))));
+        exited
+            && ["coordinator", "worker-1", "worker-2"]
+                .iter()
+                .any(|name| self.log(name).contains("Address already in use"))
+    }
+
     fn log(&self, name: &str) -> String {
         std::fs::read_to_string(self.dir.path().join(format!("{name}.log"))).unwrap_or_default()
     }
@@ -139,7 +151,19 @@ fn active_workers(web_port: u16) -> usize {
         .unwrap_or(0)
 }
 
+/// Starts the cluster, again with new ports when a node lost one (#456).
 fn start_cluster() -> Cluster {
+    for _ in 0..3 {
+        if let Some(cluster) = try_start_cluster() {
+            return cluster;
+        }
+    }
+    panic!("no free ports for the cluster after three tries");
+}
+
+/// `None` when a node exited because another process bound its port
+/// between `free_port` and the node's own bind.
+fn try_start_cluster() -> Option<Cluster> {
     let dir = tempfile::tempdir().unwrap();
     write_data(dir.path());
     let pg_port = free_pg_port();
@@ -179,6 +203,9 @@ fn start_cluster() -> Cluster {
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     while active_workers(pg_port + 1000) < 2 {
+        if cluster.lost_a_port() {
+            return None;
+        }
         assert!(
             Instant::now() < deadline,
             "workers did not register\n{}",
@@ -186,7 +213,7 @@ fn start_cluster() -> Cluster {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    cluster
+    Some(cluster)
 }
 
 /// Every row of `sql`, each value as text.

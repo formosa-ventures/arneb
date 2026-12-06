@@ -443,6 +443,12 @@ async fn errors_are_reported_as_trino_query_errors() {
 
     let d = run(&base, "SELEC 1", &[]).await;
     assert_eq!(d.error.unwrap()["errorName"], "SYNTAX_ERROR");
+
+    // Valid SQL that Arneb does not run yet is not a syntax error.
+    let d = run(&base, "SELECT 1 INTERSECT ALL SELECT 1", &[]).await;
+    let err = d.error.expect("error");
+    assert_eq!(err["errorName"], "NOT_SUPPORTED", "{err}");
+    assert_eq!(err["errorCode"], 13);
 }
 
 #[tokio::test]

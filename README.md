@@ -12,7 +12,7 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL.**
+PostgreSQL and MySQL.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -20,8 +20,8 @@ It got its answer in three phases.
 | | Phase 1 — **one node** | Phase 2 — **many nodes** | Phase 3 — **a team, and beyond** |
 |---|---|---|---|
 | **Goal** | A correct SQL engine in one process | Distribute it, finish the SQL, beat Trino | Make it safe to share, federate it, put it everywhere |
-| **Built** | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | Streaming execution, Flight RPC, coordinator/workers, joins, optimizer, 90 functions, subqueries, windows | Memory limits, auth, access control, PostgreSQL federation, failure handling, Kubernetes, HTTP API + MCP, embedded crate, `arneb sql`, `arneb mcp` |
-| **Proof** | `psql` runs queries over Parquet and CSV | TPC-H 22/22 cell-identical to Trino, faster on all 22, ~⅐ the memory | TPC-H 22/22 with dimensions in PostgreSQL; TPC-DS 103/103; agents query files with no server |
+| **Built** | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | Streaming execution, Flight RPC, coordinator/workers, joins, optimizer, 90 functions, subqueries, windows | Memory limits, auth, access control, PostgreSQL and MySQL federation, failure handling, Kubernetes, HTTP API + MCP, embedded crate, `arneb sql`, `arneb mcp` |
+| **Proof** | `psql` runs queries over Parquet and CSV | TPC-H 22/22 cell-identical to Trino, faster on all 22, ~⅐ the memory | TPC-H 22/22 with dimensions in PostgreSQL or MySQL; TPC-DS 103/103; agents query files with no server |
 
 The full story, phase by phase, is at **[arneb.io/story](https://arneb.io/story/)**.
 
@@ -191,6 +191,10 @@ database in one statement*.
   file tables; join keys known only at run time reach PostgreSQL's `WHERE` as an
   `IN` list or a range. With dimensions in PostgreSQL and facts in Hive, TPC-H
   is still 22/22 cell-identical to Trino.
+- **A read-only MySQL connector** on the same framework, with Trino's type
+  mapping and collation-aware filter pushdown (string filters reach MySQL only
+  where its collation compares exactly as Arneb does). With dimensions in
+  MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection; S3, GCS and Azure through one storage layer.
@@ -330,7 +334,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · PostgreSQL   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · PostgreSQL · MySQL   (Arrow Flight)
 ```
 
 ```
@@ -349,6 +353,7 @@ crates/
 ├── iceberg/         Read-only Iceberg via table redirection               Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
+├── mysql/           Read-only MySQL catalogs                              Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)
 ├── arneb/           The embedding crate: no network listeners             Phase 3 (v0.3)

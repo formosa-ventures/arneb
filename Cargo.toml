@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/rpc", "crates/hive", "crates/iceberg", "crates/rdbms", "crates/postgresql", "crates/hive-metastore", "crates/hive-metastore/thrift_build"]
+members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/rpc", "crates/hive", "crates/iceberg", "crates/rdbms", "crates/postgresql", "crates/mysql","crates/hive-metastore", "crates/hive-metastore/thrift_build"]
 exclude = ["benchmarks/tpch", "python"]
 resolver = "2"
 
@@ -69,6 +69,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # PostgreSQL client + pool for the postgresql connector (crates/postgresql)
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
+
+# MySQL client + pool for the mysql connector (crates/mysql). No TLS backend
+# and the pure-Rust zlib, so it links no system library.
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 
 # HTTP framework
 axum = "0.8"

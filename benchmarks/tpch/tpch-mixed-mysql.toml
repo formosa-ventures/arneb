@@ -1,0 +1,40 @@
+# TPC-H mixed (federated) layout with MySQL in place of PostgreSQL:
+# dimensions in MySQL, facts in Hive.
+#
+# Prerequisites (same TPCH_SF / TPCH_DECIMAL for both seeds):
+#   docker compose up -d                         # RustFS + HMS + Trino
+#   docker compose up -d mysql
+#   docker compose run --rm tpch-seed            # facts (and dims) into hive.tpch
+#   docker compose run --rm mysql-tpch-seed      # dims into mysql.tpch_mixed
+#
+# Usage (standalone):
+#   cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-mysql.toml
+#   python3 benchmarks/tpch/scripts/blast_radius_oracle.py --layout mixed-mysql \
+#       --arneb-host-run --runs 2
+#
+# The catalogs are named like the bundled Trino's (`hive`, `mysql`), so
+# benchmarks/tpch/queries-mixed-mysql runs unchanged on both engines.
+
+bind_address = "127.0.0.1"
+port = 5432
+
+[storage.s3]
+region = "us-east-1"
+endpoint = "http://localhost:9000"
+allow_http = true
+access_key_id = "s3admin"
+secret_access_key = "s3adminsecret"
+
+[[catalogs]]
+name = "hive"
+type = "hive"
+metastore_uri = "127.0.0.1:9083"
+default_schema = "tpch"
+
+[[catalogs]]
+name = "mysql"
+type = "mysql"
+connection_url = "mysql://127.0.0.1:3307"
+user = "arneb"
+password = "arneb"
+default_schema = "tpch_mixed"

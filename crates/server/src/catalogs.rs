@@ -1,4 +1,4 @@
-//! The external catalogs (`hive`, `postgresql`) a node serves, kept live so
+//! The external catalogs (`hive`, `postgresql`, `mysql`) a node serves, kept live so
 //! they can change at runtime (runtime-config D6, D8). The `memory` and
 //! `file` catalogs are not managed here: they are startup-only.
 //!
@@ -593,6 +593,7 @@ impl LiveCatalogs {
         match spec.catalog_type.as_str() {
             "hive" => self.build_hive(spec).await,
             "postgresql" => build_postgresql(spec).await,
+            "mysql" => build_mysql(spec).await,
             other => Err(CatalogBuildError::Invalid(format!(
                 "unsupported catalog type '{other}'"
             ))),
@@ -1199,6 +1200,35 @@ async fn build_postgresql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
     })
 }
 
+/// MySQL. A bad config is `Invalid`; a failed connection `Unreachable`
+/// (the connector's errors never carry the password).
+async fn build_mysql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .mysql_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_mysql::MysqlCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        max_connections = c.max_connections,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        connect_timeout_secs = c.connect_timeout_secs,
+        pool_wait_timeout_secs = c.pool_wait_timeout_secs,
+        domain_compaction_threshold = c.domain_compaction_threshold,
+        "connected to mysql"
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
 /// Whether `a` and `b` serialize the same (raw secrets included).
 pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     match (serde_json::to_value(a), serde_json::to_value(b)) {
@@ -1209,7 +1239,7 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
-/// (with `metastore_uri`) or `postgresql` (with a valid `connection_url`
+/// (with `metastore_uri`), `postgresql` or `mysql` (with a valid `connection_url`
 /// and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
@@ -1250,9 +1280,14 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
             pg.validate_url()
                 .map_err(|e| format!("catalog '{name}': {e}"))?;
         }
+        "mysql" => {
+            let my = spec.mysql_config().map_err(|e| e.to_string())?;
+            my.validate_url()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
         other => {
             return Err(format!(
-                "unsupported catalog type '{other}' (expected hive or postgresql)"
+                "unsupported catalog type '{other}' (expected hive, postgresql or mysql)"
             ))
         }
     }
@@ -1275,11 +1310,12 @@ pub fn redacted_spec(spec: &CatalogConfig) -> serde_json::Value {
     if spec.password.is_some() {
         spec.password = Some(RedactedString(REDACTED.to_owned()));
     }
-    if let Some(url) = spec.connection_url.as_mut().filter(|u| {
-        arneb_postgresql::PostgresConfig::new(u.0.clone())
-            .validate_url()
-            .is_err()
-    }) {
+    let catalog_type = spec.catalog_type.clone();
+    if let Some(url) = spec
+        .connection_url
+        .as_mut()
+        .filter(|u| !url_validates(&catalog_type, &u.0))
+    {
         // Where the driver ends the password of a URL that validation
         // refuses (it may be stored: config-file catalogs, older states)
         // is no guide to what is secret: hide everything after a leading
@@ -1287,7 +1323,7 @@ pub fn redacted_spec(spec: &CatalogConfig) -> serde_json::Value {
         // (a libpq keyword string `host=db password=x sslrootcert=file:///…`,
         // a mistyped `postgresql:/db?password=x`): a `://` further in may
         // sit inside a parameter or the password itself.
-        match pg_scheme_len(&url.0) {
+        match scheme_len(&catalog_type, &url.0) {
             Some(scheme) => url.0.replace_range(scheme.., REDACTED),
             None => url.0 = REDACTED.to_owned(),
         }
@@ -1412,7 +1448,8 @@ pub fn redacted_secrets(spec: &CatalogConfig) -> Vec<&'static str> {
     }
     if let Some(url) = &spec.connection_url {
         let whole = url.0 == REDACTED
-            || pg_scheme_len(&url.0).is_some_and(|scheme| url.0[scheme..] == *REDACTED);
+            || scheme_len(&spec.catalog_type, &url.0)
+                .is_some_and(|scheme| url.0[scheme..] == *REDACTED);
         let userinfo = url_password_range(&url.0).is_some_and(|r| &url.0[r] == REDACTED);
         let query = url_query_passwords(&url.0)
             .into_iter()
@@ -1492,9 +1529,7 @@ pub fn secret_fields(spec: &CatalogConfig) -> Vec<&'static str> {
         // stricter rules of `refused_url_may_hold_password`, since the
         // driver-faithful finders misplace its parts (`?user=a@b` makes
         // `db:5432/x?user=a` the userinfo).
-        let valid = arneb_postgresql::PostgresConfig::new(url.0.clone())
-            .validate_url()
-            .is_ok();
+        let valid = url_validates(&spec.catalog_type, &url.0);
         let holds = if valid {
             url_password_range(&url.0).is_some()
                 || !url_query_passwords(&url.0).is_empty()
@@ -1678,6 +1713,32 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
         })
     }
     destinations(a) == destinations(b)
+}
+
+/// Whether a catalog of `catalog_type` accepts `url` as its
+/// `connection_url`. A `mysql` URL that validates carries no password (the
+/// connector refuses one); any other type is read as PostgreSQL's.
+fn url_validates(catalog_type: &str, url: &str) -> bool {
+    match catalog_type {
+        "mysql" => arneb_mysql::MysqlConfig::new(url).validate_url().is_ok(),
+        _ => arneb_postgresql::PostgresConfig::new(url)
+            .validate_url()
+            .is_ok(),
+    }
+}
+
+/// The scheme prefix a refused URL of `catalog_type` keeps when redacted:
+/// `mysql://` (any case) for a `mysql` catalog, see [`pg_scheme_len`]
+/// otherwise.
+fn scheme_len(catalog_type: &str, url: &str) -> Option<usize> {
+    const MYSQL: &str = "mysql://";
+    match catalog_type {
+        "mysql" => url
+            .get(..MYSQL.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(MYSQL))
+            .then_some(MYSQL.len()),
+        _ => pg_scheme_len(url),
+    }
 }
 
 /// The length of the `postgresql://` or `postgres://` (any case) that
@@ -3196,5 +3257,61 @@ mod tests {
         assert!(live.remove("lake"));
         assert!(manager.catalog("lake").is_none());
         assert!(connectors.get("lake").is_none());
+    }
+
+    /// A `mysql` spec: its URL may not carry a password, so a valid URL is
+    /// shown whole (it is the destination, not a secret) and only the
+    /// `password` field is redacted; a refused URL keeps only `mysql://`.
+    #[test]
+    fn mysql_specs_validate_and_redact() {
+        let ok = spec(serde_json::json!({
+            "name": "my", "type": "mysql",
+            "connection_url": "mysql://app@db.internal:3306/sales", "password": "hunter2"
+        }));
+        assert!(validate_spec(&ok).is_ok());
+        let shown = redacted_spec(&ok);
+        assert_eq!(
+            shown["connection_url"],
+            "mysql://app@db.internal:3306/sales"
+        );
+        assert_eq!(shown["password"], REDACTED);
+        assert_eq!(secret_fields(&ok), vec!["password"]);
+        let back: CatalogConfig = serde_json::from_value(shown).unwrap();
+        assert_eq!(redacted_secrets(&back), vec!["password"]);
+
+        // A different host is a different destination.
+        let moved = spec(serde_json::json!({
+            "name": "my", "type": "mysql",
+            "connection_url": "mysql://app@elsewhere:3306/sales", "password": "hunter2"
+        }));
+        assert!(!same_destination(&ok, &moved));
+
+        for url in [
+            "mysql://app:hunter2@db/sales",
+            "MYSQL://app:hunter2@db/sales",
+            "mysql://db/sales?password=hunter2",
+        ] {
+            let s = spec(serde_json::json!({
+                "name": "my", "type": "mysql", "connection_url": url
+            }));
+            let e = validate_spec(&s).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            let shown = redacted_spec(&s);
+            assert!(!shown.to_string().contains("hunter2"), "{shown}");
+            assert!(
+                shown["connection_url"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(REDACTED),
+                "{shown}"
+            );
+            assert_eq!(secret_fields(&s), vec!["connection_url password"], "{url}");
+            let back: CatalogConfig = serde_json::from_value(shown).unwrap();
+            assert_eq!(redacted_secrets(&back), vec!["connection_url password"]);
+        }
+        let no_url = spec(serde_json::json!({"name": "my", "type": "mysql"}));
+        assert!(validate_spec(&no_url)
+            .unwrap_err()
+            .contains("requires connection_url"));
     }
 }

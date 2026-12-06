@@ -48,6 +48,18 @@ mod tests {
     use arneb_common::error::*;
 
     #[test]
+    fn unsupported_sql_maps_to_feature_not_supported() {
+        let err = ArnebError::Parse(ParseError::UnsupportedFeature("INTERSECT ALL".to_string()));
+        match arneb_error_to_pg_error(&err) {
+            PgWireError::UserError(info) => {
+                assert_eq!(info.code, "0A000");
+                assert!(info.message.contains("INTERSECT ALL"), "{}", info.message);
+            }
+            other => panic!("expected a user error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_parse_error_maps_to_42601() {
         let err = ArnebError::Parse(ParseError::InvalidSyntax("unexpected token".into()));
         let pg_err = arneb_error_to_pg_error(&err);

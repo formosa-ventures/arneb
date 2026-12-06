@@ -66,7 +66,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # The embedding crate links no server, wire-protocol or remote-connector
-      # crates (pgwire, axum, rmcp, Flight, HMS, PostgreSQL driver).
+      # crates (pgwire, axum, rmcp, Flight, HMS, PostgreSQL and MySQL drivers).
       - run: scripts/check-embedded-deps.sh
       - run: cargo clippy -p arneb --all-features --all-targets -- -D warnings
       - run: cargo clippy -p arneb-execution --no-default-features -- -D warnings
@@ -104,6 +104,12 @@ jobs:
         run: |
           docker compose up -d --wait postgres
           echo "ARNEB_TEST_POSTGRES_URL=postgresql://arneb:arneb@127.0.0.1:5433/arneb" >> "$GITHUB_ENV"
+      # The same for the MySQL connector (fixture: docker/mysql/init).
+      - name: Start MySQL
+        if: runner.os == 'Linux'
+        run: |
+          docker compose up -d --wait mysql
+          echo "ARNEB_TEST_MYSQL_URL=mysql://arneb:arneb@127.0.0.1:3307" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
 

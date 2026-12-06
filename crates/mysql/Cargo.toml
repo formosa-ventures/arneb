@@ -1,0 +1,24 @@
+[package]
+name = "arneb-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-stream = "0.3"
+arneb-common = { path = "../common" }
+arneb-catalog = { path = "../catalog" }
+arneb-connectors = { path = "../connectors" }
+arneb-execution = { path = "../execution" }
+arneb-planner = { path = "../planner" }
+arneb-rdbms = { path = "../rdbms" }
+arrow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+mysql_async.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+arneb-sql-parser = { path = "../sql-parser" }
+tokio = { workspace = true, features = ["rt", "macros"] }

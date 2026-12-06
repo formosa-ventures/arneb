@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The embedding crate (`arneb`) must stay lean: its default build, the
 # `blocking` feature, and the Python package's extension (python/, its own
-# workspace) link no wire protocol, HTTP server, MCP, Hive Metastore client
-# or PostgreSQL driver. Fails naming any that appear.
+# workspace) link no wire protocol, HTTP server, MCP, Hive Metastore client,
+# PostgreSQL or MySQL driver. Fails naming any that appear.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-forbidden='^(pgwire|axum|rmcp|tonic|arrow-flight|volo|volo-thrift|pilota|hive-metastore-thrift|tokio-postgres|postgres-protocol|deadpool-postgres|arneb-protocol|arneb-server|arneb-rpc|arneb-hive|arneb-iceberg|arneb-postgresql|arneb-rdbms|arneb-state) '
+forbidden='^(pgwire|axum|rmcp|tonic|arrow-flight|volo|volo-thrift|pilota|hive-metastore-thrift|tokio-postgres|postgres-protocol|deadpool-postgres|arneb-protocol|arneb-server|arneb-rpc|arneb-hive|arneb-iceberg|arneb-postgresql|arneb-mysql|mysql_async|mysql_common|arneb-rdbms|arneb-state) '
 
 status=0
 # name | cargo tree arguments

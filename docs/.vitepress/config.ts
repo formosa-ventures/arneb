@@ -103,7 +103,8 @@ export default defineConfig({
             { text: 'Object Store', link: '/connectors/object-store' },
             { text: 'Hive', link: '/connectors/hive' },
             { text: 'Iceberg', link: '/connectors/iceberg' },
-            { text: 'PostgreSQL', link: '/connectors/postgresql' }
+            { text: 'PostgreSQL', link: '/connectors/postgresql' },
+            { text: 'MySQL', link: '/connectors/mysql' }
           ]
         }
       ],

@@ -1,0 +1,228 @@
+# MySQL
+
+Arneb mounts a MySQL server as a **read-only** catalog, so one SQL statement
+can join MySQL tables with Hive, Iceberg, PostgreSQL or file tables:
+
+```sql
+SELECT n.n_name, count(*) AS customers
+FROM datalake.tpch.customer c
+JOIN shop.tpch.nation n ON c.c_nationkey = n.n_nationkey
+WHERE n.n_regionkey = 3
+GROUP BY n.n_name;
+```
+
+Projections, limits and the filters MySQL evaluates exactly as Arneb does are
+pushed into MySQL, and large tables are read in parallel as primary-key
+ranges, across workers in distributed mode. Types follow Trino's MySQL
+connector, so a query returns the same values on both engines.
+
+Tested with MySQL 8.4.
+
+## Configuration
+
+```toml
+[[catalogs]]
+name = "shop"
+type = "mysql"
+connection_url = "mysql://db.internal:3306"
+user = "arneb"
+password = "..."            # or ARNEB_CATALOG_SHOP_PASSWORD
+default_schema = "sales"    # a MySQL database
+# max_connections = 8
+# split_min_rows = 500000
+# max_splits = 16
+# connect_timeout_secs = 10
+# pool_wait_timeout_secs = 60
+# domain_compaction_threshold = 1000
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `connection_url` | required | `mysql://host[:port][/database]`. It may carry the user, but **not the password**: a URL with a password is refused (and never echoed). The database, if given, is only the connection's default database; every database on the server is listed. |
+| `user`, `password` | user from the URL | Credentials. The password is never logged. |
+| `default_schema` | `default` | The database used for unqualified names when this is the default (first) catalog. Set it: MySQL has no `default` database. |
+| `max_connections` | `8` | Connection pool size, per catalog **per node**. |
+| `split_min_rows` | `500000` | A table is split once its estimated row count exceeds this value. |
+| `max_splits` | `16` | The maximum number of key-range splits per table. |
+| `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. |
+| `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
+| `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
+
+`aggregation_pushdown_enabled`, `topn_pushdown_enabled` and
+`unconstrained_numeric_scale` are PostgreSQL options. Setting one on a `mysql`
+catalog is an error.
+
+`ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog
+name in upper case, with every non-alphanumeric character replaced by `_`
+(`shop-eu` reads `ARNEB_CATALOG_SHOP_EU_PASSWORD`).
+
+As with PostgreSQL, the catalog is registered on the coordinator **and on
+every worker**, so every node needs network access to MySQL. The coordinator's
+definition is sent to workers; see
+[PostgreSQL: configuration](/connectors/postgresql#configuration) for how that
+interacts with the cluster secret and runtime catalog changes. A server that
+cannot be reached at startup is logged and skipped. Each mounted catalog logs
+its effective settings, without the password.
+
+The user needs `SELECT` on the tables it reads. Discovery reads
+`information_schema`, which shows each user only what it may access.
+
+Every connection runs `SET time_zone = '+00:00'` and
+`SET SESSION net_write_timeout = 600` when it opens. The first makes
+`TIMESTAMP` values arrive in UTC; the second keeps the server from dropping a
+result that Arneb reads slowly while a join builds its other side.
+
+## Databases, tables and types
+
+Each MySQL database is a schema of the catalog. `information_schema`, `mysql`,
+`performance_schema` and `sys` are hidden. Base tables and views both appear.
+An exact name match is tried first, then a unique case-insensitive one, so
+`shop.sales.mixedcase` finds `MixedCase`.
+
+| MySQL | Arneb |
+|---|---|
+| `tinyint` (including `tinyint(1)` / `BOOLEAN`) | TINYINT |
+| `tinyint unsigned` | SMALLINT |
+| `smallint` / `smallint unsigned` | SMALLINT / INTEGER |
+| `mediumint` (signed or unsigned) | INTEGER |
+| `int` / `int unsigned` | INTEGER / BIGINT |
+| `bigint` / `bigint unsigned` | BIGINT / DECIMAL(20,0) |
+| `bit(1)` | BOOLEAN |
+| `float` / `double` | REAL / DOUBLE |
+| `decimal(p,s)`, p ≤ 38 | DECIMAL(p,s) |
+| `char(n)` | CHAR(n) |
+| `varchar(n)`, `tinytext`, `text`, `mediumtext`, `longtext` | VARCHAR |
+| `enum`, `set`, `json` | VARCHAR |
+| `binary`, `varbinary`, `tinyblob`, `blob`, `mediumblob`, `longblob` | VARBINARY |
+| `date` | DATE |
+| `datetime(p)` | TIMESTAMP(6) |
+| `timestamp(p)` | TIMESTAMP(6) WITH TIME ZONE, in UTC |
+
+As in Trino, `tinyint(1)` stays TINYINT rather than becoming BOOLEAN.
+
+A column of any other type, such as `time`, `year`, `bit(n)` with n > 1,
+spatial types or `decimal` wider than 38 digits, still appears in the table
+schema (as VARCHAR). A query that **reads** it fails with
+`column 'x' has unsupported MySQL type 'time'`. A query that selects only other
+columns works. A zero or invalid date (`0000-00-00`, which a permissive
+`sql_mode` allows) also fails the query, naming the column, rather than being
+read as a wrong date.
+
+## Pushdown
+
+Each scan partition runs one `SELECT` as a prepared statement and decodes the
+binary-protocol rows straight into Arrow.
+
+- **Projection**: only the referenced columns are selected.
+- **Filters**: an `AND` conjunct is added to the remote `WHERE` only when MySQL
+  evaluates it exactly as Arneb does: comparisons between a column and a
+  literal (or two columns), `IN`, `BETWEEN`, `LIKE`, `IS [NOT] NULL`, and
+  `AND` / `OR` / `NOT` over those, on integer, decimal, `date`, `datetime` and
+  exact-collation string columns.
+- **Limit**: `SELECT … FROM shop.db.t LIMIT n` sends `LIMIT n`, but only when
+  every filter was pushed.
+- **Dynamic filters** from hash joins are pushed as `IN` lists or compacted
+  ranges, as for PostgreSQL.
+
+### Collations
+
+MySQL compares strings by the column's collation. The default,
+`utf8mb4_0900_ai_ci`, ignores case and accents, so in MySQL `'abc' = 'ABC'` is
+true; `PAD SPACE` collations such as `utf8mb4_bin` ignore trailing spaces, so
+`'a' = 'a '` is true. Arneb compares strings exactly. Pushing `c <> 'abc'` to a
+case-insensitive column would drop rows Arneb keeps.
+
+So string comparisons and `LIKE` are pushed **only** on `char` / `varchar` /
+`text` columns whose collation is `binary` or ends in `_bin` **and** is
+`NO PAD`, such as `utf8mb4_0900_bin`. On every other column they run in Arneb
+after the scan. The result is the same either way; only the amount of data
+read from MySQL differs. To have string filters pushed, give the column (or the
+table or database) a `utf8mb4_0900_bin` collation.
+
+### Kept in Arneb
+
+- Anything on string columns with other collations (above).
+- String literals containing a backslash: MySQL treats `\` as an escape
+  character in literals (unless `NO_BACKSLASH_ESCAPES` is set) and in `LIKE`
+  patterns.
+- Anything on `enum`, `set`, `json`, `bit(1)` and `timestamp` columns, and on
+  `float` / `double` columns.
+- Range comparisons on strings, function calls, arithmetic and comparisons with
+  a NULL literal.
+- `datetime` and `date` literals outside years 1000–9999.
+
+A conjunct kept in Arneb costs transfer, never correctness. To see the SQL
+each partition sends, set `RUST_LOG=arneb::rdbms=debug` (the `remote query`
+event, which also counts each scan's dynamic filters).
+
+## Parallel reads
+
+On the coordinator, while planning, Arneb reads the row estimate
+(`information_schema.TABLES.TABLE_ROWS`) and primary key of each referenced
+table. A table qualifies for splitting when its primary key is a single
+integer column (any width except `bigint unsigned`) and its estimate exceeds
+`split_min_rows`. Such a table is cut into
+`min(max_splits, ceil(rows / split_min_rows))` equal-width key ranges, read in
+parallel and, in distributed mode, by the workers. The first and last ranges are
+open-ended, so rows inserted after planning are still read exactly once.
+
+InnoDB keeps `TABLE_ROWS` current without `ANALYZE TABLE`, but it is an
+estimate and can be far off right after a bulk load.
+
+## Limitations
+
+- **Read-only**: `INSERT`, `DELETE` and DDL against a MySQL catalog fail, and
+  nothing is sent to the server.
+- **No aggregate or TopN pushdown**: aggregates and `ORDER BY … LIMIT` run in
+  Arneb (PostgreSQL has both).
+- **No TLS to MySQL yet**: connections use plaintext. `caching_sha2_password`
+  (MySQL 8's default) works without TLS through the server's RSA key exchange.
+  Use a trusted network or a tunnel.
+- **Cancellation drains**: when a query stops reading a MySQL result early (a
+  `LIMIT` satisfied by a downstream operator, or a cancelled query), the
+  connection reads and discards the rest of the result before it is reused.
+- Joins between two MySQL tables run in Arneb.
+- Metadata is read on each query that references a table, with no cache.
+
+## Local environment
+
+`docker compose up -d mysql` starts MySQL 8.4 on `127.0.0.1:3307`
+(user and password `arneb`), seeded from `docker/mysql/init` with TPC-H
+`nation`/`region` in database `tpch` and type-coverage, collation and split
+fixtures in `arneb_test`. The general query log is on
+(`/var/lib/mysql/general.log` in the container), so you can see the statements
+Arneb sends. The bundled Trino has a `mysql` catalog over the same server.
+
+```toml
+[[catalogs]]
+name = "mysql"
+type = "mysql"
+connection_url = "mysql://127.0.0.1:3307"
+user = "arneb"
+password = "arneb"
+default_schema = "arneb_test"
+```
+
+### Mixed TPC-H layout
+
+The six TPC-H dimension tables can be loaded into MySQL (database
+`tpch_mixed`, collation `utf8mb4_0900_bin`) next to the Hive facts, with the
+same scale factor and column definitions as the Hive seed:
+
+```bash
+docker compose run --rm tpch-seed                       # hive.tpch
+docker compose run --rm mysql-tpch-seed                 # mysql.tpch_mixed
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-mysql.toml
+python3 benchmarks/tpch/scripts/blast_radius_oracle.py --layout mixed-mysql --arneb-host-run
+```
+
+`benchmarks/tpch/queries-mixed-mysql/` holds the 22 queries with
+catalog-qualified names (`qualify_queries.py --remote-catalog mysql`
+regenerates them). The same SQL runs on the bundled Trino.
+
+The connector's integration tests run against this server:
+
+```bash
+ARNEB_TEST_MYSQL_URL=mysql://arneb:arneb@127.0.0.1:3307 \
+  cargo test -p arneb-mysql --test live
+```

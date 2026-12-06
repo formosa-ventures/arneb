@@ -176,7 +176,7 @@ What is pushed:
 | `COUNT(*)`, `COUNT(col)` | `COUNT(*)`, `COUNT(col)` | not `COUNT(DISTINCT …)` |
 | `SUM` of `tinyint` … `int` (and `tinyint`/`smallint`/`mediumint unsigned`) | `SUM(col)` | MySQL returns `DECIMAL`; Arneb reads it as BIGINT and fails on overflow, like its own `SUM` |
 | `SUM` of `decimal(p,s)`, p < 38 | `SUM(col)` | exact, DECIMAL(38,s) |
-| `AVG` of the same integers, standalone only | `AVG(CAST(col AS DOUBLE))` | MySQL's own `AVG` returns `DECIMAL` with four more digits; averaging as DOUBLE matches Arneb |
+| `AVG` of the same integers, standalone only | `AVG(CAST(col AS DOUBLE))` | MySQL's own `AVG` returns `DECIMAL` with four more digits; averaging as DOUBLE matches Arneb. `CAST(… AS DOUBLE)` needs MySQL 8.0.17 or newer |
 | `MIN`, `MAX` | `MIN(col)`, `MAX(col)` | on the column types below |
 | `BOOL_AND`, `BOOL_OR` of `bit(1)` | `MIN(col + 0)`, `MAX(col + 0)` | NULL when no non-NULL value, like Arneb (`BIT_AND` would return all ones) |
 | `GROUP BY` columns, with or without aggregate functions | `GROUP BY col, …` | on the column types below |

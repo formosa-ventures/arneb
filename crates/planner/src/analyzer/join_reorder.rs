@@ -1283,10 +1283,19 @@ fn complete_selective_dim_order(
     emit_left_deep(leaves, edges, &order).map(|_| order)
 }
 
+/// Whether placing `candidate` after `prefix` gives that join step a
+/// predicate: some edge reads `candidate` and at least one placed table,
+/// and every other table it reads is already placed. `emit_left_deep`
+/// attaches an edge only once all of its tables are placed, so an edge such
+/// as `a.x = b.y + c.z` connects `b` to `[a]` only once `c` is placed too.
 fn connected_to_prefix(edge_refs: &[Vec<usize>], prefix: &[usize], candidate: usize) -> bool {
-    edge_refs
-        .iter()
-        .any(|refs| refs.contains(&candidate) && refs.iter().any(|leaf| prefix.contains(leaf)))
+    edge_refs.iter().any(|refs| {
+        refs.contains(&candidate)
+            && refs.iter().any(|leaf| prefix.contains(leaf))
+            && refs
+                .iter()
+                .all(|leaf| *leaf == candidate || prefix.contains(leaf))
+    })
 }
 
 /// Flattens a contiguous inner-join chain rooted at `plan` into `leaves`
@@ -2706,7 +2715,9 @@ mod tests {
     #[test]
     fn greedy_still_orders_a_table_that_joins_nothing() {
         // A table with no edge at all (a written cross join) can only be
-        // appended; greedy must still return every leaf exactly once.
+        // appended; greedy must still return every leaf exactly once. Such an
+        // order leaves a step without a predicate, so it cannot be emitted
+        // and the chain keeps its written order.
         let (mut leaves, edges, mut stats) = snowflake(&SNOWFLAKE);
         leaves.push(scan("lonely", &["lk"]));
         stats.insert(
@@ -2722,6 +2733,46 @@ mod tests {
             "order = {order:?}"
         );
         assert_eq!(order[0], 0, "the fact stays the anchor; order = {order:?}");
+    }
+
+    /// The snowflake plus a one-row `pair` whose only edge reads three
+    /// tables: `fact.fk0 = hub.hk + pair.pk`.
+    fn snowflake_with_three_table_edge() -> (Vec<LogicalPlan>, Vec<PlanExpr>, CatalogStats) {
+        let (mut leaves, mut edges, mut stats) = snowflake(&SNOWFLAKE);
+        let width: usize = leaves.iter().map(|leaf| leaf.schema().len()).sum();
+        let hk = leaves[..8].iter().map(|leaf| leaf.schema().len()).sum();
+        leaves.push(scan("pair", &["pk"]));
+        stats.insert(
+            TableReference::table("pair"),
+            stats_for("pair", 1, &[("pk", 1)]),
+        );
+        let sum = PlanExpr::BinaryOp {
+            left: Box::new(col_expr(hk, "hk")),
+            op: BinaryOp::Plus,
+            right: Box::new(col_expr(width, "pk")),
+            span: None,
+        };
+        edges.push(eq(col_expr(0, "fk0"), sum));
+        (leaves, edges, stats)
+    }
+
+    #[test]
+    fn greedy_places_a_three_table_edge_only_once_its_other_tables_are_placed() {
+        // `pair` touches the fact through `fact.fk0 = hub.hk + pair.pk`,
+        // but that edge attaches only once `hub` is placed too. Placing
+        // the one-row `pair` right after the fact leaves that step with
+        // no predicate, so the full order cannot be emitted and the chain
+        // keeps its written order.
+        let (leaves, edges, stats) = snowflake_with_three_table_edge();
+        let order = greedy_order(&leaves, &edges, &stats);
+        let names: Vec<String> = order
+            .iter()
+            .map(|&i| leaf_table_label(&leaves[i]))
+            .collect();
+        let pair = names.iter().position(|t| t == "pair").unwrap();
+        let hub = names.iter().position(|t| t == "hub").unwrap();
+        assert!(pair > hub, "pair needs hub placed first; order = {names:?}");
+        assert_each_step_joins_the_prefix(&leaves, &edges, &order);
     }
 
     #[test]

@@ -312,13 +312,23 @@ fn convert_set_expr(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
             right,
         } => {
             let ast_op = match (op, set_quantifier) {
+                (
+                    _,
+                    sp::SetQuantifier::ByName
+                    | sp::SetQuantifier::AllByName
+                    | sp::SetQuantifier::DistinctByName,
+                ) => {
+                    return Err(ParseError::UnsupportedFeature(format!(
+                        "{op} {set_quantifier}"
+                    )));
+                }
                 (sp::SetOperator::Union, sp::SetQuantifier::All) => ast::SetOperator::UnionAll,
                 (sp::SetOperator::Union, _) => ast::SetOperator::Union,
                 (
                     op @ (sp::SetOperator::Intersect
                     | sp::SetOperator::Except
                     | sp::SetOperator::Minus),
-                    sp::SetQuantifier::All | sp::SetQuantifier::AllByName,
+                    sp::SetQuantifier::All,
                 ) => {
                     return Err(ParseError::UnsupportedFeature(format!("{op} ALL")));
                 }

@@ -2206,6 +2206,54 @@ mod tests {
         }
     }
 
+    /// BY NAME matches the two sides' columns by name, which is not
+    /// implemented: every BY NAME form of every set operation is refused
+    /// rather than run by position (UNION ALL BY NAME also dropped ALL).
+    #[test]
+    fn by_name_set_operations_are_refused() {
+        for (sql, named) in [
+            (
+                "SELECT a, b FROM t UNION BY NAME SELECT b, a FROM u",
+                "UNION BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t UNION ALL BY NAME SELECT b, a FROM u",
+                "UNION ALL BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t UNION DISTINCT BY NAME SELECT b, a FROM u",
+                "UNION DISTINCT BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t INTERSECT BY NAME SELECT b, a FROM u",
+                "INTERSECT BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t EXCEPT DISTINCT BY NAME SELECT b, a FROM u",
+                "EXCEPT DISTINCT BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t MINUS BY NAME SELECT b, a FROM u",
+                "MINUS BY NAME",
+            ),
+            (
+                "SELECT * FROM (SELECT a FROM t UNION ALL BY NAME SELECT a FROM u) s",
+                "UNION ALL BY NAME",
+            ),
+            (
+                "WITH c AS (SELECT a FROM t UNION BY NAME SELECT a FROM u) SELECT * FROM c",
+                "UNION BY NAME",
+            ),
+        ] {
+            match parse(sql) {
+                Err(ParseError::UnsupportedFeature(message)) => {
+                    assert!(message.contains(named), "{sql}: {message}")
+                }
+                other => panic!("{sql}: expected an unsupported-feature error, got {other:?}"),
+            }
+        }
+    }
+
     /// Without ALL, or with an explicit DISTINCT, they parse as before, and
     /// UNION ALL is untouched.
     #[test]
@@ -2233,6 +2281,10 @@ mod tests {
             ),
             (
                 "SELECT a FROM t UNION SELECT a FROM u",
+                ast::SetOperator::Union,
+            ),
+            (
+                "SELECT a FROM t UNION DISTINCT SELECT a FROM u",
                 ast::SetOperator::Union,
             ),
         ] {

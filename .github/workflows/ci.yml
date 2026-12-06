@@ -160,11 +160,13 @@ jobs:
 
   python-wheel:
     # The Python package (python/, its own cargo workspace): lint the
-    # extension and build one abi3 wheel, which every Python >= 3.10 installs.
+    # extension and build one abi3 wheel, which every Python >= 3.11 installs.
     # (scripts/check-embedded-deps.sh, in the embedded job, checks that it
     # links no server crates.)
     name: Python wheel (abi3)
-    runs-on: ubuntu-latest
+    # Pinned, so a new ubuntu-latest image cannot drop a Python version
+    # from the matrix under us; move it on purpose.
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -191,16 +193,16 @@ jobs:
           retention-days: 1
 
   python-test:
-    # The same wheel on the oldest and newest supported Python: embedded
+    # The same wheel on every supported Python (docs/guide/python.md): embedded
     # tests, and remote tests against the release server binary with token
     # auth (python/tests/test_remote.py starts it).
     name: Python tests (${{ matrix.python }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [python-wheel, build]
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.13"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

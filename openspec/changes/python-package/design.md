@@ -8,7 +8,7 @@ E5 of the v0.3.x milestone. The `arneb` crate (E2) is the embedded engine's publ
 - `pip install arneb` gives `connect()`, `sql()`, `fetch*`, `to_arrow()` (zero-copy), `df()`, `pl()`, registration of pandas / polars / pyarrow data, and DB-API 2.0.
 - A remote cluster with one call (`arneb.remote`), returning the same `Result` type.
 - Long statements release the GIL and stop on Ctrl-C.
-- One abi3 wheel per platform for every CPython ≥ 3.10.
+- One abi3 wheel per platform for every CPython ≥ 3.11, following CPython's end of life.
 
 **Non-Goals**
 - Publishing to PyPI (a follow-up once a trusted publisher exists).
@@ -34,7 +34,7 @@ E5 of the v0.3.x milestone. The `arneb` crate (E2) is the embedded engine's publ
 
 **D8. Remote client: pure Python on `urllib`, rows read into Arrow by the extension.** The client is a few HTTP calls (`POST /statements?wait_ms=`, long-poll `GET /statements/{id}`, `GET /statements/{id}/results?cursor=`, `DELETE` to cancel or release), so the standard library suffices; a Rust client would add `reqwest`, hyper and a TLS stack to every wheel (design rule: lean embedded build) for no gain, and Python's `ssl` already uses the system's trust store. Parameters are bound client-side by the extension's `bind_parameters` (the same typed literals). The Trino-encoded JSON rows are decoded in Rust with `arrow-json` (`StructMode::ListOnly`, so rows and `row` values are JSON arrays) against an Arrow schema derived from each column's Trino type, so a remote result is the same `Result` class as an embedded one, with the same `fetch*`, Arrow and DataFrame behaviour. `varbinary` (base64), `time`, intervals and unknown types read as text; `timestamp with time zone` values (`… UTC`) are read as UTC instants. The server's `max_rows` ceiling (default 10,000) bounds a remote result: `Result.truncated` and a `UserWarning` report a cut. A5 can later replace the HTTP layer with a generated client without changing this API.
 
-**D9. CI.** In `ci.yml`: `python-wheel` runs `cargo fmt` / `clippy` on the extension and builds one release abi3 wheel (its size goes to the job summary); `python-test` installs that wheel on Python 3.10 and 3.13 and runs pytest, with the remote tests against the `build` job's release server binary (`ARNEB_REQUIRE_REMOTE_TESTS=1` turns a missing binary into a failure). `python-wheels.yml` is `workflow_dispatch` only: maturin-action wheels for Linux x86_64 / aarch64 (manylinux 2_28, aarch64 on an arm runner) and macOS arm64 / x86_64 (x86_64 cross-built), a smoke import, and the sdist, all uploaded as artifacts. Nothing is published.
+**D9. CI.** In `ci.yml`: `python-wheel` runs `cargo fmt` / `clippy` on the extension and builds one release abi3 wheel (its size goes to the job summary); `python-test` installs that wheel on every supported Python (3.11 to 3.15, on a pinned `ubuntu-26.04` runner) and runs pytest, with the remote tests against the `build` job's release server binary (`ARNEB_REQUIRE_REMOTE_TESTS=1` turns a missing binary into a failure). `python-wheels.yml` is `workflow_dispatch` only: maturin-action wheels for Linux x86_64 / aarch64 (manylinux 2_28, aarch64 on an arm runner) and macOS arm64 / x86_64 (x86_64 cross-built), a smoke import, and the sdist, all uploaded as artifacts. Nothing is published.
 
 ## Risks / Trade-offs
 

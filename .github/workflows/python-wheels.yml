@@ -1,6 +1,6 @@
 name: Python wheels
 
-# Builds the `arneb` Python package's release wheels (abi3, CPython >= 3.10)
+# Builds the `arneb` Python package's release wheels (abi3, CPython >= 3.11)
 # and its sdist, and uploads them as workflow artifacts. Manual only, and it
 # publishes nothing: publishing to PyPI needs a trusted publisher (or a
 # token) the maintainers set up first; see docs/guide/python.md and
@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-26.04
             target: x86_64
             manylinux: "2_28"
           - name: linux-aarch64
@@ -61,7 +61,7 @@ jobs:
 
   sdist:
     name: Source distribution
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: PyO3/maturin-action@v1

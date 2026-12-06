@@ -2894,3 +2894,207 @@ mod tests {
         assert_eq!(effective_task_count_for_fragment(&fragment, 2, true), 2);
     }
 }
+
+/// EXPLAIN through a real coordinator and two in-process workers (#446).
+#[cfg(test)]
+mod explain_on_a_cluster {
+    use super::*;
+    use arneb_catalog::CatalogManager;
+    use arneb_connectors::memory::{
+        MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable,
+    };
+    use arneb_connectors::ConnectorRegistry;
+    use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use arrow::array::{Array, Int64Array, StringArray};
+    use arrow::datatypes::{DataType as ArrowType, Field, Schema};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `t(k, v)`: 1000 rows, `k = v % 10`, in a memory catalog every node
+    /// shares.
+    fn catalogs() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowType::Int64, false),
+            Field::new("v", ArrowType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(
+                    (0..1000).map(|i| i % 10).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from((0..1000).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap();
+        let column = |name: &str| arneb_common::types::ColumnInfo {
+            name: name.into(),
+            data_type: arneb_common::types::DataType::Int64,
+            nullable: false,
+        };
+        let table = Arc::new(MemoryTable::new(
+            vec![column("k"), column("v")],
+            vec![batch],
+        ));
+        let mem_schema = Arc::new(MemorySchema::new());
+        mem_schema.register_table("t", table);
+        let catalog = Arc::new(MemoryCatalog::new());
+        catalog.register_schema("default", mem_schema);
+        let cm = Arc::new(CatalogManager::new("memory", "default"));
+        cm.register_catalog("memory", catalog.clone());
+        let registry = ConnectorRegistry::new();
+        registry.register(
+            "memory",
+            Arc::new(MemoryConnectorFactory::new(catalog, "default")),
+        );
+        (cm, Arc::new(registry))
+    }
+
+    /// A worker: a task manager behind its own Flight server, counting the
+    /// tasks it is sent. Returns its address.
+    async fn worker(
+        cm: Arc<CatalogManager>,
+        registry: Arc<ConnectorRegistry>,
+        tasks: Arc<AtomicUsize>,
+    ) -> String {
+        let mut state = arneb_rpc::FlightState::new();
+        let tm = crate::task_manager::TaskManager::new(
+            state.clone(),
+            cm,
+            registry,
+            Arc::new(UnboundedMemoryPool::new()),
+        );
+        let for_task = tm.clone();
+        state.set_task_callback(Arc::new(move |descriptor| {
+            tasks.fetch_add(1, Ordering::SeqCst);
+            for_task.handle_task(descriptor);
+        }));
+        let for_status = tm.clone();
+        state.set_task_status_callback(Arc::new(move |id| for_status.task_status_as_response(id)));
+        let for_cancel = tm.clone();
+        state.set_cancel_query_callback(Arc::new(move |q| for_cancel.cancel_query(q)));
+        state.set_release_query_callback(Arc::new(move |q| tm.release_query(q)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(arneb_rpc::__serve_flight_for_test(listener, state));
+        addr
+    }
+
+    struct Cluster {
+        cm: Arc<CatalogManager>,
+        registry: Arc<ConnectorRegistry>,
+        coordinator: QueryCoordinator,
+        tasks: Arc<AtomicUsize>,
+    }
+
+    impl Cluster {
+        async fn start() -> Self {
+            let (cm, registry) = catalogs();
+            let tasks = Arc::new(AtomicUsize::new(0));
+            let nodes = NodeRegistry::new(30);
+            for id in ["worker-1", "worker-2"] {
+                let addr = worker(cm.clone(), registry.clone(), tasks.clone()).await;
+                nodes.heartbeat(id.into(), addr, 256);
+            }
+            let coordinator = QueryCoordinator::new(nodes, DynamicFilterServiceRegistry::new());
+            Self {
+                cm,
+                registry,
+                coordinator,
+                tasks,
+            }
+        }
+
+        async fn run(&self, sql: &str) -> Result<Vec<RecordBatch>, ArnebError> {
+            let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+            arneb_engine::execute_query(
+                sql,
+                &self.cm,
+                &self.registry,
+                Some(&self.coordinator),
+                &pool,
+            )
+            .await
+            .map(|(_, batches)| batches)
+        }
+
+        fn tasks(&self) -> usize {
+            self.tasks.load(Ordering::SeqCst)
+        }
+    }
+
+    fn text(batches: &[RecordBatch]) -> String {
+        let mut out = String::new();
+        for batch in batches {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("a text column");
+            for i in 0..column.len() {
+                out.push_str(column.value(i));
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// The shape of TPC-DS q06/q14b/q58: an uncorrelated scalar subquery
+    /// below an aggregate, so it sits in a fragment the workers run.
+    const QUERY: &str = "SELECT k, count(*) AS c FROM t \
+                         WHERE v > (SELECT avg(v) FROM t) GROUP BY k ORDER BY k";
+
+    /// #446: plain EXPLAIN shows the plan without running any of it, on
+    /// the workers or anywhere else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn plain_explain_runs_no_task() {
+        let cluster = Cluster::start().await;
+        let plan = text(&cluster.run(&format!("EXPLAIN {QUERY}")).await.unwrap());
+        assert_eq!(
+            cluster.tasks(),
+            0,
+            "plain EXPLAIN dispatched tasks:\n{plan}"
+        );
+        // The whole plan, the subquery included, not just the root stage.
+        assert!(plan.contains("Aggregate"), "{plan}");
+        assert!(plan.contains("(scalar_subquery)"), "{plan}");
+    }
+
+    /// The explained query itself still runs on the workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_explained_query_runs_on_the_workers() {
+        let cluster = Cluster::start().await;
+        let batches = cluster.run(QUERY).await.unwrap();
+        assert!(cluster.tasks() > 0, "the query did not reach the workers");
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let k = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let c = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            rows.extend((0..k.len()).map(|i| (k.value(i), c.value(i))));
+        }
+        // v > 499.5: 50 rows for each k.
+        assert_eq!(rows, (0..10).map(|k| (k, 50)).collect::<Vec<_>>());
+    }
+
+    /// EXPLAIN ANALYZE runs the query, so its scalar subqueries are
+    /// resolved before the workers get their fragments.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn explain_analyze_runs_with_a_scalar_subquery() {
+        let cluster = Cluster::start().await;
+        let plan = text(
+            &cluster
+                .run(&format!("EXPLAIN ANALYZE {QUERY}"))
+                .await
+                .unwrap(),
+        );
+        assert!(cluster.tasks() > 0, "EXPLAIN ANALYZE ran no task");
+        assert!(plan.contains("Actual: rows=10,"), "{plan}");
+    }
+}

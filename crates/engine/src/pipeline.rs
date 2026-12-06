@@ -488,16 +488,25 @@ pub(crate) async fn execute_logical_plan(
     )
     .await?;
 
+    // Plain EXPLAIN only renders the plan: `ExplainExec` runs nothing. It
+    // must not resolve the scalar subqueries (that runs them) nor go to the
+    // workers (the coordinator would fragment the explained query and run
+    // every stage below its root, with those subqueries unresolved: #446).
+    let runs_nothing = matches!(logical_plan, LogicalPlan::Explain { analyze: false, .. });
+
     // The plan before its scalar subqueries are resolved: on the distributed
     // path, a local physical plan of it gives the result's schema.
     let schema_plan = logical_plan.clone();
 
     // Step 3.5: Resolve scalar subqueries in expressions (pre-evaluate them)
-    let logical_plan =
-        resolve_plan_subqueries(&exec_ctx, distributed_executor, logical_plan).await?;
+    let logical_plan = if runs_nothing {
+        logical_plan
+    } else {
+        resolve_plan_subqueries(&exec_ctx, distributed_executor, logical_plan).await?
+    };
 
     // Step 3.6: Check for distributed execution
-    if let Some(executor) = distributed_executor {
+    if let Some(executor) = distributed_executor.filter(|_| !runs_nothing) {
         if executor.has_workers() {
             tracing::info!("routing query to distributed executor");
             let batches = match row_cap {
@@ -836,6 +845,19 @@ async fn walk_plan_subqueries(
                 right_key,
                 residual,
                 probe_side_filter_ids: Vec::new(),
+            })
+        }
+        // EXPLAIN ANALYZE runs its input, so that input's scalar subqueries
+        // are resolved as the query's own would be. Plain EXPLAIN never
+        // gets here (`execute_logical_plan` renders it without running).
+        LogicalPlan::Explain {
+            input,
+            analyze: true,
+        } => {
+            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            Ok(LogicalPlan::Explain {
+                input: Box::new(input),
+                analyze: true,
             })
         }
         // For other plan types, return as-is

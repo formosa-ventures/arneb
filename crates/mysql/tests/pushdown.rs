@@ -169,7 +169,9 @@ fn render(batches: &[RecordBatch]) -> Vec<String> {
 
 impl Engines {
     async fn run(&self, catalog: &str, sql: &str) -> Vec<String> {
-        let sql = sql.replace("$t", &format!("{catalog}.arneb_test.agg"));
+        let sql = sql
+            .replace("$t", &format!("{catalog}.arneb_test.agg"))
+            .replace("$long", &format!("{catalog}.arneb_test.long_strings"));
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
         let (_, batches) =
             arneb_engine::execute_query(&sql, &self.catalogs, &self.connectors, None, &pool)
@@ -280,6 +282,45 @@ async fn topn_matches_local_results_and_orders_nulls_like_arneb() {
         "SELECT id FROM $t WHERE s_ci = 'b' ORDER BY id LIMIT 3",
     ];
     for sql in local {
+        let events = e.check(sql, true, "remote TopN").await;
+        assert!(events.is_empty(), "{sql}: pushed {events:?}");
+    }
+}
+
+/// Strings longer than MySQL's sort key (`max_sort_length`): MySQL may
+/// group or order them by that prefix, so Arneb does; `MIN` / `MAX` compare
+/// whole values and are pushed.
+#[tokio::test]
+async fn strings_longer_than_the_sort_key_group_and_order_locally() {
+    let url = require_mysql!();
+    let e = engines(&url, "long").await;
+    for sql in [
+        "SELECT short, COUNT(*) FROM $long GROUP BY short",
+        "SELECT MIN(t), MAX(t), MIN(long_v), MAX(long_v) FROM $long",
+    ] {
+        let events = e.check(sql, false, "remote aggregate").await;
+        assert_eq!(events.len(), 1, "{sql}: expected one remote aggregate");
+    }
+    for sql in [
+        "SELECT t, COUNT(*) FROM $long GROUP BY t",
+        "SELECT long_v, COUNT(*) FROM $long GROUP BY long_v",
+    ] {
+        let events = e.check(sql, false, "remote aggregate").await;
+        assert!(events.is_empty(), "{sql}: pushed {events:?}");
+        assert_eq!(e.run(&e.on, sql).await.len(), 4, "{sql}");
+    }
+    let events = e
+        .check(
+            "SELECT id FROM $long ORDER BY short DESC, id LIMIT 3",
+            true,
+            "remote TopN",
+        )
+        .await;
+    assert_eq!(events.len(), 1);
+    for sql in [
+        "SELECT id FROM $long ORDER BY t DESC, id LIMIT 3",
+        "SELECT id FROM $long ORDER BY long_v, id LIMIT 3",
+    ] {
         let events = e.check(sql, true, "remote TopN").await;
         assert!(events.is_empty(), "{sql}: pushed {events:?}");
     }

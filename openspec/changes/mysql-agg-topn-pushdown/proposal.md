@@ -31,8 +31,9 @@ Arneb.
 - Only columns whose MySQL order and equality are Arneb's take part in
   `GROUP BY`, `MIN` / `MAX` and `ORDER BY`: integers, decimals, `date`,
   `datetime`, `timestamp`, and `varchar` / `text` with an exact collation
-  (`*_bin` or `binary`, `NO PAD`). Anything else keeps the whole operation
-  in Arneb.
+  (`*_bin` or `binary`, `NO PAD`); for `GROUP BY` and `ORDER BY`, only
+  strings no longer than MySQL's `max_sort_length` bytes. Anything else keeps
+  the whole operation in Arneb.
 - **Config**: both switches are accepted on `mysql` catalogs (they were
   refused) and logged at startup.
 - **Fixture**: `arneb_test.agg` in `docker/mysql/init` (NULLs everywhere, an

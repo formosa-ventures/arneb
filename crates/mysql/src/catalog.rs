@@ -28,6 +28,28 @@ pub(crate) struct CatalogState {
     pub(crate) name: String,
     pub(crate) pool: Pool,
     pub(crate) config: MysqlConfig,
+    /// What the server reported when the catalog connected.
+    pub(crate) server: ServerInfo,
+}
+
+/// Server settings that decide what may be pushed down, read once when the
+/// catalog connects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ServerInfo {
+    /// `@@max_sort_length`: how many bytes of a string MySQL's sort keys
+    /// hold (see [`crate::pushdown::exact_order`]). `None` if unreadable.
+    pub(crate) max_sort_length: Option<u64>,
+}
+
+impl ServerInfo {
+    /// The statement reading it.
+    const QUERY: &'static str = "SELECT @@max_sort_length";
+
+    fn from_row(row: &Row) -> Result<Self, String> {
+        Ok(Self {
+            max_sort_length: opt_u64(row, 0)?,
+        })
+    }
 }
 
 impl std::fmt::Debug for CatalogState {
@@ -35,6 +57,7 @@ impl std::fmt::Debug for CatalogState {
         f.debug_struct("CatalogState")
             .field("name", &self.name)
             .field("config", &self.config)
+            .field("server", &self.server)
             .finish()
     }
 }
@@ -66,30 +89,36 @@ impl MysqlCatalog {
         let opts = config.driver_opts().map_err(|e| {
             ConnectorError::ConnectionFailed(format!("mysql catalog '{name}': {e}"))
         })?;
-        let state = Arc::new(CatalogState {
-            name: name.to_string(),
-            pool: Pool::new(opts),
-            config,
-        });
+        let pool = Pool::new(opts);
         let fail = |e: String| {
             ConnectorError::ConnectionFailed(format!(
                 "mysql catalog '{name}' ({}): {e}",
-                state.config.display_target()
+                config.display_target()
             ))
         };
         let check = async {
-            let mut conn = state.pool.get_conn().await.map_err(|e| mysql_error(&e))?;
-            conn.ping().await.map_err(|e| mysql_error(&e))
+            let mut conn = pool.get_conn().await.map_err(|e| mysql_error(&e))?;
+            let row: Option<Row> = conn
+                .query_first(ServerInfo::QUERY)
+                .await
+                .map_err(|e| mysql_error(&e))?;
+            row.map_or(Ok(ServerInfo::default()), |row| ServerInfo::from_row(&row))
         };
-        match tokio::time::timeout(state.config.connect_timeout(), check).await {
-            Ok(Ok(())) => {}
+        let server = match tokio::time::timeout(config.connect_timeout(), check).await {
+            Ok(Ok(server)) => server,
             Ok(Err(e)) => return Err(fail(e)),
             Err(_) => {
                 return Err(fail(
                     "connecting took longer than connect_timeout_secs".into(),
                 ))
             }
-        }
+        };
+        let state = Arc::new(CatalogState {
+            name: name.to_string(),
+            pool,
+            config,
+            server,
+        });
         Ok(Self { state })
     }
 
@@ -260,7 +289,7 @@ impl TableProvider for MysqlTable {
         self.split.write_properties(&mut props);
         if self.topn_pushdown_enabled {
             // Integer columns are always orderable; list the others whose
-            // MySQL order equals Arneb's (see `pushdown::ordering`).
+            // MySQL order equals Arneb's (see `pushdown::exact_order`).
             let additional = self
                 .remote
                 .columns
@@ -394,7 +423,7 @@ async fn load_table(
         &mut conn,
         "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE, c.NUMERIC_PRECISION, \
          c.NUMERIC_SCALE, c.CHARACTER_MAXIMUM_LENGTH, c.IS_NULLABLE, c.COLLATION_NAME, \
-         co.PAD_ATTRIBUTE \
+         co.PAD_ATTRIBUTE, c.CHARACTER_OCTET_LENGTH \
          FROM information_schema.COLUMNS c \
          LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME \
          WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION",
@@ -417,6 +446,8 @@ async fn load_table(
             char_length: opt_u64(row, 5)?,
             collation: collation.as_deref(),
             pad_attribute: pad.as_deref(),
+            octet_length: opt_u64(row, 9)?,
+            max_sort_length: state.server.max_sort_length,
         };
         // BIT(n) reports its width as NUMERIC_PRECISION.
         let (arneb_type, remote_type) = map_type(&meta);

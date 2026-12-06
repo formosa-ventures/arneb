@@ -74,8 +74,21 @@ them on.
 and false for everything else: other collations (`'a'` = `'A'` = `'a '`
 under `utf8mb4_0900_ai_ci`, `'a'` = `'a '` under `PAD SPACE`), `char(n)`,
 `float` / `double`, `bit`, `enum` (orders by index), `set`, `json`, binary
-strings, and unsupported types. `GROUP BY` keys, `MIN` / `MAX` arguments and
-`ORDER BY` keys must all satisfy it. The catalog lists the non-integer
+strings, and unsupported types. `MIN` / `MAX` arguments must satisfy it
+(`exact_compare`). `GROUP BY` and `ORDER BY` keys must satisfy it and, for a
+string, fit in MySQL's sort key (`exact_order`): MySQL sorts (and groups by
+sorting) on a key holding the first `max_sort_length` bytes of a string, 1024
+by default. On MySQL 8.0.19 a sort-based `GROUP BY` (`SQL_BIG_RESULT`) over a
+`utf8mb4_0900_bin` `varchar(3000)`, `text` or `longtext` column put values
+that differ only after byte 1024 in one group, as did `varchar(256)` with
+`max_sort_length = 100`; MySQL 8.4.13 kept them apart in every case tried,
+but no release note says when that changed. So the catalog reads
+`@@max_sort_length` when it connects and tags a string column `sortkey` when
+its `CHARACTER_OCTET_LENGTH` is at most that: `varchar(n)` up to 1024 bytes
+and `tinytext` (255 bytes) take part; longer `varchar`, `text`, `mediumtext`
+and `longtext` group and sort in Arneb. `MIN` / `MAX` compare whole values
+(they were exact on both versions, even with `max_sort_length = 4`), so they
+keep every exact-collation string. The catalog lists the non-integer
 columns that satisfy it in `TOPN_ORDERED_COLUMNS` (`tinyint`, which maps to
 TINYINT, is one: the planner's "integer" check only covers SMALLINT…BIGINT).
 

@@ -10,6 +10,8 @@
 --                              a PAD SPACE binary and a NO PAD binary
 --                              collation (only the last is pushed down)
 --   arneb_test.MixedCase       case-sensitive name resolution
+--   arneb_test.agg             aggregate and TopN pushdown
+--   arneb_test.long_strings    strings longer than MySQL's sort key
 --   arneb_test.keyed_view      a view
 
 -- The entrypoint's client reads this file as latin1 otherwise.
@@ -182,7 +184,25 @@ INSERT INTO arneb_test.agg VALUES
   (11, 1, 4, 4, b'0', 0.00, 4, 0.4, '2021-01-01', '2021-01-01 00:00:00', '2021-01-01 00:00:00', 'b', 'b', 'b'),
   (12, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 
+-- Strings that differ only after MySQL's sort key (max_sort_length,
+-- 1024 bytes): `long_v` (varchar(1200), 4800 bytes) and `t` (text) are
+-- grouped and ordered by Arneb; `short` (varchar(256), 1024 bytes) and
+-- MIN / MAX of any of them are pushed down.
+CREATE TABLE arneb_test.long_strings (
+  id      integer PRIMARY KEY,
+  short   varchar(256) COLLATE utf8mb4_0900_bin,
+  long_v  varchar(1200) COLLATE utf8mb4_0900_bin,
+  t       text COLLATE utf8mb4_0900_bin
+);
+INSERT INTO arneb_test.long_strings VALUES
+  (1, CONCAT(REPEAT('a', 255), 'X'), CONCAT(REPEAT('a', 1100), 'X'), CONCAT(REPEAT('a', 1100), 'X')),
+  (2, CONCAT(REPEAT('a', 255), 'Y'), CONCAT(REPEAT('a', 1100), 'Y'), CONCAT(REPEAT('a', 1100), 'Y')),
+  (3, CONCAT(REPEAT('a', 255), 'A'), CONCAT(REPEAT('a', 1100), 'A'), CONCAT(REPEAT('a', 1100), 'A')),
+  (4, CONCAT(REPEAT('a', 255), 'X'), CONCAT(REPEAT('a', 1100), 'X'), CONCAT(REPEAT('a', 1100), 'X')),
+  (5, NULL, NULL, NULL);
+
 CREATE VIEW arneb_test.keyed_view AS SELECT id, grp FROM arneb_test.keyed WHERE grp = 0;
 
 ANALYZE TABLE tpch.region, tpch.nation, arneb_test.all_types, arneb_test.keyed,
-  arneb_test.collations, arneb_test.`MixedCase`, arneb_test.agg;
+  arneb_test.collations, arneb_test.`MixedCase`, arneb_test.agg,
+  arneb_test.long_strings;

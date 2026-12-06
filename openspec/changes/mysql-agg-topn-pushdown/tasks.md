@@ -7,6 +7,8 @@
 - [x] 1.5 Catalog: primary key for every table (D9); `TOPN_KEY` / `TOPN_ORDERED_COLUMNS` properties when TopN is enabled
 - [x] 1.6 `MysqlDataSource::pushdown_aggregate` / `pushdown_topn` and the statement-per-partition source (D8), with `arneb::rdbms` events
 
+- [x] 1.7 Review: strings longer than `max_sort_length` (read at connect, `sortkey` tag from `CHARACTER_OCTET_LENGTH`) group and sort in Arneb; `MIN` / `MAX` keep them (`exact_compare`); unit tests and fixture table `arneb_test.long_strings` with a live test
+
 ## 2. Server
 
 - [x] 2.1 `CatalogConfig::mysql_config` applies the two switches (no longer refused); round-trip test through serde; startup log shows them

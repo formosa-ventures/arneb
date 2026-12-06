@@ -13,16 +13,35 @@ use arneb_rdbms::{
 };
 
 use crate::decode::Kind;
-use crate::types::{base_type, has_exact_collation, is_unsigned, unsupported_type};
+use crate::types::{base_type, fits_sort_key, has_exact_collation, is_unsigned, unsupported_type};
 use crate::MysqlDialect;
 
-/// Whether MySQL orders, groups and compares this column exactly as Arneb
-/// does: integers, decimals, `date`, `datetime`, `timestamp` (read in UTC),
-/// and `varchar` / `text` columns with an exact collation (`*_bin` or
-/// `binary`, `NO PAD`: UTF-8 byte order is code-point order, which is
-/// Arneb's string order). Floats, `char(n)`, `bit`, `enum`, `set`, `json`,
-/// binary strings and other collations are refused.
+/// Whether MySQL orders and groups this column exactly as Arneb does
+/// (`ORDER BY`, `GROUP BY`): [`exact_compare`], and for a string column,
+/// every value must fit in MySQL's sort key.
+///
+/// MySQL sorts, and groups by sorting, on a sort key holding at most the
+/// first `max_sort_length` bytes (1024 by default) of a string. MySQL
+/// 8.0.19 groups `utf8mb4_0900_bin` `varchar` and `text` values that differ
+/// only after that prefix into one group (with a sort-based `GROUP BY`) and
+/// still does with a lowered `max_sort_length`; MySQL 8.4 did not, but
+/// nothing documents which releases are safe. So a string column takes
+/// part only when its longest value (`CHARACTER_OCTET_LENGTH`) fits in the
+/// server's `max_sort_length` (tag `sortkey`, set at table load): a short
+/// `varchar` or `tinytext`, never `text`, `mediumtext` or `longtext`.
 pub(crate) fn exact_order(remote: &RemoteColumn, input: &ColumnInfo) -> bool {
+    exact_compare(remote, input)
+        && (input.data_type != DataType::Utf8 || fits_sort_key(&remote.remote_type))
+}
+
+/// Whether MySQL compares this column's values exactly as Arneb does, as
+/// `MIN` / `MAX` do (they compare whole values, not sort keys): integers,
+/// decimals, `date`, `datetime`, `timestamp` (read in UTC), and `varchar` /
+/// `text` columns with an exact collation (`*_bin` or `binary`, `NO PAD`:
+/// UTF-8 byte order is code-point order, which is Arneb's string order).
+/// Floats, `char(n)`, `bit`, `enum`, `set`, `json`, binary strings and
+/// other collations are refused.
+pub(crate) fn exact_compare(remote: &RemoteColumn, input: &ColumnInfo) -> bool {
     let remote_type = remote.remote_type.as_str();
     if unsupported_type(remote_type).is_some() {
         return false;
@@ -233,7 +252,7 @@ fn render_aggregate(
             Some((format!("AVG(CAST({sql} AS DOUBLE))"), "double".into()))
         }
         ("MIN" | "MAX", data_type)
-            if data_type == &input.data_type && exact_order(remote, input) =>
+            if data_type == &input.data_type && exact_compare(remote, input) =>
         {
             Some((format!("{name}({sql})"), remote.remote_type.clone()))
         }
@@ -419,8 +438,12 @@ mod tests {
             ("date", DataType::Date32, true),
             ("datetime", timestamp(None), true),
             ("timestamp", timestamp(Some("UTC")), true),
-            ("varchar bin", DataType::Utf8, true),
-            ("text bin", DataType::Utf8, true),
+            ("varchar bin sortkey", DataType::Utf8, true),
+            ("tinytext bin sortkey", DataType::Utf8, true),
+            // Longer than MySQL's sort key (`max_sort_length`).
+            ("varchar bin", DataType::Utf8, false),
+            ("text bin", DataType::Utf8, false),
+            ("longtext bin", DataType::Utf8, false),
             ("varchar", DataType::Utf8, false),
             ("char bin", DataType::Char(3), false),
             ("double", DataType::Float64, false),
@@ -453,9 +476,10 @@ mod tests {
             ("m", "decimal", decimal(12, 2)),
             ("w", "decimal", decimal(38, 2)),
             ("f", "bit", DataType::Boolean),
-            ("s", "varchar bin", DataType::Utf8),
+            ("s", "varchar bin sortkey", DataType::Utf8),
             ("ci", "varchar", DataType::Utf8),
             ("x", "double", DataType::Float64),
+            ("t", "text bin", DataType::Utf8),
         ]);
         let case = |name: &str, arg: usize, output: DataType, partial: bool| {
             render_aggregate(
@@ -504,7 +528,12 @@ mod tests {
         assert_eq!(both("BOOL_AND", 0, DataType::Boolean), None);
         assert_eq!(
             both("MAX", 6, DataType::Utf8).as_deref(),
-            Some("MAX(`s`) as varchar bin")
+            Some("MAX(`s`) as varchar bin sortkey")
+        );
+        // MIN / MAX compare whole values, whatever their length.
+        assert_eq!(
+            both("MIN", 9, DataType::Utf8).as_deref(),
+            Some("MIN(`t`) as text bin")
         );
         assert_eq!(both("MAX", 7, DataType::Utf8), None);
         assert_eq!(both("MIN", 8, DataType::Float64), None);
@@ -528,8 +557,10 @@ mod tests {
     fn group_keys_and_filters_must_be_exact() {
         let (remote, schema) = table(&[
             ("k", "int", DataType::Int32),
-            ("s", "varchar bin", DataType::Utf8),
+            ("s", "varchar bin sortkey", DataType::Utf8),
             ("ci", "varchar", DataType::Utf8),
+            ("t", "text bin", DataType::Utf8),
+            ("l", "varchar bin", DataType::Utf8),
         ]);
         let request = |group_by: &[PlanExpr], filters: &[PlanExpr], output: &[ColumnInfo]| {
             plan_aggregate(
@@ -547,7 +578,10 @@ mod tests {
         let plan = request(&[col(0), col(1)], &[], &schema[..2]).unwrap();
         assert_eq!(plan.select, ["`k`", "`s`"]);
         assert_eq!(plan.group_by, ["`k`", "`s`"]);
-        assert!(request(&[col(2)], &[], &schema[2..]).is_none());
+        assert!(request(&[col(2)], &[], &schema[2..3]).is_none());
+        // MySQL may group values longer than its sort key by their prefix.
+        assert!(request(&[col(3)], &[], &schema[3..4]).is_none());
+        assert!(request(&[col(4)], &[], &schema[4..]).is_none());
         let exact = PlanExpr::BinaryOp {
             left: Box::new(col(1)),
             op: BinaryOp::Eq,
@@ -592,8 +626,9 @@ mod tests {
     fn topn_strategies() {
         let (remote, schema) = table(&[
             ("id", "int", DataType::Int32),
-            ("s", "varchar bin", DataType::Utf8),
+            ("s", "varchar bin sortkey", DataType::Utf8),
             ("ci", "varchar", DataType::Utf8),
+            ("t", "text bin", DataType::Utf8),
         ]);
         let sort = |index, asc| SortExpr {
             expr: col(index),
@@ -638,6 +673,7 @@ mod tests {
         assert_eq!(sql.len(), 3);
         assert!(sql[2].contains("/* Some(2) */"));
         assert!(plan(&[sort(2, true)], false).is_none());
+        assert!(plan(&[sort(3, true)], false).is_none());
         assert!(plan(&[], false).is_none());
     }
 }

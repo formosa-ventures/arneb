@@ -185,7 +185,14 @@ What is pushed:
 `datetime`, `timestamp`, or `varchar`/`text` columns with an exact collation
 (`*_bin` or `binary`, `NO PAD`, such as `utf8mb4_0900_bin`). Under any other
 collation MySQL would merge `'a'` with `'A'` or `'a '`, or pick a different
-minimum. `SUM(bigint)`, `AVG` of decimals, anything on `float`/`double`,
+minimum. A `GROUP BY` string column must also be no longer, in bytes, than the
+server's `max_sort_length` (1024 by default, read when the catalog connects):
+MySQL builds its sort keys from that many leading bytes, and some versions
+(8.0.19, for one) then group values that differ only after them together. So
+`varchar(n)` with up to 1024 bytes (`varchar(256)` in `utf8mb4`) and
+`tinytext` are grouped in MySQL, while longer `varchar`, `text`, `mediumtext`
+and `longtext` columns are grouped in Arneb. `MIN` and `MAX` compare whole
+values and are pushed on any of them. `SUM(bigint)`, `AVG` of decimals, anything on `float`/`double`,
 `char(n)`, `enum`, `set`, `json` and binary columns, expressions as arguments,
 and `DISTINCT` aggregates run in Arneb. Every `WHERE` conjunct below the
 aggregate must be pushed exactly (see [Pushdown](#pushdown)); otherwise the
@@ -197,9 +204,10 @@ aggregate runs in Arneb.
 ## TopN pushdown
 
 With `topn_pushdown_enabled = true` (the default), `ORDER BY … LIMIT n` over
-one MySQL table runs in MySQL when every sort key is a column of the types
-above (integers, decimals, `date`, `datetime`, `timestamp`, exact-collation
-strings) and every filter is pushed exactly. `OFFSET` and computed sort keys
+one MySQL table runs in MySQL when every sort key is a column MySQL may group
+by (above: integers, decimals, `date`, `datetime`, `timestamp`, exact-collation
+strings no longer than `max_sort_length` bytes) and every filter is pushed
+exactly. `OFFSET` and computed sort keys
 sort in Arneb. Set it to `false` to always sort in Arneb.
 
 MySQL has no `NULLS FIRST` / `NULLS LAST` and sorts NULL first ascending and

@@ -14,7 +14,9 @@ computed by MySQL with exactly Arneb's result values and types:
   aggregate;
 - `MIN` and `MAX`, and `GROUP BY` keys, on integer, decimal, `date`,
   `datetime` and `timestamp` columns, and on `varchar` / `text` columns whose
-  collation is `binary` or `*_bin` with `NO PAD`;
+  collation is `binary` or `*_bin` with `NO PAD`; a string `GROUP BY` key
+  only when its longest value (`CHARACTER_OCTET_LENGTH`) is at most the
+  server's `max_sort_length`;
 - `BOOL_AND` and `BOOL_OR` of `bit(1)` columns, NULL when no value is
   non-NULL;
 - filters that translate completely under the MySQL dialect.
@@ -31,6 +33,10 @@ be pushed.
 #### Scenario: Case-insensitive grouping stays local
 - **WHEN** a query groups by a `utf8mb4_0900_ai_ci` or `utf8mb4_bin` column holding `'b'`, `'B'` and `'b '`
 - **THEN** no aggregate statement is sent to MySQL and the result has a separate group for each value
+
+#### Scenario: Strings longer than the sort key group locally
+- **WHEN** a query groups by a `utf8mb4_0900_bin` `text` column, or a `varchar` column longer than `max_sort_length` bytes, holding values that differ only after byte 1024
+- **THEN** no aggregate statement is sent to MySQL and the result has a separate group for each value, while `MIN` / `MAX` of the same column are pushed
 
 #### Scenario: Integer sum
 - **WHEN** `SUM` of an `int` column is pushed
@@ -57,6 +63,10 @@ no TopN SHALL be pushed.
 
 #### Scenario: Inexact sort key
 - **WHEN** a query orders by a `utf8mb4_0900_ai_ci` column, or by a `double` column
+- **THEN** no TopN statement is sent and Arneb sorts
+
+#### Scenario: Long string sort key
+- **WHEN** a query orders by a `utf8mb4_0900_bin` `text` column
 - **THEN** no TopN statement is sent and Arneb sorts
 
 #### Scenario: Primary-key order

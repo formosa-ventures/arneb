@@ -251,6 +251,13 @@ async fn prepared_statements_bind_typed_values() {
         })
         .collect();
     assert_eq!(row, ["true", "true"]);
+
+    let decimal = conn.prepare("SELECT $1 * 2");
+    let result = decimal
+        .query(&[Value::Decimal("-1.25".into())])
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["-2.50"]);
 }
 
 #[tokio::test]
@@ -259,6 +266,22 @@ async fn errors_carry_the_engine_message() {
     let err = conn.sql("SELECT * FROM missing").await.unwrap_err();
     assert!(matches!(err, Error::Query(_)), "{err:?}");
     assert!(err.to_string().contains("missing"), "{err}");
+    let Error::Query(query) = &err else {
+        unreachable!()
+    };
+    assert_eq!(query.sqlstate(), "42P01");
+    let Error::Query(query) = conn.sql("SELECT 1 / 0").await.unwrap_err() else {
+        panic!("a query error")
+    };
+    assert_eq!(query.sqlstate(), "22012");
+    let Error::Query(query) = conn
+        .sql("SELECT 1 INTERSECT ALL SELECT 1")
+        .await
+        .unwrap_err()
+    else {
+        panic!("a query error")
+    };
+    assert_eq!(query.sqlstate(), "0A000");
 
     let err = conn.register_batches("t", vec![]).await.unwrap_err();
     assert!(err.to_string().contains("no batches"), "{err}");

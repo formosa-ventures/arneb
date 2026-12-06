@@ -1,0 +1,52 @@
+# The `arneb` Python package's native extension (`arneb._arneb`), built with
+# maturin (see pyproject.toml). It wraps the `arneb` embedding crate and adds
+# only the Python bindings: no engine logic lives here.
+#
+# Not a member of the root workspace (see `exclude` there): a pyo3 extension
+# is built by maturin, which tells pyo3 not to link libpython. A plain
+# `cargo build --workspace` / `cargo nextest run --workspace` would link it
+# against libpython instead, and fail on a machine without Python headers.
+# CI builds, lints and tests it on its own (the python jobs in ci.yml).
+[package]
+name = "arneb-python"
+description = "Python bindings for Arneb's embedded SQL engine."
+version = "0.3.1"
+edition = "2021"
+rust-version = "1.89.0"
+license = "Apache-2.0"
+repository = "https://github.com/formosa-ventures/arneb"
+publish = false
+
+[lib]
+name = "_arneb"
+crate-type = ["cdylib"]
+# No Rust tests: the extension is tested from Python (python/tests).
+test = false
+doctest = false
+
+[dependencies]
+# The embedding crate's default features: no pgwire, axum, rmcp, Flight,
+# HMS client or PostgreSQL driver (scripts/check-embedded-deps.sh checks
+# this package too).
+arneb = { path = "../crates/arneb" }
+# `bind_parameters` / `parameter_count`, shared with the embedding crate.
+arneb-engine = { path = "../crates/engine" }
+arrow = { version = "60", default-features = false, features = ["ffi"] }
+arrow-json = { version = "60", default-features = false }
+chrono = { version = "0.4", default-features = false }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+# Its own workspace: see the comment at the top.
+[workspace]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

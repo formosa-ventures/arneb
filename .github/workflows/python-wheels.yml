@@ -1,0 +1,75 @@
+name: Python wheels
+
+# Builds the `arneb` Python package's release wheels (abi3, CPython >= 3.11)
+# and its sdist, and uploads them as workflow artifacts. Manual only, and it
+# publishes nothing: publishing to PyPI needs a trusted publisher (or a
+# token) the maintainers set up first; see docs/guide/python.md and
+# openspec/changes/python-package/tasks.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-26.04
+            target: x86_64
+            manylinux: "2_28"
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            # Cross-compiled on the arm64 runner.
+            os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+      - name: Smoke test
+        # The x86_64 macOS wheel cannot run on the arm64 runner.
+        if: matrix.name != 'macos-x86_64'
+        run: |
+          pip install python/dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "import arneb; print(arneb.connect().sql('SELECT 1 + 1').fetchall())"
+      - name: Wheel size
+        run: echo "${{ matrix.name }}: $(du -h python/dist/*.whl | cut -f1) ($(basename python/dist/*.whl))" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: python/dist/*.whl
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: python/dist/*.tar.gz

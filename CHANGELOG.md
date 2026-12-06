@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.2](https://github.com/formosa-ventures/arneb/compare/v0.3.1...v0.3.2) (2026-12-06)
+
+
+### Features
+
+* **mysql:** read-only MySQL connector (Phase 3 M4 F3) ([#460](https://github.com/formosa-ventures/arneb/issues/460)) ([211cab6](https://github.com/formosa-ventures/arneb/commit/211cab6bcd97412ff721b116942b54741a4ceed6))
+
+
+### Bug Fixes
+
+* **execution:** cast a timestamp to VARCHAR as Trino writes it ([#469](https://github.com/formosa-ventures/arneb/issues/469)) ([933cb64](https://github.com/formosa-ventures/arneb/commit/933cb648c586fdb11dacaf3a850c3c671378cf59)), closes [#464](https://github.com/formosa-ventures/arneb/issues/464)
+* **planner:** plan join order without reading the host's CPU count ([#471](https://github.com/formosa-ventures/arneb/issues/471)) ([a479b65](https://github.com/formosa-ventures/arneb/commit/a479b65a9b1be3fe48a704d57bd031f7aaabaff6)), closes [#442](https://github.com/formosa-ventures/arneb/issues/442)
+* **rpc:** h2 keep-alive on Flight client connections ([#472](https://github.com/formosa-ventures/arneb/issues/472)) ([1308972](https://github.com/formosa-ventures/arneb/commit/1308972843b008904939b7d732233c5d74dd4dd4)), closes [#440](https://github.com/formosa-ventures/arneb/issues/440)
+* **sql:** refuse INTERSECT ALL, EXCEPT ALL and BY NAME ([#448](https://github.com/formosa-ventures/arneb/issues/448)) ([6ba678b](https://github.com/formosa-ventures/arneb/commit/6ba678b3567afa1e7c6583c3285c755d427d991c))
+* **sql:** stop quietly when the reader of the output goes away ([#459](https://github.com/formosa-ventures/arneb/issues/459)) ([680025c](https://github.com/formosa-ventures/arneb/commit/680025c19d4d0e0e7036194824d8f2a05c24b8a9))
+
+
+### Performance Improvements
+
+* **execution:** stream CROSS JOIN output instead of materializing it ([#458](https://github.com/formosa-ventures/arneb/issues/458)) ([ea62ce6](https://github.com/formosa-ventures/arneb/commit/ea62ce6b8ed9cf4091b88101ead443e8e52a8df0))
+* **planner:** filter an outer join's filled side on its key ([#450](https://github.com/formosa-ventures/arneb/issues/450)) ([754144f](https://github.com/formosa-ventures/arneb/commit/754144f4282ee16b8de2bc65b6684e3a972946ed))
+* **planner:** join dimensions below a filtered LEFT JOIN ([#451](https://github.com/formosa-ventures/arneb/issues/451)) ([4236d3a](https://github.com/formosa-ventures/arneb/commit/4236d3ae21d20be8d731ba2ba40add61a47d66bd))
+
 ## [0.3.1](https://github.com/formosa-ventures/arneb/compare/v0.3.0...v0.3.1) (2026-12-06)
 
 

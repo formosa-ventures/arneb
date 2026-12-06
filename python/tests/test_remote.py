@@ -16,6 +16,7 @@ import socket
 import subprocess
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ import arneb
 
 REPO = Path(__file__).resolve().parents[2]
 PASSWORD = "remote-test-password"
+NUMBERS = 3000
 
 
 def _binary():
@@ -64,13 +66,10 @@ def _post(url, body, token=None):
         return json.loads(response.read())
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory):
-    binary = _binary()
-    work = tmp_path_factory.mktemp("server")
+def _write_data(work):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
-    data = work / "cities.parquet"
+    cities = work / "cities.parquet"
     pq.write_table(
         pa.table(
             {
@@ -83,8 +82,32 @@ def server(tmp_path_factory):
                 ),
             }
         ),
-        data,
+        cities,
     )
+    # 3000 rows: more than one result page with a wide column, and enough
+    # for a long array.
+    start = datetime.datetime(2026, 12, 1, 10, 11, 12, 345000, tzinfo=datetime.timezone.utc)
+    numbers = work / "numbers.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "x": pa.array(range(NUMBERS), pa.int64()),
+                "at": pa.array(
+                    [start + datetime.timedelta(minutes=i) for i in range(NUMBERS)],
+                    pa.timestamp("us", tz="UTC"),
+                ),
+            }
+        ),
+        numbers,
+    )
+    return cities, numbers
+
+
+def _serve(work, extra_config=""):
+    """Starts `arneb serve` on the data in `work`; yields its URL, an API
+    token and the data paths, and stops it."""
+    binary = _binary()
+    cities, numbers = _write_data(work)
     hashed = subprocess.run(
         [binary, "hash-password"], input=PASSWORD, capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -97,7 +120,12 @@ port = {port}
 
 [[tables]]
 name = "cities"
-path = "{data}"
+path = "{cities}"
+format = "parquet"
+
+[[tables]]
+name = "numbers"
+path = "{numbers}"
 format = "parquet"
 
 [auth]
@@ -109,7 +137,7 @@ password_hash = "{hashed}"
 
 [cluster]
 rpc_port = {rpc_port}
-"""
+{extra_config}"""
     )
     log = open(work / "server.log", "w")
     process = subprocess.Popen(
@@ -134,7 +162,7 @@ rpc_port = {rpc_port}
                 time.sleep(0.2)
         session = _post(url + "/api/v2/sessions", {"user": "alice", "password": PASSWORD})
         token = _post(url + "/api/v2/tokens", {"name": "pytest"}, session["token"])["token"]
-        yield {"url": url, "token": token, "data": str(data)}
+        yield {"url": url, "token": token, "data": str(cities), "numbers": str(numbers)}
     finally:
         process.terminate()
         try:
@@ -142,6 +170,21 @@ rpc_port = {rpc_port}
         except subprocess.TimeoutExpired:
             process.kill()
         log.close()
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    """A server with the default `[agent_api]` limits (8192-byte cells)."""
+    yield from _serve(tmp_path_factory.mktemp("server"))
+
+
+@pytest.fixture(scope="module")
+def wide_server(tmp_path_factory):
+    """A server that sends cells of up to 1 MiB whole."""
+    yield from _serve(
+        tmp_path_factory.mktemp("wide_server"),
+        "\n[agent_api]\nmax_cell_bytes = 1048576\n",
+    )
 
 
 @pytest.fixture
@@ -239,3 +282,139 @@ def test_truncation_warns(server):
         result = small.sql("SELECT id FROM cities ORDER BY id")
     assert result.truncated
     assert len(result) == 2
+
+
+LONG_STRING = "SELECT lpad('', 20000, 'x') AS s"
+LONG_ARRAY = "SELECT array_agg(x ORDER BY x) AS a FROM numbers"
+
+
+def test_long_values_round_trip(wide_server):
+    remote = arneb.remote(wide_server["url"], token=wide_server["token"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = remote.sql(LONG_STRING)
+        assert result.fetchall() == [("x" * 20000,)]
+        assert not result.truncated
+        result = remote.sql(LONG_ARRAY)
+        assert result.fetchall() == [(list(range(NUMBERS)),)]
+        assert not result.truncated
+
+
+def test_cut_values_warn_and_set_truncated(remote):
+    with pytest.warns(UserWarning, match="max_cell_bytes"):
+        result = remote.sql(LONG_STRING)
+    assert result.truncated
+    (value,) = result.fetchone()
+    assert value.startswith("x" * 8192) and value.endswith("…") and len(value) < 20000
+    # A list cut to text cannot be read as a list: a clear error, not a
+    # JSON decoding one.
+    with pytest.raises(arneb.DataError, match="max_cell_bytes"):
+        remote.sql(LONG_ARRAY)
+
+
+def test_results_over_several_pages(remote, server):
+    sql = "SELECT x, lpad(CAST(x AS VARCHAR), 200, '-') AS pad FROM numbers ORDER BY x"
+    # The rows are over 600 KB: several pages of the default 256 KiB.
+    pages = []
+    original = remote._request
+
+    def spy(method, path, body=None):
+        pages.append(path)
+        return original(method, path, body)
+
+    remote._request = spy
+    rows = remote.sql(sql).fetchall()
+    assert any("/results?cursor=" in p for p in pages), pages
+    assert len(rows) == NUMBERS
+    assert [r[0] for r in rows] == list(range(NUMBERS))
+    local = arneb.connect()
+    local.register_parquet("numbers", server["numbers"])
+    assert rows == local.sql(sql).fetchall()
+
+
+def test_timestamp_with_time_zone(remote, server):
+    sql = "SELECT x, at FROM numbers WHERE x IN (0, 61) ORDER BY x"
+    result = remote.sql(sql)
+    assert result.types[1].endswith("with time zone")
+    utc = datetime.timezone.utc
+    assert result.fetchall() == [
+        (0, datetime.datetime(2026, 12, 1, 10, 11, 12, 345000, tzinfo=utc)),
+        (61, datetime.datetime(2026, 12, 1, 11, 12, 12, 345000, tzinfo=utc)),
+    ]
+    local = arneb.connect()
+    local.register_parquet("numbers", server["numbers"])
+    assert remote.sql(sql).fetchall() == local.sql(sql).fetchall()
+
+
+def test_token_over_plain_http_warns():
+    with pytest.warns(UserWarning, match="unencrypted"):
+        arneb.remote("http://arneb.example.com:6432", token="arneb_x")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        arneb.remote("https://arneb.example.com:6432", token="arneb_x")
+        arneb.remote("http://127.0.0.1:6432", token="arneb_x")
+        arneb.remote("http://localhost:6432", token="arneb_x")
+        arneb.remote("http://[::1]:6432", token="arneb_x")
+        arneb.remote("http://arneb.example.com:6432")  # no token to leak
+
+
+@pytest.mark.parametrize("target_host", ["localhost", "127.0.0.1"])
+def test_a_redirect_keeps_the_token_on_its_origin(target_host):
+    """A server on 127.0.0.1 redirects the submit to `target_host`: the
+    token follows a redirect to the same origin only."""
+    import http.server
+    import threading
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _record(self):
+            seen.append((self.command, self.path, self.headers.get("Authorization")))
+
+        def do_POST(self):
+            self._record()
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            port = self.server.server_address[1]
+            self.send_response(303)
+            self.send_header("Location", f"http://{target_host}:{port}/api/v2/redirected")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            self._record()
+            body = json.dumps(
+                {
+                    "id": "s1",
+                    "state": "finished",
+                    "columns": [{"name": "a", "type": "integer"}],
+                    "first_page": {"rows": [[1]], "next_cursor": None, "truncated_cells": 0},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            self._record()
+            self.send_response(204)
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+        remote = arneb.remote(f"http://127.0.0.1:{port}", token="arneb_secret")
+        assert remote.sql("SELECT 1 AS a").fetchall() == [(1,)]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    by_path = {(method, path.split("?")[0]): auth for method, path, auth in seen}
+    assert by_path[("POST", "/api/v2/statements")] == "Bearer arneb_secret"
+    expected = "Bearer arneb_secret" if target_host == "127.0.0.1" else None
+    assert by_path[("GET", "/api/v2/redirected")] == expected

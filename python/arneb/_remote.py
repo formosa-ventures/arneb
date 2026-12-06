@@ -9,6 +9,7 @@ so a remote result is the same :class:`arneb.Result` as an embedded one.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
 import urllib.parse
@@ -23,11 +24,38 @@ from ._dbapi import BaseConnection
 _TERMINAL = {"finished", "failed", "cancelled"}
 
 
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect like urllib does, but sends the credentials
+    (``Authorization``, ``X-Arneb-User``) only to the origin (scheme, host
+    and port) they were meant for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            for name in ("Authorization", "X-arneb-user"):
+                new.remove_header(name)
+        return new
+
+
+def _origin(url: str) -> Tuple[str, str]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme.lower(), parts.netloc.lower()
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class RemoteConnection(BaseConnection):
     """A connection to an Arneb server, from :func:`arneb.remote`. Each
     statement is submitted, waited for and fetched whole; the server's
-    ``max_rows`` and byte limits apply (``Result.truncated`` says when
-    rows were dropped)."""
+    ``max_rows``, byte and cell size limits apply (``Result.truncated`` says
+    when rows were dropped or values cut)."""
 
     def __init__(
         self,
@@ -53,6 +81,14 @@ class RemoteConnection(BaseConnection):
         self._wait_ms = wait_ms
         self._timeout = timeout
         self._closed = False
+        self._opener = urllib.request.build_opener(_RedirectHandler)
+        parts = urllib.parse.urlsplit(base)
+        if token and parts.scheme.lower() == "http" and not _is_loopback(parts.hostname or ""):
+            warnings.warn(
+                f"the API token is sent unencrypted to {parts.hostname} over http://; "
+                "use an https:// URL",
+                stacklevel=3,
+            )
 
     # -- HTTP ---------------------------------------------------------------
 
@@ -73,7 +109,7 @@ class RemoteConnection(BaseConnection):
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=self._timeout) as response:
                 payload = response.read()
         except urllib.error.HTTPError as e:
             raise _http_error(e) from None
@@ -110,11 +146,19 @@ class RemoteConnection(BaseConnection):
             body["schema"] = self.schema
         if self.max_rows is not None:
             body["max_rows"] = self.max_rows
-        status = self._request("POST", f"/statements?wait_ms={self._wait_ms}", body)
-        statement_id = status.get("id")
-        if not statement_id:
-            raise exceptions.InterfaceError("the server did not return a statement id")
+        # The statement is cancelled on the server when this is interrupted
+        # (Ctrl-C) or fails once its id is known, i.e. once the submit
+        # request has answered. Ctrl-C during that request itself (it waits
+        # up to `wait_ms` for the statement to finish) cannot cancel it: the
+        # server has not said which statement it is yet.
+        statement_id: Optional[str] = None
+        rows: List[Any] = []
+        truncated_cells = 0
         try:
+            status = self._request("POST", f"/statements?wait_ms={self._wait_ms}", body)
+            statement_id = status.get("id")
+            if not statement_id:
+                raise exceptions.InterfaceError("the server did not return a statement id")
             while status.get("state") not in _TERMINAL:
                 status = self._request(
                     "GET", f"/statements/{_quote(statement_id)}?wait_ms={self._wait_ms}"
@@ -125,17 +169,21 @@ class RemoteConnection(BaseConnection):
                     "message": f"the statement {status['state']}",
                 }
                 raise exceptions._from_remote(error)
-            rows, cursor = _page(status.get("first_page"))
-            while cursor is not None:
+            page: Optional[dict] = status.get("first_page")
+            while True:
+                more, cursor, cut = _page(page)
+                rows.extend(more)
+                truncated_cells += cut
+                if cursor is None:
+                    break
                 page = self._request(
                     "GET", f"/statements/{_quote(statement_id)}/results?cursor={cursor}"
                 )
-                more, cursor = _page(page)
-                rows.extend(more)
         finally:
             # Cancels it when interrupted (Ctrl-C) or failing, and releases
             # the rows the server keeps for it otherwise.
-            self._release(statement_id)
+            if statement_id:
+                self._release(statement_id)
         columns: List[Tuple[str, str]] = [
             (c["name"], c["type"]) for c in (status.get("columns") or [])
         ]
@@ -147,7 +195,17 @@ class RemoteConnection(BaseConnection):
                 f"{status.get('truncated_hint') or 'add a LIMIT or an aggregate, or raise max_rows'}",
                 stacklevel=2,
             )
-        return result_from_trino_json(columns, json.dumps(rows), truncated)
+        # A list, map or row value cut this way cannot be read at all:
+        # result_from_trino_json raises DataError for it.
+        result = result_from_trino_json(columns, json.dumps(rows), truncated or truncated_cells > 0)
+        if truncated_cells:
+            warnings.warn(
+                f"the server cut {truncated_cells} value(s) longer than its "
+                "[agent_api] max_cell_bytes (they end with '…'); raise that "
+                "limit on the server, or query with arneb.connect()",
+                stacklevel=2,
+            )
+        return result
 
     def register(self, name: str, data: Any) -> None:
         raise exceptions.NotSupportedError(
@@ -176,10 +234,15 @@ def _quote(segment: str) -> str:
     return urllib.parse.quote(segment, safe="")
 
 
-def _page(page: Optional[dict]) -> Tuple[List[Any], Optional[int]]:
+def _page(page: Optional[dict]) -> Tuple[List[Any], Optional[int], int]:
+    """A page's rows, its next cursor and its count of cut cells."""
     if not page:
-        return [], None
-    return list(page.get("rows") or []), page.get("next_cursor")
+        return [], None, 0
+    return (
+        list(page.get("rows") or []),
+        page.get("next_cursor"),
+        int(page.get("truncated_cells") or 0),
+    )
 
 
 def _http_error(e: urllib.error.HTTPError) -> exceptions.Error:

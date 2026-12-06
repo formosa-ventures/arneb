@@ -5499,36 +5499,27 @@ mod tests {
             (output_schema.clone(), expected.clone())
         );
 
-        // TIMESTAMP keys are not a hash key type: the join stays a nested
-        // loop that evaluates `=` itself, and still returns the rows.
+        // TIMESTAMP keys hash too (they used to fall back to a nested loop),
+        // alone and next to a BIGINT key.
         let timestamp = DataType::Timestamp {
             unit: arneb_common::types::TimeUnit::Microsecond,
             timezone: None,
         };
-        let unsupported = join(cast_keys_equal(timestamp.clone()));
-        let exec = ctx.create_physical_plan(&unsupported).unwrap();
-        assert!(exec.as_any().downcast_ref::<NestedLoopJoinExec>().is_some());
-        assert_eq!(
-            collect_i32_rows(&ctx, &unsupported).await,
-            (output_schema.clone(), expected.clone())
-        );
-
-        // Both together: the BIGINT key hashes, the TIMESTAMP equality is
-        // checked as a residual on the widened join schema.
-        let mixed = join(PlanExpr::BinaryOp {
+        let both = join(PlanExpr::BinaryOp {
             left: Box::new(cast_keys_equal(DataType::Int64)),
             op: ast::BinaryOp::And,
-            right: Box::new(cast_keys_equal(timestamp)),
+            right: Box::new(cast_keys_equal(timestamp.clone())),
             span: None,
         });
-        let exec = ctx.create_physical_plan(&mixed).unwrap();
-        let hash_join = expression_hash_join(&exec).expect("BIGINT key should hash-join");
-        assert_eq!(hash_join.left_keys.len(), 1);
-        assert!(hash_join.residual.is_some());
-        assert_eq!(
-            collect_i32_rows(&ctx, &mixed).await,
-            (output_schema, expected)
-        );
+        for plan in [join(cast_keys_equal(timestamp)), both] {
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            let hash_join = expression_hash_join(&exec).expect("TIMESTAMP keys should hash-join");
+            assert!(hash_join.residual.is_none());
+            assert_eq!(
+                collect_i32_rows(&ctx, &plan).await,
+                (output_schema.clone(), expected.clone())
+            );
+        }
     }
 
     // ---------------------------------------------------------------

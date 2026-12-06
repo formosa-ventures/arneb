@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_common::types::TableReference;
 use serde::{Deserialize, Serialize};
 
 /// Scan property: scans with equal values may be joined in one remote
@@ -27,14 +27,18 @@ pub const PUSHED_JOIN_PROPERTY: &str = "remote_join.spec";
 
 /// A join tree over remote tables, run as one remote statement.
 ///
-/// The scan's columns are the relations' columns concatenated in relation
-/// order; [`JoinTree::Join::on`] pairs index that concatenated layout.
+/// The *base layout* is the relations' columns concatenated in relation
+/// order; [`JoinTree::Join::on`] pairs index it. The scan's own columns are
+/// [`PushedJoin::output`], in the order of the join they replace, so the
+/// plan above the scan needs no reordering projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushedJoin {
-    /// The joined tables, in column order.
+    /// The joined tables, in base-layout order.
     pub relations: Vec<PushedRelation>,
     /// How the relations are joined. Its leaves are the relations in order.
     pub tree: JoinTree,
+    /// The scan's columns: scan column `k` is base column `output[k]`.
+    pub output: Vec<usize>,
 }
 
 /// One table of a pushed join, as its own scan described it.
@@ -42,8 +46,8 @@ pub struct PushedJoin {
 pub struct PushedRelation {
     /// The table's reference.
     pub table: TableReference,
-    /// Number of columns the table contributes.
-    pub width: usize,
+    /// The table's column names, as its scan had them (the table's width).
+    pub columns: Vec<String>,
     /// The table scan's properties (the connector reads its own from them).
     pub properties: BTreeMap<String, String>,
 }
@@ -86,16 +90,18 @@ impl PushedJoinKind {
 }
 
 impl PushedJoin {
-    /// A one-table "join" (the starting point when merging scans).
+    /// A one-table "join" (the starting point when merging scans); its
+    /// output is every column in table order.
     pub fn single(
         table: TableReference,
-        width: usize,
+        columns: Vec<String>,
         properties: &HashMap<String, String>,
     ) -> Self {
+        let output = (0..columns.len()).collect();
         Self {
             relations: vec![PushedRelation {
                 table,
-                width,
+                columns,
                 properties: properties
                     .iter()
                     .filter(|(k, _)| !k.starts_with("remote_join."))
@@ -103,6 +109,7 @@ impl PushedJoin {
                     .collect(),
             }],
             tree: JoinTree::Relation(0),
+            output,
         }
     }
 
@@ -120,33 +127,33 @@ impl PushedJoin {
         serde_json::to_string(self).expect("PushedJoin serializes")
     }
 
-    /// Total number of columns.
+    /// Number of base-layout columns (all relations' columns).
     pub fn width(&self) -> usize {
-        self.relations.iter().map(|r| r.width).sum()
+        self.relations.iter().map(|r| r.columns.len()).sum()
     }
 
-    /// The first scan column of each relation.
+    /// The first base-layout column of each relation.
     pub fn offsets(&self) -> Vec<usize> {
         let mut at = 0;
         self.relations
             .iter()
             .map(|r| {
                 let start = at;
-                at += r.width;
+                at += r.columns.len();
                 start
             })
             .collect()
     }
 
-    /// The relation holding scan column `column`, and the column's index
-    /// within it.
+    /// The relation holding base-layout column `column`, and the column's
+    /// index within it.
     pub fn locate(&self, column: usize) -> Option<(usize, usize)> {
         let mut start = 0;
         for (i, r) in self.relations.iter().enumerate() {
-            if column < start + r.width {
+            if column < start + r.columns.len() {
                 return Some((i, column - start));
             }
-            start += r.width;
+            start += r.columns.len();
         }
         None
     }
@@ -171,19 +178,21 @@ impl PushedJoin {
         out
     }
 
-    /// `left ⋈ right`: `right`'s relations (and columns) follow `left`'s.
-    /// `on` is in the merged layout.
+    /// `left ⋈ right`: `right`'s relations (and base columns) follow
+    /// `left`'s. `on` and `output` are in the merged base layout.
     pub fn merge(
         left: PushedJoin,
         right: PushedJoin,
         kind: PushedJoinKind,
         on: Vec<(usize, usize)>,
+        output: Vec<usize>,
     ) -> PushedJoin {
         let relation_shift = left.relations.len();
         let column_shift = left.width();
         let PushedJoin {
             mut relations,
             tree: left_tree,
+            ..
         } = left;
         relations.extend(right.relations);
         PushedJoin {
@@ -199,6 +208,7 @@ impl PushedJoin {
                 ),
                 on,
             },
+            output,
         }
     }
 
@@ -212,21 +222,14 @@ impl PushedJoin {
     }
 
     /// The pushed `FROM` clause in neutral SQL, for `EXPLAIN`: tables
-    /// aliased `t0`, `t1`, … and the `ON` columns by name. `schema` is the
-    /// scan's (for column names).
-    pub fn describe(&self, schema: &[ColumnInfo]) -> String {
+    /// aliased `t0`, `t1`, … and the `ON` columns by name.
+    pub fn describe(&self) -> String {
         let mut out = String::new();
-        self.describe_tree(&self.tree, schema, &mut out, false);
+        self.describe_tree(&self.tree, &mut out, false);
         out
     }
 
-    fn describe_tree(
-        &self,
-        tree: &JoinTree,
-        schema: &[ColumnInfo],
-        out: &mut String,
-        nested: bool,
-    ) {
+    fn describe_tree(&self, tree: &JoinTree, out: &mut String, nested: bool) {
         match tree {
             JoinTree::Relation(i) => {
                 let table = &self.relations[*i].table;
@@ -248,15 +251,12 @@ impl PushedJoin {
                 if nested {
                     out.push('(');
                 }
-                self.describe_tree(left, schema, out, false);
+                self.describe_tree(left, out, false);
                 let _ = write!(out, " {} ", kind.sql());
-                self.describe_tree(right, schema, out, true);
+                self.describe_tree(right, out, true);
                 out.push_str(" ON ");
                 let column = |c: usize| match self.locate(c) {
-                    Some((rel, _)) => format!(
-                        "t{rel}.{}",
-                        schema.get(c).map(|c| c.name.as_str()).unwrap_or("?")
-                    ),
+                    Some((rel, at)) => format!("t{rel}.{}", self.relations[rel].columns[at]),
                     None => format!("#{c}"),
                 };
                 let conditions: Vec<String> = on
@@ -319,16 +319,15 @@ pub fn parse_key_columns(value: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arneb_common::types::DataType;
 
-    fn rel(name: &str, width: usize) -> PushedJoin {
+    fn rel(name: &str, columns: &[&str]) -> PushedJoin {
         PushedJoin::single(
             TableReference {
                 catalog: Some("pg".into()),
                 schema: Some("s".into()),
                 table: name.into(),
             },
-            width,
+            columns.iter().map(|c| c.to_string()).collect(),
             &HashMap::from([
                 ("rdbms.table".to_string(), "{}".to_string()),
                 (JOIN_GROUP_PROPERTY.to_string(), "pg".to_string()),
@@ -336,20 +335,10 @@ mod tests {
         )
     }
 
-    fn cols(names: &[&str]) -> Vec<ColumnInfo> {
-        names
-            .iter()
-            .map(|n| ColumnInfo {
-                name: n.to_string(),
-                data_type: DataType::Int32,
-                nullable: true,
-            })
-            .collect()
-    }
-
     #[test]
     fn single_drops_join_markers() {
-        let j = rel("nation", 2);
+        let j = rel("nation", &["n0", "n1"]);
+        assert_eq!(j.output, vec![0, 1]);
         let props = &j.relations[0].properties;
         assert!(props.contains_key("rdbms.table"));
         assert!(!props.contains_key(JOIN_GROUP_PROPERTY));
@@ -358,14 +347,16 @@ mod tests {
     #[test]
     fn merge_shifts_relations_and_describes() {
         let ab = PushedJoin::merge(
-            rel("a", 2),
-            rel("b", 2),
+            rel("a", &["a0", "a1"]),
+            rel("b", &["b0", "b1"]),
             PushedJoinKind::Inner,
             vec![(0, 2)],
+            vec![3, 0],
         );
-        let c = rel("c", 1);
-        let abc = PushedJoin::merge(c, ab, PushedJoinKind::Left, vec![(0, 1)]);
+        let c = rel("c", &["c0"]);
+        let abc = PushedJoin::merge(c, ab, PushedJoinKind::Left, vec![(0, 1)], vec![0, 4]);
         assert_eq!(abc.width(), 5);
+        assert_eq!(abc.output, vec![0, 4]);
         assert_eq!(abc.offsets(), vec![0, 1, 3]);
         assert_eq!(abc.locate(3), Some((2, 0)));
         assert_eq!(abc.locate(5), None);
@@ -384,7 +375,7 @@ mod tests {
             }
         );
         assert_eq!(
-            abc.describe(&cols(&["c0", "a0", "a1", "b0", "b1"])),
+            abc.describe(),
             "s.c t0 LEFT JOIN (s.a t1 INNER JOIN s.b t2 ON t1.a0 = t2.b0) ON t0.c0 = t1.a0"
         );
     }
@@ -392,10 +383,11 @@ mod tests {
     #[test]
     fn properties_round_trip() {
         let j = PushedJoin::merge(
-            rel("a", 1),
-            rel("b", 1),
+            rel("a", &["a"]),
+            rel("b", &["b"]),
             PushedJoinKind::Inner,
             vec![(0, 1)],
+            vec![1, 0],
         );
         let props = HashMap::from([(PUSHED_JOIN_PROPERTY.to_string(), j.to_json())]);
         assert_eq!(PushedJoin::from_properties(&props).unwrap().unwrap(), j);

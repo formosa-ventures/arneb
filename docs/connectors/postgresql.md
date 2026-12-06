@@ -294,9 +294,7 @@ TableScan: postgresql.tpch.nation⋈region#c7e3deaf … remote join: tpch.nation
 with `pushed_join=true`.
 
 Arneb's own dynamic filters no longer run between the two sides of a pushed
-join, and the result is read with one table's split ranges. With mixed TPC-H at
-SF1, distributed q07 ran about 30% slower with join pushdown because the joined
-dimension scan is no longer read as a broadcast build. If a join is slower
+join, and the result is read with one table's split ranges. If a join is slower
 pushed, set `join_pushdown_enabled = false`.
 
 ## Local environment

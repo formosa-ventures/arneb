@@ -4,6 +4,7 @@
 - [x] 1.2 `RemoteJoinPushdown` analysis pass after `SemiJoinDedupBuild`, before `AssignDynamicFilterIds`: INNER (residual lifted) and LEFT (keys only, no right filter), chains merge, scalar subqueries rewritten
 - [x] 1.3 Joined-scan statistics: row count matching the original join estimate, column stats copied
 - [x] 1.4 `EXPLAIN` shows `remote join: <from clause>` on the scan line
+- [x] 1.4b Joined scan in the join's output order (`PushedJoin::output`); a projection only for filter-only columns
 - [x] 1.5 Unit tests: filters lifted, refusals (other group, non-key, type mismatch, LEFT with residual or right filter), chains and projections, subqueries, row-count estimate
 
 ## 2. arneb-rdbms
@@ -30,6 +31,7 @@
 - [x] 5.3 Tier 2: mixed SF1 22/22 vs Trino, coordinator + 2 workers; workers log `pushed_join=true`
 - [x] 5.4 PostgreSQL statement log shows the joined statements (`pg_pushdown_evidence.py` reports `JOIN(...)`), including dynamic filters on a joined scan
 - [x] 5.5 On/off latency for the eight queries that push a join, standalone and distributed (design.md)
+- [x] 5.6 Distributed q07: build side a bare broadcast exchange again (fragment dump), latency on par with the switch off
 
 ## 6. Docs
 

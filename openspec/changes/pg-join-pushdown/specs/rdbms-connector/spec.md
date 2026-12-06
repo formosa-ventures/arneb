@@ -8,8 +8,11 @@ reordering and before dynamic-filter assignment, the planner SHALL replace a
 join whose two inputs are such scans of one group (each under any filters and
 column-only projections, with no dynamic filter consumed) by one `TableScan`
 whose `remote_join.spec` property describes the joined relations and the join
-tree. A filter or projection above the new scan SHALL restore the join's
-output columns, names and rows.
+tree. The new scan's columns SHALL be the join's output columns in order,
+with the same names, so no reordering projection sits above it. The inputs'
+filters SHALL be lifted above the scan; a column only such a filter reads
+SHALL be appended after the join's columns and dropped by a projection of
+the leading columns.
 
 The planner SHALL push:
 
@@ -47,6 +50,10 @@ Results SHALL be identical with the switch on and off.
 #### Scenario: A chain of joins becomes one statement
 - **WHEN** three tables of one PostgreSQL catalog are joined by key equalities
 - **THEN** one joined scan covers all three and its SQL contains two joins
+
+#### Scenario: Distributed build side stays a broadcast exchange
+- **WHEN** a pushed join is the build side of a join with a fact table in distributed mode (TPC-H q07, mixed layout)
+- **THEN** the probe fragment reads the build side as a bare broadcast `ExchangeNode`, with no projection above it
 
 #### Scenario: Same column names on both sides
 - **WHEN** the two joined tables have columns with the same names

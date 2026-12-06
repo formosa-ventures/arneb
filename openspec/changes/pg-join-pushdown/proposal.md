@@ -21,8 +21,9 @@ common shape.
   two inputs are (filtered, column-projected) scans that carry the same
   `remote_join.group` property, it replaces the join with one `TableScan`.
   That scan's `remote_join.spec` property describes the join tree, and each
-  joined table keeps its own scan properties. The inputs' filters move
-  above the new scan and a projection restores the join's output columns.
+  joined table keeps its own scan properties. The new scan's columns are
+  the join's output columns in order, so no projection is needed above
+  it, and the inputs' filters move above the new scan.
   Joins of joined scans merge, so a chain of joins over one database
   becomes one scan.
 - **What is pushed.** `INNER` joins with at least one `col = col` conjunct

@@ -1422,7 +1422,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
                     .join(", ")
             )?;
             if let Some(Ok(join)) = crate::remote_join::PushedJoin::from_properties(properties) {
-                write!(f, " remote join: {}", join.describe(schema))?;
+                write!(f, " remote join: {}", join.describe())?;
             }
             Ok(())
         }

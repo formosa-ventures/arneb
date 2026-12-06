@@ -48,7 +48,8 @@ small, declarative part.
 `RemoteJoinPushdown` is an analysis pass placed after `SemiJoinDedupBuild`
 (so after `JoinReorder` and build-side selection) and before
 `AssignDynamicFilterIds`. It replaces
-`Join(side, side)` with `Projection(Filter*(TableScan joined))`.
+`Join(side, side)` with `Filter*(TableScan joined)`, whose columns are the
+join's output columns in order (decision 3).
 
 - After `JoinReorder`, the join tree is the one Arneb would run, so the pass
   pushes exactly the joins whose inputs ended up next to each other. Running
@@ -96,8 +97,27 @@ the same tables never share stats or a data-source registration.
   columns become nullable in the joined scan's schema.
 - **Inputs:** a `TableScan` under any number of `Filter`s and column-only
   `Projection`s, with no dynamic filter consumed yet. Filters are remapped
-  to the joined layout and placed above the scan; the top `Projection`
-  restores the join's output columns and names.
+  to the joined scan's columns and placed above the scan.
+- **Scan columns = the join's output, in order.** `PushedJoin::output`
+  maps each scan column to a column of the relations concatenated (the
+  *base layout*, which `ON` pairs index), so the scan has exactly the
+  join's output columns, names and order, and the rewrite needs no
+  projection on top. A column only a lifted input filter reads (one the
+  input's own projection dropped) is appended after them, and then a
+  projection of the leading columns drops it. That projection is a prefix,
+  so cross-fragment pruning removes it like any pruning projection. None of
+  the 22 mixed TPC-H queries needs it (the pass's debug event reports
+  `filter_only_columns=false` for all 19 pushes).
+
+  An earlier version kept every base column in the scan and put a
+  reordering `Projection` on top. In distributed q07 that projection stayed
+  above the broadcast `ExchangeNode` of the joined `nation ⋈ supplier` build
+  side (cross-fragment pruning only drops projections that keep the
+  order), and `build_join_inputs` treats `ProjectionExec` as scan-like
+  (`is_scan_like`), so it hash-repartitioned both sides of the `lineitem`
+  join instead of sharing the broadcast build: q07 ran ~30% slower
+  distributed. With the scan in output order, the build side is a bare
+  broadcast exchange again, as with the switch off.
 - **Chains:** a side that is already a joined scan merges, so
   `(a ⋈ b) ⋈ c` becomes one relation list and one join tree.
 - **Subqueries:** the pass also rewrites plans inside scalar subqueries
@@ -132,10 +152,11 @@ SELECT "c1", "c4" FROM (
 ) AS "j" WHERE …
 ```
 
-- `c0 … cN` follow the joined scan's column order, so equal column names on
-  both sides never collide.
-- `RemoteJoin::table()` is a synthetic `RemoteTable` over those aliases with
-  the real remote types. `translate_filters`, the select list, `LIMIT`,
+- `c<i>` is the `i`-th base-layout column, so equal column names on both
+  sides never collide. The derived table selects only the scan's columns
+  and the split column.
+- `RemoteJoin::table()` is a synthetic `RemoteTable` whose column `k` is
+  `c<output[k]>`, with the real remote types. `translate_filters`, the select list, `LIMIT`,
   dynamic filters and aggregate rendering run unchanged against it.
   `select.rs` only had to accept a `FROM` item instead of a table name;
   `build_select` and `build_aggregate_select` keep their signatures.
@@ -183,8 +204,8 @@ What it gives up, and why that is acceptable:
   from joins above it.
 - The inputs' own splits are replaced by the splits of one relation, so a
   join of two large split tables is read with one table's parallelism.
-- Distributed, one shape is slower (see Risks). The switch is the escape
-  hatch until the follow-up lands.
+- If a pushed join is slower for some shape, the switch is the escape
+  hatch.
 
 ### 9. Observability
 
@@ -204,40 +225,37 @@ cell-identical vs Trino standalone and distributed (coordinator + 2 workers).
 Queries with a pushed join: q02 (5 tables, plus a 4-table join in the
 subquery), q05, q07, q08, q11 (also in the subquery), q16, q20, q21.
 
-Median latency, ms, switch on / off:
+Median latency, ms, switch on / off (scan in output order):
 
 | Query | Standalone on | off | on/off | Distributed on | off | on/off |
 |---|---:|---:|---:|---:|---:|---:|
-| q02 | 124 | 234 | 0.53 | 84 | 126 | 0.67 |
-| q05 | 317 | 495 | 0.64 | 207 | 216 | 0.96 |
-| q07 | 193 | 290 | 0.67 | 180 | 140 | 1.29 |
-| q08 | 225 | 334 | 0.67 | 217 | 236 | 0.92 |
-| q11 | 58 | 251 | 0.23 | 50 | 165 | 0.30 |
-| q16 | 96 | 179 | 0.53 | 57 | 112 | 0.51 |
-| q20 | 227 | 243 | 0.93 | 123 | 126 | 0.97 |
-| q21 | 1038 | 1172 | 0.89 | 254 | 239 | 1.06 |
+| q02 | 100 | 175 | 0.57 | 84 | 126 | 0.67 |
+| q05 | 276 | 302 | 0.92 | 207 | 215 | 0.96 |
+| q07 | 172 | 178 | 0.97 | 139 | 142 | 0.98 |
+| q08 | 209 | 227 | 0.92 | 233 | 239 | 0.98 |
+| q11 | 48 | 200 | 0.24 | 51 | 162 | 0.32 |
+| q16 | 61 | 118 | 0.51 | 58 | 119 | 0.49 |
+| q20 | 180 | 182 | 0.99 | 123 | 123 | 1.00 |
+| q21 | 646 | 676 | 0.96 | 230 | 229 | 1.01 |
 
-Standalone: 4 alternating rounds × 7 runs. Distributed: 3 rounds × 9 runs,
-cluster restarted per round. No Tier 3 run: the change is about which
+Standalone: 4 alternating rounds × 7 runs (2 warm-up), median of the round
+medians. Distributed: 3 rounds × 9 runs (2 warm-up), cluster restarted per
+round. With the earlier reordering projection, distributed q07 was 180 ms
+on vs 140 ms off (1.29); q20 and q21 within noise either way. No Tier 3 run: the change is about which
 statements PostgreSQL receives, which SF1 already shows; SF30 numbers can
 come with the next mixed-layout benchmark.
 
 ## Risks / Trade-offs
 
-- **[Distributed q07 is ~30% slower at SF1]** → Root cause found, fix left as
-  a follow-up. The joined `nation ⋈ supplier` scan becomes the broadcast
-  build side of the `lineitem` join. The pass's top `Projection` reorders
-  the columns, so cross-fragment pruning
-  (`collapse_exchange_projections`) leaves a `Projection` over the
-  `ExchangeNode` in the probe fragment. `build_join_inputs` treats
-  `ProjectionExec` as "scan-like" (`is_scan_like`), so it hash-repartitions
-  both sides instead of using the shared broadcast build: the probe runs as
-  ~190 tiny batches per partition and `stream_single_probe` is not used.
-  The fix is to make `is_scan_like` look through to a real scan
-  (`is_leaf_scan_subtree`), but that changes plans for non-federated
-  queries too and needs its own TPC-H/TPC-DS run, so it is not in this
-  change. q21's 1.06 is within run-to-run noise. Users who hit it can set
-  `join_pushdown_enabled = false`.
+- **[A filter-only column brings back a projection]** → when a lifted
+  filter reads a column the join does not output, the rewrite keeps a
+  prefix projection. Cross-fragment pruning drops a prefix projection, so
+  the build-side shape of decision 3 is unaffected; no mixed TPC-H query
+  hits this case.
+- **[`is_scan_like` treats any `ProjectionExec` as a scan]** → not changed
+  here. It still misclassifies a non-pruned `Projection` over an exchange
+  for any query; making it look through to a real scan
+  (`is_leaf_scan_subtree`) needs its own TPC-H/TPC-DS run.
 - **[Lost parallelism on big × big joins]** → splits follow one relation.
   For dimension joins this is what PostgreSQL would do anyway; for two
   large tables the remote plan is PostgreSQL's choice.
@@ -248,9 +266,8 @@ come with the next mixed-layout benchmark.
 
 ## Follow-ups
 
-- `is_scan_like` / build-side shape for `Projection` over a broadcast
-  exchange (the q07 distributed regression), or have the joined scan emit
-  the join's output order so no reordering `Projection` is needed.
+- `is_scan_like` looking through `ProjectionExec` to a real scan
+  (independent of this change).
 - TopN over a pushed join.
 - `LEFT` joins with non-key `ON` conjuncts or right-side filters (render
   them inside the `ON`), `RIGHT` / `FULL` joins.

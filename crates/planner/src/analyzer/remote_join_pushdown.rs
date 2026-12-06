@@ -3,9 +3,11 @@
 //!
 //! A `Join` whose inputs are both (filtered, column-projected) scans with the
 //! same [`JOIN_GROUP_PROPERTY`] becomes
-//! `Projection(Filter*(TableScan))`: one scan whose
-//! [`PUSHED_JOIN_PROPERTY`] describes the join, the inputs' filters lifted
-//! above it, and a projection restoring the join's output columns. The
+//! `Filter*(TableScan)`: one scan whose [`PUSHED_JOIN_PROPERTY`] describes
+//! the join and whose columns are the join's output columns in order, with
+//! the inputs' filters lifted above it. A column only a lifted filter reads
+//! is appended after the join's columns, and a projection then drops it
+//! (a prefix, so cross-fragment pruning removes it like any other). The
 //! connector runs the join and translates what it can of the lifted filters
 //! into the remote `WHERE` (what it cannot stays in Arneb's `FilterExec`).
 //! Joins of joined scans merge, so a chain of joins over one database
@@ -90,6 +92,7 @@ fn rewrite(plan: LogicalPlan, stats: &mut CatalogStats) -> LogicalPlan {
             tracing::debug!(
                 target: "arneb::rdbms",
                 table = %table,
+                filter_only_columns = matches!(pushed, LogicalPlan::Projection { .. }),
                 "join pushed into one remote scan"
             );
             stats.insert(table, table_stats);
@@ -129,7 +132,7 @@ fn side(plan: &LogicalPlan) -> Option<Side> {
                 }
                 filters = filters
                     .into_iter()
-                    .map(|f| remap(f, &|i| columns.get(i).copied()))
+                    .map(|f| remap(f, &mut |i| columns.get(i).copied()))
                     .collect::<Option<_>>()?;
                 node = input;
             }
@@ -147,9 +150,13 @@ fn side(plan: &LogicalPlan) -> Option<Side> {
                     .unwrap_or_default();
                 let join = match PushedJoin::from_properties(properties) {
                     Some(parsed) => parsed.ok()?,
-                    None => PushedJoin::single(table.clone(), schema.len(), properties),
+                    None => PushedJoin::single(
+                        table.clone(),
+                        schema.iter().map(|c| c.name.clone()).collect(),
+                        properties,
+                    ),
                 };
-                if join.width() != schema.len() {
+                if join.output.len() != schema.len() {
                     return None;
                 }
                 return Some(Side {
@@ -197,15 +204,10 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
         return None;
     }
     let left_width = l.projection.len();
-    let nl = l.schema.len();
-    // Join output column → joined scan column.
-    let out_to_scan = |k: usize| -> Option<usize> {
-        if k < left_width {
-            l.projection.get(k).copied()
-        } else {
-            r.projection.get(k - left_width).map(|c| nl + c)
-        }
-    };
+    // Side scan column → merged base-layout column.
+    let l_base = |c: usize| l.join.output.get(c).copied();
+    let r_shift = l.join.width();
+    let r_base = |c: usize| r.join.output.get(c).map(|b| r_shift + b);
 
     let mut on = Vec::new();
     let mut residual = Vec::new();
@@ -219,7 +221,7 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
                     && r.keys.contains(&rb)
                     && l.schema[la].data_type == r.schema[rb].data_type
                 {
-                    on.push((la, nl + rb));
+                    on.push((l_base(la)?, r_base(rb)?));
                     continue;
                 }
             }
@@ -227,27 +229,79 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
         if kind != PushedJoinKind::Inner {
             return None;
         }
-        residual.push(remap(conjunct, &out_to_scan)?);
+        // Join output columns are the joined scan's first columns.
+        residual.push(conjunct);
     }
     if on.is_empty() {
         return None;
     }
 
-    let mut schema = l.schema.clone();
-    schema.extend(r.schema.iter().cloned().map(|mut c| {
-        if kind == PushedJoinKind::Left {
-            c.nullable = true;
-        }
-        c
-    }));
-    let mut keys: Vec<usize> = l
-        .keys
+    // The joined scan's columns: the join's output in its order, then any
+    // column only a lifted input filter reads. `origins[k]` is
+    // (right side?, side scan column) of scan column `k`.
+    let output_schema = plan.schema();
+    let mut origins: Vec<(bool, usize)> = (0..output_schema.len())
+        .map(|k| {
+            if k < left_width {
+                l.projection.get(k).map(|&c| (false, c))
+            } else {
+                r.projection.get(k - left_width).map(|&c| (true, c))
+            }
+        })
+        .collect::<Option<_>>()?;
+    let mut position: HashMap<(bool, usize), usize> = HashMap::new();
+    for (k, origin) in origins.iter().enumerate() {
+        position.entry(*origin).or_insert(k);
+    }
+    let mut lift = |filter: PlanExpr, right: bool| {
+        remap(filter, &mut |c| {
+            Some(*position.entry((right, c)).or_insert_with(|| {
+                origins.push((right, c));
+                origins.len() - 1
+            }))
+        })
+    };
+    let mut filters = Vec::new();
+    for f in l.filters {
+        filters.push(lift(f, false)?);
+    }
+    for f in r.filters {
+        filters.push(lift(f, true)?);
+    }
+    filters.extend(residual);
+
+    let schema: Vec<ColumnInfo> = origins
         .iter()
-        .copied()
-        .chain(r.keys.iter().map(|k| k + nl))
+        .enumerate()
+        .map(|(k, &(right, c))| {
+            let mut column = match output_schema.get(k) {
+                Some(column) => column.clone(),
+                None if right => r.schema[c].clone(),
+                None => l.schema[c].clone(),
+            };
+            if right && kind == PushedJoinKind::Left {
+                column.nullable = true;
+            }
+            column
+        })
         .collect();
-    keys.sort_unstable();
-    let join = PushedJoin::merge(l.join, r.join, kind, on);
+    let output = origins
+        .iter()
+        .map(|&(right, c)| if right { r_base(c) } else { l_base(c) })
+        .collect::<Option<Vec<_>>>()?;
+    let keys: Vec<String> = origins
+        .iter()
+        .enumerate()
+        .filter(|(_, (right, c))| {
+            if *right {
+                r.keys.contains(c)
+            } else {
+                l.keys.contains(c)
+            }
+        })
+        .map(|(k, _)| k.to_string())
+        .collect();
+    let join = PushedJoin::merge(l.join, r.join, kind, on, output);
     let json = join.to_json();
     let table = TableReference {
         catalog: l.table.catalog.clone(),
@@ -256,25 +310,14 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
     };
     let properties = HashMap::from([
         (JOIN_GROUP_PROPERTY.to_string(), l.group.clone()),
-        (
-            JOIN_KEY_COLUMNS_PROPERTY.to_string(),
-            keys.iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
+        (JOIN_KEY_COLUMNS_PROPERTY.to_string(), keys.join(",")),
         (PUSHED_JOIN_PROPERTY.to_string(), json),
     ]);
 
-    let mut filters = l.filters;
-    for f in r.filters {
-        filters.push(remap(f, &|i| Some(i + nl))?);
-    }
-    filters.extend(residual);
-
+    let width = schema.len();
     let scan = LogicalPlan::TableScan {
         table: table.clone(),
-        schema: schema.clone(),
+        schema,
         alias: None,
         properties,
         dynamic_filters_consumed: Vec::new(),
@@ -287,22 +330,24 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
             input: Box::new(input),
             predicate,
         });
-    let output = plan.schema();
-    let exprs = output
-        .iter()
-        .enumerate()
-        .map(|(k, c)| {
-            Some(PlanExpr::Column {
-                index: out_to_scan(k)?,
-                name: c.name.clone(),
-                span: None,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let pushed = LogicalPlan::Projection {
-        input: Box::new(filtered),
-        exprs,
-        schema: output,
+    // The scan already has the join's columns in order; a projection only
+    // drops the trailing filter-only columns.
+    let pushed = if width == output_schema.len() {
+        filtered
+    } else {
+        LogicalPlan::Projection {
+            input: Box::new(filtered),
+            exprs: output_schema
+                .iter()
+                .enumerate()
+                .map(|(k, c)| PlanExpr::Column {
+                    index: k,
+                    name: c.name.clone(),
+                    span: None,
+                })
+                .collect(),
+            schema: output_schema,
+        }
     };
 
     let table_stats = joined_statistics(plan, &pushed, &table, &join, stats);
@@ -386,7 +431,7 @@ fn equi_columns(expr: &PlanExpr) -> Option<(usize, usize)> {
     }
 }
 
-fn remap(expr: PlanExpr, map: &dyn Fn(usize) -> Option<usize>) -> Option<PlanExpr> {
+fn remap(expr: PlanExpr, map: &mut dyn FnMut(usize) -> Option<usize>) -> Option<PlanExpr> {
     super::pullup_semi_anti::rewrite_expr(expr, &mut |index, name, span| {
         Some(PlanExpr::Column {
             index: map(index)?,
@@ -710,12 +755,13 @@ mod tests {
         assert_eq!(format!("{:?}", run(plan).0), expected);
     }
 
-    /// The pushed scan under `plan`'s projection and filters.
+    /// The pushed scan under `plan`'s filters (and the projection dropping
+    /// filter-only columns, if any).
     fn pushed(plan: &LogicalPlan) -> (PushedJoin, Vec<PlanExpr>, &LogicalPlan) {
-        let LogicalPlan::Projection { input, .. } = plan else {
-            panic!("expected a projection, got\n{plan}");
+        let mut node = match plan {
+            LogicalPlan::Projection { input, .. } => input.as_ref(),
+            other => other,
         };
-        let mut node = input.as_ref();
         let mut filters = Vec::new();
         while let LogicalPlan::Filter { input, predicate } = node {
             filters.push(predicate.clone());
@@ -740,8 +786,11 @@ mod tests {
         let schema = plan.schema();
         let (out, ctx) = run(plan);
         assert_eq!(out.schema(), schema);
+        // The scan has the join's columns in order: no projection on top.
+        assert!(matches!(out, LogicalPlan::Filter { .. }), "{out}");
         let (join, filters, scan) = pushed(&out);
         assert_eq!(join.relations.len(), 2);
+        assert_eq!(join.output, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(
             join.tree,
             JoinTree::Join {
@@ -887,8 +936,33 @@ mod tests {
         // n_nationkey (scan column 0) = nation2.n_nationkey (6 + 0).
         assert_eq!(on, &vec![(0, 6)]);
         assert!(matches!(**left, JoinTree::Join { .. }));
+        // The scan's columns are the chain's output, in order.
+        assert!(matches!(out, LogicalPlan::TableScan { .. }), "{out}");
+        assert_eq!(spec.output, vec![4, 0, 6, 7, 8]);
+        assert_eq!(
+            out.to_string().lines().count(),
+            1,
+            "one scan, nothing above it"
+        );
+    }
+
+    #[test]
+    fn filter_only_columns_are_appended_and_projected_away() {
+        // π(n_nationkey, n_regionkey)(σ(n_name = 'CHINA')(nation)) ⋈ region
+        let side = LogicalPlan::Projection {
+            input: Box::new(filter(nation("pg"), name_is(1, "CHINA"))),
+            exprs: vec![col(0), col(2)],
+            schema: vec![
+                ci("n_nationkey", DataType::Int32),
+                ci("n_regionkey", DataType::Int32),
+            ],
+        };
+        let plan = join(side, region("pg"), JoinType::Inner, eq(1, 2));
+        let schema = plan.schema();
+        let (out, _) = run(plan);
+        assert_eq!(out.schema(), schema);
         let LogicalPlan::Projection { exprs, .. } = &out else {
-            unreachable!()
+            panic!("expected a projection, got\n{out}");
         };
         let indices: Vec<usize> = exprs
             .iter()
@@ -897,7 +971,23 @@ mod tests {
                 _ => usize::MAX,
             })
             .collect();
-        assert_eq!(indices, vec![4, 0, 6, 7, 8]);
+        // A prefix: the join's five columns, dropping n_name (scan column 5).
+        assert_eq!(indices, vec![0, 1, 2, 3, 4]);
+        let (spec, filters, scan) = pushed(&out);
+        assert_eq!(spec.output, vec![0, 2, 3, 4, 5, 1]);
+        let [PlanExpr::BinaryOp { left, .. }] = filters.as_slice() else {
+            panic!("expected one filter, got {filters:?}");
+        };
+        assert!(matches!(**left, PlanExpr::Column { index: 5, .. }));
+        let LogicalPlan::TableScan {
+            schema, properties, ..
+        } = scan
+        else {
+            unreachable!()
+        };
+        assert_eq!(schema[5].name, "n_name");
+        // n_nationkey, n_regionkey and r_regionkey are keys.
+        assert_eq!(properties[JOIN_KEY_COLUMNS_PROPERTY], "0,1,2");
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Remote SQL for a pushed join (see `arneb_planner::remote_join`).
 //!
-//! The join runs as a derived table that exposes every column of every
-//! relation under a positional alias (`c0`, `c1`, …, in the scan's column
-//! order), so two relations' equal column names never collide and the
-//! existing filter translation and `SELECT` building work on it unchanged:
+//! The join runs as a derived table that exposes the columns it needs under
+//! base-layout positional aliases (`c<i>` for the `i`-th column of the
+//! relations concatenated), so two relations' equal column names never
+//! collide and the existing filter translation and `SELECT` building work on
+//! it unchanged. The scan's columns are [`PushedJoin::output`], so scan
+//! column `k` is `c<output[k]>`:
 //!
 //! ```sql
 //! SELECT "c1", "c5" FROM (
@@ -28,7 +30,10 @@ use crate::{Dialect, RemoteColumn, RemoteTable, SplitPlan, SplitRange, Translati
 pub struct RemoteJoin {
     relations: Vec<RemoteTable>,
     tree: JoinTree,
+    /// The scan's columns, by alias.
     columns: Vec<RemoteColumn>,
+    /// Base-layout columns the derived table selects, ascending.
+    exposed: Vec<usize>,
     split: SplitPlan,
     label: String,
 }
@@ -52,27 +57,33 @@ impl RemoteJoin {
                 .collect();
             let table = RemoteTable::from_properties(&properties)
                 .map_err(|e| format!("{}: {e}", relation.table))?;
-            if table.columns.len() != relation.width {
+            if table.columns.len() != relation.columns.len() {
                 return Err(format!(
                     "{}: pushed join expects {} columns, remote table has {}",
                     relation.table,
-                    relation.width,
+                    relation.columns.len(),
                     table.columns.len()
                 ));
             }
             splits.push(SplitPlan::from_properties(&properties)?);
             relations.push(table);
         }
-        let columns = relations
+        let base: Vec<&RemoteColumn> = relations.iter().flat_map(|t| t.columns.iter()).collect();
+        let columns = join
+            .output
             .iter()
-            .flat_map(|t| t.columns.iter())
-            .enumerate()
-            .map(|(i, c)| RemoteColumn {
-                name: column_alias(i),
-                remote_type: c.remote_type.clone(),
+            .map(|&b| {
+                let column = base
+                    .get(b)
+                    .ok_or_else(|| format!("{}: output column {b} out of range", join.label()))?;
+                Ok(RemoteColumn {
+                    name: column_alias(b),
+                    remote_type: column.remote_type.clone(),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         let offsets = join.offsets();
+        let mut split_column = None;
         let split = join
             .null_supplying()
             .iter()
@@ -89,19 +100,24 @@ impl RemoteJoin {
                 let bounds = (1..splits[i].partition_count())
                     .map(|p| splits[i].range(p).and_then(|r| r.low))
                     .collect::<Option<Vec<_>>>()?;
+                split_column = Some(offsets[i] + position);
                 Some(SplitPlan::new(column_alias(offsets[i] + position), bounds))
             })
             .unwrap_or_default();
+        let mut exposed: Vec<usize> = join.output.iter().copied().chain(split_column).collect();
+        exposed.sort_unstable();
+        exposed.dedup();
         Ok(Self {
             relations,
             tree: join.tree.clone(),
             columns,
+            exposed,
             split,
             label: join.label(),
         })
     }
 
-    /// The join as one table whose columns are the positional aliases, with
+    /// The join as one table whose columns are the scan's aliases, with
     /// each source column's remote type: translate filters and aggregates
     /// against it as against a base table.
     pub fn table(&self) -> RemoteTable {
@@ -122,21 +138,20 @@ impl RemoteJoin {
         &self.label
     }
 
-    /// The derived table: `(SELECT t0."a" AS "c0", … FROM … JOIN … ON …) AS "j"`.
+    /// The derived table: `(SELECT t0."a" AS "c0", … FROM … JOIN … ON …) AS "j"`,
+    /// selecting the scan's columns and the split column.
     pub fn from_clause(&self, dialect: &dyn Dialect) -> String {
-        let mut select_list = Vec::with_capacity(self.columns.len());
-        let mut column = 0;
-        for (i, table) in self.relations.iter().enumerate() {
-            for c in &table.columns {
-                select_list.push(format!(
-                    "{}.{} AS {}",
-                    relation_alias(i, dialect),
-                    dialect.quote_identifier(&c.name),
-                    dialect.quote_identifier(&column_alias(column))
-                ));
-                column += 1;
-            }
-        }
+        let select_list: Vec<String> = self
+            .exposed
+            .iter()
+            .map(|&b| {
+                format!(
+                    "{} AS {}",
+                    self.column_ref(b, dialect),
+                    dialect.quote_identifier(&column_alias(b))
+                )
+            })
+            .collect();
         format!(
             "(SELECT {} FROM {}) AS {}",
             select_list.join(", "),
@@ -191,7 +206,10 @@ impl RemoteJoin {
     fn column_ref(&self, column: usize, dialect: &dyn Dialect) -> String {
         let mut start = 0;
         for (i, table) in self.relations.iter().enumerate() {
-            if let Some(c) = table.columns.get(column - start) {
+            if let Some(c) = column
+                .checked_sub(start)
+                .and_then(|at| table.columns.get(at))
+            {
                 return format!(
                     "{}.{}",
                     relation_alias(i, dialect),
@@ -278,10 +296,11 @@ mod tests {
                     schema: Some(table.schema.clone()),
                     table: table.name.clone(),
                 },
-                width: table.columns.len(),
+                columns: table.columns.iter().map(|c| c.name.clone()).collect(),
                 properties: properties.into_iter().collect::<BTreeMap<_, _>>(),
             }],
             tree: JoinTree::Relation(0),
+            output: (0..table.columns.len()).collect(),
         }
     }
 
@@ -310,6 +329,7 @@ mod tests {
             relation(&region(), Some(SplitPlan::new("r_regionkey", vec![2]))),
             kind,
             vec![(2, 7)],
+            (0..9).collect(),
         );
         RemoteJoin::from_pushed(&pushed).unwrap()
     }
@@ -433,6 +453,7 @@ mod tests {
             relation(&nation, None),
             PushedJoinKind::Inner,
             vec![(0, 4)],
+            (0..9).collect(),
         );
         // region2 LEFT JOIN (region ⋈ nation) ON region2.r_regionkey = region.r_regionkey
         let pushed = PushedJoin::merge(
@@ -440,6 +461,7 @@ mod tests {
             inner,
             PushedJoinKind::Left,
             vec![(0, 2)],
+            (0..11).collect(),
         );
         let join = RemoteJoin::from_pushed(&pushed).unwrap();
         let from = join.from_clause(&TestDialect);
@@ -455,9 +477,51 @@ mod tests {
     }
 
     #[test]
+    fn scan_columns_follow_the_output_order_and_expose_the_split_column() {
+        let (_, nation) = nation();
+        // Output (r_name, n_name, r_name), as a join's projection may ask;
+        // the result is split on n_nationkey, which is not in the output.
+        let pushed = PushedJoin::merge(
+            relation(&nation, Some(SplitPlan::new("n_nationkey", vec![10]))),
+            relation(&region(), None),
+            PushedJoinKind::Inner,
+            vec![(2, 7)],
+            vec![8, 1, 8],
+        );
+        let join = RemoteJoin::from_pushed(&pushed).unwrap();
+        let names: Vec<&str> = join.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["c8", "c1", "c8"]);
+        assert_eq!(join.table().columns[1].remote_type, "varchar");
+        let range = join.split().range(1).unwrap();
+        assert_eq!(range.column, "c0");
+        let sql = build_join_select(
+            &join,
+            None,
+            &Translation {
+                complete: true,
+                ..Default::default()
+            },
+            Some(&range),
+            None,
+            &TestDialect,
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT \"c8\", \"c1\", \"c8\" FROM (SELECT \"t0\".\"n_nationkey\" AS \"c0\", \
+             \"t0\".\"n_name\" AS \"c1\", \"t1\".\"r_name\" AS \"c8\" FROM \"public\".\"nation\" \
+             AS \"t0\" INNER JOIN \"public\".\"region\" AS \"t1\" ON \"t0\".\"n_regionkey\" = \
+             \"t1\".\"r_regionkey\") AS \"j\" WHERE \"c0\" >= 10"
+        );
+        let mut bad = pushed.clone();
+        bad.output.push(9);
+        assert!(RemoteJoin::from_pushed(&bad).is_err());
+    }
+
+    #[test]
     fn width_mismatch_is_an_error() {
         let mut pushed = relation(&region(), None);
-        pushed.relations[0].width = 3;
+        pushed.relations[0].columns.push("extra".into());
         assert!(RemoteJoin::from_pushed(&pushed).is_err());
         pushed.relations[0].properties.clear();
         assert!(RemoteJoin::from_pushed(&pushed).is_err());

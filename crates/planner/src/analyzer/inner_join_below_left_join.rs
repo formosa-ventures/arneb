@@ -18,7 +18,9 @@
 //!
 //! The inner join may sit on either side, and the LEFT JOIN may be wrapped
 //! in a column-only projection (the shape this pass itself leaves, so a
-//! chain of inner joins moves down one join at a time). Runs after
+//! chain of inner joins moves down one join at a time). The pass also crosses
+//! a filter directly over the LEFT JOIN, keeping its predicate above the
+//! rebuilt LEFT JOIN so it still sees the NULL-filled rows. Runs after
 //! `JoinReorder`, so the inner joins keep the order it chose. A join whose
 //! condition reads a column of `B` stays where it is, as do RIGHT and FULL
 //! joins.
@@ -70,12 +72,13 @@ fn sink(plan: LogicalPlan) -> LogicalPlan {
     try_sink(&plan).unwrap_or(plan)
 }
 
-/// A LEFT JOIN, possibly under a column-only projection, as one input of an
+/// A LEFT JOIN, possibly under a filter and a column-only projection, as one input of an
 /// inner join.
 struct LeftJoinInput<'a> {
     preserved: &'a LogicalPlan,
     filled: &'a LogicalPlan,
     condition: &'a JoinCondition,
+    predicate: Option<&'a PlanExpr>,
     preserved_width: usize,
     /// For each output column of the input, its index in the LEFT JOIN's
     /// output (preserved ++ filled).
@@ -88,6 +91,10 @@ fn left_join_input(plan: &LogicalPlan) -> Option<LeftJoinInput<'_>> {
             input.as_ref(),
             Some(simple_column_projection_indices(exprs)?),
         ),
+        other => (other, None),
+    };
+    let (join, predicate) = match join {
+        LogicalPlan::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
         other => (other, None),
     };
     let LogicalPlan::Join {
@@ -115,6 +122,7 @@ fn left_join_input(plan: &LogicalPlan) -> Option<LeftJoinInput<'_>> {
         preserved: left,
         filled: right,
         condition,
+        predicate,
         preserved_width,
         columns,
     })
@@ -241,12 +249,31 @@ fn left_join(
         JoinCondition::On(expr) => JoinCondition::On(remap(expr.clone(), &mut |i| Some(shift(i)))?),
         JoinCondition::None => JoinCondition::None,
     };
-    Some(LogicalPlan::Join {
+    let join = LogicalPlan::Join {
         left: Box::new(preserved),
         right: Box::new(input.filled.clone()),
         join_type: JoinType::Left,
         condition,
         dynamic_filter_ids: Vec::new(),
+    };
+    let Some(predicate) = input.predicate else {
+        return Some(join);
+    };
+    // The inner join can duplicate a row, so crossing a volatile predicate
+    // could change how many times it is evaluated.
+    let mut volatile = false;
+    let predicate = super::type_coercion::walk_expr(predicate.clone(), &mut |expr| {
+        if let PlanExpr::Function { name, .. } = &expr {
+            volatile |= super::is_volatile_function(name);
+        }
+        expr
+    });
+    if volatile {
+        return None;
+    }
+    Some(LogicalPlan::Filter {
+        input: Box::new(join),
+        predicate: remap(predicate, &mut |i| Some(shift(i)))?,
     })
 }
 
@@ -450,6 +477,122 @@ mod tests {
             fact_left_join_returns(),
             scan("dim", &["dx", "t"]),
             eq(col(2, "rk"), col(5, "t")),
+        );
+        let after = rewrite(plan.clone());
+        assert_eq!(after.to_string(), plan.to_string());
+    }
+
+    /// `fact LEFT JOIN ret` under the filter `rk IS NULL`, which reads the
+    /// side the LEFT JOIN fills.
+    fn sales_never_returned() -> LogicalPlan {
+        LogicalPlan::Filter {
+            input: Box::new(fact_left_join_returns()),
+            predicate: PlanExpr::IsNull {
+                expr: Box::new(col(2, "rk")),
+                span: None,
+            },
+        }
+    }
+
+    /// The LEFT JOIN in `plan` and the filters above it (not inside it).
+    fn left_join_and_filters_above(plan: &LogicalPlan) -> (Option<&LogicalPlan>, Vec<String>) {
+        let mut filters = Vec::new();
+        let mut node = plan;
+        loop {
+            match node {
+                LogicalPlan::Join {
+                    join_type: JoinType::Left,
+                    ..
+                } => return (Some(node), filters),
+                LogicalPlan::Filter { input, predicate } => {
+                    filters.push(predicate.to_string());
+                    node = input;
+                }
+                LogicalPlan::Projection { input, .. } => node = input,
+                _ => return (None, filters),
+            }
+        }
+    }
+
+    #[test]
+    fn a_filter_over_the_left_join_does_not_keep_the_join_above() {
+        for (plan, dim_first) in [
+            (
+                join(
+                    JoinType::Inner,
+                    sales_never_returned(),
+                    scan("dim", &["dx", "t"]),
+                    eq(col(1, "x"), col(4, "dx")),
+                ),
+                false,
+            ),
+            (
+                join(
+                    JoinType::Inner,
+                    scan("dim", &["dx", "t"]),
+                    sales_never_returned(),
+                    eq(col(0, "dx"), col(3, "x")),
+                ),
+                true,
+            ),
+        ] {
+            let before = names(&plan);
+            let after = rewrite(plan);
+            assert_eq!(names(&after), before, "dim first {dim_first}: {after}");
+            let (left_join, filters) = left_join_and_filters_above(&after);
+            let Some(LogicalPlan::Join { left, .. }) = left_join else {
+                panic!("dim first {dim_first}: no LEFT JOIN on top: {after}");
+            };
+            assert!(
+                matches!(
+                    left.as_ref(),
+                    LogicalPlan::Join {
+                        join_type: JoinType::Inner,
+                        ..
+                    }
+                ),
+                "dim first {dim_first}: {after}"
+            );
+            assert_eq!(filters, ["rk IS NULL"], "dim first {dim_first}: {after}");
+        }
+    }
+
+    #[test]
+    fn a_join_on_the_filled_side_stays_above_a_filter() {
+        let plan = join(
+            JoinType::Inner,
+            sales_never_returned(),
+            scan("dim", &["dx", "t"]),
+            eq(col(3, "v"), col(5, "t")),
+        );
+        let after = rewrite(plan.clone());
+        assert_eq!(after.to_string(), plan.to_string());
+    }
+
+    /// A dimension can match a row more than once: below a filter that calls
+    /// `random()` it would draw once per match instead of once per row.
+    #[test]
+    fn a_volatile_filter_keeps_the_join_above() {
+        let random_filter = LogicalPlan::Filter {
+            input: Box::new(fact_left_join_returns()),
+            predicate: PlanExpr::BinaryOp {
+                left: Box::new(PlanExpr::Function {
+                    order_by: None,
+                    name: "random".to_string(),
+                    args: Vec::new(),
+                    distinct: false,
+                    span: None,
+                }),
+                op: BinaryOp::Lt,
+                right: Box::new(col(1, "x")),
+                span: None,
+            },
+        };
+        let plan = join(
+            JoinType::Inner,
+            random_filter,
+            scan("dim", &["dx", "t"]),
+            eq(col(1, "x"), col(4, "dx")),
         );
         let after = rewrite(plan.clone());
         assert_eq!(after.to_string(), plan.to_string());

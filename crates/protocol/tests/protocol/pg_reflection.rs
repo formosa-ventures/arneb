@@ -145,6 +145,7 @@ fn captured(file: &str) -> String {
 /// Runs both drivers' variants of `family`, with the captured oid replaced
 /// by the harness's `nation` oid, and returns their answers (psycopg2 first).
 async fn reflect(family: &str) -> Vec<Answer> {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server().await).await;
     let oid = nation_oid(&client).await;

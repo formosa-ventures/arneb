@@ -68,6 +68,7 @@ async fn pg_server() -> u16 {
 
 #[tokio::test]
 async fn information_schema_fallback_still_answers() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let port = pg_server().await;
     let (client, conn) = tokio_postgres::connect(
         &format!("host=127.0.0.1 port={port} user=smoke dbname=file"),

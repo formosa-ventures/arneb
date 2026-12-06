@@ -2254,8 +2254,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn pushdown_through_projection_not_supported() {
-        // Conservative: don't push through Projection.
+    fn a_filter_stays_above_a_projection_over_a_scan() {
+        // Only projections over aggregates and UNION ALL views are crossed.
         let scan_plan = scan("t", &["a", "b"]);
         let projected = LogicalPlan::Projection {
             input: Box::new(scan_plan),

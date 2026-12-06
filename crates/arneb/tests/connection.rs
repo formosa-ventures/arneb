@@ -274,6 +274,14 @@ async fn errors_carry_the_engine_message() {
         panic!("a query error")
     };
     assert_eq!(query.sqlstate(), "22012");
+    let Error::Query(query) = conn
+        .sql("SELECT 1 INTERSECT ALL SELECT 1")
+        .await
+        .unwrap_err()
+    else {
+        panic!("a query error")
+    };
+    assert_eq!(query.sqlstate(), "0A000");
 
     let err = conn.register_batches("t", vec![]).await.unwrap_err();
     assert!(err.to_string().contains("no batches"), "{err}");

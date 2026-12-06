@@ -48,6 +48,7 @@ impl ArnebError {
     /// it, and the Python package maps it to a DB-API exception.
     ///
     /// `42601` a syntax error or an unsupported or invalid expression;
+    /// `0A000` valid SQL that is not supported yet;
     /// `42P01` / `42703` / `42883` a table / column / function not found;
     /// `42804` a type mismatch; `42501` access denied; `42P07` a table that
     /// already exists; class `22` and `23502` a bad value
@@ -57,6 +58,9 @@ impl ArnebError {
     /// configuration; `XX000` anything else.
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            // Valid SQL that Arneb does not run yet: feature_not_supported,
+            // not a syntax error a client would read as a typo (#452).
+            ArnebError::Parse(ParseError::UnsupportedFeature(_)) => "0A000",
             ArnebError::Parse(_) => "42601",
             ArnebError::Plan(e) => match e {
                 PlanError::ColumnNotFound { .. } | PlanError::AmbiguousReference { .. } => "42703",

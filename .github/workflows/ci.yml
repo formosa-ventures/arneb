@@ -154,7 +154,7 @@ jobs:
 
   python-wheel:
     # The Python package (python/, its own cargo workspace): lint the
-    # extension and build one abi3 wheel, which every Python >= 3.9 installs.
+    # extension and build one abi3 wheel, which every Python >= 3.10 installs.
     # (scripts/check-embedded-deps.sh, in the embedded job, checks that it
     # links no server crates.)
     name: Python wheel (abi3)
@@ -194,7 +194,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.13"]
+        python: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

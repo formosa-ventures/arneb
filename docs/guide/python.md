@@ -28,7 +28,7 @@ pip install 'arneb[pandas]'     # + pyarrow and pandas, for .df()
 pip install 'arneb[polars]'     # + polars, for .pl()
 ```
 
-One wheel per platform serves CPython 3.9 and newer (`abi3`). Wheels are
+One wheel per platform serves CPython 3.10 and newer (`abi3`). Wheels are
 built for macOS (arm64, x86_64) and Linux (x86_64, aarch64). Until the
 package is on PyPI, build it from a checkout (it needs a Rust toolchain):
 

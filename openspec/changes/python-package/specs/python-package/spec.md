@@ -77,7 +77,7 @@ A statement SHALL run with the GIL released, so other Python threads run meanwhi
 - **THEN** it raises `OperationalError`
 
 ### Requirement: Packaging
-The package SHALL be built with maturin as one abi3 wheel per platform for CPython 3.9 and newer, with pyarrow, pandas and polars optional. The extension SHALL link none of pgwire, axum, rmcp, tonic / Arrow Flight, the HMS Thrift client or the PostgreSQL driver (`scripts/check-embedded-deps.sh`).
+The package SHALL be built with maturin as one abi3 wheel per platform for CPython 3.10 and newer, with pyarrow, pandas and polars optional. The extension SHALL link none of pgwire, axum, rmcp, tonic / Arrow Flight, the HMS Thrift client or the PostgreSQL driver (`scripts/check-embedded-deps.sh`).
 
 #### Scenario: Lean wheel
 - **WHEN** `scripts/check-embedded-deps.sh` runs

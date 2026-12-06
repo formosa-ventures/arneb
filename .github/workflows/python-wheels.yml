@@ -1,6 +1,6 @@
 name: Python wheels
 
-# Builds the `arneb` Python package's release wheels (abi3, CPython >= 3.9)
+# Builds the `arneb` Python package's release wheels (abi3, CPython >= 3.10)
 # and its sdist, and uploads them as workflow artifacts. Manual only, and it
 # publishes nothing: publishing to PyPI needs a trusted publisher (or a
 # token) the maintainers set up first; see docs/guide/python.md and

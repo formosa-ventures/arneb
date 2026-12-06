@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "arneb"
 description = "Arneb's SQL engine in Python: query Parquet, CSV, pandas, polars and Arrow data with Trino SQL, in-process or on a remote cluster."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "Apache-2.0"
 keywords = ["sql", "arrow", "parquet", "query-engine", "trino", "dbapi"]
 classifiers = [
@@ -39,8 +39,8 @@ Issues = "https://github.com/formosa-ventures/arneb/issues"
 # The Rust extension is `arneb._arneb`; the rest of the package is the
 # Python in ./arneb.
 module-name = "arneb._arneb"
-# One wheel per platform for every CPython >= 3.9 (pyo3's abi3-py39).
-features = ["pyo3/abi3-py39"]
+# One wheel per platform for every CPython >= 3.10 (pyo3's abi3-py310).
+features = ["pyo3/abi3-py310"]
 include = [{ path = "arneb/py.typed", format = ["sdist", "wheel"] }]
 
 [tool.pytest.ini_options]

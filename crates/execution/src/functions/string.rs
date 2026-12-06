@@ -887,29 +887,6 @@ impl ScalarFunction for TranslateFunction {
 #[derive(Debug)]
 struct LikeEscapeFunction;
 
-/// `pattern` with escape character `escape` (or none) in the kernel's
-/// backslash-escaped form.
-fn backslash_escaped(pattern: &str, escape: Option<char>) -> Result<String, ExecutionError> {
-    let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        if Some(c) == escape {
-            let next = chars
-                .next()
-                .ok_or_else(|| invalid("LIKE pattern must not end with escape character"))?;
-            if matches!(next, '%' | '_' | '\\') {
-                out.push('\\');
-            }
-            out.push(next);
-        } else if c == '\\' {
-            out.push_str("\\\\");
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
-}
-
 impl ScalarFunction for LikeEscapeFunction {
     fn name(&self) -> &str {
         "LIKE_ESCAPE"
@@ -926,13 +903,9 @@ impl ScalarFunction for LikeEscapeFunction {
             .zip(escapes.iter())
             .map(|(pattern, escape)| match (pattern, escape) {
                 (Some(pattern), Some(escape)) => {
-                    let mut it = escape.chars();
-                    let escape = match (it.next(), it.next()) {
-                        (None, _) => None,
-                        (Some(c), None) => Some(c),
-                        _ => return Err(invalid("invalid escape string: must be one character")),
-                    };
-                    backslash_escaped(pattern, escape).map(Some)
+                    arneb_common::like_pattern::backslash_escaped(pattern, escape)
+                        .map(Some)
+                        .map_err(invalid)
                 }
                 _ => Ok(None),
             })

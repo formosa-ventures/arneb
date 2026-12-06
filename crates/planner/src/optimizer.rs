@@ -756,6 +756,12 @@ pub(crate) fn fold_constants(expr: PlanExpr) -> Result<PlanExpr, PlanError> {
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(pattern) = fold_like_escape(&name, &args) {
+                return Ok(PlanExpr::Literal {
+                    value: ScalarValue::Utf8(pattern),
+                    span,
+                });
+            }
             let order_by = fold_order_by(order_by)?;
             Ok(PlanExpr::Function {
                 order_by,
@@ -767,6 +773,28 @@ pub(crate) fn fold_constants(expr: PlanExpr) -> Result<PlanExpr, PlanError> {
         }
         other => Ok(other),
     }
+}
+
+/// `like_escape(pattern, escape)` (the parser's form of `LIKE pattern
+/// ESCAPE 'c'`) over two string literals: the pattern rewritten once here
+/// rather than for every row. `None` when an argument is not a string
+/// literal, or when the rewrite fails, so that the error is raised at run
+/// time as before.
+fn fold_like_escape(name: &str, args: &[PlanExpr]) -> Option<String> {
+    if !name.eq_ignore_ascii_case("like_escape") {
+        return None;
+    }
+    let [PlanExpr::Literal {
+        value: ScalarValue::Utf8(pattern),
+        ..
+    }, PlanExpr::Literal {
+        value: ScalarValue::Utf8(escape),
+        ..
+    }] = args
+    else {
+        return None;
+    };
+    arneb_common::like_pattern::backslash_escaped(pattern, escape).ok()
 }
 
 /// Out-of-line so the recursive `fold_constants` frame stays small.
@@ -1059,6 +1087,50 @@ mod tests {
     }
 
     // -- ConstantFolding tests --
+
+    fn like_escape(pattern: PlanExpr, escape: &str) -> PlanExpr {
+        PlanExpr::Function {
+            name: "like_escape".to_string(),
+            args: vec![pattern, lit(ScalarValue::Utf8(escape.to_string()))],
+            distinct: false,
+            order_by: None,
+            span: None,
+        }
+    }
+
+    #[test]
+    fn fold_like_escape_of_a_constant_pattern() {
+        // `LIKE 'a!%b\_' ESCAPE '!'` is rewritten once, at plan time, to the
+        // kernel's backslash form instead of once per row.
+        let folded = fold_constants(like_escape(
+            lit(ScalarValue::Utf8("a!%b\\_".to_string())),
+            "!",
+        ))
+        .unwrap();
+        assert_eq!(folded, lit(ScalarValue::Utf8("a\\%b\\\\_".to_string())));
+        // An empty escape means none.
+        let folded =
+            fold_constants(like_escape(lit(ScalarValue::Utf8("a!%".to_string())), "")).unwrap();
+        assert_eq!(folded, lit(ScalarValue::Utf8("a!%".to_string())));
+    }
+
+    #[test]
+    fn like_escape_errors_and_column_patterns_stay_for_run_time() {
+        // A malformed pattern or escape keeps its run-time error.
+        for (pattern, escape) in [("ab!", "!"), ("ab", "!!")] {
+            let call = like_escape(lit(ScalarValue::Utf8(pattern.to_string())), escape);
+            assert_eq!(fold_constants(call.clone()).unwrap(), call);
+        }
+        let call = like_escape(
+            PlanExpr::Column {
+                index: 0,
+                name: "p".into(),
+                span: None,
+            },
+            "!",
+        );
+        assert_eq!(fold_constants(call.clone()).unwrap(), call);
+    }
 
     #[test]
     fn fold_literal_eq() {

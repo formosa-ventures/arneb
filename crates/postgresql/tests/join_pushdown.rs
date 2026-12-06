@@ -62,6 +62,13 @@ fn remote_sql() -> &'static Mutex<Vec<String>> {
     log
 }
 
+/// The log is global: tests that read it run one at a time, so one test's
+/// statements never land in another's slice.
+fn serial() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// `pg_on` mounts the database with join pushdown, `off` without; both split
 /// `arneb_test.keyed` into four key ranges.
 async fn engine(url: &str) -> (CatalogManager, ConnectorRegistry) {
@@ -182,6 +189,7 @@ async fn pushed_joins_match_arneb_joins() {
         eprintln!("ARNEB_TEST_POSTGRES_URL not set; skipping");
         return;
     };
+    let _serial = serial().lock().await;
     let (manager, registry) = engine(&url).await;
     for (what, sql, expected_sql) in QUERIES {
         let on = sql.replace("{c}", "pg_on");
@@ -220,6 +228,7 @@ async fn explain_shows_the_pushed_join_and_refusals_stay_local() {
         eprintln!("ARNEB_TEST_POSTGRES_URL not set; skipping");
         return;
     };
+    let _serial = serial().lock().await;
     let (manager, registry) = engine(&url).await;
     let text = explain(
         &manager,
@@ -252,4 +261,38 @@ async fn explain_shows_the_pushed_join_and_refusals_stay_local() {
         let (_, sent) = run_logged(&manager, &registry, sql).await;
         assert!(!sent.iter().any(|s| s.contains(" JOIN ")), "{sent:#?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_join_over_several_splits_matches_arneb() {
+    let Ok(url) = std::env::var("ARNEB_TEST_POSTGRES_URL") else {
+        eprintln!("ARNEB_TEST_POSTGRES_URL not set; skipping");
+        return;
+    };
+    let _serial = serial().lock().await;
+    let (manager, registry) = engine(&url).await;
+    // `keyed` (four splits) keeps every row; only its grp = 0 rows find a
+    // match in `keyed_view`, the rest come back with NULLs. The split
+    // follows `keyed`, the side the LEFT JOIN never fills with NULL, so each
+    // left row is read by exactly one split.
+    // (A filter on the join key would be inferred onto `keyed_view` too, and
+    // a LEFT JOIN with a filter on its right input is not pushed.)
+    let sql = "SELECT k.id, k.grp, v.id, v.grp FROM {c}.arneb_test.keyed k \
+               LEFT JOIN {c}.arneb_test.keyed_view v ON k.id = v.id \
+               WHERE k.grp <> 3";
+    let (pushed, sent) = run_logged(&manager, &registry, &sql.replace("{c}", "pg_on")).await;
+    let (local, _) = run_logged(&manager, &registry, &sql.replace("{c}", "pg_off")).await;
+    // grp = id % 7: ids 1..=200000 without the 28572 with grp 3.
+    assert_eq!(pushed.len(), 200_000 - 28_572);
+    assert_eq!(pushed, local);
+    assert!(pushed.iter().any(|r| r.ends_with("|NULL|NULL")));
+    assert!(pushed.iter().any(|r| !r.ends_with("|NULL|NULL")));
+    let joins: Vec<_> = sent
+        .iter()
+        .filter(|s| s.contains("LEFT JOIN \"arneb_test\".\"keyed_view\""))
+        .collect();
+    assert!(
+        joins.len() > 1,
+        "expected one statement per split: {sent:#?}"
+    );
 }

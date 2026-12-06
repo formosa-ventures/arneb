@@ -18,7 +18,7 @@
 - [x] 3.1 `join_pushdown_enabled` (default `true`) in `PostgresConfig`
 - [x] 3.2 Scan marking in `catalog.rs`; key-type rule in `dialect.rs` (no `char(n)`, float, `uuid`, `bytea`)
 - [x] 3.3 `source.rs`: joined data source (`RemoteJoinScanExec`), splits, aggregate pushdown over a join, no TopN over a join, `pushed_join` in the `remote query` event
-- [x] 3.4 Live tests (`tests/join_pushdown.rs`, `ARNEB_TEST_POSTGRES_URL`): six queries on/off identical with the join in the remote SQL; `EXPLAIN`; `char(n)` and cross-catalog stay local
+- [x] 3.4 Live tests (`tests/join_pushdown.rs`, `ARNEB_TEST_POSTGRES_URL`): seven queries on/off identical with the join in the remote SQL; `EXPLAIN`; `char(n)` and cross-catalog stay local
 
 ## 4. Server config
 
@@ -45,3 +45,4 @@
 - [x] 7.2 Unconstrained `numeric` is not a join key (Arneb reads it at `unconstrained_numeric_scale`); `numeric(p, s)` still is
 - [x] 7.3 Joined-scan column statistics per scan column: a name shared by two different relation columns gets none instead of the first table's; LEFT-filled columns get the null-extended null fraction
 - [x] 7.4 `is_scan_like` counts `RemoteJoinScanExec` as a leaf, so a bare joined scan takes the leaf hash shuffle as it did under a lifted filter
+- [x] 7.5 Live test: a LEFT join over a four-split table, one statement per split, rows equal to the local join; live tests serialized on the shared log (they raced when run in parallel)

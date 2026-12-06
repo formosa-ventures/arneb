@@ -15,3 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+      # The Python extension (python/) is its own cargo workspace with its
+      # own Cargo.lock; check it too, against the same deny.toml (cargo-deny
+      # reads ./deny.toml from the repository root, its working directory).
+      - name: cargo-deny (python/)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: python/Cargo.toml

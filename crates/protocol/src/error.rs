@@ -27,74 +27,12 @@ pub fn arneb_error_to_pg_error_with_source(
     err: &ArnebError,
     source: Option<&SourceFile>,
 ) -> PgWireError {
-    let (sqlstate, message) = match err {
-        ArnebError::Parse(e) => ("42601".to_string(), e.to_string()),
-        ArnebError::Plan(e) => {
-            // Classify SQLSTATE by variant so we don't rely on `to_string().contains("column")`.
-            use arneb_common::error::PlanError;
-            let code = match e {
-                PlanError::ColumnNotFound { .. } | PlanError::AmbiguousReference { .. } => "42703",
-                PlanError::TableNotFound(_) => "42P01",
-                PlanError::AccessDenied(_) => "42501",
-                PlanError::FunctionNotFound { .. } => "42883",
-                PlanError::TypeMismatch { .. } => "42804",
-                PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. } => {
-                    "42601"
-                }
-                PlanError::Data { kind, .. } => data_error_sqlstate(*kind),
-                PlanError::InternalError(_) => "XX000",
-                // io_error, class 58 ("system error", external to the
-                // server): retryable, and not 08xxx, which drivers read as
-                // the client connection itself having failed.
-                PlanError::SourceUnavailable(_) => "58030",
-                _ => "42P01",
-            };
-            let message = match source {
-                Some(src) => render_plan_error(e, src),
-                None => e.to_string(),
-            };
-            (code.to_string(), message)
-        }
-        // A query over its memory limit is `out_of_memory`, which clients
-        // can tell apart from an internal error (admission-control D3).
-        e if arneb_common::error::is_resource_exhausted(e) => ("53200".to_string(), e.to_string()),
-        ArnebError::Execution(e @ arneb_common::error::ExecutionError::Data { kind, .. }) => {
-            (data_error_sqlstate(*kind).to_string(), e.to_string())
-        }
-        ArnebError::Execution(e) => ("XX000".to_string(), e.to_string()),
-        ArnebError::Connector(e @ arneb_common::error::ConnectorError::TableNotFound(_)) => {
-            ("42P01".to_string(), e.to_string())
-        }
-        ArnebError::Connector(e @ arneb_common::error::ConnectorError::TableAlreadyExists(_)) => {
-            ("42P07".to_string(), e.to_string())
-        }
-        // A table that cannot be written: read_only_sql_transaction, the
-        // class PostgreSQL uses for writes refused as read-only.
-        ArnebError::Connector(e @ arneb_common::error::ConnectorError::ReadOnly(_)) => {
-            ("25006".to_string(), e.to_string())
-        }
-        ArnebError::Connector(e) => ("58030".to_string(), e.to_string()),
-        ArnebError::Catalog(e @ arneb_common::error::CatalogError::AccessDenied(_)) => {
-            ("42501".to_string(), e.to_string())
-        }
-        ArnebError::Catalog(e @ arneb_common::error::CatalogError::Unavailable(_)) => {
-            ("58030".to_string(), e.to_string())
-        }
-        ArnebError::Catalog(e @ arneb_common::error::CatalogError::TableAlreadyExists(_)) => {
-            ("42P07".to_string(), e.to_string())
-        }
-        // A file COPY cannot write as asked (format, options, path, or
-        // writes turned off): invalid_parameter_value.
-        ArnebError::Catalog(e @ arneb_common::error::CatalogError::Files(_)) => {
-            ("22023".to_string(), e.to_string())
-        }
-        // Writing the file failed: io_error, as for an unreachable source.
-        ArnebError::Catalog(e @ arneb_common::error::CatalogError::FileWrite(_)) => {
-            ("58030".to_string(), e.to_string())
-        }
-        ArnebError::Catalog(e) => ("3D000".to_string(), e.to_string()),
-        ArnebError::Config(e) => ("F0000".to_string(), e.to_string()),
-        _ => ("XX000".to_string(), err.to_string()),
+    // One mapping for every client (`ArnebError::sqlstate`): the Python
+    // package raises its DB-API exceptions from the same codes.
+    let sqlstate = err.sqlstate().to_string();
+    let message = match (err, source) {
+        (ArnebError::Plan(e), Some(src)) => render_plan_error(e, src),
+        _ => err.to_string(),
     };
 
     PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -102,21 +40,6 @@ pub fn arneb_error_to_pg_error_with_source(
         sqlstate,
         message,
     )))
-}
-
-/// PostgreSQL's SQLSTATE for a data error (class 22), as PostgreSQL itself
-/// reports the same failure: `'abc'::int` is `22P02`, `300::int2` fits but
-/// `70000::int2` is `22003`, `'x'::date` is `22007`, `1/0` is `22012`.
-fn data_error_sqlstate(kind: arneb_common::error::DataErrorKind) -> &'static str {
-    use arneb_common::error::DataErrorKind;
-    match kind {
-        DataErrorKind::NumericValueOutOfRange | DataErrorKind::NanToInteger => "22003",
-        DataErrorKind::InvalidTextRepresentation => "22P02",
-        DataErrorKind::InvalidDatetimeFormat => "22007",
-        DataErrorKind::DivisionByZero => "22012",
-        DataErrorKind::NotNullViolation => "23502",
-        _ => "22000",
-    }
 }
 
 #[cfg(test)]

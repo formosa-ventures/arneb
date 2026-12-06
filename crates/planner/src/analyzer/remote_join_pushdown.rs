@@ -1,0 +1,961 @@
+//! `RemoteJoinPushdown`: run a join of two tables of the same remote
+//! database as one remote statement.
+//!
+//! A `Join` whose inputs are both (filtered, column-projected) scans with the
+//! same [`JOIN_GROUP_PROPERTY`] becomes
+//! `Projection(Filter*(TableScan))`: one scan whose
+//! [`PUSHED_JOIN_PROPERTY`] describes the join, the inputs' filters lifted
+//! above it, and a projection restoring the join's output columns. The
+//! connector runs the join and translates what it can of the lifted filters
+//! into the remote `WHERE` (what it cannot stays in Arneb's `FilterExec`).
+//! Joins of joined scans merge, so a chain of joins over one database
+//! becomes one scan.
+//!
+//! Pushed:
+//! - `INNER` joins with at least one `left_col = right_col` conjunct over
+//!   key columns ([`JOIN_KEY_COLUMNS_PROPERTY`]) of equal type. The other
+//!   `ON` conjuncts are lifted as filters (`L ⋈_{k ∧ r} R = σ_r(L ⋈_k R)`).
+//! - `LEFT` joins whose `ON` is only such equalities, and whose right input
+//!   has no filter (a filter on the NULL-filled side cannot move above the
+//!   join). Filters of the left input move above it unchanged.
+//!
+//! Everything else (other join types, no equi key, a key column of a type
+//! the connector did not mark, a join already producing dynamic filters, a
+//! scan consuming them) is left to Arneb. The pass runs after `JoinReorder`
+//! (it only merges the pairs the reorder made adjacent) and before
+//! `AssignDynamicFilterIds`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arneb_catalog::TableStatistics;
+use arneb_common::error::PlanError;
+use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_sql_parser::ast::{BinaryOp, JoinType};
+
+use crate::analyzer::{AnalysisPass, AnalyzerContext};
+use crate::cost::{estimated_cardinality, CatalogStats};
+use crate::plan::{simple_column_projection_indices, JoinCondition, LogicalPlan, PlanExpr};
+use crate::remote_join::{
+    parse_key_columns, PushedJoin, PushedJoinKind, JOIN_GROUP_PROPERTY, JOIN_KEY_COLUMNS_PROPERTY,
+    PUSHED_JOIN_PROPERTY,
+};
+
+/// Analysis pass that pushes joins of same-database scans into one remote
+/// scan; see the module documentation.
+#[derive(Debug, Default)]
+pub struct RemoteJoinPushdown;
+
+impl RemoteJoinPushdown {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AnalysisPass for RemoteJoinPushdown {
+    fn name(&self) -> &'static str {
+        "RemoteJoinPushdown"
+    }
+
+    fn analyze(
+        &self,
+        plan: LogicalPlan,
+        ctx: &mut AnalyzerContext,
+    ) -> Result<LogicalPlan, PlanError> {
+        let mut stats = (*ctx.catalog_stats).clone();
+        let before = stats.len();
+        let plan = rewrite_all(plan, &mut stats);
+        if stats.len() != before {
+            ctx.catalog_stats = Arc::new(stats);
+        }
+        Ok(plan)
+    }
+}
+
+fn rewrite_all(plan: LogicalPlan, stats: &mut CatalogStats) -> LogicalPlan {
+    let plan = rewrite(plan, stats);
+    super::type_coercion::walk_plan_exprs(plan, &mut |expr| match expr {
+        PlanExpr::ScalarSubquery { subplan, span } => PlanExpr::ScalarSubquery {
+            subplan: Box::new(rewrite_all(*subplan, stats)),
+            span,
+        },
+        other => other,
+    })
+}
+
+fn rewrite(plan: LogicalPlan, stats: &mut CatalogStats) -> LogicalPlan {
+    let plan = recurse_children(plan, &mut |child| rewrite(child, stats));
+    match try_push(&plan, stats) {
+        Some((pushed, table, table_stats)) => {
+            tracing::debug!(
+                target: "arneb::rdbms",
+                table = %table,
+                "join pushed into one remote scan"
+            );
+            stats.insert(table, table_stats);
+            pushed
+        }
+        None => plan,
+    }
+}
+
+/// One join input: a scan under column-only projections and filters.
+struct Side {
+    table: TableReference,
+    schema: Vec<ColumnInfo>,
+    group: String,
+    keys: HashSet<usize>,
+    join: PushedJoin,
+    /// Input output column → scan column.
+    projection: Vec<usize>,
+    /// Filters in scan columns, outermost first.
+    filters: Vec<PlanExpr>,
+}
+
+fn side(plan: &LogicalPlan) -> Option<Side> {
+    let mut projection: Vec<usize> = (0..plan.schema().len()).collect();
+    let mut filters: Vec<PlanExpr> = Vec::new();
+    let mut node = plan;
+    loop {
+        match node {
+            LogicalPlan::Filter { input, predicate } => {
+                filters.push(predicate.clone());
+                node = input;
+            }
+            LogicalPlan::Projection { input, exprs, .. } => {
+                let columns = simple_column_projection_indices(exprs)?;
+                for index in &mut projection {
+                    *index = *columns.get(*index)?;
+                }
+                filters = filters
+                    .into_iter()
+                    .map(|f| remap(f, &|i| columns.get(i).copied()))
+                    .collect::<Option<_>>()?;
+                node = input;
+            }
+            LogicalPlan::TableScan {
+                table,
+                schema,
+                properties,
+                dynamic_filters_consumed,
+                ..
+            } if dynamic_filters_consumed.is_empty() => {
+                let group = properties.get(JOIN_GROUP_PROPERTY)?.clone();
+                let keys = properties
+                    .get(JOIN_KEY_COLUMNS_PROPERTY)
+                    .map(|v| parse_key_columns(v).into_iter().collect())
+                    .unwrap_or_default();
+                let join = match PushedJoin::from_properties(properties) {
+                    Some(parsed) => parsed.ok()?,
+                    None => PushedJoin::single(table.clone(), schema.len(), properties),
+                };
+                if join.width() != schema.len() {
+                    return None;
+                }
+                return Some(Side {
+                    table: table.clone(),
+                    schema: schema.clone(),
+                    group,
+                    keys,
+                    join,
+                    projection,
+                    filters,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+type Pushed = (LogicalPlan, TableReference, TableStatistics);
+
+fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
+    let LogicalPlan::Join {
+        left,
+        right,
+        join_type,
+        condition: JoinCondition::On(condition),
+        dynamic_filter_ids,
+    } = plan
+    else {
+        return None;
+    };
+    if !dynamic_filter_ids.is_empty() {
+        return None;
+    }
+    let kind = match join_type {
+        JoinType::Inner => PushedJoinKind::Inner,
+        JoinType::Left => PushedJoinKind::Left,
+        _ => return None,
+    };
+    let l = side(left)?;
+    let r = side(right)?;
+    if l.group != r.group {
+        return None;
+    }
+    if kind == PushedJoinKind::Left && !r.filters.is_empty() {
+        return None;
+    }
+    let left_width = l.projection.len();
+    let nl = l.schema.len();
+    // Join output column → joined scan column.
+    let out_to_scan = |k: usize| -> Option<usize> {
+        if k < left_width {
+            l.projection.get(k).copied()
+        } else {
+            r.projection.get(k - left_width).map(|c| nl + c)
+        }
+    };
+
+    let mut on = Vec::new();
+    let mut residual = Vec::new();
+    for conjunct in conjuncts(condition) {
+        if let Some((a, b)) = equi_columns(&conjunct) {
+            let (a, b) = if a < left_width { (a, b) } else { (b, a) };
+            if a < left_width && b >= left_width {
+                let la = l.projection.get(a).copied()?;
+                let rb = r.projection.get(b - left_width).copied()?;
+                if l.keys.contains(&la)
+                    && r.keys.contains(&rb)
+                    && l.schema[la].data_type == r.schema[rb].data_type
+                {
+                    on.push((la, nl + rb));
+                    continue;
+                }
+            }
+        }
+        if kind != PushedJoinKind::Inner {
+            return None;
+        }
+        residual.push(remap(conjunct, &out_to_scan)?);
+    }
+    if on.is_empty() {
+        return None;
+    }
+
+    let mut schema = l.schema.clone();
+    schema.extend(r.schema.iter().cloned().map(|mut c| {
+        if kind == PushedJoinKind::Left {
+            c.nullable = true;
+        }
+        c
+    }));
+    let mut keys: Vec<usize> = l
+        .keys
+        .iter()
+        .copied()
+        .chain(r.keys.iter().map(|k| k + nl))
+        .collect();
+    keys.sort_unstable();
+    let join = PushedJoin::merge(l.join, r.join, kind, on);
+    let json = join.to_json();
+    let table = TableReference {
+        catalog: l.table.catalog.clone(),
+        schema: l.table.schema.clone(),
+        table: format!("{}#{:08x}", join.label(), fnv1a(json.as_bytes())),
+    };
+    let properties = HashMap::from([
+        (JOIN_GROUP_PROPERTY.to_string(), l.group.clone()),
+        (
+            JOIN_KEY_COLUMNS_PROPERTY.to_string(),
+            keys.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        (PUSHED_JOIN_PROPERTY.to_string(), json),
+    ]);
+
+    let mut filters = l.filters;
+    for f in r.filters {
+        filters.push(remap(f, &|i| Some(i + nl))?);
+    }
+    filters.extend(residual);
+
+    let scan = LogicalPlan::TableScan {
+        table: table.clone(),
+        schema: schema.clone(),
+        alias: None,
+        properties,
+        dynamic_filters_consumed: Vec::new(),
+    };
+    // Innermost filter first, as the inputs had them.
+    let filtered = filters
+        .into_iter()
+        .rev()
+        .fold(scan, |input, predicate| LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        });
+    let output = plan.schema();
+    let exprs = output
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            Some(PlanExpr::Column {
+                index: out_to_scan(k)?,
+                name: c.name.clone(),
+                span: None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let pushed = LogicalPlan::Projection {
+        input: Box::new(filtered),
+        exprs,
+        schema: output,
+    };
+
+    let table_stats = joined_statistics(plan, &pushed, &table, &join, stats);
+    Some((pushed, table, table_stats))
+}
+
+/// Statistics for the joined scan: a row count that makes the rewritten
+/// plan's estimate equal the original join's (the lifted filters above it
+/// apply their selectivity again), and the relations' column statistics.
+fn joined_statistics(
+    original: &LogicalPlan,
+    pushed: &LogicalPlan,
+    table: &TableReference,
+    join: &PushedJoin,
+    stats: &CatalogStats,
+) -> TableStatistics {
+    let mut columns = HashMap::new();
+    for relation in &join.relations {
+        if let Some(s) = stats.get(&relation.table) {
+            for (name, column) in &s.columns {
+                columns
+                    .entry(name.clone())
+                    .or_insert_with(|| column.clone());
+            }
+        }
+    }
+    let target = estimated_cardinality(original, stats);
+    const PROBE: u64 = 1_000_000;
+    let mut probe = stats.clone();
+    probe.insert(
+        table.clone(),
+        TableStatistics {
+            row_count: Some(PROBE),
+            size_bytes: None,
+            columns: columns.clone(),
+        },
+    );
+    let at_probe = estimated_cardinality(pushed, &probe);
+    let rows = if at_probe.is_finite() && at_probe > 0.0 && target.is_finite() {
+        (target * PROBE as f64 / at_probe).round().max(1.0) as u64
+    } else {
+        PROBE
+    };
+    TableStatistics {
+        row_count: Some(rows),
+        size_bytes: None,
+        columns,
+    }
+}
+
+fn conjuncts(expr: &PlanExpr) -> Vec<PlanExpr> {
+    match expr {
+        PlanExpr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => {
+            let mut out = conjuncts(left);
+            out.extend(conjuncts(right));
+            out
+        }
+        other => vec![other.clone()],
+    }
+}
+
+fn equi_columns(expr: &PlanExpr) -> Option<(usize, usize)> {
+    match expr {
+        PlanExpr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } => match (left.as_ref(), right.as_ref()) {
+            (PlanExpr::Column { index: a, .. }, PlanExpr::Column { index: b, .. }) => {
+                Some((*a, *b))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn remap(expr: PlanExpr, map: &dyn Fn(usize) -> Option<usize>) -> Option<PlanExpr> {
+    super::pullup_semi_anti::rewrite_expr(expr, &mut |index, name, span| {
+        Some(PlanExpr::Column {
+            index: map(index)?,
+            name,
+            span,
+        })
+    })
+}
+
+/// FNV-1a: a stable, dependency-free hash that keeps scan names unique.
+fn fnv1a(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// One-step recursion: rebuild `plan` with `f` applied to each child.
+fn recurse_children<F>(plan: LogicalPlan, f: &mut F) -> LogicalPlan
+where
+    F: FnMut(LogicalPlan) -> LogicalPlan,
+{
+    use LogicalPlan as L;
+    match plan {
+        L::TableScan { .. }
+        | L::ExchangeNode { .. }
+        | L::CreateTable { .. }
+        | L::DropTable { .. }
+        | L::DeleteFrom { .. }
+        | L::DropView { .. }
+        | L::OneRow => plan,
+        L::Projection {
+            input,
+            exprs,
+            schema,
+        } => L::Projection {
+            input: Box::new(f(*input)),
+            exprs,
+            schema,
+        },
+        L::Filter { input, predicate } => L::Filter {
+            input: Box::new(f(*input)),
+            predicate,
+        },
+        L::Sort { input, order_by } => L::Sort {
+            input: Box::new(f(*input)),
+            order_by,
+        },
+        L::Limit {
+            input,
+            limit,
+            offset,
+        } => L::Limit {
+            input: Box::new(f(*input)),
+            limit,
+            offset,
+        },
+        L::Explain { input, analyze } => L::Explain {
+            input: Box::new(f(*input)),
+            analyze,
+        },
+        L::Distinct { input } => L::Distinct {
+            input: Box::new(f(*input)),
+        },
+        L::Window { input, functions } => L::Window {
+            input: Box::new(f(*input)),
+            functions,
+        },
+        L::ProjectSet {
+            input,
+            srfs,
+            schema,
+        } => LogicalPlan::rebuild_project_set(Box::new(f(*input)), srfs, schema),
+        L::AssignUniqueId { input, id_column } => L::AssignUniqueId {
+            input: Box::new(f(*input)),
+            id_column,
+        },
+        L::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } => L::Aggregate {
+            input: Box::new(f(*input)),
+            group_by,
+            aggr_exprs,
+            schema,
+        },
+        L::RollupAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } => L::RollupAggregate {
+            input: Box::new(f(*input)),
+            group_by,
+            aggr_exprs,
+            schema,
+        },
+        L::PartialAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } => L::PartialAggregate {
+            input: Box::new(f(*input)),
+            group_by,
+            aggr_exprs,
+            schema,
+        },
+        L::FinalAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } => L::FinalAggregate {
+            input: Box::new(f(*input)),
+            group_by,
+            aggr_exprs,
+            schema,
+        },
+        L::Join {
+            left,
+            right,
+            join_type,
+            condition,
+            dynamic_filter_ids,
+        } => L::Join {
+            left: Box::new(f(*left)),
+            right: Box::new(f(*right)),
+            join_type,
+            condition,
+            dynamic_filter_ids,
+        },
+        L::SemiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            dynamic_filter_ids,
+            probe_side_filter_ids,
+        } => L::SemiJoin {
+            left: Box::new(f(*left)),
+            right: Box::new(f(*right)),
+            left_key,
+            right_key,
+            residual,
+            dynamic_filter_ids,
+            probe_side_filter_ids,
+        },
+        L::AntiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            residual,
+            probe_side_filter_ids,
+        } => L::AntiJoin {
+            left: Box::new(f(*left)),
+            right: Box::new(f(*right)),
+            left_key,
+            right_key,
+            residual,
+            probe_side_filter_ids,
+        },
+        L::ScalarSubquery { subplan } => L::ScalarSubquery {
+            subplan: Box::new(f(*subplan)),
+        },
+        L::UnionAll { inputs } => L::UnionAll {
+            inputs: inputs.into_iter().map(f).collect(),
+        },
+        L::Intersect { left, right } => L::Intersect {
+            left: Box::new(f(*left)),
+            right: Box::new(f(*right)),
+        },
+        L::Except { left, right } => L::Except {
+            left: Box::new(f(*left)),
+            right: Box::new(f(*right)),
+        },
+        L::CreateTableAsSelect { name, source } => L::CreateTableAsSelect {
+            name,
+            source: Box::new(f(*source)),
+        },
+        L::InsertInto { table, source } => L::InsertInto {
+            table,
+            source: Box::new(f(*source)),
+        },
+        L::CreateView { name, sql, plan } => L::CreateView {
+            name,
+            sql,
+            plan: Box::new(f(*plan)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_join::JoinTree;
+    use arneb_common::types::{DataType, ScalarValue};
+
+    fn ci(name: &str, data_type: DataType) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: false,
+        }
+    }
+
+    fn scan(name: &str, group: &str, cols: &[(&str, DataType)], keys: &str) -> LogicalPlan {
+        LogicalPlan::TableScan {
+            table: TableReference {
+                catalog: Some(group.into()),
+                schema: Some("s".into()),
+                table: name.into(),
+            },
+            schema: cols.iter().map(|(n, t)| ci(n, t.clone())).collect(),
+            alias: None,
+            properties: HashMap::from([
+                (JOIN_GROUP_PROPERTY.to_string(), group.to_string()),
+                (JOIN_KEY_COLUMNS_PROPERTY.to_string(), keys.to_string()),
+                (
+                    "rdbms.table".to_string(),
+                    format!("{{\"name\":\"{name}\"}}"),
+                ),
+            ]),
+            dynamic_filters_consumed: Vec::new(),
+        }
+    }
+
+    /// nation(n_nationkey, n_name, n_regionkey), keys 0 and 2.
+    fn nation(group: &str) -> LogicalPlan {
+        scan(
+            "nation",
+            group,
+            &[
+                ("n_nationkey", DataType::Int32),
+                ("n_name", DataType::Utf8),
+                ("n_regionkey", DataType::Int32),
+            ],
+            "0,2",
+        )
+    }
+
+    /// region(r_regionkey, r_name, r_ratio), key 0.
+    fn region(group: &str) -> LogicalPlan {
+        scan(
+            "region",
+            group,
+            &[
+                ("r_regionkey", DataType::Int32),
+                ("r_name", DataType::Utf8),
+                ("r_ratio", DataType::Float64),
+            ],
+            "0",
+        )
+    }
+
+    fn col(index: usize) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: format!("#{index}"),
+            span: None,
+        }
+    }
+
+    fn binary(left: PlanExpr, op: BinaryOp, right: PlanExpr) -> PlanExpr {
+        PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span: None,
+        }
+    }
+
+    fn eq(a: usize, b: usize) -> PlanExpr {
+        binary(col(a), BinaryOp::Eq, col(b))
+    }
+
+    fn filter(input: LogicalPlan, predicate: PlanExpr) -> LogicalPlan {
+        LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        }
+    }
+
+    fn name_is(index: usize, value: &str) -> PlanExpr {
+        binary(
+            col(index),
+            BinaryOp::Eq,
+            PlanExpr::Literal {
+                value: ScalarValue::Utf8(value.into()),
+                span: None,
+            },
+        )
+    }
+
+    fn join(
+        left: LogicalPlan,
+        right: LogicalPlan,
+        join_type: JoinType,
+        on: PlanExpr,
+    ) -> LogicalPlan {
+        LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type,
+            condition: JoinCondition::On(on),
+            dynamic_filter_ids: Vec::new(),
+        }
+    }
+
+    fn run(plan: LogicalPlan) -> (LogicalPlan, AnalyzerContext) {
+        let mut ctx = AnalyzerContext::new();
+        let out = RemoteJoinPushdown::new().analyze(plan, &mut ctx).unwrap();
+        (out, ctx)
+    }
+
+    fn unchanged(plan: LogicalPlan) {
+        let expected = format!("{plan:?}");
+        assert_eq!(format!("{:?}", run(plan).0), expected);
+    }
+
+    /// The pushed scan under `plan`'s projection and filters.
+    fn pushed(plan: &LogicalPlan) -> (PushedJoin, Vec<PlanExpr>, &LogicalPlan) {
+        let LogicalPlan::Projection { input, .. } = plan else {
+            panic!("expected a projection, got\n{plan}");
+        };
+        let mut node = input.as_ref();
+        let mut filters = Vec::new();
+        while let LogicalPlan::Filter { input, predicate } = node {
+            filters.push(predicate.clone());
+            node = input;
+        }
+        let LogicalPlan::TableScan { properties, .. } = node else {
+            panic!("expected a scan, got\n{node}");
+        };
+        let join = PushedJoin::from_properties(properties).unwrap().unwrap();
+        (join, filters, node)
+    }
+
+    #[test]
+    fn inner_join_with_filters_becomes_one_scan() {
+        // nation ⋈ σ(r_name = 'ASIA')(region) ON n_regionkey = r_regionkey
+        let plan = join(
+            nation("pg"),
+            filter(region("pg"), name_is(1, "ASIA")),
+            JoinType::Inner,
+            eq(2, 3),
+        );
+        let schema = plan.schema();
+        let (out, ctx) = run(plan);
+        assert_eq!(out.schema(), schema);
+        let (join, filters, scan) = pushed(&out);
+        assert_eq!(join.relations.len(), 2);
+        assert_eq!(
+            join.tree,
+            JoinTree::Join {
+                kind: PushedJoinKind::Inner,
+                left: Box::new(JoinTree::Relation(0)),
+                right: Box::new(JoinTree::Relation(1)),
+                on: vec![(2, 3)],
+            }
+        );
+        // The region filter moved to the joined layout (r_name = 4).
+        let [PlanExpr::BinaryOp { left, .. }] = filters.as_slice() else {
+            panic!("expected one filter, got {filters:?}");
+        };
+        assert!(matches!(**left, PlanExpr::Column { index: 4, .. }));
+        let LogicalPlan::TableScan {
+            table, properties, ..
+        } = scan
+        else {
+            unreachable!()
+        };
+        assert!(table.table.starts_with("nation⋈region#"), "{table}");
+        assert_eq!(table.catalog.as_deref(), Some("pg"));
+        assert_eq!(properties[JOIN_KEY_COLUMNS_PROPERTY], "0,2,3");
+        assert_eq!(properties[JOIN_GROUP_PROPERTY], "pg");
+        // The relations keep their own scan properties, without the markers.
+        assert!(join.relations[1].properties.contains_key("rdbms.table"));
+        assert!(!join.relations[1]
+            .properties
+            .contains_key(JOIN_GROUP_PROPERTY));
+        assert!(ctx.catalog_stats.get(table).is_some());
+        let text = out.to_string();
+        assert!(
+            text.contains(
+                "remote join: s.nation t0 INNER JOIN s.region t1 ON t0.n_regionkey = t1.r_regionkey"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn refuses_other_groups_non_keys_and_type_mismatches() {
+        unchanged(join(nation("pg"), region("pg2"), JoinType::Inner, eq(2, 3)));
+        // n_name is not a key column.
+        unchanged(join(nation("pg"), region("pg"), JoinType::Inner, eq(1, 4)));
+        // Int32 = Int64 is refused even on key columns.
+        unchanged(join(
+            nation("pg"),
+            scan("region", "pg", &[("r_regionkey", DataType::Int64)], "0"),
+            JoinType::Inner,
+            eq(2, 3),
+        ));
+        // A scan without the group property (another connector).
+        let mut plain = region("pg");
+        if let LogicalPlan::TableScan { properties, .. } = &mut plain {
+            properties.remove(JOIN_GROUP_PROPERTY);
+        }
+        unchanged(join(nation("pg"), plain, JoinType::Inner, eq(2, 3)));
+        // Full joins stay.
+        unchanged(join(nation("pg"), region("pg"), JoinType::Full, eq(2, 3)));
+        // A scan that consumes a dynamic filter stays.
+        let mut consuming = region("pg");
+        if let LogicalPlan::TableScan {
+            dynamic_filters_consumed,
+            ..
+        } = &mut consuming
+        {
+            dynamic_filters_consumed.push(crate::DynamicFilterConsumer {
+                id: arneb_common::dynamic_filter::DynamicFilterId(1),
+                column_index: 0,
+                column_name: "r_regionkey".into(),
+                probe_side: false,
+            });
+        }
+        unchanged(join(nation("pg"), consuming, JoinType::Inner, eq(2, 3)));
+    }
+
+    #[test]
+    fn inner_residual_is_lifted_left_residual_is_refused() {
+        let residual = binary(col(0), BinaryOp::Lt, col(3));
+        let on = binary(eq(2, 3), BinaryOp::And, residual.clone());
+        let (out, _) = run(join(
+            nation("pg"),
+            region("pg"),
+            JoinType::Inner,
+            on.clone(),
+        ));
+        let (spec, filters, _) = pushed(&out);
+        assert_eq!(filters, vec![residual.clone()]);
+        assert!(matches!(spec.tree, JoinTree::Join { ref on, .. } if on == &vec![(2, 3)]));
+        unchanged(join(nation("pg"), region("pg"), JoinType::Left, on));
+        // Only a residual: nothing to join on remotely.
+        unchanged(join(nation("pg"), region("pg"), JoinType::Inner, residual));
+    }
+
+    #[test]
+    fn left_join_keeps_left_filters_and_refuses_right_filters() {
+        let (out, _) = run(join(
+            filter(nation("pg"), name_is(1, "CHINA")),
+            region("pg"),
+            JoinType::Left,
+            eq(2, 3),
+        ));
+        let (spec, filters, scan) = pushed(&out);
+        assert_eq!(filters, vec![name_is(1, "CHINA")]);
+        assert_eq!(spec.null_supplying(), vec![false, true]);
+        let LogicalPlan::TableScan { schema, .. } = scan else {
+            unreachable!()
+        };
+        assert!(!schema[0].nullable);
+        assert!(schema[3..].iter().all(|c| c.nullable));
+
+        unchanged(join(
+            nation("pg"),
+            filter(region("pg"), name_is(1, "ASIA")),
+            JoinType::Left,
+            eq(2, 3),
+        ));
+    }
+
+    #[test]
+    fn chains_and_projections_merge_into_one_scan() {
+        // π(r_name, n_nationkey)(nation ⋈ region) ⋈ nation2 ON n_nationkey = n2.n_nationkey
+        let nr = join(nation("pg"), region("pg"), JoinType::Inner, eq(2, 3));
+        let projected = LogicalPlan::Projection {
+            input: Box::new(nr),
+            exprs: vec![col(4), col(0)],
+            schema: vec![
+                ci("r_name", DataType::Utf8),
+                ci("n_nationkey", DataType::Int32),
+            ],
+        };
+        let chain = join(projected, nation("pg"), JoinType::Inner, eq(1, 2));
+        let schema = chain.schema();
+        let (out, _) = run(chain);
+        assert_eq!(out.schema(), schema);
+        let (spec, filters, _) = pushed(&out);
+        assert!(filters.is_empty());
+        assert_eq!(spec.relations.len(), 3);
+        assert_eq!(spec.label(), "nation⋈region⋈nation");
+        let JoinTree::Join { on, left, .. } = &spec.tree else {
+            panic!("expected a join")
+        };
+        // n_nationkey (scan column 0) = nation2.n_nationkey (6 + 0).
+        assert_eq!(on, &vec![(0, 6)]);
+        assert!(matches!(**left, JoinTree::Join { .. }));
+        let LogicalPlan::Projection { exprs, .. } = &out else {
+            unreachable!()
+        };
+        let indices: Vec<usize> = exprs
+            .iter()
+            .map(|e| match e {
+                PlanExpr::Column { index, .. } => *index,
+                _ => usize::MAX,
+            })
+            .collect();
+        assert_eq!(indices, vec![4, 0, 6, 7, 8]);
+    }
+
+    #[test]
+    fn scalar_subqueries_are_rewritten() {
+        let inner = join(nation("pg"), region("pg"), JoinType::Inner, eq(2, 3));
+        let plan = filter(
+            nation("pg"),
+            binary(
+                col(0),
+                BinaryOp::Lt,
+                PlanExpr::ScalarSubquery {
+                    subplan: Box::new(inner),
+                    span: None,
+                },
+            ),
+        );
+        let (out, _) = run(plan);
+        let LogicalPlan::Filter { predicate, .. } = &out else {
+            panic!()
+        };
+        let PlanExpr::BinaryOp { right, .. } = predicate else {
+            panic!()
+        };
+        let PlanExpr::ScalarSubquery { subplan, .. } = right.as_ref() else {
+            panic!()
+        };
+        pushed(subplan);
+    }
+
+    #[test]
+    fn row_count_matches_the_original_join_estimate() {
+        let mut stats = CatalogStats::new();
+        for (name, rows) in [("nation", 25), ("region", 5)] {
+            stats.insert(
+                TableReference {
+                    catalog: Some("pg".into()),
+                    schema: Some("s".into()),
+                    table: name.into(),
+                },
+                TableStatistics {
+                    row_count: Some(rows),
+                    ..Default::default()
+                },
+            );
+        }
+        let plan = join(
+            nation("pg"),
+            filter(region("pg"), name_is(1, "ASIA")),
+            JoinType::Inner,
+            eq(2, 3),
+        );
+        let expected = estimated_cardinality(&plan, &stats);
+        let mut ctx = AnalyzerContext::with_stats(Arc::new(stats));
+        let out = RemoteJoinPushdown::new().analyze(plan, &mut ctx).unwrap();
+        let got = estimated_cardinality(&out, &ctx.catalog_stats);
+        assert!(
+            (got - expected).abs() <= expected * 0.01 + 1.0,
+            "{got} vs {expected}"
+        );
+    }
+}

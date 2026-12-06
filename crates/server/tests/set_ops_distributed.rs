@@ -359,4 +359,121 @@ async fn intersect_and_except_match_the_sets_in_a_cluster() {
         vec![vec![both.len().to_string(), non_null.to_string()]],
         "CTE read twice"
     );
+
+    // Sorted and counted in the set operation's task (#454): the order and
+    // the counts are those of the whole result.
+    let sorted: Vec<Vec<String>> = {
+        let mut keys: Vec<i64> = both.iter().filter_map(|r| r[0].parse().ok()).collect();
+        keys.sort_unstable_by(|x, y| y.cmp(x));
+        keys.into_iter().map(|k| vec![k.to_string()]).collect()
+    };
+    assert_eq!(
+        run(
+            &client,
+            &cluster,
+            format!(
+                "SELECT k FROM {a} WHERE k IS NOT NULL INTERSECT SELECT k FROM {b} ORDER BY k DESC"
+            ),
+        )
+        .await,
+        sorted,
+        "INTERSECT .. ORDER BY"
+    );
+    assert_eq!(
+        run(
+            &client,
+            &cluster,
+            format!(
+                "SELECT k FROM (SELECT k FROM {a} INTERSECT SELECT k FROM {b}) s \
+                 WHERE k IS NOT NULL ORDER BY k DESC LIMIT 5"
+            ),
+        )
+        .await,
+        sorted[..5].to_vec(),
+        "INTERSECT .. ORDER BY .. LIMIT"
+    );
+    let a_not_b: BTreeSet<Vec<String>> = ka.difference(&kb).cloned().collect();
+    let all_three: BTreeSet<Vec<String>> = both.intersection(&kc).cloned().collect();
+    assert_eq!(
+        run(
+            &client,
+            &cluster,
+            format!(
+                "SELECT count(*) FROM (SELECT k FROM {a} INTERSECT SELECT k FROM {b} \
+                 INTERSECT SELECT k FROM {c}) s"
+            ),
+        )
+        .await,
+        vec![vec![all_three.len().to_string()]],
+        "count(*) over a chain of INTERSECT"
+    );
+    assert_eq!(
+        run(
+            &client,
+            &cluster,
+            format!(
+                "SELECT count(*), count(k) FROM (SELECT k FROM {a} EXCEPT SELECT k FROM {b}) s"
+            ),
+        )
+        .await,
+        vec![vec![
+            a_not_b.len().to_string(),
+            a_not_b
+                .iter()
+                .filter(|r| r[0] != "NULL")
+                .count()
+                .to_string()
+        ]],
+        "count(*) over EXCEPT"
+    );
+
+    // A set operation under a join or IN, with grouped inputs and an input
+    // without a scan: the rows of `a` whose `k` is in the set.
+    let a_rows_in = |set: &BTreeSet<Vec<String>>| {
+        rows_of("a")
+            .into_iter()
+            .filter(|r| r.0.is_some() && set.contains(&vec![text(r.0)]))
+            .count()
+            .to_string()
+    };
+    let kb_and_kc: BTreeSet<Vec<String>> = kb.intersection(&kc).cloned().collect();
+    let kb_not_kc: BTreeSet<Vec<String>> = kb.difference(&kc).cloned().collect();
+    let literals: BTreeSet<Vec<String>> = ["7", "100", "1000"]
+        .iter()
+        .map(|k| vec![k.to_string()])
+        .collect();
+    let kb_and_literals: BTreeSet<Vec<String>> = kb.intersection(&literals).cloned().collect();
+    let grouped_intersect =
+        format!("SELECT k FROM {b} GROUP BY k INTERSECT SELECT k FROM {c} GROUP BY k");
+    for (sql, expected) in [
+        (
+            format!("SELECT count(*) FROM {a} t JOIN ({grouped_intersect}) s ON t.k = s.k"),
+            a_rows_in(&kb_and_kc),
+        ),
+        (
+            format!("SELECT count(*) FROM {a} t WHERE t.k IN ({grouped_intersect})"),
+            a_rows_in(&kb_and_kc),
+        ),
+        (
+            format!(
+                "SELECT count(*) FROM {a} t WHERE t.k IN (SELECT k FROM {b} GROUP BY k \
+                 EXCEPT SELECT k FROM {c} GROUP BY k)"
+            ),
+            a_rows_in(&kb_not_kc),
+        ),
+        (
+            format!(
+                "SELECT count(*) FROM {a} t JOIN (SELECT k FROM {b} INTERSECT \
+                 (SELECT CAST(7 AS BIGINT) UNION ALL SELECT CAST(100 AS BIGINT) \
+                 UNION ALL SELECT CAST(1000 AS BIGINT))) s ON t.k = s.k"
+            ),
+            a_rows_in(&kb_and_literals),
+        ),
+    ] {
+        assert_eq!(
+            run(&client, &cluster, sql.clone()).await,
+            vec![vec![expected]],
+            "{sql}"
+        );
+    }
 }

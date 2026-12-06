@@ -364,6 +364,139 @@ fn benchmark_queries_scan_intersect_and_except_inputs_in_source_fragments() {
     }
 }
 
+/// The fragments of `root` whose root is an INTERSECT or EXCEPT.
+fn set_op_fragments(root: &PlanFragment) -> Vec<&PlanFragment> {
+    let mut found = Vec::new();
+    for_each_fragment(root, &mut |fragment| {
+        let first = first_line(&fragment.root);
+        if first.starts_with("Intersect") || first.starts_with("Except") {
+            found.push(fragment);
+        }
+    });
+    found
+}
+
+/// The inputs of a set operation end in its one task, so a join or `IN`
+/// that reads the result does not shape them: an input's `GROUP BY` keeps
+/// its final step in the set operation's task (no hash-partitioned stage
+/// whose buckets are gathered again right after), and an input without a
+/// scan adds no stage of its own. Below the set operation run only the
+/// fragments that scan its inputs.
+#[test]
+fn a_set_operation_under_a_join_adds_no_stage_to_its_inputs() {
+    let grouped = "SELECT ss_item_sk AS k FROM store_sales GROUP BY ss_item_sk \
+                   INTERSECT SELECT cs_item_sk FROM catalog_sales GROUP BY cs_item_sk";
+    let shapes = [
+        format!("SELECT i_brand FROM item JOIN ({grouped}) s ON i_item_sk = s.k"),
+        format!("SELECT i_brand FROM item WHERE i_item_sk IN ({grouped})"),
+        "SELECT i_brand FROM item WHERE i_item_sk IN (SELECT ss_item_sk FROM store_sales GROUP BY ss_item_sk \
+         EXCEPT SELECT cs_item_sk FROM catalog_sales GROUP BY cs_item_sk)"
+            .to_string(),
+        "SELECT i_brand FROM item JOIN (SELECT ss_item_sk AS k FROM store_sales \
+         INTERSECT (SELECT 1 UNION ALL SELECT 2)) s ON i_item_sk = s.k"
+            .to_string(),
+    ];
+    let catalog = benchmark_catalog("tpcds");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut offenders = Vec::new();
+    for sql in &shapes {
+        let root = runtime.block_on(fragment_in(&catalog, sql));
+        let set_ops = set_op_fragments(&root);
+        assert_eq!(set_ops.len(), 1, "{sql}\n{}", describe(&root, 1));
+        let mut extra = Vec::new();
+        for child in &set_ops[0].source_fragments {
+            for_each_fragment(child, &mut |fragment| {
+                if fragment.fragment_type != FragmentType::Source {
+                    extra.push(fragment.to_string());
+                }
+            });
+        }
+        let found = unsound(&root);
+        if !extra.is_empty() || !found.is_empty() {
+            offenders.push(format!(
+                "{sql}\n  {}\n{}",
+                extra
+                    .into_iter()
+                    .chain(found)
+                    .collect::<Vec<_>>()
+                    .join("\n  "),
+                describe(&root, 1)
+            ));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "{} of {} shapes:\n{}",
+        offenders.len(),
+        shapes.len(),
+        offenders.join("\n")
+    );
+}
+
+/// What reads a set operation's whole result in one task runs in the set
+/// operation's own task: with the root's work moved off the coordinator,
+/// `.. INTERSECT .. ORDER BY` sorts there (not in a second single-task stage
+/// the whole result moves to first), and `count(*)` over it (TPC-DS q38,
+/// q87) counts there, so only the count leaves the task.
+#[test]
+fn work_over_a_set_operation_runs_in_its_task() {
+    let intersect = "SELECT ss_item_sk AS k FROM store_sales INTERSECT \
+                     SELECT cs_item_sk FROM catalog_sales";
+    let catalog = benchmark_catalog("tpcds");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+
+    for sql in [
+        format!("{intersect} ORDER BY k"),
+        format!("SELECT k FROM ({intersect}) s ORDER BY k LIMIT 10"),
+        "SELECT ss_item_sk FROM store_sales EXCEPT SELECT cs_item_sk FROM catalog_sales \
+         ORDER BY 1 DESC"
+            .to_string(),
+    ] {
+        let root = runtime.block_on(fragment_with_offload_in(&catalog, &sql));
+        let shown = describe(&root, 1);
+        assert!(
+            matches!(root.root, LogicalPlan::ExchangeNode { .. }),
+            "{sql}\n{shown}"
+        );
+        let [stage] = root.source_fragments.as_slice() else {
+            panic!("{sql}: one stage under the root\n{shown}");
+        };
+        let text = stage.root.to_string();
+        assert!(
+            text.contains("Sort") && (text.contains("Intersect") || text.contains("Except")),
+            "{sql}: the sort is not in the set operation's stage\n{shown}"
+        );
+        assert!(unsound(&root).is_empty(), "{sql}\n{shown}");
+    }
+
+    for sql in [
+        format!("SELECT count(*) FROM ({intersect}) s"),
+        format!("SELECT k % 10, count(*) FROM ({intersect}) s GROUP BY k % 10"),
+    ] {
+        for offload in [false, true] {
+            let root = runtime.block_on(fragment_planned_in(&catalog, &sql, offload));
+            let shown = describe(&root, 1);
+            let mut set_op_tasks = Vec::new();
+            for_each_fragment(&root, &mut |fragment| {
+                if fragment.root.to_string().contains("Intersect") {
+                    set_op_tasks.push(first_line(&fragment.root));
+                }
+            });
+            assert_eq!(set_op_tasks.len(), 1, "{sql} (offload {offload})\n{shown}");
+            assert!(
+                set_op_tasks[0].starts_with("PartialAggregate"),
+                "{sql} (offload {offload}): the partial aggregate is not in the set \
+                 operation's stage\n{shown}"
+            );
+            assert!(unsound(&root).is_empty(), "{sql}\n{shown}");
+        }
+    }
+}
+
 /// A union branch that reads no table (`SELECT 1`) yields its rows once. In a
 /// fragment that runs several tasks every task would yield them, so such a
 /// branch stays out of multi-task fragments however the union is used: as a
@@ -676,6 +809,16 @@ async fn assert_shapes_plan_sound_fragments(names: &[&str]) {
 }
 
 async fn fragment_in(catalog: &CatalogManager, sql: &str) -> PlanFragment {
+    fragment_planned_in(catalog, sql, false).await
+}
+
+/// [`fragment_in`] with the root's work moved off the coordinator, as a
+/// coordinator does by default.
+async fn fragment_with_offload_in(catalog: &CatalogManager, sql: &str) -> PlanFragment {
+    fragment_planned_in(catalog, sql, true).await
+}
+
+async fn fragment_planned_in(catalog: &CatalogManager, sql: &str, offload: bool) -> PlanFragment {
     let stmt = arneb_sql_parser::parse(sql).expect("parse");
     let planner = QueryPlanner::new(catalog);
     let (plan, ctx) = planner
@@ -689,6 +832,7 @@ async fn fragment_in(catalog: &CatalogManager, sql: &str) -> PlanFragment {
         .with_broadcast_threshold(Some(BROADCAST_MAX_BUILD_BYTES))
         .with_stats(Some(ctx.catalog_stats.clone()))
         .with_worker_count(WORKERS)
+        .with_coordinator_offload(offload)
         .fragment(plan)
 }
 

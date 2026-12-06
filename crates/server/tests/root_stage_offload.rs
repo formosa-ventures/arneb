@@ -3,7 +3,8 @@
 //! default) and once with `ARNEB_INCLUDE_COORDINATOR=true`. A query whose
 //! top is a sort, a window, an aggregate, a join or a set operation returns
 //! the same rows both ways, and its root work really moves (one more
-//! fragment). A root that scans a table stays on the coordinator; the
+//! fragment; over a set operation, none: the work joins the set operation's
+//! task on a worker). A root that scans a table stays on the coordinator; the
 //! planner's `root_placement` unit test covers that.
 
 use std::io::{Read, Write};
@@ -304,7 +305,8 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
-/// The queries, and whether the root stage moves to a worker when allowed.
+/// The queries, and whether moving the root's work to a worker adds a
+/// stage for it.
 const QUERIES: &[(&str, bool)] = &[
     // Sort root.
     ("SELECT k, v FROM t ORDER BY v DESC, k LIMIT 50", true),
@@ -325,10 +327,11 @@ const QUERIES: &[(&str, bool)] = &[
         true,
     ),
     // Set-operation root: INTERSECT reads its inputs in source fragments
-    // and meets them in one task, which moves like any other root work.
+    // and meets them in one task on a worker. Offloaded, the ORDER BY runs
+    // in that task too (#454), so no stage is added.
     (
         "SELECT g FROM t WHERE v < 100 INTERSECT SELECT g FROM d ORDER BY g",
-        true,
+        false,
     ),
 ];
 

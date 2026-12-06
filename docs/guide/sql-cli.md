@@ -107,7 +107,9 @@ piped to a pager, it includes the time spent reading.
 
 - Tables live in memory for the session. `CREATE TABLE`, CTAS, `INSERT`,
   `DELETE` and `DROP TABLE` work on in-memory tables, which are gone when
-  `arneb sql` exits. Opened files are read-only.
+  `arneb sql` exits. Opened files are read-only; write a result to a file
+  with `COPY (SELECT ...) TO 'out.parquet'` ([Writing
+  files](/sql/files#writing-files)).
 - Results are written as the engine produces them, in every format but
   `table`, so a large `SELECT *` to `csv`, `json`, `ndjson`, `markdown` or
   `parquet` never sits in memory whole. `table` needs every row to size its

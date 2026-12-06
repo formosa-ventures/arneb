@@ -32,7 +32,8 @@ pub(crate) struct McpArgs {
     paths: Vec<String>,
 
     /// Let tools run statements that write (CREATE TABLE, INSERT, DELETE,
-    /// DROP TABLE) on the in-memory tables. Local mode only.
+    /// DROP TABLE) on the in-memory tables, and COPY ... TO files under
+    /// the given paths. Local mode only.
     #[arg(long, conflicts_with_all = ["read_only", "url"])]
     allow_write: bool,
 
@@ -47,8 +48,8 @@ pub(crate) struct McpArgs {
           conflicts_with = "url")]
     memory_limit: Option<usize>,
 
-    /// Let queries read any file the process can (`read_parquet('...')`,
-    /// `FROM 'path'`). By default they may read only under the given paths,
+    /// Let queries read (and with --allow-write, write) any file the
+    /// process can. By default they may use files only under the given paths,
     /// or the current directory when none is given. Local mode only.
     #[arg(long, conflicts_with = "url")]
     allow_any_path: bool,

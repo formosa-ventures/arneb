@@ -5,13 +5,36 @@ name: Kubernetes
 # SF1 against DuckDB, replace a worker pod while queries run, and upgrade.
 # See scripts/k8s-smoke/run.sh.
 
+# Runs only when something that goes into the image or the test changes:
+# the image is built from the whole repo (docker/arneb/Dockerfile copies
+# it), but only these paths change what it holds or how it is tested.
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "docker/arneb/**"
+      - ".dockerignore"
+      - "charts/**"
+      - "scripts/**"
+      - ".github/workflows/kubernetes.yml"
+      - "!**/*.md"
   pull_request:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "docker/arneb/**"
+      - ".dockerignore"
+      - "charts/**"
+      - "scripts/**"
+      - ".github/workflows/kubernetes.yml"
+      - "!**/*.md"
   workflow_dispatch:
 
 concurrency:

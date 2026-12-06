@@ -50,3 +50,10 @@ include = [{ path = "arneb/py.typed", format = ["sdist", "wheel"] }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+# The oldest supported Python (requires-python): pyupgrade-style rules
+# rewrite only to syntax it has. CI pins the ruff version, since the
+# default rule set changes between releases (.github/workflows/ci.yml).
+target-version = "py311"
+line-length = 100

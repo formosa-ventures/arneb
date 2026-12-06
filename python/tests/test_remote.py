@@ -77,7 +77,11 @@ def _write_data(work):
                 "city": ["Taipei", "Tainan", "Hualien"],
                 "population": pa.array([2500000, 1850000, None], pa.int64()),
                 "founded": pa.array(
-                    [datetime.date(1884, 1, 1), datetime.date(1624, 1, 1), datetime.date(1946, 1, 1)],
+                    [
+                        datetime.date(1884, 1, 1),
+                        datetime.date(1624, 1, 1),
+                        datetime.date(1946, 1, 1),
+                    ],
                     pa.date32(),
                 ),
             }
@@ -86,7 +90,7 @@ def _write_data(work):
     )
     # 3000 rows: more than one result page with a wide column, and enough
     # for a long array.
-    start = datetime.datetime(2026, 12, 1, 10, 11, 12, 345000, tzinfo=datetime.timezone.utc)
+    start = datetime.datetime(2026, 12, 1, 10, 11, 12, 345000, tzinfo=datetime.UTC)
     numbers = work / "numbers.parquet"
     pq.write_table(
         pa.table(
@@ -109,7 +113,11 @@ def _serve(work, extra_config=""):
     binary = _binary()
     cities, numbers = _write_data(work)
     hashed = subprocess.run(
-        [binary, "hash-password"], input=PASSWORD, capture_output=True, text=True, check=True
+        [binary, "hash-password"],
+        input=PASSWORD,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.strip()
     port = _free_port_pair()
     rpc_port = _free_port_pair()
@@ -139,7 +147,7 @@ password_hash = "{hashed}"
 rpc_port = {rpc_port}
 {extra_config}"""
     )
-    log = open(work / "server.log", "w")
+    log = open(work / "server.log", "w")  # noqa: SIM115 - closed in the finally below
     process = subprocess.Popen(
         [binary, "serve", "--config", str(config), "--no-trino"],
         stdout=log,
@@ -336,7 +344,7 @@ def test_timestamp_with_time_zone(remote, server):
     sql = "SELECT x, at FROM numbers WHERE x IN (0, 61) ORDER BY x"
     result = remote.sql(sql)
     assert result.types[1].endswith("with time zone")
-    utc = datetime.timezone.utc
+    utc = datetime.UTC
     assert result.fetchall() == [
         (0, datetime.datetime(2026, 12, 1, 10, 11, 12, 345000, tzinfo=utc)),
         (61, datetime.datetime(2026, 12, 1, 11, 12, 12, 345000, tzinfo=utc)),
@@ -390,7 +398,11 @@ def test_a_redirect_keeps_the_token_on_its_origin(target_host):
                     "id": "s1",
                     "state": "finished",
                     "columns": [{"name": "a", "type": "integer"}],
-                    "first_page": {"rows": [[1]], "next_cursor": None, "truncated_cells": 0},
+                    "first_page": {
+                        "rows": [[1]],
+                        "next_cursor": None,
+                        "truncated_cells": 0,
+                    },
                 }
             ).encode()
             self.send_response(200)

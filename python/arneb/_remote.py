@@ -15,7 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from . import exceptions
 from ._arneb import Result, __version__, bind_parameters, result_from_trino_json
@@ -29,7 +30,7 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
     (``Authorization``, ``X-Arneb-User``) only to the origin (scheme, host
     and port) they were meant for."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and _origin(new.full_url) != _origin(req.full_url):
             for name in ("Authorization", "X-arneb-user"):
@@ -37,7 +38,7 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def _origin(url: str) -> Tuple[str, str]:
+def _origin(url: str) -> tuple[str, str]:
     parts = urllib.parse.urlsplit(url)
     return parts.scheme.lower(), parts.netloc.lower()
 
@@ -60,12 +61,12 @@ class RemoteConnection(BaseConnection):
     def __init__(
         self,
         url: str,
-        token: Optional[str] = None,
+        token: str | None = None,
         *,
-        user: Optional[str] = None,
-        catalog: Optional[str] = None,
-        schema: Optional[str] = None,
-        max_rows: Optional[int] = 10000,
+        user: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        max_rows: int | None = 10000,
         wait_ms: int = 1000,
         timeout: float = 60.0,
     ) -> None:
@@ -92,7 +93,7 @@ class RemoteConnection(BaseConnection):
 
     # -- HTTP ---------------------------------------------------------------
 
-    def _request(self, method: str, path: str, body: Optional[dict] = None) -> Dict[str, Any]:
+    def _request(self, method: str, path: str, body: dict | None = None) -> dict[str, Any]:
         if self._closed:
             raise exceptions.InterfaceError("the connection is closed")
         headers = {
@@ -133,13 +134,13 @@ class RemoteConnection(BaseConnection):
 
     # -- statements -----------------------------------------------------------
 
-    def sql(self, query: str, params: Optional[Sequence[Any]] = None) -> Result:
+    def sql(self, query: str, params: Sequence[Any] | None = None) -> Result:
         """Runs one statement on the server and returns its whole result.
         ``params`` is bound into the SQL as typed literals before it is
         sent. Ctrl-C cancels the statement on the server."""
         if params is not None:
             query = bind_parameters(query, params)
-        body: Dict[str, Any] = {"sql": query}
+        body: dict[str, Any] = {"sql": query}
         if self.catalog is not None:
             body["catalog"] = self.catalog
         if self.schema is not None:
@@ -151,8 +152,8 @@ class RemoteConnection(BaseConnection):
         # request has answered. Ctrl-C during that request itself (it waits
         # up to `wait_ms` for the statement to finish) cannot cancel it: the
         # server has not said which statement it is yet.
-        statement_id: Optional[str] = None
-        rows: List[Any] = []
+        statement_id: str | None = None
+        rows: list[Any] = []
         truncated_cells = 0
         try:
             status = self._request("POST", f"/statements?wait_ms={self._wait_ms}", body)
@@ -169,7 +170,7 @@ class RemoteConnection(BaseConnection):
                     "message": f"the statement {status['state']}",
                 }
                 raise exceptions._from_remote(error)
-            page: Optional[dict] = status.get("first_page")
+            page: dict | None = status.get("first_page")
             while True:
                 more, cursor, cut = _page(page)
                 rows.extend(more)
@@ -184,7 +185,7 @@ class RemoteConnection(BaseConnection):
             # the rows the server keeps for it otherwise.
             if statement_id:
                 self._release(statement_id)
-        columns: List[Tuple[str, str]] = [
+        columns: list[tuple[str, str]] = [
             (c["name"], c["type"]) for c in (status.get("columns") or [])
         ]
         truncated = bool(status.get("truncated"))
@@ -234,7 +235,7 @@ def _quote(segment: str) -> str:
     return urllib.parse.quote(segment, safe="")
 
 
-def _page(page: Optional[dict]) -> Tuple[List[Any], Optional[int], int]:
+def _page(page: dict | None) -> tuple[list[Any], int | None, int]:
     """A page's rows, its next cursor and its count of cut cells."""
     if not page:
         return [], None, 0

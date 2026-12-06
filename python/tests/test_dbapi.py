@@ -65,6 +65,21 @@ def test_cursor_execute_fetch_and_description():
     assert list(cur) == [(datetime.date(2026, 1, 1),)]
 
 
+def test_a_failed_execute_forgets_the_previous_result():
+    cur = arneb.connect().cursor()
+    cur.execute("SELECT 1 AS a")
+    with pytest.raises(arneb.ProgrammingError):
+        cur.execute("SELEC 2")
+    assert cur.description is None
+    assert cur.rowcount == -1
+    with pytest.raises(arneb.ProgrammingError, match="no statement"):
+        cur.fetchall()
+    with pytest.raises(arneb.ProgrammingError):
+        cur.fetchone()
+    cur.execute("SELECT 3 AS b")
+    assert cur.fetchall() == [(3,)]
+
+
 def test_dml_sets_rowcount_and_no_description():
     conn = arneb.connect()
     cur = conn.cursor()

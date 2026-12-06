@@ -70,6 +70,11 @@ class Cursor:
         """Runs ``operation``, binding ``parameters`` to its ``?``
         placeholders. Returns the cursor."""
         self._check()
+        # Forget the previous result first: when this statement fails,
+        # fetching must raise, not return the earlier rows (PEP 249).
+        self._result = None
+        self._description = None
+        self._rowcount = -1
         result = self.connection.sql(operation, parameters)
         self._result = result
         columns = result.columns

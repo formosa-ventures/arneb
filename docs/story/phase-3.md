@@ -3,8 +3,8 @@
 **Goal:** turn a fast engine into something a team can run, return to the
 project's purpose — federated queries — and then take the engine out of the
 server.
-**Status:** in progress. M1–M3 and the path to production are done; M4 is
-partly done; v0.3.x is shipping.
+**Status:** in progress. M1–M4 and the path to production are done;
+v0.3.x is shipping.
 
 Phase 3 was planned on 2026-10-16 around two scenarios that had to actually
 run, not just compile:
@@ -69,7 +69,8 @@ PostgreSQL now takes more of each query: single-table aggregates (`COUNT`,
 such as `id + 1`, and joins between tables of one catalog (`INNER`, and
 `LEFT` on key equalities only), behind the per-catalog switch
 `join_pushdown_enabled`. A read-only [MySQL](/connectors/mysql) connector
-(v0.3.2) runs on the same framework, with aggregate and TopN pushdown.
+(v0.3.2) runs on the same framework, with aggregate, TopN and same-catalog
+join pushdown.
 
 ## Path to production — v0.1.6 to v0.2.x
 

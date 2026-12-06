@@ -11,8 +11,9 @@ WHERE n.n_regionkey = 3
 GROUP BY n.n_name;
 ```
 
-Projections, limits, and the filters, aggregates and `ORDER BY … LIMIT` that
-MySQL evaluates exactly as Arneb does are pushed into MySQL, and large tables
+Projections, limits, and the filters, aggregates, `ORDER BY … LIMIT` and joins
+between tables of the catalog that MySQL evaluates exactly as Arneb does are
+pushed into MySQL, and large tables
 are read in parallel as primary-key
 ranges, across workers in distributed mode. Types follow Trino's MySQL
 connector, so a query returns the same values on both engines.
@@ -39,6 +40,7 @@ default_schema = "sales"    # a MySQL database
 # domain_compaction_threshold = 1000
 # aggregation_pushdown_enabled = true
 # topn_pushdown_enabled = true
+# join_pushdown_enabled = true
 ```
 
 | Field | Default | Description |
@@ -54,9 +56,9 @@ default_schema = "sales"    # a MySQL database
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
 | `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in MySQL. See [Aggregate pushdown](#aggregate-pushdown). |
 | `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in MySQL. See [TopN pushdown](#topn-pushdown). |
+| `join_pushdown_enabled` | `true` | Run eligible joins between this catalog's tables in MySQL. See [Join pushdown](#join-pushdown). |
 
-`join_pushdown_enabled` and `unconstrained_numeric_scale` are PostgreSQL
-options. Setting one on a `mysql`
+`unconstrained_numeric_scale` is a PostgreSQL option. Setting it on a `mysql`
 catalog is an error.
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog
@@ -165,7 +167,7 @@ event, which also counts each scan's dynamic filters).
 ## Aggregate pushdown
 
 With `aggregation_pushdown_enabled = true` (the default), an aggregate
-directly over one MySQL table runs in MySQL when MySQL computes exactly what
+directly over one MySQL table, or over a [pushed join](#join-pushdown), runs in MySQL when MySQL computes exactly what
 Arneb would: the same values in the same types. Otherwise the whole aggregate
 runs in Arneb. Set it to `false` to always aggregate in Arneb.
 
@@ -226,6 +228,64 @@ last descending. Where the requested order differs (Arneb's default
 
 `RUST_LOG=arneb::rdbms=debug` logs each statement as a `remote TopN` event.
 
+## Join pushdown
+
+With `join_pushdown_enabled = true` (the default), a join whose inputs are
+both tables of the same MySQL catalog runs in MySQL as one statement. A chain
+of such joins, such as `region ⋈ nation ⋈ supplier`, becomes one statement
+too. Set it to `false` to run the catalog's joins in Arneb. Arneb pushes:
+
+- `INNER` joins with at least one `a.col = b.col` condition and no other
+  equality between the two tables that cannot be such a condition (one on a
+  `double` column, or on an expression such as a cast). With one, the whole
+  join runs in Arneb, as for
+  [PostgreSQL](/connectors/postgresql#join-pushdown). Other conditions
+  in the `ON` clause are applied to the joined rows, in MySQL when they are
+  pushed exactly (see [Pushdown](#pushdown)) and in Arneb otherwise.
+- `LEFT` joins whose `ON` clause has only such equalities and whose right
+  table has no filter of its own.
+
+Both columns of an equality must have the same Arneb type, and MySQL's `=` on
+them must agree with Arneb's equality:
+
+| Key column | Pushed |
+|---|---|
+| `tinyint` … `bigint`, signed or unsigned | yes (MySQL compares integers by value) |
+| `decimal(p,s)` | yes |
+| `date`, `datetime` | yes |
+| `varchar` / `text` with an exact collation (`*_bin` or `binary`, `NO PAD`, such as `utf8mb4_0900_bin`), no longer in bytes than the server's `max_sort_length` (1024 by default) | yes |
+| longer `varchar` / `text` | no: the same length limit as [`GROUP BY`](#aggregate-pushdown), to be safe |
+| `varchar` / `text` with any other collation | no: MySQL would match `'a'` with `'A'`, `'à'` or `'a '` |
+| `char(n)` | no: MySQL strips trailing blanks |
+| `timestamp` | no: compared through the session time zone; left out to be safe |
+| `float`, `double`, `bit`, `enum`, `set`, `json`, binary types | no |
+
+Joins across catalogs (with Hive tables, or with another MySQL or PostgreSQL
+catalog) run in Arneb, with dynamic filters pushed into each side's scan.
+
+Arneb runs the join as a derived table, so both sides can have columns with
+the same name; MySQL merges the derived table into the outer query:
+
+```sql
+SELECT `c1`, `c5` FROM (
+  SELECT `t0`.`n_nationkey` AS `c0`, `t0`.`n_name` AS `c1`, …, `t1`.`r_name` AS `c5`, …
+  FROM `tpch`.`nation` AS `t0`
+  INNER JOIN `tpch`.`region` AS `t1` ON `t0`.`n_regionkey` = `t1`.`r_regionkey`
+) AS `j` WHERE …
+```
+
+Filters, projections, dynamic filters from joins above it, and
+[aggregate pushdown](#aggregate-pushdown) apply to the joined result. TopN is
+not pushed over a join. The joined result is split into key ranges like the
+largest split table that a `LEFT JOIN` does not fill with NULLs.
+
+`EXPLAIN` shows a pushed join on its scan (`remote join: tpch.nation t0 INNER
+JOIN tpch.region t1 ON …`), and `RUST_LOG=arneb::rdbms=debug` logs each
+statement in a `remote query` event with `pushed_join=true`.
+
+Arneb's own dynamic filters no longer run between the two sides of a pushed
+join. If a join is slower pushed, set `join_pushdown_enabled = false`.
+
 ## Parallel reads
 
 On the coordinator, while planning, Arneb reads the row estimate
@@ -250,7 +310,7 @@ estimate and can be far off right after a bulk load.
 - **Cancellation drains**: when a query stops reading a MySQL result early (a
   `LIMIT` satisfied by a downstream operator, or a cancelled query), the
   connection reads and discards the rest of the result before it is reused.
-- Joins between two MySQL tables run in Arneb.
+- `RIGHT` and `FULL` joins, and TopN over a pushed join, run in Arneb.
 - Metadata is read on each query that references a table, with no cache.
 
 ## Local environment

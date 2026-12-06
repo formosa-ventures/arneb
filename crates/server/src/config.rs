@@ -1845,8 +1845,8 @@ pub struct CatalogConfig {
     /// true; postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
-    /// Run eligible joins between the catalog's tables in PostgreSQL
-    /// (default true; postgresql only).
+    /// Run eligible joins between the catalog's tables in the remote
+    /// database (default true; postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_pushdown_enabled: Option<bool>,
     /// Scale for unconstrained `numeric` columns (default 10; postgresql
@@ -1973,22 +1973,11 @@ impl CatalogConfig {
         let url = self.connection_url.as_ref().ok_or_else(|| {
             anyhow::anyhow!("mysql catalog '{}' requires connection_url", self.name)
         })?;
-        for (set, field) in [
-            (
-                self.join_pushdown_enabled.is_some(),
-                "join_pushdown_enabled",
-            ),
-            (
-                self.unconstrained_numeric_scale.is_some(),
-                "unconstrained_numeric_scale",
-            ),
-        ] {
-            anyhow::ensure!(
-                !set,
-                "catalog '{}': {field} is not supported for mysql catalogs",
-                self.name
-            );
-        }
+        anyhow::ensure!(
+            self.unconstrained_numeric_scale.is_none(),
+            "catalog '{}': unconstrained_numeric_scale is not supported for mysql catalogs",
+            self.name
+        );
         let mut c = arneb_mysql::MysqlConfig::new(url.0.clone());
         c.user = self.user.clone();
         c.password = self.password.as_ref().map(|p| p.0.clone());
@@ -1997,6 +1986,9 @@ impl CatalogConfig {
         }
         if let Some(enabled) = self.topn_pushdown_enabled {
             c.topn_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.join_pushdown_enabled {
+            c.join_pushdown_enabled = enabled;
         }
         let positive = |v: u64, field: &str| -> Result<()> {
             anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
@@ -3982,13 +3974,16 @@ domain_compaction_threshold = 250
         assert_eq!(c.max_connections, arneb_mysql::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(c.split_min_rows, arneb_mysql::DEFAULT_SPLIT_MIN_ROWS);
         assert_eq!(c.display_target(), "db.internal:3306/sales");
-        assert!(c.aggregation_pushdown_enabled && c.topn_pushdown_enabled);
+        assert!(
+            c.aggregation_pushdown_enabled && c.topn_pushdown_enabled && c.join_pushdown_enabled
+        );
         for (field, check) in [
             (
                 "aggregation_pushdown_enabled",
                 (|c| c.aggregation_pushdown_enabled) as fn(&arneb_mysql::MysqlConfig) -> bool,
             ),
             ("topn_pushdown_enabled", |c| c.topn_pushdown_enabled),
+            ("join_pushdown_enabled", |c| c.join_pushdown_enabled),
         ] {
             let catalog: CatalogConfig = toml::from_str(&format!(
                 "name = \"m\"\ntype = \"mysql\"\nconnection_url = \"mysql://h/db\"\n{field} = false\n"
@@ -4010,7 +4005,6 @@ domain_compaction_threshold = 250
 
         // PostgreSQL-only settings and zero sizes are refused.
         for (field, value) in [
-            ("join_pushdown_enabled", "true"),
             ("unconstrained_numeric_scale", "4"),
             ("max_connections", "0"),
         ] {

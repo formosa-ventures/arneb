@@ -43,6 +43,17 @@ pub(crate) fn exact_order(remote: &RemoteColumn, input: &ColumnInfo) -> bool {
     }
 }
 
+/// Whether this column may be a key of a join pushed into MySQL: MySQL's
+/// `=` on it must agree with Arneb's equality on the decoded value. That
+/// holds for the columns MySQL also orders exactly ([`exact_order`]) except
+/// `timestamp`, which is left out to be conservative (its comparison goes
+/// through the session time zone). The planner only pairs keys of equal
+/// Arneb type, and MySQL compares integers by value across widths and
+/// signedness, so an integer pair of one Arneb type compares alike.
+pub(crate) fn join_key_column(remote: &RemoteColumn, input: &ColumnInfo) -> bool {
+    base_type(&remote.remote_type) != "timestamp" && exact_order(remote, input)
+}
+
 /// The pre-aggregate / pre-limit predicates as MySQL SQL, only when every
 /// one translates exactly (no local re-check runs above a pushed aggregate
 /// or TopN).
@@ -639,5 +650,59 @@ mod tests {
         assert!(sql[2].contains("/* Some(2) */"));
         assert!(plan(&[sort(2, true)], false).is_none());
         assert!(plan(&[], false).is_none());
+    }
+
+    #[test]
+    fn join_keys_are_exact_equality_columns_only() {
+        let decimal = DataType::Decimal128 {
+            precision: 20,
+            scale: 0,
+        };
+        let naive = DataType::Timestamp {
+            unit: arneb_common::types::TimeUnit::Microsecond,
+            timezone: None,
+        };
+        let utc = DataType::Timestamp {
+            unit: arneb_common::types::TimeUnit::Microsecond,
+            timezone: Some("UTC".into()),
+        };
+        let cases = [
+            ("tinyint", DataType::Int8, true),
+            ("tinyint unsigned", DataType::Int16, true),
+            ("smallint", DataType::Int16, true),
+            ("mediumint unsigned", DataType::Int32, true),
+            ("int", DataType::Int32, true),
+            ("int unsigned", DataType::Int64, true),
+            ("bigint", DataType::Int64, true),
+            ("bigint unsigned", decimal.clone(), true),
+            // A signed bigint never decodes to a decimal.
+            ("bigint", decimal.clone(), false),
+            ("decimal", decimal.clone(), true),
+            ("date", DataType::Date32, true),
+            ("datetime", naive, true),
+            ("varchar bin", DataType::Utf8, true),
+            ("text bin", DataType::Utf8, true),
+            // Case- and accent-insensitive or PAD SPACE collations.
+            ("varchar", DataType::Utf8, false),
+            ("text", DataType::Utf8, false),
+            ("char bin", DataType::Char(4), false),
+            ("timestamp", utc, false),
+            ("float", DataType::Float32, false),
+            ("double", DataType::Float64, false),
+            ("enum", DataType::Utf8, false),
+            ("set", DataType::Utf8, false),
+            ("json", DataType::Utf8, false),
+            ("bit", DataType::Boolean, false),
+            ("varbinary", DataType::Binary, false),
+            ("!geometry", DataType::Utf8, false),
+        ];
+        for (remote_type, data_type, expected) in cases {
+            let (remote, schema) = table(&[("k", remote_type, data_type)]);
+            assert_eq!(
+                join_key_column(&remote.columns[0], &schema[0]),
+                expected,
+                "{remote_type}"
+            );
+        }
     }
 }

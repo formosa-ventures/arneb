@@ -1812,7 +1812,7 @@ pub struct CatalogConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
     /// Run eligible joins between the catalog's tables in the remote
-    /// database (default true; postgresql only).
+    /// database (default true; postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_pushdown_enabled: Option<bool>,
     /// Scale for unconstrained `numeric` columns (default 10; postgresql
@@ -1952,6 +1952,9 @@ impl CatalogConfig {
         }
         if let Some(enabled) = self.topn_pushdown_enabled {
             c.topn_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.join_pushdown_enabled {
+            c.join_pushdown_enabled = enabled;
         }
         let positive = |v: u64, field: &str| -> Result<()> {
             anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
@@ -3904,13 +3907,16 @@ domain_compaction_threshold = 250
         assert_eq!(c.max_connections, arneb_mysql::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(c.split_min_rows, arneb_mysql::DEFAULT_SPLIT_MIN_ROWS);
         assert_eq!(c.display_target(), "db.internal:3306/sales");
-        assert!(c.aggregation_pushdown_enabled && c.topn_pushdown_enabled);
+        assert!(
+            c.aggregation_pushdown_enabled && c.topn_pushdown_enabled && c.join_pushdown_enabled
+        );
         for (field, check) in [
             (
                 "aggregation_pushdown_enabled",
                 (|c| c.aggregation_pushdown_enabled) as fn(&arneb_mysql::MysqlConfig) -> bool,
             ),
             ("topn_pushdown_enabled", |c| c.topn_pushdown_enabled),
+            ("join_pushdown_enabled", |c| c.join_pushdown_enabled),
         ] {
             let catalog: CatalogConfig = toml::from_str(&format!(
                 "name = \"m\"\ntype = \"mysql\"\nconnection_url = \"mysql://h/db\"\n{field} = false\n"

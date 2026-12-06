@@ -1223,6 +1223,7 @@ async fn build_mysql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildE
         domain_compaction_threshold = c.domain_compaction_threshold,
         aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
         topn_pushdown_enabled = c.topn_pushdown_enabled,
+        join_pushdown_enabled = c.join_pushdown_enabled,
         "connected to mysql"
     );
     let connector = Arc::new(catalog.connector_factory());

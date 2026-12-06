@@ -13,9 +13,10 @@ use arneb_connectors::ConnectorFactory;
 use arneb_execution::{
     column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext, TopNPushdown,
 };
+use arneb_planner::remote_join::PushedJoin;
 use arneb_rdbms::{
-    build_aggregate_select, build_select, translate_filters, RemoteTable, SplitPlan,
-    TranslateOptions,
+    build_aggregate_select, build_join_aggregate_select, build_join_select, build_select,
+    translate_filters, RemoteJoin, RemoteTable, SplitPlan, TranslateOptions,
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -55,8 +56,21 @@ impl ConnectorFactory for MysqlConnectorFactory {
         properties: &HashMap<String, String>,
     ) -> Result<Arc<dyn DataSource>, ConnectorError> {
         let err = |e: String| ConnectorError::ReadError(format!("mysql table '{table}': {e}"));
-        let remote = RemoteTable::from_properties(properties).map_err(err)?;
-        let split = SplitPlan::from_properties(properties).map_err(err)?;
+        let join = match PushedJoin::from_properties(properties) {
+            Some(pushed) => Some(Arc::new(
+                pushed
+                    .and_then(|p| RemoteJoin::from_pushed(&p))
+                    .map_err(err)?,
+            )),
+            None => None,
+        };
+        let (remote, split) = match &join {
+            Some(join) => (join.table(), join.split().clone()),
+            None => (
+                RemoteTable::from_properties(properties).map_err(err)?,
+                SplitPlan::from_properties(properties).map_err(err)?,
+            ),
+        };
         if schema.len() != remote.columns.len() {
             return Err(err(format!(
                 "plan schema has {} columns, remote table has {}",
@@ -73,6 +87,7 @@ impl ConnectorFactory for MysqlConnectorFactory {
                 .get(arneb_planner::topn::TOPN_KEY)
                 .filter(|key| !key.is_empty())
                 .cloned(),
+            join,
         }))
     }
 }
@@ -85,6 +100,9 @@ pub struct MysqlDataSource {
     remote: RemoteTable,
     split: SplitPlan,
     primary_key: Option<String>,
+    /// Set when the scan is a join the planner pushed: `remote` is then the
+    /// join's derived table ([`RemoteJoin::table`]).
+    join: Option<Arc<RemoteJoin>>,
 }
 
 /// One partition's statement and output columns with their decoders.
@@ -134,14 +152,25 @@ impl MysqlDataSource {
                 compaction_threshold: self.state.config.domain_compaction_threshold,
             },
         );
-        let sql = build_select(
-            &self.remote,
-            Some(indices),
-            &translation,
-            self.split.range(partition).as_ref(),
-            ctx.limit,
-            &MysqlDialect,
-        )?;
+        let range = self.split.range(partition);
+        let sql = match &self.join {
+            Some(join) => build_join_select(
+                join,
+                Some(indices),
+                &translation,
+                range.as_ref(),
+                ctx.limit,
+                &MysqlDialect,
+            )?,
+            None => build_select(
+                &self.remote,
+                Some(indices),
+                &translation,
+                range.as_ref(),
+                ctx.limit,
+                &MysqlDialect,
+            )?,
+        };
         Ok(PartitionPlan {
             sql,
             columns,
@@ -155,6 +184,14 @@ impl MysqlDataSource {
 impl DataSource for MysqlDataSource {
     fn schema(&self) -> Vec<ColumnInfo> {
         self.schema.clone()
+    }
+
+    fn scan_name(&self) -> &'static str {
+        if self.join.is_some() {
+            "RemoteJoinScanExec"
+        } else {
+            "ScanExec"
+        }
     }
 
     fn partition_count(&self) -> usize {
@@ -181,14 +218,24 @@ impl DataSource for MysqlDataSource {
                     .partial
                     .then(|| self.split.range(partition))
                     .flatten();
-                build_aggregate_select(
-                    &self.remote,
-                    &plan.select,
-                    &plan.group_by,
-                    &plan.filters,
-                    range.as_ref(),
-                    &MysqlDialect,
-                )
+                match &self.join {
+                    Some(join) => build_join_aggregate_select(
+                        join,
+                        &plan.select,
+                        &plan.group_by,
+                        &plan.filters,
+                        range.as_ref(),
+                        &MysqlDialect,
+                    ),
+                    None => build_aggregate_select(
+                        &self.remote,
+                        &plan.select,
+                        &plan.group_by,
+                        &plan.filters,
+                        range.as_ref(),
+                        &MysqlDialect,
+                    ),
+                }
             })
             .collect();
         Some(Arc::new(StatementSource {
@@ -207,7 +254,9 @@ impl DataSource for MysqlDataSource {
     }
 
     fn pushdown_topn(&self, request: &TopNPushdown<'_>) -> Option<Arc<dyn DataSource>> {
-        if !self.state.config.topn_pushdown_enabled {
+        // TopN over a pushed join is not pushed (yet): its plan reads the
+        // base table's primary key and builds a base-table SELECT.
+        if !self.state.config.topn_pushdown_enabled || self.join.is_some() {
             return None;
         }
         let select = |filters: &arneb_rdbms::Translation, partition: Option<usize>| {
@@ -246,7 +295,7 @@ impl DataSource for MysqlDataSource {
         ctx: &ScanContext,
         partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let table = format!("{}.{}", self.remote.schema, self.remote.name);
+        let table = self.table_name();
         let context = format!("mysql catalog '{}', table '{table}'", self.state.name);
         let fail = |e: String| ExecutionError::InvalidOperation(format!("{context}: {e}"));
         if partition >= self.partition_count() {
@@ -261,6 +310,7 @@ impl DataSource for MysqlDataSource {
             catalog = %self.state.name,
             table = %table,
             partition,
+            pushed_join = self.join.is_some(),
             dynamic_pushed = plan.translation.dynamic_pushed,
             dynamic_compacted = plan.translation.dynamic_compacted,
             dynamic_skipped = plan.translation.dynamic_skipped,
@@ -272,8 +322,12 @@ impl DataSource for MysqlDataSource {
 }
 
 impl MysqlDataSource {
+    /// `schema.table`, or the joined tables (`nation⋈region`), for logs.
     fn table_name(&self) -> String {
-        format!("{}.{}", self.remote.schema, self.remote.name)
+        match &self.join {
+            Some(join) => join.label().to_string(),
+            None => format!("{}.{}", self.remote.schema, self.remote.name),
+        }
     }
 }
 

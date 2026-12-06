@@ -241,6 +241,8 @@ pub struct MysqlTable {
     /// The single integer primary-key column, if any.
     primary_key: Option<String>,
     topn_pushdown_enabled: bool,
+    /// The join-pushdown group (the catalog name) when join pushdown is on.
+    join_group: Option<String>,
 }
 
 impl TableProvider for MysqlTable {
@@ -283,6 +285,20 @@ impl TableProvider for MysqlTable {
                 arneb_planner::topn::TOPN_KEY.into(),
                 self.primary_key.clone().unwrap_or_default(),
             );
+        }
+        if let Some(group) = &self.join_group {
+            use arneb_planner::remote_join::{JOIN_GROUP_PROPERTY, JOIN_KEY_COLUMNS_PROPERTY};
+            let keys = self
+                .remote
+                .columns
+                .iter()
+                .zip(&self.columns)
+                .enumerate()
+                .filter(|(_, (remote, input))| crate::pushdown::join_key_column(remote, input))
+                .map(|(index, _)| index.to_string())
+                .collect::<Vec<_>>();
+            props.insert(JOIN_GROUP_PROPERTY.into(), group.clone());
+            props.insert(JOIN_KEY_COLUMNS_PROPERTY.into(), keys.join(","));
         }
         props
     }
@@ -467,6 +483,10 @@ async fn load_table(
         row_count: table_rows,
         primary_key,
         topn_pushdown_enabled: state.config.topn_pushdown_enabled,
+        join_group: state
+            .config
+            .join_pushdown_enabled
+            .then(|| state.name.clone()),
     })))
 }
 

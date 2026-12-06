@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, SchemaRef};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyList, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
 
 use crate::to_python::Converter;
 use crate::{arrow_capsule, types};
@@ -120,7 +120,8 @@ impl QueryResult {
     }
 
     /// Whether the server dropped rows beyond its `max_rows` or byte
-    /// limits (a remote result); always `False` embedded.
+    /// limits, or cut values longer than its `max_cell_bytes` (a remote
+    /// result); always `False` embedded.
     #[getter]
     fn truncated(&self) -> bool {
         self.truncated
@@ -186,10 +187,33 @@ impl QueryResult {
             .call_method1("from_stream", (slf,))
     }
 
-    /// The whole result as a pandas DataFrame (through pyarrow).
+    /// The whole result as a pandas DataFrame (through pyarrow). Integer
+    /// columns become pandas' nullable integer dtypes (`Int64`, ...), so a
+    /// column with NULLs stays exact instead of turning into `float64`.
     fn df<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        import_optional(slf.py(), "pandas", "df()", "pandas")?;
-        Self::to_arrow(slf)?.call_method0("to_pandas")
+        let py = slf.py();
+        let pandas = import_optional(py, "pandas", "df()", "pandas")?;
+        let table = Self::to_arrow(slf)?;
+        let pyarrow = py.import("pyarrow")?;
+        let mapping = PyDict::new(py);
+        for (arrow, dtype) in [
+            ("int8", "Int8Dtype"),
+            ("int16", "Int16Dtype"),
+            ("int32", "Int32Dtype"),
+            ("int64", "Int64Dtype"),
+            ("uint8", "UInt8Dtype"),
+            ("uint16", "UInt16Dtype"),
+            ("uint32", "UInt32Dtype"),
+            ("uint64", "UInt64Dtype"),
+        ] {
+            mapping.set_item(
+                pyarrow.getattr(arrow)?.call0()?,
+                pandas.getattr(dtype)?.call0()?,
+            )?;
+        }
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("types_mapper", mapping.getattr("get")?)?;
+        table.call_method("to_pandas", (), Some(&kwargs))
     }
 
     /// The whole result as a polars DataFrame, zero-copy.

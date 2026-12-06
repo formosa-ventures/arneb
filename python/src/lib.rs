@@ -9,7 +9,7 @@
 //! client.
 
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use pyo3::prelude::*;
@@ -25,17 +25,30 @@ mod types;
 
 /// One runtime for every connection in the process: a statement runs as a
 /// task on it while the calling thread waits with the GIL released.
+///
+/// It is rebuilt when the process id changes: a child made by `fork()`
+/// (`multiprocessing`'s fork start method, a pre-forking server) inherits
+/// the parent's runtime without its worker threads or a working I/O driver,
+/// so it gets one of its own. The inherited one is leaked, not dropped:
+/// dropping it would wait on threads that do not exist in the child.
 fn runtime() -> PyResult<&'static tokio::runtime::Runtime> {
-    static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .thread_name("arneb-python")
-                .enable_all()
-                .build()
-        })
-        .as_ref()
-        .map_err(|e| errors::interface_error(format!("cannot start the engine's runtime: {e}")))
+    type Slot = Option<(u32, &'static tokio::runtime::Runtime)>;
+    static RUNTIME: Mutex<Slot> = Mutex::new(None);
+    let pid = std::process::id();
+    let mut slot = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((owner, runtime)) = *slot {
+        if owner == pid {
+            return Ok(runtime);
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("arneb-python")
+        .enable_all()
+        .build()
+        .map_err(|e| errors::interface_error(format!("cannot start the engine's runtime: {e}")))?;
+    let runtime: &'static tokio::runtime::Runtime = Box::leak(Box::new(runtime));
+    *slot = Some((pid, runtime));
+    Ok(runtime)
 }
 
 /// How often a waiting statement looks for a pending Ctrl-C.

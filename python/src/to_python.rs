@@ -8,11 +8,12 @@ use std::collections::HashMap;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
-    DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type, Int16Type,
-    Int32Type, Int64Type, Int8Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
-    Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+    ArrowNativeType, DataType, Date32Type, Date64Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
+    Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
@@ -278,8 +279,10 @@ impl<'py> Converter<'py> {
             }
             DataType::Dictionary(..) => {
                 let dict = array.as_any_dictionary();
-                let key = dict.normalized_keys()[row];
-                self.cell(dict.values().as_ref(), key)?
+                match dictionary_key(dict.keys(), row) {
+                    Some(key) => self.cell(dict.values().as_ref(), key)?,
+                    None => format_cell(array, row)?.into_pyobject(py)?.into_any(),
+                }
             }
             // Intervals, unions, ...: the value as text.
             _ => format_cell(array, row)?.into_pyobject(py)?.into_any(),
@@ -293,6 +296,27 @@ impl<'py> Converter<'py> {
             .collect::<PyResult<Vec<_>>>()?;
         Ok(PyList::new(self.py, items)?.into_any())
     }
+}
+
+/// The values index of row `row` of a dictionary's `keys`, read in place
+/// (`normalized_keys()` would copy every key of the array for each cell).
+fn dictionary_key(keys: &dyn Array, row: usize) -> Option<usize> {
+    macro_rules! key {
+        ($t:ty) => {
+            keys.as_primitive::<$t>().value(row).as_usize()
+        };
+    }
+    Some(match keys.data_type() {
+        DataType::Int8 => key!(Int8Type),
+        DataType::Int16 => key!(Int16Type),
+        DataType::Int32 => key!(Int32Type),
+        DataType::Int64 => key!(Int64Type),
+        DataType::UInt8 => key!(UInt8Type),
+        DataType::UInt16 => key!(UInt16Type),
+        DataType::UInt32 => key!(UInt32Type),
+        DataType::UInt64 => key!(UInt64Type),
+        _ => return None,
+    })
 }
 
 /// `+08:00`, `-0530`, `+08` as minutes east of UTC.

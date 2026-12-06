@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import sys
 import threading
 import time
+import warnings
 
 import pytest
 
@@ -162,6 +164,38 @@ def test_register_pandas(conn):
     assert out["name"].tolist() == ["x", "y", "z"]
     assert out["day"].tolist() == df["day"].tolist()
     assert conn.sql("SELECT sum(price) FROM items").fetchone() == (4.0,)
+
+
+def test_df_keeps_integers_with_nulls_exact(conn):
+    pd = pytest.importorskip("pandas")
+    big = 2**53 + 1  # not a float64
+    conn.register(
+        "ints",
+        pa.table(
+            {
+                "big": pa.array([big, None], pa.int64()),
+                "small": pa.array([1, None], pa.int8()),
+                "full": pa.array([1, 2], pa.int32()),
+                "f": [0.5, None],
+            }
+        ),
+    )
+    out = conn.sql("SELECT * FROM ints").df()
+    assert out["big"].dtype == pd.Int64Dtype()
+    assert out["small"].dtype == pd.Int8Dtype()
+    assert out["full"].dtype == pd.Int32Dtype()
+    assert out["f"].dtype == "float64"
+    assert out["big"][0] == big
+    assert out["big"].isna().tolist() == [False, True]
+
+
+def test_dictionary_columns_fetch_their_values(conn):
+    keys = pa.array([2, 0, None, 1, 2] * 1000, pa.int32())
+    values = pa.array(["a", "b", "c"])
+    conn.register("d", pa.table({"s": pa.DictionaryArray.from_arrays(keys, values)}))
+    rows = conn.sql("SELECT s FROM d").fetchall()
+    assert rows[:5] == [("c",), ("a",), (None,), ("b",), ("c",)]
+    assert len(rows) == 5000
 
 
 def test_register_polars(conn):
@@ -339,7 +373,18 @@ def test_the_gil_is_released_while_a_query_runs(conn):
 
 
 def test_interrupt_stops_a_running_statement(conn):
-    sql = slow(conn, 6000)
+    # A query that takes at least 1 s uninterrupted on this machine and
+    # build, so the interrupt surely lands while it runs.
+    n = 1000
+    while True:
+        sql = slow(conn, n)
+        start = time.perf_counter()
+        conn.sql(sql)
+        full = time.perf_counter() - start
+        if full >= 1.0 or n >= 64000:
+            break
+        n *= 2
+    assert full >= 1.0, f"the query was too fast to tell ({full:.3f}s)"
     errors = []
 
     def run():
@@ -349,14 +394,17 @@ def test_interrupt_stops_a_running_statement(conn):
             errors.append(e)
 
     thread = threading.Thread(target=run)
+    start = time.perf_counter()
     thread.start()
-    time.sleep(0.05)
+    time.sleep(0.1)
     conn.interrupt()
     thread.join(timeout=10)
+    stopped = time.perf_counter() - start
     assert not thread.is_alive()
-    if errors:  # the query may have finished first on a fast machine
-        assert isinstance(errors[0], arneb.OperationalError)
-        assert errors[0].sqlstate == "57014"
+    assert len(errors) == 1, "the statement was not interrupted"
+    assert isinstance(errors[0], arneb.OperationalError)
+    assert errors[0].sqlstate == "57014"
+    assert stopped < full, (stopped, full)
     assert conn.sql("SELECT 1").fetchone() == (1,)
 
 
@@ -417,3 +465,50 @@ def test_time_zones_and_other_arrow_types(conn):
     assert row[6] == 7
     with pytest.raises(arneb.NotSupportedError):
         conn.register("too_big", pa.table({"u": pa.array([2**64 - 1], pa.uint64())}))
+
+
+def _query_in_child(queue):
+    try:
+        fresh = arneb.connect()
+        queue.put(("ok", fresh.sql("SELECT 40 + 2 AS n").fetchone()))
+    except BaseException as e:  # report anything, a panic included
+        queue.put(("error", repr(e)))
+
+
+def _query_inherited_in_child(conn, queue):
+    try:
+        queue.put(("ok", conn.sql("SELECT sum(x) FROM forked").fetchone()))
+    except BaseException as e:
+        queue.put(("error", repr(e)))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no fork on Windows")
+@pytest.mark.parametrize("inherited", [False, True], ids=["new-connection", "inherited"])
+def test_queries_run_in_a_forked_child(conn, inherited):
+    import multiprocessing
+
+    # The parent's runtime is started before the fork.
+    conn.register("forked", pa.table({"x": [1, 2, 3]}))
+    assert conn.sql("SELECT sum(x) FROM forked").fetchone() == (6,)
+    context = multiprocessing.get_context("fork")
+    queue = context.Queue()
+    with warnings.catch_warnings():
+        # Python 3.12+ warns that forking a process with threads may
+        # deadlock; the engine's runtime threads are what this tests.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        if inherited:
+            child = context.Process(target=_query_inherited_in_child, args=(conn, queue))
+        else:
+            child = context.Process(target=_query_in_child, args=(queue,))
+        child.start()
+    try:
+        status, value = queue.get(timeout=60)
+    finally:
+        child.join(timeout=10)
+        if child.is_alive():
+            child.kill()
+    assert status == "ok", value
+    assert value == ((6,) if inherited else (42,))
+    assert child.exitcode == 0
+    # The parent's runtime still works.
+    assert conn.sql("SELECT 1").fetchone() == (1,)

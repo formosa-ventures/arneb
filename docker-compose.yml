@@ -13,6 +13,8 @@
 #   docker compose run iceberg-seed         # seed Iceberg tables (iceberg.ice.*)
 #   docker compose up -d postgres           # PostgreSQL for the postgresql connector
 #   docker compose run --rm pg-tpch-seed    # TPC-H dimensions into postgresql.tpch_mixed
+#   docker compose up -d mysql              # MySQL for the mysql connector
+#   docker compose run --rm mysql-tpch-seed # TPC-H dimensions into mysql.tpch_mixed
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -252,6 +254,51 @@ services:
       timeout: 5s
       retries: 12
 
+  # TPC-H dimension tables in MySQL (mysql.tpch_mixed) for the mixed layout
+  # with MySQL in place of PostgreSQL. Run the Hive seed at the same TPCH_SF /
+  # TPCH_DECIMAL. See docker/mysql-tpch-seed/seed.sh.
+  mysql-tpch-seed:
+    image: trinodb/trino:484
+    volumes:
+      - ./docker/mysql-tpch-seed:/seed
+      - ./docker/tpch-seed:/tables:ro
+    entrypoint: ["/bin/bash", "/seed/seed.sh"]
+    environment:
+      TPCH_SF: ${TPCH_SF:-sf1}
+      TPCH_DECIMAL: ${TPCH_DECIMAL:-0}
+      TRINO_SERVER: trino:8080
+    depends_on:
+      trino:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    profiles:
+      - mysql-tpch-seed
+
+  # MySQL for Arneb's `mysql` catalog (crates/mysql) and the bundled Trino's
+  # `mysql` catalog over the same server. The fixture in docker/mysql/init
+  # loads once, when the `mysql-data` volume is empty. The general query log
+  # (/var/lib/mysql/general.log) records every statement, so pushdown is
+  # visible from the remote side.
+  mysql:
+    image: mysql:8.4.13
+    command: ["--general-log=1", "--general-log-file=/var/lib/mysql/general.log"]
+    environment:
+      MYSQL_ROOT_PASSWORD: arneb
+      MYSQL_USER: arneb
+      MYSQL_PASSWORD: arneb
+      MYSQL_DATABASE: arneb
+    ports:
+      - "${MYSQL_HOST_PORT:-3307}:3306"
+    volumes:
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uarneb", "-parneb"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login
   # and the realm users' passwords are public, and the realm allows plain http.
@@ -274,3 +321,4 @@ volumes:
   s3-data:
   hms-db:
   pg-data:
+  mysql-data:

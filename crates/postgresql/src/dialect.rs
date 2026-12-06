@@ -42,6 +42,26 @@ pub(crate) fn column_ordering(remote: &RemoteColumn, input: &ColumnInfo) -> Opti
     }
 }
 
+/// Whether the column may be a pushed join key: PostgreSQL's `=` on it
+/// matches Arneb's equality on the decoded value. Floating point (`NaN`
+/// equals itself in PostgreSQL), `char(n)` (trailing spaces ignored),
+/// `uuid` (compared as uuids, not text) and unsupported types are refused.
+/// Text uses the column's collation, as pushed `=` filters already do.
+pub(crate) fn join_key_column(remote: &RemoteColumn, input: &ColumnInfo) -> bool {
+    PostgresDialect.pushable_column(remote)
+        && matches!(
+            (remote.remote_type.as_str(), &input.data_type),
+            ("int2", DataType::Int16)
+                | ("int4", DataType::Int32)
+                | ("int8", DataType::Int64)
+                | ("numeric", DataType::Decimal128 { .. })
+                | ("text" | "varchar", DataType::Utf8)
+                | ("date", DataType::Date32)
+                | ("bool", DataType::Boolean)
+                | ("timestamp" | "timestamptz", DataType::Timestamp { .. })
+        )
+}
+
 impl Dialect for PostgresDialect {
     fn quote_identifier(&self, ident: &str) -> String {
         format!("\"{}\"", ident.replace('"', "\"\""))
@@ -247,6 +267,39 @@ mod tests {
         assert_eq!(render(ScalarValue::Int64(-7)).unwrap(), "-7");
         assert!(render(ScalarValue::Float64(1.5)).is_none());
         assert!(render(ScalarValue::Binary(vec![1])).is_none());
+    }
+
+    #[test]
+    fn join_keys_need_matching_equality() {
+        let check = |remote: &str, data_type: DataType| {
+            join_key_column(
+                &RemoteColumn {
+                    name: "k".into(),
+                    remote_type: remote.into(),
+                },
+                &ColumnInfo {
+                    name: "k".into(),
+                    data_type,
+                    nullable: true,
+                },
+            )
+        };
+        assert!(check("int4", DataType::Int32));
+        assert!(check("int8", DataType::Int64));
+        assert!(check("varchar", DataType::Utf8));
+        assert!(check("date", DataType::Date32));
+        assert!(check(
+            "numeric",
+            DataType::Decimal128 {
+                precision: 15,
+                scale: 2
+            }
+        ));
+        assert!(!check("float8", DataType::Float64));
+        assert!(!check("bpchar", DataType::Utf8));
+        assert!(!check("uuid", DataType::Utf8));
+        assert!(!check("bytea", DataType::Binary));
+        assert!(!check("!jsonb", DataType::Utf8));
     }
 
     #[test]

@@ -379,6 +379,7 @@ dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-engine",
  "arneb-execution",
  "arneb-planner",
  "arneb-rdbms",
@@ -392,6 +393,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

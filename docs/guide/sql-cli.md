@@ -52,8 +52,9 @@ environment variables. Queries can also read files without opening them first:
 A statement ends with `;`. In a script, the last one may leave it out. A
 statement or meta command that fails stops the run, and `arneb sql` exits
 with status 1. A command line that cannot run (such as `--format parquet`
-with no `-o`) exits with 2. In the REPL, an error is printed and the
-REPL carries on.
+with no `-o`) exits with 2. When whatever reads the output stops early,
+as `head` does, the run stops quietly with status 0. In the REPL, an error
+is printed and the REPL carries on.
 
 In the REPL a statement can span lines: input is read until a `;`. History
 is kept in `~/.arneb_history`. Ctrl-C cancels a running statement, or

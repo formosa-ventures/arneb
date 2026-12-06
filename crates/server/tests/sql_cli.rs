@@ -253,6 +253,45 @@ fn a_huge_result_starts_printing_at_once() {
     );
 }
 
+/// A reader that stops early (`arneb sql ... | head`) ends the run
+/// quietly, with status 0 and nothing on stderr, as other tools do.
+#[test]
+fn a_closed_stdout_ends_the_run_quietly() {
+    use std::io::{BufRead, Read};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("k.csv");
+    let mut text = String::from("k\n");
+    for i in 0..200_000 {
+        text.push_str(&format!("{i}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+    for format in ["csv", "table", "json"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
+            .args(["sql", path(&file), "--format", format])
+            .args(["-c", "SELECT * FROM k", "-c", "SELECT 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut first = String::new();
+        stdout.read_line(&mut first).unwrap();
+        assert!(!first.is_empty(), "{format}");
+        drop(stdout);
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "{format}: {stderr}");
+        assert_eq!(stderr, "", "{format}");
+    }
+}
+
 /// #434: a file given on the command line is read-only, and says so.
 #[test]
 fn writing_a_file_table_names_it_read_only() {

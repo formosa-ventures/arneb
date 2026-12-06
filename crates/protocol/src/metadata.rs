@@ -182,25 +182,10 @@ fn handle_version() -> MetaResult {
 // pg_catalog.pg_type
 // ---------------------------------------------------------------------------
 
+/// The types of [`pg_oid::PG_TYPES`], the list the queryable `pg_type`
+/// reports too.
 fn handle_pg_type() -> MetaResult {
-    let types: Vec<(&str, i64, i64, &str)> = vec![
-        ("bool", 16, 1, "b"),
-        ("int2", 21, 2, "b"),
-        ("int4", 23, 4, "b"),
-        ("int8", 20, 8, "b"),
-        ("float4", 700, 4, "b"),
-        ("float8", 701, 8, "b"),
-        ("numeric", 1700, -1, "b"),
-        ("varchar", 1043, -1, "b"),
-        ("text", 25, -1, "b"),
-        ("bytea", 17, -1, "b"),
-        ("date", 1082, 4, "b"),
-        ("timestamp", 1114, 8, "b"),
-        ("name", 19, 64, "b"),
-        ("oid", 26, 4, "b"),
-        ("int2vector", 22, -1, "b"),
-    ];
-
+    let types = pg_oid::PG_TYPES;
     let schema = Arc::new(Schema::new(vec![
         Field::new("oid", ArrowDataType::Int64, false),
         Field::new("typname", ArrowDataType::Utf8, false),
@@ -216,19 +201,11 @@ fn handle_pg_type() -> MetaResult {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int64Array::from(
-                types.iter().map(|t| t.1).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                types.iter().map(|t| t.0).collect::<Vec<_>>(),
-            )),
+            Arc::new(Int64Array::from_iter_values(types.iter().map(|t| t.oid))),
+            Arc::new(StringArray::from_iter_values(types.iter().map(|t| t.name))),
             Arc::new(Int64Array::from(vec![pg_catalog_oid; n])),
-            Arc::new(Int64Array::from(
-                types.iter().map(|t| t.2).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                types.iter().map(|t| t.3).collect::<Vec<_>>(),
-            )),
+            Arc::new(Int64Array::from_iter_values(types.iter().map(|t| t.len))),
+            Arc::new(StringArray::from(vec!["b"; n])),
             Arc::new(Int64Array::from(vec![0i64; n])),
             Arc::new(BooleanArray::from(vec![false; n])),
         ],
@@ -623,4 +600,30 @@ fn handle_show(lower: &str) -> MetaResult {
     )
     .map_err(|e| e.to_string())?;
     make_result(schema, batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+
+    #[test]
+    fn fixed_pg_type_lists_the_pg_types_table() {
+        let Ok(MetadataResponse::Query(_, batches)) = handle_pg_type() else {
+            panic!("pg_type is a query result");
+        };
+        let batch = &batches[0];
+        let oids = batch.column(0).as_primitive::<Int64Type>().values();
+        let names = batch.column(1).as_string::<i32>();
+        let lens = batch.column(3).as_primitive::<Int64Type>().values();
+        let actual: Vec<(i64, &str, i64)> = (0..batch.num_rows())
+            .map(|r| (oids[r], names.value(r), lens[r]))
+            .collect();
+        let expected: Vec<(i64, &str, i64)> = pg_oid::PG_TYPES
+            .iter()
+            .map(|t| (t.oid, t.name, t.len))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }

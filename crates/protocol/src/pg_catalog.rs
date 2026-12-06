@@ -531,44 +531,31 @@ async fn build(
     let mut attribute = table("pg_attribute");
     for rel in &relations {
         let oid = pg_oid::relation_oid(&database, &rel.schema, &rel.name);
-        class.push(vec![
-            i(oid),
-            s(&rel.name),
-            i(pg_oid::namespace_oid(&database, &rel.schema)),
-            i(0),
-            i(owner),
-            i(2),
-            i(0),
-            s("r"),
-            s("p"),
-            i(rel.columns.len() as i64),
-            i(0),
-            b(false),
-            b(false),
-            b(false),
-            b(false),
-            b(false),
-            b(false),
-            NULL,
+        class.push_with(&[
+            ("oid", i(oid)),
+            ("relname", s(&rel.name)),
+            (
+                "relnamespace",
+                i(pg_oid::namespace_oid(&database, &rel.schema)),
+            ),
+            ("relowner", i(owner)),
+            ("relam", i(2)),
+            ("relkind", s("r")),
+            ("relpersistence", s("p")),
+            ("relnatts", i(rel.columns.len() as i64)),
+            ("reloptions", NULL),
         ]);
         for (n, col) in rel.columns.iter().enumerate() {
             let (type_oid, typmod) = column_type(&col.data_type);
-            attribute.push(vec![
-                i(oid),
-                s(&col.name),
-                i(type_oid),
-                i(n as i64 + 1),
-                i(type_len(type_oid)),
-                i(typmod),
-                i(0),
-                b(!col.nullable),
-                b(false),
-                b(false),
-                s(""),
-                s(""),
-                b(true),
-                i(0),
-                i(0),
+            attribute.push_with(&[
+                ("attrelid", i(oid)),
+                ("attname", s(&col.name)),
+                ("atttypid", i(type_oid)),
+                ("attnum", i(n as i64 + 1)),
+                ("attlen", i(type_len(type_oid))),
+                ("atttypmod", i(typmod)),
+                ("attnotnull", b(!col.nullable)),
+                ("attislocal", b(true)),
             ]);
         }
     }

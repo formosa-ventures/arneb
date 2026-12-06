@@ -93,6 +93,36 @@ impl TableBuilder {
         self.rows.push(row);
     }
 
+    /// Appends one row given by column name; every column not named takes
+    /// its kind's default: `0`, `false`, `''`, or NULL for an array. A new
+    /// column then cannot shift the cells of a row the way it shifts a
+    /// positional [`Self::push`].
+    ///
+    /// # Panics
+    ///
+    /// When a name is not a column of this table.
+    pub fn push_with(&mut self, cells: &[(&str, Cell)]) {
+        let mut row: Vec<Cell> = self
+            .columns
+            .iter()
+            .map(|(_, kind)| match kind {
+                Kind::Str => Cell::Str(Some(String::new())),
+                Kind::Int => Cell::Int(Some(0)),
+                Kind::Bool => Cell::Bool(Some(false)),
+                Kind::StrList | Kind::IntList => NULL,
+            })
+            .collect();
+        for (name, cell) in cells {
+            let i = self
+                .columns
+                .iter()
+                .position(|(column, _)| column == name)
+                .unwrap_or_else(|| panic!("no column {name} in this table"));
+            row[i] = cell.clone();
+        }
+        self.rows.push(row);
+    }
+
     /// The columns' names and types.
     pub fn column_infos(&self) -> Vec<ColumnInfo> {
         self.columns
@@ -178,5 +208,36 @@ mod tests {
         let batch = t.batch();
         assert_eq!(batch.num_rows(), 1);
         assert!(batch.columns().iter().all(|c| c.is_null(0)));
+    }
+
+    #[test]
+    fn push_with_fills_unnamed_columns_with_defaults() {
+        let mut t = TableBuilder::new(&["a", "b#", "c?", "d[]", "e#", "f"]);
+        t.push_with(&[("e", Cell::Int(Some(7))), ("f", s("x"))]);
+        t.push_with(&[("f", NULL)]);
+        let mut by_position = TableBuilder::new(&["a", "b#", "c?", "d[]", "e#", "f"]);
+        by_position.push(vec![
+            s(""),
+            Cell::Int(Some(0)),
+            Cell::Bool(Some(false)),
+            NULL,
+            Cell::Int(Some(7)),
+            s("x"),
+        ]);
+        by_position.push(vec![
+            s(""),
+            Cell::Int(Some(0)),
+            Cell::Bool(Some(false)),
+            NULL,
+            Cell::Int(Some(0)),
+            NULL,
+        ]);
+        assert_eq!(t.batch(), by_position.batch());
+    }
+
+    #[test]
+    #[should_panic(expected = "no column g")]
+    fn push_with_rejects_an_unknown_column() {
+        TableBuilder::new(&["a"]).push_with(&[("g", NULL)]);
     }
 }

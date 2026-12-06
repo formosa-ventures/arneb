@@ -212,11 +212,14 @@ fn memory_limit_takes_a_size() {
     assert_eq!(out.status.code(), Some(2));
 }
 
-/// #423: rows are written as they are produced, so the first lines of a
-/// result far too large to hold arrive long before it could finish.
+/// #423: rows are written as they are produced. The result here is 10^12
+/// rows, far more than could ever be collected, so any first row proves it
+/// was streamed; a build that collected first would never print one, and
+/// fails at the timeout instead of hanging.
 #[test]
 fn a_huge_result_starts_printing_at_once() {
     use std::io::BufRead;
+    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("k.csv");
     let mut text = String::from("k\n");
@@ -231,26 +234,69 @@ fn a_huge_result_starts_printing_at_once() {
             "--format",
             "csv",
             "-c",
-            // 10^8 rows; the join's build side is only 10^4 of them.
-            "SELECT a.k, b.k AS k2 FROM k a CROSS JOIN k b",
+            // 10^12 rows; each join's build side is 10^4 of them.
+            "SELECT a.k, b.k AS k2, c.k AS k3 FROM k a CROSS JOIN k b CROSS JOIN k c",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    assert_eq!(lines.next().unwrap().unwrap(), "k,k2");
-    assert_eq!(lines.next().unwrap().unwrap().split(',').count(), 2);
-    // Rows arrived while the statement is still running: collected first,
-    // nothing would be printed until all 10^8 rows existed.
-    let running = child.try_wait().unwrap().is_none();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let first: Vec<String> = std::io::BufReader::new(stdout)
+            .lines()
+            .take(2)
+            .map(|line| line.unwrap_or_default())
+            .collect();
+        let _ = tx.send(first);
+    });
+    let first = rx.recv_timeout(Duration::from_secs(120));
     let _ = child.kill();
     let _ = child.wait();
-    assert!(
-        running,
-        "the statement finished before its first rows arrived"
-    );
+    let first = first.expect("no rows within 120 s: the result was not streamed");
+    assert_eq!(first[0], "k,k2,k3");
+    assert_eq!(first[1].split(',').count(), 3, "{first:?}");
+}
+
+/// A reader that stops early (`arneb sql ... | head`) ends the run
+/// quietly, with status 0 and nothing on stderr, as other tools do.
+#[test]
+fn a_closed_stdout_ends_the_run_quietly() {
+    use std::io::{BufRead, Read};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("k.csv");
+    let mut text = String::from("k\n");
+    for i in 0..200_000 {
+        text.push_str(&format!("{i}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+    for format in ["csv", "table", "json"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
+            .args(["sql", path(&file), "--format", format])
+            .args(["-c", "SELECT * FROM k", "-c", "SELECT 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut first = String::new();
+        stdout.read_line(&mut first).unwrap();
+        assert!(!first.is_empty(), "{format}");
+        drop(stdout);
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "{format}: {stderr}");
+        assert_eq!(stderr, "", "{format}");
+    }
 }
 
 /// #434: a file given on the command line is read-only, and says so.

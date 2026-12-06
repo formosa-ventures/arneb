@@ -1,0 +1,311 @@
+//! MySQL type → Arneb type mapping, following Trino's MySQL connector.
+//!
+//! The mapped [`RemoteColumn::remote_type`](arneb_rdbms::RemoteColumn) is a
+//! small tag the row decoder and the dialect read: the column's
+//! `information_schema.COLUMNS.DATA_TYPE`, then `unsigned` for an unsigned
+//! integer, then `bin` for a text column whose collation compares bytes
+//! exactly (a `*_bin` or `binary` collation with `NO PAD`): only those may
+//! have string comparisons pushed down. A type that cannot be read is
+//! recorded as `!<description>`: the column still appears (as VARCHAR) so
+//! other columns stay queryable, and reading it fails naming the type.
+
+use arneb_common::types::{DataType, TimeUnit};
+
+/// Marker prefix for an unsupported remote type.
+pub(crate) const UNSUPPORTED_PREFIX: char = '!';
+
+/// The largest decimal precision Arneb carries (Decimal128).
+const MAX_PRECISION: u64 = 38;
+
+/// One `information_schema.COLUMNS` row, as the type mapping reads it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnMeta<'a> {
+    /// `DATA_TYPE`, e.g. `int`, `varchar`, `decimal`.
+    pub data_type: &'a str,
+    /// `COLUMN_TYPE`, e.g. `int unsigned`, `tinyint(1)`, `bit(1)`.
+    pub column_type: &'a str,
+    /// `NUMERIC_PRECISION` (`decimal`) or the bit count (`bit`).
+    pub precision: Option<u64>,
+    /// `NUMERIC_SCALE`.
+    pub scale: Option<u64>,
+    /// `CHARACTER_MAXIMUM_LENGTH` in characters.
+    pub char_length: Option<u64>,
+    /// `COLLATION_NAME`.
+    pub collation: Option<&'a str>,
+    /// `information_schema.COLLATIONS.PAD_ATTRIBUTE` of the collation.
+    pub pad_attribute: Option<&'a str>,
+}
+
+/// Map a column to (Arneb type, remote type tag).
+pub(crate) fn map_type(meta: &ColumnMeta<'_>) -> (DataType, String) {
+    let data_type = meta.data_type.to_ascii_lowercase();
+    let column_type = meta.column_type.to_ascii_lowercase();
+    let unsigned = column_type.contains("unsigned");
+    let tag = |extra: Option<&str>| match extra {
+        Some(extra) => format!("{data_type} {extra}"),
+        None => data_type.clone(),
+    };
+    let int = |signed: DataType, wide: DataType| {
+        if unsigned {
+            (wide, tag(Some("unsigned")))
+        } else {
+            (signed, tag(None))
+        }
+    };
+    match data_type.as_str() {
+        // Trino maps TINYINT(1) / BOOLEAN to TINYINT as well.
+        "tinyint" => int(DataType::Int8, DataType::Int16),
+        "smallint" => int(DataType::Int16, DataType::Int32),
+        "mediumint" => int(DataType::Int32, DataType::Int32),
+        "int" | "integer" => int(DataType::Int32, DataType::Int64),
+        "bigint" => int(
+            DataType::Int64,
+            DataType::Decimal128 {
+                precision: 20,
+                scale: 0,
+            },
+        ),
+        "bit" if meta.precision == Some(1) => (DataType::Boolean, tag(None)),
+        "float" => (DataType::Float32, tag(None)),
+        "double" | "real" => (DataType::Float64, tag(None)),
+        "decimal" | "numeric" => {
+            let (Some(p), Some(s)) = (meta.precision, meta.scale) else {
+                return unsupported(&column_type);
+            };
+            if p > MAX_PRECISION || s > p {
+                return unsupported(&column_type);
+            }
+            (
+                DataType::Decimal128 {
+                    precision: p as u8,
+                    scale: s as i8,
+                },
+                "decimal".to_string(),
+            )
+        }
+        "char" => {
+            let Some(n) = meta.char_length.and_then(|n| u32::try_from(n).ok()) else {
+                return unsupported(&column_type);
+            };
+            (DataType::Char(n), text_tag(&data_type, meta))
+        }
+        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => {
+            (DataType::Utf8, text_tag(&data_type, meta))
+        }
+        "enum" | "set" | "json" => (DataType::Utf8, tag(None)),
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            (DataType::Binary, tag(None))
+        }
+        "date" => (DataType::Date32, tag(None)),
+        "datetime" => (
+            DataType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                timezone: None,
+            },
+            tag(None),
+        ),
+        // Read in the session time zone, which the connector sets to UTC.
+        "timestamp" => (
+            DataType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                timezone: Some("UTC".to_string()),
+            },
+            tag(None),
+        ),
+        _ => unsupported(&column_type),
+    }
+}
+
+/// `<type> bin` when the collation compares exactly like Arneb (bytes, no
+/// trailing-space padding), else `<type>`.
+fn text_tag(data_type: &str, meta: &ColumnMeta<'_>) -> String {
+    let exact = meta
+        .collation
+        .is_some_and(|c| c == "binary" || c.ends_with("_bin"))
+        && meta
+            .pad_attribute
+            .is_some_and(|p| p.eq_ignore_ascii_case("NO PAD"));
+    if exact {
+        format!("{data_type} bin")
+    } else {
+        data_type.to_string()
+    }
+}
+
+fn unsupported(description: &str) -> (DataType, String) {
+    (DataType::Utf8, format!("{UNSUPPORTED_PREFIX}{description}"))
+}
+
+/// The unsupported type's description, if `remote_type` is one.
+pub(crate) fn unsupported_type(remote_type: &str) -> Option<&str> {
+    remote_type.strip_prefix(UNSUPPORTED_PREFIX)
+}
+
+/// The `DATA_TYPE` part of a remote type tag.
+pub(crate) fn base_type(remote_type: &str) -> &str {
+    remote_type.split(' ').next().unwrap_or_default()
+}
+
+/// Whether a remote type tag marks an unsigned integer.
+pub(crate) fn is_unsigned(remote_type: &str) -> bool {
+    remote_type.split(' ').any(|t| t == "unsigned")
+}
+
+/// Whether a remote type tag marks a text column with an exact collation.
+pub(crate) fn has_exact_collation(remote_type: &str) -> bool {
+    remote_type.split(' ').skip(1).any(|t| t == "bin")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta<'a>(data_type: &'a str, column_type: &'a str) -> ColumnMeta<'a> {
+        ColumnMeta {
+            data_type,
+            column_type,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn integers_follow_trino() {
+        let cases = [
+            ("tinyint", "tinyint(1)", DataType::Int8, "tinyint"),
+            (
+                "tinyint",
+                "tinyint unsigned",
+                DataType::Int16,
+                "tinyint unsigned",
+            ),
+            ("smallint", "smallint", DataType::Int16, "smallint"),
+            (
+                "smallint",
+                "smallint unsigned",
+                DataType::Int32,
+                "smallint unsigned",
+            ),
+            (
+                "mediumint",
+                "mediumint unsigned",
+                DataType::Int32,
+                "mediumint unsigned",
+            ),
+            ("int", "int", DataType::Int32, "int"),
+            ("int", "int unsigned", DataType::Int64, "int unsigned"),
+            ("bigint", "bigint", DataType::Int64, "bigint"),
+            (
+                "bigint",
+                "bigint unsigned",
+                DataType::Decimal128 {
+                    precision: 20,
+                    scale: 0,
+                },
+                "bigint unsigned",
+            ),
+        ];
+        for (dt, ct, want, tag) in cases {
+            assert_eq!(map_type(&meta(dt, ct)), (want, tag.to_string()), "{ct}");
+        }
+        assert!(is_unsigned("bigint unsigned"));
+        assert!(!is_unsigned("bigint"));
+        assert_eq!(base_type("bigint unsigned"), "bigint");
+    }
+
+    #[test]
+    fn decimals_and_floats() {
+        let d = ColumnMeta {
+            precision: Some(15),
+            scale: Some(2),
+            ..meta("decimal", "decimal(15,2)")
+        };
+        assert_eq!(
+            map_type(&d),
+            (
+                DataType::Decimal128 {
+                    precision: 15,
+                    scale: 2
+                },
+                "decimal".into()
+            )
+        );
+        let wide = ColumnMeta {
+            precision: Some(65),
+            scale: Some(2),
+            ..meta("decimal", "decimal(65,2)")
+        };
+        assert_eq!(map_type(&wide).1, "!decimal(65,2)");
+        assert_eq!(map_type(&meta("float", "float")).0, DataType::Float32);
+        assert_eq!(map_type(&meta("double", "double")).0, DataType::Float64);
+    }
+
+    #[test]
+    fn text_collations() {
+        let text = |collation, pad| ColumnMeta {
+            char_length: Some(25),
+            collation: Some(collation),
+            pad_attribute: Some(pad),
+            ..meta("varchar", "varchar(25)")
+        };
+        assert_eq!(
+            map_type(&text("utf8mb4_0900_ai_ci", "NO PAD")),
+            (DataType::Utf8, "varchar".into())
+        );
+        assert_eq!(map_type(&text("utf8mb4_bin", "PAD SPACE")).1, "varchar");
+        assert_eq!(
+            map_type(&text("utf8mb4_0900_bin", "NO PAD")).1,
+            "varchar bin"
+        );
+        assert!(has_exact_collation("varchar bin"));
+        assert!(!has_exact_collation("varchar"));
+        let c = ColumnMeta {
+            char_length: Some(10),
+            collation: Some("utf8mb4_0900_bin"),
+            pad_attribute: Some("NO PAD"),
+            ..meta("char", "char(10)")
+        };
+        assert_eq!(map_type(&c), (DataType::Char(10), "char bin".into()));
+    }
+
+    #[test]
+    fn other_types() {
+        let bit1 = ColumnMeta {
+            precision: Some(1),
+            ..meta("bit", "bit(1)")
+        };
+        assert_eq!(map_type(&bit1).0, DataType::Boolean);
+        let bit8 = ColumnMeta {
+            precision: Some(8),
+            ..meta("bit", "bit(8)")
+        };
+        assert_eq!(map_type(&bit8).1, "!bit(8)");
+        assert_eq!(map_type(&meta("blob", "blob")).0, DataType::Binary);
+        assert_eq!(
+            map_type(&meta("json", "json")),
+            (DataType::Utf8, "json".into())
+        );
+        assert_eq!(
+            map_type(&meta("enum", "enum('a','b')")),
+            (DataType::Utf8, "enum".into())
+        );
+        assert_eq!(
+            map_type(&meta("timestamp", "timestamp(6)")).0,
+            DataType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                timezone: Some("UTC".into())
+            }
+        );
+        assert_eq!(
+            map_type(&meta("datetime", "datetime")).0,
+            DataType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                timezone: None
+            }
+        );
+        let (t, tag) = map_type(&meta("time", "time(3)"));
+        assert_eq!(t, DataType::Utf8);
+        assert_eq!(unsupported_type(&tag), Some("time(3)"));
+        assert_eq!(unsupported_type("int"), None);
+        assert_eq!(map_type(&meta("geometry", "geometry")).1, "!geometry");
+    }
+}

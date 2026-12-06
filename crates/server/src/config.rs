@@ -1776,7 +1776,7 @@ pub struct CatalogConfig {
     /// Catalog name (used in SQL: `SELECT * FROM <name>.schema.table`).
     pub name: String,
     /// Catalog type: `"hive"` (Iceberg tables in the metastore are read
-    /// through it) or `"postgresql"`.
+    /// through it), `"postgresql"` or `"mysql"`.
     #[serde(rename = "type")]
     pub catalog_type: String,
     /// Hive Metastore URI (e.g., "thrift://hms.internal:9083").
@@ -1789,9 +1789,9 @@ pub struct CatalogConfig {
     /// Per-catalog storage configuration (overrides global [storage]).
     pub storage: Option<StorageConfig>,
 
-    // ---- postgresql only ----
-    /// `postgresql://host:port/database`. Redacted in `Debug`: it may carry
-    /// a password.
+    // ---- postgresql and mysql ----
+    /// `postgresql://host:port/database` or `mysql://host:port[/database]`.
+    /// Redacted in `Debug`: it may carry a password (a `mysql` URL may not).
     pub connection_url: Option<RedactedString>,
     /// Remote user; overrides one in `connection_url`.
     pub user: Option<String>,
@@ -1803,17 +1803,20 @@ pub struct CatalogConfig {
     pub split_min_rows: Option<u64>,
     /// Maximum splits per table (default 16).
     pub max_splits: Option<usize>,
-    /// Execute eligible aggregates in PostgreSQL (default true).
+    /// Execute eligible aggregates in PostgreSQL (default true;
+    /// postgresql only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
-    /// Execute eligible ordered limits in PostgreSQL (default true).
+    /// Execute eligible ordered limits in PostgreSQL (default true;
+    /// postgresql only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
     /// Run eligible joins between the catalog's tables in PostgreSQL
-    /// (default true).
+    /// (default true; postgresql only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_pushdown_enabled: Option<bool>,
-    /// Scale for unconstrained `numeric` columns (default 10).
+    /// Scale for unconstrained `numeric` columns (default 10; postgresql
+    /// only).
     pub unconstrained_numeric_scale: Option<i8>,
     /// Seconds allowed to open one connection (default 10).
     pub connect_timeout_secs: Option<u64>,
@@ -1929,12 +1932,81 @@ impl CatalogConfig {
     }
 }
 
-/// Refuse two PostgreSQL catalogs whose names normalise to the same
+impl CatalogConfig {
+    /// The MySQL connector settings, or an error naming the missing or
+    /// unsupported field.
+    pub fn mysql_config(&self) -> Result<arneb_mysql::MysqlConfig> {
+        let url = self.connection_url.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("mysql catalog '{}' requires connection_url", self.name)
+        })?;
+        for (set, field) in [
+            (
+                self.aggregation_pushdown_enabled.is_some(),
+                "aggregation_pushdown_enabled",
+            ),
+            (
+                self.topn_pushdown_enabled.is_some(),
+                "topn_pushdown_enabled",
+            ),
+            (
+                self.join_pushdown_enabled.is_some(),
+                "join_pushdown_enabled",
+            ),
+            (
+                self.unconstrained_numeric_scale.is_some(),
+                "unconstrained_numeric_scale",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set,
+                "catalog '{}': {field} is not supported for mysql catalogs",
+                self.name
+            );
+        }
+        let mut c = arneb_mysql::MysqlConfig::new(url.0.clone());
+        c.user = self.user.clone();
+        c.password = self.password.as_ref().map(|p| p.0.clone());
+        let positive = |v: u64, field: &str| -> Result<()> {
+            anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
+            Ok(())
+        };
+        if let Some(v) = self.max_connections {
+            positive(v as u64, "max_connections")?;
+            c.max_connections = v;
+        }
+        if let Some(v) = self.split_min_rows {
+            positive(v, "split_min_rows")?;
+            c.split_min_rows = v;
+        }
+        if let Some(v) = self.max_splits {
+            positive(v as u64, "max_splits")?;
+            c.max_splits = v;
+        }
+        if let Some(v) = self.connect_timeout_secs {
+            positive(v, "connect_timeout_secs")?;
+            c.connect_timeout_secs = v;
+        }
+        if let Some(v) = self.pool_wait_timeout_secs {
+            positive(v, "pool_wait_timeout_secs")?;
+            c.pool_wait_timeout_secs = v;
+        }
+        if let Some(v) = self.domain_compaction_threshold {
+            positive(v as u64, "domain_compaction_threshold")?;
+            c.domain_compaction_threshold = v;
+        }
+        Ok(c)
+    }
+}
+
+/// Refuse two PostgreSQL or MySQL catalogs whose names normalise to the same
 /// `ARNEB_CATALOG_<NAME>_PASSWORD` (`pg-prod` and `pg_prod`): one variable
 /// would silently set both passwords.
 fn check_password_env_vars(catalogs: &[CatalogConfig]) -> Result<()> {
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-    for c in catalogs.iter().filter(|c| c.catalog_type == "postgresql") {
+    for c in catalogs
+        .iter()
+        .filter(|c| matches!(c.catalog_type.as_str(), "postgresql" | "mysql"))
+    {
         if let Some(other) = seen.insert(c.password_env_var(), &c.name) {
             anyhow::bail!(
                 "catalogs '{other}' and '{}' would share {}; rename one",
@@ -3818,6 +3890,64 @@ metastore_uri = "127.0.0.1:9083"
         );
         // Hive entries ignore the postgresql fields.
         assert!(config.catalogs[1].connection_url.is_none());
+    }
+
+    #[test]
+    fn test_app_config_with_mysql_catalog() {
+        let toml_str = r#"
+[[catalogs]]
+name = "my-prod"
+type = "mysql"
+connection_url = "mysql://db.internal:3306/sales"
+user = "arneb"
+password = "file-secret"
+max_splits = 4
+domain_compaction_threshold = 250
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        let mut my = config.catalogs[0].clone();
+        assert_eq!(my.catalog_type, "mysql");
+        assert_eq!(my.password_env_var(), "ARNEB_CATALOG_MY_PROD_PASSWORD");
+        assert!(!format!("{my:?}").contains("file-secret"));
+        let c = my.mysql_config().unwrap();
+        assert_eq!(c.password.as_deref(), Some("file-secret"));
+        assert_eq!(c.user.as_deref(), Some("arneb"));
+        assert_eq!(c.max_splits, 4);
+        assert_eq!(c.domain_compaction_threshold, 250);
+        assert_eq!(c.max_connections, arneb_mysql::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(c.split_min_rows, arneb_mysql::DEFAULT_SPLIT_MIN_ROWS);
+        assert_eq!(c.display_target(), "db.internal:3306/sales");
+
+        my.apply_env(env_from(&[(
+            "ARNEB_CATALOG_MY_PROD_PASSWORD",
+            "env-secret",
+        )]));
+        assert_eq!(
+            my.mysql_config().unwrap().password.as_deref(),
+            Some("env-secret")
+        );
+
+        // PostgreSQL-only settings and zero sizes are refused.
+        for (field, value) in [
+            ("aggregation_pushdown_enabled", "false"),
+            ("topn_pushdown_enabled", "true"),
+            ("join_pushdown_enabled", "true"),
+            ("unconstrained_numeric_scale", "4"),
+            ("max_connections", "0"),
+        ] {
+            let catalog: CatalogConfig = toml::from_str(&format!(
+                "name = \"m\"\ntype = \"mysql\"\nconnection_url = \"mysql://h/db\"\n{field} = {value}\n"
+            ))
+            .unwrap();
+            let e = catalog.mysql_config().unwrap_err().to_string();
+            assert!(e.contains(field), "{e}");
+        }
+        let no_url: CatalogConfig = toml::from_str("name = \"m\"\ntype = \"mysql\"\n").unwrap();
+        assert!(no_url
+            .mysql_config()
+            .unwrap_err()
+            .to_string()
+            .contains("requires connection_url"));
     }
 
     #[test]

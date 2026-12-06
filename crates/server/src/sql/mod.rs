@@ -171,6 +171,36 @@ struct Session {
     format: OutputFormat,
     output: Output,
     timing: bool,
+    /// Set when a write to stdout found the reader gone (`| head`): the
+    /// run then stops quietly, as other command-line tools do.
+    stdout_closed: bool,
+}
+
+/// Passes writes through to stdout, noting a broken pipe in `closed`.
+struct StdoutWriter<'a> {
+    out: std::io::StdoutLock<'static>,
+    closed: &'a mut bool,
+}
+
+impl StdoutWriter<'_> {
+    fn note<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+        if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+            *self.closed = true;
+        }
+        result
+    }
+}
+
+impl Write for StdoutWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let result = self.out.write(buf);
+        self.note(result)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let result = self.out.flush();
+        self.note(result)
+    }
 }
 
 impl Session {
@@ -201,6 +231,7 @@ impl Session {
                 None => Output::Stdout,
             },
             timing: args.timing,
+            stdout_closed: false,
         })
     }
 
@@ -234,6 +265,8 @@ impl Session {
                     flow = Flow::Quit;
                     break;
                 }
+                // Whoever read the output has stopped reading: stop too.
+                Err(_) if self.stdout_closed => return Ok(Flow::Quit),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return Err(EXIT_ERROR);
@@ -333,8 +366,10 @@ impl Session {
     ) -> Result<(), String> {
         match &mut self.output {
             Output::Stdout => {
-                let stdout = std::io::stdout();
-                let mut out = stdout.lock();
+                let mut out = StdoutWriter {
+                    out: std::io::stdout().lock(),
+                    closed: &mut self.stdout_closed,
+                };
                 write(&mut out)?;
                 out.flush().map_err(|e| e.to_string())
             }

@@ -32,6 +32,7 @@ arneb-rpc = { path = "../rpc" }
 arneb-sql-parser = { path = "../sql-parser" }
 arneb-hive = { path = "../hive" }
 arneb-postgresql = { path = "../postgresql" }
+arneb-mysql = { path = "../mysql" }
 arrow = { workspace = true, features = ["prettyprint"] }
 arrow-csv = { workspace = true }
 arrow-json = { workspace = true }

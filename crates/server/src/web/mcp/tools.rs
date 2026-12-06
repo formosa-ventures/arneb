@@ -431,8 +431,8 @@ struct CatalogNameArgs {
 /// Arguments of `create_catalog`.
 #[derive(Deserialize, schemars::JsonSchema)]
 struct CreateCatalogArgs {
-    /// The catalog definition as a JSON object: name, type (such as hive or
-    /// postgresql) and the type's settings, as `[[catalogs]]` in the config.
+    /// The catalog definition as a JSON object: name, type (hive,
+    /// postgresql or mysql) and the type's settings, as `[[catalogs]]` in the config.
     spec: serde_json::Value,
     /// Preview only: report what the change would do and change nothing
     /// (default false).

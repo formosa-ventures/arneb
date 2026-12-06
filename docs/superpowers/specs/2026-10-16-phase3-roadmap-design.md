@@ -228,6 +228,12 @@ detection). P6 last, so the chart covers M1's TLS and auth settings.
 - The mixed TPC-H layout with MySQL in place of PostgreSQL is 22/22
   cell-identical to Trino on the same layout.
 
+**Status (2026-12-06):** done in `openspec/changes/mysql-connector`. No F1
+change was needed; 22/22 at SF1 standalone, distributed, and on a
+case-insensitive-collation copy (Tier 2). Its design.md records three points
+of friction in the F1 seam (empty select list, collation carried in
+`remote_type`, pushability per column rather than per operator).
+
 ### Deeper pushdown
 
 All gated per dialect capability, falling back to Arneb-side evaluation.

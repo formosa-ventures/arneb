@@ -1480,6 +1480,11 @@ impl ExecutionPlan for NestedLoopJoinExec {
         let mut reservation = crate::memory_pool::MemoryConsumer::new("NestedLoopJoinExec")
             .with_can_spill(false)
             .register(Arc::clone(&self.memory_pool));
+        if self.join_type == ast::JoinType::Cross
+            && matches!(self.condition, arneb_planner::JoinCondition::None)
+        {
+            return self.stream_cross_join(reservation).await;
+        }
         let (schema, batches) = self.join_batches(&mut reservation).await?;
         Ok(Box::pin(ReservedStream {
             inner: stream_from_batches(schema, batches),
@@ -1492,7 +1497,69 @@ impl ExecutionPlan for NestedLoopJoinExec {
     }
 }
 
+/// Rows per output batch of a streamed cross join, when the right side
+/// is smaller than this; otherwise one left row per batch.
+const CROSS_JOIN_BATCH_ROWS: usize = 8192;
+
 impl NestedLoopJoinExec {
+    /// A cross join with no condition: collect the right side once, then
+    /// stream the left side, pairing each left batch with every right row
+    /// in output batches of about [`CROSS_JOIN_BATCH_ROWS`] rows. The
+    /// product is never held whole, so its first rows reach the consumer
+    /// at once and memory stays at the right side plus one output batch.
+    async fn stream_cross_join(
+        &self,
+        mut reservation: crate::memory_pool::MemoryReservation,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let schema = crate::datasource::column_info_to_arrow_schema(&self.schema());
+        let Some(right) = self.collect_input(&self.right, &mut reservation).await? else {
+            return Ok(Box::pin(ReservedStream {
+                inner: stream_from_batches(schema, vec![]),
+                _reservation: reservation,
+            }));
+        };
+        let mut left_stream = self.left.execute(0).await?;
+        let inner = async_stream::try_stream! {
+            let _reservation = reservation;
+            let right_rows = right.num_rows();
+            let left_per_batch = (CROSS_JOIN_BATCH_ROWS / right_rows).max(1);
+            let right_idx: Vec<u32> = (0..right_rows as u32).collect();
+            let mut output_schema = None;
+            while let Some(left) = left_stream.next().await {
+                let left = left
+                    .map_err(|e| ExecutionError::upstream("cross join left input", e))?;
+                let output_schema = output_schema
+                    .get_or_insert_with(|| cross_join_schema(&left, &right))
+                    .clone();
+                let mut start = 0;
+                while start < left.num_rows() {
+                    let end = (start + left_per_batch).min(left.num_rows());
+                    let rows = (end - start) * right_rows;
+                    let left_take = UInt32Array::from_iter_values(
+                        (start as u32..end as u32)
+                            .flat_map(|l| std::iter::repeat_n(l, right_rows)),
+                    );
+                    let right_take = UInt32Array::from_iter_values(
+                        right_idx.iter().copied().cycle().take(rows),
+                    );
+                    let mut columns = Vec::with_capacity(left.num_columns() + right.num_columns());
+                    for column in left.columns() {
+                        columns.push(compute::take(column, &left_take, None)?);
+                    }
+                    for column in right.columns() {
+                        columns.push(compute::take(column, &right_take, None)?);
+                    }
+                    yield batch_with_row_count(output_schema.clone(), columns, rows)?;
+                    start = end;
+                }
+            }
+        };
+        Ok(Box::pin(LimitOutputStream {
+            schema,
+            inner: Box::pin(inner),
+        }))
+    }
+
     /// Collects both inputs and runs the join, charging `reservation` for
     /// everything it holds. Returns the output schema and batches.
     async fn join_batches(
@@ -1850,6 +1917,18 @@ impl NestedLoopJoinExec {
 /// Builds a batch that keeps `rows` even when it has no column, which
 /// `RecordBatch::try_new` cannot: a join over a branch that carries no
 /// column (a pruned constant `SELECT`) still produces rows.
+/// The output schema of a cross join of `left` and `right` batches.
+fn cross_join_schema(left: &RecordBatch, right: &RecordBatch) -> Arc<Schema> {
+    let fields: Vec<Field> = left
+        .schema()
+        .fields()
+        .iter()
+        .chain(right.schema().fields().iter())
+        .map(|f| f.as_ref().clone())
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
 fn batch_with_row_count(
     schema: arrow::datatypes::SchemaRef,
     columns: Vec<ArrayRef>,
@@ -7690,8 +7769,31 @@ mod tests {
 
     #[tokio::test]
     async fn nested_loop_join_fails_fast_when_output_exceeds_the_pool() {
-        // 1000 x 1000 cross product: two ~4 KB inputs, ~8 MB of output.
-        // A 256 KB pool holds the inputs but not the product.
+        // 1000 x 1000 product of a join that materializes its output: two
+        // ~4 KB inputs, ~8 MB of output. A 256 KB pool holds the inputs but
+        // not the product. (An INNER join with no condition takes the
+        // materializing path; a CROSS join streams, below.)
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(256 * 1024));
+        let join = NestedLoopJoinExec {
+            left: nlj_int_scan("a", (0..1000).collect()),
+            right: nlj_int_scan("b", (0..1000).collect()),
+            join_type: ast::JoinType::Inner,
+            condition: arneb_planner::JoinCondition::None,
+            memory_pool: Arc::clone(&pool),
+        };
+        match run_nlj(join).await {
+            Err(ExecutionError::ResourceExhausted(_)) => {}
+            Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
+            Ok(rows) => panic!("expected ResourceExhausted, got {rows} rows (no accounting)"),
+        }
+    }
+
+    /// A CROSS join streams its product: only the right side is held, so a
+    /// product far larger than the pool runs, in batches of bounded size,
+    /// with every pair once.
+    #[tokio::test]
+    async fn cross_join_streams_a_product_larger_than_the_pool() {
         let pool: Arc<dyn crate::memory_pool::MemoryPool> =
             Arc::new(crate::memory_pool::GreedyMemoryPool::new(256 * 1024));
         let join = NestedLoopJoinExec {
@@ -7701,11 +7803,60 @@ mod tests {
             condition: arneb_planner::JoinCondition::None,
             memory_pool: Arc::clone(&pool),
         };
-        match run_nlj(join).await {
-            Err(ExecutionError::ResourceExhausted(_)) => {}
-            Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
-            Ok(rows) => panic!("expected ResourceExhausted, got {rows} rows (no accounting)"),
+        let stream = join.execute(0).await.unwrap();
+        let batches = collect_stream(stream).await.unwrap();
+        assert!(batches
+            .iter()
+            .all(|b| b.num_rows() <= CROSS_JOIN_BATCH_ROWS));
+        let mut pairs = std::collections::HashSet::new();
+        for batch in &batches {
+            let a = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let b = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                assert!(pairs.insert((a.value(i), b.value(i))));
+            }
         }
+        assert_eq!(pairs.len(), 1_000_000);
+        drop(batches);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "the right side is released with the stream"
+        );
+    }
+
+    /// A right side larger than one output batch gives one left row per
+    /// batch; an empty side gives no rows.
+    #[tokio::test]
+    async fn cross_join_with_a_wide_right_side_or_an_empty_side() {
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::UnboundedMemoryPool::new());
+        let cross = |left: Vec<i32>, right: Vec<i32>| NestedLoopJoinExec {
+            left: nlj_int_scan("a", left),
+            right: nlj_int_scan("b", right),
+            join_type: ast::JoinType::Cross,
+            condition: arneb_planner::JoinCondition::None,
+            memory_pool: Arc::clone(&pool),
+        };
+        let stream = cross(vec![1, 2, 3], (0..10_000).collect())
+            .execute(0)
+            .await
+            .unwrap();
+        let batches = collect_stream(stream).await.unwrap();
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
+            [10_000, 10_000, 10_000]
+        );
+        assert_eq!(run_nlj(cross(vec![], vec![1, 2])).await.unwrap(), 0);
+        assert_eq!(run_nlj(cross(vec![1, 2], vec![])).await.unwrap(), 0);
     }
 
     #[tokio::test]

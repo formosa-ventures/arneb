@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.3.1](https://github.com/formosa-ventures/arneb/compare/v0.3.0...v0.3.1) (2026-12-06)
+
+
+### Features
+
+* **agent:** summarize the columns of a truncated result ([#432](https://github.com/formosa-ventures/arneb/issues/432)) ([c7b2883](https://github.com/formosa-ventures/arneb/commit/c7b28834772187b21233fd1d13c74484844d1db1))
+* **arneb:** COPY ... TO in embedded mode and arneb sql ([#438](https://github.com/formosa-ventures/arneb/issues/438)) ([4829d45](https://github.com/formosa-ventures/arneb/commit/4829d452ed1e554048317b3207efe4289845093d))
+* **cli:** arneb sql, a local REPL on the embedded engine ([#417](https://github.com/formosa-ventures/arneb/issues/417)) ([bde6821](https://github.com/formosa-ventures/arneb/commit/bde6821722dfe7799b3ef2ee383c7218b6d32a2b))
+* **mcp:** arneb mcp over stdio, local and proxy ([#431](https://github.com/formosa-ventures/arneb/issues/431)) ([8716d78](https://github.com/formosa-ventures/arneb/commit/8716d78e5360696b8ead21a5cf4dfdd63fbf380a)), closes [#377](https://github.com/formosa-ventures/arneb/issues/377)
+* **mcp:** rows as CSV or markdown, and a profile_table tool ([#429](https://github.com/formosa-ventures/arneb/issues/429)) ([31dd5f8](https://github.com/formosa-ventures/arneb/commit/31dd5f8fb344c8cdb3016e0876b913192c9dcbb6))
+* **plugin:** Claude Code plugin with the arneb MCP server and a skill ([#433](https://github.com/formosa-ventures/arneb/issues/433)) ([41b6f51](https://github.com/formosa-ventures/arneb/commit/41b6f51726cafa6a9c77e95384a922f407a48fdd))
+* **sql:** COPY (query) TO 'path' for Parquet, CSV and JSON files ([#427](https://github.com/formosa-ventures/arneb/issues/427)) ([9042840](https://github.com/formosa-ventures/arneb/commit/90428407220e767434e6bd69598f4af00554cc63))
+* **sql:** read newline-delimited JSON with read_json ([#410](https://github.com/formosa-ventures/arneb/issues/410)) ([9be2e0a](https://github.com/formosa-ventures/arneb/commit/9be2e0ab9fd61fb109f72547f98cdb7f8f6c2df2))
+* **sql:** stream arneb sql results as they are produced ([#436](https://github.com/formosa-ventures/arneb/issues/436)) ([433d76b](https://github.com/formosa-ventures/arneb/commit/433d76bd9f845323e6f674fd6d12aca0e1789543))
+* **sql:** union_by_name for globs whose files differ in columns ([#412](https://github.com/formosa-ventures/arneb/issues/412)) ([c8b84e4](https://github.com/formosa-ventures/arneb/commit/c8b84e4131b357da4e464e113e3767d31e9edc23))
+
+
+### Bug Fixes
+
+* **arneb:** refuse writes to file tables by name ([#435](https://github.com/formosa-ventures/arneb/issues/435)) ([f0e8d3f](https://github.com/formosa-ventures/arneb/commit/f0e8d3fefa8e09befff40595e6a880a2c44e8fe0)), closes [#434](https://github.com/formosa-ventures/arneb/issues/434)
+* **connectors:** read_json columns keep the order of the file's keys ([#441](https://github.com/formosa-ventures/arneb/issues/441)) ([a0bcf36](https://github.com/formosa-ventures/arneb/commit/a0bcf365abe04d3c79373b957abe783e84b2334c))
+* **execution:** read ARNEB_AGG_SPILL like the other switches ([#422](https://github.com/formosa-ventures/arneb/issues/422)) ([c687ded](https://github.com/formosa-ventures/arneb/commit/c687dede368ec9821d8723d614eb888dca121dcd))
+* **mcp:** limit local file reads to the given paths; proxy fixes ([#437](https://github.com/formosa-ventures/arneb/issues/437)) ([78d3649](https://github.com/formosa-ventures/arneb/commit/78d3649e90a25372d25e4e4344653e4800a0b3c2))
+* **planner:** align typed set-operation columns when another is NULL ([#428](https://github.com/formosa-ventures/arneb/issues/428)) ([30c4dc4](https://github.com/formosa-ventures/arneb/commit/30c4dc4dad5e868eb47f728ec0e40e6ebeb87fb1))
+* **planner:** keep the greedy join order on joined tables ([#443](https://github.com/formosa-ventures/arneb/issues/443)) ([85c5571](https://github.com/formosa-ventures/arneb/commit/85c5571d2973a9aacfda3e02062e05fbb71aab9d))
+
+
+### Performance Improvements
+
+* **planner:** push filters through renaming projections over aggregates ([#444](https://github.com/formosa-ventures/arneb/issues/444)) ([dd7df22](https://github.com/formosa-ventures/arneb/commit/dd7df22aed63c5f28b7912b3d30b0f27637dce1b))
+* **planner:** scan INTERSECT and EXCEPT inputs in source fragments ([#445](https://github.com/formosa-ventures/arneb/issues/445)) ([88a2f5f](https://github.com/formosa-ventures/arneb/commit/88a2f5f5135b68ea08e161f2261524561a9f987d))
+
 ## [0.3.0](https://github.com/formosa-ventures/arneb/compare/v0.2.4...v0.3.0) (2026-12-03)
 
 

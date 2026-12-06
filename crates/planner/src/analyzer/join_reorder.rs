@@ -1512,9 +1512,18 @@ fn greedy_order(leaves: &[LogicalPlan], edges: &[PlanExpr], stats: &CatalogStats
     order.push(first);
     chosen[first] = true;
 
+    let widths = leaf_widths(leaves);
+    let orig_off = cumulative_offsets(&widths);
+    let edge_refs: Vec<_> = edges
+        .iter()
+        .map(|edge| leaves_referenced_by_index(edge, &orig_off, &widths))
+        .collect();
     for _ in 1..n {
-        let next = (0..n)
-            .filter(|i| !chosen[*i])
+        let remaining = (0..n).filter(|i| !chosen[*i]);
+        let connected = |i| connected_to_prefix(&edge_refs, &order, i);
+        let has_connected = remaining.clone().any(connected);
+        let next = remaining
+            .filter(|&i| !has_connected || connected(i))
             .min_by(|&a, &b| {
                 let cost_a = candidate_cost(leaves, edges, stats, &order, a);
                 let cost_b = candidate_cost(leaves, edges, stats, &order, b);
@@ -1531,9 +1540,7 @@ fn greedy_order(leaves: &[LogicalPlan], edges: &[PlanExpr], stats: &CatalogStats
 }
 
 /// Score `(prefix + [candidate])` as a left-deep plan with
-/// [`selinger_cost`]. Candidates that don't share an equi-join edge
-/// with the prefix get `f64::INFINITY`, so [`greedy_order`] always
-/// prefers a connected extension when one exists.
+/// [`selinger_cost`]. Returns `f64::INFINITY` if the plan cannot be emitted.
 fn candidate_cost(
     leaves: &[LogicalPlan],
     edges: &[PlanExpr],
@@ -2583,6 +2590,173 @@ mod tests {
             "greedy_order must anchor with 'fact' (idx=0) on the LEFT; \
              got order = {order:?} (leaf names: fact, d0..d7)"
         );
+    }
+
+    /// A snowflake chain of 10 leaves (more than `dp_max_tables`, so greedy
+    /// orders it): a fact joined to seven small dimensions and to a smaller
+    /// hub, and a one-row table that joins only the hub. Edges carry chain-wide column
+    /// indices for the leaf order given by `names`.
+    fn snowflake(names: &[&str]) -> (Vec<LogicalPlan>, Vec<PlanExpr>, CatalogStats) {
+        let columns = |name: &str| -> Vec<String> {
+            match name {
+                "fact" => (0..8).map(|i| format!("fk{i}")).collect(),
+                "hub" => vec!["hk".to_string(), "tk".to_string()],
+                "tiny" => vec!["tk2".to_string()],
+                dim => vec![format!("{dim}k")],
+            }
+        };
+        let mut leaves = Vec::new();
+        let mut index = HashMap::new();
+        let mut offset = 0;
+        for name in names {
+            let cols = columns(name);
+            for (pos, col) in cols.iter().enumerate() {
+                index.insert(col.clone(), offset + pos);
+            }
+            offset += cols.len();
+            let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
+            leaves.push(scan(name, &refs));
+        }
+        let column = |name: &str| col_expr(index[name], name);
+        let mut edges: Vec<PlanExpr> = (0..7)
+            .map(|i| eq(column(&format!("fk{i}")), column(&format!("d{i}k"))))
+            .collect();
+        edges.push(eq(column("fk7"), column("hk")));
+        edges.push(eq(column("tk"), column("tk2")));
+
+        let mut stats = CatalogStats::new();
+        let fact_ndvs: Vec<(String, u64)> = (0..8)
+            .map(|i| (format!("fk{i}"), if i == 7 { 500 } else { 1_000 }))
+            .collect();
+        let fact_ndvs: Vec<(&str, u64)> = fact_ndvs.iter().map(|(c, n)| (c.as_str(), *n)).collect();
+        stats.insert(
+            TableReference::table("fact"),
+            stats_for("fact", 1_000_000, &fact_ndvs),
+        );
+        for i in 0..7 {
+            let name = format!("d{i}");
+            let col = format!("d{i}k");
+            stats.insert(
+                TableReference::table(&name),
+                stats_for(&name, 1_000, &[(&col, 1_000)]),
+            );
+        }
+        stats.insert(
+            TableReference::table("hub"),
+            stats_for("hub", 500, &[("hk", 500), ("tk", 100)]),
+        );
+        stats.insert(
+            TableReference::table("tiny"),
+            stats_for("tiny", 1, &[("tk2", 1)]),
+        );
+        (leaves, edges, stats)
+    }
+
+    const SNOWFLAKE: [&str; 10] = [
+        "fact", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "hub", "tiny",
+    ];
+
+    fn assert_each_step_joins_the_prefix(
+        leaves: &[LogicalPlan],
+        edges: &[PlanExpr],
+        order: &[usize],
+    ) {
+        let widths = leaf_widths(leaves);
+        let orig_off = cumulative_offsets(&widths);
+        let edge_refs: Vec<Vec<usize>> = edges
+            .iter()
+            .map(|edge| leaves_referenced_by_index(edge, &orig_off, &widths))
+            .collect();
+        let names: Vec<String> = order
+            .iter()
+            .map(|&i| leaf_table_label(&leaves[i]))
+            .collect();
+        for step in 1..order.len() {
+            assert!(
+                connected_to_prefix(&edge_refs, &order[..step], order[step]),
+                "step {step} joins {} with no edge to the tables before it; order = {names:?}",
+                names[step]
+            );
+        }
+        assert!(
+            emit_left_deep(leaves, edges, order).is_some(),
+            "the chosen order cannot be emitted; order = {names:?}"
+        );
+    }
+
+    #[test]
+    fn greedy_extends_the_prefix_only_with_a_joined_table() {
+        // `tiny` (1 row) joins only `hub`. Before `hub` is in the prefix,
+        // putting `tiny` next would be a cross join; the order must not do
+        // that while a joined table is available, or the whole chain fails
+        // to emit and is left in its written order.
+        let (leaves, edges, stats) = snowflake(&SNOWFLAKE);
+        let order = greedy_order(&leaves, &edges, &stats);
+        assert_each_step_joins_the_prefix(&leaves, &edges, &order);
+    }
+
+    #[test]
+    fn greedy_extends_the_prefix_only_with_a_joined_table_in_reverse_order() {
+        let reversed: Vec<&str> = SNOWFLAKE.iter().rev().copied().collect();
+        let (leaves, edges, stats) = snowflake(&reversed);
+        let order = greedy_order(&leaves, &edges, &stats);
+        assert_each_step_joins_the_prefix(&leaves, &edges, &order);
+    }
+
+    #[test]
+    fn greedy_still_orders_a_table_that_joins_nothing() {
+        // A table with no edge at all (a written cross join) can only be
+        // appended; greedy must still return every leaf exactly once.
+        let (mut leaves, edges, mut stats) = snowflake(&SNOWFLAKE);
+        leaves.push(scan("lonely", &["lk"]));
+        stats.insert(
+            TableReference::table("lonely"),
+            stats_for("lonely", 10, &[("lk", 10)]),
+        );
+        let order = greedy_order(&leaves, &edges, &stats);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            (0..leaves.len()).collect::<Vec<_>>(),
+            "order = {order:?}"
+        );
+        assert_eq!(order[0], 0, "the fact stays the anchor; order = {order:?}");
+    }
+
+    #[test]
+    fn a_snowflake_chain_is_reordered_as_one_chain() {
+        // Written order: fact, d0..d6, hub, tiny, each joined on its edge.
+        // When the whole chain cannot be emitted, the reorder falls back to
+        // the children and leaves the top join (`tiny`) last, above the
+        // rest; the one-row `tiny` should instead be joined right after
+        // `hub`, before the remaining dimensions where possible.
+        let (leaves, edges, stats) = snowflake(&SNOWFLAKE);
+        let mut plan = leaves[0].clone();
+        for (step, leaf) in leaves.iter().enumerate().skip(1) {
+            let edge = edges[step - 1].clone();
+            plan = LogicalPlan::Join {
+                left: Box::new(plan),
+                right: Box::new(leaf.clone()),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(edge),
+                dynamic_filter_ids: Vec::new(),
+            };
+        }
+        let mut ctx = AnalyzerContext::with_stats(std::sync::Arc::new(stats));
+        let after = JoinReorder::new().analyze(plan, &mut ctx).unwrap();
+        let spine = collect_join_leaves_left_deep(&after);
+        assert_eq!(spine.len(), 10, "spine = {spine:?}");
+        assert_eq!(spine[0], "fact", "spine = {spine:?}");
+        let hub = spine.iter().position(|t| t == "hub").unwrap();
+        let tiny = spine.iter().position(|t| t == "tiny").unwrap();
+        assert!(tiny > hub, "tiny joins only hub; spine = {spine:?}");
+        assert_ne!(
+            tiny,
+            spine.len() - 1,
+            "the chain was not reordered as a whole; spine = {spine:?}"
+        );
+        assert_join_column_indices_consistent(&after);
     }
 
     // -- Robustness ---------------------------------------------------

@@ -53,7 +53,9 @@ jobs:
           cd "$RUNNER_TEMP"
           python -c "import arneb; print(arneb.connect().sql('SELECT 1 + 1').fetchall())"
       - name: Wheel size
-        run: echo "${{ matrix.name }}: $(du -h python/dist/*.whl | cut -f1) ($(basename python/dist/*.whl))" >> "$GITHUB_STEP_SUMMARY"
+        # A block scalar: a plain one cannot hold ": ".
+        run: |
+          echo "${{ matrix.name }}: $(du -h python/dist/*.whl | cut -f1) ($(basename python/dist/*.whl))" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.name }}

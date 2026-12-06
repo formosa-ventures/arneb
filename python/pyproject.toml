@@ -1,0 +1,47 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "arneb"
+description = "Arneb's SQL engine in Python: query Parquet, CSV, pandas, polars and Arrow data with Trino SQL, in-process or on a remote cluster."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+keywords = ["sql", "arrow", "parquet", "query-engine", "trino", "dbapi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Topic :: Database :: Database Engines/Servers",
+]
+# No required dependencies: fetchone/fetchall and the DB-API need none.
+# to_arrow(), df() and pl() import pyarrow, pandas and polars on demand.
+dependencies = []
+dynamic = ["version"]
+
+[project.optional-dependencies]
+pyarrow = ["pyarrow>=15"]
+pandas = ["pyarrow>=15", "pandas>=1.5"]
+polars = ["polars>=1.0"]
+test = ["pytest>=7", "pyarrow>=15", "pandas>=1.5", "polars>=1.0"]
+
+[project.urls]
+Homepage = "https://arneb.io"
+Documentation = "https://arneb.io/guide/python"
+Repository = "https://github.com/formosa-ventures/arneb"
+Issues = "https://github.com/formosa-ventures/arneb/issues"
+
+[tool.maturin]
+# The Rust extension is `arneb._arneb`; the rest of the package is the
+# Python in ./arneb.
+module-name = "arneb._arneb"
+# One wheel per platform for every CPython >= 3.9 (pyo3's abi3-py39).
+features = ["pyo3/abi3-py39"]
+include = [{ path = "arneb/py.typed", format = ["sdist", "wheel"] }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

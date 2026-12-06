@@ -3,8 +3,8 @@
 **Goal:** turn a fast engine into something a team can run, return to the
 project's purpose — federated queries — and then take the engine out of the
 server.
-**Status:** in progress. M1–M3 and the path to production are done; M4 is
-partly done; v0.3.x is shipping.
+**Status:** in progress. M1–M4 and the path to production are done;
+v0.3.x is shipping.
 
 Phase 3 was planned on 2026-10-16 around two scenarios that had to actually
 run, not just compile:
@@ -67,7 +67,15 @@ PostgreSQL now takes more of each query: single-table aggregates (`COUNT`,
 `GROUP BY` with no aggregates), behind a per-catalog switch, and
 `ORDER BY ... LIMIT` (TopN), and joins between tables of one catalog
 (`INNER`, and `LEFT` on key equalities only), behind the per-catalog switch
-`join_pushdown_enabled`. Left: a MySQL connector.
+`join_pushdown_enabled`.
+
+A read-only [MySQL connector](/connectors/mysql) mounts a MySQL server as a
+catalog on the same RDBMS framework, with types that follow Trino's MySQL
+connector and collation-aware pushdown: strings are compared in MySQL only
+under exact (`*_bin`, `NO PAD`) collations. It pushes the same aggregates,
+TopN and same-catalog joins as PostgreSQL, each behind its own switch. The
+mixed TPC-H layout with MySQL in place of PostgreSQL is 22/22 cell-identical
+to Trino at SF1, standalone and distributed.
 
 ## Path to production — v0.1.6 to v0.2.x
 

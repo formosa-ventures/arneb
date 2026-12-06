@@ -11,8 +11,7 @@ the v0.3.x work.
 |---|---|
 | Memory accounting at SF30 | The code is done; validating tracked memory against RSS at SF30, and the SF100 spill smoke, remain. |
 | Production on a real deployment | The [production checklist](/guide/production-checklist) exists; walking it on a real team deployment remains. |
-| MySQL connector | Not started. Built on the same RDBMS framework as PostgreSQL. |
-| Join pushdown | Done for PostgreSQL `INNER` and key-only `LEFT` joins within one catalog ([Join pushdown](/connectors/postgresql#join-pushdown)). Left: TopN over a pushed join, `RIGHT`/`FULL` joins, MySQL. |
+| Join pushdown | Done for `INNER` and key-only `LEFT` joins within one PostgreSQL or MySQL catalog ([PostgreSQL](/connectors/postgresql#join-pushdown), [MySQL](/connectors/mysql#join-pushdown)). Left: TopN over a pushed join, `RIGHT`/`FULL` joins. |
 
 ## v0.3.x — the engine everywhere
 

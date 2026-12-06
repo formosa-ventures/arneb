@@ -243,6 +243,9 @@ All gated per dialect capability, falling back to Arneb-side evaluation.
   TopN in v0.2.4 (#355)**, with the per-catalog switch
   `topn_pushdown_enabled`.
 - Join pushdown when both sides are in the same PostgreSQL/MySQL catalog.
+  **Done for PostgreSQL `INNER` and key-only `LEFT` joins
+  (`openspec/changes/pg-join-pushdown`)**, with the per-catalog switch
+  `join_pushdown_enabled`.
 
 **Acceptance**
 - `EXPLAIN` shows what was pushed; the remote query log shows the SQL.

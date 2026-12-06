@@ -1,0 +1,119 @@
+# Phase 3 — Safe to Share, Federated, and Everywhere
+
+**Goal:** turn a fast engine into something a team can run, return to the
+project's purpose — federated queries — and then take the engine out of the
+server.
+**Status:** in progress. M1–M3 and the path to production are done; M4 is
+partly done; v0.3.x is shipping.
+
+Phase 3 was planned on 2026-10-16 around two scenarios that had to actually
+run, not just compile:
+
+1. **Replace an internal Trino cluster.** A team of 5–10 points Superset,
+   Metabase and dbt at Arneb. Oversized and concurrent queries do not take the
+   process down, unauthenticated users cannot connect, a lost worker does not
+   wedge the cluster, and operators can see what is happening.
+2. **Lakehouse + OLTP federation.** One SQL statement joins Hive or Iceberg
+   tables with PostgreSQL tables, correctly, with filters and projections
+   pushed into the database.
+
+It then grew a third: **use Arneb without running a server first** — from a
+laptop, from an agent, from code.
+
+## M1 — Safe to share with a team
+
+| Item | What it does |
+|---|---|
+| Memory accounting + spill | Every node has a memory pool. Hash joins, aggregations and sorts spill to disk to stay under it; aggregates spill by default since v0.3.0. A query over its per-query limit fails with SQLSTATE `53200` / `EXCEEDED_LOCAL_MEMORY_LIMIT`, and the node keeps serving. |
+| Admission control | A cap on running queries, a FIFO queue behind it, `statement_timeout`, and cancellation that reaches the workers. |
+| Security | TLS on pgwire and the Trino listener; SCRAM-SHA-256 on pgwire and HTTP Basic on the Trino listener against one user list; a shared secret plus TLS on Flight RPC. |
+
+[Configuration → Admission Control](/guide/configuration#admission-control) ·
+[Authentication](/guide/configuration#authentication) ·
+[Securing the Cluster](/guide/distributed#securing-the-cluster)
+
+## M2 — Federation MVP
+
+| Item | What it does |
+|---|---|
+| RDBMS connector framework | Dialects, a conservative translation of filters to remote SQL (anything unsafe stays local), connection pools, and primary-key-range splits carried in the plan so every node agrees on the partitions. |
+| PostgreSQL connector | A read-only catalog: `pg_catalog` discovery, type mapping, binary `COPY` decoded straight into Arrow. |
+| Cross-source joins | Join keys known only at run time reach PostgreSQL's `WHERE` as an `IN` list, or a range when the list is large. With TPC-H's dimensions in PostgreSQL and facts in Hive, all 22 queries stay cell-identical to Trino, standalone and distributed. |
+
+The lakehouse side matured alongside: Hive Metastore 4.x catalogs with
+Parquet, ORC and partitioned tables; Apache Iceberg tables in the same
+metastore through table redirection, with field-ID schema evolution; S3, GCS
+and Azure through one storage layer.
+
+[PostgreSQL](/connectors/postgresql) · [Hive](/connectors/hive) ·
+[Iceberg](/connectors/iceberg) · [Object Store](/connectors/object-store)
+
+## M3 — Survives failure, observable, deployable
+
+| Item | What it does |
+|---|---|
+| Fault tolerance | A worker that crashes fails its queries at once; one that stops heartbeating is probed, then fails them — each with an error naming the worker. A failed task fails its query at once and cancels its siblings. With `retry_policy = "query"`, a read-only query that lost a worker re-runs on the rest. |
+| Rolling upgrades | Workers drain on SIGTERM and deregister; the coordinator refuses workers from another release. |
+| Observability | Prometheus `/metrics`, a slow-query log, an example Grafana dashboard, and a bounded query history queryable as `system.runtime.queries`. |
+| Deployment | Multi-arch images on `ghcr.io/formosa-ventures/arneb` and a Helm chart, checked on kind with TPC-H in CI. |
+
+[When a Worker Fails](/guide/distributed#when-a-worker-fails) ·
+[Observability](/guide/observability) · [Kubernetes](/guide/kubernetes)
+
+## M4 — Wider federation
+
+PostgreSQL now takes more of each query: single-table aggregates (`COUNT`,
+`SUM`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`, `AVG` over integers, and a
+`GROUP BY` with no aggregates), behind a per-catalog switch, and
+`ORDER BY ... LIMIT` (TopN). Left: a MySQL connector and join pushdown.
+
+## Path to production — v0.1.6 to v0.2.x
+
+Running scenario 1 for real exposed gaps the milestones had not listed:
+
+- **Concurrency** — a soak test under concurrent SF10 load, and the exchange
+  and cancellation races it found.
+- **Authorization** — per-user read rules on catalogs, schemas and tables in
+  Trino's file-based format; hidden objects stay invisible in metadata.
+  [Access Control](/guide/access-control)
+- **Real clients in CI** — psycopg2, psycopg 3, `trino-python-client`,
+  SQLAlchemy (Superset's path), dbt-trino and dbt-postgres against a live
+  cluster on every PR; arrays and SQLAlchemy reflection over pgwire; a
+  Metabase run replayed in CI. The `trino` CLI and Trino JDBC connect over
+  Trino's REST protocol. [Client Compatibility](/guide/clients)
+- **Headless operation (v0.2.0)** — every operation a person does is a
+  versioned HTTP API, and the same operations are MCP tools on `/mcp`, with
+  API tokens or OAuth, write privileges and an audit log. An agent with a URL
+  and a credential can run the cluster; that scenario runs on kind in CI.
+  [HTTP API](/guide/http-api) · [MCP Server](/guide/mcp)
+- **TPC-DS (v0.2.1)** — all 103 queries run as written and are cell-identical
+  to Trino at SF1. [Performance → TPC-DS](/guide/performance#tpc-ds)
+- **A [production checklist](/guide/production-checklist)** to walk before
+  sharing a cluster.
+
+## v0.3.x — The engine everywhere
+
+v0.2 made Arneb a server a team can run. Every way of using it still began
+with "run a server, then connect". v0.3 removes that step, around three
+scenarios: a laptop analyst, an agent on a laptop, and code.
+
+| Release | What shipped |
+|---|---|
+| **v0.3.0** | `arneb-engine`: the one query pipeline, with no network dependency, shared by every entry point. The **`arneb` crate**: embed the engine in a Rust program. **Query files directly** with `read_parquet`, `read_csv` and `FROM 'path'`. A subcommand CLI. DDL and DML executed in the engine. |
+| **v0.3.1** | `read_json` and `union_by_name`. **`COPY (query) TO`** for Parquet, CSV and JSON. **`arneb sql`**: a REPL and script runner with streamed output. **`arneb mcp`**: MCP over stdio, locally on files under the paths you give it or relayed to a cluster, with token-efficient results and `profile_table`. A **Claude Code plugin**. |
+
+```bash
+arneb sql 'data/*.parquet' zones.csv            # laptop analyst
+claude mcp add arneb -- arneb mcp --read-only ./data   # agent on a laptop
+```
+
+```rust
+let conn = arneb::Connection::open_in_memory()?;  // code
+let result = conn.sql("SELECT count(*) FROM 'data/*.parquet'").await?;
+```
+
+[SQL from the Command Line](/guide/sql-cli) ·
+[Reading Files](/sql/files) · [Embedding in Rust](/guide/embedding) ·
+[MCP Server](/guide/mcp)
+
+Next: [what is left on the roadmap](/story/roadmap).

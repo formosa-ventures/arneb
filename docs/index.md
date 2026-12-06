@@ -3,50 +3,95 @@ layout: home
 
 hero:
   name: Arneb
-  text: Distributed SQL Query Engine
-  tagline: A Trino alternative built in Rust. Federated queries across heterogeneous data sources, served over the PostgreSQL wire protocol and Trino's client protocol.
+  text: One SQL engine, from your laptop to a cluster
+  tagline: Trino's SQL, written in Rust on Apache Arrow. Embed it, run it as a command, serve it to a team, or federate a data lake with PostgreSQL — the same engine, the same answers as Trino.
   actions:
     - theme: brand
       text: Get Started
       link: /guide/quickstart
     - theme: alt
+      text: The Story — Phase 1 to 3
+      link: /story/
+    - theme: alt
       text: GitHub
       link: https://github.com/formosa-ventures/arneb
-    - theme: alt
-      text: Release notes
-      link: https://github.com/formosa-ventures/arneb/releases/latest
 
 features:
-  - title: Faster and Leaner than Trino
-    details: On all 22 TPC-H queries, cell-identical results. SF10 2.3× faster warm at about a seventh of Trino's peak memory; SF30 3.5× faster cold at 0.22× the memory. All 103 TPC-DS queries are cell-identical to Trino at SF1.
-    link: /guide/performance
-    linkText: See the numbers
-  - title: Arrow-Native
-    details: All intermediate data in Apache Arrow columnar format. No row-by-row processing.
-  - title: PostgreSQL Compatible
-    details: Full Simple and Extended Query protocol and a queryable pg_catalog. psql, psycopg2, psycopg 3, SQLAlchemy and dbt-postgres are checked in CI.
-  - title: Trino Client Compatible
-    details: Trino's REST protocol for the trino CLI, Trino JDBC and trino-python-client. Superset's SQLAlchemy dialect and dbt-trino are checked in CI.
-    link: /guide/clients
-    linkText: Client compatibility
-  - title: Federated Queries
-    details: Query CSV and Parquet files, S3/GCS/Azure object stores, Hive Metastore catalogs (Parquet, ORC, partitioned and Iceberg tables) and PostgreSQL databases from a single SQL interface, and join across them in one statement.
-    link: /connectors/postgresql#cross-source-joins
-    linkText: Cross-source joins
-  - title: Query Files, or Embed It
-    details: read_parquet, read_csv and FROM 'path' query Parquet and CSV files on disk or in an object store with no table to register. The arneb crate runs the same engine inside a Rust program, with no server.
-    link: /sql/files
-    linkText: Reading files
-  - title: Distributed Execution
-    details: Coordinator-worker architecture with Apache Arrow Flight RPC. Release images and a Helm chart; workers drain on SIGTERM for rolling upgrades.
-    link: /guide/kubernetes
-    linkText: Deploy on Kubernetes
-  - title: Secure and Governed
-    details: TLS and password authentication on both client protocols, file-based access control per user, a secret plus TLS between nodes, a query queue, per-query memory limits and statement timeouts.
-    link: /guide/configuration#admission-control
-    linkText: Configure it
-  - title: Observable and Fail-Safe
-    details: Prometheus metrics, a slow-query log, a Grafana dashboard and system.runtime.queries; a lost worker fails its queries with a clear error, or re-runs them with query retry on.
-    link: /guide/observability
-    linkText: Monitor it
+  - title: "Phase 1 — One node"
+    details: A parser, planner and Arrow executor behind the PostgreSQL wire protocol. psql, DBeaver, JDBC and psycopg2 connect with no special driver and query Parquet and CSV files.
+    link: /story/phase-1
+    linkText: How it started
+  - title: "Phase 2 — Many nodes, faster than Trino"
+    details: Coordinator and workers over Arrow Flight, the full SQL surface and 90 Trino functions. TPC-H 22/22 cell-identical to Trino; 2.3× faster at SF10 at a seventh of the memory, 3.5× faster at SF30.
+    link: /story/phase-2
+    linkText: How it scaled
+  - title: "Phase 3 — Safe to share, federated, everywhere"
+    details: Memory limits, TLS, passwords and access rules; PostgreSQL joined with Hive and Iceberg; fail-clean workers, metrics and Helm; an HTTP API and MCP for agents; and the engine as a crate, a CLI and a stdio MCP server.
+    link: /story/phase-3
+    linkText: Where it is now
 ---
+
+## Pick your size
+
+The same engine runs in four places. Start with the one you need; nothing
+changes in the SQL when you move to the next.
+
+| | Start with | Read |
+|---|---|---|
+| **In your Rust program** | `arneb::Connection::open_in_memory()?.sql("...")` | [Embedding in Rust](/guide/embedding) |
+| **On your laptop** | `arneb sql 'data/*.parquet' zones.csv` | [SQL from the Command Line](/guide/sql-cli) |
+| **For your AI agent** | `claude mcp add arneb -- arneb mcp --read-only ./data` | [MCP Server](/guide/mcp) |
+| **For your team** | `arneb serve --config arneb.toml`, then `psql` or `trino` | [Quickstart](/guide/quickstart), [Distributed Mode](/guide/distributed), [Kubernetes](/guide/kubernetes) |
+
+## Query files with no table to register
+
+```sql
+SELECT z.borough, count(*) AS trips
+FROM 's3://taxi/2026/*.parquet' t
+JOIN read_csv('zones.csv') z ON t.zone = z.id
+GROUP BY 1
+ORDER BY 2 DESC;
+
+COPY (SELECT * FROM read_json('events/*.ndjson') WHERE kind = 'click')
+TO 'clicks.parquet';
+```
+
+Globs, `union_by_name`, row-group pruning and pushdown; local disk, S3, GCS
+and Azure. See [Reading Files](/sql/files).
+
+## Join a data lake with PostgreSQL
+
+```sql
+SELECT c.segment, sum(o.total) AS revenue
+FROM datalake.sales.orders o          -- Hive or Iceberg, Parquet on S3
+JOIN crm.public.customers c           -- PostgreSQL
+  ON o.customer_id = c.id
+WHERE c.region = 'APAC'
+GROUP BY 1;
+```
+
+Filters, projections, aggregates and TopN go to PostgreSQL; join keys known
+only at run time reach its `WHERE` as an `IN` list. With TPC-H's dimensions in
+PostgreSQL and its facts in Hive, all 22 queries are cell-identical to Trino.
+See [Cross-source joins](/connectors/postgresql#cross-source-joins).
+
+## Same answers as Trino, a fraction of the cost
+
+| | Arneb vs Trino |
+|---|---|
+| TPC-H correctness | **22/22 cell-identical**, single-node, distributed and federated |
+| TPC-DS correctness | **103/103 cell-identical** at SF1 |
+| TPC-H SF10, warm | **2.3× faster**, at **0.14×** the peak memory |
+| TPC-H SF30, cold | **3.5× faster**, at **0.22×** the peak memory |
+| Idle three-node cluster | **0.07 GB** against 1.99 GB of JVM heap |
+
+See [Performance](/guide/performance) for every query and the method.
+
+## Run it for a team
+
+TLS and passwords on both client protocols, per-user [access rules](/guide/access-control),
+a query queue, per-query memory limits with spill, and statement timeouts.
+Workers that fail are reported by name instead of hanging queries; workers
+drain on SIGTERM for rolling upgrades. Prometheus metrics, a slow-query log
+and `system.runtime.queries` show what is running. Check the
+[Production Checklist](/guide/production-checklist) before you share it.

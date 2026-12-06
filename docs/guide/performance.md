@@ -196,6 +196,40 @@ It diffs every query with a float tolerance, tells NULL from an empty string,
 and classifies each failure (parse, plan, exec, memory, timeout, crash,
 trino-err). `--suite tpch` does the same for the 22 TPC-H queries.
 
+## Method
+
+The numbers on this page rest on these choices. They are the parts
+that decide whether a comparison is fair, so they are stated rather than left in
+the scripts.
+
+- **Identical isolation.** Both engines run as a coordinator plus two workers in
+  containers with the same per-node CPU cap, reading the same Parquet from the
+  same object store through the same metastore. Neither engine runs natively
+  against a containerized rival.
+- **Engine rotation.** Only the engine being measured is resident; the other is
+  stopped, not idle. Otherwise Trino's committed JVM heap counts against arneb's
+  memory reading, and arneb's footprint against Trino's.
+- **A clean baseline per query.** The cluster is recreated before each
+  measurement, so it starts from its own baseline rather than its
+  predecessor's high-water mark. A cold measurement also restarts the object
+  store and drops the container VM's page cache, so neither engine reads
+  bytes the other — or its own previous run — left cached.
+- **Memory is simultaneous, not a sum of lifetime peaks.** Peak is sampled
+  during the query as the maximum of the summed cgroup RSS across all three
+  nodes — a footprint that actually existed at one instant. Summing each node's
+  lifetime peak would report a cluster total that never simultaneously existed.
+- **Correctness is a separate gate.** Each query runs twice and is compared
+  run-to-run and against Trino as an order-independent, float-tolerant multiset
+  at 6 significant figures
+  (`benchmarks/tpch/scripts/blast_radius_oracle.py`, 22/22 clean). Row-count
+  agreement is not this guarantee — a query can return the right number of wrong
+  rows, which is the failure this gate exists to catch.
+- **A scenario declares its host floors.** `--scenario=sf10` requires 15 GiB of
+  container-runtime memory, 6 CPUs and 40 GB free disk, and refuses the run
+  before starting anything if the host cannot meet them. The scale factor
+  travels with the measurement into the result document and the report header,
+  so a number cannot be read without the scale it was measured at.
+
 ## Limits
 
 - One host and one run per protocol per query for each table. Repeated SF10
@@ -206,6 +240,10 @@ trino-err). `--suite tpch` does the same for the 22 TPC-H queries.
   the dataset was re-seeded, and the seed now writes a fixed layout
   ([#126](https://github.com/formosa-ventures/arneb/issues/126)).
 - SF30 has not been measured warm.
+- `q11` numbers measured at SF10 before 2026-10-13 timed an empty result: the
+  query hard-coded the SF1 threshold fraction, so above SF1 both engines
+  filtered out every row. It now scales with SF; see
+  [`benchmarks/tpch/README.md`](https://github.com/formosa-ventures/arneb/blob/main/benchmarks/tpch/README.md#q11).
 
 ## Reproduce it
 
@@ -219,7 +257,5 @@ docker compose -f docker-compose.yml \
 python3 benchmarks/tpch/scripts/blast_radius_oracle.py --runs 2
 ```
 
-The method (engine rotation, how memory is sampled, host floors) is described
-in the [README](https://github.com/formosa-ventures/arneb#benchmark-methodology),
-and the full harness guide is in
+The method is described [above](#method), and the full harness guide is in
 [`benchmarks/tpch/README.md`](https://github.com/formosa-ventures/arneb/blob/main/benchmarks/tpch/README.md).

@@ -55,6 +55,17 @@ pub trait DistributedExecutor: Send + Sync {
 
     /// Check if workers are available for distributed execution.
     fn has_workers(&self) -> bool;
+
+    /// The text plain `EXPLAIN` shows for `plan` on this cluster: the plan
+    /// as it would be split into stages, without running any of them.
+    /// `None` (the default) prints the local plan instead.
+    fn explain(
+        &self,
+        _plan: LogicalPlan,
+        _exec_ctx: &ExecutionContext,
+    ) -> Result<Option<String>, ArnebError> {
+        Ok(None)
+    }
 }
 
 fn distribute_scalar_subquery_enabled() -> bool {
@@ -488,10 +499,11 @@ pub(crate) async fn execute_logical_plan(
     )
     .await?;
 
-    // Plain EXPLAIN only renders the plan: `ExplainExec` runs nothing. It
-    // must not resolve the scalar subqueries (that runs them) nor go to the
-    // workers (the coordinator would fragment the explained query and run
-    // every stage below its root, with those subqueries unresolved: #446).
+    // Plain EXPLAIN only renders the plan: it runs nothing. It must not
+    // resolve the scalar subqueries (that runs them) nor go to the workers
+    // as a query (the coordinator would run every stage below its root,
+    // with those subqueries unresolved: #446). On a cluster the coordinator
+    // renders the stages instead (`DistributedExecutor::explain`).
     let runs_nothing = matches!(logical_plan, LogicalPlan::Explain { analyze: false, .. });
 
     // The plan before its scalar subqueries are resolved: on the distributed
@@ -504,6 +516,27 @@ pub(crate) async fn execute_logical_plan(
     } else {
         resolve_plan_subqueries(&exec_ctx, distributed_executor, logical_plan).await?
     };
+
+    // Plain EXPLAIN on a cluster shows the stages the query would run as,
+    // rendered by the coordinator without dispatching any task.
+    if let (true, Some(executor), LogicalPlan::Explain { input, .. }) =
+        (runs_nothing, distributed_executor, &logical_plan)
+    {
+        if executor.has_workers() {
+            if let Some(text) = executor.explain((**input).clone(), &exec_ctx)? {
+                let local_plan = exec_ctx.create_physical_plan(&schema_plan)?;
+                let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+                    arrow::datatypes::Field::new("plan", arrow::datatypes::DataType::Utf8, false),
+                ]));
+                let batch = arrow::record_batch::RecordBatch::try_new(
+                    schema,
+                    vec![Arc::new(arrow::array::StringArray::from(vec![text]))],
+                )
+                .map_err(|e| ArnebError::Execution(e.into()))?;
+                return Ok((local_plan, vec![batch]));
+            }
+        }
+    }
 
     // Step 3.6: Check for distributed execution
     if let Some(executor) = distributed_executor.filter(|_| !runs_nothing) {

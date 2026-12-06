@@ -164,6 +164,28 @@ impl QueryCoordinator {
         &self.df_registry
     }
 
+    /// Plain `EXPLAIN` on the cluster: the stages `plan` would run as on
+    /// the schedulable workers, fragmented and pruned as
+    /// [`Self::execute`] does, each with its output partitioning and plan.
+    /// Nothing is dispatched.
+    pub fn explain_stages(
+        &self,
+        plan: LogicalPlan,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<String, ExecutionError> {
+        let (workers, _in_flight, mut fragmenter) =
+            self.schedule_attempt(exec_ctx).map_err(|e| e.error)?;
+        let mut root = fragmenter.fragment(plan);
+        prune_fragment_tree(&mut root);
+        let mut out = format!(
+            "Distributed plan: {} stage(s) on {} worker(s)\n",
+            count_fragments(&root),
+            workers.len()
+        );
+        write_stage(&root, &mut out);
+        Ok(out)
+    }
+
     /// Check if distributed execution is available (workers registered).
     pub fn has_workers(&self) -> bool {
         self.node_registry.alive_count() > 0
@@ -1670,6 +1692,30 @@ fn write_plan_outline(plan: &LogicalPlan, depth: usize, out: &mut String) {
     }
 }
 
+/// One stage and, below it, the stages it reads, for plain `EXPLAIN`.
+fn write_stage(frag: &arneb_planner::PlanFragment, out: &mut String) {
+    use arneb_planner::PartitioningScheme;
+    let part = match &frag.output_partitioning {
+        PartitioningScheme::Hash {
+            columns,
+            partition_count,
+        } => format!("Hash(columns={columns:?}, partitions={partition_count})"),
+        other => format!("{other:?}"),
+    };
+    out.push_str(&format!(
+        "\nStage {} [{}, output {part}]\n",
+        frag.id.0, frag.fragment_type
+    ));
+    for line in frag.root.to_string().lines() {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    for child in &frag.source_fragments {
+        write_stage(child, out);
+    }
+}
+
 fn trace_fragment_tree(frag: &arneb_planner::PlanFragment) {
     use arneb_planner::PartitioningScheme;
     let part = match &frag.output_partitioning {
@@ -1716,6 +1762,16 @@ impl DistributedExecutor for QueryCoordinator {
 
     fn has_workers(&self) -> bool {
         self.has_workers()
+    }
+
+    fn explain(
+        &self,
+        plan: LogicalPlan,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<Option<String>, ArnebError> {
+        self.explain_stages(plan, exec_ctx)
+            .map(Some)
+            .map_err(ArnebError::Execution)
     }
 }
 
@@ -3054,7 +3110,11 @@ mod explain_on_a_cluster {
             0,
             "plain EXPLAIN dispatched tasks:\n{plan}"
         );
-        // The whole plan, the subquery included, not just the root stage.
+        // Every stage the query would run as, not just the root one: the
+        // worker stages read through an Exchange, and the subquery shows.
+        assert!(plan.starts_with("Distributed plan:"), "{plan}");
+        assert!(plan.matches("\nStage ").count() >= 2, "{plan}");
+        assert!(plan.contains("Exchange"), "{plan}");
         assert!(plan.contains("Aggregate"), "{plan}");
         assert!(plan.contains("(scalar_subquery)"), "{plan}");
     }

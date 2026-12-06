@@ -33,7 +33,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arneb_catalog::TableStatistics;
+use arneb_catalog::{ColumnStatistics, TableStatistics};
 use arneb_common::error::PlanError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_sql_parser::ast::{BinaryOp, JoinType};
@@ -361,30 +361,70 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
         }
     };
 
-    let table_stats = joined_statistics(plan, &pushed, &table, &join, stats);
+    let names: Vec<&str> = scan_schema_names(&pushed);
+    let table_stats = joined_statistics(plan, &pushed, &table, &join, &names, stats);
     Some((pushed, table, table_stats))
 }
 
 /// Statistics for the joined scan: a row count that makes the rewritten
 /// plan's estimate equal the original join's (the lifted filters above it
 /// apply their selectivity again), and the relations' column statistics.
+///
+/// Column statistics are keyed by name, and `names` (the scan's column
+/// names) can repeat (`a.id`, `b.id`): each scan column takes its own
+/// relation column's statistics, and a name whose columns come from
+/// different relation columns gets none rather than one table's for both.
+/// A relation a `LEFT JOIN` fills with NULL gets the null fraction the
+/// estimator gives a null-extended column.
 fn joined_statistics(
     original: &LogicalPlan,
     pushed: &LogicalPlan,
     table: &TableReference,
     join: &PushedJoin,
+    names: &[&str],
     stats: &CatalogStats,
 ) -> TableStatistics {
-    let mut columns = HashMap::new();
-    for relation in &join.relations {
-        if let Some(s) = stats.get(&relation.table) {
-            for (name, column) in &s.columns {
-                columns
-                    .entry(name.clone())
-                    .or_insert_with(|| column.clone());
-            }
-        }
+    let null_supplying = join.null_supplying();
+    // Name → the relation column it reads (`None` once it reads several;
+    // a self-join reads one table column twice) and that column's
+    // statistics.
+    type Source<'a> = (&'a TableReference, &'a str, bool);
+    let mut by_name: HashMap<&str, Option<(Source, Option<ColumnStatistics>)>> = HashMap::new();
+    for (&name, &base) in names.iter().zip(&join.output) {
+        let Some((r, c)) = join.locate(base) else {
+            continue;
+        };
+        let relation = &join.relations[r];
+        let source = (
+            &relation.table,
+            relation.columns[c].as_str(),
+            null_supplying[r],
+        );
+        let column = stats
+            .get(&relation.table)
+            .and_then(|s| s.columns.get(&relation.columns[c]))
+            .map(|column| {
+                let mut column = column.clone();
+                if null_supplying[r] {
+                    column.null_fraction = column
+                        .null_fraction
+                        .map(|f| f.max(crate::selectivity::DEFAULT_NULL_SELECTIVITY));
+                }
+                column
+            });
+        by_name
+            .entry(name)
+            .and_modify(|seen| {
+                if seen.as_ref().is_some_and(|(s, _)| *s != source) {
+                    *seen = None;
+                }
+            })
+            .or_insert(Some((source, column)));
     }
+    let columns: HashMap<String, ColumnStatistics> = by_name
+        .into_iter()
+        .filter_map(|(name, entry)| Some((name.to_string(), entry?.1?)))
+        .collect();
     let target = estimated_cardinality(original, stats);
     const PROBE: u64 = 1_000_000;
     let mut probe = stats.clone();
@@ -406,6 +446,23 @@ fn joined_statistics(
         row_count: Some(rows),
         size_bytes: None,
         columns,
+    }
+}
+
+/// The column names of the joined scan under `pushed`'s filters and
+/// projection.
+fn scan_schema_names(pushed: &LogicalPlan) -> Vec<&str> {
+    let mut node = pushed;
+    loop {
+        match node {
+            LogicalPlan::Projection { input, .. } | LogicalPlan::Filter { input, .. } => {
+                node = input
+            }
+            LogicalPlan::TableScan { schema, .. } => {
+                return schema.iter().map(|c| c.name.as_str()).collect()
+            }
+            _ => return Vec::new(),
+        }
     }
 }
 
@@ -1065,6 +1122,93 @@ mod tests {
             panic!()
         };
         pushed(subplan);
+    }
+
+    #[test]
+    fn column_statistics_follow_each_scan_column_source() {
+        let reference = |name: &str| TableReference {
+            catalog: Some("pg".into()),
+            schema: Some("s".into()),
+            table: name.into(),
+        };
+        let ndv = |n: u64| ColumnStatistics {
+            ndv: Some(n),
+            null_fraction: Some(0.0),
+            ..Default::default()
+        };
+        let mut stats = CatalogStats::new();
+        stats.insert(
+            reference("a"),
+            TableStatistics {
+                row_count: Some(1000),
+                size_bytes: None,
+                columns: HashMap::from([("id".into(), ndv(1000)), ("grp".into(), ndv(10))]),
+            },
+        );
+        stats.insert(
+            reference("b"),
+            TableStatistics {
+                row_count: Some(10),
+                size_bytes: None,
+                columns: HashMap::from([("id".into(), ndv(10)), ("b_name".into(), ndv(7))]),
+            },
+        );
+        let a = || {
+            scan(
+                "a",
+                "pg",
+                &[("id", DataType::Int32), ("grp", DataType::Int32)],
+                "0,1",
+            )
+        };
+        let b = || {
+            scan(
+                "b",
+                "pg",
+                &[("id", DataType::Int32), ("b_name", DataType::Utf8)],
+                "0",
+            )
+        };
+        let joined = |join_type| {
+            let mut ctx = AnalyzerContext::with_stats(Arc::new(stats.clone()));
+            let out = RemoteJoinPushdown::new()
+                .analyze(join(a(), b(), join_type, eq(1, 2)), &mut ctx)
+                .unwrap();
+            let (_, _, scan) = pushed(&out);
+            let LogicalPlan::TableScan { table, .. } = scan else {
+                unreachable!()
+            };
+            ctx.catalog_stats.get(table).unwrap().columns.clone()
+        };
+
+        let columns = joined(JoinType::Inner);
+        // `id` names a.id and b.id: neither table's statistics stand for both.
+        assert!(!columns.contains_key("id"), "{columns:?}");
+        assert_eq!(columns["grp"].ndv, Some(10));
+        assert_eq!(columns["b_name"].ndv, Some(7));
+        assert_eq!(columns["b_name"].null_fraction, Some(0.0));
+
+        // A LEFT join fills b's columns with NULL for unmatched rows.
+        let columns = joined(JoinType::Left);
+        assert_eq!(columns["grp"].null_fraction, Some(0.0));
+        assert_eq!(
+            columns["b_name"].null_fraction,
+            Some(crate::selectivity::DEFAULT_NULL_SELECTIVITY)
+        );
+
+        // A self-join's same-name columns share one source.
+        let mut ctx = AnalyzerContext::with_stats(Arc::new(stats.clone()));
+        let out = RemoteJoinPushdown::new()
+            .analyze(join(a(), a(), JoinType::Inner, eq(0, 2)), &mut ctx)
+            .unwrap();
+        let (_, _, scan) = pushed(&out);
+        let LogicalPlan::TableScan { table, .. } = scan else {
+            unreachable!()
+        };
+        assert_eq!(
+            ctx.catalog_stats.get(table).unwrap().columns["id"].ndv,
+            Some(1000)
+        );
     }
 
     #[test]

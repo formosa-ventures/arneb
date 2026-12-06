@@ -189,7 +189,12 @@ result.
 The pass gives the joined scan a row count chosen so that
 `cardinality(Filter*(joined))` equals the cardinality estimate of the join
 it replaces (it probes the estimator once with a known count and scales), and
-copies the relations' column statistics. Later passes and the physical
+gives each scan column its own relation column's statistics. Statistics are
+keyed by column name, so a name two different relation columns share
+(`a.id`, `b.id`) gets none (the estimator's defaults) rather than one
+table's for both; a self-join's repeated name keeps them. Columns of a
+relation a `LEFT JOIN` fills with NULL get the estimator's null-extended
+null fraction, as under the join they replace. Later passes and the physical
 planner (build-side choice, broadcast vs partitioned) see the same estimate
 as before.
 

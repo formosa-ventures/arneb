@@ -2,7 +2,8 @@
 
 use arneb_common::diagnostic::{render_plan_error, SourceFile};
 use arneb_common::error::{
-    ArnebError, CatalogError, ConnectorError, DataErrorKind, ExecutionError, Location, PlanError,
+    ArnebError, CatalogError, ConnectorError, DataErrorKind, ExecutionError, Location, ParseError,
+    PlanError,
 };
 use serde_json::{json, Value};
 
@@ -127,6 +128,9 @@ impl TrinoError {
                 let (code, name) = data_error_code(*kind);
                 (code, name, USER_ERROR)
             }
+            ArnebError::Parse(ParseError::UnsupportedFeature(_)) => {
+                (13, "NOT_SUPPORTED", USER_ERROR)
+            }
             ArnebError::Parse(_) => (1, "SYNTAX_ERROR", USER_ERROR),
             ArnebError::Plan(e) => match e {
                 PlanError::TableNotFound(_) => (46, "TABLE_NOT_FOUND", USER_ERROR),
@@ -222,7 +226,6 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arneb_common::error::ParseError;
 
     #[test]
     fn classifies_common_errors() {
@@ -231,6 +234,14 @@ mod tests {
             None,
         );
         assert_eq!((e.code, e.name, e.kind), (1, "SYNTAX_ERROR", "USER_ERROR"));
+        let e = TrinoError::from_arneb(
+            &ArnebError::Parse(ParseError::UnsupportedFeature("INTERSECT ALL".into())),
+            None,
+        );
+        assert_eq!(
+            (e.code, e.name, e.kind),
+            (13, "NOT_SUPPORTED", "USER_ERROR")
+        );
         let e = TrinoError::from_arneb(
             &ArnebError::Plan(PlanError::TableNotFound("t".into())),
             None,

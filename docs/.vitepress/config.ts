@@ -3,13 +3,14 @@ import { defineConfig } from 'vitepress'
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   title: 'Arneb',
-  description: 'A distributed SQL query engine built in Rust',
+  description: 'One SQL engine, from your laptop to a cluster: Trino SQL in Rust on Apache Arrow',
   base: '/',
   // Internal planning docs, not part of the site.
   srcExclude: ['superpowers/**'],
 
   themeConfig: {
     nav: [
+      { text: 'Story', link: '/story/' },
       { text: 'Guide', link: '/guide/introduction' },
       { text: 'SQL Reference', link: '/sql/overview' },
       { text: 'Connectors', link: '/connectors/overview' },
@@ -28,23 +29,55 @@ export default defineConfig({
     sidebar: {
       '/guide/': [
         {
-          text: 'Guide',
+          text: 'Start',
           items: [
             { text: 'Introduction', link: '/guide/introduction' },
-            { text: 'Quickstart', link: '/guide/quickstart' },
-            { text: 'Configuration', link: '/guide/configuration' },
-            { text: 'Distributed Mode', link: '/guide/distributed' },
+            { text: 'Quickstart', link: '/guide/quickstart' }
+          ]
+        },
+        {
+          text: 'Without a Server',
+          items: [
             { text: 'SQL from the Command Line', link: '/guide/sql-cli' },
             { text: 'Embedding in Rust', link: '/guide/embedding' },
+            { text: 'MCP Server', link: '/guide/mcp' }
+          ]
+        },
+        {
+          text: 'Run a Server or Cluster',
+          items: [
+            { text: 'Configuration', link: '/guide/configuration' },
+            { text: 'Distributed Mode', link: '/guide/distributed' },
             { text: 'Kubernetes', link: '/guide/kubernetes' },
             { text: 'Access Control', link: '/guide/access-control' },
-            { text: 'HTTP API', link: '/guide/http-api' },
-            { text: 'MCP Server', link: '/guide/mcp' },
             { text: 'Observability', link: '/guide/observability' },
-            { text: 'Performance', link: '/guide/performance' },
-            { text: 'Trino Clients', link: '/guide/trino-clients' },
-            { text: 'Client Compatibility', link: '/guide/clients' },
             { text: 'Production Checklist', link: '/guide/production-checklist' }
+          ]
+        },
+        {
+          text: 'Connect',
+          items: [
+            { text: 'Client Compatibility', link: '/guide/clients' },
+            { text: 'Trino Clients', link: '/guide/trino-clients' },
+            { text: 'HTTP API', link: '/guide/http-api' }
+          ]
+        },
+        {
+          text: 'Measure',
+          items: [
+            { text: 'Performance', link: '/guide/performance' }
+          ]
+        }
+      ],
+      '/story/': [
+        {
+          text: 'The Story',
+          items: [
+            { text: 'Overview and Timeline', link: '/story/' },
+            { text: 'Phase 1 — One Node', link: '/story/phase-1' },
+            { text: 'Phase 2 — Many Nodes', link: '/story/phase-2' },
+            { text: 'Phase 3 — A Team, and Beyond', link: '/story/phase-3' },
+            { text: 'Roadmap', link: '/story/roadmap' }
           ]
         }
       ],

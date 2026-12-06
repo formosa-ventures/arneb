@@ -718,3 +718,59 @@ async fn json_columns_keep_the_order_of_the_file_keys() {
         .unwrap();
     assert_eq!(names(&all), ["b", "a", "c", "d"]);
 }
+
+/// #447: INTERSECT ALL and EXCEPT ALL fail with an error instead of
+/// returning the DISTINCT result.
+#[tokio::test]
+async fn intersect_all_and_except_all_fail_instead_of_dropping_all() {
+    let conn = Connection::open_in_memory().unwrap();
+    for (sql, named) in [
+        (
+            "SELECT x FROM (VALUES (1), (1), (2)) AS t(x) INTERSECT ALL SELECT x FROM (VALUES (1), (1)) AS u(x)",
+            "INTERSECT ALL",
+        ),
+        (
+            "SELECT x FROM (VALUES (1), (1), (2)) AS t(x) EXCEPT ALL SELECT x FROM (VALUES (1)) AS u(x)",
+            "EXCEPT ALL",
+        ),
+    ] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(err.contains(named), "{sql}: {err}");
+    }
+    // Without ALL the DISTINCT forms still answer.
+    let result = conn
+        .sql("SELECT x FROM (VALUES (1), (1), (2)) AS t(x) INTERSECT SELECT x FROM (VALUES (1), (1)) AS u(x)")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["1"]);
+}
+
+/// BY NAME set operations fail with an error instead of matching the
+/// columns by position (#448 review, #449).
+#[tokio::test]
+async fn by_name_set_operations_fail_instead_of_running_by_position() {
+    let conn = Connection::open_in_memory().unwrap();
+    for (sql, named) in [
+        (
+            "SELECT 1 AS a, 2 AS b UNION BY NAME SELECT 3 AS b, 4 AS a",
+            "UNION BY NAME",
+        ),
+        (
+            "SELECT 1 AS a UNION ALL BY NAME SELECT 1 AS a",
+            "UNION ALL BY NAME",
+        ),
+        (
+            "SELECT 1 AS a, 2 AS b INTERSECT BY NAME SELECT 2 AS b, 1 AS a",
+            "INTERSECT BY NAME",
+        ),
+    ] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(err.contains(named), "{sql}: {err}");
+    }
+    // Without BY NAME, UNION ALL still keeps both rows.
+    let result = conn
+        .sql("SELECT 1 AS a UNION ALL SELECT 1 AS a")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["1", "1"]);
+}

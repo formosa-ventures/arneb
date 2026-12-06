@@ -2150,4 +2150,145 @@ mod tests {
             assert!(err.contains(expected), "{sql}: {err}");
         }
     }
+
+    /// The set operation at the top of `sql`'s query body.
+    fn set_operator(sql: &str) -> ast::SetOperator {
+        let Statement::Query { query, .. } = parse(sql).unwrap() else {
+            panic!("expected a query: {sql}");
+        };
+        match query.body {
+            ast::QueryBody::SetOperation { op, .. } => op,
+            other => panic!("expected a set operation: {other:?}"),
+        }
+    }
+
+    /// INTERSECT ALL and EXCEPT ALL keep duplicates (`min(m, n)` and
+    /// `max(m - n, 0)` copies), which is not implemented: they are refused
+    /// rather than run as INTERSECT and EXCEPT, also inside a subquery or
+    /// a CTE.
+    #[test]
+    fn intersect_all_and_except_all_are_refused() {
+        for (sql, named) in [
+            (
+                "SELECT a FROM t INTERSECT ALL SELECT a FROM u",
+                "INTERSECT ALL",
+            ),
+            ("SELECT a FROM t EXCEPT ALL SELECT a FROM u", "EXCEPT ALL"),
+            (
+                "SELECT * FROM (SELECT a FROM t EXCEPT ALL SELECT a FROM u) s",
+                "EXCEPT ALL",
+            ),
+            (
+                "WITH c AS (SELECT a FROM t INTERSECT ALL SELECT a FROM u) SELECT * FROM c",
+                "INTERSECT ALL",
+            ),
+            (
+                "SELECT a FROM t UNION ALL (SELECT a FROM u INTERSECT ALL SELECT a FROM v)",
+                "INTERSECT ALL",
+            ),
+            // MINUS is EXCEPT; ALL BY NAME keeps duplicates too.
+            ("SELECT a FROM t MINUS ALL SELECT a FROM u", "MINUS ALL"),
+            (
+                "SELECT a FROM t INTERSECT ALL BY NAME SELECT a FROM u",
+                "INTERSECT ALL",
+            ),
+            (
+                "SELECT a FROM t EXCEPT ALL BY NAME SELECT a FROM u",
+                "EXCEPT ALL",
+            ),
+        ] {
+            match parse(sql) {
+                Err(ParseError::UnsupportedFeature(message)) => {
+                    assert!(message.contains(named), "{sql}: {message}")
+                }
+                other => panic!("{sql}: expected an unsupported-feature error, got {other:?}"),
+            }
+        }
+    }
+
+    /// BY NAME matches the two sides' columns by name, which is not
+    /// implemented: every BY NAME form of every set operation is refused
+    /// rather than run by position (UNION ALL BY NAME also dropped ALL).
+    #[test]
+    fn by_name_set_operations_are_refused() {
+        for (sql, named) in [
+            (
+                "SELECT a, b FROM t UNION BY NAME SELECT b, a FROM u",
+                "UNION BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t UNION ALL BY NAME SELECT b, a FROM u",
+                "UNION ALL BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t UNION DISTINCT BY NAME SELECT b, a FROM u",
+                "UNION DISTINCT BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t INTERSECT BY NAME SELECT b, a FROM u",
+                "INTERSECT BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t EXCEPT DISTINCT BY NAME SELECT b, a FROM u",
+                "EXCEPT DISTINCT BY NAME",
+            ),
+            (
+                "SELECT a, b FROM t MINUS BY NAME SELECT b, a FROM u",
+                "MINUS BY NAME",
+            ),
+            (
+                "SELECT * FROM (SELECT a FROM t UNION ALL BY NAME SELECT a FROM u) s",
+                "UNION ALL BY NAME",
+            ),
+            (
+                "WITH c AS (SELECT a FROM t UNION BY NAME SELECT a FROM u) SELECT * FROM c",
+                "UNION BY NAME",
+            ),
+        ] {
+            match parse(sql) {
+                Err(ParseError::UnsupportedFeature(message)) => {
+                    assert!(message.contains(named), "{sql}: {message}")
+                }
+                other => panic!("{sql}: expected an unsupported-feature error, got {other:?}"),
+            }
+        }
+    }
+
+    /// Without ALL, or with an explicit DISTINCT, they parse as before, and
+    /// UNION ALL is untouched.
+    #[test]
+    fn distinct_set_operations_still_parse() {
+        for (sql, op) in [
+            (
+                "SELECT a FROM t INTERSECT SELECT a FROM u",
+                ast::SetOperator::Intersect,
+            ),
+            (
+                "SELECT a FROM t INTERSECT DISTINCT SELECT a FROM u",
+                ast::SetOperator::Intersect,
+            ),
+            (
+                "SELECT a FROM t EXCEPT SELECT a FROM u",
+                ast::SetOperator::Except,
+            ),
+            (
+                "SELECT a FROM t EXCEPT DISTINCT SELECT a FROM u",
+                ast::SetOperator::Except,
+            ),
+            (
+                "SELECT a FROM t UNION ALL SELECT a FROM u",
+                ast::SetOperator::UnionAll,
+            ),
+            (
+                "SELECT a FROM t UNION SELECT a FROM u",
+                ast::SetOperator::Union,
+            ),
+            (
+                "SELECT a FROM t UNION DISTINCT SELECT a FROM u",
+                ast::SetOperator::Union,
+            ),
+        ] {
+            assert_eq!(set_operator(sql), op, "{sql}");
+        }
+    }
 }

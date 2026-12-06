@@ -44,3 +44,4 @@
 - [x] 7.1 An `INNER` join with an equality between the two sides that cannot join remotely (non-key type, cast) stays local, instead of shipping the product of the other keys
 - [x] 7.2 Unconstrained `numeric` is not a join key (Arneb reads it at `unconstrained_numeric_scale`); `numeric(p, s)` still is
 - [x] 7.3 Joined-scan column statistics per scan column: a name shared by two different relation columns gets none instead of the first table's; LEFT-filled columns get the null-extended null fraction
+- [x] 7.4 `is_scan_like` counts `RemoteJoinScanExec` as a leaf, so a bare joined scan takes the leaf hash shuffle as it did under a lifted filter

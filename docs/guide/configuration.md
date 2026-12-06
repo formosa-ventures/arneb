@@ -439,7 +439,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog) or a PostgreSQL database:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), a PostgreSQL database or a MySQL server:
 
 ```toml
 [[catalogs]]
@@ -458,7 +458,7 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)) or `"postgresql"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"postgresql"` or `"mysql"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
 
@@ -479,6 +479,12 @@ connection_url = "postgresql://127.0.0.1:5433/arneb"
 user = "arneb"
 password = "arneb"
 ```
+
+A MySQL catalog takes the same fields except `unconstrained_numeric_scale`,
+`aggregation_pushdown_enabled` and `topn_pushdown_enabled`. Its
+`connection_url` (`mysql://host:port`) must not carry the password, and its
+schemas are the server's databases, so set `default_schema`. See
+[MySQL](/connectors/mysql).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

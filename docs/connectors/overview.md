@@ -26,6 +26,7 @@ Connectors are registered through the `ConnectorFactory` and `ConnectorRegistry`
 - **Hive connector**: Activated for `[[catalogs]]` entries with `type = "hive"`
 - **Iceberg reader**: Used automatically by a `hive` catalog for tables with `table_type=ICEBERG` (read-only)
 - **PostgreSQL connector**: Activated for `[[catalogs]]` entries with `type = "postgresql"` (read-only)
+- **MySQL connector**: Activated for `[[catalogs]]` entries with `type = "mysql"` (read-only)
 
 ## Pushdown Optimization
 
@@ -46,3 +47,4 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [Hive](/connectors/hive) — Hive Metastore catalog with automatic table discovery
 - [Iceberg](/connectors/iceberg) — Apache Iceberg tables tracked by a Hive Metastore (read-only, current snapshot)
 - [PostgreSQL](/connectors/postgresql) — a PostgreSQL database as a read-only catalog, with filter/projection/limit pushdown and parallel key-range reads
+- [MySQL](/connectors/mysql) — a MySQL server as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads

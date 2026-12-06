@@ -15,8 +15,11 @@
 //!
 //! Pushed:
 //! - `INNER` joins with at least one `left_col = right_col` conjunct over
-//!   key columns ([`JOIN_KEY_COLUMNS_PROPERTY`]) of equal type. The other
-//!   `ON` conjuncts are lifted as filters (`L ⋈_{k ∧ r} R = σ_r(L ⋈_k R)`).
+//!   key columns ([`JOIN_KEY_COLUMNS_PROPERTY`]) of equal type, and no other
+//!   equality between the two sides (one on a column that is not a key,
+//!   e.g. a float, would be a local hash key: left above the scan, the
+//!   remote join would ship the product of the other keys). The other `ON`
+//!   conjuncts are lifted as filters (`L ⋈_{k ∧ r} R = σ_r(L ⋈_k R)`).
 //! - `LEFT` joins whose `ON` is only such equalities, and whose right input
 //!   has no filter (a filter on the NULL-filled side cannot move above the
 //!   join). Filters of the left input move above it unchanged.
@@ -35,6 +38,7 @@ use arneb_common::error::PlanError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_sql_parser::ast::{BinaryOp, JoinType};
 
+use crate::analyzer::predicate_pushdown::is_spanning_equality;
 use crate::analyzer::{AnalysisPass, AnalyzerContext};
 use crate::cost::{estimated_cardinality, CatalogStats};
 use crate::plan::{simple_column_projection_indices, JoinCondition, LogicalPlan, PlanExpr};
@@ -227,6 +231,13 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
             }
         }
         if kind != PushedJoinKind::Inner {
+            return None;
+        }
+        // An equality between the two sides that cannot join remotely
+        // (a key type the connector did not mark, a cast) is a hash key of
+        // the local join; left above the scan, the remote join would ship
+        // the product of the other keys and filter it here.
+        if is_spanning_equality(&conjunct, left_width) {
             return None;
         }
         // Join output columns are the joined scan's first columns.
@@ -883,6 +894,45 @@ mod tests {
         unchanged(join(nation("pg"), region("pg"), JoinType::Left, on));
         // Only a residual: nothing to join on remotely.
         unchanged(join(nation("pg"), region("pg"), JoinType::Inner, residual));
+    }
+
+    #[test]
+    fn inner_join_with_an_equality_that_cannot_join_remotely_is_refused() {
+        // n_regionkey = r_regionkey AND n_name = r_name: n_name is not a key.
+        unchanged(join(
+            nation("pg"),
+            region("pg"),
+            JoinType::Inner,
+            binary(eq(2, 3), BinaryOp::And, eq(1, 4)),
+        ));
+        // A float equality: r_ratio = r2.r_ratio.
+        unchanged(join(
+            region("pg"),
+            region("pg"),
+            JoinType::Inner,
+            binary(eq(0, 3), BinaryOp::And, eq(2, 5)),
+        ));
+        // An equality over expressions of both sides (a cast).
+        let cast = PlanExpr::Cast {
+            expr: Box::new(col(0)),
+            data_type: DataType::Int64,
+            span: None,
+        };
+        unchanged(join(
+            nation("pg"),
+            region("pg"),
+            JoinType::Inner,
+            binary(eq(2, 3), BinaryOp::And, binary(cast, BinaryOp::Eq, col(3))),
+        ));
+        // An equality inside one side is an ordinary residual.
+        let (out, _) = run(join(
+            nation("pg"),
+            region("pg"),
+            JoinType::Inner,
+            binary(eq(2, 3), BinaryOp::And, eq(0, 2)),
+        ));
+        let (_, filters, _) = pushed(&out);
+        assert_eq!(filters, vec![eq(0, 2)]);
     }
 
     #[test]

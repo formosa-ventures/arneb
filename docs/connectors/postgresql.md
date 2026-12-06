@@ -254,9 +254,15 @@ When both inputs of a join are tables of the same PostgreSQL catalog, Arneb
 sends the join to PostgreSQL as one statement. A chain of such joins, such as
 `region ⋈ nation ⋈ supplier`, becomes one statement too. Arneb pushes:
 
-- `INNER` joins with at least one `a.col = b.col` condition. Other conditions
-  in the `ON` clause are applied to the joined rows, in PostgreSQL when they
-  translate and in Arneb otherwise.
+- `INNER` joins with at least one `a.col = b.col` condition and no other
+  equality between the two tables that cannot be such a condition (an
+  equality on a column of another type, such as `float8`, `char(n)` or
+  `uuid`, or on an expression such as a cast). With one, the whole join runs
+  in Arneb: Arneb would join on all the equalities, while PostgreSQL would
+  join on the pushable ones only and send every combination they match.
+  Other conditions in the `ON` clause (`<`, `<>`, an equality within one
+  table) are applied to the joined rows, in PostgreSQL when they translate
+  and in Arneb otherwise.
 - `LEFT` joins whose `ON` clause has only such equalities and whose right
   table has no filter of its own.
 

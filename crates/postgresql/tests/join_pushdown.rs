@@ -230,9 +230,12 @@ async fn explain_shows_the_pushed_join_and_refusals_stay_local() {
     );
     assert!(!text.contains("Join:"), "{text}");
 
-    // char(n) keys are not pushed; neither is a join across catalogs.
+    // char(n) keys are not pushed; neither is a join with a second equality
+    // that cannot join remotely (float8), nor a join across catalogs.
     for sql in [
         "SELECT n_name FROM pg_on.tpch.nation n JOIN pg_on.tpch.region r ON n.n_name = r.r_name",
+        "SELECT a.id FROM pg_on.arneb_test.all_types a JOIN pg_on.arneb_test.all_types b \
+         ON a.id = b.id AND a.c_float8 = b.c_float8",
         "SELECT n_name FROM pg_on.tpch.nation JOIN pg_off.tpch.region ON n_regionkey = r_regionkey",
     ] {
         let text = explain(&manager, &registry, sql).await;

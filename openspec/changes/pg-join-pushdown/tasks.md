@@ -38,3 +38,7 @@
 - [x] 6.1 `docs/connectors/postgresql.md`: join pushdown section, switch, limitations
 - [x] 6.2 `docs/guide/configuration.md`: the new catalog option
 - [x] 6.3 Roadmap status lines (CLAUDE.md, README, `docs/story/phase-3.md`, `docs/story/roadmap.md`)
+
+## 7. Review follow-ups (#461)
+
+- [x] 7.1 An `INNER` join with an equality between the two sides that cannot join remotely (non-key type, cast) stays local, instead of shipping the product of the other keys

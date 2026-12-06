@@ -17,8 +17,10 @@ the leading columns.
 The planner SHALL push:
 
 - an `INNER` join with at least one `left = right` conjunct over key columns
-  of equal type; its other `ON` conjuncts SHALL become a filter above the
-  scan;
+  of equal type and no other equality between the two inputs; its other `ON`
+  conjuncts SHALL become a filter above the scan. An `INNER` join with an
+  equality between the two inputs that is not such a conjunct (a column
+  that is not a key, types that differ, an expression) SHALL NOT be pushed;
 - a `LEFT` join whose `ON` is only such equalities and whose right input has
   no filter; the right side's columns SHALL be nullable in the scan's schema.
 
@@ -64,7 +66,7 @@ Results SHALL be identical with the switch on and off.
 - **THEN** it is pushed and those rows come back with NULLs on the right
 
 #### Scenario: Unsafe joins stay local
-- **WHEN** the join key is a `char(n)` column, or the two tables are in different catalogs, or a `LEFT JOIN` has a filter on its right input
+- **WHEN** the join key is a `char(n)` column, or an `INNER JOIN` has a second equality on a `float8` column, or the two tables are in different catalogs, or a `LEFT JOIN` has a filter on its right input
 - **THEN** no remote statement contains a join and the result is unchanged
 
 #### Scenario: Aggregate over a pushed join

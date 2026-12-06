@@ -28,7 +28,8 @@ common shape.
   becomes one scan.
 - **What is pushed.** `INNER` joins with at least one `col = col` conjunct
   whose columns the connector marked as join keys and whose types are
-  equal. The other `ON` conjuncts become filters above the scan. `LEFT`
+  equal, and no equality between the two sides that is not such a
+  conjunct. The other `ON` conjuncts become filters above the scan. `LEFT`
   joins whose `ON` is only such equalities and whose right input has no
   filter. Anything else stays in Arneb.
 - **`arneb-rdbms`.** `RemoteJoin` resolves the spec to the remote tables and

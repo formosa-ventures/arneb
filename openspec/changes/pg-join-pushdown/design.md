@@ -88,9 +88,16 @@ the same tables never share stats or a data-source registration.
 ### 3. What the rule pushes
 
 - **INNER:** at least one `left_col = right_col` conjunct over key columns of
-  equal Arneb types. The other `ON` conjuncts become a filter above the
-  joined scan (they can then still reach PostgreSQL through normal filter
-  pushdown if they translate).
+  equal Arneb types, and no other equality whose two operands reference one
+  side each (a non-key or mismatched-type column, a cast). Such an equality
+  is a hash key of the local join; lifted above the scan it would make
+  PostgreSQL join on the other keys alone and ship their (possibly
+  many-to-many) product for Arneb to filter, so the join stays local. The
+  other `ON` conjuncts (non-equalities, equalities within one side) become a
+  filter above the joined scan (they can then still reach PostgreSQL through
+  normal filter pushdown if they translate). They do not change the
+  join's size: the local hash join also pairs rows on the equalities alone
+  and evaluates them on each pair.
 - **LEFT:** the `ON` is only such equalities, and the right input has no
   filter (a filter on the null-supplying side under a `LEFT JOIN` changes
   meaning when lifted). Left-input filters are lifted. The right side's

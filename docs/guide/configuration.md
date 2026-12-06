@@ -480,8 +480,9 @@ user = "arneb"
 password = "arneb"
 ```
 
-A MySQL catalog takes the same fields except `unconstrained_numeric_scale`,
-`aggregation_pushdown_enabled` and `topn_pushdown_enabled`. Its
+A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
+(see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
+[TopN pushdown](/connectors/mysql#topn-pushdown) for its two switches). Its
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See
 [MySQL](/connectors/mysql).

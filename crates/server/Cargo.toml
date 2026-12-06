@@ -100,6 +100,7 @@ volo-thrift = "0.12"
 pilota = "0.13"
 parquet = { workspace = true, features = ["arrow"] }
 object_store.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 arneb-state = { path = "../state", features = ["test-hooks"] }

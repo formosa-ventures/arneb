@@ -272,6 +272,51 @@ impl Connection {
         }
     }
 
+    /// Starts one SQL statement and returns its batches as the engine
+    /// produces them, so a large result never sits in memory whole: the
+    /// statement waits while a few batches are unread. Must be called
+    /// within a Tokio runtime, like [`Self::sql`].
+    ///
+    /// Dropping the stream stops the statement. [`Self::cancel`] stops it
+    /// too, and the next [`ResultStream::next`] fails with
+    /// [`Error::Cancelled`].
+    pub fn sql_stream(&self, sql: &str) -> ResultStream {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_BATCHES);
+        let engine = self.inner.engine.clone();
+        let sql = sql.to_string();
+        let task = AbortOnDrop(tokio::spawn(async move {
+            let mut sink = ChannelSink {
+                tx,
+                waiting: std::collections::VecDeque::new(),
+            };
+            let (plan, batches) = arneb_engine::execute_query_capped(
+                &sql,
+                engine.catalog_manager(),
+                engine.connector_registry(),
+                None,
+                engine.memory_pool(),
+                engine.query_memory_limit(),
+                Some(arneb_engine::RowCap {
+                    rows: usize::MAX,
+                    sink: &mut sink,
+                }),
+            )
+            .await?;
+            // A statement that is not a query (EXPLAIN, DDL) returns its
+            // batches instead of streaming them.
+            sink.waiting.extend(batches);
+            sink.flush().await;
+            Ok(arneb_execution::column_info_to_arrow_schema(&plan.schema()))
+        }));
+        ResultStream {
+            rx,
+            task: Some(task),
+            schema: None,
+            cancelled: self.inner.cancel.subscribe(),
+            ended: None,
+        }
+    }
+
     /// The engine behind this connection, for serving it over another
     /// interface (the `arneb mcp` command). Not a stable API.
     #[doc(hidden)]
@@ -456,6 +501,134 @@ impl Connection {
             ))),
             None => Ok(()),
         }
+    }
+}
+
+/// Batches a [`ResultStream`] lets the statement get ahead of its reader.
+const STREAM_BATCHES: usize = 4;
+
+/// Hands a streamed statement's batches to its [`ResultStream`].
+struct ChannelSink {
+    tx: tokio::sync::mpsc::Sender<RecordBatch>,
+    /// Pushed, not yet sent: [`arneb_engine::BatchSink::ready`] sends them.
+    waiting: std::collections::VecDeque<RecordBatch>,
+}
+
+impl ChannelSink {
+    async fn flush(&mut self) {
+        while let Some(batch) = self.waiting.pop_front() {
+            if self.tx.send(batch).await.is_err() {
+                // The reader is gone; the task is being aborted.
+                self.waiting.clear();
+            }
+        }
+    }
+}
+
+impl arneb_engine::BatchSink for ChannelSink {
+    fn push(&mut self, batch: RecordBatch) {
+        self.waiting.push_back(batch);
+    }
+
+    /// An embedded statement is never re-run, so there is nothing sent to
+    /// take back.
+    fn reset(&mut self) {
+        self.waiting.clear();
+    }
+
+    fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(self.flush())
+    }
+}
+
+/// The batches of a statement started with [`Connection::sql_stream`].
+pub struct ResultStream {
+    rx: tokio::sync::mpsc::Receiver<RecordBatch>,
+    /// Until the end has been reached: the statement, answering with its
+    /// result's columns.
+    task: Option<AbortOnDrop<std::result::Result<SchemaRef, ArnebError>>>,
+    schema: Option<SchemaRef>,
+    cancelled: watch::Receiver<u64>,
+    /// How the stream ended, once it has.
+    ended: Option<Ended>,
+}
+
+/// How a [`ResultStream`] ended, so later calls answer the same.
+#[derive(Debug, Clone)]
+enum Ended {
+    Done,
+    Cancelled,
+    /// The statement failed with this message.
+    Failed(String),
+}
+
+impl std::fmt::Debug for ResultStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResultStream").finish_non_exhaustive()
+    }
+}
+
+impl ResultStream {
+    /// The next batch; `Ok(None)` once every batch has been returned. A
+    /// statement that fails part-way fails here, after the batches it
+    /// produced before. The stream has ended after `Ok(None)` or an error,
+    /// and later calls answer the same way: `Ok(None)`, or an error again
+    /// ([`Error::Cancelled`], or [`Error::Invalid`] with the failure's
+    /// message), never a normal end after a failure.
+    pub async fn next(&mut self) -> Result<Option<RecordBatch>> {
+        match &self.ended {
+            None => {}
+            Some(Ended::Done) => return Ok(None),
+            Some(Ended::Cancelled) => return Err(Error::Cancelled),
+            Some(Ended::Failed(message)) => {
+                return Err(Error::Invalid(format!("the statement failed: {message}")))
+            }
+        }
+        let result = self.advance().await;
+        match &result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.ended = Some(Ended::Done),
+            Err(Error::Cancelled) => self.ended = Some(Ended::Cancelled),
+            Err(e) => self.ended = Some(Ended::Failed(e.to_string())),
+        }
+        result
+    }
+
+    async fn advance(&mut self) -> Result<Option<RecordBatch>> {
+        let received = tokio::select! {
+            // A cancel wins over a batch that is already waiting.
+            biased;
+            // An `Err` (the connection dropped) is no cancel: the branch
+            // is skipped and the statement runs on.
+            Ok(()) = self.cancelled.changed() => {
+                self.task = None;
+                return Err(Error::Cancelled);
+            }
+            received = self.rx.recv() => received,
+        };
+        if let Some(batch) = received {
+            if self.schema.is_none() {
+                self.schema = Some(batch.schema());
+            }
+            return Ok(Some(batch));
+        }
+        // Every batch is read: the statement has ended.
+        let Some(mut task) = self.task.take() else {
+            return Ok(None);
+        };
+        let schema = (&mut task.0)
+            .await
+            .map_err(|e| Error::Invalid(format!("the statement's task failed: {e}")))??;
+        // The batches' own schema when there were any: it carries the
+        // exact Arrow types the executor produced.
+        self.schema.get_or_insert(schema);
+        Ok(None)
+    }
+
+    /// The result's columns: known from the first batch, or once
+    /// [`Self::next`] has returned `Ok(None)` for a result with no rows.
+    pub fn schema(&self) -> Option<SchemaRef> {
+        self.schema.clone()
     }
 }
 

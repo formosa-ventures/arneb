@@ -38,6 +38,7 @@ async fn demo() -> arneb::Result<()> {
   - CSV columns are inferred from the header and the first 8 MiB.
   - Paths are local, or `s3://` URIs, with credentials from the standard AWS environment variables.
 - **`sql(&str)`** returns a `QueryResult`: its schema and batches, also available as a stream. Queries can also read files directly, with `read_parquet`, `read_csv`, `read_json` or `FROM 'path'` (see [Reading files](/sql/files)).
+- **`sql_stream(&str)`** returns a `ResultStream` whose `next()` yields batches as they are produced, holding the statement back while a few are unread, so a large result never sits in memory whole. Dropping the stream stops the statement. After `Ok(None)` or an error the stream has ended, and later calls answer the same.
 - **`tables()` and `table_schema(name)`** list the registered tables and give a table's columns as an Arrow schema.
 - **`prepare(sql)` and `Statement::query(&[Value])`** bind `$1`, `$2`, ... as typed literals. A string stays one value whatever it contains. The number of values must match the highest `$N`.
 - **`cancel()`** stops every running statement on the connection and its clones. To stop one statement, drop its `sql()` future.

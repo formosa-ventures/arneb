@@ -2831,3 +2831,60 @@ fn a_build_with_a_residual_keeps_the_key_and_the_compared_column() {
     columns.sort();
     assert_eq!(columns, ["ws_order_number", "ws_warehouse_sk"], "{step}");
 }
+
+// ---------------------------------------------------------------------------
+// A key constant crosses an outer join's equality to the side it fills.
+// ---------------------------------------------------------------------------
+
+/// The predicates of the filters directly over each scan of `table`
+/// (through column-only projections).
+fn filters_over_scans_of(plan: &LogicalPlan, table: &str) -> Vec<Vec<String>> {
+    fn scan_below(plan: &LogicalPlan, table: &str, predicates: &mut Vec<String>) -> bool {
+        match plan {
+            LogicalPlan::Filter { input, predicate } => {
+                predicates.push(predicate.to_string());
+                scan_below(input, table, predicates)
+            }
+            LogicalPlan::Projection { input, .. } => scan_below(input, table, predicates),
+            LogicalPlan::TableScan { table: t, .. } => t.table == table,
+            _ => false,
+        }
+    }
+    fn walk(plan: &LogicalPlan, table: &str, out: &mut Vec<Vec<String>>) {
+        let mut predicates = Vec::new();
+        if matches!(plan, LogicalPlan::Filter { .. }) && scan_below(plan, table, &mut predicates) {
+            out.push(predicates);
+            return;
+        }
+        if let LogicalPlan::TableScan { table: t, .. } = plan {
+            if t.table == table {
+                out.push(Vec::new());
+            }
+        }
+        for child in arneb_planner::plan_children(plan) {
+            walk(child, table, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, table, &mut out);
+    out
+}
+
+/// q78 LEFT JOINs the web and catalog sales of a year to the store sales
+/// of 2000 (`ws_sold_year = ss_sold_year`, `cs_sold_year = ss_sold_year`):
+/// every channel reads only that year's dates.
+#[test]
+fn every_channel_of_q78_reads_one_year() {
+    for (name, plan) in optimized_benchmark_plans("tpcds", &["q78"]) {
+        let dates = filters_over_scans_of(&plan, "date_dim");
+        assert_eq!(dates.len(), 3, "{name}: {dates:?}\n{plan}");
+        for predicates in &dates {
+            assert!(
+                predicates
+                    .iter()
+                    .any(|p| p.contains("d_year") && p.contains("2000")),
+                "{name}: a date_dim scan without the year: {dates:?}\n{plan}"
+            );
+        }
+    }
+}

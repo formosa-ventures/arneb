@@ -298,6 +298,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 24
+      start_period: 30s
 
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login

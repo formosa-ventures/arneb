@@ -73,13 +73,14 @@ for table in "${TABLES[@]}"; do
     run_sql "CREATE TABLE mysql.${MYSQL_SCHEMA}.${table} AS $(select_for_table "${table}")"
 done
 
-# Primary keys give the connector its key-range splits; ANALYZE TABLE makes
+# Primary keys give the connector its key-range splits. Adding one rebuilds
+# the table, which also refreshes InnoDB's statistics, so
 # information_schema.TABLES.TABLE_ROWS (the connector's row estimate)
-# reflect the load.
-echo "[3/3] Adding primary keys and analyzing..."
+# reflects the load. (ANALYZE TABLE returns a result set, which Trino's
+# system.execute refuses.)
+echo "[3/3] Adding primary keys..."
 for table in "${TABLES[@]}"; do
     mysql_execute "ALTER TABLE ${MYSQL_SCHEMA}.${table} ADD PRIMARY KEY ($(primary_key "${table}"))"
-    mysql_execute "ANALYZE TABLE ${MYSQL_SCHEMA}.${table}"
 done
 
 echo ""

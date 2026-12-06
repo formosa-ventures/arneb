@@ -148,7 +148,41 @@ INSERT INTO arneb_test.collations VALUES
 CREATE TABLE arneb_test.`MixedCase` (`Id` integer PRIMARY KEY, `Value` text);
 INSERT INTO arneb_test.`MixedCase` VALUES (1, 'one'), (2, 'two');
 
+-- Aggregate and TopN pushdown: NULLs in every column, an all-NULL group
+-- (grp 5), and strings that are equal under a case-insensitive or a
+-- PAD SPACE collation but not in Arneb ('b', 'B', 'b ', 'à').
+CREATE TABLE arneb_test.agg (
+  id      integer PRIMARY KEY,
+  grp     integer,
+  tiny    tinyint,
+  usmall  smallint unsigned,
+  flag    bit(1),
+  amount  decimal(10,2),
+  big     bigint,
+  dbl     double,
+  d       date,
+  dt      datetime(6),
+  ts      timestamp(6) NULL,
+  s_bin   varchar(10) COLLATE utf8mb4_0900_bin,
+  s_ci    varchar(10) COLLATE utf8mb4_0900_ai_ci,
+  s_pad   varchar(10) COLLATE utf8mb4_bin
+);
+
+INSERT INTO arneb_test.agg VALUES
+  (1, 1, -5, 10, b'1', 1.50, 10, 0.5, '2024-01-01', '2024-01-01 10:00:00.000001', '2024-01-01 10:00:00', 'b', 'b', 'b'),
+  (2, 1, 7, 20, b'0', -2.25, -3, 1.25, '2023-12-31', '2023-12-31 23:59:59.999999', '2023-12-31 23:59:59', 'B', 'B', 'B'),
+  (3, 2, NULL, 30, b'1', 100.00, NULL, NULL, '1999-05-05', NULL, NULL, 'b ', 'b ', 'b '),
+  (4, 2, 127, NULL, NULL, NULL, 5, 2.5, NULL, '2000-02-29 00:00:00', '2000-02-29 00:00:00', 'à', 'à', 'à'),
+  (5, NULL, -128, 65535, b'1', 0.01, 0, -1.0, '2024-01-01', '2024-01-01 10:00:00.000001', '2038-01-19 03:14:07', NULL, NULL, NULL),
+  (6, NULL, 0, 0, NULL, 3.33, 9, 3.0, '2010-10-10', '1990-01-01 00:00:00', NULL, 'a', 'a', 'a'),
+  (7, 3, 1, 1, b'0', 3.33, 1, 0.1, '2010-10-10', '2010-10-10 10:10:10', '2010-10-10 10:10:10', 'A', 'A', 'A'),
+  (8, 3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (9, 4, 2, 2, b'1', 9.99, 2, 0.2, '2020-02-02', '2020-02-02 02:02:02', '2020-02-02 02:02:02', 'z', 'z', 'z'),
+  (10, 4, 3, 3, b'1', -0.01, 3, 0.3, '2020-02-03', '2020-02-03 03:03:03', '2020-02-03 03:03:03', 'Z', 'Z', 'Z'),
+  (11, 1, 4, 4, b'0', 0.00, 4, 0.4, '2021-01-01', '2021-01-01 00:00:00', '2021-01-01 00:00:00', 'b', 'b', 'b'),
+  (12, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+
 CREATE VIEW arneb_test.keyed_view AS SELECT id, grp FROM arneb_test.keyed WHERE grp = 0;
 
 ANALYZE TABLE tpch.region, tpch.nation, arneb_test.all_types, arneb_test.keyed,
-  arneb_test.collations, arneb_test.`MixedCase`;
+  arneb_test.collations, arneb_test.`MixedCase`, arneb_test.agg;

@@ -1,0 +1,643 @@
+//! Aggregate and TopN pushdown: which aggregates, grouping keys and sort
+//! keys MySQL evaluates exactly as Arneb does, and the SQL for them.
+//!
+//! Everything here is all-or-nothing: a request that contains one
+//! operation MySQL could answer differently is refused (`None`), and Arneb
+//! runs the whole aggregate or TopN itself.
+
+use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
+use arneb_execution::{AggregatePushdown, TopNPushdown};
+use arneb_planner::PlanExpr;
+use arneb_rdbms::{
+    translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
+};
+
+use crate::decode::Kind;
+use crate::types::{base_type, has_exact_collation, is_unsigned, unsupported_type};
+use crate::MysqlDialect;
+
+/// Whether MySQL orders, groups and compares this column exactly as Arneb
+/// does: integers, decimals, `date`, `datetime`, `timestamp` (read in UTC),
+/// and `varchar` / `text` columns with an exact collation (`*_bin` or
+/// `binary`, `NO PAD`: UTF-8 byte order is code-point order, which is
+/// Arneb's string order). Floats, `char(n)`, `bit`, `enum`, `set`, `json`,
+/// binary strings and other collations are refused.
+pub(crate) fn exact_order(remote: &RemoteColumn, input: &ColumnInfo) -> bool {
+    let remote_type = remote.remote_type.as_str();
+    if unsupported_type(remote_type).is_some() {
+        return false;
+    }
+    match (base_type(remote_type), &input.data_type) {
+        (
+            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint",
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+        ) => true,
+        ("bigint", DataType::Decimal128 { .. }) => is_unsigned(remote_type),
+        ("decimal" | "numeric", DataType::Decimal128 { .. })
+        | ("date", DataType::Date32)
+        | ("datetime" | "timestamp", DataType::Timestamp { .. }) => true,
+        ("varchar" | "tinytext" | "text" | "mediumtext" | "longtext", DataType::Utf8) => {
+            has_exact_collation(remote_type)
+        }
+        _ => false,
+    }
+}
+
+/// The pre-aggregate / pre-limit predicates as MySQL SQL, only when every
+/// one translates exactly (no local re-check runs above a pushed aggregate
+/// or TopN).
+pub(crate) fn exact_filters(
+    filters: &[PlanExpr],
+    schema: &[ColumnInfo],
+    table: &RemoteTable,
+) -> Option<Translation> {
+    let translation = translate_filters(
+        filters,
+        schema,
+        table,
+        &MysqlDialect,
+        TranslateOptions::default(),
+    );
+    translation.complete.then_some(translation)
+}
+
+/// A validated remote aggregate.
+#[derive(Debug)]
+pub(crate) struct AggregateSql {
+    /// Select expressions in output order.
+    pub(crate) select: Vec<String>,
+    /// Grouping expressions.
+    pub(crate) group_by: Vec<String>,
+    /// Output column names and decoders in select-list order.
+    pub(crate) kinds: Vec<(String, Kind)>,
+    /// Predicates applied before aggregation.
+    pub(crate) filters: Translation,
+}
+
+/// Plan an aggregate MySQL computes exactly, with results that decode to
+/// the requested output types.
+pub(crate) fn plan_aggregate(
+    table: &RemoteTable,
+    schema: &[ColumnInfo],
+    request: &AggregatePushdown<'_>,
+) -> Option<AggregateSql> {
+    if (request.group_by.is_empty() && request.aggregates.is_empty())
+        || request.output_schema.len() != request.group_by.len() + request.aggregates.len()
+    {
+        return None;
+    }
+    let filters = exact_filters(request.filters, schema, table)?;
+
+    let mut group_by = Vec::with_capacity(request.group_by.len());
+    let mut kinds = Vec::with_capacity(request.output_schema.len());
+    for (expr, output) in request.group_by.iter().zip(request.output_schema) {
+        let (remote, input, sql) = resolve_column(expr, table, schema)?;
+        if input.data_type != output.data_type || !exact_order(remote, input) {
+            return None;
+        }
+        kinds.push((
+            output.name.clone(),
+            Kind::for_column(&output.name, &remote.remote_type, &output.data_type).ok()?,
+        ));
+        group_by.push(sql);
+    }
+
+    let mut select = group_by.clone();
+    for (expr, output) in request
+        .aggregates
+        .iter()
+        .zip(&request.output_schema[group_by.len()..])
+    {
+        let (sql, remote_type) = render_aggregate(expr, table, schema, output, request.partial)?;
+        kinds.push((
+            output.name.clone(),
+            Kind::for_column(&output.name, &remote_type, &output.data_type).ok()?,
+        ));
+        select.push(sql);
+    }
+    Some(AggregateSql {
+        select,
+        group_by,
+        kinds,
+        filters,
+    })
+}
+
+fn resolve_column<'a, 'b>(
+    expr: &PlanExpr,
+    table: &'a RemoteTable,
+    schema: &'b [ColumnInfo],
+) -> Option<(&'a RemoteColumn, &'b ColumnInfo, String)> {
+    let PlanExpr::Column { index, .. } = expr else {
+        return None;
+    };
+    let remote = table.columns.get(*index)?;
+    Some((
+        remote,
+        schema.get(*index)?,
+        MysqlDialect.quote_identifier(&remote.name),
+    ))
+}
+
+/// One aggregate call as MySQL SQL plus the remote type its result decodes
+/// from.
+///
+/// MySQL's result types differ from Arneb's (Trino's): `SUM` of integers
+/// is `DECIMAL`, `AVG` is `DECIMAL` with four more fractional digits, and
+/// `BIT_AND` / `BIT_OR` of no rows are all-ones. So:
+/// - `SUM` of a narrow integer (Arneb `BIGINT` result) decodes the
+///   `DECIMAL` text as a `BIGINT`, failing like Arneb on overflow;
+/// - `SUM(decimal(p,s))`, p < 38, keeps MySQL's exact decimal at scale `s`;
+/// - `AVG` of a narrow integer averages it as `DOUBLE`, like Arneb;
+/// - `BOOL_AND` / `BOOL_OR` of `bit(1)` are `MIN` / `MAX` of `col + 0`
+///   (NULL for no non-NULL values, as in Arneb).
+fn render_aggregate(
+    expr: &PlanExpr,
+    table: &RemoteTable,
+    schema: &[ColumnInfo],
+    output: &ColumnInfo,
+    partial: bool,
+) -> Option<(String, String)> {
+    let PlanExpr::Function {
+        name,
+        args,
+        distinct: false,
+        order_by: None,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let name = name.to_ascii_uppercase();
+    if name == "COUNT" && output.data_type == DataType::Int64 {
+        let arg = match args.as_slice() {
+            [] | [PlanExpr::Wildcard] => "*".into(),
+            [PlanExpr::Literal {
+                value: ScalarValue::Null,
+                ..
+            }] => "NULL".into(),
+            [PlanExpr::Literal { .. }] => "*".into(),
+            [expr] => {
+                let (remote, input, sql) = resolve_column(expr, table, schema)?;
+                // Arneb would fail reading an unsupported column; so must we.
+                Kind::for_column(&input.name, &remote.remote_type, &input.data_type).ok()?;
+                sql
+            }
+            _ => return None,
+        };
+        return Some((format!("COUNT({arg})"), "bigint".into()));
+    }
+    let [arg] = args.as_slice() else { return None };
+    let (remote, input, sql) = resolve_column(arg, table, schema)?;
+    let remote_type = remote.remote_type.as_str();
+    if unsupported_type(remote_type).is_some() {
+        return None;
+    }
+    let base = base_type(remote_type);
+    let narrow_int = matches!(
+        base,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer"
+    ) && matches!(
+        input.data_type,
+        DataType::Int8 | DataType::Int16 | DataType::Int32
+    );
+    match (name.as_str(), &output.data_type) {
+        ("BOOL_AND" | "BOOL_OR", DataType::Boolean)
+            if base == "bit" && input.data_type == DataType::Boolean =>
+        {
+            let f = if name == "BOOL_AND" { "MIN" } else { "MAX" };
+            Some((format!("{f}({sql} + 0)"), "bit".into()))
+        }
+        // SUM(bigint) can exceed i64 within one split before the splits'
+        // sums are combined; Arneb sums it with its own overflow rules.
+        ("SUM", DataType::Int64) if narrow_int => Some((format!("SUM({sql})"), "bigint".into())),
+        (
+            "SUM",
+            DataType::Decimal128 {
+                precision: 38,
+                scale,
+            },
+        ) => match &input.data_type {
+            DataType::Decimal128 {
+                precision,
+                scale: input_scale,
+            } if matches!(base, "decimal" | "numeric")
+                && *precision < 38
+                && input_scale == scale =>
+            {
+                Some((format!("SUM({sql})"), "decimal".into()))
+            }
+            _ => None,
+        },
+        ("AVG", DataType::Float64) if !partial && narrow_int => {
+            Some((format!("AVG(CAST({sql} AS DOUBLE))"), "double".into()))
+        }
+        ("MIN" | "MAX", data_type)
+            if data_type == &input.data_type && exact_order(remote, input) =>
+        {
+            Some((format!("{name}({sql})"), remote.remote_type.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// How a TopN runs remotely.
+#[derive(Debug)]
+pub(crate) enum TopNPlan {
+    /// Ordered by the single integer primary key: one statement.
+    PrimaryKey(String),
+    /// Any other exact ordering, standalone: one statement.
+    Complete(String),
+    /// Distributed: one statement per split, each returning its first
+    /// `limit` rows; Arneb takes the global TopN.
+    Partial(Vec<String>),
+}
+
+impl TopNPlan {
+    pub(crate) fn statements(&self) -> Vec<String> {
+        match self {
+            Self::PrimaryKey(sql) | Self::Complete(sql) => vec![sql.clone()],
+            Self::Partial(sql) => sql.clone(),
+        }
+    }
+
+    pub(crate) fn scan_name(&self) -> &'static str {
+        match self {
+            Self::PrimaryKey(_) => "RemotePrimaryKeyTopNExec",
+            Self::Complete(_) => "RemoteTopNExec",
+            Self::Partial(_) => "RemotePartialTopNExec",
+        }
+    }
+}
+
+/// `ORDER BY` terms for one sort key. MySQL has no `NULLS FIRST/LAST` and
+/// sorts NULL below every value (first ascending, last descending); when
+/// the requested NULL placement differs, a leading `col IS NULL` term puts
+/// it right. A column that cannot be NULL needs no such term.
+pub(crate) fn order_terms(column: &str, nullable: bool, asc: bool, nulls_first: bool) -> String {
+    let direction = if asc { "ASC" } else { "DESC" };
+    if nullable && nulls_first != asc {
+        let nulls = if nulls_first { "DESC" } else { "ASC" };
+        format!("{column} IS NULL {nulls}, {column} {direction}")
+    } else {
+        format!("{column} {direction}")
+    }
+}
+
+/// Plan a TopN whose order MySQL reproduces exactly. `select` renders the
+/// `SELECT … WHERE …` for a split range (or the whole table).
+pub(crate) fn plan_topn(
+    table: &RemoteTable,
+    schema: &[ColumnInfo],
+    primary_key: Option<&str>,
+    partitions: usize,
+    request: &TopNPushdown<'_>,
+    select: impl Fn(&Translation, Option<usize>) -> Option<String>,
+) -> Option<(TopNPlan, Vec<(String, Kind)>)> {
+    if request.output_schema.len() != request.projection.len()
+        || i64::try_from(request.limit).is_err()
+    {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut keys = Vec::new();
+    for sort in request.order_by {
+        let (remote, input, sql) = resolve_column(&sort.expr, table, schema)?;
+        if !exact_order(remote, input) {
+            return None;
+        }
+        terms.push(order_terms(
+            &sql,
+            input.nullable,
+            sort.asc,
+            sort.nulls_first,
+        ));
+        keys.push(remote.name.as_str());
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    let filters = exact_filters(request.filters, schema, table)?;
+    let tail = format!(" ORDER BY {} LIMIT {}", terms.join(", "), request.limit);
+    let statement = |partition| Some(format!("{}{tail}", select(&filters, partition)?));
+    let plan = if keys.len() == 1 && Some(keys[0]) == primary_key {
+        TopNPlan::PrimaryKey(statement(None)?)
+    } else if request.partial {
+        TopNPlan::Partial(
+            (0..partitions)
+                .map(|p| statement(Some(p)))
+                .collect::<Option<_>>()?,
+        )
+    } else {
+        TopNPlan::Complete(statement(None)?)
+    };
+    let kinds = request
+        .projection
+        .iter()
+        .zip(request.output_schema)
+        .map(|(i, c)| {
+            let remote = table.columns.get(*i)?;
+            Some((
+                c.name.clone(),
+                Kind::for_column(&c.name, &remote.remote_type, &c.data_type).ok()?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((plan, kinds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arneb_planner::SortExpr;
+    use arneb_sql_parser::ast::BinaryOp;
+
+    fn col(index: usize) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: format!("c{index}"),
+            span: None,
+        }
+    }
+
+    fn call(name: &str, arg: PlanExpr, distinct: bool) -> PlanExpr {
+        PlanExpr::Function {
+            name: name.into(),
+            args: vec![arg],
+            distinct,
+            order_by: None,
+            span: None,
+        }
+    }
+
+    fn info(name: &str, data_type: DataType) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+        }
+    }
+
+    fn table(columns: &[(&str, &str, DataType)]) -> (RemoteTable, Vec<ColumnInfo>) {
+        let remote = RemoteTable {
+            schema: "db".into(),
+            name: "t".into(),
+            columns: columns
+                .iter()
+                .map(|(name, remote_type, _)| RemoteColumn {
+                    name: (*name).into(),
+                    remote_type: (*remote_type).into(),
+                })
+                .collect(),
+        };
+        let schema = columns
+            .iter()
+            .map(|(name, _, data_type)| info(name, data_type.clone()))
+            .collect();
+        (remote, schema)
+    }
+
+    fn decimal(precision: u8, scale: i8) -> DataType {
+        DataType::Decimal128 { precision, scale }
+    }
+
+    fn timestamp(timezone: Option<&str>) -> DataType {
+        DataType::Timestamp {
+            unit: arneb_common::types::TimeUnit::Microsecond,
+            timezone: timezone.map(String::from),
+        }
+    }
+
+    #[test]
+    fn exact_order_follows_collation_and_type() {
+        let cases = [
+            ("int", DataType::Int32, true),
+            ("tinyint", DataType::Int8, true),
+            ("int unsigned", DataType::Int64, true),
+            ("bigint unsigned", decimal(20, 0), true),
+            ("decimal", decimal(12, 2), true),
+            ("date", DataType::Date32, true),
+            ("datetime", timestamp(None), true),
+            ("timestamp", timestamp(Some("UTC")), true),
+            ("varchar bin", DataType::Utf8, true),
+            ("text bin", DataType::Utf8, true),
+            ("varchar", DataType::Utf8, false),
+            ("char bin", DataType::Char(3), false),
+            ("double", DataType::Float64, false),
+            ("float", DataType::Float32, false),
+            ("bit", DataType::Boolean, false),
+            ("enum", DataType::Utf8, false),
+            ("json", DataType::Utf8, false),
+            ("varbinary", DataType::Binary, false),
+            ("!time", DataType::Utf8, false),
+        ];
+        for (remote_type, data_type, expected) in cases {
+            let remote = RemoteColumn {
+                name: "c".into(),
+                remote_type: remote_type.into(),
+            };
+            assert_eq!(
+                exact_order(&remote, &info("c", data_type)),
+                expected,
+                "{remote_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_sql_and_result_decoding() {
+        let (remote, schema) = table(&[
+            ("i", "int", DataType::Int32),
+            ("u", "smallint unsigned", DataType::Int32),
+            ("b", "bigint", DataType::Int64),
+            ("m", "decimal", decimal(12, 2)),
+            ("w", "decimal", decimal(38, 2)),
+            ("f", "bit", DataType::Boolean),
+            ("s", "varchar bin", DataType::Utf8),
+            ("ci", "varchar", DataType::Utf8),
+            ("x", "double", DataType::Float64),
+        ]);
+        let case = |name: &str, arg: usize, output: DataType, partial: bool| {
+            render_aggregate(
+                &call(name, col(arg), false),
+                &remote,
+                &schema,
+                &info("out", output),
+                partial,
+            )
+            .map(|(sql, remote_type)| format!("{sql} as {remote_type}"))
+        };
+        let both = |name, arg, output: DataType| {
+            let complete = case(name, arg, output.clone(), false);
+            assert_eq!(complete, case(name, arg, output, true), "{name}");
+            complete
+        };
+        assert_eq!(
+            both("SUM", 0, DataType::Int64).as_deref(),
+            Some("SUM(`i`) as bigint")
+        );
+        assert_eq!(
+            both("SUM", 1, DataType::Int64).as_deref(),
+            Some("SUM(`u`) as bigint")
+        );
+        assert_eq!(both("SUM", 2, DataType::Int64), None);
+        assert_eq!(
+            both("SUM", 3, decimal(38, 2)).as_deref(),
+            Some("SUM(`m`) as decimal")
+        );
+        assert_eq!(both("SUM", 4, decimal(38, 2)), None);
+        assert_eq!(both("SUM", 8, DataType::Float64), None);
+        assert_eq!(
+            case("AVG", 0, DataType::Float64, false).as_deref(),
+            Some("AVG(CAST(`i` AS DOUBLE)) as double")
+        );
+        assert_eq!(case("AVG", 0, DataType::Float64, true), None);
+        assert_eq!(case("AVG", 3, decimal(12, 2), false), None);
+        assert_eq!(
+            both("BOOL_AND", 5, DataType::Boolean).as_deref(),
+            Some("MIN(`f` + 0) as bit")
+        );
+        assert_eq!(
+            both("BOOL_OR", 5, DataType::Boolean).as_deref(),
+            Some("MAX(`f` + 0) as bit")
+        );
+        assert_eq!(both("BOOL_AND", 0, DataType::Boolean), None);
+        assert_eq!(
+            both("MAX", 6, DataType::Utf8).as_deref(),
+            Some("MAX(`s`) as varchar bin")
+        );
+        assert_eq!(both("MAX", 7, DataType::Utf8), None);
+        assert_eq!(both("MIN", 8, DataType::Float64), None);
+        assert_eq!(both("MIN", 5, DataType::Boolean), None);
+        assert_eq!(
+            both("COUNT", 7, DataType::Int64).as_deref(),
+            Some("COUNT(`ci`) as bigint")
+        );
+        let distinct = call("COUNT", col(0), true);
+        assert!(render_aggregate(
+            &distinct,
+            &remote,
+            &schema,
+            &info("n", DataType::Int64),
+            false
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn group_keys_and_filters_must_be_exact() {
+        let (remote, schema) = table(&[
+            ("k", "int", DataType::Int32),
+            ("s", "varchar bin", DataType::Utf8),
+            ("ci", "varchar", DataType::Utf8),
+        ]);
+        let request = |group_by: &[PlanExpr], filters: &[PlanExpr], output: &[ColumnInfo]| {
+            plan_aggregate(
+                &remote,
+                &schema,
+                &AggregatePushdown {
+                    group_by,
+                    aggregates: &[],
+                    filters,
+                    output_schema: output,
+                    partial: false,
+                },
+            )
+        };
+        let plan = request(&[col(0), col(1)], &[], &schema[..2]).unwrap();
+        assert_eq!(plan.select, ["`k`", "`s`"]);
+        assert_eq!(plan.group_by, ["`k`", "`s`"]);
+        assert!(request(&[col(2)], &[], &schema[2..]).is_none());
+        let exact = PlanExpr::BinaryOp {
+            left: Box::new(col(1)),
+            op: BinaryOp::Eq,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Utf8("b".into()),
+                span: None,
+            }),
+            span: None,
+        };
+        let plan = request(&[col(0)], std::slice::from_ref(&exact), &schema[..1]).unwrap();
+        assert_eq!(plan.filters.conjuncts, ["(`s` = 'b')"]);
+        let PlanExpr::BinaryOp { op, right, .. } = &exact else {
+            unreachable!()
+        };
+        let inexact = PlanExpr::BinaryOp {
+            left: Box::new(col(2)),
+            op: *op,
+            right: right.clone(),
+            span: None,
+        };
+        assert!(request(&[col(0)], &[inexact], &schema[..1]).is_none());
+        assert!(request(&[], &[], &[]).is_none());
+    }
+
+    #[test]
+    fn null_ordering_terms() {
+        // MySQL puts NULL first ascending and last descending.
+        assert_eq!(order_terms("`c`", true, true, true), "`c` ASC");
+        assert_eq!(order_terms("`c`", true, false, false), "`c` DESC");
+        assert_eq!(
+            order_terms("`c`", true, true, false),
+            "`c` IS NULL ASC, `c` ASC"
+        );
+        assert_eq!(
+            order_terms("`c`", true, false, true),
+            "`c` IS NULL DESC, `c` DESC"
+        );
+        assert_eq!(order_terms("`c`", false, true, false), "`c` ASC");
+    }
+
+    #[test]
+    fn topn_strategies() {
+        let (remote, schema) = table(&[
+            ("id", "int", DataType::Int32),
+            ("s", "varchar bin", DataType::Utf8),
+            ("ci", "varchar", DataType::Utf8),
+        ]);
+        let sort = |index, asc| SortExpr {
+            expr: col(index),
+            asc,
+            nulls_first: false,
+        };
+        let select = |_: &Translation, partition: Option<usize>| {
+            Some(format!("SELECT * FROM t /* {partition:?} */"))
+        };
+        let plan = |order_by: &[SortExpr], partial| {
+            plan_topn(
+                &remote,
+                &schema,
+                Some("id"),
+                3,
+                &TopNPushdown {
+                    projection: &[0, 1],
+                    output_schema: &schema[..2],
+                    order_by,
+                    filters: &[],
+                    limit: 7,
+                    partial,
+                },
+                select,
+            )
+            .map(|(plan, _)| plan)
+        };
+        let Some(TopNPlan::PrimaryKey(sql)) = plan(&[sort(0, false)], true) else {
+            panic!("primary key")
+        };
+        assert_eq!(sql, "SELECT * FROM t /* None */ ORDER BY `id` DESC LIMIT 7");
+        let Some(TopNPlan::Complete(sql)) = plan(&[sort(1, true)], false) else {
+            panic!("complete")
+        };
+        assert!(
+            sql.ends_with("ORDER BY `s` IS NULL ASC, `s` ASC LIMIT 7"),
+            "{sql}"
+        );
+        let Some(TopNPlan::Partial(sql)) = plan(&[sort(1, true), sort(0, true)], true) else {
+            panic!("partial")
+        };
+        assert_eq!(sql.len(), 3);
+        assert!(sql[2].contains("/* Some(2) */"));
+        assert!(plan(&[sort(2, true)], false).is_none());
+        assert!(plan(&[], false).is_none());
+    }
+}

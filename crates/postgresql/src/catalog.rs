@@ -256,6 +256,8 @@ pub struct PostgresTable {
     split: SplitPlan,
     primary_key: Option<String>,
     topn_pushdown_enabled: bool,
+    /// The catalog name when join pushdown is enabled.
+    join_group: Option<String>,
     row_count: Option<u64>,
 }
 
@@ -274,6 +276,20 @@ impl TableProvider for PostgresTable {
         let mut props = HashMap::new();
         self.remote.write_properties(&mut props);
         self.split.write_properties(&mut props);
+        if let Some(group) = &self.join_group {
+            use arneb_planner::remote_join::{JOIN_GROUP_PROPERTY, JOIN_KEY_COLUMNS_PROPERTY};
+            let keys = self
+                .remote
+                .columns
+                .iter()
+                .zip(&self.columns)
+                .enumerate()
+                .filter(|(_, (remote, input))| crate::dialect::join_key_column(remote, input))
+                .map(|(index, _)| index.to_string())
+                .collect::<Vec<_>>();
+            props.insert(JOIN_GROUP_PROPERTY.into(), group.clone());
+            props.insert(JOIN_KEY_COLUMNS_PROPERTY.into(), keys.join(","));
+        }
         if self.topn_pushdown_enabled {
             let additional = self
                 .remote
@@ -429,6 +445,10 @@ async fn load_table(
         split,
         primary_key,
         topn_pushdown_enabled: state.config.topn_pushdown_enabled,
+        join_group: state
+            .config
+            .join_pushdown_enabled
+            .then(|| state.name.clone()),
         row_count,
     })))
 }

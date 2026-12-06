@@ -12,14 +12,18 @@
 //! - [`SplitPlan`] / [`plan_splits`]: primary-key range splits, planned once
 //!   on the coordinator and carried to every node in the table-scan
 //!   properties so all nodes agree on the partitions.
+//! - [`RemoteJoin`] / [`build_join_select`]: a join the planner pushed
+//!   (`arneb_planner::remote_join`) as one remote statement.
 //!
 //! See `openspec/changes/rdbms-postgresql-connector/design.md`.
 
+mod join;
 mod select;
 mod split;
 mod table;
 mod translate;
 
+pub use join::{build_join_aggregate_select, build_join_select, RemoteJoin};
 pub use select::{build_aggregate_select, build_select};
 pub use split::{plan_splits, SplitPlan, SplitRange};
 pub use table::{RemoteColumn, RemoteTable, TABLE_META_PROPERTY};

@@ -774,3 +774,36 @@ async fn by_name_set_operations_fail_instead_of_running_by_position() {
         .unwrap();
     assert_eq!(first_column(&result), ["1", "1"]);
 }
+
+/// A timestamp cast to VARCHAR reads as in Trino: a space between date and
+/// time, and fractional digits only when there are any (#464). Both the
+/// plan-time fold of a literal and the cast of a column.
+#[tokio::test]
+async fn timestamps_cast_to_varchar_as_trino_writes_them() {
+    let conn = Connection::open_in_memory().unwrap();
+    let literal = conn
+        .sql("SELECT CAST(TIMESTAMP '2020-01-01 00:00:02' AS VARCHAR)")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&literal), ["2020-01-01 00:00:02"]);
+
+    conn.sql("CREATE TABLE t (ts TIMESTAMP)").await.unwrap();
+    conn.sql(
+        "INSERT INTO t VALUES (TIMESTAMP '2020-01-01 00:00:02'), \
+         (TIMESTAMP '2020-01-01 00:00:02.25'), (TIMESTAMP '2020-01-01 00:00:02.123456')",
+    )
+    .await
+    .unwrap();
+    let column = conn
+        .sql("SELECT CAST(ts AS VARCHAR) FROM t ORDER BY ts")
+        .await
+        .unwrap();
+    assert_eq!(
+        first_column(&column),
+        [
+            "2020-01-01 00:00:02",
+            "2020-01-01 00:00:02.123456",
+            "2020-01-01 00:00:02.250",
+        ]
+    );
+}

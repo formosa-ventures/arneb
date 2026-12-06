@@ -117,6 +117,14 @@ fn cast_to_array(value: &ScalarValue, target: &DataType) -> Result<ArrayRef, Pla
     };
     cast_fractional_to_integer(&source_array, &target_arrow, &options)
         .and_then(|result| match result {
+            Some(result) => Ok(Some(result)),
+            None => arneb_common::timestamp_text::cast_timestamp_to_text(
+                &source_array,
+                &target_arrow,
+                &options,
+            ),
+        })
+        .and_then(|result| match result {
             Some(result) => Ok(result),
             None => cast_with_options(&source_array, &target_arrow, &options),
         })

@@ -299,6 +299,37 @@ fn a_closed_stdout_ends_the_run_quietly() {
     }
 }
 
+/// #473: with `--format parquet`, meta command rows go to stdout, not into
+/// the Parquet file; a closed stdout ends that run quietly too.
+#[test]
+fn a_closed_stdout_ends_a_parquet_run_quietly() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("k.csv");
+    std::fs::write(&file, "k\n1\n").unwrap();
+    let out = dir.path().join("o.parquet");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["sql", path(&file), "--format", "parquet", "-o", path(&out)])
+        .args(["-c", ".tables"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Closed before the first write: the process starts slower than this.
+    drop(child.stdout.take());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+}
+
 /// #434: a file given on the command line is read-only, and says so.
 #[test]
 fn writing_a_file_table_names_it_read_only() {

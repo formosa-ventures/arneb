@@ -253,6 +253,8 @@ impl PostgresSchema {
 pub struct PostgresTable {
     columns: Vec<ColumnInfo>,
     remote: RemoteTable,
+    /// Each column's `pg_attribute.atttypmod`.
+    typmods: Vec<i32>,
     split: SplitPlan,
     primary_key: Option<String>,
     topn_pushdown_enabled: bool,
@@ -283,8 +285,11 @@ impl TableProvider for PostgresTable {
                 .columns
                 .iter()
                 .zip(&self.columns)
+                .zip(&self.typmods)
                 .enumerate()
-                .filter(|(_, (remote, input))| crate::dialect::join_key_column(remote, input))
+                .filter(|(_, ((remote, input), typmod))| {
+                    crate::dialect::join_key_column(remote, input, **typmod)
+                })
                 .map(|(index, _)| index.to_string())
                 .collect::<Vec<_>>();
             props.insert(JOIN_GROUP_PROPERTY.into(), group.clone());
@@ -389,6 +394,7 @@ async fn load_table(
         .map_err(|e| pg_error(&e))?;
     let mut columns = Vec::with_capacity(cols.len());
     let mut remote_columns = Vec::with_capacity(cols.len());
+    let mut typmods = Vec::with_capacity(cols.len());
     for row in &cols {
         let col_name: String = row.get(0);
         let typname: String = row.get(1);
@@ -396,6 +402,7 @@ async fn load_table(
         let not_null: bool = row.get(3);
         let (data_type, remote_type) =
             map_type(&typname, typmod, state.config.unconstrained_numeric_scale);
+        typmods.push(typmod);
         columns.push(ColumnInfo {
             name: col_name.clone(),
             data_type,
@@ -442,6 +449,7 @@ async fn load_table(
     Ok(TableLookup::Found(Arc::new(PostgresTable {
         columns,
         remote,
+        typmods,
         split,
         primary_key,
         topn_pushdown_enabled: state.config.topn_pushdown_enabled,

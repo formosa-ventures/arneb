@@ -42,3 +42,4 @@
 ## 7. Review follow-ups (#461)
 
 - [x] 7.1 An `INNER` join with an equality between the two sides that cannot join remotely (non-key type, cast) stays local, instead of shipping the product of the other keys
+- [x] 7.2 Unconstrained `numeric` is not a join key (Arneb reads it at `unconstrained_numeric_scale`); `numeric(p, s)` still is

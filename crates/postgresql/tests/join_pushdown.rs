@@ -168,6 +168,12 @@ const QUERIES: &[(&str, &str, &str)] = &[
          JOIN {c}.arneb_test.keyed_view v ON k.id = v.id WHERE k.id < 100",
         "INNER JOIN \"arneb_test\".\"keyed_view\"",
     ),
+    (
+        "numeric(p, s) key",
+        "SELECT a.id, b.id FROM {c}.arneb_test.all_types a \
+         JOIN {c}.arneb_test.all_types b ON a.c_dec = b.c_dec",
+        "INNER JOIN \"arneb_test\".\"all_types\"",
+    ),
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -231,8 +237,11 @@ async fn explain_shows_the_pushed_join_and_refusals_stay_local() {
     assert!(!text.contains("Join:"), "{text}");
 
     // char(n) keys are not pushed; neither is a join with a second equality
-    // that cannot join remotely (float8), nor a join across catalogs.
+    // that cannot join remotely (float8), nor an unconstrained numeric key,
+    // nor a join across catalogs.
     for sql in [
+        "SELECT a.id FROM pg_on.arneb_test.all_types a JOIN pg_on.arneb_test.all_types b \
+         ON a.c_num = b.c_num",
         "SELECT n_name FROM pg_on.tpch.nation n JOIN pg_on.tpch.region r ON n.n_name = r.r_name",
         "SELECT a.id FROM pg_on.arneb_test.all_types a JOIN pg_on.arneb_test.all_types b \
          ON a.id = b.id AND a.c_float8 = b.c_float8",

@@ -132,10 +132,15 @@ the same tables never share stats or a data-source registration.
 
 ### 4. Key types (PostgreSQL)
 
-Allowed: `smallint`, `integer`, `bigint`, `numeric`, `text`, `varchar`,
+Allowed: `smallint`, `integer`, `bigint`, `numeric(p, s)`, `text`, `varchar`,
 `date`, `boolean`, `timestamp`, `timestamptz`.
 
 Refused:
+
+- Unconstrained `numeric` (`atttypmod` < 0): Arneb reads it as
+  `DECIMAL(38, unconstrained_numeric_scale)`, so values differing only past
+  that scale are equal locally and not in PostgreSQL. A `numeric(p, s)`
+  column stores no digits past `s`, so both engines compare the same values.
 
 - `char(n)`: PostgreSQL compares `bpchar` ignoring trailing blanks; Arneb
   compares the padded strings.

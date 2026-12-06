@@ -37,9 +37,10 @@ null-supplied by a `LEFT JOIN`. TopN SHALL NOT be pushed over a joined scan.
 
 The PostgreSQL connector SHALL mark a scan only when its catalog's
 `join_pushdown_enabled` is `true`, with the catalog name as the group, and
-SHALL mark as keys only `smallint`, `integer`, `bigint`, `numeric`, `text`,
+SHALL mark as keys only `smallint`, `integer`, `bigint`, `numeric(p, s)`, `text`,
 `varchar`, `date`, `boolean`, `timestamp` and `timestamptz` columns — never
-`char(n)`, floating point, `uuid`, `bytea` or unsupported types.
+`char(n)`, unconstrained `numeric`, floating point, `uuid`, `bytea` or
+unsupported types.
 
 `EXPLAIN` SHALL show the pushed join on its scan line (`remote join: …`), and
 the `remote query` log event SHALL carry `pushed_join = true` and the SQL.

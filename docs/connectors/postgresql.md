@@ -267,8 +267,10 @@ sends the join to PostgreSQL as one statement. A chain of such joins, such as
   table has no filter of its own.
 
 Both columns of an equality must have the same type, one of `smallint`,
-`integer`, `bigint`, `numeric`, `text`, `varchar`, `date`, `boolean`,
-`timestamp` and `timestamptz`. `char(n)` keys stay in Arneb, because
+`integer`, `bigint`, `numeric(p, s)`, `text`, `varchar`, `date`, `boolean`,
+`timestamp` and `timestamptz`. Unconstrained `numeric` keys stay in Arneb:
+Arneb reads them at `unconstrained_numeric_scale` digits, so two values that
+differ only past that scale are equal in Arneb but not in PostgreSQL. `char(n)` keys stay in Arneb, because
 PostgreSQL ignores trailing blanks when it compares them. Floating-point,
 `uuid` and `bytea` keys also stay in Arneb. Joins across catalogs (with Hive
 tables, or with another PostgreSQL catalog) run in Arneb as

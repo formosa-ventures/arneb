@@ -42,8 +42,9 @@ common shape.
 - **PostgreSQL connector.** Each scan of a catalog with
   `join_pushdown_enabled` (new per-catalog switch, default `true`) is marked
   with the catalog name as its group, and with its join-key columns:
-  integers, `numeric`, `text`/`varchar`, `date`, `boolean` and timestamps,
-  but never `char(n)`, `uuid`, floating point or unsupported types. A
+  integers, `numeric(p, s)`, `text`/`varchar`, `date`, `boolean` and
+  timestamps, but never `char(n)`, unconstrained `numeric`, `uuid`, floating
+  point or unsupported types. A
   pushed join is read as one `COPY (SELECT … FROM (… JOIN …) AS j …)` per
   split. Aggregate pushdown applies to a pushed join as to a table.
 - **Observability.** `EXPLAIN` shows the pushed join on its scan

@@ -37,6 +37,9 @@ pub struct ExchangeClient {
     /// installed ones. Shared, so cloning the client per stream copies no
     /// TLS material.
     security: Option<Arc<ClusterSecurity>>,
+    /// h2 keep-alive `(interval, timeout)` overriding the Flight default,
+    /// so a test can detect a dead connection in milliseconds.
+    keep_alive: Option<(std::time::Duration, std::time::Duration)>,
 }
 
 impl ExchangeClient {
@@ -45,12 +48,25 @@ impl ExchangeClient {
         Self {
             address: address.into(),
             security: None,
+            keep_alive: None,
         }
     }
 
     /// Use explicit cluster security instead of the installed one.
     pub fn with_security(mut self, security: ClusterSecurity) -> Self {
         self.security = Some(Arc::new(security));
+        self
+    }
+
+    /// Use this h2 keep-alive instead of the Flight default (10 s ping,
+    /// 20 s timeout).
+    #[cfg(test)]
+    pub(crate) fn with_keep_alive(
+        mut self,
+        interval: std::time::Duration,
+        timeout: std::time::Duration,
+    ) -> Self {
+        self.keep_alive = Some((interval, timeout));
         self
     }
 
@@ -183,8 +199,12 @@ impl ExchangeClient {
             .security
             .as_deref()
             .unwrap_or_else(|| cluster_security());
-        FlightPeer::new(&self.address, security)
-            .map_err(|e| ExecutionError::InvalidOperation(format!("Flight server: {e}")))
+        let peer = FlightPeer::new(&self.address, security)
+            .map_err(|e| ExecutionError::InvalidOperation(format!("Flight server: {e}")))?;
+        Ok(match self.keep_alive {
+            Some((interval, timeout)) => peer.with_keep_alive(interval, timeout),
+            None => peer,
+        })
     }
 
     /// Open `ticket` from row `delivered` after its stream broke with

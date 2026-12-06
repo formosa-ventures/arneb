@@ -164,8 +164,11 @@ unsigned`, as for splits.
 
 ## Risks / Trade-offs
 
-- **`CAST(… AS DOUBLE)` needs MySQL 8.0.17 or later.** The connector already
-  requires 8.0 (`PAD_ATTRIBUTE`); 8.0.17 was released in 2019.
+- **`CAST(… AS DOUBLE)` needs MySQL 8.0.17 or later** (8.0.16 answers a
+  syntax error). The catalog reads `VERSION()` when it connects (with
+  `@@max_sort_length`) and pushes `AVG` only to MySQL 8.0.17 or later; on an
+  older server, MariaDB or a version that does not parse, `AVG` runs in Arneb
+  (logged once at connect) and the other aggregates are still pushed.
 - **`col IS NULL` sort terms** on a nullable key prevent MySQL from reading an
   index in order; it sorts the filtered rows (still shipping only `n`).
 - **Default collations** (`utf8mb4_0900_ai_ci`) keep every string `GROUP BY`,

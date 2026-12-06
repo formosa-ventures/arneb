@@ -11,7 +11,8 @@ computed by MySQL with exactly Arneb's result values and types:
   TINYINT, SMALLINT or INTEGER, returning BIGINT, failing on overflow;
 - `SUM` of `decimal(p,s)` with p < 38, returning DECIMAL(38,s);
 - `AVG` of the same integers, returning DOUBLE, in a complete (not partial)
-  aggregate;
+  aggregate, on MySQL 8.0.17 or later (`CAST(… AS DOUBLE)`; the version is
+  read when the catalog connects);
 - `MIN` and `MAX`, and `GROUP BY` keys, on integer, decimal, `date`,
   `datetime` and `timestamp` columns, and on `varchar` / `text` columns whose
   collation is `binary` or `*_bin` with `NO PAD`; a string `GROUP BY` key
@@ -41,6 +42,10 @@ be pushed.
 #### Scenario: Integer sum
 - **WHEN** `SUM` of an `int` column is pushed
 - **THEN** the result column is BIGINT, not MySQL's DECIMAL
+
+#### Scenario: AVG on a server before 8.0.17
+- **WHEN** the catalog's server reports version 8.0.16 and a query computes `AVG` of an `int` column
+- **THEN** the `AVG` runs in Arneb over the scanned column and the query succeeds, while `SUM` alone is still pushed
 
 #### Scenario: Distributed
 - **WHEN** a partial aggregate is requested on a table split into four primary-key ranges

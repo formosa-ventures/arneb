@@ -8,6 +8,7 @@
 - [x] 1.6 `MysqlDataSource::pushdown_aggregate` / `pushdown_topn` and the statement-per-partition source (D8), with `arneb::rdbms` events
 
 - [x] 1.7 Review: strings longer than `max_sort_length` (read at connect, `sortkey` tag from `CHARACTER_OCTET_LENGTH`) group and sort in Arneb; `MIN` / `MAX` keep them (`exact_compare`); unit tests and fixture table `arneb_test.long_strings` with a live test
+- [x] 1.8 Review: the catalog reads `VERSION()` at connect; `AVG` is pushed only to MySQL 8.0.17 or later (`CAST(… AS DOUBLE)`); unit tests per version string
 
 ## 2. Server
 

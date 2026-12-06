@@ -169,7 +169,12 @@ impl DataSource for MysqlDataSource {
         if !self.state.config.aggregation_pushdown_enabled {
             return None;
         }
-        let plan = crate::pushdown::plan_aggregate(&self.remote, &self.schema, request)?;
+        let plan = crate::pushdown::plan_aggregate(
+            &self.remote,
+            &self.schema,
+            request,
+            &self.state.server,
+        )?;
         let count = if request.partial {
             self.partition_count()
         } else {

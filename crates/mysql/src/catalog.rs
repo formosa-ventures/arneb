@@ -36,6 +36,8 @@ pub(crate) struct CatalogState {
 /// catalog connects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ServerInfo {
+    /// `VERSION()`, e.g. `8.4.13` or `8.0.36-0ubuntu0.22.04.1`.
+    pub(crate) version: String,
     /// `@@max_sort_length`: how many bytes of a string MySQL's sort keys
     /// hold (see [`crate::pushdown::exact_order`]). `None` if unreadable.
     pub(crate) max_sort_length: Option<u64>,
@@ -43,12 +45,40 @@ pub(crate) struct ServerInfo {
 
 impl ServerInfo {
     /// The statement reading it.
-    const QUERY: &'static str = "SELECT @@max_sort_length";
+    const QUERY: &'static str = "SELECT VERSION(), @@max_sort_length";
+
+    #[cfg(test)]
+    pub(crate) fn new(version: &str, max_sort_length: Option<u64>) -> Self {
+        Self {
+            version: version.to_string(),
+            max_sort_length,
+        }
+    }
 
     fn from_row(row: &Row) -> Result<Self, String> {
         Ok(Self {
-            max_sort_length: opt_u64(row, 0)?,
+            version: opt_text(row, 0)?.unwrap_or_default(),
+            max_sort_length: opt_u64(row, 1)?,
         })
+    }
+
+    /// `major.minor.patch` of a MySQL server; `None` for MariaDB (whose
+    /// version numbers mean other features) or a version that does not
+    /// parse.
+    pub(crate) fn mysql_version(&self) -> Option<(u32, u32, u32)> {
+        if self.version.to_ascii_lowercase().contains("mariadb") {
+            return None;
+        }
+        let number = self.version.split(['-', ' ']).next()?;
+        let mut parts = number.split('.').map(|p| p.parse::<u32>().ok());
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    }
+
+    /// Whether `CAST(… AS DOUBLE)` parses: MySQL 8.0.17 and later. Before
+    /// that it is a syntax error, so `AVG` (pushed as
+    /// `AVG(CAST(col AS DOUBLE))`) runs in Arneb.
+    pub(crate) fn cast_as_double(&self) -> bool {
+        self.mysql_version().is_some_and(|v| v >= (8, 0, 17))
     }
 }
 
@@ -113,6 +143,13 @@ impl MysqlCatalog {
                 ))
             }
         };
+        if config.aggregation_pushdown_enabled && !server.cast_as_double() {
+            tracing::info!(
+                catalog = name,
+                version = %server.version,
+                "MySQL before 8.0.17 (no CAST AS DOUBLE): AVG runs in Arneb"
+            );
+        }
         let state = Arc::new(CatalogState {
             name: name.to_string(),
             pool,
@@ -571,6 +608,28 @@ async fn plan_table_splits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_version() {
+        let cases = [
+            ("8.4.13", Some((8, 4, 13)), true),
+            ("8.0.17", Some((8, 0, 17)), true),
+            ("8.0.36-0ubuntu0.22.04.1", Some((8, 0, 36)), true),
+            ("9.1.0-commercial", Some((9, 1, 0)), true),
+            ("8.0.16", Some((8, 0, 16)), false),
+            ("8.0.11-log", Some((8, 0, 11)), false),
+            ("5.7.44", Some((5, 7, 44)), false),
+            ("10.11.6-MariaDB", None, false),
+            ("5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204", None, false),
+            ("8.0", None, false),
+            ("", None, false),
+        ];
+        for (version, parsed, cast) in cases {
+            let server = ServerInfo::new(version, None);
+            assert_eq!(server.mysql_version(), parsed, "{version}");
+            assert_eq!(server.cast_as_double(), cast, "{version}");
+        }
+    }
 
     #[test]
     fn name_resolution_prefers_exact_then_unique_case_insensitive() {

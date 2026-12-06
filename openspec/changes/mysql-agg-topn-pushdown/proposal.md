@@ -18,9 +18,10 @@ Arneb.
 
 - **Aggregate pushdown** for MySQL catalogs (`aggregation_pushdown_enabled`,
   default `true`): `COUNT(*)`, `COUNT(col)`, `SUM` of narrow integers and of
-  `decimal(p<38,s)`, `AVG` of narrow integers (standalone), `MIN` / `MAX`,
-  `BOOL_AND` / `BOOL_OR` of `bit(1)`, and `GROUP BY` with or without
-  aggregates, over one table with exactly-translated filters. Standalone: one
+  `decimal(p<38,s)`, `AVG` of narrow integers (standalone, MySQL 8.0.17
+  or later), `MIN` / `MAX`, `BOOL_AND` / `BOOL_OR` of `bit(1)`, and
+  `GROUP BY` with or without aggregates, over one table with
+  exactly-translated filters. Standalone: one
   statement. Distributed: one statement per primary-key split, merged by
   Arneb.
 - **TopN pushdown** for MySQL catalogs (`topn_pushdown_enabled`, default

@@ -12,6 +12,7 @@ use arneb_rdbms::{
     translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
 };
 
+use crate::catalog::ServerInfo;
 use crate::decode::Kind;
 use crate::types::{base_type, fits_sort_key, has_exact_collation, is_unsigned, unsupported_type};
 use crate::MysqlDialect;
@@ -99,6 +100,7 @@ pub(crate) fn plan_aggregate(
     table: &RemoteTable,
     schema: &[ColumnInfo],
     request: &AggregatePushdown<'_>,
+    server: &ServerInfo,
 ) -> Option<AggregateSql> {
     if (request.group_by.is_empty() && request.aggregates.is_empty())
         || request.output_schema.len() != request.group_by.len() + request.aggregates.len()
@@ -127,7 +129,8 @@ pub(crate) fn plan_aggregate(
         .iter()
         .zip(&request.output_schema[group_by.len()..])
     {
-        let (sql, remote_type) = render_aggregate(expr, table, schema, output, request.partial)?;
+        let (sql, remote_type) =
+            render_aggregate(expr, table, schema, output, request.partial, server)?;
         kinds.push((
             output.name.clone(),
             Kind::for_column(&output.name, &remote_type, &output.data_type).ok()?,
@@ -176,6 +179,7 @@ fn render_aggregate(
     schema: &[ColumnInfo],
     output: &ColumnInfo,
     partial: bool,
+    server: &ServerInfo,
 ) -> Option<(String, String)> {
     let PlanExpr::Function {
         name,
@@ -248,7 +252,7 @@ fn render_aggregate(
             }
             _ => None,
         },
-        ("AVG", DataType::Float64) if !partial && narrow_int => {
+        ("AVG", DataType::Float64) if !partial && narrow_int && server.cast_as_double() => {
             Some((format!("AVG(CAST({sql} AS DOUBLE))"), "double".into()))
         }
         ("MIN" | "MAX", data_type)
@@ -481,15 +485,20 @@ mod tests {
             ("x", "double", DataType::Float64),
             ("t", "text bin", DataType::Utf8),
         ]);
-        let case = |name: &str, arg: usize, output: DataType, partial: bool| {
+        let server = ServerInfo::new("8.4.13", Some(1024));
+        let case_on = |server: &ServerInfo, name: &str, arg: usize, output: DataType, partial| {
             render_aggregate(
                 &call(name, col(arg), false),
                 &remote,
                 &schema,
                 &info("out", output),
                 partial,
+                server,
             )
             .map(|(sql, remote_type)| format!("{sql} as {remote_type}"))
+        };
+        let case = |name: &str, arg: usize, output: DataType, partial: bool| {
+            case_on(&server, name, arg, output, partial)
         };
         let both = |name, arg, output: DataType| {
             let complete = case(name, arg, output.clone(), false);
@@ -516,6 +525,24 @@ mod tests {
             Some("AVG(CAST(`i` AS DOUBLE)) as double")
         );
         assert_eq!(case("AVG", 0, DataType::Float64, true), None);
+        // CAST(… AS DOUBLE) is a syntax error before MySQL 8.0.17.
+        for version in [
+            "8.0.16",
+            "8.0.11-log",
+            "5.7.44",
+            "10.11.6-MariaDB",
+            "unknown",
+        ] {
+            let old = ServerInfo::new(version, Some(1024));
+            assert_eq!(
+                case_on(&old, "AVG", 0, DataType::Float64, false),
+                None,
+                "{version}"
+            );
+            assert!(case_on(&old, "SUM", 0, DataType::Int64, false).is_some());
+        }
+        let first = ServerInfo::new("8.0.17", Some(1024));
+        assert!(case_on(&first, "AVG", 0, DataType::Float64, false).is_some());
         assert_eq!(case("AVG", 3, decimal(12, 2), false), None);
         assert_eq!(
             both("BOOL_AND", 5, DataType::Boolean).as_deref(),
@@ -548,7 +575,8 @@ mod tests {
             &remote,
             &schema,
             &info("n", DataType::Int64),
-            false
+            false,
+            &server,
         )
         .is_none());
     }
@@ -573,6 +601,7 @@ mod tests {
                     output_schema: output,
                     partial: false,
                 },
+                &ServerInfo::new("8.4.13", Some(1024)),
             )
         };
         let plan = request(&[col(0), col(1)], &[], &schema[..2]).unwrap();

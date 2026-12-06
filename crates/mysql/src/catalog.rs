@@ -238,6 +238,9 @@ pub struct MysqlTable {
     remote: RemoteTable,
     split: SplitPlan,
     row_count: Option<u64>,
+    /// The single integer primary-key column, if any.
+    primary_key: Option<String>,
+    topn_pushdown_enabled: bool,
 }
 
 impl TableProvider for MysqlTable {
@@ -255,6 +258,32 @@ impl TableProvider for MysqlTable {
         let mut props = HashMap::new();
         self.remote.write_properties(&mut props);
         self.split.write_properties(&mut props);
+        if self.topn_pushdown_enabled {
+            // Integer columns are always orderable; list the others whose
+            // MySQL order equals Arneb's (see `pushdown::ordering`).
+            let additional = self
+                .remote
+                .columns
+                .iter()
+                .zip(&self.columns)
+                .enumerate()
+                .filter(|(_, (remote, input))| {
+                    !arneb_planner::topn::is_integer_type(&input.data_type)
+                        && crate::pushdown::exact_order(remote, input)
+                })
+                .map(|(index, _)| index.to_string())
+                .collect::<Vec<_>>();
+            if !additional.is_empty() {
+                props.insert(
+                    arneb_planner::topn::TOPN_ORDERED_COLUMNS.into(),
+                    additional.join(","),
+                );
+            }
+            props.insert(
+                arneb_planner::topn::TOPN_KEY.into(),
+                self.primary_key.clone().unwrap_or_default(),
+            );
+        }
         props
     }
 
@@ -409,19 +438,20 @@ async fn load_table(
 
     // Splitting is an optimisation: if its key or min/max lookup fails, read
     // the table as one split rather than report it missing.
-    let split = match plan_table_splits(state, &mut conn, &remote, table_rows.unwrap_or(0)).await {
-        Ok(split) => split,
-        Err(e) => {
-            tracing::warn!(
-                catalog = %state.name,
-                schema = %schema,
-                table = %name,
-                error = %e,
-                "split planning failed; reading the table as one split"
-            );
-            SplitPlan::single()
-        }
-    };
+    let (primary_key, split) =
+        match plan_table_splits(state, &mut conn, &remote, table_rows.unwrap_or(0)).await {
+            Ok(planned) => planned,
+            Err(e) => {
+                tracing::warn!(
+                    catalog = %state.name,
+                    schema = %schema,
+                    table = %name,
+                    error = %e,
+                    "split planning failed; reading the table as one split"
+                );
+                (None, SplitPlan::single())
+            }
+        };
     tracing::debug!(
         target: "arneb::rdbms",
         catalog = %state.name,
@@ -435,21 +465,21 @@ async fn load_table(
         remote,
         split,
         row_count: table_rows,
+        primary_key,
+        topn_pushdown_enabled: state.config.topn_pushdown_enabled,
     })))
 }
 
-/// Primary-key range splits for large tables with a single signed-range
-/// integer key (`BIGINT UNSIGNED` keys may exceed the i64 bounds).
+/// The single signed-range integer primary key (`BIGINT UNSIGNED` keys may
+/// exceed the i64 bounds), and primary-key range splits for large tables
+/// that have one.
 async fn plan_table_splits(
     state: &CatalogState,
     conn: &mut Conn,
     remote: &RemoteTable,
     estimated_rows: u64,
-) -> Result<SplitPlan, String> {
+) -> Result<(Option<String>, SplitPlan), String> {
     let config = &state.config;
-    if config.max_splits <= 1 || estimated_rows < config.split_min_rows {
-        return Ok(SplitPlan::single());
-    }
     let keys = query_rows(
         conn,
         "SELECT COLUMN_NAME FROM information_schema.STATISTICS \
@@ -459,11 +489,11 @@ async fn plan_table_splits(
     )
     .await?;
     let [key] = keys.as_slice() else {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
     };
     let column = text(key, 0)?;
     let Some(remote_column) = remote.columns.iter().find(|c| c.name == column) else {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
     };
     let integer = matches!(
         base_type(&remote_column.remote_type),
@@ -473,7 +503,10 @@ async fn plan_table_splits(
         || (base_type(&remote_column.remote_type) == "bigint"
             && is_unsigned(&remote_column.remote_type))
     {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
+    }
+    if config.max_splits <= 1 || estimated_rows < config.split_min_rows {
+        return Ok((Some(column), SplitPlan::single()));
     }
     let q = |s: &str| MysqlDialect.quote_identifier(s);
     let sql = format!(
@@ -492,7 +525,7 @@ async fn plan_table_splits(
         (get(0), get(1))
     });
     let Some((Some(min), Some(max))) = bounds else {
-        return Ok(SplitPlan::single());
+        return Ok((Some(column), SplitPlan::single()));
     };
     let bounds = plan_splits(
         min,
@@ -501,7 +534,7 @@ async fn plan_table_splits(
         config.split_min_rows,
         config.max_splits,
     );
-    Ok(SplitPlan::new(column, bounds))
+    Ok((Some(column.clone()), SplitPlan::new(column, bounds)))
 }
 
 #[cfg(test)]

@@ -363,6 +363,7 @@ dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-engine",
  "arneb-execution",
  "arneb-planner",
  "arneb-rdbms",
@@ -374,6 +375,7 @@ dependencies = [
  "mysql_async",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

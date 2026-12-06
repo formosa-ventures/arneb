@@ -199,9 +199,7 @@ impl QueryResult {
             Ok(df) => Ok(df),
             // A polars that does not read `__arrow_c_stream__` yet: through
             // pyarrow, still without copying.
-            Err(_) => polars
-                .getattr("from_arrow")?
-                .call1((Self::to_arrow(slf)?,)),
+            Err(_) => polars.getattr("from_arrow")?.call1((Self::to_arrow(slf)?,)),
         }
     }
 

@@ -807,3 +807,57 @@ async fn timestamps_cast_to_varchar_as_trino_writes_them() {
         ]
     );
 }
+
+/// Equi-joins on TINYINT, SMALLINT and TIMESTAMP columns run as hash joins
+/// instead of failing with "unsupported key type", NULL keys match
+/// nothing, and integer keys of different widths match by value.
+#[tokio::test]
+async fn joins_on_tinyint_smallint_and_timestamp_keys() {
+    let conn = Connection::open_in_memory().unwrap();
+    for (ty, left, right, expected) in [
+        (
+            "TINYINT",
+            "(1),(2),(NULL),(-3)",
+            "(2),(3),(NULL),(-3)",
+            vec!["-3", "2"],
+        ),
+        ("SMALLINT", "(1),(300),(NULL)", "(300),(NULL)", vec!["300"]),
+        (
+            "TIMESTAMP",
+            "('2020-01-01 00:00:01'),('2020-01-01 00:00:02'),(NULL)",
+            "('2020-01-01 00:00:02'),(NULL)",
+            vec!["2"],
+        ),
+    ] {
+        let sql = format!(
+            "WITH a AS (SELECT CAST(x AS {ty}) AS k FROM (VALUES {left}) t(x)), \
+                  b AS (SELECT CAST(x AS {ty}) AS k FROM (VALUES {right}) t(x)) \
+             SELECT CAST({value} AS VARCHAR) FROM a JOIN b ON a.k = b.k ORDER BY a.k",
+            value = if ty == "TIMESTAMP" {
+                "second(a.k)"
+            } else {
+                "a.k"
+            }
+        );
+        let result = conn.sql(&sql).await.unwrap_or_else(|e| panic!("{ty}: {e}"));
+        assert_eq!(first_column(&result), expected, "{ty}");
+    }
+    let mixed = conn
+        .sql(
+            "WITH a AS (SELECT CAST(x AS SMALLINT) AS k FROM (VALUES (1),(300)) t(x)), \
+                  b AS (SELECT CAST(x AS BIGINT) AS k FROM (VALUES (300),(5)) t(x)) \
+             SELECT CAST(b.k AS VARCHAR) FROM a JOIN b ON a.k = b.k",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&mixed), ["300"]);
+    let left = conn
+        .sql(
+            "WITH a AS (SELECT CAST(x AS TINYINT) AS k FROM (VALUES (1),(2)) t(x)), \
+                  b AS (SELECT CAST(x AS TINYINT) AS k FROM (VALUES (2)) t(x)) \
+             SELECT CAST(b.k AS VARCHAR) FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.k",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&left), ["", "2"]);
+}

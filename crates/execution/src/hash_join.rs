@@ -621,8 +621,11 @@ fn vec_probe_key_types_supported(batch: &RecordBatch, key_indices: &[usize]) -> 
 pub(crate) fn is_hash_join_key_type(data_type: &ArrowDataType) -> bool {
     matches!(
         data_type,
-        ArrowDataType::Int32
+        ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
             | ArrowDataType::Int64
+            | ArrowDataType::Timestamp(_, _)
             | ArrowDataType::Utf8
             | ArrowDataType::Boolean
             | ArrowDataType::Float32
@@ -641,6 +644,8 @@ pub(crate) fn is_hash_join_key_type(data_type: &ArrowDataType) -> bool {
 /// front) and [`TypedKeys::row_eq`] (for fast probe-vs-build row
 /// comparison). The build side gets the same treatment.
 enum TypedCol<'a> {
+    Int8(&'a arrow::array::Int8Array),
+    Int16(&'a arrow::array::Int16Array),
     Int32(&'a arrow::array::Int32Array),
     Int64(&'a arrow::array::Int64Array),
     Utf8(&'a arrow::array::StringArray),
@@ -649,11 +654,41 @@ enum TypedCol<'a> {
     Float64(&'a arrow::array::Float64Array),
     Date32(&'a arrow::array::Date32Array),
     Decimal128(&'a arrow::array::Decimal128Array),
+    /// A timestamp of any unit and time zone, as its raw `i64` values; the
+    /// planner gives both sides of a key the same type.
+    Timestamp(&'a dyn Array, &'a [i64]),
+}
+
+/// The raw `i64` values of a timestamp array of any unit.
+pub(crate) fn timestamp_values(arr: &ArrayRef) -> Option<&[i64]> {
+    use arrow::datatypes::TimeUnit;
+    let ArrowDataType::Timestamp(unit, _) = arr.data_type() else {
+        return None;
+    };
+    Some(match unit {
+        TimeUnit::Second => arr
+            .as_primitive::<datatypes::TimestampSecondType>()
+            .values(),
+        TimeUnit::Millisecond => arr
+            .as_primitive::<datatypes::TimestampMillisecondType>()
+            .values(),
+        TimeUnit::Microsecond => arr
+            .as_primitive::<datatypes::TimestampMicrosecondType>()
+            .values(),
+        TimeUnit::Nanosecond => arr
+            .as_primitive::<datatypes::TimestampNanosecondType>()
+            .values(),
+    })
 }
 
 impl<'a> TypedCol<'a> {
     fn from_array(arr: &'a ArrayRef) -> Result<Self, ExecutionError> {
         Ok(match arr.data_type() {
+            ArrowDataType::Int8 => TypedCol::Int8(arr.as_primitive::<datatypes::Int8Type>()),
+            ArrowDataType::Int16 => TypedCol::Int16(arr.as_primitive::<datatypes::Int16Type>()),
+            ArrowDataType::Timestamp(_, _) => {
+                TypedCol::Timestamp(arr.as_ref(), timestamp_values(arr).expect("a timestamp"))
+            }
             ArrowDataType::Int32 => TypedCol::Int32(arr.as_primitive::<datatypes::Int32Type>()),
             ArrowDataType::Int64 => TypedCol::Int64(arr.as_primitive::<datatypes::Int64Type>()),
             ArrowDataType::Utf8 => TypedCol::Utf8(arr.as_string::<i32>()),
@@ -681,6 +716,9 @@ impl<'a> TypedCol<'a> {
     #[inline]
     fn is_null(&self, row: usize) -> bool {
         match self {
+            TypedCol::Int8(a) => a.is_null(row),
+            TypedCol::Int16(a) => a.is_null(row),
+            TypedCol::Timestamp(a, _) => a.is_null(row),
             TypedCol::Int32(a) => a.is_null(row),
             TypedCol::Int64(a) => a.is_null(row),
             TypedCol::Utf8(a) => a.is_null(row),
@@ -696,6 +734,10 @@ impl<'a> TypedCol<'a> {
     fn hash_row<H: std::hash::Hasher>(&self, row: usize, h: &mut H) {
         use std::hash::Hash;
         match self {
+            // Every integer width hashes as i64, so mixed widths agree.
+            TypedCol::Int8(a) => (a.value(row) as i64).hash(h),
+            TypedCol::Int16(a) => (a.value(row) as i64).hash(h),
+            TypedCol::Timestamp(_, v) => v[row].hash(h),
             TypedCol::Int32(a) => (a.value(row) as i64).hash(h),
             TypedCol::Int64(a) => a.value(row).hash(h),
             TypedCol::Utf8(a) => a.value(row).hash(h),
@@ -817,6 +859,21 @@ impl<'a> TypedKeys<'a> {
                         a.value(row).hash(hasher);
                     }
                 }
+                TypedCol::Int8(a) => {
+                    for (row, hasher) in hashers.iter_mut().enumerate() {
+                        (a.value(row) as i64).hash(hasher);
+                    }
+                }
+                TypedCol::Int16(a) => {
+                    for (row, hasher) in hashers.iter_mut().enumerate() {
+                        (a.value(row) as i64).hash(hasher);
+                    }
+                }
+                TypedCol::Timestamp(_, v) => {
+                    for (row, hasher) in hashers.iter_mut().enumerate() {
+                        v[row].hash(hasher);
+                    }
+                }
             }
         }
         hashers.into_iter().map(|h| h.finish()).collect()
@@ -839,6 +896,14 @@ impl<'a> TypedKeys<'a> {
 #[inline]
 fn typed_col_eq(l: &TypedCol<'_>, l_row: usize, r: &TypedCol<'_>, r_row: usize) -> bool {
     match (l, r) {
+        (TypedCol::Timestamp(_, a), TypedCol::Timestamp(_, b)) => a[l_row] == b[r_row],
+        (
+            TypedCol::Int8(_) | TypedCol::Int16(_),
+            TypedCol::Int8(_) | TypedCol::Int16(_) | TypedCol::Int32(_) | TypedCol::Int64(_),
+        )
+        | (TypedCol::Int32(_) | TypedCol::Int64(_), TypedCol::Int8(_) | TypedCol::Int16(_)) => {
+            int_value(l, l_row) == int_value(r, r_row)
+        }
         (TypedCol::Int32(a), TypedCol::Int32(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Int64(a), TypedCol::Int64(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Int32(a), TypedCol::Int64(b)) => i64::from(a.value(l_row)) == b.value(r_row),
@@ -856,6 +921,18 @@ fn typed_col_eq(l: &TypedCol<'_>, l_row: usize, r: &TypedCol<'_>, r_row: usize) 
         // Type mismatch — shouldn't occur for valid plans.
         _ => false,
     }
+}
+
+/// An integer key column's value at `row`, widened to i64.
+#[inline]
+fn int_value(col: &TypedCol<'_>, row: usize) -> Option<i64> {
+    Some(match col {
+        TypedCol::Int8(a) => a.value(row).into(),
+        TypedCol::Int16(a) => a.value(row).into(),
+        TypedCol::Int32(a) => a.value(row).into(),
+        TypedCol::Int64(a) => a.value(row),
+        _ => return None,
+    })
 }
 
 /// Maximum distinct values per dynamic filter. Matches Trino's

@@ -688,6 +688,24 @@ async fn resolve_plan_subqueries(
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan, ArnebError> {
+    // EXPLAIN ANALYZE runs its input, so that input's scalar subqueries
+    // are resolved as the query's own would be. Plain EXPLAIN never gets
+    // here (`execute_logical_plan` renders it without running). An EXPLAIN
+    // is only ever the plan's root, so it is unwrapped here rather than in
+    // `walk_plan_subqueries`: an arm there grows the stack frame of every
+    // level of that recursion, enough to overflow a 2 MiB test thread in
+    // debug builds.
+    if let LogicalPlan::Explain {
+        input,
+        analyze: true,
+    } = plan
+    {
+        let input = Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+        return Ok(LogicalPlan::Explain {
+            input: Box::new(input),
+            analyze: true,
+        });
+    }
     SCALAR_RESULTS
         .scope(
             Default::default(),
@@ -878,19 +896,6 @@ async fn walk_plan_subqueries(
                 right_key,
                 residual,
                 probe_side_filter_ids: Vec::new(),
-            })
-        }
-        // EXPLAIN ANALYZE runs its input, so that input's scalar subqueries
-        // are resolved as the query's own would be. Plain EXPLAIN never
-        // gets here (`execute_logical_plan` renders it without running).
-        LogicalPlan::Explain {
-            input,
-            analyze: true,
-        } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
-            Ok(LogicalPlan::Explain {
-                input: Box::new(input),
-                analyze: true,
             })
         }
         // For other plan types, return as-is

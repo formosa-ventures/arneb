@@ -17,7 +17,7 @@
 //! - FULL: leave alone.
 //!
 //! Conservative on other operators:
-//! - `Projection`: only UNION ALL view projections with safe expressions are crossed.
+//! - `Projection`: cross safe UNION ALL view projections and plain-column projections over aggregates.
 //! - `Aggregate`: push non-failing filters that read only plain-column GROUP BY keys.
 //! - `RollupAggregate`, `PartialAggregate`, and `FinalAggregate`: never crossed.
 //! - `Sort`: safe to push through, but skipped for v1 simplicity.
@@ -585,7 +585,12 @@ fn try_push_into(
             input,
             exprs,
             schema,
-        } if matches!(input.as_ref(), L::UnionAll { .. }) => {
+        } if matches!(input.as_ref(), L::UnionAll { .. })
+            || (matches!(input.as_ref(), L::Aggregate { .. })
+                && exprs
+                    .iter()
+                    .all(|expr| matches!(expr, PlanExpr::Column { .. }))) =>
+        {
             push_through_projection(*input, exprs, schema, conjunct)
         }
         L::UnionAll { inputs } => {
@@ -2638,6 +2643,153 @@ mod tests {
                 out[..aggregate].iter().any(|n| n.contains("cast(b@0")),
                 "{out:?}"
             );
+        }
+
+        /// A CTE or derived table puts a projection that only picks and
+        /// renames columns between its outer filter and the aggregate:
+        /// TPC-DS q31 filters `ss1.d_year = 2000 AND ss1.d_qoy = 1`, q78
+        /// `ss_sold_year = 2000` and q75 `d_year = 2001` that way. A filter
+        /// on a renamed key still selects whole groups, so it runs below
+        /// the aggregate as it does with no projection in between.
+        mod through_plain_projections {
+            use super::*;
+
+            /// Like `shape`, with a projection as `Projection [names]`.
+            fn layout(plan: &LogicalPlan) -> Vec<String> {
+                let mut out = Vec::new();
+                let mut node = plan;
+                loop {
+                    match node {
+                        LogicalPlan::Projection { input, schema, .. } => {
+                            let names: Vec<&str> = schema.iter().map(|c| c.name.as_str()).collect();
+                            out.push(format!("Projection [{}]", names.join(", ")));
+                            node = input;
+                        }
+                        LogicalPlan::Filter { input, predicate } => {
+                            out.push(format!("Filter {}", sig(predicate)));
+                            node = input;
+                        }
+                        LogicalPlan::Aggregate { input, .. } => {
+                            out.push("Aggregate".to_string());
+                            node = input;
+                        }
+                        other => {
+                            out.extend(shape(other));
+                            return out;
+                        }
+                    }
+                }
+            }
+
+            /// `by_b()`'s `(b, s)` as `(k, s)`, or in another order.
+            fn renamed(exprs: Vec<PlanExpr>, names: &[&str]) -> LogicalPlan {
+                LogicalPlan::Projection {
+                    input: Box::new(by_b()),
+                    exprs,
+                    schema: names.iter().map(|n| int(n)).collect(),
+                }
+            }
+
+            #[test]
+            fn a_filter_on_a_renamed_key_runs_below_the_aggregate() {
+                let plan = filter(
+                    renamed(vec![col("b", 0), col("s", 1)], &["k", "s"]),
+                    eq(col("k", 0), lit_i32(7)),
+                );
+                assert_eq!(
+                    layout(&push_down(plan)),
+                    [
+                        "Projection [k, s]",
+                        "Aggregate",
+                        "Filter (b@1 = 7)",
+                        "Scan t"
+                    ]
+                );
+            }
+
+            /// The projection reorders and drops columns: the filter's
+            /// column is found by its position in the projection.
+            #[test]
+            fn a_reordering_projection_maps_the_key_by_position() {
+                let plan = filter(
+                    renamed(vec![col("s", 1), col("b", 0)], &["total", "k"]),
+                    eq(col("k", 1), lit_i32(7)),
+                );
+                assert_eq!(
+                    layout(&push_down(plan)),
+                    [
+                        "Projection [total, k]",
+                        "Aggregate",
+                        "Filter (b@1 = 7)",
+                        "Scan t"
+                    ]
+                );
+                let only_key = filter(
+                    renamed(vec![col("b", 0)], &["k"]),
+                    eq(col("k", 0), lit_i32(7)),
+                );
+                assert_eq!(
+                    layout(&push_down(only_key)),
+                    ["Projection [k]", "Aggregate", "Filter (b@1 = 7)", "Scan t"]
+                );
+            }
+
+            /// A filter on the aggregate's result keeps whole groups only
+            /// after they are summed: it must not reach below the aggregate.
+            #[test]
+            fn a_filter_on_a_renamed_result_stays_above_the_aggregate() {
+                let plan = filter(
+                    renamed(vec![col("b", 0), col("s", 1)], &["k", "total"]),
+                    eq(col("total", 1), lit_i32(9)),
+                );
+                let out = layout(&push_down(plan));
+                let aggregate = out.iter().position(|n| n == "Aggregate").unwrap();
+                assert_eq!(&out[aggregate..], ["Aggregate", "Scan t"], "{out:?}");
+                assert!(
+                    out[..aggregate].iter().any(|n| n.starts_with("Filter ")),
+                    "{out:?}"
+                );
+            }
+
+            /// Both halves of a conjunction go where each can: the key
+            /// half below the aggregate, the result half above it.
+            #[test]
+            fn a_conjunction_through_a_projection_is_split() {
+                let plan = filter(
+                    renamed(vec![col("b", 0), col("s", 1)], &["k", "total"]),
+                    and(eq(col("k", 0), lit_i32(7)), eq(col("total", 1), lit_i32(9))),
+                );
+                let out = layout(&push_down(plan));
+                let aggregate = out.iter().position(|n| n == "Aggregate").unwrap();
+                assert_eq!(
+                    &out[aggregate..],
+                    ["Aggregate", "Filter (b@1 = 7)", "Scan t"],
+                    "{out:?}"
+                );
+                assert!(
+                    out[..aggregate].iter().any(|n| n.contains("9")),
+                    "the result half stays above: {out:?}"
+                );
+            }
+
+            /// A projection that computes the column (`b + 1 AS k`) is not
+            /// a plain rename: the filter stays above the aggregate.
+            #[test]
+            fn a_filter_on_a_computed_column_stays_above_the_aggregate() {
+                let plus_one = PlanExpr::BinaryOp {
+                    left: Box::new(col("b", 0)),
+                    op: BinaryOp::Plus,
+                    right: Box::new(lit_i32(1)),
+                    span: None,
+                };
+                let plan = filter(
+                    renamed(vec![plus_one, col("s", 1)], &["k", "s"]),
+                    eq(col("k", 0), lit_i32(7)),
+                );
+                let out = layout(&push_down(plan));
+                let aggregate = out.iter().position(|n| n == "Aggregate").unwrap();
+                assert_eq!(&out[aggregate..], ["Aggregate", "Scan t"], "{out:?}");
+            }
         }
     }
 }

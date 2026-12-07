@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.3.2](https://github.com/formosa-ventures/arneb/compare/v0.3.1...v0.3.2) (2026-12-07)
+
+
+### Features
+
+* **mysql:** aggregate and TopN pushdown ([#462](https://github.com/formosa-ventures/arneb/issues/462)) ([c41aa4e](https://github.com/formosa-ventures/arneb/commit/c41aa4e48cbe6db49b698a4b900ba9ce96398e05))
+* **mysql:** read-only MySQL connector (Phase 3 M4 F3) ([#460](https://github.com/formosa-ventures/arneb/issues/460)) ([211cab6](https://github.com/formosa-ventures/arneb/commit/211cab6bcd97412ff721b116942b54741a4ceed6))
+* **postgresql:** push joins between tables of one catalog (Phase 3 M4) ([#461](https://github.com/formosa-ventures/arneb/issues/461)) ([3e13049](https://github.com/formosa-ventures/arneb/commit/3e1304964e3ea11ff3676778457641df2d920912))
+* **python:** the arneb Python package, embedded and remote (E5) ([#468](https://github.com/formosa-ventures/arneb/issues/468)) ([f60f536](https://github.com/formosa-ventures/arneb/commit/f60f536de371769edd577c80a2fb44f6936e689b))
+
+
+### Bug Fixes
+
+* **deps:** update serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#485](https://github.com/formosa-ventures/arneb/issues/485)) ([d056db3](https://github.com/formosa-ventures/arneb/commit/d056db31ca9d1ac7094233b44660f581bd43f13e))
+* **engine:** run nothing for plain EXPLAIN in distributed mode ([#470](https://github.com/formosa-ventures/arneb/issues/470)) ([0ba277b](https://github.com/formosa-ventures/arneb/commit/0ba277b92ab91334b92c986f200169d306f3faf7))
+* **execution:** cast a timestamp to VARCHAR as Trino writes it ([#469](https://github.com/formosa-ventures/arneb/issues/469)) ([933cb64](https://github.com/formosa-ventures/arneb/commit/933cb648c586fdb11dacaf3a850c3c671378cf59)), closes [#464](https://github.com/formosa-ventures/arneb/issues/464)
+* **execution:** hash-join on TINYINT, SMALLINT and TIMESTAMP keys ([#463](https://github.com/formosa-ventures/arneb/issues/463)) ([7d6bb04](https://github.com/formosa-ventures/arneb/commit/7d6bb0406a46b74f014cd6790a7c3a50c6aac5df))
+* **planner:** count a multi-table join edge as connecting only once its tables are placed ([#453](https://github.com/formosa-ventures/arneb/issues/453)) ([#474](https://github.com/formosa-ventures/arneb/issues/474)) ([feed57b](https://github.com/formosa-ventures/arneb/commit/feed57b55552289589f6590ee966fd43f1441c29))
+* **planner:** follow-ups to the outer join filter reviews ([#467](https://github.com/formosa-ventures/arneb/issues/467)) ([9e3bfc9](https://github.com/formosa-ventures/arneb/commit/9e3bfc9d78179bbf2d9d7488c246e5a6d697eed1))
+* **planner:** plan join order without reading the host's CPU count ([#471](https://github.com/formosa-ventures/arneb/issues/471)) ([a479b65](https://github.com/formosa-ventures/arneb/commit/a479b65a9b1be3fe48a704d57bd031f7aaabaff6)), closes [#442](https://github.com/formosa-ventures/arneb/issues/442)
+* **protocol:** pg_catalog follow-ups from [#188](https://github.com/formosa-ventures/arneb/issues/188) ([#481](https://github.com/formosa-ventures/arneb/issues/481)) ([f388dce](https://github.com/formosa-ventures/arneb/commit/f388dcee082c85180a76f2ccd523abd023d3da50))
+* **protocol:** report unsupported SQL as feature_not_supported, not a syntax error ([75312bb](https://github.com/formosa-ventures/arneb/commit/75312bb63cbc32d3476c7112142d79a155300c04))
+* **rpc:** h2 keep-alive on Flight client connections ([#472](https://github.com/formosa-ventures/arneb/issues/472)) ([1308972](https://github.com/formosa-ventures/arneb/commit/1308972843b008904939b7d732233c5d74dd4dd4)), closes [#440](https://github.com/formosa-ventures/arneb/issues/440)
+* **sql:** refuse INTERSECT ALL, EXCEPT ALL and BY NAME ([#448](https://github.com/formosa-ventures/arneb/issues/448)) ([6ba678b](https://github.com/formosa-ventures/arneb/commit/6ba678b3567afa1e7c6583c3285c755d427d991c))
+* **sql:** stop quietly when the reader of the output goes away ([#459](https://github.com/formosa-ventures/arneb/issues/459)) ([680025c](https://github.com/formosa-ventures/arneb/commit/680025c19d4d0e0e7036194824d8f2a05c24b8a9))
+
+
+### Performance Improvements
+
+* **execution:** stream CROSS JOIN output instead of materializing it ([#458](https://github.com/formosa-ventures/arneb/issues/458)) ([ea62ce6](https://github.com/formosa-ventures/arneb/commit/ea62ce6b8ed9cf4091b88101ead443e8e52a8df0))
+* **planner:** filter an outer join's filled side on its key ([#450](https://github.com/formosa-ventures/arneb/issues/450)) ([754144f](https://github.com/formosa-ventures/arneb/commit/754144f4282ee16b8de2bc65b6684e3a972946ed))
+* **planner:** join dimensions below a filtered LEFT JOIN ([#451](https://github.com/formosa-ventures/arneb/issues/451)) ([4236d3a](https://github.com/formosa-ventures/arneb/commit/4236d3ae21d20be8d731ba2ba40add61a47d66bd))
+
 ## [0.3.1](https://github.com/formosa-ventures/arneb/compare/v0.3.0...v0.3.1) (2026-12-06)
 
 

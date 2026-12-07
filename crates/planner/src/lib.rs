@@ -16,13 +16,14 @@ mod optimizer;
 mod plan;
 mod planner;
 pub mod properties;
+pub mod remote_join;
 pub mod selectivity;
 pub mod topn;
 
 pub use analyzer::{parse_hints, AnalysisPass, Analyzer, AnalyzerContext, Hint, HintSet};
 pub use cost::{
     estimate_row_width_bytes, estimated_bytes, estimated_cardinality, CatalogStats, Cost,
-    DEFAULT_TABLE_SIZE,
+    DEFAULT_PLANNING_PARALLELISM, DEFAULT_TABLE_SIZE,
 };
 pub use dynamic_filter::DynamicFilterIdAllocator;
 pub use explain::{format_plan_with_estimates, plan_children};

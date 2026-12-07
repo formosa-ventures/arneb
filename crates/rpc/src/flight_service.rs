@@ -1373,6 +1373,10 @@ mod tests {
     enum Cut {
         /// After forwarding this many bytes from the server.
         AfterBytes(usize),
+        /// After forwarding this many bytes from the server, forward
+        /// nothing more from it but keep the connection open: a peer
+        /// that vanished without a FIN or RST reaching the client.
+        StallAfterBytes(usize),
         /// Just before the server's first h2 HEADERS frame: the request
         /// reached the server but its response never arrives.
         BeforeResponseHeaders,
@@ -1383,6 +1387,19 @@ mod tests {
     /// h2 `BrokenPipe` seen under load). Later connections pass through.
     async fn cutting_proxy(target: std::net::SocketAddr, cut_after: usize) -> String {
         proxy(target, Cut::AfterBytes(cut_after)).await
+    }
+
+    /// An exchange client for a [`proxy`] whose cut the client may never
+    /// see. Closing a socket that holds unread data sends a RST rather
+    /// than a FIN, and macOS sometimes drops that RST, leaving the client
+    /// socket `ESTABLISHED` with nothing to send (#440). A short h2
+    /// keep-alive finds such a connection dead in milliseconds, where the
+    /// production default would take 10 s.
+    fn cut_client(url: String) -> crate::ExchangeClient {
+        crate::ExchangeClient::new(url).with_keep_alive(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(2),
+        )
     }
 
     async fn proxy(target: std::net::SocketAddr, cut: Cut) -> String {
@@ -1412,7 +1429,9 @@ mod tests {
                                 return;
                             }
                             let limit = match cut {
-                                Some(Cut::AfterBytes(limit)) => Some(limit),
+                                Some(Cut::AfterBytes(limit) | Cut::StallAfterBytes(limit)) => {
+                                    Some(limit)
+                                }
                                 Some(Cut::BeforeResponseHeaders) => {
                                     seen.extend_from_slice(&buf[..n]);
                                     let mut at = None;
@@ -1434,6 +1453,10 @@ mod tests {
                             let n = match limit {
                                 Some(limit) if sent + n >= limit => {
                                     let _ = client_write.write_all(&buf[..limit - sent]).await;
+                                    if matches!(cut, Some(Cut::StallAfterBytes(_))) {
+                                        // Ends when the client closes its side.
+                                        std::future::pending::<()>().await;
+                                    }
                                     return;
                                 }
                                 _ => n,
@@ -1538,7 +1561,22 @@ mod tests {
     async fn broadcast_read_resumes_after_connection_cut() {
         let (addr, handle) = start_server_at(broadcast_state(200, 1000)).await;
         // ~800 KB in total; cut at 300 KB (not on a batch boundary).
-        let client = crate::ExchangeClient::new(cutting_proxy(addr, 300_007).await);
+        let client = cut_client(cutting_proxy(addr, 300_007).await);
+
+        let batches = read_all(&client, "q.bcast:0")
+            .await
+            .expect("resumed read succeeds");
+        assert_eq!(int_values(&batches), (0..200_000).collect::<Vec<i32>>());
+        handle.abort();
+    }
+
+    /// #440: a connection that goes silent mid-stream, with no FIN or RST
+    /// reaching the client, is found dead by the h2 keep-alive and the
+    /// read resumes on a new one.
+    #[tokio::test]
+    async fn broadcast_read_resumes_after_the_connection_goes_silent() {
+        let (addr, handle) = start_server_at(broadcast_state(200, 1000)).await;
+        let client = cut_client(proxy(addr, Cut::StallAfterBytes(300_007)).await);
 
         let batches = read_all(&client, "q.bcast:0")
             .await
@@ -1556,7 +1594,7 @@ mod tests {
     #[tokio::test]
     async fn broadcast_resume_inside_a_producer_batch() {
         let (addr, handle) = start_server_at(broadcast_state(3, 1_000_000)).await;
-        let client = crate::ExchangeClient::new(cutting_proxy(addr, 7_000_007).await);
+        let client = cut_client(cutting_proxy(addr, 7_000_007).await);
 
         let batches = read_all(&client, "q.bcast:0")
             .await
@@ -1591,8 +1629,7 @@ mod tests {
 
         let (addr, handle) =
             start_secured_server_at(broadcast_state(200, 1000), security.clone()).await;
-        let client =
-            crate::ExchangeClient::new(cutting_proxy(addr, 300_007).await).with_security(security);
+        let client = cut_client(cutting_proxy(addr, 300_007).await).with_security(security);
 
         let batches = read_all(&client, "q.bcast:0")
             .await
@@ -1625,7 +1662,7 @@ mod tests {
             }
         });
         let (addr, handle) = start_server_at(state).await;
-        let client = crate::ExchangeClient::new(cutting_proxy(addr, 300_007).await);
+        let client = cut_client(cutting_proxy(addr, 300_007).await);
 
         use futures::StreamExt;
         let mut stream = client.fetch_partition("q.part", 0).await.unwrap();
@@ -1655,7 +1692,7 @@ mod tests {
     #[tokio::test]
     async fn broadcast_do_get_retries_a_break_before_the_response() {
         let (addr, handle) = start_server_at(broadcast_state(10, 100)).await;
-        let client = crate::ExchangeClient::new(proxy(addr, Cut::BeforeResponseHeaders).await);
+        let client = cut_client(proxy(addr, Cut::BeforeResponseHeaders).await);
 
         let batches = read_all(&client, "q.bcast:0")
             .await
@@ -1678,7 +1715,7 @@ mod tests {
         sender.send(numbered_batch(&schema, 0, 100)).await.unwrap();
         drop(sender);
         let (addr, handle) = start_server_at(state).await;
-        let client = crate::ExchangeClient::new(proxy(addr, Cut::BeforeResponseHeaders).await);
+        let client = cut_client(proxy(addr, Cut::BeforeResponseHeaders).await);
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(20),

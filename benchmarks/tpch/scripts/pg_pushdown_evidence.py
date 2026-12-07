@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Show, per mixed-layout TPC-H query, the SQL PostgreSQL received from Arneb.
 
-Remote-side evidence for filter/projection/dynamic-filter pushdown: the
+Remote-side evidence for filter/projection/dynamic-filter and join pushdown: the
 docker `postgres` service logs every statement with its application_name
 (`log_statement=all`, `%m [%a] ` prefix), and Arneb connects as `arneb`.
 
@@ -26,6 +26,12 @@ QUERIES_DIR = Path(__file__).resolve().parent.parent / "queries-mixed"
 PG_CONTAINER = "arneb-postgres-1"
 STATEMENT = re.compile(r"\[arneb\] LOG:\s+(?:statement|execute [^:]*): (COPY \((SELECT .*)\) TO STDOUT.*)$")
 FROM_WHERE = re.compile(r'SELECT (?P<cols>.*?) FROM (?P<table>"[^"]+"\."[^"]+")(?: WHERE (?P<where>.*))?$')
+# A pushed join: the join is a derived table `(SELECT … FROM <join>) AS "j"`.
+FROM_JOIN = re.compile(
+    r'SELECT (?P<cols>.*?) FROM \(SELECT .*? FROM (?P<join>"[^"]+"\."[^"]+" AS "t0" .*)\) AS "j"'
+    r'(?: WHERE (?P<where>.*?))?(?: GROUP BY .*)?$'
+)
+JOINED_TABLE = re.compile(r'"[^"]+"\."([^"]+)" AS "t\d+"')
 
 
 def psql_pg(sql: str) -> None:
@@ -65,15 +71,20 @@ def summarize(statements: list[str]) -> list[tuple[str, str, str, int]]:
     seen: dict[tuple[str, str, str], int] = {}
     for sql in statements:
         m = FROM_WHERE.match(sql)
-        if not m:
-            continue
+        if m:
+            table = m.group("table")
+        else:
+            m = FROM_JOIN.match(sql)
+            if not m:
+                continue
+            table = "JOIN(" + ", ".join(JOINED_TABLE.findall(m.group("join"))) + ")"
         where = m.group("where") or ""
         # Split ranges differ per partition; fold them out of the key. The
         # builder emits them bare (`"k" >= 10`), translated filters are always
         # parenthesized (`("k" >= 10)`), so only bare ones are dropped.
         where_key = re.sub(r'(?:^| AND )(?<!\()"\w+" (?:>=|<) -?\d+(?!\))', "", where)
         where_key = re.sub(r"^ AND ", "", where_key).strip()
-        key = (m.group("table"), m.group("cols"), where_key)
+        key = (table, m.group("cols"), where_key)
         seen[key] = seen.get(key, 0) + 1
     return [(t, c, w, n) for (t, c, w), n in seen.items()]
 

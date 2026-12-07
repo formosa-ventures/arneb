@@ -153,6 +153,12 @@ pub(crate) fn evaluate(
             };
             let result = cast_fractional_to_integer(&arr, &arrow_type, &options)
                 .and_then(|result| match result {
+                    Some(result) => Ok(Some(result)),
+                    None => arneb_common::timestamp_text::cast_timestamp_to_text(
+                        &arr, &arrow_type, &options,
+                    ),
+                })
+                .and_then(|result| match result {
                     Some(result) => Ok(result),
                     None => arrow::compute::cast_with_options(&arr, &arrow_type, &options),
                 })

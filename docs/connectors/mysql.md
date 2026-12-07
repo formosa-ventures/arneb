@@ -48,8 +48,9 @@ default_schema = "sales"    # a MySQL database
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
 
-`aggregation_pushdown_enabled`, `topn_pushdown_enabled` and
-`unconstrained_numeric_scale` are PostgreSQL options. Setting one on a `mysql`
+`aggregation_pushdown_enabled`, `topn_pushdown_enabled`,
+`join_pushdown_enabled` and `unconstrained_numeric_scale` are PostgreSQL
+options. Setting one on a `mysql`
 catalog is an error.
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog

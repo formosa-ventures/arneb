@@ -2369,6 +2369,10 @@ mod tests {
             dynamic_filter_ids: Vec::new(),
         };
 
+        // The parallelism this test always ran with on CI (4-core runners):
+        // before #442 it came from the host, and at 2 the model puts `big`
+        // on the build side.
+        let catalog_stats = catalog_stats.with_parallelism(4);
         let mut ctx = AnalyzerContext::with_stats(std::sync::Arc::new(catalog_stats));
         let after = JoinReorder::new().analyze(plan, &mut ctx).unwrap();
 

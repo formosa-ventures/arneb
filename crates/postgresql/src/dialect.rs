@@ -42,6 +42,31 @@ pub(crate) fn column_ordering(remote: &RemoteColumn, input: &ColumnInfo) -> Opti
     }
 }
 
+/// Whether the column may be a pushed join key: PostgreSQL's `=` on it
+/// matches Arneb's equality on the decoded value. Floating point (`NaN`
+/// equals itself in PostgreSQL), `char(n)` (trailing spaces ignored),
+/// `uuid` (compared as uuids, not text) and unsupported types are refused,
+/// and so is an unconstrained `numeric` (`typmod` < 0): Arneb reads it at
+/// `unconstrained_numeric_scale`, so values that differ past that scale are
+/// equal locally and not in PostgreSQL. A `numeric(p, s)` column holds no
+/// digits past `s`, so both sides compare the same values.
+/// Text uses the column's collation, as pushed `=` filters already do.
+/// `typmod` is the column's `pg_attribute.atttypmod`.
+pub(crate) fn join_key_column(remote: &RemoteColumn, input: &ColumnInfo, typmod: i32) -> bool {
+    PostgresDialect.pushable_column(remote)
+        && match (remote.remote_type.as_str(), &input.data_type) {
+            ("numeric", DataType::Decimal128 { .. }) => typmod >= 0,
+            ("int2", DataType::Int16)
+            | ("int4", DataType::Int32)
+            | ("int8", DataType::Int64)
+            | ("text" | "varchar", DataType::Utf8)
+            | ("date", DataType::Date32)
+            | ("bool", DataType::Boolean)
+            | ("timestamp" | "timestamptz", DataType::Timestamp { .. }) => true,
+            _ => false,
+        }
+}
+
 impl Dialect for PostgresDialect {
     fn quote_identifier(&self, ident: &str) -> String {
         format!("\"{}\"", ident.replace('"', "\"\""))
@@ -247,6 +272,52 @@ mod tests {
         assert_eq!(render(ScalarValue::Int64(-7)).unwrap(), "-7");
         assert!(render(ScalarValue::Float64(1.5)).is_none());
         assert!(render(ScalarValue::Binary(vec![1])).is_none());
+    }
+
+    #[test]
+    fn join_keys_need_matching_equality() {
+        let check_typmod = |remote: &str, data_type: DataType, typmod: i32| {
+            join_key_column(
+                &RemoteColumn {
+                    name: "k".into(),
+                    remote_type: remote.into(),
+                },
+                &ColumnInfo {
+                    name: "k".into(),
+                    data_type,
+                    nullable: true,
+                },
+                typmod,
+            )
+        };
+        let check = |remote: &str, data_type: DataType| check_typmod(remote, data_type, -1);
+        assert!(check("int4", DataType::Int32));
+        assert!(check("int8", DataType::Int64));
+        assert!(check("varchar", DataType::Utf8));
+        assert!(check("date", DataType::Date32));
+        // numeric(15, 2): atttypmod = (15 << 16 | 2) + 4.
+        assert!(check_typmod(
+            "numeric",
+            DataType::Decimal128 {
+                precision: 15,
+                scale: 2
+            },
+            (15 << 16 | 2) + 4
+        ));
+        // Unconstrained numeric, read at the default scale 10.
+        assert!(!check_typmod(
+            "numeric",
+            DataType::Decimal128 {
+                precision: 38,
+                scale: 10
+            },
+            -1
+        ));
+        assert!(!check("float8", DataType::Float64));
+        assert!(!check("bpchar", DataType::Utf8));
+        assert!(!check("uuid", DataType::Utf8));
+        assert!(!check("bytea", DataType::Binary));
+        assert!(!check("!jsonb", DataType::Utf8));
     }
 
     #[test]

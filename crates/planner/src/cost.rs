@@ -278,7 +278,7 @@ pub fn estimated_cardinality(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
             join_type,
             condition,
             ..
-        } => estimate_join(left, right, *join_type, condition, stats),
+        } => return estimate_join(left, right, *join_type, condition, stats),
 
         LogicalPlan::SemiJoin { left, .. } | LogicalPlan::AntiJoin { left, .. } => {
             // Semi/anti: at most |left|; conservatively use 50% selectivity
@@ -544,9 +544,28 @@ fn estimate_join(
     condition: &JoinCondition,
     stats: &CatalogStats,
 ) -> Cost {
-    let left_card = estimated_cardinality(left, stats);
-    let right_card = estimated_cardinality(right, stats);
+    estimate_join_with_cardinalities(
+        left,
+        right,
+        join_type,
+        condition,
+        stats,
+        (
+            estimated_cardinality(left, stats),
+            estimated_cardinality(right, stats),
+        ),
+    )
+}
 
+/// Estimate a join from its input cardinalities.
+pub(crate) fn estimate_join_with_cardinalities(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    join_type: ast::JoinType,
+    condition: &JoinCondition,
+    stats: &CatalogStats,
+    (left_card, right_card): (Cost, Cost),
+) -> Cost {
     let inner_estimate = match condition {
         // Cross join has no condition — product is exact.
         JoinCondition::None => left_card * right_card,
@@ -588,13 +607,13 @@ ndv={ndv:.0} keys=[{}]",
         }
     };
 
-    match join_type {
+    clamp(match join_type {
         ast::JoinType::Inner => inner_estimate,
         ast::JoinType::Left => left_card.max(inner_estimate),
         ast::JoinType::Right => right_card.max(inner_estimate),
         ast::JoinType::Full => left_card + right_card + inner_estimate,
         ast::JoinType::Cross => left_card * right_card,
-    }
+    })
 }
 
 fn collect_join_atoms<'a>(

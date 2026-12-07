@@ -1565,7 +1565,7 @@ fn collect_column_indices(expr: &PlanExpr) -> Vec<usize> {
     out
 }
 
-fn is_spanning_equality(expr: &PlanExpr, left_len: usize) -> bool {
+pub(super) fn is_spanning_equality(expr: &PlanExpr, left_len: usize) -> bool {
     let PlanExpr::BinaryOp {
         left,
         op: BinaryOp::Eq,

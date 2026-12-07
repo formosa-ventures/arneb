@@ -13,9 +13,10 @@ use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::ConnectorFactory;
 use arneb_execution::{column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext};
+use arneb_planner::remote_join::PushedJoin;
 use arneb_rdbms::{
-    build_aggregate_select, build_select, translate_filters, RemoteTable, SplitPlan,
-    TranslateOptions, Translation,
+    build_aggregate_select, build_join_aggregate_select, build_join_select, build_select,
+    translate_filters, RemoteJoin, RemoteTable, SplitPlan, TranslateOptions, Translation,
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -55,8 +56,21 @@ impl ConnectorFactory for PostgresConnectorFactory {
         properties: &HashMap<String, String>,
     ) -> Result<Arc<dyn DataSource>, ConnectorError> {
         let err = |e: String| ConnectorError::ReadError(format!("postgresql table '{table}': {e}"));
-        let remote = RemoteTable::from_properties(properties).map_err(err)?;
-        let split = SplitPlan::from_properties(properties).map_err(err)?;
+        let join = match PushedJoin::from_properties(properties) {
+            Some(pushed) => Some(Arc::new(
+                pushed
+                    .and_then(|p| RemoteJoin::from_pushed(&p))
+                    .map_err(err)?,
+            )),
+            None => None,
+        };
+        let (remote, split) = match &join {
+            Some(join) => (join.table(), join.split().clone()),
+            None => (
+                RemoteTable::from_properties(properties).map_err(err)?,
+                SplitPlan::from_properties(properties).map_err(err)?,
+            ),
+        };
         if schema.len() != remote.columns.len() {
             return Err(err(format!(
                 "plan schema has {} columns, remote table has {}",
@@ -70,6 +84,7 @@ impl ConnectorFactory for PostgresConnectorFactory {
             remote,
             split,
             primary_key: properties.get(arneb_planner::topn::TOPN_KEY).cloned(),
+            join,
         }))
     }
 }
@@ -86,9 +101,20 @@ pub struct PostgresDataSource {
     remote: RemoteTable,
     split: SplitPlan,
     primary_key: Option<String>,
+    /// Set when the scan is a join the planner pushed: `remote` is then the
+    /// join's derived table ([`RemoteJoin::table`]).
+    join: Option<Arc<RemoteJoin>>,
 }
 
 impl PostgresDataSource {
+    /// `schema.table`, or the joined tables (`nation⋈region`), for logs.
+    fn label(&self) -> String {
+        match &self.join {
+            Some(join) => join.label().to_string(),
+            None => format!("{}.{}", self.remote.schema, self.remote.name),
+        }
+    }
+
     /// The `COPY` statement partition `partition` runs for `ctx`, plus the
     /// output columns' names and decoders.
     fn plan_partition(&self, ctx: &ScanContext, partition: usize) -> Result<PartitionPlan, String> {
@@ -124,14 +150,25 @@ impl PostgresDataSource {
                 compaction_threshold: self.state.config.domain_compaction_threshold,
             },
         );
-        let select = build_select(
-            &self.remote,
-            Some(indices),
-            &translation,
-            self.split.range(partition).as_ref(),
-            ctx.limit,
-            &PostgresDialect,
-        )?;
+        let range = self.split.range(partition);
+        let select = match &self.join {
+            Some(join) => build_join_select(
+                join,
+                Some(indices),
+                &translation,
+                range.as_ref(),
+                ctx.limit,
+                &PostgresDialect,
+            )?,
+            None => build_select(
+                &self.remote,
+                Some(indices),
+                &translation,
+                range.as_ref(),
+                ctx.limit,
+                &PostgresDialect,
+            )?,
+        };
         Ok((build_copy_sql(&select), out_schema, kinds, translation))
     }
 }
@@ -140,6 +177,14 @@ impl PostgresDataSource {
 impl DataSource for PostgresDataSource {
     fn schema(&self) -> Vec<ColumnInfo> {
         self.schema.clone()
+    }
+
+    fn scan_name(&self) -> &'static str {
+        if self.join.is_some() {
+            "RemoteJoinScanExec"
+        } else {
+            "ScanExec"
+        }
     }
 
     fn partition_count(&self) -> usize {
@@ -154,7 +199,9 @@ impl DataSource for PostgresDataSource {
         &self,
         request: &arneb_execution::TopNPushdown<'_>,
     ) -> Option<Arc<dyn DataSource>> {
-        if !self.state.config.topn_pushdown_enabled {
+        // TopN over a pushed join is not pushed (yet): its plan reads the
+        // base table's primary key and builds a base-table SELECT.
+        if !self.state.config.topn_pushdown_enabled || self.join.is_some() {
             return None;
         }
         topn::plan(self, request)
@@ -177,20 +224,30 @@ impl DataSource for PostgresDataSource {
                 } else {
                     None
                 };
-                let select = build_aggregate_select(
-                    &self.remote,
-                    &plan.select,
-                    &plan.group_by,
-                    &plan.filters,
-                    range.as_ref(),
-                    &PostgresDialect,
-                );
+                let select = match &self.join {
+                    Some(join) => build_join_aggregate_select(
+                        join,
+                        &plan.select,
+                        &plan.group_by,
+                        &plan.filters,
+                        range.as_ref(),
+                        &PostgresDialect,
+                    ),
+                    None => build_aggregate_select(
+                        &self.remote,
+                        &plan.select,
+                        &plan.group_by,
+                        &plan.filters,
+                        range.as_ref(),
+                        &PostgresDialect,
+                    ),
+                };
                 build_copy_sql(&select)
             })
             .collect();
         Some(Arc::new(PostgresAggregateSource {
             state: self.state.clone(),
-            table: format!("{}.{}", self.remote.schema, self.remote.name),
+            table: self.label(),
             schema: request.output_schema.to_vec(),
             kinds: plan.kinds,
             statements,
@@ -203,7 +260,7 @@ impl DataSource for PostgresDataSource {
         ctx: &ScanContext,
         partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let table = format!("{}.{}", self.remote.schema, self.remote.name);
+        let table = self.label();
         let fail = |e: String| {
             ExecutionError::InvalidOperation(format!(
                 "postgresql catalog '{}', table '{table}': {e}",
@@ -223,6 +280,7 @@ impl DataSource for PostgresDataSource {
             catalog = %self.state.name,
             table = %table,
             partition,
+            pushed_join = self.join.is_some(),
             dynamic_pushed = translation.dynamic_pushed,
             dynamic_compacted = translation.dynamic_compacted,
             dynamic_skipped = translation.dynamic_skipped,

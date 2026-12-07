@@ -3243,10 +3243,14 @@ fn spread_single_scan_probe(
     )
 }
 
+/// A leaf for the hash-shuffle choice: a table scan (a joined remote scan,
+/// `RemoteJoinScanExec`, is one too: under a lifted filter it already
+/// counted as `FilterExec`), or a filter or projection.
 fn is_scan_like(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.display_name() == "ScanExec"
-        || plan.display_name() == "FilterExec"
-        || plan.display_name() == "ProjectionExec"
+    matches!(
+        plan.display_name(),
+        "ScanExec" | "RemoteJoinScanExec" | "FilterExec" | "ProjectionExec"
+    )
 }
 
 #[cfg(test)]
@@ -4150,6 +4154,68 @@ mod tests {
         ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
             self.seen.lock().unwrap().push(ctx.limit);
             self.inner.scan(ctx, partition).await
+        }
+    }
+
+    /// A two-partition source that names its scan like a connector does.
+    #[derive(Debug)]
+    struct NamedScanSource(&'static str);
+
+    #[async_trait::async_trait]
+    impl DataSource for NamedScanSource {
+        fn scan_name(&self) -> &'static str {
+            self.0
+        }
+
+        fn schema(&self) -> Vec<ColumnInfo> {
+            vec![ColumnInfo {
+                name: "k".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }]
+        }
+
+        fn partition_count(&self) -> usize {
+            2
+        }
+
+        async fn scan(
+            &self,
+            _ctx: &ScanContext,
+            _partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            unreachable!("only planned")
+        }
+    }
+
+    #[test]
+    fn a_remote_join_scan_takes_the_leaf_hash_shuffle() {
+        let scan = |name: &'static str| -> Arc<dyn ExecutionPlan> {
+            Arc::new(ScanExec {
+                source: Arc::new(NamedScanSource(name)),
+                _table_name: "t".to_string(),
+                scan_context: ScanContext::default(),
+                dynamic_filters: Default::default(),
+                dynamic_filters_consumed: Vec::new(),
+                dynamic_filter_collector: None,
+                dynamic_filtering_enabled: false,
+                dynamic_filtering_wait_timeout: Duration::from_secs(10),
+                scan_task_index: 0,
+                scan_task_count: 1,
+            })
+        };
+        let budget = Arc::new(InflightBudget::new(0));
+        for name in ["ScanExec", "RemoteJoinScanExec"] {
+            let (left, right) = build_join_inputs(
+                scan(name),
+                scan("ScanExec"),
+                &[0],
+                &[0],
+                ast::JoinType::Inner,
+                &budget,
+            );
+            assert_eq!(left.display_name(), "RepartitionExec", "{name}");
+            assert_eq!(right.display_name(), "RepartitionExec", "{name}");
         }
     }
 

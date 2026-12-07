@@ -40,6 +40,7 @@ pub mod narrow_decimals;
 pub mod narrow_keys;
 pub mod predicate_pushdown;
 pub mod pullup_semi_anti;
+pub mod remote_join_pushdown;
 pub mod semi_join_dedup;
 pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
@@ -56,6 +57,7 @@ pub use narrow_decimals::{narrow_decimals_enabled, NarrowDecimals};
 pub use narrow_keys::{narrow_keys_enabled, NarrowKeys};
 pub use predicate_pushdown::PredicatePushdown;
 pub use pullup_semi_anti::PullupSemiAnti;
+pub use remote_join_pushdown::RemoteJoinPushdown;
 pub use semi_join_dedup::SemiJoinDedupBuild;
 pub use semi_join_reduction::SemiJoinReduction;
 pub use semi_join_to_inner::SemiJoinToInnerJoin;
@@ -933,6 +935,10 @@ impl Analyzer {
             Box::new(DecorrelateExists::new()),
             Box::new(MinimalJoinCarry::new()),
             Box::new(SemiJoinDedupBuild::new()),
+            // Runs after JoinReorder (it merges the same-database pairs the
+            // reorder made adjacent) and before AssignDynamicFilterIds (a
+            // pushed join produces no dynamic filters of its own).
+            Box::new(RemoteJoinPushdown::new()),
             // Annotates eligible joins + probe-side scans with cross-
             // fragment dynamic filter IDs. Runtime is currently a no-op
             // (consumers wired in A1.4, producers in A1.5, default ON

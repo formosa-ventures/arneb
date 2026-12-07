@@ -34,6 +34,8 @@ pub struct PostgresConfig {
     pub aggregation_pushdown_enabled: bool,
     /// Execute eligible ordered limits in PostgreSQL.
     pub topn_pushdown_enabled: bool,
+    /// Run eligible joins between this catalog's tables in PostgreSQL.
+    pub join_pushdown_enabled: bool,
     /// Scale used for unconstrained `numeric` columns.
     pub unconstrained_numeric_scale: i8,
     /// Seconds allowed to open one connection; a `connect_timeout` in the
@@ -59,6 +61,7 @@ impl PostgresConfig {
             max_splits: DEFAULT_MAX_SPLITS,
             aggregation_pushdown_enabled: true,
             topn_pushdown_enabled: true,
+            join_pushdown_enabled: true,
             unconstrained_numeric_scale: DEFAULT_UNCONSTRAINED_NUMERIC_SCALE,
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             pool_wait_timeout_secs: DEFAULT_POOL_WAIT_TIMEOUT_SECS,
@@ -291,6 +294,7 @@ impl fmt::Debug for PostgresConfig {
             .field("split_min_rows", &self.split_min_rows)
             .field("max_splits", &self.max_splits)
             .field("topn_pushdown_enabled", &self.topn_pushdown_enabled)
+            .field("join_pushdown_enabled", &self.join_pushdown_enabled)
             .field(
                 "aggregation_pushdown_enabled",
                 &self.aggregation_pushdown_enabled,

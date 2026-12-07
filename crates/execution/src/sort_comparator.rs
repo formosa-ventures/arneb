@@ -465,6 +465,58 @@ mod tests {
     }
 
     #[test]
+    fn remaining_native_primitive_types_match_row_ordering() {
+        use arrow::array::{
+            Date64Array, Decimal64Array, Float32Array, Int16Array, Int8Array,
+            TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
+            UInt32Array, UInt64Array, UInt8Array,
+        };
+        macro_rules! check_signed {
+            ($array:ty) => {
+                check_native(
+                    <$array>::from(vec![Some(-1), None, Some(0)]),
+                    <$array>::from(vec![Some(1), Some(-1), None]),
+                );
+            };
+        }
+        macro_rules! check_unsigned {
+            ($array:ty, $native:ty) => {
+                check_native(
+                    <$array>::from(vec![Some(<$native>::MAX), None, Some(0)]),
+                    <$array>::from(vec![Some(1), Some(<$native>::MAX), None]),
+                );
+            };
+        }
+        check_signed!(Int8Array);
+        check_signed!(Int16Array);
+        check_signed!(Date64Array);
+        check_signed!(TimestampSecondArray);
+        check_signed!(TimestampMillisecondArray);
+        check_signed!(TimestampNanosecondArray);
+        check_unsigned!(UInt8Array, u8);
+        check_unsigned!(UInt16Array, u16);
+        check_unsigned!(UInt32Array, u32);
+        check_unsigned!(UInt64Array, u64);
+        check_native(
+            Decimal64Array::from(vec![Some(-10), None, Some(0)])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+            Decimal64Array::from(vec![Some(1), Some(-10), None])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
+        check_native(
+            Float32Array::from(vec![Some(-f32::NAN), Some(-0.0), Some(f32::INFINITY), None]),
+            Float32Array::from(vec![
+                None,
+                Some(0.0),
+                Some(f32::NAN),
+                Some(f32::NEG_INFINITY),
+            ]),
+        );
+    }
+
+    #[test]
     fn native_strings_match_binary_utf8_ordering() {
         use arrow::array::{LargeStringArray, StringArray, StringViewArray};
         let a = vec![
@@ -537,6 +589,12 @@ mod tests {
         };
         native.prepare(&batch(2)).unwrap();
         assert!(native.prepare(&batch(3)).is_err());
+        let wrong_array =
+            RecordBatch::try_from_iter([("key", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        assert!(
+            matches!(native.prepare(&wrong_array), Err(ExecutionError::InvalidOperation(msg)) if msg.contains("cannot compare key type"))
+        );
     }
 
     #[test]

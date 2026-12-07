@@ -185,6 +185,7 @@ mod tests {
     use crate::datasource::InMemoryDataSource;
     use crate::operator::ScanExec;
     use crate::scan_context::ScanContext;
+    use arneb_common::memory_pool::UnboundedMemoryPool;
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
 
@@ -281,6 +282,7 @@ mod tests {
             }],
             schema,
             MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let stream = merge.execute(0).await.unwrap();
         let batches = collect_stream(stream).await.unwrap();
@@ -305,6 +307,7 @@ mod tests {
                 nullable: false,
             }],
             crate::merge::MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let stream = merge.execute(0).await.unwrap();
         assert!(collect_stream(stream).await.unwrap().is_empty());

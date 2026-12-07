@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arneb_common::error::{ArnebError, ExecutionError};
-use arneb_common::memory_pool::{
-    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
-};
+use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::SortExpr;
@@ -81,25 +79,21 @@ pub struct MergeExec {
 
 impl MergeExec {
     /// Create a merge over the given sorted inputs.
+    /// Pass the query memory pool; exceeding its budget fails the merge (no spill).
     pub fn new(
         inputs: Vec<Arc<dyn ExecutionPlan>>,
         order_by: Vec<SortExpr>,
         output_schema: Vec<ColumnInfo>,
         config: MergeConfig,
+        memory_pool: Arc<dyn MemoryPool>,
     ) -> Self {
         Self {
             inputs: inputs.into_iter().map(Some).collect(),
             order_by,
             output_schema,
             config,
-            memory_pool: Arc::new(UnboundedMemoryPool::new()),
+            memory_pool,
         }
-    }
-
-    /// Account retained merge memory against this pool.
-    pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>) -> Self {
-        self.memory_pool = pool;
-        self
     }
 }
 
@@ -176,22 +170,38 @@ fn merge_schema(
     let Some(stream) = streams.iter().flatten().next() else {
         return Ok(column_info_to_arrow_schema(output_schema));
     };
-    // Preserve physical types and the declared output names and nullability.
+    // Preserve physical types and declared names; any input may contain NULLs.
     let input_schema = stream.schema();
     if input_schema.fields().len() != output_schema.len() {
         return Err(ExecutionError::InvalidOperation(
             "MergeExec input schema width mismatch".into(),
         ));
     }
-    Ok(Arc::new(Schema::new(
-        output_schema
-            .iter()
-            .zip(input_schema.fields())
-            .map(|(column, field)| {
-                Field::new(&column.name, field.data_type().clone(), column.nullable)
-            })
-            .collect::<Vec<_>>(),
-    )))
+    let mut fields: Vec<_> = output_schema
+        .iter()
+        .zip(input_schema.fields())
+        .map(|(column, field)| {
+            Field::new(
+                &column.name,
+                field.data_type().clone(),
+                column.nullable || field.is_nullable(),
+            )
+        })
+        .collect();
+    for stream in streams.iter().flatten().skip(1) {
+        let schema = stream.schema();
+        if schema.fields().len() != fields.len() {
+            return Err(ExecutionError::InvalidOperation(
+                "MergeExec input schema width mismatch".into(),
+            ));
+        }
+        for (field, input) in fields.iter_mut().zip(schema.fields()) {
+            if input.is_nullable() && !field.is_nullable() {
+                *field = field.clone().with_nullable(true);
+            }
+        }
+    }
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 fn dispatch_comparator(
@@ -344,26 +354,21 @@ pub struct LoserTreeMergeExec<const K: usize, C = RowComparator> {
 }
 
 impl<const K: usize, C: MergeComparator> LoserTreeMergeExec<K, C> {
-    /// Create a merge. Absent input slots are treated as EOF.
+    /// Create a merge using the supplied memory pool. Absent input slots are treated as EOF.
     pub fn new(
         inputs: [Option<Arc<dyn ExecutionPlan>>; K],
         comparator: C,
         output_schema: Vec<ColumnInfo>,
         config: MergeConfig,
+        memory_pool: Arc<dyn MemoryPool>,
     ) -> Self {
         Self {
             inputs,
             comparator,
             output_schema,
             config,
-            memory_pool: Arc::new(UnboundedMemoryPool::new()),
+            memory_pool,
         }
-    }
-
-    /// Account retained input, sort-key and buffer memory against this pool.
-    pub fn with_memory_pool(mut self, pool: Arc<dyn MemoryPool>) -> Self {
-        self.memory_pool = pool;
-        self
     }
 
     /// Open the typed stream, including its per-execution merge state.
@@ -525,6 +530,11 @@ impl<const K: usize> OutputBuffer<K> {
 
     fn is_empty(&self) -> bool {
         self.indices.is_empty()
+    }
+
+    // On upstream stalls, keep small prefixes buffered to avoid tiny batches.
+    fn should_flush_on_pending(&self) -> bool {
+        !self.is_empty() && self.indices.len() >= self.capacity.div_ceil(2)
     }
 
     fn should_flush(&self) -> bool {
@@ -731,8 +741,8 @@ impl<const K: usize, C: MergeComparator> Stream for MergeStream<K, C> {
         loop {
             if let Some(lane) = this.pending_replay {
                 match this.poll_fill(lane, cx) {
-                    Poll::Pending if this.buffer.is_empty() => return Poll::Pending,
-                    Poll::Pending => return this.emit(),
+                    Poll::Pending if this.buffer.should_flush_on_pending() => return this.emit(),
+                    Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(err)) => return this.fail(err),
                     Poll::Ready(Ok(())) => {
                         this.pending_replay = None;
@@ -779,7 +789,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
-    use arneb_common::memory_pool::GreedyMemoryPool;
+    use arneb_common::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
     use arneb_common::types::DataType;
     use arneb_planner::{PlanExpr, SortExpr};
     use arrow::array::{ArrayRef, AsArray, Int32Array, UInt32Array};
@@ -801,6 +811,8 @@ mod tests {
         counters: Arc<Counters>,
         gate: Option<(usize, Arc<AtomicBool>)>,
         fail_at: Option<usize>,
+        partitions: usize,
+        reexecutable: bool,
     }
 
     impl TestInput {
@@ -811,6 +823,8 @@ mod tests {
                 counters: Arc::new(Counters::default()),
                 gate: None,
                 fail_at: None,
+                partitions: 1,
+                reexecutable: true,
             }
         }
     }
@@ -845,7 +859,11 @@ mod tests {
         }
 
         fn can_reexecute(&self) -> bool {
-            true
+            self.reexecutable
+        }
+
+        fn output_partitioning(&self) -> crate::Partitioning {
+            crate::Partitioning::UnknownPartitioning(self.partitions)
         }
     }
 
@@ -947,11 +965,20 @@ mod tests {
         inputs: [Option<Arc<TestInput>>; K],
         config: MergeConfig,
     ) -> LoserTreeMergeExec<K> {
+        merge_with_pool(inputs, config, Arc::new(UnboundedMemoryPool::new()))
+    }
+
+    fn merge_with_pool<const K: usize>(
+        inputs: [Option<Arc<TestInput>>; K],
+        config: MergeConfig,
+        pool: Arc<dyn MemoryPool>,
+    ) -> LoserTreeMergeExec<K> {
         LoserTreeMergeExec::new(
             inputs.map(|input| input.map(|input| input as Arc<dyn ExecutionPlan>)),
             RowComparator::new(vec![sort(0, true, false)]),
             columns(),
             config,
+            pool,
         )
     }
 
@@ -991,6 +1018,174 @@ mod tests {
         arrow::compute::concat_batches(schema, batches.iter()).unwrap()
     }
 
+    fn both_merge_plans(
+        inputs: [Arc<TestInput>; 2],
+        config: MergeConfig,
+        pool: Arc<dyn MemoryPool>,
+    ) -> [Box<dyn ExecutionPlan>; 2] {
+        let [a, b] = inputs.map(|input| input as Arc<dyn ExecutionPlan>);
+        [
+            Box::new(MergeExec::new(
+                vec![a.clone(), b.clone()],
+                vec![sort(0, true, false)],
+                columns(),
+                config,
+                pool.clone(),
+            )),
+            Box::new(LoserTreeMergeExec::new(
+                [Some(a), Some(b)],
+                RowComparator::new(vec![sort(0, true, false)]),
+                columns(),
+                config,
+                pool,
+            )),
+        ]
+    }
+
+    #[tokio::test]
+    async fn merge_public_plans_validate_execution_arguments() {
+        for (partition, output_batch_rows, partitions, expected) in [
+            (1, 8, 1, "partition 1 out of range"),
+            (0, 0, 1, "output_batch_rows must be nonzero"),
+            (0, 8, 2, "one sorted partition each"),
+        ] {
+            let a = Arc::new(TestInput::new(vec![values(&[1])]));
+            let mut b = TestInput::new(vec![values(&[2])]);
+            b.partitions = partitions;
+            let b = Arc::new(b);
+            for exec in both_merge_plans(
+                [a.clone(), b.clone()],
+                MergeConfig {
+                    output_batch_rows,
+                    ..Default::default()
+                },
+                Arc::new(UnboundedMemoryPool::new()),
+            ) {
+                let result = exec.execute(partition).await;
+                assert!(
+                    matches!(result, Err(ExecutionError::InvalidOperation(msg)) if msg.contains(expected))
+                );
+            }
+            assert_eq!(a.counters.opens.load(AtomicOrdering::Relaxed), 0);
+            assert_eq!(b.counters.opens.load(AtomicOrdering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_public_plans_report_metadata_and_reexecution() {
+        for reexecutable in [true, false] {
+            let a = Arc::new(TestInput::new(vec![values(&[1, 3])]));
+            let mut b = TestInput::new(vec![values(&[2, 4])]);
+            b.reexecutable = reexecutable;
+            for (exec, name) in both_merge_plans(
+                [a, Arc::new(b)],
+                MergeConfig::default(),
+                Arc::new(UnboundedMemoryPool::new()),
+            )
+            .into_iter()
+            .zip(["MergeExec", "LoserTreeMergeExec"])
+            {
+                assert_eq!(exec.display_name(), name);
+                assert_eq!(exec.schema(), columns());
+                assert_eq!(exec.output_partitioning().partition_count(), 1);
+                assert_eq!(exec.can_reexecute(), reexecutable);
+                for _ in 0..if reexecutable { 2 } else { 1 } {
+                    let stream = exec.execute(0).await.unwrap();
+                    assert_eq!(stream.schema(), column_info_to_arrow_schema(&columns()));
+                    let batches = arneb_common::stream::collect_stream(stream).await.unwrap();
+                    assert_eq!(
+                        batches.iter().flat_map(ids).collect::<Vec<_>>(),
+                        [1, 2, 3, 4]
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_public_plans_enforce_supplied_memory_pool() {
+        for budget in [0, 64] {
+            let pool = Arc::new(GreedyMemoryPool::new(budget));
+            let a = Arc::new(TestInput::new(vec![values(&(0..128).collect::<Vec<_>>())]));
+            let b = Arc::new(TestInput::new(vec![values(&[128])]));
+            for exec in both_merge_plans(
+                [a.clone(), b.clone()],
+                MergeConfig {
+                    output_batch_rows: 1,
+                    ..Default::default()
+                },
+                pool.clone(),
+            ) {
+                match exec.execute(0).await {
+                    Err(ExecutionError::ResourceExhausted(_)) if budget == 0 => {}
+                    Ok(mut stream) if budget > 0 => {
+                        assert!(matches!(
+                            stream.next().await,
+                            Some(Err(ArnebError::Execution(
+                                ExecutionError::ResourceExhausted(_)
+                            )))
+                        ));
+                        assert!(stream.next().await.is_none());
+                    }
+                    _ => panic!("expected memory exhaustion for budget {budget}"),
+                }
+                assert_eq!(pool.reserved(), 0);
+            }
+            for input in [a, b] {
+                assert_eq!(
+                    input.counters.opens.load(AtomicOrdering::Relaxed),
+                    input.counters.drops.load(AtomicOrdering::Relaxed)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_public_plans_reject_schema_width_mismatch() {
+        let a = Arc::new(TestInput::new(vec![values(&[1])]));
+        let b = Arc::new(TestInput::new(vec![RecordBatch::try_from_iter([(
+            "key",
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+        )])
+        .unwrap()]));
+        for inputs in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            for exec in both_merge_plans(
+                inputs,
+                MergeConfig::default(),
+                Arc::new(UnboundedMemoryPool::new()),
+            ) {
+                let result = exec.execute(0).await;
+                assert!(
+                    matches!(result, Err(ExecutionError::InvalidOperation(msg)) if msg.contains("schema width mismatch"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_without_sort_keys_keeps_input_order() {
+        let exec = MergeExec::new(
+            vec![
+                Arc::new(TestInput::new(vec![values(&[3, 1]), values(&[4])])),
+                Arc::new(TestInput::new(vec![values(&[2, 0])])),
+            ],
+            vec![],
+            columns(),
+            MergeConfig {
+                output_batch_rows: 2,
+                ..Default::default()
+            },
+            Arc::new(UnboundedMemoryPool::new()),
+        );
+        let batches = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().flat_map(ids).collect::<Vec<_>>(),
+            [3, 1, 4, 2, 0]
+        );
+    }
+
     #[tokio::test]
     async fn merge_exec_dispatches_runtime_fan_in_and_opens_each_input_once() {
         for ways in [1, 2, 3, 5, 17, 65, 129] {
@@ -1016,6 +1211,7 @@ mod tests {
                         limit,
                         ..Default::default()
                     },
+                    Arc::new(UnboundedMemoryPool::new()),
                 );
                 assert_eq!(exec.display_name(), "MergeExec");
                 let batches = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
@@ -1056,16 +1252,16 @@ mod tests {
                 output_batch_rows: 10,
                 ..Default::default()
             },
-        )
-        .with_memory_pool(native_pool.clone());
-        let row = merge(
+            native_pool.clone(),
+        );
+        let row = merge_with_pool(
             [Some(a), Some(b)],
             MergeConfig {
                 output_batch_rows: 10,
                 ..Default::default()
             },
-        )
-        .with_memory_pool(row_pool.clone());
+            row_pool.clone(),
+        );
         let native_batches = arneb_common::stream::collect_stream(native.execute(0).await.unwrap())
             .await
             .unwrap();
@@ -1108,6 +1304,7 @@ mod tests {
                 output_batch_rows: 2,
                 ..Default::default()
             },
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let batches = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
             .await
@@ -1146,6 +1343,7 @@ mod tests {
             vec![expression],
             columns(),
             MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let output = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
             .await
@@ -1162,6 +1360,7 @@ mod tests {
             vec![sort(0, true, false), sort(1, false, false)],
             columns(),
             MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let output = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
             .await
@@ -1183,6 +1382,7 @@ mod tests {
                 limit: Some(0),
                 ..Default::default()
             },
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let mut stream = exec.execute(0).await.unwrap();
         assert!(stream.next().await.is_none());
@@ -1231,14 +1431,14 @@ mod tests {
         let a = Arc::new(TestInput::new(vec![values(&[1]), values(&[3])]));
         let b = Arc::new(TestInput::new(vec![values(&[2]), values(&[4])]));
         let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let exec = merge(
+        let exec = merge_with_pool(
             [Some(a.clone()), Some(b.clone())],
             MergeConfig {
                 limit: Some(1),
                 ..Default::default()
             },
-        )
-        .with_memory_pool(pool.clone());
+            pool.clone(),
+        );
         let mut stream = exec.execute_stream(0).await.unwrap();
         assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
         assert_eq!(stream.state(), MergeState::Finished);
@@ -1333,27 +1533,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_replacement_flushes_the_known_prefix() {
-        let ready = Arc::new(AtomicBool::new(false));
-        let mut a = TestInput::new(vec![values(&[1]), values(&[2])]);
-        a.gate = Some((1, ready.clone()));
-        let exec = merge(
-            [
-                Some(Arc::new(a)),
-                Some(Arc::new(TestInput::new(vec![values(&[10])]))),
-            ],
-            MergeConfig {
-                output_batch_rows: 4,
-                ..Default::default()
-            },
-        );
-        let mut stream = exec.execute_stream(0).await.unwrap();
-        assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
-        ready.store(true, AtomicOrdering::Relaxed);
-        assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [2, 10]);
-        assert_eq!(stream.state(), MergeState::Eof);
+    async fn pending_replacement_coalesces_small_prefixes() {
+        for prefix in [vec![1], vec![1, 2]] {
+            let ready = Arc::new(AtomicBool::new(false));
+            let mut a = TestInput::new(vec![values(&prefix), values(&[3])]);
+            a.gate = Some((1, ready.clone()));
+            let exec = merge(
+                [
+                    Some(Arc::new(a)),
+                    Some(Arc::new(TestInput::new(vec![values(&[10])]))),
+                ],
+                MergeConfig {
+                    output_batch_rows: 4,
+                    ..Default::default()
+                },
+            );
+            let mut stream = exec.execute_stream(0).await.unwrap();
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            let mut actual = Vec::new();
+            if prefix.len() == 2 {
+                assert_eq!(ids(&stream.next().await.unwrap().unwrap()), prefix);
+                actual.extend(&prefix);
+            }
+            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+            ready.store(true, AtomicOrdering::Relaxed);
+            let last = stream.next().await.unwrap().unwrap();
+            actual.extend(ids(&last));
+            assert_eq!(
+                actual,
+                prefix.into_iter().chain([3, 10]).collect::<Vec<_>>()
+            );
+            assert_eq!(stream.state(), MergeState::Eof);
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_preserves_nullability_from_every_input() {
+        let mut declared = columns();
+        declared[0].nullable = false;
+        let non_nullable = RecordBatch::try_new(
+            column_info_to_arrow_schema(&declared),
+            values(&[2]).columns().to_vec(),
+        )
+        .unwrap();
+        let nullable = batch(&[Some(1), None], &[1, 3]);
+        for inputs in [
+            vec![non_nullable.clone(), nullable.clone()],
+            vec![nullable.clone(), non_nullable.clone()],
+        ] {
+            let exec = MergeExec::new(
+                inputs
+                    .into_iter()
+                    .map(|batch| Arc::new(TestInput::new(vec![batch])) as Arc<dyn ExecutionPlan>)
+                    .collect(),
+                vec![sort(0, true, false)],
+                declared.clone(),
+                MergeConfig::default(),
+                Arc::new(UnboundedMemoryPool::new()),
+            );
+            let stream = exec.execute(0).await.unwrap();
+            assert!(stream.schema().field(0).is_nullable());
+            let batches = arneb_common::stream::collect_stream(stream).await.unwrap();
+            assert_eq!(batches.iter().flat_map(ids).collect::<Vec<_>>(), [1, 2, 3]);
+            assert_eq!(batches[0].column(0).null_count(), 1);
+        }
     }
 
     #[tokio::test]
@@ -1404,6 +1647,7 @@ mod tests {
                     output_batch_rows: 2,
                     ..Default::default()
                 },
+                Arc::new(UnboundedMemoryPool::new()),
             );
             let actual = collect_merged(&exec, &expected.schema()).await;
             assert_eq!(actual, expected, "asc={asc} nulls_first={nulls_first}");
@@ -1440,6 +1684,7 @@ mod tests {
                     output_batch_rows: 2,
                     ..Default::default()
                 },
+                Arc::new(UnboundedMemoryPool::new()),
             );
             let actual = collect_merged(&exec, &expected.schema()).await;
             // Ties may arrive in a different order across input lanes.
@@ -1495,6 +1740,7 @@ mod tests {
                     output_batch_rows: 2,
                     ..Default::default()
                 },
+                Arc::new(UnboundedMemoryPool::new()),
             );
             let actual = collect_merged(&exec, &expected.schema()).await;
             assert_eq!(actual.column(0), expected.column(0));
@@ -1531,6 +1777,7 @@ mod tests {
             ReverseComparator,
             columns(),
             MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
         );
         let stream = exec.execute_stream(0).await.unwrap();
         let output = arneb_common::stream::collect_stream(Box::pin(stream))
@@ -1550,15 +1797,15 @@ mod tests {
             values(&[3]),
         ]));
         let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let exec = merge(
+        let exec = merge_with_pool(
             [Some(input.clone())],
             MergeConfig {
                 output_batch_rows: 8,
                 max_buffer_bytes: 0,
                 ..Default::default()
             },
-        )
-        .with_memory_pool(pool.clone());
+            pool.clone(),
+        );
         let mut stream = exec.execute_stream(0).await.unwrap();
         assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
         assert_eq!(input.counters.polls.load(AtomicOrdering::Relaxed), 1);

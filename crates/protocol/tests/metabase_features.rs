@@ -287,16 +287,16 @@ async fn interval_arithmetic() {
             "SELECT CAST(CAST(d AS TIMESTAMP) + INTERVAL '1 day' AS VARCHAR) FROM dt ORDER BY d LIMIT 1"
         )
         .await,
-        [text("1996-01-03T00:00:00")]
+        [text("1996-01-03 00:00:00")]
     );
-    // 02:00 on 1996-01-02, in Arneb's existing timestamp-to-varchar text.
+    // 02:00 on 1996-01-02, written as Trino writes a timestamp (#464).
     assert_eq!(
         rows(
             &client,
             "SELECT CAST(d + INTERVAL '2 hours' AS VARCHAR) FROM dt ORDER BY d LIMIT 1"
         )
         .await,
-        [text("1996-01-02T02:00:00")]
+        [text("1996-01-02 02:00:00")]
     );
     assert_eq!(
         rows(

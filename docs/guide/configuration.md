@@ -469,7 +469,8 @@ knobs `max_connections`, `split_min_rows`, `max_splits`,
 longer than this are sent as a range). `ARNEB_CATALOG_<NAME>_PASSWORD`
 overrides the password. For `aggregation_pushdown_enabled`, see
 [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown). For
-`topn_pushdown_enabled`, see [TopN pushdown](/connectors/postgresql#topn-pushdown).
+`topn_pushdown_enabled`, see [TopN pushdown](/connectors/postgresql#topn-pushdown). For
+`join_pushdown_enabled`, see [Join pushdown](/connectors/postgresql#join-pushdown).
 
 ```toml
 [[catalogs]]
@@ -481,7 +482,7 @@ password = "arneb"
 ```
 
 A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
-(see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
+and `join_pushdown_enabled` (see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
 [TopN pushdown](/connectors/mysql#topn-pushdown) for its two switches). Its
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See

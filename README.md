@@ -239,7 +239,7 @@ The last chapter of Phase 3 removes "first, run a server":
   markdown, with a column summary when truncated, plus a `profile_table` tool.
   A **Claude Code plugin** packages it with a skill.
 
-What is left — a MySQL connector, join pushdown, the Python package, a remote
+What is left — a MySQL connector, the Python package, a remote
 REPL, `arneb admin` and prebuilt binaries — is on the
 [roadmap](https://arneb.io/story/roadmap).
 

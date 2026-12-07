@@ -65,6 +65,9 @@ pub struct QueryPlanner<'a> {
             arneb_catalog::TableStatistics,
         >,
     >,
+    /// The parallelism the cost model assumes, seeded into the statistics
+    /// snapshot. See [`Self::with_planning_parallelism`].
+    planning_parallelism: u64,
 }
 
 /// Tracks the available columns from resolved tables during planning.
@@ -253,7 +256,18 @@ impl<'a> QueryPlanner<'a> {
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
             limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
+            planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
         }
+    }
+
+    /// Sets the parallelism the cost-based passes (join reordering) assume:
+    /// the number of partitions the query runs on, e.g. the cluster's.
+    /// Defaults to [`crate::cost::DEFAULT_PLANNING_PARALLELISM`]; it is never
+    /// read from the planning host, so a plan does not depend on the
+    /// coordinator's CPU count.
+    pub fn with_planning_parallelism(mut self, parallelism: u64) -> Self {
+        self.planning_parallelism = parallelism.max(1);
+        self
     }
 
     /// Plan a top-level SQL statement and return just the plan.
@@ -303,7 +317,7 @@ impl<'a> QueryPlanner<'a> {
     async fn collect_catalog_statistics(&self, plan: &LogicalPlan) -> crate::CatalogStats {
         let mut refs: Vec<arneb_common::types::TableReference> = Vec::new();
         collect_table_scan_refs(plan, &mut refs);
-        let mut stats = crate::CatalogStats::new();
+        let mut stats = crate::CatalogStats::new().with_parallelism(self.planning_parallelism);
         let file_stats = self
             .file_stats
             .lock()

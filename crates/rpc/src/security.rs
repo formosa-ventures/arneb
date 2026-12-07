@@ -133,6 +133,20 @@ pub async fn connect(address: &str, security: &ClusterSecurity) -> Result<Flight
     FlightPeer::new(address, security)?.connect().await
 }
 
+/// h2 keep-alive on every Flight client connection: once a connection
+/// with a call in flight has received nothing for this long, it sends a
+/// PING...
+pub(crate) const FLIGHT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// ...and fails its calls when the PING goes unanswered this long.
+///
+/// Without it a call waiting on a peer that vanished without a FIN or a
+/// RST that arrived (a host that lost power, a network partition, a RST
+/// the kernel dropped) waits forever: the socket stays `ESTABLISHED` and
+/// the client has nothing to send, so nothing ever fails (#440). The
+/// PING also makes a closed peer port answer with a fresh RST, which
+/// fails the call at once.
+pub(crate) const FLIGHT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A Flight peer prepared once (address resolved for TLS, CA parsed,
 /// bearer built), for a caller that connects to it more than once.
 #[derive(Clone)]
@@ -162,7 +176,22 @@ impl FlightPeer {
             address,
             endpoint,
             interceptor,
-        })
+        }
+        .with_keep_alive(FLIGHT_KEEP_ALIVE_INTERVAL, FLIGHT_KEEP_ALIVE_TIMEOUT))
+    }
+
+    /// h2 keep-alive for this peer's connections (see
+    /// [`FLIGHT_KEEP_ALIVE_INTERVAL`]). It pings "while idle" too: hyper
+    /// counts a connection as idle by the references to its ping state,
+    /// and a response stream being read does not hold one, so without it
+    /// a stalled stream is never pinged and still waits forever.
+    pub(crate) fn with_keep_alive(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.endpoint = self
+            .endpoint
+            .http2_keep_alive_interval(interval)
+            .keep_alive_timeout(timeout)
+            .keep_alive_while_idle(true);
+        self
     }
 
     pub(crate) async fn connect(&self) -> Result<FlightClient, String> {

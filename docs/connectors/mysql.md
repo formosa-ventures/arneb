@@ -53,7 +53,8 @@ default_schema = "sales"    # a MySQL database
 | `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in MySQL. See [Aggregate pushdown](#aggregate-pushdown). |
 | `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in MySQL. See [TopN pushdown](#topn-pushdown). |
 
-`unconstrained_numeric_scale` is a PostgreSQL option. Setting it on a `mysql`
+`join_pushdown_enabled` and `unconstrained_numeric_scale` are PostgreSQL
+options. Setting one on a `mysql`
 catalog is an error.
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog

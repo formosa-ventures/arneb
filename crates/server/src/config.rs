@@ -1811,6 +1811,10 @@ pub struct CatalogConfig {
     /// true; postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
+    /// Run eligible joins between the catalog's tables in PostgreSQL
+    /// (default true; postgresql only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_pushdown_enabled: Option<bool>,
     /// Scale for unconstrained `numeric` columns (default 10; postgresql
     /// only).
     pub unconstrained_numeric_scale: Option<i8>,
@@ -1889,6 +1893,9 @@ impl CatalogConfig {
         if let Some(enabled) = self.topn_pushdown_enabled {
             c.topn_pushdown_enabled = enabled;
         }
+        if let Some(enabled) = self.join_pushdown_enabled {
+            c.join_pushdown_enabled = enabled;
+        }
         if let Some(v) = self.unconstrained_numeric_scale {
             anyhow::ensure!(
                 (0..=38).contains(&v),
@@ -1932,11 +1939,22 @@ impl CatalogConfig {
         let url = self.connection_url.as_ref().ok_or_else(|| {
             anyhow::anyhow!("mysql catalog '{}' requires connection_url", self.name)
         })?;
-        anyhow::ensure!(
-            self.unconstrained_numeric_scale.is_none(),
-            "catalog '{}': unconstrained_numeric_scale is not supported for mysql catalogs",
-            self.name
-        );
+        for (set, field) in [
+            (
+                self.join_pushdown_enabled.is_some(),
+                "join_pushdown_enabled",
+            ),
+            (
+                self.unconstrained_numeric_scale.is_some(),
+                "unconstrained_numeric_scale",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set,
+                "catalog '{}': {field} is not supported for mysql catalogs",
+                self.name
+            );
+        }
         let mut c = arneb_mysql::MysqlConfig::new(url.0.clone());
         c.user = self.user.clone();
         c.password = self.password.as_ref().map(|p| p.0.clone());
@@ -3853,6 +3871,7 @@ metastore_uri = "127.0.0.1:9083"
         assert_eq!(c.max_splits, 4);
         assert_eq!(c.aggregation_pushdown_enabled, expected_pushdown);
         assert_eq!(c.topn_pushdown_enabled, expected_pushdown);
+        assert_eq!(c.join_pushdown_enabled, expected_pushdown);
         assert_eq!(c.domain_compaction_threshold, 250);
         assert_eq!(c.max_connections, arneb_postgresql::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(c.split_min_rows, arneb_postgresql::DEFAULT_SPLIT_MIN_ROWS);
@@ -3924,6 +3943,7 @@ domain_compaction_threshold = 250
 
         // PostgreSQL-only settings and zero sizes are refused.
         for (field, value) in [
+            ("join_pushdown_enabled", "true"),
             ("unconstrained_numeric_scale", "4"),
             ("max_connections", "0"),
         ] {
@@ -3957,6 +3977,25 @@ topn_pushdown_enabled = false
             serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
         let pg = restored.postgres_config().unwrap();
         assert!(!pg.topn_pushdown_enabled);
+        assert!(pg.aggregation_pushdown_enabled);
+    }
+
+    #[test]
+    fn test_postgresql_catalog_preserves_disabled_join_pushdown() {
+        let catalog: CatalogConfig = toml::from_str(
+            r#"
+name = "pg"
+type = "postgresql"
+connection_url = "postgresql://db/sales"
+join_pushdown_enabled = false
+"#,
+        )
+        .unwrap();
+        let restored: CatalogConfig =
+            serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
+        let pg = restored.postgres_config().unwrap();
+        assert!(!pg.join_pushdown_enabled);
+        assert!(pg.topn_pushdown_enabled);
         assert!(pg.aggregation_pushdown_enabled);
     }
 

@@ -626,6 +626,16 @@ fn hash_one_cell_ahash<H: std::hash::Hasher>(
             .as_primitive::<arrow::datatypes::Decimal128Type>()
             .value(row)
             .hash(hasher),
+        // As the hash join does: every integer width hashes as i64.
+        ArrowDataType::Int8 => {
+            i64::from(col.as_primitive::<arrow::datatypes::Int8Type>().value(row)).hash(hasher)
+        }
+        ArrowDataType::Int16 => {
+            i64::from(col.as_primitive::<arrow::datatypes::Int16Type>().value(row)).hash(hasher)
+        }
+        ArrowDataType::Timestamp(_, _) => {
+            crate::hash_join::timestamp_values(col).expect("a timestamp")[row].hash(hasher)
+        }
         other => {
             return Err(ExecutionError::InvalidOperation(format!(
                 "hash repartition: unsupported key type {other:?}"
@@ -691,6 +701,23 @@ mod tests {
                 array.data_type()
             );
         }
+    }
+
+    /// Integer keys of every width hash alike, so a SMALLINT side and a
+    /// BIGINT side of a partitioned join send equal values to one partition.
+    #[test]
+    fn integer_widths_hash_alike() {
+        use arrow::array::{Int16Array, Int64Array, Int8Array};
+        use std::hash::{BuildHasher, Hasher};
+        let hash = |array: ArrayRef| {
+            let mut hasher = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
+            hash_one_cell_ahash(&array, 0, &mut hasher).unwrap();
+            hasher.finish()
+        };
+        let wide = hash(Arc::new(Int64Array::from(vec![100])));
+        assert_eq!(hash(Arc::new(Int8Array::from(vec![100]))), wide);
+        assert_eq!(hash(Arc::new(Int16Array::from(vec![100]))), wide);
+        assert_eq!(hash(Arc::new(Int32Array::from(vec![100]))), wide);
     }
 
     fn three_rows() -> RecordBatch {

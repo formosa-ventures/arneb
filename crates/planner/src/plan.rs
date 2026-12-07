@@ -1405,6 +1405,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             table,
             alias,
             schema,
+            properties,
             ..
         } => {
             write!(f, "{pad}TableScan: {table}")?;
@@ -1419,7 +1420,11 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
                     .map(|c| c.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            )
+            )?;
+            if let Some(Ok(join)) = crate::remote_join::PushedJoin::from_properties(properties) {
+                write!(f, " remote join: {}", join.describe())?;
+            }
+            Ok(())
         }
         LogicalPlan::Projection { input, exprs, .. } => {
             let expr_strs: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();

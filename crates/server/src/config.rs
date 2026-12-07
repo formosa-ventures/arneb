@@ -1803,12 +1803,12 @@ pub struct CatalogConfig {
     pub split_min_rows: Option<u64>,
     /// Maximum splits per table (default 16).
     pub max_splits: Option<usize>,
-    /// Execute eligible aggregates in PostgreSQL (default true;
-    /// postgresql only).
+    /// Execute eligible aggregates in the remote database (default true;
+    /// postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
-    /// Execute eligible ordered limits in PostgreSQL (default true;
-    /// postgresql only).
+    /// Execute eligible ordered limits in the remote database (default
+    /// true; postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
     /// Run eligible joins between the catalog's tables in PostgreSQL
@@ -1941,14 +1941,6 @@ impl CatalogConfig {
         })?;
         for (set, field) in [
             (
-                self.aggregation_pushdown_enabled.is_some(),
-                "aggregation_pushdown_enabled",
-            ),
-            (
-                self.topn_pushdown_enabled.is_some(),
-                "topn_pushdown_enabled",
-            ),
-            (
                 self.join_pushdown_enabled.is_some(),
                 "join_pushdown_enabled",
             ),
@@ -1966,6 +1958,12 @@ impl CatalogConfig {
         let mut c = arneb_mysql::MysqlConfig::new(url.0.clone());
         c.user = self.user.clone();
         c.password = self.password.as_ref().map(|p| p.0.clone());
+        if let Some(enabled) = self.aggregation_pushdown_enabled {
+            c.aggregation_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.topn_pushdown_enabled {
+            c.topn_pushdown_enabled = enabled;
+        }
         let positive = |v: u64, field: &str| -> Result<()> {
             anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
             Ok(())
@@ -3917,6 +3915,22 @@ domain_compaction_threshold = 250
         assert_eq!(c.max_connections, arneb_mysql::DEFAULT_MAX_CONNECTIONS);
         assert_eq!(c.split_min_rows, arneb_mysql::DEFAULT_SPLIT_MIN_ROWS);
         assert_eq!(c.display_target(), "db.internal:3306/sales");
+        assert!(c.aggregation_pushdown_enabled && c.topn_pushdown_enabled);
+        for (field, check) in [
+            (
+                "aggregation_pushdown_enabled",
+                (|c| c.aggregation_pushdown_enabled) as fn(&arneb_mysql::MysqlConfig) -> bool,
+            ),
+            ("topn_pushdown_enabled", |c| c.topn_pushdown_enabled),
+        ] {
+            let catalog: CatalogConfig = toml::from_str(&format!(
+                "name = \"m\"\ntype = \"mysql\"\nconnection_url = \"mysql://h/db\"\n{field} = false\n"
+            ))
+            .unwrap();
+            let restored: CatalogConfig =
+                serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
+            assert!(!check(&restored.mysql_config().unwrap()), "{field}");
+        }
 
         my.apply_env(env_from(&[(
             "ARNEB_CATALOG_MY_PROD_PASSWORD",
@@ -3929,8 +3943,6 @@ domain_compaction_threshold = 250
 
         // PostgreSQL-only settings and zero sizes are refused.
         for (field, value) in [
-            ("aggregation_pushdown_enabled", "false"),
-            ("topn_pushdown_enabled", "true"),
             ("join_pushdown_enabled", "true"),
             ("unconstrained_numeric_scale", "4"),
             ("max_connections", "0"),

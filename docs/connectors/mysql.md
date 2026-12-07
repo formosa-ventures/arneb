@@ -11,8 +11,9 @@ WHERE n.n_regionkey = 3
 GROUP BY n.n_name;
 ```
 
-Projections, limits and the filters MySQL evaluates exactly as Arneb does are
-pushed into MySQL, and large tables are read in parallel as primary-key
+Projections, limits, and the filters, aggregates and `ORDER BY … LIMIT` that
+MySQL evaluates exactly as Arneb does are pushed into MySQL, and large tables
+are read in parallel as primary-key
 ranges, across workers in distributed mode. Types follow Trino's MySQL
 connector, so a query returns the same values on both engines.
 
@@ -34,6 +35,8 @@ default_schema = "sales"    # a MySQL database
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
 # domain_compaction_threshold = 1000
+# aggregation_pushdown_enabled = true
+# topn_pushdown_enabled = true
 ```
 
 | Field | Default | Description |
@@ -47,8 +50,9 @@ default_schema = "sales"    # a MySQL database
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
+| `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in MySQL. See [Aggregate pushdown](#aggregate-pushdown). |
+| `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in MySQL. See [TopN pushdown](#topn-pushdown). |
 
-`aggregation_pushdown_enabled`, `topn_pushdown_enabled`,
 `join_pushdown_enabled` and `unconstrained_numeric_scale` are PostgreSQL
 options. Setting one on a `mysql`
 catalog is an error.
@@ -156,6 +160,70 @@ A conjunct kept in Arneb costs transfer, never correctness. To see the SQL
 each partition sends, set `RUST_LOG=arneb::rdbms=debug` (the `remote query`
 event, which also counts each scan's dynamic filters).
 
+## Aggregate pushdown
+
+With `aggregation_pushdown_enabled = true` (the default), an aggregate
+directly over one MySQL table runs in MySQL when MySQL computes exactly what
+Arneb would: the same values in the same types. Otherwise the whole aggregate
+runs in Arneb. Set it to `false` to always aggregate in Arneb.
+
+Standalone, one statement computes the aggregate. Distributed, one statement
+runs per primary-key range and Arneb merges the partial results.
+
+What is pushed:
+
+| Arneb | MySQL statement | Notes |
+|---|---|---|
+| `COUNT(*)`, `COUNT(col)` | `COUNT(*)`, `COUNT(col)` | not `COUNT(DISTINCT …)` |
+| `SUM` of `tinyint` … `int` (and `tinyint`/`smallint`/`mediumint unsigned`) | `SUM(col)` | MySQL returns `DECIMAL`; Arneb reads it as BIGINT and fails on overflow, like its own `SUM` |
+| `SUM` of `decimal(p,s)`, p < 38 | `SUM(col)` | exact, DECIMAL(38,s) |
+| `AVG` of the same integers, standalone only | `AVG(CAST(col AS DOUBLE))` | MySQL's own `AVG` returns `DECIMAL` with four more digits; averaging as DOUBLE matches Arneb. `CAST(… AS DOUBLE)` needs MySQL 8.0.17 or newer: on an older server (the version is read when the catalog connects) `AVG` runs in Arneb |
+| `MIN`, `MAX` | `MIN(col)`, `MAX(col)` | on the column types below |
+| `BOOL_AND`, `BOOL_OR` of `bit(1)` | `MIN(col + 0)`, `MAX(col + 0)` | NULL when no non-NULL value, like Arneb (`BIT_AND` would return all ones) |
+| `GROUP BY` columns, with or without aggregate functions | `GROUP BY col, …` | on the column types below |
+
+`MIN`, `MAX` and `GROUP BY` columns must be integers, decimals, `date`,
+`datetime`, `timestamp`, or `varchar`/`text` columns with an exact collation
+(`*_bin` or `binary`, `NO PAD`, such as `utf8mb4_0900_bin`). Under any other
+collation MySQL would merge `'a'` with `'A'` or `'a '`, or pick a different
+minimum. A `GROUP BY` string column must also be no longer, in bytes, than the
+server's `max_sort_length` (1024 by default, read when the catalog connects):
+MySQL builds its sort keys from that many leading bytes, and some versions
+(8.0.19, for one) then group values that differ only after them together. So
+`varchar(n)` with up to 1024 bytes (`varchar(256)` in `utf8mb4`) and
+`tinytext` are grouped in MySQL, while longer `varchar`, `text`, `mediumtext`
+and `longtext` columns are grouped in Arneb. `MIN` and `MAX` compare whole
+values and are pushed on any of them. `SUM(bigint)`, `AVG` of decimals, anything on `float`/`double`,
+`char(n)`, `enum`, `set`, `json` and binary columns, expressions as arguments,
+and `DISTINCT` aggregates run in Arneb. Every `WHERE` conjunct below the
+aggregate must be pushed exactly (see [Pushdown](#pushdown)); otherwise the
+aggregate runs in Arneb.
+
+`RUST_LOG=arneb::rdbms=debug` logs each statement as a `remote aggregate` (or
+`remote partial aggregate`) event.
+
+## TopN pushdown
+
+With `topn_pushdown_enabled = true` (the default), `ORDER BY … LIMIT n` over
+one MySQL table runs in MySQL when every sort key is a column MySQL may group
+by (above: integers, decimals, `date`, `datetime`, `timestamp`, exact-collation
+strings no longer than `max_sort_length` bytes) and every filter is pushed
+exactly. `OFFSET` and computed sort keys
+sort in Arneb. Set it to `false` to always sort in Arneb.
+
+MySQL has no `NULLS FIRST` / `NULLS LAST` and sorts NULL first ascending and
+last descending. Where the requested order differs (Arneb's default
+`ASC NULLS LAST`, or `DESC NULLS FIRST`), the statement leads with a
+`col IS NULL` term; a column declared `NOT NULL` needs none.
+
+| Query | Execution |
+|---|---|
+| Ordered by the single integer primary key | One statement, `ORDER BY pk LIMIT n`, read by one task. |
+| Other keys, standalone | One statement returns the first `n` rows. |
+| Other keys, distributed | One statement per primary-key range returns up to `n` rows each; Arneb takes the global first `n`. |
+
+`RUST_LOG=arneb::rdbms=debug` logs each statement as a `remote TopN` event.
+
 ## Parallel reads
 
 On the coordinator, while planning, Arneb reads the row estimate
@@ -174,8 +242,6 @@ estimate and can be far off right after a bulk load.
 
 - **Read-only**: `INSERT`, `DELETE` and DDL against a MySQL catalog fail, and
   nothing is sent to the server.
-- **No aggregate or TopN pushdown**: aggregates and `ORDER BY … LIMIT` run in
-  Arneb (PostgreSQL has both).
 - **No TLS to MySQL yet**: connections use plaintext. `caching_sha2_password`
   (MySQL 8's default) works without TLS through the server's RSA key exchange.
   Use a trusted network or a tunnel.

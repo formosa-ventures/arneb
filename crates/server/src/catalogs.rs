@@ -1221,6 +1221,8 @@ async fn build_mysql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildE
         connect_timeout_secs = c.connect_timeout_secs,
         pool_wait_timeout_secs = c.pool_wait_timeout_secs,
         domain_compaction_threshold = c.domain_compaction_threshold,
+        aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
+        topn_pushdown_enabled = c.topn_pushdown_enabled,
         "connected to mysql"
     );
     let connector = Arc::new(catalog.connector_factory());

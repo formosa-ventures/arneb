@@ -14,8 +14,7 @@ use arneb_catalog::CatalogManager;
 use arneb_connectors::ConnectorRegistry;
 use arneb_protocol::{CredentialSource, ScramVerifier, TrinoConfig, TrinoServer, UserCredentials};
 
-mod token_source;
-use token_source::TokenSource;
+use crate::token_source::TokenSource;
 
 fn creds() -> Arc<dyn CredentialSource> {
     Arc::new(

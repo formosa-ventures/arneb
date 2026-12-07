@@ -47,6 +47,10 @@ pub struct MysqlConfig {
     /// A dynamic-filter `IN` list with more values than this is pushed as a
     /// `BETWEEN min AND max` range instead.
     pub domain_compaction_threshold: usize,
+    /// Run eligible aggregates in MySQL.
+    pub aggregation_pushdown_enabled: bool,
+    /// Run eligible `ORDER BY ... LIMIT` queries in MySQL.
+    pub topn_pushdown_enabled: bool,
 }
 
 /// The refusal for a password inside the URL.
@@ -66,6 +70,8 @@ impl MysqlConfig {
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             pool_wait_timeout_secs: DEFAULT_POOL_WAIT_TIMEOUT_SECS,
             domain_compaction_threshold: arneb_rdbms::DEFAULT_DOMAIN_COMPACTION_THRESHOLD,
+            aggregation_pushdown_enabled: true,
+            topn_pushdown_enabled: true,
         }
     }
 
@@ -147,6 +153,11 @@ impl fmt::Debug for MysqlConfig {
                 "domain_compaction_threshold",
                 &self.domain_compaction_threshold,
             )
+            .field(
+                "aggregation_pushdown_enabled",
+                &self.aggregation_pushdown_enabled,
+            )
+            .field("topn_pushdown_enabled", &self.topn_pushdown_enabled)
             .finish()
     }
 }

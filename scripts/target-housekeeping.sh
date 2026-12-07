@@ -13,11 +13,11 @@
 #   ./scripts/target-housekeeping.sh          # report only
 #   ./scripts/target-housekeeping.sh --sweep  # report, then GC stale
 #                                             #   artifacts (cargo sweep
-#                                             #   --time 14: keep last 14d)
+#                                             #   --time 3: keep last 3d)
 #   ./scripts/target-housekeeping.sh --clean  # report, then `cargo clean`
 #                                             #   (nukes everything)
 #
-# Prefer --sweep for routine GC: it removes artifacts not touched in 14
+# Prefer --sweep for routine GC: it removes artifacts not touched in 3
 # days but keeps recent ones, so the next build stays fast. Use --clean
 # only when target/ is egregiously large or you want a clean slate.
 #
@@ -63,8 +63,8 @@ case "${1:-}" in
   --sweep)
     echo
     if command -v cargo-sweep >/dev/null 2>&1 || cargo sweep --version >/dev/null 2>&1; then
-        echo "Running cargo sweep --time 14 (GC artifacts unused > 14 days) ..."
-        cargo sweep --time 14
+        echo "Running cargo sweep --time 3 (GC artifacts unused > 3 days) ..."
+        cargo sweep --time 3
         echo "Swept. Now: $(human target)"
     else
         echo "cargo-sweep not installed. Install once: cargo install cargo-sweep"

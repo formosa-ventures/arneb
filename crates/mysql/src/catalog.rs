@@ -28,6 +28,58 @@ pub(crate) struct CatalogState {
     pub(crate) name: String,
     pub(crate) pool: Pool,
     pub(crate) config: MysqlConfig,
+    /// What the server reported when the catalog connected.
+    pub(crate) server: ServerInfo,
+}
+
+/// Server settings that decide what may be pushed down, read once when the
+/// catalog connects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ServerInfo {
+    /// `VERSION()`, e.g. `8.4.13` or `8.0.36-0ubuntu0.22.04.1`.
+    pub(crate) version: String,
+    /// `@@max_sort_length`: how many bytes of a string MySQL's sort keys
+    /// hold (see [`crate::pushdown::exact_order`]). `None` if unreadable.
+    pub(crate) max_sort_length: Option<u64>,
+}
+
+impl ServerInfo {
+    /// The statement reading it.
+    const QUERY: &'static str = "SELECT VERSION(), @@max_sort_length";
+
+    #[cfg(test)]
+    pub(crate) fn new(version: &str, max_sort_length: Option<u64>) -> Self {
+        Self {
+            version: version.to_string(),
+            max_sort_length,
+        }
+    }
+
+    fn from_row(row: &Row) -> Result<Self, String> {
+        Ok(Self {
+            version: opt_text(row, 0)?.unwrap_or_default(),
+            max_sort_length: opt_u64(row, 1)?,
+        })
+    }
+
+    /// `major.minor.patch` of a MySQL server; `None` for MariaDB (whose
+    /// version numbers mean other features) or a version that does not
+    /// parse.
+    pub(crate) fn mysql_version(&self) -> Option<(u32, u32, u32)> {
+        if self.version.to_ascii_lowercase().contains("mariadb") {
+            return None;
+        }
+        let number = self.version.split(['-', ' ']).next()?;
+        let mut parts = number.split('.').map(|p| p.parse::<u32>().ok());
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    }
+
+    /// Whether `CAST(… AS DOUBLE)` parses: MySQL 8.0.17 and later. Before
+    /// that it is a syntax error, so `AVG` (pushed as
+    /// `AVG(CAST(col AS DOUBLE))`) runs in Arneb.
+    pub(crate) fn cast_as_double(&self) -> bool {
+        self.mysql_version().is_some_and(|v| v >= (8, 0, 17))
+    }
 }
 
 impl std::fmt::Debug for CatalogState {
@@ -35,6 +87,7 @@ impl std::fmt::Debug for CatalogState {
         f.debug_struct("CatalogState")
             .field("name", &self.name)
             .field("config", &self.config)
+            .field("server", &self.server)
             .finish()
     }
 }
@@ -66,30 +119,43 @@ impl MysqlCatalog {
         let opts = config.driver_opts().map_err(|e| {
             ConnectorError::ConnectionFailed(format!("mysql catalog '{name}': {e}"))
         })?;
-        let state = Arc::new(CatalogState {
-            name: name.to_string(),
-            pool: Pool::new(opts),
-            config,
-        });
+        let pool = Pool::new(opts);
         let fail = |e: String| {
             ConnectorError::ConnectionFailed(format!(
                 "mysql catalog '{name}' ({}): {e}",
-                state.config.display_target()
+                config.display_target()
             ))
         };
         let check = async {
-            let mut conn = state.pool.get_conn().await.map_err(|e| mysql_error(&e))?;
-            conn.ping().await.map_err(|e| mysql_error(&e))
+            let mut conn = pool.get_conn().await.map_err(|e| mysql_error(&e))?;
+            let row: Option<Row> = conn
+                .query_first(ServerInfo::QUERY)
+                .await
+                .map_err(|e| mysql_error(&e))?;
+            row.map_or(Ok(ServerInfo::default()), |row| ServerInfo::from_row(&row))
         };
-        match tokio::time::timeout(state.config.connect_timeout(), check).await {
-            Ok(Ok(())) => {}
+        let server = match tokio::time::timeout(config.connect_timeout(), check).await {
+            Ok(Ok(server)) => server,
             Ok(Err(e)) => return Err(fail(e)),
             Err(_) => {
                 return Err(fail(
                     "connecting took longer than connect_timeout_secs".into(),
                 ))
             }
+        };
+        if config.aggregation_pushdown_enabled && !server.cast_as_double() {
+            tracing::info!(
+                catalog = name,
+                version = %server.version,
+                "MySQL before 8.0.17 (no CAST AS DOUBLE): AVG runs in Arneb"
+            );
         }
+        let state = Arc::new(CatalogState {
+            name: name.to_string(),
+            pool,
+            config,
+            server,
+        });
         Ok(Self { state })
     }
 
@@ -238,6 +304,9 @@ pub struct MysqlTable {
     remote: RemoteTable,
     split: SplitPlan,
     row_count: Option<u64>,
+    /// The single integer primary-key column, if any.
+    primary_key: Option<String>,
+    topn_pushdown_enabled: bool,
 }
 
 impl TableProvider for MysqlTable {
@@ -255,6 +324,32 @@ impl TableProvider for MysqlTable {
         let mut props = HashMap::new();
         self.remote.write_properties(&mut props);
         self.split.write_properties(&mut props);
+        if self.topn_pushdown_enabled {
+            // Integer columns are always orderable; list the others whose
+            // MySQL order equals Arneb's (see `pushdown::exact_order`).
+            let additional = self
+                .remote
+                .columns
+                .iter()
+                .zip(&self.columns)
+                .enumerate()
+                .filter(|(_, (remote, input))| {
+                    !arneb_planner::topn::is_integer_type(&input.data_type)
+                        && crate::pushdown::exact_order(remote, input)
+                })
+                .map(|(index, _)| index.to_string())
+                .collect::<Vec<_>>();
+            if !additional.is_empty() {
+                props.insert(
+                    arneb_planner::topn::TOPN_ORDERED_COLUMNS.into(),
+                    additional.join(","),
+                );
+            }
+            props.insert(
+                arneb_planner::topn::TOPN_KEY.into(),
+                self.primary_key.clone().unwrap_or_default(),
+            );
+        }
         props
     }
 
@@ -365,7 +460,7 @@ async fn load_table(
         &mut conn,
         "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE, c.NUMERIC_PRECISION, \
          c.NUMERIC_SCALE, c.CHARACTER_MAXIMUM_LENGTH, c.IS_NULLABLE, c.COLLATION_NAME, \
-         co.PAD_ATTRIBUTE \
+         co.PAD_ATTRIBUTE, c.CHARACTER_OCTET_LENGTH \
          FROM information_schema.COLUMNS c \
          LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME \
          WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION",
@@ -388,6 +483,8 @@ async fn load_table(
             char_length: opt_u64(row, 5)?,
             collation: collation.as_deref(),
             pad_attribute: pad.as_deref(),
+            octet_length: opt_u64(row, 9)?,
+            max_sort_length: state.server.max_sort_length,
         };
         // BIT(n) reports its width as NUMERIC_PRECISION.
         let (arneb_type, remote_type) = map_type(&meta);
@@ -409,19 +506,20 @@ async fn load_table(
 
     // Splitting is an optimisation: if its key or min/max lookup fails, read
     // the table as one split rather than report it missing.
-    let split = match plan_table_splits(state, &mut conn, &remote, table_rows.unwrap_or(0)).await {
-        Ok(split) => split,
-        Err(e) => {
-            tracing::warn!(
-                catalog = %state.name,
-                schema = %schema,
-                table = %name,
-                error = %e,
-                "split planning failed; reading the table as one split"
-            );
-            SplitPlan::single()
-        }
-    };
+    let (primary_key, split) =
+        match plan_table_splits(state, &mut conn, &remote, table_rows.unwrap_or(0)).await {
+            Ok(planned) => planned,
+            Err(e) => {
+                tracing::warn!(
+                    catalog = %state.name,
+                    schema = %schema,
+                    table = %name,
+                    error = %e,
+                    "split planning failed; reading the table as one split"
+                );
+                (None, SplitPlan::single())
+            }
+        };
     tracing::debug!(
         target: "arneb::rdbms",
         catalog = %state.name,
@@ -435,21 +533,21 @@ async fn load_table(
         remote,
         split,
         row_count: table_rows,
+        primary_key,
+        topn_pushdown_enabled: state.config.topn_pushdown_enabled,
     })))
 }
 
-/// Primary-key range splits for large tables with a single signed-range
-/// integer key (`BIGINT UNSIGNED` keys may exceed the i64 bounds).
+/// The single signed-range integer primary key (`BIGINT UNSIGNED` keys may
+/// exceed the i64 bounds), and primary-key range splits for large tables
+/// that have one.
 async fn plan_table_splits(
     state: &CatalogState,
     conn: &mut Conn,
     remote: &RemoteTable,
     estimated_rows: u64,
-) -> Result<SplitPlan, String> {
+) -> Result<(Option<String>, SplitPlan), String> {
     let config = &state.config;
-    if config.max_splits <= 1 || estimated_rows < config.split_min_rows {
-        return Ok(SplitPlan::single());
-    }
     let keys = query_rows(
         conn,
         "SELECT COLUMN_NAME FROM information_schema.STATISTICS \
@@ -459,11 +557,11 @@ async fn plan_table_splits(
     )
     .await?;
     let [key] = keys.as_slice() else {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
     };
     let column = text(key, 0)?;
     let Some(remote_column) = remote.columns.iter().find(|c| c.name == column) else {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
     };
     let integer = matches!(
         base_type(&remote_column.remote_type),
@@ -473,7 +571,10 @@ async fn plan_table_splits(
         || (base_type(&remote_column.remote_type) == "bigint"
             && is_unsigned(&remote_column.remote_type))
     {
-        return Ok(SplitPlan::single());
+        return Ok((None, SplitPlan::single()));
+    }
+    if config.max_splits <= 1 || estimated_rows < config.split_min_rows {
+        return Ok((Some(column), SplitPlan::single()));
     }
     let q = |s: &str| MysqlDialect.quote_identifier(s);
     let sql = format!(
@@ -492,7 +593,7 @@ async fn plan_table_splits(
         (get(0), get(1))
     });
     let Some((Some(min), Some(max))) = bounds else {
-        return Ok(SplitPlan::single());
+        return Ok((Some(column), SplitPlan::single()));
     };
     let bounds = plan_splits(
         min,
@@ -501,12 +602,34 @@ async fn plan_table_splits(
         config.split_min_rows,
         config.max_splits,
     );
-    Ok(SplitPlan::new(column, bounds))
+    Ok((Some(column.clone()), SplitPlan::new(column, bounds)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_version() {
+        let cases = [
+            ("8.4.13", Some((8, 4, 13)), true),
+            ("8.0.17", Some((8, 0, 17)), true),
+            ("8.0.36-0ubuntu0.22.04.1", Some((8, 0, 36)), true),
+            ("9.1.0-commercial", Some((9, 1, 0)), true),
+            ("8.0.16", Some((8, 0, 16)), false),
+            ("8.0.11-log", Some((8, 0, 11)), false),
+            ("5.7.44", Some((5, 7, 44)), false),
+            ("10.11.6-MariaDB", None, false),
+            ("5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204", None, false),
+            ("8.0", None, false),
+            ("", None, false),
+        ];
+        for (version, parsed, cast) in cases {
+            let server = ServerInfo::new(version, None);
+            assert_eq!(server.mysql_version(), parsed, "{version}");
+            assert_eq!(server.cast_as_double(), cast, "{version}");
+        }
+    }
 
     #[test]
     fn name_resolution_prefers_exact_then_unique_case_insensitive() {

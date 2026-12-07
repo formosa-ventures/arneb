@@ -1915,10 +1915,8 @@ impl NestedLoopJoinExec {
     }
 }
 
-/// Builds a batch that keeps `rows` even when it has no column, which
-/// `RecordBatch::try_new` cannot: a join over a branch that carries no
-/// column (a pruned constant `SELECT`) still produces rows.
-/// The output schema of a cross join of `left` and `right` batches.
+/// The output schema of a cross join of `left` and `right` batches: no
+/// side is null-extended, so every field keeps its nullability.
 fn cross_join_schema(left: &RecordBatch, right: &RecordBatch) -> Arc<Schema> {
     let fields: Vec<Field> = left
         .schema()
@@ -1930,6 +1928,9 @@ fn cross_join_schema(left: &RecordBatch, right: &RecordBatch) -> Arc<Schema> {
     Arc::new(Schema::new(fields))
 }
 
+/// Builds a batch that keeps `rows` even when it has no column, which
+/// `RecordBatch::try_new` cannot: a join over a branch that carries no
+/// column (a pruned constant `SELECT`) still produces rows.
 fn batch_with_row_count(
     schema: arrow::datatypes::SchemaRef,
     columns: Vec<ArrayRef>,

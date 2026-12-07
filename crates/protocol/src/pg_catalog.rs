@@ -415,6 +415,10 @@ struct Relation {
     schema: String,
     name: String,
     columns: Vec<ColumnInfo>,
+    /// `pg_class.oid`.
+    oid: i64,
+    /// `pg_class.relnamespace`: the schema's oid, computed once per schema.
+    namespace_oid: i64,
 }
 
 /// The type oid and typmod `pg_attribute` reports for a column type.
@@ -481,6 +485,7 @@ async fn build(
             let Some(schema_provider) = provider.schema(schema).await else {
                 continue;
             };
+            let namespace_oid = pg_oid::namespace_oid(&database, schema);
             let mut tables = session.visible_table_names(&database, schema).await;
             tables.sort();
             for table in tables {
@@ -493,6 +498,8 @@ async fn build(
                     Vec::new()
                 };
                 relations.push(Relation {
+                    oid: pg_oid::relation_oid(&database, schema, &table),
+                    namespace_oid,
                     schema: schema.clone(),
                     name: table,
                     columns,
@@ -503,6 +510,8 @@ async fn build(
     // The catalog's own tables, so clients can list and describe them.
     for (name, spec) in TABLES {
         relations.push(Relation {
+            oid: pg_oid::relation_oid(&database, PG_CATALOG, name),
+            namespace_oid: pg_oid::PG_CATALOG_NAMESPACE_OID,
             schema: PG_CATALOG.to_string(),
             name: name.to_string(),
             columns: TableBuilder::new(spec).column_infos(),
@@ -530,45 +539,29 @@ async fn build(
     let mut class = table("pg_class");
     let mut attribute = table("pg_attribute");
     for rel in &relations {
-        let oid = pg_oid::relation_oid(&database, &rel.schema, &rel.name);
-        class.push(vec![
-            i(oid),
-            s(&rel.name),
-            i(pg_oid::namespace_oid(&database, &rel.schema)),
-            i(0),
-            i(owner),
-            i(2),
-            i(0),
-            s("r"),
-            s("p"),
-            i(rel.columns.len() as i64),
-            i(0),
-            b(false),
-            b(false),
-            b(false),
-            b(false),
-            b(false),
-            b(false),
-            NULL,
+        let oid = rel.oid;
+        class.push_with(&[
+            ("oid", i(oid)),
+            ("relname", s(&rel.name)),
+            ("relnamespace", i(rel.namespace_oid)),
+            ("relowner", i(owner)),
+            ("relam", i(2)),
+            ("relkind", s("r")),
+            ("relpersistence", s("p")),
+            ("relnatts", i(rel.columns.len() as i64)),
+            ("reloptions", NULL),
         ]);
         for (n, col) in rel.columns.iter().enumerate() {
             let (type_oid, typmod) = column_type(&col.data_type);
-            attribute.push(vec![
-                i(oid),
-                s(&col.name),
-                i(type_oid),
-                i(n as i64 + 1),
-                i(type_len(type_oid)),
-                i(typmod),
-                i(0),
-                b(!col.nullable),
-                b(false),
-                b(false),
-                s(""),
-                s(""),
-                b(true),
-                i(0),
-                i(0),
+            attribute.push_with(&[
+                ("attrelid", i(oid)),
+                ("attname", s(&col.name)),
+                ("atttypid", i(type_oid)),
+                ("attnum", i(n as i64 + 1)),
+                ("attlen", i(type_len(type_oid))),
+                ("atttypmod", i(typmod)),
+                ("attnotnull", b(!col.nullable)),
+                ("attislocal", b(true)),
             ]);
         }
     }
@@ -577,12 +570,7 @@ async fn build(
     // are system tables, not user tables); no statistics, so zero live rows.
     let mut stat_user_tables = table("pg_stat_user_tables");
     for rel in relations.iter().filter(|r| r.schema != PG_CATALOG) {
-        stat_user_tables.push(vec![
-            i(pg_oid::relation_oid(&database, &rel.schema, &rel.name)),
-            s(&rel.schema),
-            s(&rel.name),
-            i(0),
-        ]);
+        stat_user_tables.push(vec![i(rel.oid), s(&rel.schema), s(&rel.name), i(0)]);
     }
 
     // Every relation is a table (`relkind` 'r'); Arneb has no views or

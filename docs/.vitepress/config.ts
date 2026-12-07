@@ -40,6 +40,7 @@ export default defineConfig({
           items: [
             { text: 'SQL from the Command Line', link: '/guide/sql-cli' },
             { text: 'Embedding in Rust', link: '/guide/embedding' },
+            { text: 'Python', link: '/guide/python' },
             { text: 'MCP Server', link: '/guide/mcp' }
           ]
         },

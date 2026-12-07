@@ -62,7 +62,7 @@ docker compose down                                         # tear down
 `target/` grows unbounded — cargo never GCs `target/debug/deps` (old hash-versioned `.rlib`s + test binaries), and `target/debug/incremental` is an unbounded cache. One long session pushed it to ~290 GB. Two guards are in place:
 
 - **`.cargo/config.toml` sets `incremental = false`** — removes the `incremental/` half at the source (release builds + docker already disable it; only local debug rebuilds are slightly slower).
-- **`scripts/target-housekeeping.sh`** — reports size with a verdict (🟢 <40 GB · 🟡 ≥40 GB · 🔴 ≥80 GB). Run `--sweep` (`cargo sweep --time 14`, keeps last 14 days) at 🟡, or `--clean` (`cargo clean`) at 🔴. Requires `cargo install cargo-sweep` (one-time).
+- **`scripts/target-housekeeping.sh`** — reports size with a verdict (🟢 <40 GB · 🟡 ≥40 GB · 🔴 ≥80 GB). Run `--sweep` (`cargo sweep --time 3`, keeps the last 3 days: one busy day of builds can add tens of GB) at 🟡, or `--clean` (`cargo clean`) at 🔴. Requires `cargo install cargo-sweep` (one-time).
 
 **For Claude Code:** at the start of a build-heavy session, run `./scripts/target-housekeeping.sh`; if it reports 🟡 or 🔴, run `./scripts/target-housekeeping.sh --sweep` before doing more builds. No cron/launchd — this report-then-sweep is the whole "when to clean" process.
 
@@ -307,7 +307,7 @@ Adding a function: implement `ScalarFunction` in `crates/execution/src/functions
 - M1 safe to share: memory accounting + spill (validation left), admission control (done, #138), TLS/auth (done, #136)
 - M2 federation MVP: RDBMS connector framework + PostgreSQL connector (done, #158), cross-source join (done, #167)
 - M3 survives failure: fault tolerance stage 1 fail-clean (done, #171) + stage 2 query retry (done, #184; off by default), Prometheus metrics + slow-query log (done, #172), query history + `system.runtime.queries` (done, #173), worker drain + version handshake (done, #178/#179), GHCR images + Helm (done, #182)
-- M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319; per-catalog switch #344, `BOOL_AND`/`BOOL_OR` #350, keys-only `GROUP BY` #352), TopN pushdown (done, #355) and same-catalog join pushdown (`join_pushdown_enabled`, `openspec/changes/pg-join-pushdown/`); MySQL connector (done; `openspec/changes/mysql-connector`); left: MySQL join pushdown
+- M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319; per-catalog switch #344, `BOOL_AND`/`BOOL_OR` #350, keys-only `GROUP BY` #352), TopN pushdown (done, #355) and same-catalog join pushdown (`join_pushdown_enabled`, `openspec/changes/pg-join-pushdown/`); MySQL connector (done; `openspec/changes/mysql-connector`) with aggregate + TopN pushdown (`mysql-agg-topn-pushdown`); left: MySQL join pushdown
 - Path to production (v0.1.6 → v0.2.0): concurrency fix + soak test, worker drain + version handshake, Helm, authorization, query retry, client smoke + queryable pg_catalog (all done by v0.1.7); the headless agent interface (H1–H6, `docs/superpowers/specs/2026-10-30-headless-agent-interface-design.md`) shipped in v0.2.0 and its acceptance scenario runs on kind in CI (#255); G6 stage 2b is done (arrays in v0.2.2, SQLAlchemy reflection over pgwire in #276, Metabase over pgwire in #277); the production checklist is `docs/guide/production-checklist.md` (#315); left: P1 SF30 validation and walking the checklist on a real deployment — see "Path to production" in the roadmap doc
 
 ### v0.3.x (CLI, agent layer, embedded engine) — in progress
@@ -333,6 +333,7 @@ openspec/
 - Prefer `Arc<dyn Trait>` for polymorphic plan nodes and operators.
 - All public APIs get doc comments. Internal functions don't need them.
 - Tests live in `#[cfg(test)] mod tests` within source files for unit tests; `tests/` directory for integration tests.
+- `arneb-protocol`'s integration tests are modules of one test binary: add a file under `crates/protocol/tests/protocol/` and declare it in `main.rs` there, not a new `tests/*.rs` (each of those is a separate binary linking the whole engine). Only `tls.rs` and `metabase_corpus.rs` stay separate (see `main.rs`).
 - Use `tracing` (not `log`) for instrumentation.
 - Config: `serde` + `toml` for deserialization, `ARNEB_*` env vars for overrides.
 - Config knobs follow the build-time vs runtime split in `docs/guide/configuration.md`: never env-override a build-time parameter (change source/`Cargo.toml`/`.cargo/config.toml` instead); runtime-tunable knobs go through an `ARNEB_*` var that the binary reads, applies, and logs the effective value — never a third-party allocator/runtime env var like `MALLOC_CONF`/`_RJEM_MALLOC_CONF` (silent on typos/prefix mismatch).

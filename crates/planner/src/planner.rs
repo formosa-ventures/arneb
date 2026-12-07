@@ -2934,39 +2934,7 @@ impl<'a> QueryPlanner<'a> {
                     return Err(odd_json_build_object_args(node_span));
                 }
                 if name.eq_ignore_ascii_case("regtype") {
-                    return match args.as_slice() {
-                        // `'int4'::regtype`: the type's oid.
-                        [ast::FunctionArg::Unnamed(ast::Expr::Literal {
-                            value: ScalarValue::Utf8(type_name),
-                            ..
-                        })] => arneb_common::pg_oid::type_oid(type_name)
-                            .map(|oid| PlanExpr::Literal {
-                                value: ScalarValue::Int64(oid),
-                                span: node_span,
-                            })
-                            .ok_or_else(|| PlanError::InvalidLiteral {
-                                message: format!("type \"{type_name}\" does not exist"),
-                                location: node_span.map(|s| s.start),
-                            }),
-                        // `typoid::regtype`: shown as the type's name.
-                        [ast::FunctionArg::Unnamed(e)] => Ok(PlanExpr::Function {
-                            order_by: None,
-                            name: "format_type".to_string(),
-                            args: vec![
-                                self.plan_expr(e, ctx).await?,
-                                PlanExpr::Literal {
-                                    value: ScalarValue::Null,
-                                    span: node_span,
-                                },
-                            ],
-                            distinct: false,
-                            span: node_span,
-                        }),
-                        _ => Err(PlanError::UnsupportedExpression {
-                            message: "regtype takes one argument".to_string(),
-                            location: node_span.map(|s| s.start),
-                        }),
-                    };
+                    return Box::pin(self.plan_regtype(args, ctx, node_span)).await;
                 }
                 // `TRY_CAST('x' AS regclass)` is `TRY(regclass('x'))`, which is
                 // resolved here at plan time, so a name it cannot parse is
@@ -6009,6 +5977,51 @@ impl QueryPlanner<'_> {
                 expr: Box::new(planned),
                 data_type: DataType::Int64,
                 span,
+            }),
+        }
+    }
+
+    /// `regtype(x)`, the planner's form of `x::regtype`: a string literal is
+    /// the type's oid, resolved now; any other operand is a type oid,
+    /// shown as the type's name (`format_type`).
+    #[inline(never)]
+    async fn plan_regtype(
+        &self,
+        args: &[ast::FunctionArg],
+        ctx: &PlanningContext,
+        span: Option<arneb_sql_parser::Span>,
+    ) -> Result<PlanExpr, PlanError> {
+        match args {
+            // `'int4'::regtype`: the type's oid.
+            [ast::FunctionArg::Unnamed(ast::Expr::Literal {
+                value: ScalarValue::Utf8(type_name),
+                ..
+            })] => arneb_common::pg_oid::type_oid(type_name)
+                .map(|oid| PlanExpr::Literal {
+                    value: ScalarValue::Int64(oid),
+                    span,
+                })
+                .ok_or_else(|| PlanError::InvalidLiteral {
+                    message: format!("type \"{type_name}\" does not exist"),
+                    location: span.map(|s| s.start),
+                }),
+            // `typoid::regtype`: shown as the type's name.
+            [ast::FunctionArg::Unnamed(e)] => Ok(PlanExpr::Function {
+                order_by: None,
+                name: "format_type".to_string(),
+                args: vec![
+                    self.plan_expr(e, ctx).await?,
+                    PlanExpr::Literal {
+                        value: ScalarValue::Null,
+                        span,
+                    },
+                ],
+                distinct: false,
+                span,
+            }),
+            _ => Err(PlanError::UnsupportedExpression {
+                message: "regtype takes one argument".to_string(),
+                location: span.map(|s| s.start),
             }),
         }
     }

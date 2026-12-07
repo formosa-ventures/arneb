@@ -394,9 +394,14 @@ impl Session {
             other => other,
         };
         if self.format == OutputFormat::Parquet {
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            return format::write_text(format, &schema, &[batch], &mut out);
+            // Never into the Parquet output: to stdout, noting a closed pipe
+            // as `with_output` does.
+            let mut out = StdoutWriter {
+                out: std::io::stdout().lock(),
+                closed: &mut self.stdout_closed,
+            };
+            format::write_text(format, &schema, &[batch], &mut out)?;
+            return out.flush().map_err(|e| e.to_string());
         }
         self.emit_text(format, &schema, &[batch])
     }

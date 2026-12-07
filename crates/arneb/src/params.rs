@@ -23,6 +23,9 @@ pub enum Value {
     Date(String),
     /// `TIMESTAMP`, as `YYYY-MM-DD HH:MM:SS[.fff]`.
     Timestamp(String),
+    /// `DECIMAL`, as its digits (`-12.50`): precision and scale come from
+    /// them, as for a `DECIMAL '...'` literal.
+    Decimal(String),
 }
 
 impl Value {
@@ -44,6 +47,7 @@ impl Value {
             Value::Text(s) => quote(s),
             Value::Date(s) => format!("DATE {}", quote(s)),
             Value::Timestamp(s) => format!("TIMESTAMP {}", quote(s)),
+            Value::Decimal(s) => format!("DECIMAL {}", quote(s)),
         }
     }
 }
@@ -127,6 +131,10 @@ mod tests {
         assert_eq!(
             Value::Date("2026-12-03".into()).to_sql_literal(),
             "DATE '2026-12-03'"
+        );
+        assert_eq!(
+            Value::Decimal("-12.50".into()).to_sql_literal(),
+            "DECIMAL '-12.50'"
         );
         assert_eq!(Value::from(None::<i32>).to_sql_literal(), "NULL");
         assert_eq!(Value::from(Some("x")).to_sql_literal(), "'x'");

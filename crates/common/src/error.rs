@@ -43,6 +43,67 @@ pub enum ArnebError {
     Config(#[from] ConfigError),
 }
 
+impl ArnebError {
+    /// The PostgreSQL SQLSTATE a client sees for this error: pgwire sends
+    /// it, and the Python package maps it to a DB-API exception.
+    ///
+    /// `42601` a syntax error or an unsupported or invalid expression;
+    /// `0A000` valid SQL that is not supported yet;
+    /// `42P01` / `42703` / `42883` a table / column / function not found;
+    /// `42804` a type mismatch; `42501` access denied; `42P07` a table that
+    /// already exists; class `22` and `23502` a bad value
+    /// ([`DataErrorKind::sqlstate`]); `25006` a write to a read-only table;
+    /// `53200` over the memory limit; `58030` a source that could not be
+    /// read or written; `3D000` another catalog error; `F0000`
+    /// configuration; `XX000` anything else.
+    pub fn sqlstate(&self) -> &'static str {
+        match self {
+            // Valid SQL that Arneb does not run yet: feature_not_supported,
+            // not a syntax error a client would read as a typo (#452).
+            ArnebError::Parse(ParseError::UnsupportedFeature(_)) => "0A000",
+            ArnebError::Parse(_) => "42601",
+            ArnebError::Plan(e) => match e {
+                PlanError::ColumnNotFound { .. } | PlanError::AmbiguousReference { .. } => "42703",
+                PlanError::TableNotFound(_) => "42P01",
+                PlanError::AccessDenied(_) => "42501",
+                PlanError::FunctionNotFound { .. } => "42883",
+                PlanError::TypeMismatch { .. } => "42804",
+                PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. } => {
+                    "42601"
+                }
+                PlanError::Data { kind, .. } => kind.sqlstate(),
+                PlanError::InternalError(_) => "XX000",
+                // io_error, class 58 ("system error", external to the
+                // server): retryable, and not 08xxx, which drivers read as
+                // the client connection itself having failed.
+                PlanError::SourceUnavailable(_) => "58030",
+                _ => "42P01",
+            },
+            // A query over its memory limit is `out_of_memory`, which clients
+            // can tell apart from an internal error (admission-control D3).
+            e if is_resource_exhausted(e) => "53200",
+            ArnebError::Execution(ExecutionError::Data { kind, .. }) => kind.sqlstate(),
+            ArnebError::Execution(_) => "XX000",
+            ArnebError::Connector(ConnectorError::TableNotFound(_)) => "42P01",
+            ArnebError::Connector(ConnectorError::TableAlreadyExists(_)) => "42P07",
+            // A table that cannot be written: read_only_sql_transaction, the
+            // class PostgreSQL uses for writes refused as read-only.
+            ArnebError::Connector(ConnectorError::ReadOnly(_)) => "25006",
+            ArnebError::Connector(_) => "58030",
+            ArnebError::Catalog(CatalogError::AccessDenied(_)) => "42501",
+            ArnebError::Catalog(CatalogError::Unavailable(_)) => "58030",
+            ArnebError::Catalog(CatalogError::TableAlreadyExists(_)) => "42P07",
+            // A file COPY cannot write as asked (format, options, path, or
+            // writes turned off): invalid_parameter_value.
+            ArnebError::Catalog(CatalogError::Files(_)) => "22023",
+            // Writing the file failed: io_error, as for an unreachable source.
+            ArnebError::Catalog(CatalogError::FileWrite(_)) => "58030",
+            ArnebError::Catalog(_) => "3D000",
+            ArnebError::Config(_) => "F0000",
+        }
+    }
+}
+
 /// Errors from SQL parsing.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -361,6 +422,19 @@ impl DataErrorKind {
             Self::NanToInteger
         } else {
             Self::of_cast(from, to)
+        }
+    }
+
+    /// PostgreSQL's SQLSTATE for the kind, as PostgreSQL itself reports the
+    /// same failure: `'abc'::int` is `22P02`, `70000::int2` is `22003`,
+    /// `'x'::date` is `22007`, `1/0` is `22012`.
+    pub fn sqlstate(self) -> &'static str {
+        match self {
+            Self::NumericValueOutOfRange | Self::NanToInteger => "22003",
+            Self::InvalidTextRepresentation => "22P02",
+            Self::InvalidDatetimeFormat => "22007",
+            Self::DivisionByZero => "22012",
+            Self::NotNullViolation => "23502",
         }
     }
 

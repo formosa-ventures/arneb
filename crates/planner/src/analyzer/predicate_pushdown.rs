@@ -11,7 +11,8 @@
 //! - INNER: push to either side based on column ownership.
 //! - LEFT: push left-side conjuncts to the preserved input. Copy a nonvolatile,
 //!   non-failing conjunct on a single column to the right input when an ON
-//!   conjunct directly equates that column with a right-side column.
+//!   conjunct directly equates that column with a right-side column of the
+//!   same type, other than a floating-point one.
 //! - RIGHT: mirror LEFT, copying eligible right-side conjuncts to the left input.
 //! - CROSS: like INNER for single-side conjuncts; a conjunct spanning
 //!   both sides becomes the ON condition and the join becomes INNER.
@@ -1708,6 +1709,13 @@ fn outer_key_filter(
         let index = peer.checked_sub(filled_offset)?;
         filled.get(index).map(|column| (index, column))
     })?;
+    // Equal floating-point keys may have different signs on zero.
+    if matches!(
+        target_column.data_type,
+        DataType::Float32 | DataType::Float64
+    ) {
+        return None;
+    }
     let mut safe = true;
     let copy = super::type_coercion::walk_expr(resolved.clone(), &mut |mut expr| {
         match &mut expr {
@@ -2246,8 +2254,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn pushdown_through_projection_not_supported() {
-        // Conservative: don't push through Projection.
+    fn a_filter_stays_above_a_projection_over_a_scan() {
+        // Only projections over aggregates and UNION ALL views are crossed.
         let scan_plan = scan("t", &["a", "b"]);
         let projected = LogicalPlan::Projection {
             input: Box::new(scan_plan),
@@ -3066,6 +3074,53 @@ mod tests {
                     let out = shape(&push_down(plan));
                     let b_scan = out.iter().position(|n| n == "Scan b").unwrap();
                     assert!(!out[b_scan - 1].starts_with("Filter"), "{out:?}");
+                }
+            }
+
+            /// The copy is sound because the join's equality leaves no value
+            /// a conjunct could tell apart. Floating-point keys do not
+            /// promise that (-0.0 and 0.0 are equal under IEEE comparison but
+            /// not as text), so their conjuncts are not copied.
+            #[test]
+            fn a_floating_point_key_is_not_copied() {
+                for data_type in [DataType::Float32, DataType::Float64] {
+                    let typed = |table: &str, cols: &[&str]| {
+                        let LogicalPlan::TableScan {
+                            table,
+                            mut schema,
+                            alias,
+                            properties,
+                            dynamic_filters_consumed,
+                        } = scan(table, cols)
+                        else {
+                            unreachable!()
+                        };
+                        schema[0].data_type = data_type.clone();
+                        LogicalPlan::TableScan {
+                            table,
+                            schema,
+                            alias,
+                            properties,
+                            dynamic_filters_consumed,
+                        }
+                    };
+                    let plan = LogicalPlan::Join {
+                        left: Box::new(typed("a", &["y", "k", "qa"])),
+                        right: Box::new(typed("b", &["y2", "k2", "qb"])),
+                        join_type: JoinType::Left,
+                        condition: JoinCondition::On(eq(col("y2", 3), col("y", 0))),
+                        dynamic_filter_ids: Vec::new(),
+                    };
+                    let known = PlanExpr::IsNotNull {
+                        expr: Box::new(col("y", 0)),
+                        span: None,
+                    };
+                    let out = push_down(filter(plan, known));
+                    assert_eq!(filter_over_scan(&out, "b"), None, "{data_type:?}: {out}");
+                    assert!(
+                        filter_over_scan(&out, "a").is_some(),
+                        "{data_type:?}: {out}"
+                    );
                 }
             }
 

@@ -91,6 +91,27 @@ fn is_integer_type(dt: &DataType) -> bool {
     )
 }
 
+/// Casts any integer array to BIGINT, the type `ABS`, `CEIL` and `FLOOR`
+/// return for an integer argument (as `function_return_type` plans it).
+fn as_i64_array(arr: &ArrayRef) -> Result<Int64Array, ExecutionError> {
+    let casted = arrow::compute::cast(arr, &ArrowDataType::Int64)
+        .map_err(|e| ExecutionError::InvalidOperation(format!("cannot cast to BIGINT: {e}")))?;
+    Ok(casted
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .clone())
+}
+
+/// `ABS`, `CEIL` and `FLOOR` return BIGINT for an integer argument and
+/// DOUBLE otherwise.
+fn integer_or_double(arg_types: &[DataType]) -> DataType {
+    match arg_types.first() {
+        Some(t) if is_integer_type(t) => DataType::Int64,
+        _ => DataType::Float64,
+    }
+}
+
 // -- Unary DOUBLE -> DOUBLE (sqrt, ln, sin, ...) --
 
 /// `name(x) -> double`. The argument is cast to DOUBLE (integers and
@@ -378,7 +399,7 @@ impl ScalarFunction for AbsFunction {
                 "ABS requires 1 argument".to_string(),
             ));
         }
-        Ok(arg_types[0].clone())
+        Ok(integer_or_double(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
@@ -387,9 +408,21 @@ impl ScalarFunction for AbsFunction {
             ));
         }
         match args[0].data_type() {
-            ArrowDataType::Int64 => {
-                let arr = args[0].as_any().downcast_ref::<Int64Array>().unwrap();
-                let result: Int64Array = arr.iter().map(|v| v.map(|x| x.abs())).collect();
+            dt if is_integer_arrow(dt) => {
+                let arr = as_i64_array(&args[0])?;
+                let result: Int64Array = arr
+                    .iter()
+                    .map(|v| {
+                        v.map(|x| {
+                            x.checked_abs().ok_or_else(|| {
+                                ExecutionError::InvalidOperation(format!(
+                                    "Value {x} is out of range for abs(bigint)"
+                                ))
+                            })
+                        })
+                        .transpose()
+                    })
+                    .collect::<Result<_, _>>()?;
                 Ok(Arc::new(result))
             }
             _ => {
@@ -546,14 +579,17 @@ impl ScalarFunction for CeilFunction {
     fn name(&self) -> &str {
         "CEIL"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Float64)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(integer_or_double(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
             return Err(ExecutionError::InvalidOperation(
                 "CEIL requires 1 argument".to_string(),
             ));
+        }
+        if is_integer_arrow(args[0].data_type()) {
+            return Ok(Arc::new(as_i64_array(&args[0])?));
         }
         let arr = as_f64_array(&args[0])?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.ceil())).collect();
@@ -570,14 +606,17 @@ impl ScalarFunction for FloorFunction {
     fn name(&self) -> &str {
         "FLOOR"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Float64)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(integer_or_double(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
             return Err(ExecutionError::InvalidOperation(
                 "FLOOR requires 1 argument".to_string(),
             ));
+        }
+        if is_integer_arrow(args[0].data_type()) {
+            return Ok(Arc::new(as_i64_array(&args[0])?));
         }
         let arr = as_f64_array(&args[0])?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.floor())).collect();
@@ -693,8 +732,9 @@ mod tests {
         let f = AbsFunction;
         let input: ArrayRef = Arc::new(Int32Array::from(vec![Some(-10), Some(20)]));
         let result = f.evaluate(&[input]).unwrap();
-        let arr = result.as_any().downcast_ref::<Float64Array>().unwrap();
-        assert!((arr.value(0) - 10.0).abs() < f64::EPSILON);
+        // BIGINT, as the planner types `abs` of an integer.
+        let arr = result.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(arr.values(), &[10, 20]);
     }
 
     #[test]

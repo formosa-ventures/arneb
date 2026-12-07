@@ -1043,3 +1043,47 @@ async fn unread_windows_and_narrow_counts_keep_their_results() {
         .unwrap();
     assert_eq!(first_column(&windowed_count), ["4"]);
 }
+
+/// `ABS`, `CEIL` and `FLOOR` of any integer column are BIGINT when they
+/// run, as the planner types them, so arithmetic, comparisons and
+/// ORDER BY over them work; `abs` of the smallest BIGINT is an error, not
+/// a panic.
+#[tokio::test]
+async fn abs_ceil_and_floor_of_integers_are_bigint() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (i INTEGER, s SMALLINT, y TINYINT, b BIGINT)")
+        .await
+        .unwrap();
+    conn.sql("INSERT INTO t VALUES (-3, -3, -3, -3), (2, 2, 2, 2), (NULL, NULL, NULL, NULL)")
+        .await
+        .unwrap();
+    for (expr, expected) in [
+        ("abs(i) + 1", ["4", "3", ""]),
+        ("abs(s) + 1", ["4", "3", ""]),
+        ("abs(y) + 1", ["4", "3", ""]),
+        ("abs(b) + 1", ["4", "3", ""]),
+        ("ceil(i) + 1", ["-2", "3", ""]),
+        ("ceiling(s) * 2", ["-6", "4", ""]),
+        ("floor(y) - 1", ["-4", "1", ""]),
+        ("CAST(abs(i) = 3 AS VARCHAR)", ["true", "false", ""]),
+    ] {
+        let sql = format!("SELECT CAST({expr} AS VARCHAR) FROM t ORDER BY i ASC NULLS LAST");
+        let result = conn
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(first_column(&result), expected, "{expr}");
+    }
+    let ordered = conn
+        .sql("SELECT CAST(i AS VARCHAR) FROM t WHERE i IS NOT NULL ORDER BY abs(i) + 1")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&ordered), ["2", "-3"]);
+
+    let e = conn
+        .sql("SELECT abs(CAST(-9223372036854775807 AS BIGINT) - 1)")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("out of range for abs(bigint)"), "{e}");
+}

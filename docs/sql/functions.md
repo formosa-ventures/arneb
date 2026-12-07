@@ -347,7 +347,7 @@ SELECT REGEXP_COUNT('1a 2b 14m', '\d+');  -- 3
 Returns the absolute value of a number.
 
 ```sql
-ABS(number) → same type
+ABS(number) → BIGINT for an integer, DOUBLE otherwise
 ```
 
 ```sql
@@ -372,8 +372,8 @@ SELECT ROUND(3.5);          -- 4
 Round up / down to the nearest integer.
 
 ```sql
-CEIL(number) → NUMBER
-FLOOR(number) → NUMBER
+CEIL(number) → BIGINT for an integer, DOUBLE otherwise
+FLOOR(number) → BIGINT for an integer, DOUBLE otherwise
 ```
 
 ```sql

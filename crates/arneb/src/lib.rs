@@ -81,6 +81,13 @@ impl QueryError {
     pub fn message(&self) -> String {
         self.0.to_string()
     }
+
+    /// The PostgreSQL SQLSTATE the server sends for the same error
+    /// (`42P01` table not found, `22012` division by zero, `53200` out of
+    /// memory, ...). The Python package maps it to a DB-API exception.
+    pub fn sqlstate(&self) -> &'static str {
+        self.0.sqlstate()
+    }
 }
 
 impl std::fmt::Display for QueryError {

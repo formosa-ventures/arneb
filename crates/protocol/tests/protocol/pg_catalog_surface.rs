@@ -138,6 +138,7 @@ async fn one(client: &tokio_postgres::Client, sql: &str) -> Vec<Option<String>> 
 
 #[tokio::test]
 async fn new_attribute_columns_have_defaults() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(
@@ -167,6 +168,7 @@ async fn new_attribute_columns_have_defaults() {
 
 #[tokio::test]
 async fn new_catalog_tables_are_empty_and_typed() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     for table in [
@@ -220,6 +222,7 @@ async fn new_catalog_tables_are_empty_and_typed() {
 /// (SQLAlchemy's table-options query reads `default_table_access_method`).
 #[tokio::test]
 async fn current_setting_reads_server_settings() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(
@@ -234,6 +237,7 @@ async fn current_setting_reads_server_settings() {
 
 #[tokio::test]
 async fn catalog_functions_return_null() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(
@@ -249,6 +253,7 @@ async fn catalog_functions_return_null() {
 
 #[tokio::test]
 async fn json_build_object_encodes_types() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     // PostgreSQL's exact spacing (documented json_build_object output).
@@ -286,6 +291,7 @@ async fn json_build_object_odd_args_refused() {
 
 #[tokio::test]
 async fn regclass_runtime_casts() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(
@@ -336,6 +342,7 @@ async fn regclass_runtime_casts() {
 /// The identity-column subquery SQLAlchemy sends, with its regclass chain.
 #[tokio::test]
 async fn serial_sequence_chain_plans() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = rows(
@@ -357,6 +364,7 @@ async fn serial_sequence_chain_plans() {
 /// oid is read as an int and not as text.
 #[tokio::test]
 async fn binary_oid_parameter_over_pg_class() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let oid = one(&client, "SELECT oid FROM pg_class WHERE relname = 'nation'").await[0]
@@ -375,6 +383,7 @@ async fn binary_oid_parameter_over_pg_class() {
 
 #[tokio::test]
 async fn stat_user_tables_lists_visible_tables() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = rows(
@@ -411,6 +420,7 @@ async fn stat_user_tables_lists_visible_tables() {
 
 #[tokio::test]
 async fn enum_is_empty() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(&client, "SELECT count(*) FROM pg_enum").await;
@@ -428,6 +438,7 @@ async fn enum_is_empty() {
 /// Arneb has no views or materialized views.
 #[tokio::test]
 async fn pg_tables_lists_relations_and_views_are_empty() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = rows(
@@ -463,6 +474,7 @@ async fn pg_tables_lists_relations_and_views_are_empty() {
 
 #[tokio::test]
 async fn constraint_key_arrays() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     assert!(rows(&client, "SELECT conkey, confkey FROM pg_constraint")
@@ -486,6 +498,7 @@ async fn constraint_key_arrays() {
 
 #[tokio::test]
 async fn col_description_is_null() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(
@@ -507,6 +520,7 @@ async fn col_description_is_null() {
 
 #[tokio::test]
 async fn format_over_pgwire() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = one(
@@ -531,6 +545,7 @@ async fn format_over_pgwire() {
 
 #[tokio::test]
 async fn information_schema_runs_in_engine() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     // Quoted, as Metabase writes it; the WHERE filter applies (the fixed
@@ -617,6 +632,7 @@ async fn information_schema_runs_in_engine() {
 
 #[tokio::test]
 async fn information_schema_joins_pg_catalog() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     let r = rows(
@@ -651,6 +667,7 @@ async fn information_schema_joins_pg_catalog() {
 
 #[tokio::test]
 async fn format_over_information_schema_rows() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     // A literal template beside a column argument, over several rows.

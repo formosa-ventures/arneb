@@ -17,7 +17,9 @@ are read in parallel as primary-key
 ranges, across workers in distributed mode. Types follow Trino's MySQL
 connector, so a query returns the same values on both engines.
 
-Tested with MySQL 8.4.
+Needs MySQL 8.0 or newer: loading the catalog reads
+`information_schema.COLLATIONS.PAD_ATTRIBUTE`, which MySQL 5.7 and MariaDB do
+not have, so on those servers the catalog fails to load. Tested with MySQL 8.4.
 
 ## Configuration
 

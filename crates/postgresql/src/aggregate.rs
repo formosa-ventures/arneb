@@ -1,9 +1,9 @@
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_execution::AggregatePushdown;
 use arneb_planner::PlanExpr;
-use arneb_rdbms::{Dialect, RemoteColumn, RemoteTable, Translation};
+use arneb_rdbms::{RemoteTable, Translation};
 
-use crate::{copy::Kind, PostgresDialect};
+use crate::{copy::Kind, dialect::resolve_column};
 
 /// Validated PostgreSQL expressions and their binary COPY decoders.
 pub(crate) struct AggregateSql {
@@ -65,22 +65,6 @@ pub(crate) fn plan_aggregate_pushdown(
         kinds,
         filters,
     })
-}
-
-fn resolve_column<'a, 'b>(
-    expr: &PlanExpr,
-    table: &'a RemoteTable,
-    schema: &'b [ColumnInfo],
-) -> Option<(&'a RemoteColumn, &'b ColumnInfo, String)> {
-    let PlanExpr::Column { index, .. } = expr else {
-        return None;
-    };
-    let remote = table.columns.get(*index)?;
-    Some((
-        remote,
-        schema.get(*index)?,
-        PostgresDialect.quote_identifier(&remote.name),
-    ))
 }
 
 fn render_aggregate<'a>(
@@ -181,6 +165,7 @@ mod tests {
     use arneb_connectors::ConnectorFactory;
     use arneb_execution::{ExecutionContext, ScanContext};
     use arneb_planner::LogicalPlan;
+    use arneb_rdbms::RemoteColumn;
     use arneb_sql_parser::ast::BinaryOp;
     use arrow::{array::AsArray, datatypes::Int64Type};
 

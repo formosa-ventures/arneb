@@ -1013,15 +1013,9 @@ async fn execute_child_on_worker(
     // `scan_task_count`) and emits O(groups) partials that the parent
     // FinalAggregate gathers and combines. Bare-scan SOURCE fragments can
     // use the same striding path when explicitly enabled.
-    let scan_task_count = scan_task_count_for_fragment(
-        &fragment.fragment_type,
-        &fragment.root,
-        workers.len(),
-        data_parallel_scan_enabled(),
-    );
-    let task_count =
-        effective_task_count_for_fragment(fragment, workers.len(), data_parallel_scan_enabled())
-            as usize;
+    let (task_count, scan_task_count) =
+        fragment_task_counts(fragment, workers.len(), data_parallel_scan_enabled());
+    let task_count = task_count as usize;
 
     // dist-mxn-nested-joins T2 (2026-06-05): log how each fragment is
     // classified so the trace shows which join fragments land on the
@@ -1479,25 +1473,33 @@ fn task_count_for_fragment(fragment: &arneb_planner::PlanFragment) -> u32 {
     }
 }
 
-/// Same effective task-count derivation used by `execute_child_on_worker`.
-/// DF registration uses this so `expected_partitions` matches the number of
-/// tasks that can publish reports for a producer stage.
+/// Effective task count for DF registration, using the scheduling calculation.
 fn effective_task_count_for_fragment(
     fragment: &arneb_planner::PlanFragment,
     worker_count: usize,
     data_parallel_scan_enabled: bool,
 ) -> u32 {
-    let mut task_count = task_count_for_fragment(fragment);
+    fragment_task_counts(fragment, worker_count, data_parallel_scan_enabled).0
+}
+
+/// Return the scheduled task count and scan parallelism.
+fn fragment_task_counts(
+    fragment: &arneb_planner::PlanFragment,
+    worker_count: usize,
+    data_parallel_scan_enabled: bool,
+) -> (u32, usize) {
     let scan_task_count = scan_task_count_for_fragment(
         &fragment.fragment_type,
         &fragment.root,
         worker_count,
         data_parallel_scan_enabled,
     );
-    if scan_task_count > 1 {
-        task_count = scan_task_count as u32;
-    }
-    task_count
+    let task_count = if scan_task_count > 1 {
+        scan_task_count as u32
+    } else {
+        task_count_for_fragment(fragment)
+    };
+    (task_count, scan_task_count)
 }
 
 /// RAII guard that drops a query's `DynamicFilterService` entry when
@@ -2387,7 +2389,18 @@ mod tests {
                 limit: Some(5),
                 offset: None,
             };
+            let fragment = arneb_planner::PlanFragment {
+                id: StageId(1),
+                fragment_type: FragmentType::Source,
+                root: root.clone(),
+                output_partitioning: arneb_planner::PartitioningScheme::Single,
+                source_fragments: vec![],
+            };
             for data_parallel in [false, true] {
+                assert_eq!(
+                    fragment_task_counts(&fragment, 3, data_parallel),
+                    (expected_tasks as u32, expected_tasks)
+                );
                 assert_eq!(
                     scan_task_count_for_fragment(&FragmentType::Source, &root, 3, data_parallel),
                     expected_tasks

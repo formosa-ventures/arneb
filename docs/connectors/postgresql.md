@@ -188,26 +188,30 @@ Set `topn_pushdown_enabled = false` in a catalog's `[[catalogs]]` entry to
 sort and limit rows in Arneb. This setting is independent of aggregate pushdown.
 
 Arneb pushes single-table `ORDER BY ... LIMIT n` down to PostgreSQL when all
-filters translate exactly and each sort key resolves to a table column.
-For an integer column `id`, `ORDER BY id LIMIT 10` is eligible for pushdown.
-Arneb sorts `ORDER BY id + 1 LIMIT 10` locally.
+filters and sort keys translate exactly.
 
-Supported column types are `smallint`, `integer`,
-`bigint`, `boolean`, `date`, `timestamp`, `timestamptz`, `bytea`,
-`numeric(p,s)` with `p < 38`, `text` and `varchar`. Text keys use `C`
-collation. Each key keeps its direction and NULL ordering, including keys
-omitted from the select list.
+Supported column types are `smallint`, `integer`, `bigint`, `boolean`,
+`date`, `timestamp`, `timestamptz`, `bytea`, `numeric(p,s)` with `p < 38`,
+`text` and `varchar`. Text keys use `C` collation. Each key keeps its
+direction and NULL ordering, including keys omitted from the select list.
+
+Supported expressions include integer arithmetic and casts, numeric
+comparisons, boolean operations, `IS [NOT] NULL` and `LENGTH` on text.
+Decimal addition, subtraction and multiplication require result precision
+below 38 without reducing scale. `ABS` on `smallint` and `integer` is
+supported as a complete sort key.
 
 | Query | Execution |
 |---|---|
 | Order by the single integer primary key | One task runs a single ordered query. |
 | Order by the primary key within a key range | One task reads matching splits in order until it has `n` rows. Reads across multiple splits share a read-only `REPEATABLE READ` transaction. |
-| Other supported sort keys, standalone | PostgreSQL returns the first `n` rows. |
+| Other supported sort keys (e.g. `id + 1`), standalone | PostgreSQL returns the first `n` rows. |
 | Other supported sort keys, distributed | Each split returns up to `n` rows. Arneb selects the global TopN. |
 
-Primary-key range filters also prune splits when sorting by another column.
-Queries with `OFFSET` use the local sort. Set `RUST_LOG=arneb::rdbms=debug`
-to see the strategy and SQL in the `remote TopN` log event.
+Primary-key range filters also prune splits for other sort keys.
+Unsupported expressions and queries with `OFFSET` use the local sort.
+Set `RUST_LOG=arneb::rdbms=debug` to see the strategy and SQL in the
+`remote TopN` log event.
 
 ## Aggregate pushdown
 
@@ -301,8 +305,7 @@ ARNEB_TEST_POSTGRES_URL=postgresql://arneb:arneb@127.0.0.1:5433/arneb \
   cargo test -p arneb-postgresql --test live
 ```
 
-Use the `topn` test filter for range reads, snapshot consistency, per-split
-candidates, disabled pushdown and the four `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST`
-combinations on nullable noninteger keys.
+Use the `topn` test filter for expression ordering, range reads, snapshot
+consistency, per-split candidates, nullable sort keys and disabled pushdown.
 The execution planner test `partial_topn_pushdown_remaps_columns_and_merges_candidates`
 checks the connector request and the global ordering of three partitions.

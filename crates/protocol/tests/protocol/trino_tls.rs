@@ -1,7 +1,5 @@
 //! End-to-end tests for HTTPS on the Trino listener (`[tls]`).
 
-mod support;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +11,7 @@ use arneb_catalog::CatalogManager;
 use arneb_connectors::ConnectorRegistry;
 use arneb_protocol::{ServerTls, TrinoConfig, TrinoServer};
 
-use support::TestPki;
+use crate::support::TestPki;
 
 async fn start_https(pki: &TestPki) -> u16 {
     start_https_with(pki, TrinoConfig::default()).await

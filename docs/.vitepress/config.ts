@@ -17,7 +17,7 @@ export default defineConfig({
       { text: 'Architecture', link: '/architecture/overview' },
       { text: 'Performance', link: '/guide/performance' },
       {
-        text: 'v0.3.1', // x-release-please-version
+        text: 'v0.3.2', // x-release-please-version
         items: [
           { text: 'Release notes', link: 'https://github.com/formosa-ventures/arneb/releases' },
           { text: 'Changelog', link: 'https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md' },
@@ -40,6 +40,7 @@ export default defineConfig({
           items: [
             { text: 'SQL from the Command Line', link: '/guide/sql-cli' },
             { text: 'Embedding in Rust', link: '/guide/embedding' },
+            { text: 'Python', link: '/guide/python' },
             { text: 'MCP Server', link: '/guide/mcp' }
           ]
         },

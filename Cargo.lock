@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "arneb"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-catalog"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-common"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arrow",
  "async-trait",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-connectors"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-engine"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-execution"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ahash",
  "arneb-catalog",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-hive"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-iceberg"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "apache-avro",
  "arneb-catalog",
@@ -358,11 +358,12 @@ dependencies = [
 
 [[package]]
 name = "arneb-mysql"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-engine",
  "arneb-execution",
  "arneb-planner",
  "arneb-rdbms",
@@ -374,11 +375,12 @@ dependencies = [
  "mysql_async",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "arneb-planner"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -394,11 +396,12 @@ dependencies = [
 
 [[package]]
 name = "arneb-postgresql"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-engine",
  "arneb-execution",
  "arneb-planner",
  "arneb-rdbms",
@@ -412,11 +415,12 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "arneb-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -464,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-rdbms"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-common",
  "arneb-planner",
@@ -475,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-rpc"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-common",
  "arneb-planner",
@@ -497,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-scheduler"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-common",
  "thiserror 2.0.21",
@@ -508,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arneb",
@@ -570,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-sql-parser"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-common",
  "chrono",
@@ -581,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-state"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arneb-protocol",
  "aws-lc-rs",
@@ -2246,7 +2250,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hive-metastore"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2257,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "hive-metastore-thrift-build"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "pilota-build",
  "volo-build",
@@ -5070,9 +5074,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

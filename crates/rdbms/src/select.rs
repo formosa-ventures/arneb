@@ -1,4 +1,4 @@
-use crate::{Dialect, RemoteTable, SplitRange, Translation};
+use crate::{Dialect, RemoteColumn, RemoteTable, SplitRange, Translation};
 
 /// The remote `SELECT` for one scan partition.
 ///
@@ -16,31 +16,15 @@ pub fn build_select(
     limit: Option<usize>,
     dialect: &dyn Dialect,
 ) -> Result<String, String> {
-    let select_list = match projection {
-        Some([]) => dialect.empty_select_list().to_string(),
-        Some(indices) => indices
-            .iter()
-            .map(|&i| {
-                table
-                    .columns
-                    .get(i)
-                    .map(|c| dialect.quote_identifier(&c.name))
-                    .ok_or_else(|| format!("projection index {i} out of range"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .join(", "),
-        None => table
-            .columns
-            .iter()
-            .map(|c| dialect.quote_identifier(&c.name))
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    let mut sql = build_select_with_filters(table, &select_list, translation, split, dialect);
-    if let (Some(n), true) = (limit, translation.complete) {
-        sql.push_str(&format!(" LIMIT {n}"));
-    }
-    Ok(sql)
+    select_from(
+        &table_name(table, dialect),
+        &table.columns,
+        projection,
+        translation,
+        split,
+        limit,
+        dialect,
+    )
 }
 
 /// Build an aggregate query from expressions validated and rendered by the
@@ -53,8 +37,70 @@ pub fn build_aggregate_select(
     split: Option<&SplitRange>,
     dialect: &dyn Dialect,
 ) -> String {
+    aggregate_from(
+        &table_name(table, dialect),
+        select_list,
+        group_by,
+        translation,
+        split,
+        dialect,
+    )
+}
+
+fn table_name(table: &RemoteTable, dialect: &dyn Dialect) -> String {
+    format!(
+        "{}.{}",
+        dialect.quote_identifier(&table.schema),
+        dialect.quote_identifier(&table.name)
+    )
+}
+
+/// [`build_select`] over any `FROM` item whose columns are `columns`.
+pub(crate) fn select_from(
+    from: &str,
+    columns: &[RemoteColumn],
+    projection: Option<&[usize]>,
+    translation: &Translation,
+    split: Option<&SplitRange>,
+    limit: Option<usize>,
+    dialect: &dyn Dialect,
+) -> Result<String, String> {
+    let select_list = match projection {
+        Some([]) => dialect.empty_select_list().to_string(),
+        Some(indices) => indices
+            .iter()
+            .map(|&i| {
+                columns
+                    .get(i)
+                    .map(|c| dialect.quote_identifier(&c.name))
+                    .ok_or_else(|| format!("projection index {i} out of range"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", "),
+        None => columns
+            .iter()
+            .map(|c| dialect.quote_identifier(&c.name))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let mut sql = build_select_with_filters(from, &select_list, translation, split, dialect);
+    if let (Some(n), true) = (limit, translation.complete) {
+        sql.push_str(&format!(" LIMIT {n}"));
+    }
+    Ok(sql)
+}
+
+/// [`build_aggregate_select`] over any `FROM` item.
+pub(crate) fn aggregate_from(
+    from: &str,
+    select_list: &[String],
+    group_by: &[String],
+    translation: &Translation,
+    split: Option<&SplitRange>,
+    dialect: &dyn Dialect,
+) -> String {
     let mut sql =
-        build_select_with_filters(table, &select_list.join(", "), translation, split, dialect);
+        build_select_with_filters(from, &select_list.join(", "), translation, split, dialect);
     if !group_by.is_empty() {
         sql.push_str(" GROUP BY ");
         sql.push_str(&group_by.join(", "));
@@ -63,17 +109,13 @@ pub fn build_aggregate_select(
 }
 
 fn build_select_with_filters(
-    table: &RemoteTable,
+    from: &str,
     select_list: &str,
     translation: &Translation,
     split: Option<&SplitRange>,
     dialect: &dyn Dialect,
 ) -> String {
-    let mut sql = format!(
-        "SELECT {select_list} FROM {}.{}",
-        dialect.quote_identifier(&table.schema),
-        dialect.quote_identifier(&table.name)
-    );
+    let mut sql = format!("SELECT {select_list} FROM {from}");
 
     let mut conditions = translation.conjuncts.clone();
     if let Some(range) = split {

@@ -367,6 +367,7 @@ async fn statements_the_engine_cannot_run_keep_the_fixed_result() {
             .parse::<u64>()
             .unwrap()
     };
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server(None).await).await;
     // SQLAlchemy's primary-key reflection reads arrays (stage 2b).
@@ -376,6 +377,5 @@ async fn statements_the_engine_cannot_run_keep_the_fixed_result() {
     )
     .await;
     assert!(!fixed.is_empty());
-    // Tests in this binary run in parallel, so other fallbacks may land too.
     assert!(fallbacks() > before, "the fallback is counted");
 }

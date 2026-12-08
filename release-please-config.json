@@ -25,6 +25,11 @@
           "path": "Cargo.toml",
           "jsonpath": "$.workspace.package.version"
         },
+        {
+          "type": "toml",
+          "path": "python/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
         { "type": "generic", "path": "README.md" },
         { "type": "generic", "path": "docs/.vitepress/config.ts" },
         { "type": "generic", "path": "docs/guide/introduction.md" },

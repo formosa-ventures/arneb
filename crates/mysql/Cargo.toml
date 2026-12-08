@@ -20,5 +20,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+arneb-engine = { path = "../engine" }
 arneb-sql-parser = { path = "../sql-parser" }
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

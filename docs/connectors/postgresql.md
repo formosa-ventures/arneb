@@ -29,6 +29,7 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 # max_splits = 16
 # aggregation_pushdown_enabled = true
 # topn_pushdown_enabled = true
+# join_pushdown_enabled = true
 # unconstrained_numeric_scale = 10
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
@@ -45,6 +46,7 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 | `max_splits` | `16` | The maximum number of key-range splits per table. |
 | `aggregation_pushdown_enabled` | `true` | Run eligible complete and partial aggregates in PostgreSQL. |
 | `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in PostgreSQL. |
+| `join_pushdown_enabled` | `true` | Run eligible joins between tables of this catalog in PostgreSQL. See [Join pushdown](#join-pushdown). |
 | `unconstrained_numeric_scale` | `10` | The scale used for `numeric` columns that have no declared precision. |
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. A `connect_timeout` in `connection_url` takes precedence for the TCP connect. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
@@ -179,7 +181,8 @@ but the partitions are uneven.
   and nothing is sent to the database.
 - **No TLS to PostgreSQL yet**: connections use plaintext. Use a trusted network
   or an SSH/TLS tunnel until `sslmode` support lands.
-- Joins between two PostgreSQL tables run in Arneb.
+- Only `INNER` and key-only `LEFT` joins between tables of one catalog are
+  pushed down (see [Join pushdown](#join-pushdown)); other joins run in Arneb.
 - Metadata is read on each query that references a table, with no cache.
 
 ## TopN pushdown
@@ -241,6 +244,66 @@ in Arneb.
 
 Set `RUST_LOG=arneb::rdbms=debug` to see the `remote aggregate` event,
 the split number, and the generated `COPY` statement.
+
+## Join pushdown
+
+Set `join_pushdown_enabled = false` in a PostgreSQL catalog's `[[catalogs]]`
+entry to run its joins in Arneb.
+
+When both inputs of a join are tables of the same PostgreSQL catalog, Arneb
+sends the join to PostgreSQL as one statement. A chain of such joins, such as
+`region ⋈ nation ⋈ supplier`, becomes one statement too. Arneb pushes:
+
+- `INNER` joins with at least one `a.col = b.col` condition and no other
+  equality between the two tables that cannot be such a condition (an
+  equality on a column of another type, such as `float8`, `char(n)` or
+  `uuid`, or on an expression such as a cast). With one, the whole join runs
+  in Arneb: Arneb would join on all the equalities, while PostgreSQL would
+  join on the pushable ones only and send every combination they match.
+  Other conditions in the `ON` clause (`<`, `<>`, an equality within one
+  table) are applied to the joined rows, in PostgreSQL when they translate
+  and in Arneb otherwise.
+- `LEFT` joins whose `ON` clause has only such equalities and whose right
+  table has no filter of its own.
+
+Both columns of an equality must have the same type, one of `smallint`,
+`integer`, `bigint`, `numeric(p, s)`, `text`, `varchar`, `date`, `boolean`,
+`timestamp` and `timestamptz`. Unconstrained `numeric` keys stay in Arneb:
+Arneb reads them at `unconstrained_numeric_scale` digits, so two values that
+differ only past that scale are equal in Arneb but not in PostgreSQL. `char(n)` keys stay in Arneb, because
+PostgreSQL ignores trailing blanks when it compares them. Floating-point,
+`uuid` and `bytea` keys also stay in Arneb. Joins across catalogs (with Hive
+tables, or with another PostgreSQL catalog) run in Arneb as
+[cross-source joins](#cross-source-joins).
+
+Arneb runs the join as a derived table, so both sides can have columns with the
+same name:
+
+```sql
+COPY (SELECT "c1", "c5" FROM (
+  SELECT t0."n_nationkey" AS "c0", t0."n_name" AS "c1", …, t1."r_name" AS "c5", …
+  FROM "tpch"."nation" AS "t0"
+  INNER JOIN "tpch"."region" AS "t1" ON t0."n_regionkey" = t1."r_regionkey"
+) AS "j" WHERE …) TO STDOUT (FORMAT binary)
+```
+
+Filters, projections, dynamic filters from joins above it, and
+[aggregate pushdown](#aggregate-pushdown) apply to the joined result.
+TopN is not pushed over a join. The joined result is split into key ranges
+like the largest split table that a `LEFT JOIN` does not fill with NULLs.
+
+`EXPLAIN` shows a pushed join on its scan:
+
+```text
+TableScan: postgresql.tpch.nation⋈region#c7e3deaf … remote join: tpch.nation t0 INNER JOIN tpch.region t1 ON t0.n_regionkey = t1.r_regionkey
+```
+
+`RUST_LOG=arneb::rdbms=debug` logs each statement in a `remote query` event
+with `pushed_join=true`.
+
+Arneb's own dynamic filters no longer run between the two sides of a pushed
+join, and the result is read with one table's split ranges. If a join is slower
+pushed, set `join_pushdown_enabled = false`.
 
 ## Local environment
 

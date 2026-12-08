@@ -112,6 +112,20 @@ fn left_join_input(plan: &LogicalPlan) -> Option<LeftJoinInput<'_>> {
     if !dynamic_filter_ids.is_empty() {
         return None;
     }
+    if let Some(predicate) = predicate {
+        // The inner join can duplicate a row, so crossing a volatile predicate
+        // could change how many times it is evaluated.
+        let mut volatile = false;
+        super::type_coercion::walk_expr(predicate.clone(), &mut |expr| {
+            if let PlanExpr::Function { name, .. } = &expr {
+                volatile |= super::is_volatile_function(name);
+            }
+            expr
+        });
+        if volatile {
+            return None;
+        }
+    }
     let preserved_width = left.schema().len();
     let width = preserved_width + right.schema().len();
     let columns = columns.unwrap_or_else(|| (0..width).collect());
@@ -259,21 +273,9 @@ fn left_join(
     let Some(predicate) = input.predicate else {
         return Some(join);
     };
-    // The inner join can duplicate a row, so crossing a volatile predicate
-    // could change how many times it is evaluated.
-    let mut volatile = false;
-    let predicate = super::type_coercion::walk_expr(predicate.clone(), &mut |expr| {
-        if let PlanExpr::Function { name, .. } = &expr {
-            volatile |= super::is_volatile_function(name);
-        }
-        expr
-    });
-    if volatile {
-        return None;
-    }
     Some(LogicalPlan::Filter {
         input: Box::new(join),
-        predicate: remap(predicate, &mut |i| Some(shift(i)))?,
+        predicate: remap(predicate.clone(), &mut |i| Some(shift(i)))?,
     })
 }
 

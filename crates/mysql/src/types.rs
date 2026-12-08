@@ -34,6 +34,11 @@ pub(crate) struct ColumnMeta<'a> {
     pub collation: Option<&'a str>,
     /// `information_schema.COLLATIONS.PAD_ATTRIBUTE` of the collation.
     pub pad_attribute: Option<&'a str>,
+    /// `CHARACTER_OCTET_LENGTH`: the longest value in bytes.
+    pub octet_length: Option<u64>,
+    /// The server's `max_sort_length`: how many bytes of a string its sort
+    /// keys hold.
+    pub max_sort_length: Option<u64>,
 }
 
 /// Map a column to (Arneb type, remote type tag).
@@ -117,7 +122,8 @@ pub(crate) fn map_type(meta: &ColumnMeta<'_>) -> (DataType, String) {
 }
 
 /// `<type> bin` when the collation compares exactly like Arneb (bytes, no
-/// trailing-space padding), else `<type>`.
+/// trailing-space padding), plus ` sortkey` when every value also fits in
+/// the server's sort key; else `<type>`.
 fn text_tag(data_type: &str, meta: &ColumnMeta<'_>) -> String {
     let exact = meta
         .collation
@@ -125,10 +131,14 @@ fn text_tag(data_type: &str, meta: &ColumnMeta<'_>) -> String {
         && meta
             .pad_attribute
             .is_some_and(|p| p.eq_ignore_ascii_case("NO PAD"));
-    if exact {
-        format!("{data_type} bin")
-    } else {
-        data_type.to_string()
+    let fits = meta
+        .octet_length
+        .zip(meta.max_sort_length)
+        .is_some_and(|(len, max)| len <= max);
+    match (exact, fits) {
+        (true, true) => format!("{data_type} bin sortkey"),
+        (true, false) => format!("{data_type} bin"),
+        (false, _) => data_type.to_string(),
     }
 }
 
@@ -154,6 +164,12 @@ pub(crate) fn is_unsigned(remote_type: &str) -> bool {
 /// Whether a remote type tag marks a text column with an exact collation.
 pub(crate) fn has_exact_collation(remote_type: &str) -> bool {
     remote_type.split(' ').skip(1).any(|t| t == "bin")
+}
+
+/// Whether a remote type tag marks a text column whose values all fit in
+/// the server's sort key (`max_sort_length`).
+pub(crate) fn fits_sort_key(remote_type: &str) -> bool {
+    remote_type.split(' ').skip(1).any(|t| t == "sortkey")
 }
 
 #[cfg(test)]
@@ -265,6 +281,38 @@ mod tests {
             ..meta("char", "char(10)")
         };
         assert_eq!(map_type(&c), (DataType::Char(10), "char bin".into()));
+    }
+
+    #[test]
+    fn sort_key_fit() {
+        let exact = |data_type, octet_length| ColumnMeta {
+            collation: Some("utf8mb4_0900_bin"),
+            pad_attribute: Some("NO PAD"),
+            octet_length,
+            max_sort_length: Some(1024),
+            ..meta(data_type, data_type)
+        };
+        let tag = |data_type, octet_length| map_type(&exact(data_type, octet_length)).1;
+        // varchar(256) in utf8mb4 is 1024 bytes; varchar(257) is 1028.
+        assert_eq!(tag("varchar", Some(1024)), "varchar bin sortkey");
+        assert_eq!(tag("varchar", Some(1028)), "varchar bin");
+        assert_eq!(tag("tinytext", Some(255)), "tinytext bin sortkey");
+        assert_eq!(tag("text", Some(65535)), "text bin");
+        assert_eq!(tag("longtext", Some(4294967295)), "longtext bin");
+        assert_eq!(tag("varchar", None), "varchar bin");
+        let unknown = ColumnMeta {
+            max_sort_length: None,
+            ..exact("varchar", Some(40))
+        };
+        assert_eq!(map_type(&unknown).1, "varchar bin");
+        let ci = ColumnMeta {
+            collation: Some("utf8mb4_0900_ai_ci"),
+            ..exact("varchar", Some(40))
+        };
+        assert_eq!(map_type(&ci).1, "varchar");
+        assert!(fits_sort_key("varchar bin sortkey"));
+        assert!(has_exact_collation("varchar bin sortkey"));
+        assert!(!fits_sort_key("varchar bin"));
     }
 
     #[test]

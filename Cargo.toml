@@ -1,10 +1,10 @@
 [workspace]
 members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/rpc", "crates/hive", "crates/iceberg", "crates/rdbms", "crates/postgresql", "crates/mysql","crates/hive-metastore", "crates/hive-metastore/thrift_build"]
-exclude = ["benchmarks/tpch"]
+exclude = ["benchmarks/tpch", "python"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.89.0"
 license = "Apache-2.0"

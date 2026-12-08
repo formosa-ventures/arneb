@@ -3,6 +3,7 @@
 //! Each test starts a real `ProtocolServer` on an ephemeral port with a
 //! throwaway CA and connects with `tokio-postgres` over rustls.
 
+#[path = "protocol/support/mod.rs"]
 mod support;
 
 use std::sync::Arc;

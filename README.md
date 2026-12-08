@@ -80,6 +80,14 @@ conn.register_parquet("trips", "data/trips.parquet").await?;
 let result = conn.sql("SELECT vendor, count(*) FROM trips GROUP BY 1").await?;
 ```
 
+**From Python** ([Python](https://arneb.io/guide/python); in review, not on PyPI yet — `pip install ./python` builds it):
+
+```python
+import arneb
+arneb.connect().sql("SELECT vendor, count(*) FROM 'trips.parquet' GROUP BY 1").df()   # also .to_arrow(), .pl(), DB-API
+arneb.remote("https://coordinator:6432", token="arneb_…").sql("SELECT 1").fetchall()
+```
+
 ## Phase 1 — A SQL engine on one node
 
 *March 2026 · 8 changes: common foundation, SQL parsing, catalog system, query
@@ -239,7 +247,7 @@ The last chapter of Phase 3 removes "first, run a server":
   markdown, with a column summary when truncated, plus a `profile_table` tool.
   A **Claude Code plugin** packages it with a skill.
 
-What is left — a MySQL connector, join pushdown, the Python package, a remote
+What is left — a MySQL connector, the Python package (in review), a remote
 REPL, `arneb admin` and prebuilt binaries — is on the
 [roadmap](https://arneb.io/story/roadmap).
 
@@ -356,13 +364,13 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.1** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.2** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Releases are source releases (no prebuilt
 binaries yet); build one from its tag:
 
 ```bash
-git clone --branch v0.3.1 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.2 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

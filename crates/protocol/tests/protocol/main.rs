@@ -66,6 +66,7 @@ mod scalar_subquery_comma_join;
 mod scalar_subquery_inside_subquery;
 mod scalar_subquery_pre_evaluation;
 mod search_path;
+mod session_functions;
 mod simple_case_coercion;
 mod small_integer_coercion;
 mod small_sql_gaps;

@@ -553,8 +553,11 @@ NOW() → TIMESTAMP
 
 The session's default catalog and schema (Trino's `X-Trino-Catalog` /
 `X-Trino-Schema`, or the server defaults). Written without parentheses, as in
-Trino; the planner replaces them with the value. A column of the same name
-takes precedence. Over pgwire the planner also replaces `current_schema()`,
+Trino; the planner replaces them with the value. As in Trino and
+PostgreSQL, the bare keyword is always the function, even beside a column of
+the same name; quote the name (`"current_schema"`) or qualify it
+(`t.current_schema`) to read the column. Over pgwire the planner also
+replaces `current_schema()`,
 `current_database()` (the session's catalog), and `current_user`,
 `session_user` and `current_role` (the connection's user).
 

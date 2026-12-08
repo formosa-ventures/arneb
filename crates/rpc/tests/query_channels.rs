@@ -11,6 +11,7 @@ use arneb_rpc::{
     cancel_query_with, serve_flight, ClusterSecret, ClusterSecurity, ClusterTls, FlightState,
     QueryChannels,
 };
+use tokio::io::AsyncReadExt;
 
 /// A CA and a `localhost` node certificate it signed.
 fn cluster_tls() -> ClusterTls {
@@ -240,5 +241,100 @@ async fn retain_drops_unknown_addresses() {
         .release_query(&addrs[0], QueryId::new())
         .await
         .unwrap();
+    assert_eq!(channels.len(), 1);
+}
+
+/// Like [`proxy`], but stopping it (`kill`) leaves the connections it
+/// accepted open, as a crashed host would: the client is not told. The
+/// first bytes the client then sends on one get a reset, as the restarted
+/// process's kernel answers a connection it does not know.
+fn silently_dying_proxy(
+    listener: tokio::net::TcpListener,
+    backend: u16,
+    accepted: Arc<AtomicUsize>,
+    kill: Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let accept = tokio::select! {
+                accept = listener.accept() => accept,
+                _ = kill.notified() => return,
+            };
+            let Ok((mut inbound, _)) = accept else {
+                return;
+            };
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let kill = kill.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(("127.0.0.1", backend)).await
+                else {
+                    return;
+                };
+                let killed = tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => false,
+                    _ = kill.notified() => true,
+                };
+                if killed {
+                    drop(outbound);
+                    // Bytes the client sent before the restart (window
+                    // updates and the like) belong to the old process.
+                    let mut buf = [0u8; 4096];
+                    let settle = tokio::time::Instant::now() + Duration::from_millis(100);
+                    while let Ok(Ok(n)) =
+                        tokio::time::timeout_at(settle, inbound.read(&mut buf)).await
+                    {
+                        if n == 0 {
+                            return;
+                        }
+                    }
+                    let _ = inbound.readable().await;
+                    let _ = inbound.set_zero_linger();
+                }
+            });
+        }
+    })
+}
+
+/// A worker restarted on the same address before the coordinator noticed
+/// the old connection is gone still gets the next call: the call fails on
+/// the dead connection at the transport level and is retried once on a
+/// fresh channel, so no cancel or release is lost.
+#[tokio::test]
+async fn a_call_on_an_unnoticed_dead_connection_reaches_the_restarted_worker() {
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let kill = Arc::new(tokio::sync::Notify::new());
+    let (state, first) = recording_state();
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = backend.local_addr().unwrap().port();
+    let first_server = serve(backend, state, ClusterSecurity::default());
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let stop = silently_dying_proxy(front, backend_port, accepted.clone(), kill.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let addr = format!("http://127.0.0.1:{port}");
+    let channels = QueryChannels::new(ClusterSecurity::default());
+    let q1 = QueryId::new();
+    channels.release_query(&addr, q1).await.unwrap();
+    assert_eq!(*first.lock().unwrap(), vec![("release", q1)]);
+
+    // The worker restarts on the same address; the cached connection is
+    // dead but nothing has told the coordinator yet.
+    kill.notify_waiters();
+    let _ = stop.await;
+    first_server.abort();
+    let (state, second) = recording_state();
+    worker(port, state, ClusterSecurity::default(), accepted.clone()).await;
+    assert_eq!(channels.len(), 1, "the dead channel is still cached");
+
+    let q2 = QueryId::new();
+    channels.release_query(&addr, q2).await.unwrap();
+    let q3 = QueryId::new();
+    channels.cancel_query(&addr, q3).await.unwrap();
+    assert_eq!(
+        *second.lock().unwrap(),
+        vec![("release", q2), ("cancel", q3)]
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 2, "one reconnect");
     assert_eq!(channels.len(), 1);
 }

@@ -16,6 +16,9 @@
 //! Entries go away in two ways:
 //! - a failed call evicts its channel, so the next call reconnects from
 //!   scratch (a worker restarted on the same address is reached again);
+//!   a call that fails at the transport level on a cached channel is
+//!   retried once on a fresh one, so a connection that died unnoticed
+//!   does not lose that call (both actions are idempotent);
 //! - [`QueryChannels::retain`] drops the channels of addresses the caller
 //!   no longer knows (the coordinator keeps its live workers' addresses,
 //!   so a worker that left or moved does not keep a channel).
@@ -96,31 +99,59 @@ impl QueryChannels {
         kind: &str,
         query_id: arneb_common::QueryId,
     ) -> Result<(), String> {
-        let (id, mut client) = self.channel(address)?;
+        let (id, client, reused) = self.channel(address)?;
+        match Self::call(client, kind, query_id).await {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                self.evict(address, id);
+                // A reused channel may sit on a connection that died
+                // unnoticed (a worker restarted on the same address before
+                // keep-alive caught it). Both actions are idempotent, so
+                // one retry on a fresh channel keeps the call from being
+                // lost. A refusal, such as a wrong secret, is not retried.
+                if !(reused && failure.transport) {
+                    return Err(failure.message);
+                }
+                let (id, client, _) = self.channel(address)?;
+                Self::call(client, kind, query_id).await.map_err(|retry| {
+                    self.evict(address, id);
+                    retry.message
+                })
+            }
+        }
+    }
+
+    async fn call(
+        mut client: FlightClient,
+        kind: &str,
+        query_id: arneb_common::QueryId,
+    ) -> Result<(), CallFailure> {
         let action = Action {
             r#type: kind.to_string(),
             body: query_id.0.to_string().into_bytes().into(),
         };
-        let result = async {
-            let stream = client
-                .do_action(action)
-                .await
-                .map_err(|e| format!("{kind} RPC failed: {e}"))?
-                .into_inner();
-            drain_ack(stream, kind).await
-        }
-        .await;
-        if result.is_err() {
-            self.evict(address, id);
-        }
-        result
+        let stream = client
+            .do_action(action)
+            .await
+            .map_err(|status| CallFailure {
+                transport: is_transport_failure(&status),
+                message: format!("{kind} RPC failed: {status}"),
+            })?
+            .into_inner();
+        drain_ack(stream, kind)
+            .await
+            .map_err(|message| CallFailure {
+                transport: false,
+                message,
+            })
     }
 
     /// The cached channel to `address`, or a new lazily connected one.
-    fn channel(&self, address: &str) -> Result<(u64, FlightClient), String> {
+    /// The flag is true for a cached channel.
+    fn channel(&self, address: &str) -> Result<(u64, FlightClient, bool), String> {
         let mut inner = self.lock();
         if let Some(entry) = inner.channels.get(address) {
-            return Ok((entry.id, entry.client.clone()));
+            return Ok((entry.id, entry.client.clone(), true));
         }
         let client = FlightPeer::new(address, &self.security)?
             .connect_lazy()
@@ -135,7 +166,7 @@ impl QueryChannels {
                 client: client.clone(),
             },
         );
-        Ok((id, client))
+        Ok((id, client, false))
     }
 
     /// Drop the channel to `address` if it is still the one with `id`.
@@ -149,6 +180,29 @@ impl QueryChannels {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// A failed call, and whether it failed below gRPC (the connection, not
+/// the worker's answer).
+struct CallFailure {
+    transport: bool,
+    message: String,
+}
+
+/// Whether `status` reports a lost connection rather than an answer from
+/// the worker: `Unavailable`, or a status carrying a transport or I/O error.
+fn is_transport_failure(status: &tonic::Status) -> bool {
+    if status.code() == tonic::Code::Unavailable {
+        return true;
+    }
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::transport::Error>() || error.is::<std::io::Error>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 /// The process-wide channels used by [`crate::cancel_query`] and

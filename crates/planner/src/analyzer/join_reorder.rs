@@ -181,13 +181,16 @@ fn place_semi_join(
     right_key: PlanExpr,
     residual: Option<PlanExpr>,
     stats: &CatalogStats,
+    partitioned: bool,
 ) -> LogicalPlan {
     let destination = match (&mut left_key, &right_key, &residual) {
         (PlanExpr::Column { index, name, .. }, PlanExpr::Column { .. }, None) => {
-            semi_join_destination(&mut probe, &build, *index, name, stats).map(|(child, local)| {
-                *index = local;
-                child
-            })
+            semi_join_destination(&mut probe, &build, *index, name, stats, partitioned).map(
+                |(child, local)| {
+                    *index = local;
+                    child
+                },
+            )
         }
         _ => None,
     };
@@ -221,7 +224,9 @@ enum SemiJoinDestinationKind {
 
 /// A deliberately narrow proof that each subtree can produce one
 /// non-FIXED fragment with an aligned schema. Blockers, projections,
-/// non-inner joins and other unproven shapes are not eligible.
+/// non-inner joins and other unproven shapes are not eligible. In particular,
+/// IN-subquery builds start with a projection; only the proven shapes (such
+/// as EXISTS with a scan/filter build) can use the intermediate fallback.
 fn partitionable_semi_join_input(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::TableScan { .. } => true,
@@ -275,6 +280,7 @@ fn semi_join_destination<'a>(
     index: usize,
     name: &str,
     stats: &CatalogStats,
+    partitioned: bool,
 ) -> Option<(&'a mut LogicalPlan, usize)> {
     let SemiJoinSearch::Found { path, local, kind } =
         semi_join_path(probe, index, name, stats, false)
@@ -282,11 +288,7 @@ fn semi_join_destination<'a>(
         return None;
     };
     if matches!(kind, SemiJoinDestinationKind::IntermediateJoin)
-        && !intermediate_semi_join_safe(
-            probe,
-            build,
-            crate::fragment::partitioned_semi_join_config_enabled(),
-        )
+        && !intermediate_semi_join_safe(probe, build, partitioned)
     {
         return None;
     }
@@ -733,7 +735,15 @@ fn recurse_remap(
             let residual = residual.map(|r| remap_one(r, &compose_join_table(&lt, lw, &rt, rw)));
             // Semi join emits LEFT rows → output is the left schema.
             (
-                place_semi_join(left, right, left_key, right_key, residual, stats),
+                place_semi_join(
+                    left,
+                    right,
+                    left_key,
+                    right_key,
+                    residual,
+                    stats,
+                    crate::fragment::partitioned_semi_join_config_enabled(),
+                ),
                 lt,
             )
         }
@@ -2447,9 +2457,12 @@ mod tests {
             stats_for("other", 100, &[("ok", 2)]),
         );
 
-        // The fact key moves to the ten-row inner join, while the dim key
-        // reaches the dim scan.
-        for outer_left in [true, false] {
+        // The fact key moves to the ten-row inner join only when partitioned
+        // semi joins are enabled. The dim key reaches the dim scan either
+        // way. Exercise both settings without reading process-global config.
+        for (partitioned, outer_left) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
             for (key, inner_index, expected_index, expected_tables) in
                 [("fg", 1, 1, vec!["fact", "dim"]), ("dk", 2, 0, vec!["dim"])]
             {
@@ -2469,10 +2482,11 @@ mod tests {
                     col_expr(0, "k"),
                     None,
                     &stats,
+                    partitioned,
                 );
                 assert_eq!(plan.schema(), schema);
                 assert!(indices_consistent(&plan), "{plan}");
-                if key == "fg" && !crate::fragment::partitioned_semi_join_config_enabled() {
+                if key == "fg" && !partitioned {
                     assert!(
                         matches!(
                             plan,
@@ -2545,6 +2559,7 @@ mod tests {
                 col_expr(0, "k"),
                 None,
                 &stats,
+                true,
             );
             let LogicalPlan::SemiJoin {
                 left,
@@ -2564,6 +2579,7 @@ mod tests {
                 col_expr(0, "k"),
                 None,
                 &stats,
+                true,
             );
             let (kept, index) = semi_join_input(&leaf).expect("leaf semi join");
             assert_eq!(collect_join_leaves_left_deep(kept), ["dim"]);
@@ -2618,10 +2634,15 @@ mod tests {
                 semi_join_path(&plan, index, name, &stats, true),
                 SemiJoinSearch::NotFound(None)
             ));
-            assert!(
-                semi_join_destination(&mut plan, &scan("keys", &["k"]), index, name, &stats)
-                    .is_none()
-            );
+            assert!(semi_join_destination(
+                &mut plan,
+                &scan("keys", &["k"]),
+                index,
+                name,
+                &stats,
+                true
+            )
+            .is_none());
             assert_eq!(plan.to_string(), before);
         }
         // Equal cardinalities never qualify, on either side.
@@ -2629,10 +2650,15 @@ mod tests {
             assert!(matches!(semi_join_path(&probe, index, name, &stats, true),
                 SemiJoinSearch::NotFound(Some(cardinality)) if cardinality == estimated_cardinality(&probe, &stats)));
             let mut plan = probe.clone();
-            assert!(
-                semi_join_destination(&mut plan, &scan("keys", &["k"]), index, name, &stats)
-                    .is_none()
-            );
+            assert!(semi_join_destination(
+                &mut plan,
+                &scan("keys", &["k"]),
+                index,
+                name,
+                &stats,
+                true
+            )
+            .is_none());
             let placed = place_semi_join(
                 plan,
                 scan("keys", &["k"]),
@@ -2640,6 +2666,7 @@ mod tests {
                 col_expr(0, "k"),
                 None,
                 &stats,
+                true,
             );
             assert!(
                 matches!(placed, LogicalPlan::SemiJoin { left_key: PlanExpr::Column { index: i, .. }, .. } if i == index)
@@ -2718,6 +2745,7 @@ mod tests {
                     col_expr(0, "k"),
                     None,
                     &stats,
+                    true,
                 );
                 assert_eq!(plan.schema(), schema);
                 assert!(indices_consistent(&plan), "{plan}");

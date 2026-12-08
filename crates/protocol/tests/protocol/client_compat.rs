@@ -4,70 +4,36 @@
 //! dialect reads `"system"."metadata"."table_comments"`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use arrow::array::{ArrayRef, Int64Array};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use serde_json::Value;
-use tokio::net::TcpListener;
-use tokio_postgres::{NoTls, SimpleQueryMessage};
+use tokio_postgres::SimpleQueryMessage;
 
-use arneb_catalog::CatalogManager;
-use arneb_common::types::{ColumnInfo, DataType};
-use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable};
-use arneb_connectors::ConnectorRegistry;
-use arneb_protocol::{ProtocolConfig, ProtocolServer, TrinoConfig, TrinoServer};
+use arneb_connectors::memory::{MemoryCatalog, MemorySchema};
+
+use crate::support::{self, memory_table, pg_connect, trino_config, State};
 
 /// `memory.default.nation` with three rows.
-fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
+fn state() -> State {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "n_nationkey",
         ArrowDataType::Int64,
         false,
     )]));
-    let batch = RecordBatch::try_new(
+    let nation = memory_table(
         schema,
         vec![Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef],
-    )
-    .unwrap();
-    let nation = Arc::new(MemoryTable::new(
-        vec![ColumnInfo {
-            name: "n_nationkey".into(),
-            data_type: DataType::Int64,
-            nullable: false,
-        }],
-        vec![batch],
-    ));
+    );
     let default_schema = Arc::new(MemorySchema::new());
     default_schema.register_table("nation", nation);
     let memory = Arc::new(MemoryCatalog::new());
     memory.register_schema("default", default_schema);
-    let cm = CatalogManager::new("memory", "default");
-    cm.register_catalog("memory", memory.clone());
-    let registry = ConnectorRegistry::new();
-    registry.register(
-        "memory",
-        Arc::new(MemoryConnectorFactory::new(memory, "default")),
-    );
-    (Arc::new(cm), Arc::new(registry))
+    support::memory_state(vec![("memory", memory, "default")])
 }
 
 async fn pg_server() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = ProtocolServer::new(
-        ProtocolConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-        },
-        cm,
-        cr,
-    );
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    port
+    support::pg_server(state(), |s| s).await
 }
 
 fn first_value(messages: &[SimpleQueryMessage]) -> String {
@@ -83,13 +49,7 @@ fn first_value(messages: &[SimpleQueryMessage]) -> String {
 #[tokio::test]
 async fn pgwire_answers_driver_session_queries() {
     let port = pg_server().await;
-    let (client, conn) = tokio_postgres::connect(
-        &format!("host=127.0.0.1 port={port} user=alice dbname=memory"),
-        NoTls,
-    )
-    .await
-    .unwrap();
-    tokio::spawn(conn);
+    let client = pg_connect(port, "user=alice dbname=memory").await;
 
     for (sql, tag) in [
         ("BEGIN", "BEGIN"),
@@ -143,13 +103,7 @@ async fn pgwire_answers_driver_session_queries() {
 #[tokio::test]
 async fn join_using_merges_the_joined_columns() {
     let port = pg_server().await;
-    let (client, conn) = tokio_postgres::connect(
-        &format!("host=127.0.0.1 port={port} user=alice dbname=memory"),
-        NoTls,
-    )
-    .await
-    .unwrap();
-    tokio::spawn(conn);
+    let client = pg_connect(port, "user=alice dbname=memory").await;
     let rows = client
         .simple_query("SELECT * FROM nation a JOIN nation b USING (n_nationkey)")
         .await
@@ -176,22 +130,7 @@ async fn join_using_merges_the_joined_columns() {
 }
 
 async fn trino_server() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = TrinoServer::new(
-        TrinoConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-            max_wait: Duration::from_millis(50),
-            ..TrinoConfig::default()
-        },
-        cm,
-        cr,
-    );
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    format!("http://127.0.0.1:{port}")
+    support::trino_server(trino_config(), state(), |s| s).await
 }
 
 /// Rows of `sql`, or the error document.

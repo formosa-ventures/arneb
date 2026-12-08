@@ -12,18 +12,15 @@ use std::time::Duration;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::net::TcpListener;
-use tokio_postgres::{NoTls, SimpleQueryMessage};
+use tokio_postgres::SimpleQueryMessage;
 
-use arneb_catalog::CatalogManager;
 use arneb_common::error::ArnebError;
-use arneb_connectors::ConnectorRegistry;
 use arneb_execution::ExecutionContext;
 use arneb_planner::LogicalPlan;
-use arneb_protocol::{
-    DistributedExecutor, ProtocolConfig, ProtocolServer, TrinoConfig, TrinoServer,
-};
+use arneb_protocol::DistributedExecutor;
 use arneb_scheduler::AdmissionController;
+
+use crate::support::{self, empty_state, follow, pg_connect, trino_config};
 
 /// Sleeps for 60 s; sets `dropped` when its future is dropped early.
 #[derive(Default)]
@@ -55,42 +52,20 @@ impl DistributedExecutor for Slow {
     }
 }
 
-fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
-    (
-        Arc::new(CatalogManager::new("memory", "default")),
-        Arc::new(ConnectorRegistry::new()),
-    )
-}
-
 async fn pg(
     executor: Option<Arc<Slow>>,
     default: Option<Duration>,
     admission: Option<AdmissionController>,
 ) -> tokio_postgres::Client {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let mut server = ProtocolServer::new(
-        ProtocolConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-        },
-        cm,
-        cr,
-    )
-    .with_statement_timeout(default)
-    .with_admission(admission);
-    if let Some(e) = executor {
-        server = server.with_distributed_executor(e);
-    }
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    let (client, conn) =
-        tokio_postgres::connect(&format!("host=127.0.0.1 port={port} user=t"), NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(conn);
-    client
+    let port = support::pg_server(empty_state(), |s| {
+        let s = s.with_statement_timeout(default).with_admission(admission);
+        match executor {
+            Some(e) => s.with_distributed_executor(e),
+            None => s,
+        }
+    })
+    .await;
+    pg_connect(port, "user=t").await
 }
 
 async fn show(client: &tokio_postgres::Client) -> String {
@@ -188,26 +163,14 @@ async fn pgwire_server_default_and_queue_time_count() {
 }
 
 async fn trino(executor: Option<Arc<Slow>>, admission: Option<AdmissionController>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let mut server = TrinoServer::new(
-        TrinoConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-            max_wait: Duration::from_millis(50),
-            ..TrinoConfig::default()
-        },
-        cm,
-        cr,
-    )
-    .with_admission(admission);
-    if let Some(e) = executor {
-        server = server.with_distributed_executor(e);
-    }
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    format!("http://127.0.0.1:{port}")
+    support::trino_server(trino_config(), empty_state(), |s| {
+        let s = s.with_admission(admission);
+        match executor {
+            Some(e) => s.with_distributed_executor(e),
+            None => s,
+        }
+    })
+    .await
 }
 
 /// Submit with session properties and follow nextUri to the end.
@@ -220,11 +183,8 @@ async fn run(base: &str, session: &str) -> Value {
     if !session.is_empty() {
         req = req.header("X-Trino-Session", session);
     }
-    let mut doc: Value = req.send().await.unwrap().json().await.unwrap();
-    while let Some(next) = doc.get("nextUri").and_then(Value::as_str) {
-        doc = http.get(next).send().await.unwrap().json().await.unwrap();
-    }
-    doc
+    let doc: Value = req.send().await.unwrap().json().await.unwrap();
+    follow(&http, doc).await
 }
 
 #[tokio::test]

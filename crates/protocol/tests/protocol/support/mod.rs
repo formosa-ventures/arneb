@@ -1,8 +1,15 @@
 //! Helpers shared by the integration tests: test certificates for the TLS
 //! tests (a throwaway CA and a `localhost` / `127.0.0.1` leaf it signed,
-//! written to a temp directory) and the lock over the fallback counter.
+//! written to a temp directory), the lock over the fallback counter, and
+//! (in `server`) engine state, servers and clients for the end-to-end tests.
 
 #![allow(dead_code)]
+
+mod server;
+
+// `tests/tls.rs` includes this module too and uses none of `server`.
+#[allow(unused_imports)]
+pub use server::*;
 
 use std::path::PathBuf;
 use std::sync::Arc;

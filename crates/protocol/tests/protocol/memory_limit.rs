@@ -7,49 +7,31 @@ use std::time::Duration;
 
 use arrow::array::Int32Array;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use serde_json::Value;
-use tokio::net::TcpListener;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::NoTls;
 
-use arneb_catalog::CatalogManager;
-use arneb_common::types::{ColumnInfo, DataType};
-use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable};
-use arneb_connectors::ConnectorRegistry;
+use arneb_connectors::memory::{MemoryCatalog, MemorySchema};
 use arneb_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use arneb_protocol::{ProtocolConfig, ProtocolServer, TrinoConfig, TrinoServer};
+use arneb_protocol::TrinoConfig;
+
+use crate::support::{self, follow, memory_table, pg_connect, State};
 
 /// `memory.default.t(id)` with 10 000 distinct ids.
-fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
+fn state() -> State {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "id",
         ArrowDataType::Int32,
         false,
     )]));
-    let batch = RecordBatch::try_new(
+    let table = memory_table(
         schema,
         vec![Arc::new(Int32Array::from((0..10_000).collect::<Vec<_>>()))],
-    )
-    .unwrap();
-    let table = Arc::new(MemoryTable::new(
-        vec![ColumnInfo {
-            name: "id".into(),
-            data_type: DataType::Int32,
-            nullable: false,
-        }],
-        vec![batch],
-    ));
+    );
     let schema = Arc::new(MemorySchema::new());
     schema.register_table("t", table);
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema("default", schema);
-    let factory = MemoryConnectorFactory::new(catalog.clone(), "default");
-    let cm = Arc::new(CatalogManager::new("memory", "default"));
-    cm.register_catalog("memory", catalog);
-    let registry = ConnectorRegistry::new();
-    registry.register("memory", Arc::new(factory));
-    (cm, Arc::new(registry))
+    support::memory_state(vec![("memory", catalog, "default")])
 }
 
 const GROUP_BY: &str = "SELECT id, count(*) FROM t GROUP BY id";
@@ -60,30 +42,34 @@ fn node_pool() -> Arc<dyn MemoryPool> {
     Arc::new(GreedyMemoryPool::new(1 << 30))
 }
 
+/// Submit `sql` as `tester` and follow nextUri to the last document.
+async fn trino_run(base: &str, sql: &'static str) -> Value {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let doc: Value = http
+        .post(format!("{base}/v1/statement"))
+        .header("X-Trino-User", "tester")
+        .body(sql)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    follow(&http, doc).await
+}
+
 #[tokio::test]
 async fn pgwire_over_limit_is_53200_and_the_server_recovers() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
     let pool = node_pool();
-    let server = ProtocolServer::new(
-        ProtocolConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-        },
-        cm,
-        cr,
-    )
-    .with_memory_pool(Arc::clone(&pool))
-    .with_query_memory_limit(Some(TINY_LIMIT));
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-
-    let (client, conn) =
-        tokio_postgres::connect(&format!("host=127.0.0.1 port={port} user=tester"), NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(conn);
+    let port = support::pg_server(state(), |s| {
+        s.with_memory_pool(Arc::clone(&pool))
+            .with_query_memory_limit(Some(TINY_LIMIT))
+    })
+    .await;
+    let client = pg_connect(port, "user=tester").await;
 
     let err = client.simple_query(GROUP_BY).await.unwrap_err();
     let db = err.as_db_error().expect("server error");
@@ -99,40 +85,12 @@ async fn pgwire_over_limit_is_53200_and_the_server_recovers() {
 
 #[tokio::test]
 async fn trino_over_limit_is_exceeded_local_memory_limit() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = TrinoServer::new(
-        TrinoConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-            ..TrinoConfig::default()
-        },
-        cm,
-        cr,
-    )
-    .with_memory_pool(node_pool())
-    .with_query_memory_limit(Some(TINY_LIMIT));
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let mut doc: Value = http
-        .post(format!("http://127.0.0.1:{port}/v1/statement"))
-        .header("X-Trino-User", "tester")
-        .body(GROUP_BY)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    while let Some(next) = doc.get("nextUri").and_then(Value::as_str) {
-        doc = http.get(next).send().await.unwrap().json().await.unwrap();
-    }
+    let base = support::trino_server(TrinoConfig::default(), state(), |s| {
+        s.with_memory_pool(node_pool())
+            .with_query_memory_limit(Some(TINY_LIMIT))
+    })
+    .await;
+    let doc = trino_run(&base, GROUP_BY).await;
     assert_eq!(doc["stats"]["state"], "FAILED", "{doc}");
     assert_eq!(
         doc["error"]["errorName"], "EXCEEDED_LOCAL_MEMORY_LIMIT",
@@ -146,59 +104,14 @@ async fn trino_over_limit_is_exceeded_local_memory_limit() {
 async fn tag_like_table_name_is_table_not_found() {
     const SQL: &str = "SELECT * FROM \"[resource exhausted] x\"";
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = ProtocolServer::new(
-        ProtocolConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-        },
-        cm,
-        cr,
-    );
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    let (client, conn) =
-        tokio_postgres::connect(&format!("host=127.0.0.1 port={port} user=tester"), NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(conn);
+    let port = support::pg_server(state(), |s| s).await;
+    let client = pg_connect(port, "user=tester").await;
     let err = client.simple_query(SQL).await.unwrap_err();
     let db = err.as_db_error().expect("server error");
     assert_eq!(db.code(), &SqlState::UNDEFINED_TABLE, "{}", db.message());
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = TrinoServer::new(
-        TrinoConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-            ..TrinoConfig::default()
-        },
-        cm,
-        cr,
-    );
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let mut doc: Value = http
-        .post(format!("http://127.0.0.1:{port}/v1/statement"))
-        .header("X-Trino-User", "tester")
-        .body(SQL)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    while let Some(next) = doc.get("nextUri").and_then(Value::as_str) {
-        doc = http.get(next).send().await.unwrap().json().await.unwrap();
-    }
+    let base = support::trino_server(TrinoConfig::default(), state(), |s| s).await;
+    let doc = trino_run(&base, SQL).await;
     assert_eq!(doc["stats"]["state"], "FAILED", "{doc}");
     assert_eq!(doc["error"]["errorName"], "TABLE_NOT_FOUND", "{doc}");
 }

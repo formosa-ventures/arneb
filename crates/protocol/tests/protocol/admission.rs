@@ -2,17 +2,13 @@
 //! only slot itself, so the server's statement must queue (deterministic, no
 //! timing), then releases it and the statement completes.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::net::TcpListener;
-use tokio_postgres::NoTls;
 
-use arneb_catalog::CatalogManager;
-use arneb_connectors::ConnectorRegistry;
-use arneb_protocol::{ProtocolConfig, ProtocolServer, TrinoConfig, TrinoServer};
 use arneb_scheduler::AdmissionController;
+
+use crate::support::{self, empty_state, follow, pg_connect, trino_config};
 
 async fn wait_for(cond: impl Fn() -> bool) {
     for _ in 0..200 {
@@ -25,29 +21,11 @@ async fn wait_for(cond: impl Fn() -> bool) {
 }
 
 async fn pg_server(admission: &AdmissionController) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = ProtocolServer::new(
-        ProtocolConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-        },
-        Arc::new(CatalogManager::new("memory", "default")),
-        Arc::new(ConnectorRegistry::new()),
-    )
-    .with_admission(Some(admission.clone()));
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    port
+    support::pg_server(empty_state(), |s| s.with_admission(Some(admission.clone()))).await
 }
 
 async fn pg_client(port: u16) -> tokio_postgres::Client {
-    let (client, conn) =
-        tokio_postgres::connect(&format!("host=127.0.0.1 port={port} user=t"), NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(conn);
-    client
+    pg_connect(port, "user=t").await
 }
 
 #[tokio::test]
@@ -90,22 +68,10 @@ async fn pgwire_queues_rejects_and_bypasses() {
 }
 
 async fn trino_server(admission: &AdmissionController) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = TrinoServer::new(
-        TrinoConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-            max_wait: Duration::from_millis(50),
-            ..TrinoConfig::default()
-        },
-        Arc::new(CatalogManager::new("memory", "default")),
-        Arc::new(ConnectorRegistry::new()),
-    )
-    .with_admission(Some(admission.clone()));
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    format!("http://127.0.0.1:{port}")
+    support::trino_server(trino_config(), empty_state(), |s| {
+        s.with_admission(Some(admission.clone()))
+    })
+    .await
 }
 
 async fn submit(http: &reqwest::Client, base: &str, sql: &str) -> Value {
@@ -169,13 +135,6 @@ async fn unlimited_admission_never_queues() {
     assert_eq!(admission.snapshot().queued, 0);
 }
 
-async fn finish(http: &reqwest::Client, mut doc: Value) -> Value {
-    while doc.get("nextUri").is_some() {
-        doc = next(http, &doc).await;
-    }
-    doc
-}
-
 #[tokio::test]
 async fn trino_execute_is_admitted_like_the_statement_it_runs() {
     let admission = AdmissionController::new(1, 2);
@@ -205,7 +164,7 @@ async fn trino_execute_is_admitted_like_the_statement_it_runs() {
         "PREPARE q2 FROM SELECT 1",
         "EXECUTE missing",
     ] {
-        let doc = finish(&http, submit(&http, &base, sql).await).await;
+        let doc = follow(&http, submit(&http, &base, sql).await).await;
         assert!(
             doc["stats"]["state"] == "FINISHED" || doc["stats"]["state"] == "FAILED",
             "{sql}: {doc}"
@@ -218,9 +177,9 @@ async fn trino_execute_is_admitted_like_the_statement_it_runs() {
     assert_eq!(admission.snapshot().queued, 2);
 
     drop(held);
-    let immediate = finish(&http, immediate).await;
+    let immediate = follow(&http, immediate).await;
     assert_eq!(immediate["stats"]["state"], "FINISHED", "{immediate}");
-    let prepared = finish(&http, prepared).await;
+    let prepared = follow(&http, prepared).await;
     assert_eq!(prepared["stats"]["state"], "FINISHED", "{prepared}");
     assert_eq!(prepared["data"][0][0], 42, "{prepared}");
     wait_for(|| admission.snapshot().running == 0).await;

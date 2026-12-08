@@ -437,6 +437,280 @@ async fn topn_orders_nullable_noninteger_columns_across_splits() {
 }
 
 #[tokio::test]
+async fn expression_topn_sql_plans_keep_global_candidates() {
+    use arneb_catalog::CatalogManager;
+    use arneb_execution::InMemoryDataSource;
+    use arneb_planner::{LogicalOptimizer, LogicalPlan, PlanFragmenter, QueryPlanner};
+
+    fn replace_exchange(plan: &mut LogicalPlan) {
+        match plan {
+            LogicalPlan::Projection { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Sort { input, .. } => replace_exchange(input),
+            LogicalPlan::ExchangeNode { schema, .. } => {
+                *plan = LogicalPlan::TableScan {
+                    table: TableReference::table("candidates"),
+                    schema: schema.clone(),
+                    alias: None,
+                    properties: Default::default(),
+                    dynamic_filters_consumed: vec![],
+                };
+            }
+            _ => panic!("unexpected global TopN plan: {plan}"),
+        }
+    }
+
+    fn ids(batches: &[RecordBatch]) -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                let cast =
+                    arrow::compute::cast(b.column(0), &arrow::datatypes::DataType::Int32).unwrap();
+                cast.as_primitive::<Int32Type>().values().to_vec()
+            })
+            .collect()
+    }
+    let url = require_postgres!();
+    let cat = Arc::new(
+        catalog(&url, |c| {
+            c.split_min_rows = 1;
+            c.max_splits = 3;
+        })
+        .await,
+    );
+    let keyed_source = source(&cat, "arneb_test", "keyed").await;
+    let source = source(&cat, "arneb_test", "all_types").await;
+    let manager = CatalogManager::new("pg", "arneb_test");
+    manager.register_catalog("pg", cat);
+    for (sql, expected) in [
+        (
+            "SELECT id FROM all_types ORDER BY id + 1 DESC LIMIT 2",
+            vec![3, 2],
+        ),
+        (
+            "SELECT id FROM all_types ORDER BY id + 1 ASC LIMIT 2",
+            vec![1, 2],
+        ),
+        (
+            "SELECT id FROM all_types ORDER BY (id + 1) * (id - 2) DESC LIMIT 2",
+            vec![3, 2],
+        ),
+        (
+            "SELECT id FROM all_types ORDER BY c_int4 + 0 DESC NULLS LAST LIMIT 2",
+            vec![1, 2],
+        ),
+        (
+            "SELECT id FROM all_types ORDER BY id + c_int2 DESC NULLS LAST LIMIT 2",
+            vec![2, 1],
+        ),
+        (
+            "SELECT id FROM all_types ORDER BY id + c_int2 DESC NULLS FIRST LIMIT 2",
+            vec![3, 2],
+        ),
+        (
+            "SELECT id + 1 AS score FROM all_types ORDER BY score DESC LIMIT 2",
+            vec![4, 3],
+        ),
+        (
+            "SELECT id FROM all_types WHERE id > 1 ORDER BY id * 2 DESC, id DESC LIMIT 2",
+            vec![3, 2],
+        ),
+        ("SELECT id FROM all_types ORDER BY c_dec + CAST(1 AS DECIMAL(12,2)) DESC NULLS LAST LIMIT 2", vec![1, 2]),
+        ("SELECT id FROM all_types ORDER BY LENGTH(c_text) DESC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY LENGTH(c_text) + 1 DESC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY (c_dec + CAST(1 AS DECIMAL(12,2))) * CAST(2 AS DECIMAL(12,2)) DESC NULLS LAST LIMIT 2", vec![1, 2]),
+        ("SELECT id FROM all_types ORDER BY ABS(c_int4) DESC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY c_int4 IS NULL DESC, id ASC LIMIT 2", vec![3, 1]),
+        (
+            "SELECT id FROM keyed ORDER BY grp * 2 DESC, id DESC LIMIT 2",
+            vec![199996, 199989],
+        ),
+    ] {
+        let statement = arneb_sql_parser::parse(sql).unwrap();
+        let (plan, _) = QueryPlanner::new(&manager)
+            .plan_statement_with_context(&statement)
+            .await
+            .unwrap();
+        let plan = LogicalOptimizer::default_rules().optimize(plan).unwrap();
+        let fragment = PlanFragmenter::new()
+            .with_worker_count(2)
+            .fragment(plan.clone());
+        assert_eq!(fragment.source_fragments.len(), 1, "{sql}");
+        let candidate = arneb_planner::topn::scan_topn(&fragment.source_fragments[0].root)
+            .unwrap_or_else(|| panic!("no candidate for {sql}: {plan}"));
+        assert!(!candidate.primary_key, "{sql}");
+
+        let mut ctx = arneb_execution::ExecutionContext::new();
+        ctx.register_data_source("all_types", source.clone());
+        ctx.register_data_source("keyed", keyed_source.clone());
+        let source_exec = ctx
+            .create_physical_plan(&fragment.source_fragments[0].root)
+            .unwrap();
+        assert_eq!(
+            source_exec.display_name(),
+            "RemoteTopNExec",
+            "{sql}: {source_exec:?}"
+        );
+        let exec = ctx.create_physical_plan(&plan).unwrap();
+        let batches = collect_stream(exec.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ids(&batches), expected, "{sql}");
+
+        // Run two source tasks and merge their candidates with the global TopN.
+        let mut candidates = Vec::new();
+        for worker in 0..2 {
+            let worker_ctx = ctx.with_scan_task_count(2).with_consumer_partition_id(worker);
+            let exec = worker_ctx.create_physical_plan(&fragment.source_fragments[0].root).unwrap();
+            assert!(format!("{exec:?}").contains("TopNSource"), "{sql}: remote candidates required");
+            candidates.extend(collect_stream(exec.execute(0).await.unwrap()).await.unwrap());
+        }
+        assert!(rows(&candidates) <= 4, "{sql}: too many worker candidates");
+        let mut global = fragment.root;
+        replace_exchange(&mut global);
+        ctx.register_data_source("candidates", Arc::new(InMemoryDataSource::new(
+            fragment.source_fragments[0].root.schema(), candidates,
+        )));
+        let exec = ctx.create_physical_plan(&global).unwrap();
+        let actual = collect_stream(exec.execute(0).await.unwrap()).await.unwrap();
+        assert_eq!(ids(&actual), expected, "distributed: {sql}");
+    }
+}
+
+#[tokio::test]
+async fn expression_topn_rejects_inexact_orderings() {
+    let url = require_postgres!();
+    let cat = catalog(&url, |_| {}).await;
+    let source = source(&cat, "arneb_test", "all_types").await;
+    let schema = source.schema();
+    let expressions = [
+        bin(col(5), BinaryOp::Plus, lit(ScalarValue::Float32(1.0))),
+        bin(col(7), BinaryOp::Divide, col(7)),
+        PlanExpr::Function {
+            name: "random".into(),
+            args: vec![],
+            distinct: false,
+            order_by: None,
+            span: None,
+        },
+        PlanExpr::Function {
+            name: "abs".into(),
+            args: vec![col(4)],
+            distinct: false,
+            order_by: None,
+            span: None,
+        },
+    ];
+    for expr in expressions {
+        for partial in [false, true] {
+            assert!(
+                source
+                    .pushdown_topn(&TopNPushdown {
+                        projection: &[0],
+                        output_schema: &schema[..1],
+                        order_by: &[SortExpr {
+                            expr: expr.clone(),
+                            asc: true,
+                            nulls_first: false
+                        }],
+                        filters: &[],
+                        limit: 2,
+                        partial,
+                    })
+                    .is_none(),
+                "{expr:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expression_topn_uses_general_strategy_and_global_merge() {
+    use arneb_planner::LogicalPlan;
+    let url = require_postgres!();
+    let cat = catalog(&url, |c| {
+        c.split_min_rows = 1;
+        c.max_splits = 3;
+    })
+    .await;
+    let source = source(&cat, "arneb_test", "all_types").await;
+    let schema = source.schema();
+    let order_by = vec![SortExpr {
+        expr: bin(col(0), BinaryOp::Plus, lit(ScalarValue::Int32(1))),
+        asc: false,
+        nulls_first: false,
+    }];
+    for (partial, strategy, count) in [
+        (false, "RemoteTopNExec", 1),
+        (true, "RemotePartialTopNExec", 3),
+    ] {
+        let remote = source
+            .pushdown_topn(&TopNPushdown {
+                projection: &[0],
+                output_schema: &schema[..1],
+                order_by: &order_by,
+                filters: &[],
+                limit: 2,
+                partial,
+            })
+            .unwrap();
+        assert_eq!(remote.scan_name(), strategy);
+        assert_eq!(remote.partition_count(), count);
+        let scan = LogicalPlan::TableScan {
+            table: TableReference::table("all_types"),
+            schema: schema.clone(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: vec![],
+        };
+        let mut ctx = arneb_execution::ExecutionContext::new();
+        ctx.register_data_source("all_types", source.clone());
+        let ctx = if partial {
+            ctx.with_scan_task_count(1)
+        } else {
+            ctx
+        };
+        let exec = ctx
+            .create_physical_plan(&LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(LogicalPlan::Projection {
+                        input: Box::new(scan),
+                        exprs: vec![col(0)],
+                        schema: schema[..1].to_vec(),
+                    }),
+                    order_by: order_by.clone(),
+                }),
+                limit: Some(2),
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(
+            exec.display_name(),
+            if partial {
+                "TopKExec"
+            } else {
+                "RemoteTopNExec"
+            },
+            "partial={partial}: {exec:?}"
+        );
+        let batches = collect_stream(exec.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, [3, 2]);
+    }
+}
+
+#[tokio::test]
 async fn topn_over_primary_key_ranges_and_other_sort_columns() {
     let url = require_postgres!();
     let cat = catalog(&url, |c| {

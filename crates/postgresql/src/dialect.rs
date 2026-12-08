@@ -1,8 +1,13 @@
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TimeUnit};
-use arneb_planner::PlanExpr;
+use arneb_planner::{
+    analyzer::coercion_matrix::decimal_arithmetic_type,
+    topn::{topn_binary_op, topn_function, TopNBinaryOp, TopNFunction},
+    PlanExpr,
+};
 use arneb_rdbms::{
     translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions, Translation,
 };
+use arneb_sql_parser::ast::{BinaryOp, UnaryOp};
 
 use crate::time::{civil_from_days, format_timestamp_micros};
 
@@ -37,6 +42,233 @@ pub(crate) fn column_ordering(remote: &RemoteColumn, input: &ColumnInfo) -> Opti
         | ("timestamp" | "timestamptz", DataType::Timestamp { .. }) => Some(ColumnOrdering::Native),
         ("numeric", DataType::Decimal128 { precision, .. }) if *precision < 38 => {
             Some(ColumnOrdering::Native)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a base-table column and quote its remote name.
+pub(crate) fn resolve_column<'a, 'b>(
+    expr: &PlanExpr,
+    table: &'a RemoteTable,
+    schema: &'b [ColumnInfo],
+) -> Option<(&'a RemoteColumn, &'b ColumnInfo, String)> {
+    let PlanExpr::Column { index, .. } = expr else {
+        return None;
+    };
+    let remote = table.columns.get(*index)?;
+    Some((
+        remote,
+        schema.get(*index)?,
+        PostgresDialect.quote_identifier(&remote.name),
+    ))
+}
+
+fn integer_cast_type(t: &DataType) -> Option<&'static str> {
+    match t {
+        DataType::Int16 => Some("smallint"),
+        DataType::Int32 => Some("integer"),
+        DataType::Int64 => Some("bigint"),
+        _ => None,
+    }
+}
+
+fn numeric_cast_type(t: &DataType) -> Option<String> {
+    if let Some(t) = integer_cast_type(t) {
+        return Some(t.into());
+    }
+    match t {
+        DataType::Decimal128 { precision, scale } if *precision < 38 && *scale >= 0 => {
+            Some(format!("numeric({precision},{scale})"))
+        }
+        _ => None,
+    }
+}
+
+/// Render an ordering expression with Arneb's analyzed types.
+pub(crate) fn render_sort_expr(
+    expr: &PlanExpr,
+    schema: &[ColumnInfo],
+    table: &RemoteTable,
+) -> Option<String> {
+    Some(analyze_sort_expr(expr, schema, table, true)?.sql)
+}
+
+struct SortSql {
+    sql: String,
+    data_type: DataType,
+}
+
+fn analyze_sort_expr(
+    expr: &PlanExpr,
+    schema: &[ColumnInfo],
+    table: &RemoteTable,
+    root: bool,
+) -> Option<SortSql> {
+    let analyze = |expr| analyze_sort_expr(expr, schema, table, false);
+    let (sql, data_type) = match expr {
+        PlanExpr::Column { .. } => {
+            let (remote, input, sql) = resolve_column(expr, table, schema)?;
+            (
+                column_ordering(remote, input)?.render(sql),
+                input.data_type.clone(),
+            )
+        }
+        PlanExpr::Literal { value, .. } => {
+            let data_type = value.data_type();
+            let sql_type = if data_type == DataType::Boolean {
+                "boolean".into()
+            } else {
+                numeric_cast_type(&data_type)?
+            };
+            (
+                format!("(({})::{sql_type})", PostgresDialect.render_literal(value)?),
+                data_type,
+            )
+        }
+        PlanExpr::BinaryOp {
+            left, right, op, ..
+        } => {
+            let left = analyze(left)?;
+            let right = analyze(right)?;
+            match topn_binary_op(*op)? {
+                TopNBinaryOp::Arithmetic(operator) => {
+                    let data_type = arithmetic_result_type(*op, &left.data_type, &right.data_type)?;
+                    let sql_type = numeric_cast_type(&data_type)?;
+                    (
+                        format!("(({} {operator} {})::{sql_type})", left.sql, right.sql),
+                        data_type,
+                    )
+                }
+                TopNBinaryOp::Comparison(operator) => {
+                    if left.data_type != right.data_type {
+                        return None;
+                    }
+                    if left.data_type != DataType::Boolean {
+                        numeric_cast_type(&left.data_type)?;
+                    }
+                    (
+                        format!("({} {operator} {})", left.sql, right.sql),
+                        DataType::Boolean,
+                    )
+                }
+                TopNBinaryOp::Logical(operator) => {
+                    if left.data_type != DataType::Boolean || right.data_type != DataType::Boolean {
+                        return None;
+                    }
+                    (
+                        format!("({} {operator} {})", left.sql, right.sql),
+                        DataType::Boolean,
+                    )
+                }
+            }
+        }
+        PlanExpr::UnaryOp { expr, op, .. } => {
+            let inner = analyze(expr)?;
+            match op {
+                UnaryOp::Not => {
+                    if inner.data_type != DataType::Boolean {
+                        return None;
+                    }
+                    (format!("(NOT {})", inner.sql), DataType::Boolean)
+                }
+                UnaryOp::Plus | UnaryOp::Minus => {
+                    let sql_type = integer_cast_type(&inner.data_type)?;
+                    let symbol = if *op == UnaryOp::Plus { "+" } else { "-" };
+                    (
+                        format!("(({symbol}{})::{sql_type})", inner.sql),
+                        inner.data_type,
+                    )
+                }
+            }
+        }
+        PlanExpr::IsNull { expr, .. } => (
+            format!("({} IS NULL)", analyze(expr)?.sql),
+            DataType::Boolean,
+        ),
+        PlanExpr::IsNotNull { expr, .. } => (
+            format!("({} IS NOT NULL)", analyze(expr)?.sql),
+            DataType::Boolean,
+        ),
+        PlanExpr::Cast {
+            expr, data_type, ..
+        } => {
+            let inner = analyze(expr)?;
+            let sql_type = match (&inner.data_type, data_type) {
+                (
+                    DataType::Int16 | DataType::Int32 | DataType::Int64,
+                    DataType::Decimal128 { .. },
+                ) => numeric_cast_type(data_type)?,
+                _ => {
+                    integer_cast_type(&inner.data_type)?;
+                    integer_cast_type(data_type)?.into()
+                }
+            };
+            (format!("({}::{sql_type})", inner.sql), data_type.clone())
+        }
+        PlanExpr::Function {
+            name,
+            args,
+            distinct: false,
+            order_by: None,
+            ..
+        } => {
+            let [arg] = args.as_slice() else {
+                return None;
+            };
+            let arg = analyze(arg)?;
+            match topn_function(name)? {
+                TopNFunction::Length if arg.data_type == DataType::Utf8 => (
+                    format!("(pg_catalog.char_length({})::bigint)", arg.sql),
+                    DataType::Int64,
+                ),
+                // Narrow integer ABS returns f64 in Arneb; allow it only at the root.
+                TopNFunction::Abs
+                    if root && matches!(arg.data_type, DataType::Int16 | DataType::Int32) =>
+                {
+                    (
+                        format!("pg_catalog.abs({}::double precision)", arg.sql),
+                        DataType::Float64,
+                    )
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(SortSql { sql, data_type })
+}
+
+fn arithmetic_result_type(op: BinaryOp, left: &DataType, right: &DataType) -> Option<DataType> {
+    match (left, right) {
+        (
+            DataType::Decimal128 {
+                precision: lp,
+                scale: ls,
+            },
+            DataType::Decimal128 {
+                precision: rp,
+                scale: rs,
+            },
+        ) => {
+            numeric_cast_type(left)?;
+            numeric_cast_type(right)?;
+            let (precision, scale) = decimal_arithmetic_type(&op, (*lp, *ls), (*rp, *rs))?;
+            // Division, modulo and clamped results may differ from Arrow.
+            let exact_scale = match op {
+                BinaryOp::Plus | BinaryOp::Minus => (*ls).max(*rs),
+                BinaryOp::Multiply => ls.checked_add(*rs)?,
+                _ => return None,
+            };
+            if scale != exact_scale || precision >= 38 {
+                return None;
+            }
+            Some(DataType::Decimal128 { precision, scale })
+        }
+        // Preserve integer width instead of PostgreSQL's literal promotion.
+        _ if left == right => {
+            integer_cast_type(left)?;
+            Some(left.clone())
         }
         _ => None,
     }
@@ -194,6 +426,250 @@ mod tests {
 
     fn render(v: ScalarValue) -> Option<String> {
         PostgresDialect.render_literal(&v)
+    }
+
+    #[test]
+    fn render_sort_expr_preserves_exact_type_rules() {
+        use BinaryOp::*;
+        let dec = |precision, scale| DataType::Decimal128 { precision, scale };
+        let columns = [
+            ("i", "int4", DataType::Int32),
+            ("j", "int4", DataType::Int32),
+            ("wide", "int8", DataType::Int64),
+            ("d", "numeric", dec(10, 2)),
+            ("e", "numeric", dec(12, 3)),
+            ("big", "numeric", dec(30, 10)),
+            ("f", "float8", DataType::Float64),
+            ("flag", "bool", DataType::Boolean),
+            ("word", "text", DataType::Utf8),
+            ("huge", "numeric", dec(38, 2)),
+            ("small", "int2", DataType::Int16),
+        ];
+        let table = RemoteTable {
+            schema: "public".into(),
+            name: "t".into(),
+            columns: columns
+                .iter()
+                .map(|(name, ty, _)| RemoteColumn {
+                    name: (*name).into(),
+                    remote_type: (*ty).into(),
+                })
+                .collect(),
+        };
+        let schema: Vec<_> = columns
+            .iter()
+            .map(|(name, _, ty)| ColumnInfo {
+                name: (*name).into(),
+                data_type: ty.clone(),
+                nullable: true,
+            })
+            .collect();
+        let col = |index: usize| PlanExpr::Column {
+            index,
+            name: "local alias".into(),
+            span: None,
+        };
+        let bin = |op, left, right| PlanExpr::BinaryOp {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            span: None,
+        };
+        let literal = |value| PlanExpr::Literal { value, span: None };
+        let cast = |expr, data_type| PlanExpr::Cast {
+            expr: Box::new(expr),
+            data_type,
+            span: None,
+        };
+        let func = |name: &str, arg| PlanExpr::Function {
+            name: name.into(),
+            args: vec![arg],
+            distinct: false,
+            order_by: None,
+            span: None,
+        };
+        let unary = |op, expr| PlanExpr::UnaryOp {
+            op,
+            expr: Box::new(expr),
+            span: None,
+        };
+        let cases = [
+            ("remote name", col(0), Some(r#""i""#)),
+            (
+                "int addition",
+                bin(Plus, col(0), col(1)),
+                Some(r#"(("i" + "j")::integer)"#),
+            ),
+            (
+                "int subtraction",
+                bin(Minus, col(0), col(1)),
+                Some(r#"(("i" - "j")::integer)"#),
+            ),
+            (
+                "int multiplication",
+                bin(Multiply, col(0), col(1)),
+                Some(r#"(("i" * "j")::integer)"#),
+            ),
+            (
+                "int division",
+                bin(Divide, col(0), col(1)),
+                Some(r#"(("i" / "j")::integer)"#),
+            ),
+            (
+                "int modulo",
+                bin(Modulo, col(0), col(1)),
+                Some(r#"(("i" % "j")::integer)"#),
+            ),
+            (
+                "smallint width",
+                bin(Plus, col(10), col(10)),
+                Some(r#"(("small" + "small")::smallint)"#),
+            ),
+            (
+                "int literal",
+                bin(Plus, col(0), literal(ScalarValue::Int32(2))),
+                Some(r#"(("i" + ((2)::integer))::integer)"#),
+            ),
+            ("int width mismatch", bin(Plus, col(0), col(2)), None),
+            (
+                "explicit widening",
+                bin(Plus, cast(col(0), DataType::Int64), col(2)),
+                Some(r#"((("i"::bigint) + "wide")::bigint)"#),
+            ),
+            (
+                "decimal sum",
+                bin(Plus, col(3), col(4)),
+                Some(r#"(("d" + "e")::numeric(13,3))"#),
+            ),
+            (
+                "decimal difference",
+                bin(Minus, col(3), col(4)),
+                Some(r#"(("d" - "e")::numeric(13,3))"#),
+            ),
+            (
+                "decimal product",
+                bin(Multiply, col(3), col(4)),
+                Some(r#"(("d" * "e")::numeric(22,5))"#),
+            ),
+            ("decimal division", bin(Divide, col(3), col(4)), None),
+            ("decimal modulo", bin(Modulo, col(3), col(4)), None),
+            (
+                "clamped decimal product",
+                bin(Multiply, col(5), col(5)),
+                None,
+            ),
+            ("precision 38", col(9), None),
+            ("float column", col(6), None),
+            (
+                "float operand",
+                bin(Plus, col(0), literal(ScalarValue::Float64(1.0))),
+                None,
+            ),
+            (
+                "integer to decimal",
+                cast(col(0), dec(10, 2)),
+                Some(r#"("i"::numeric(10,2))"#),
+            ),
+            ("decimal to integer", cast(col(3), DataType::Int32), None),
+            ("precision 38 cast", cast(col(0), dec(38, 2)), None),
+            ("negative scale cast", cast(col(0), dec(10, -1)), None),
+            (
+                "unary minus",
+                unary(UnaryOp::Minus, col(0)),
+                Some(r#"((-"i")::integer)"#),
+            ),
+            (
+                "unary plus",
+                unary(UnaryOp::Plus, col(2)),
+                Some(r#"((+"wide")::bigint)"#),
+            ),
+            (
+                "numeric comparison",
+                bin(Gt, col(0), col(1)),
+                Some(r#"("i" > "j")"#),
+            ),
+            (
+                "boolean comparison",
+                bin(Eq, col(7), literal(ScalarValue::Boolean(true))),
+                Some(r#"("flag" = ((TRUE)::boolean))"#),
+            ),
+            ("text comparison", bin(Eq, col(8), col(8)), None),
+            ("mismatched comparison", bin(Eq, col(0), col(2)), None),
+            (
+                "boolean AND",
+                bin(And, col(7), unary(UnaryOp::Not, col(7))),
+                Some(r#"("flag" AND (NOT "flag"))"#),
+            ),
+            (
+                "boolean OR",
+                bin(Or, col(7), col(7)),
+                Some(r#"("flag" OR "flag")"#),
+            ),
+            ("nonboolean AND", bin(And, col(0), col(7)), None),
+            ("nonboolean NOT", unary(UnaryOp::Not, col(0)), None),
+            (
+                "is null",
+                PlanExpr::IsNull {
+                    expr: Box::new(col(0)),
+                    span: None,
+                },
+                Some(r#"("i" IS NULL)"#),
+            ),
+            (
+                "is not null",
+                PlanExpr::IsNotNull {
+                    expr: Box::new(col(0)),
+                    span: None,
+                },
+                Some(r#"("i" IS NOT NULL)"#),
+            ),
+            (
+                "binary text ordering",
+                col(8),
+                Some(r#"("word" COLLATE pg_catalog."C")"#),
+            ),
+            (
+                "length",
+                func("LENGTH", col(8)),
+                Some(r#"(pg_catalog.char_length(("word" COLLATE pg_catalog."C"))::bigint)"#),
+            ),
+            ("length nontext", func("length", col(0)), None),
+            (
+                "root abs",
+                func("ABS", col(0)),
+                Some(r#"pg_catalog.abs("i"::double precision)"#),
+            ),
+            (
+                "smallint abs",
+                func("abs", col(10)),
+                Some(r#"pg_catalog.abs("small"::double precision)"#),
+            ),
+            ("bigint abs", func("abs", col(2)), None),
+            ("nested abs", func("abs", func("abs", col(0))), None),
+            (
+                "abs below comparison",
+                bin(Gt, func("abs", col(0)), col(1)),
+                None,
+            ),
+            (
+                "abs below is null",
+                PlanExpr::IsNull {
+                    expr: Box::new(func("abs", col(0))),
+                    span: None,
+                },
+                None,
+            ),
+            ("unrecognized function", func("random", col(0)), None),
+            ("missing column", col(99), None),
+        ];
+        for (label, expr, expected) in cases {
+            assert_eq!(
+                render_sort_expr(&expr, &schema, &table).as_deref(),
+                expected,
+                "{label}"
+            );
+        }
+        assert!(render_sort_expr(&col(1), &schema[..1], &table).is_none());
     }
 
     #[test]

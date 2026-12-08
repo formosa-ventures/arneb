@@ -8,7 +8,8 @@ use std::time::Duration;
 use arneb_common::error::ExecutionError;
 use arneb_common::inflight_budget::InflightBudget;
 use arneb_planner::{
-    estimated_cardinality, simple_column_projection_indices, CatalogStats, LogicalPlan, PlanExpr,
+    estimated_cardinality, pushdown::rewrite_column_indices, simple_column_projection_indices,
+    CatalogStats, LogicalPlan, PlanExpr,
 };
 
 use crate::datasource::{AggregatePushdown, DataSource};
@@ -2055,195 +2056,14 @@ struct PushdownScan<'a> {
 }
 
 /// Resolve filters and column projections into base-table indices.
-fn pushdown_scan(mut input: &LogicalPlan) -> Option<PushdownScan<'_>> {
-    let mut projection: Vec<_> = (0..input.schema().len()).collect();
-    let mut filters = Vec::new();
-    let table = loop {
-        match input {
-            LogicalPlan::Filter {
-                input: child,
-                predicate,
-            } => {
-                filters.push(predicate.clone());
-                input = child;
-            }
-            LogicalPlan::Projection {
-                input: child,
-                exprs,
-                ..
-            } => {
-                let columns = simple_column_projection_indices(exprs)?;
-                for index in &mut projection {
-                    *index = *columns.get(*index)?;
-                }
-                let mapping = columns.into_iter().enumerate().collect();
-                for expr in &mut filters {
-                    *expr = rewrite_column_indices(expr, &mapping);
-                }
-                input = child;
-            }
-            LogicalPlan::TableScan {
-                table,
-                dynamic_filters_consumed,
-                ..
-            } if dynamic_filters_consumed.is_empty() => break table,
-            _ => return None,
-        }
-    };
+fn pushdown_scan(input: &LogicalPlan) -> Option<PushdownScan<'_>> {
+    let scan = arneb_planner::pushdown::resolve_scan_path(input)?;
+    let filters = scan.resolve_filters();
     Some(PushdownScan {
-        table,
-        projection,
+        table: scan.table,
+        projection: scan.projection,
         filters,
     })
-}
-
-/// Walks `expr` and returns a copy where every `Column { index }` has
-/// its `index` remapped through `mapping`. Columns not in the mapping
-/// keep their original index (defensive — the caller should ensure
-/// every referenced column was collected first).
-fn rewrite_column_indices(expr: &PlanExpr, mapping: &HashMap<usize, usize>) -> PlanExpr {
-    use PlanExpr as E;
-    match expr {
-        E::Column { index, name, span } => E::Column {
-            index: *mapping.get(index).unwrap_or(index),
-            name: name.clone(),
-            span: *span,
-        },
-        E::Literal { .. } | E::Wildcard | E::Parameter { .. } => expr.clone(),
-        E::BinaryOp {
-            left,
-            op,
-            right,
-            span,
-        } => E::BinaryOp {
-            left: Box::new(rewrite_column_indices(left, mapping)),
-            op: *op,
-            right: Box::new(rewrite_column_indices(right, mapping)),
-            span: *span,
-        },
-        E::UnaryOp { op, expr, span } => E::UnaryOp {
-            op: *op,
-            expr: Box::new(rewrite_column_indices(expr, mapping)),
-            span: *span,
-        },
-        E::Function {
-            name,
-            args,
-            distinct,
-            order_by,
-            span,
-        } => E::Function {
-            order_by: arneb_planner::SortExpr::map_exprs_ref(order_by, &mut |e| {
-                rewrite_column_indices(e, mapping)
-            }),
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| rewrite_column_indices(a, mapping))
-                .collect(),
-            distinct: *distinct,
-            span: *span,
-        },
-        E::IsNull { expr, span } => E::IsNull {
-            expr: Box::new(rewrite_column_indices(expr, mapping)),
-            span: *span,
-        },
-        E::IsNotNull { expr, span } => E::IsNotNull {
-            expr: Box::new(rewrite_column_indices(expr, mapping)),
-            span: *span,
-        },
-        E::Between {
-            expr,
-            negated,
-            low,
-            high,
-            span,
-        } => E::Between {
-            expr: Box::new(rewrite_column_indices(expr, mapping)),
-            negated: *negated,
-            low: Box::new(rewrite_column_indices(low, mapping)),
-            high: Box::new(rewrite_column_indices(high, mapping)),
-            span: *span,
-        },
-        E::InList {
-            expr,
-            list,
-            negated,
-            span,
-        } => E::InList {
-            expr: Box::new(rewrite_column_indices(expr, mapping)),
-            list: list
-                .iter()
-                .map(|a| rewrite_column_indices(a, mapping))
-                .collect(),
-            negated: *negated,
-            span: *span,
-        },
-        E::ArrayContains {
-            expr,
-            array,
-            negated,
-            span,
-        } => arneb_planner::map_array_contains_ref(expr, array, *negated, *span, |e| {
-            rewrite_column_indices(e, mapping)
-        }),
-        E::ArrayElement(pair) => {
-            arneb_planner::map_array_element_ref(pair, |e| rewrite_column_indices(e, mapping))
-        }
-        E::GetField(pair) => {
-            arneb_planner::map_get_field_ref(pair, |e| rewrite_column_indices(e, mapping))
-        }
-        E::Array {
-            elements,
-            element_type,
-            span,
-        } => E::Array {
-            elements: elements
-                .iter()
-                .map(|a| rewrite_column_indices(a, mapping))
-                .collect(),
-            element_type: element_type.clone(),
-            span: *span,
-        },
-        E::Cast {
-            expr,
-            data_type,
-            span,
-        } => E::Cast {
-            expr: Box::new(rewrite_column_indices(expr, mapping)),
-            data_type: data_type.clone(),
-            span: *span,
-        },
-        E::ScalarSubquery { subplan, span } => E::ScalarSubquery {
-            // Subquery is independent — columns inside reference its
-            // own scope, not the outer one being remapped.
-            subplan: subplan.clone(),
-            span: *span,
-        },
-        E::CaseExpr {
-            operand,
-            when_clauses,
-            else_result,
-            span,
-        } => E::CaseExpr {
-            operand: operand
-                .as_ref()
-                .map(|o| Box::new(rewrite_column_indices(o, mapping))),
-            when_clauses: when_clauses
-                .iter()
-                .map(|(w, r)| {
-                    (
-                        rewrite_column_indices(w, mapping),
-                        rewrite_column_indices(r, mapping),
-                    )
-                })
-                .collect(),
-            else_result: else_result
-                .as_ref()
-                .map(|e| Box::new(rewrite_column_indices(e, mapping))),
-            span: *span,
-        },
-    }
 }
 
 /// Logical pre-pass that propagates a "needed columns" set top-down

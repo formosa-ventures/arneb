@@ -4825,7 +4825,9 @@ mod tests {
 
     #[test]
     fn postgres_topn_places_primary_key_and_candidate_reads_separately() {
-        for (sort_column, primary_key) in [(0, true), (1, false)] {
+        for (sort_column, primary_key, expression) in
+            [(0, true, false), (1, false, false), (0, false, true)]
+        {
             let mut scan = qualified_scan(
                 "pg.public.t",
                 &[("id", DataType::Int64), ("score", DataType::Int32)],
@@ -4834,12 +4836,22 @@ mod tests {
                 unreachable!()
             };
             properties.insert(crate::topn::TOPN_KEY.into(), "id".into());
-            let order_by = vec![SortExpr {
-                expr: PlanExpr::Column {
-                    index: sort_column,
-                    name: ["id", "score"][sort_column].into(),
+            let key = column(sort_column, ["id", "score"][sort_column]);
+            let expr = if expression {
+                PlanExpr::BinaryOp {
+                    left: Box::new(key),
+                    op: BinaryOp::Plus,
+                    right: Box::new(PlanExpr::Literal {
+                        value: ScalarValue::Int64(1),
+                        span: None,
+                    }),
                     span: None,
-                },
+                }
+            } else {
+                key
+            };
+            let order_by = vec![SortExpr {
+                expr,
                 asc: false,
                 nulls_first: false,
             }];

@@ -2,7 +2,7 @@ use super::*;
 use arneb_common::types::ScalarValue;
 use arneb_execution::TopNPushdown;
 use arneb_planner::PlanExpr;
-use arneb_rdbms::{Dialect, SplitRange};
+use arneb_rdbms::SplitRange;
 use arneb_sql_parser::ast::BinaryOp;
 
 #[derive(Debug)]
@@ -140,22 +140,15 @@ pub(super) fn plan(
     if req.output_schema.len() != req.projection.len() || i64::try_from(req.limit).is_err() {
         return None;
     }
-    let mut ordering = Vec::new();
-    let mut indexes = Vec::new();
+    let mut ordering = Vec::with_capacity(req.order_by.len());
     for sort in req.order_by {
-        let PlanExpr::Column { index, .. } = &sort.expr else {
-            return None;
-        };
-        let remote = source.remote.columns.get(*index)?;
-        let column = crate::dialect::column_ordering(remote, source.schema.get(*index)?)?
-            .render(PostgresDialect.quote_identifier(&remote.name));
+        let sql = crate::dialect::render_sort_expr(&sort.expr, &source.schema, &source.remote)?;
         ordering.push(format!(
             "{} {} NULLS {}",
-            column,
+            sql,
             if sort.asc { "ASC" } else { "DESC" },
             if sort.nulls_first { "FIRST" } else { "LAST" }
         ));
-        indexes.push(*index);
     }
     if ordering.is_empty() {
         return None;
@@ -193,7 +186,11 @@ pub(super) fn plan(
             .map(|r| select(r.as_ref()))
             .collect::<Option<Vec<_>>>()
     };
-    let queries = if indexes.len() == 1 && Some(indexes[0]) == pk {
+    let primary_key_order = matches!(
+        req.order_by,
+        [sort] if matches!(&sort.expr, PlanExpr::Column { index, .. } if Some(*index) == pk)
+    );
+    let queries = if primary_key_order {
         if restricted && source.split.partition_count() > 1 {
             let mut queries = ranges()?;
             if !req.order_by[0].asc {

@@ -306,8 +306,9 @@ jobs:
 
   python-test-prerelease:
     # The next CPython, while it is still a pre-release: catches breakage
-    # before it ships. Allowed to fail; pyarrow, pandas or polars may not
-    # have wheels for it yet (pip then builds from source or fails).
+    # before it ships. Allowed to fail. pyarrow, pandas and polars are
+    # installed only from wheels, one at a time, and skipped when there is
+    # none for this CPython yet; the tests that need them importorskip.
     name: Python tests (3.16 pre-release)
     runs-on: ubuntu-26.04
     needs: [python-wheel, build]
@@ -327,7 +328,12 @@ jobs:
         with:
           python-version: "3.16"
           allow-prereleases: true
-      - run: pip install dist/*.whl pytest pyarrow pandas polars
+      - run: pip install dist/*.whl pytest
+      - name: Install optional dataframe libraries that have wheels
+        run: |
+          for pkg in pyarrow pandas polars; do
+            pip install --only-binary=:all: "$pkg" || echo "::notice::no $pkg wheel for this CPython; its tests skip"
+          done
       - run: pytest python/tests -v
         env:
           ARNEB_BIN: ${{ github.workspace }}/target/release/arneb

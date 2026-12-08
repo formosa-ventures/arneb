@@ -1295,6 +1295,70 @@ mod tests {
     // -- InnerJoin --
 
     #[test]
+    fn join_estimate_reuses_supplied_cardinalities_and_clamps_results() {
+        let mut stats = CatalogStats::new();
+        stats.insert(
+            TableReference::table("a"),
+            make_stats_with_col(100, "ak", 100),
+        );
+        stats.insert(
+            TableReference::table("b"),
+            make_stats_with_col(50, "bk", 50),
+        );
+        let left = make_scan("a", vec!["ak"]);
+        let right = make_scan("b", vec!["bk"]);
+        let condition = JoinCondition::On(eq(col_expr(0, "ak"), col_expr(1, "bk")));
+        for (kind, condition, expected) in [
+            (JoinType::Inner, condition.clone(), 6.0),
+            (JoinType::Left, condition.clone(), 20.0),
+            (JoinType::Right, condition.clone(), 30.0),
+            (JoinType::Full, condition.clone(), 56.0),
+            (JoinType::Cross, JoinCondition::None, 600.0),
+        ] {
+            assert_eq!(
+                estimate_join_with_cardinalities(
+                    &left,
+                    &right,
+                    kind,
+                    &condition,
+                    &stats,
+                    (20.0, 30.0)
+                ),
+                expected,
+                "{kind:?}"
+            );
+            let cards = (
+                estimated_cardinality(&left, &stats),
+                estimated_cardinality(&right, &stats),
+            );
+            let plan = LogicalPlan::Join {
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+                join_type: kind,
+                condition: condition.clone(),
+                dynamic_filter_ids: vec![],
+            };
+            assert_eq!(
+                estimate_join_with_cardinalities(&left, &right, kind, &condition, &stats, cards),
+                estimated_cardinality(&plan, &stats)
+            );
+        }
+        for cards in [(0.0, 30.0), (1.0, 1.0), (f64::MAX, f64::MAX)] {
+            assert_eq!(
+                estimate_join_with_cardinalities(
+                    &left,
+                    &right,
+                    JoinType::Inner,
+                    &condition,
+                    &stats,
+                    cards
+                ),
+                1.0
+            );
+        }
+    }
+
+    #[test]
     fn inner_join_uses_ndv_formula() {
         let mut catalog_stats = CatalogStats::new();
         catalog_stats.insert(

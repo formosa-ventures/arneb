@@ -192,6 +192,110 @@ fn benchmark_queries_plan_sound_fragments() {
     );
 }
 
+/// Q23b has two sales branches. Moving the item-membership semi join below
+/// the customer join must not force that previously parallel join onto one
+/// task. Inspect the join in its own fragment, not its customer scan source.
+#[test]
+fn tpcds_q23b_customer_joins_remain_parallel() {
+    let q23b = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let sql = include_str!("../../../benchmarks/tpcds/queries/q23b.sql");
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(fragment_in(
+                    &benchmark_catalog("tpcds"),
+                    sql.trim().trim_end_matches(';'),
+                ))
+        })
+        .expect("planning thread")
+        .join()
+        .expect("plan q23b");
+
+    fn customer_join_keys(plan: &LogicalPlan, found: &mut Vec<&'static str>) {
+        if let LogicalPlan::Join {
+            left: left_input,
+            right: right_input,
+            condition:
+                JoinCondition::On(PlanExpr::BinaryOp {
+                    left,
+                    right,
+                    op: BinaryOp::Eq,
+                    ..
+                }),
+            ..
+        } = plan
+        {
+            if let (PlanExpr::Column { name: left, .. }, PlanExpr::Column { name: right, .. }) =
+                (left.as_ref(), right.as_ref())
+            {
+                fn unqualified(name: &str) -> &str {
+                    name.rsplit('.').next().unwrap_or(name)
+                }
+                let left = unqualified(left);
+                let right = unqualified(right);
+                let left_schema = left_input.schema();
+                let right_schema = right_input.schema();
+                // The best_ss_customer membership test may itself become an
+                // inner join on these same keys. Distinguish the real customer
+                // dimension input (which supplies names) from that key-only CTE.
+                let is_dimension = |schema: &[arneb_common::types::ColumnInfo], key: &str| {
+                    schema
+                        .iter()
+                        .any(|c| unqualified(&c.name) == "c_first_name")
+                        && schema.iter().any(|c| unqualified(&c.name) == "c_last_name")
+                        && !schema.iter().any(|c| unqualified(&c.name) == key)
+                };
+                for key in ["cs_bill_customer_sk", "ws_bill_customer_sk"] {
+                    if ((left == key && right == "c_customer_sk")
+                        || (right == key && left == "c_customer_sk"))
+                        && (is_dimension(&left_schema, key) || is_dimension(&right_schema, key))
+                    {
+                        found.push(key);
+                    }
+                }
+            }
+        }
+        for child in plan_inputs(plan) {
+            customer_join_keys(child, found);
+        }
+    }
+
+    let mut joins = Vec::new();
+    for_each_fragment(&q23b, &mut |fragment| {
+        let mut keys = Vec::new();
+        customer_join_keys(&fragment.root, &mut keys);
+        for key in keys {
+            joins.push((
+                key,
+                fragment.id,
+                fragment.fragment_type.clone(),
+                fragment.output_partitioning.clone(),
+            ));
+        }
+    });
+    joins.sort_by_key(|(key, _, _, _)| *key);
+    assert_eq!(
+        joins.iter().map(|(key, ..)| *key).collect::<Vec<_>>(),
+        ["cs_bill_customer_sk", "ws_bill_customer_sk"],
+        "expected exactly one customer join in each Q23b branch:
+{}",
+        describe(&q23b, 0)
+    );
+    for join in &joins {
+        eprintln!("Q23b customer join: {join:?}");
+    }
+    let serial: Vec<_> = joins
+        .iter()
+        .filter(|(_, _, kind, _)| *kind == FragmentType::Fixed)
+        .collect();
+    assert!(
+        serial.is_empty(),
+        "Q23b customer joins regressed to single-task FIXED fragments: {serial:?}"
+    );
+}
+
 /// TPC-DS q97 FULL JOINs two `GROUP BY customer, item` CTEs on those keys.
 /// The join and both de-duplications run hash-partitioned on the keys, in
 /// several tasks, not in one task over every row.

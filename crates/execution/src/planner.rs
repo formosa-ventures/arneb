@@ -2066,6 +2066,49 @@ fn pushdown_scan(input: &LogicalPlan) -> Option<PushdownScan<'_>> {
     })
 }
 
+/// The keys of the Sort the planner puts below a window: PARTITION BY
+/// ascending, then ORDER BY (`QueryPlanner::plan_windows`).
+fn window_sort_keys(function: &arneb_planner::WindowFunctionDef) -> Vec<arneb_planner::SortExpr> {
+    function
+        .partition_by
+        .iter()
+        .map(|expr| arneb_planner::SortExpr {
+            expr: expr.clone(),
+            asc: true,
+            nulls_first: false,
+        })
+        .chain(function.order_by.iter().cloned())
+        .collect()
+}
+
+fn same_sort_keys(a: &[arneb_planner::SortExpr], b: &[arneb_planner::SortExpr]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.expr == b.expr && a.asc == b.asc && a.nulls_first == b.nulls_first)
+}
+
+/// The column a row-count-only read keeps: the one with the narrowest
+/// type (fixed-width before variable-width), the first on a tie.
+fn narrowest_column(schema: &[arneb_common::types::ColumnInfo]) -> usize {
+    use arneb_common::types::DataType as T;
+    fn width(data_type: &T) -> u32 {
+        match data_type {
+            T::Null => 0,
+            T::Boolean | T::Int8 => 1,
+            T::Int16 => 2,
+            T::Int32 | T::Float32 | T::Date32 => 4,
+            T::Int64 | T::Float64 | T::Decimal64 { .. } | T::Timestamp { .. } => 8,
+            T::Decimal128 { .. } => 16,
+            T::Utf8 | T::Char(_) | T::LargeUtf8 | T::Binary => 32,
+            _ => 64,
+        }
+    }
+    (0..schema.len())
+        .min_by_key(|&index| width(&schema[index].data_type))
+        .unwrap_or(0)
+}
+
 /// Logical pre-pass that propagates a "needed columns" set top-down
 /// through the tree and rewrites column indices bottom-up. Returns
 /// the pruned plan and a mapping from the original output indices to
@@ -2084,10 +2127,13 @@ fn pushdown_scan(input: &LogicalPlan) -> Option<PushdownScan<'_>> {
 ///   joins bail out.
 /// - Distinct: needs every input column, since all of them take part in
 ///   the comparison.
-/// - UnionAll: every branch is pruned to the same needed set (column 0
-///   when only the row count is needed) and projected to the same layout.
-/// - Window: child needed = parent needed below the window outputs ∪ the
-///   functions' argument, partition and order columns.
+/// - UnionAll: every branch is pruned to the same needed set (the
+///   narrowest column when only the row count is needed) and projected to
+///   the same layout.
+/// - Window: functions whose output the parent does not need are dropped
+///   (the whole window when none is left); child needed = parent needed
+///   below the window outputs ∪ the kept functions' argument, partition
+///   and order columns.
 /// - Other variants: identity bail-out.
 pub fn prune_for_columns(
     plan: &arneb_planner::LogicalPlan,
@@ -2124,10 +2170,11 @@ pub fn prune_for_columns_with_exchange_fallback(
             )
         }
         L::UnionAll { inputs } => {
-            // Even a row-count-only union needs the same typed column in every branch.
+            // Even a row-count-only union needs the same typed column in every
+            // branch: the narrowest one, so no branch carries a wide string.
             let mut kept = needed.clone();
             if kept.is_empty() && n_out > 0 {
-                kept.insert(0);
+                kept.insert(narrowest_column(&plan.schema()));
             }
             let inputs = inputs
                 .iter()
@@ -2167,12 +2214,13 @@ pub fn prune_for_columns_with_exchange_fallback(
             dynamic_filters_consumed,
         } => {
             // Keep one column when only the row count is needed so
-            // record batches can still carry their row count.
+            // record batches can still carry their row count: the
+            // narrowest, which is the cheapest to read and carry.
             if needed.len() >= n_out {
                 return (plan.clone(), identity_map(n_out));
             }
             let indices: Vec<usize> = if needed.is_empty() {
-                vec![0]
+                vec![narrowest_column(schema)]
             } else {
                 needed.iter().copied().collect()
             };
@@ -2393,8 +2441,36 @@ pub fn prune_for_columns_with_exchange_fallback(
         }
         L::Window { input, functions } => {
             let input_width = n_out - functions.len();
+            // A window function whose output nobody reads is not computed: it
+            // neither filters nor adds rows, so dropping it changes nothing
+            // else. With none left, the window itself goes, and so does the
+            // Sort the planner put below it for its keys (`plan_windows`):
+            // that order only served the window.
+            let kept: Vec<usize> = (0..functions.len())
+                .filter(|index| needed.contains(&(input_width + index)))
+                .collect();
+            if kept.is_empty() {
+                let input = match input.as_ref() {
+                    L::Sort {
+                        input: sorted,
+                        order_by,
+                    } if functions
+                        .first()
+                        .is_some_and(|f| same_sort_keys(order_by, &window_sort_keys(f))) =>
+                    {
+                        sorted
+                    }
+                    other => other,
+                };
+                return prune_for_columns_with_exchange_fallback(
+                    input,
+                    &needed.range(..input_width).copied().collect(),
+                    exchange_fallback,
+                );
+            }
+            let functions: Vec<_> = kept.iter().map(|&index| functions[index].clone()).collect();
             let mut child_needed = needed.range(..input_width).copied().collect();
-            for function in functions {
+            for function in &functions {
                 for expr in function
                     .args
                     .iter()
@@ -2406,7 +2482,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             }
             let (new_input, mut mapping) =
                 prune_for_columns_with_exchange_fallback(input, &child_needed, exchange_fallback);
-            let mut functions = functions.clone();
+            let mut functions = functions;
             for function in &mut functions {
                 for expr in function
                     .args
@@ -2418,8 +2494,8 @@ pub fn prune_for_columns_with_exchange_fallback(
                 }
             }
             let new_input_width = new_input.schema().len();
-            for index in 0..functions.len() {
-                mapping.insert(input_width + index, new_input_width + index);
+            for (new, &old) in kept.iter().enumerate() {
+                mapping.insert(input_width + old, new_input_width + new);
             }
             (
                 L::Window {

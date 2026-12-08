@@ -1075,6 +1075,51 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn a_count_reads_the_narrowest_column() {
+            // l_linenumber is the first of the 4-byte columns; nothing in
+            // lineitem is narrower.
+            let root = pruned_fragments("SELECT count(*) FROM lineitem").await;
+            assert_eq!(all_columns_read(&root), [vec!["l_linenumber"]]);
+        }
+
+        #[tokio::test]
+        async fn a_count_through_union_all_keeps_the_narrowest_column() {
+            let root = pruned_fragments(
+                "SELECT count(*) FROM (SELECT l_comment, l_quantity FROM lineitem \
+                 UNION ALL SELECT l_shipmode, l_tax FROM lineitem) t",
+            )
+            .await;
+            assert_eq!(
+                sorted_reads(&root),
+                [vec!["l_quantity"], vec!["l_tax"]],
+                "no branch reads its string column"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_window_function_nobody_reads_is_dropped() {
+            // The rank is never read: neither it nor its partition and order
+            // columns are needed.
+            let root = pruned_fragments(
+                "SELECT l_suppkey FROM (SELECT l_suppkey, rank() OVER \
+                 (PARTITION BY l_partkey ORDER BY l_quantity) AS r FROM lineitem) t",
+            )
+            .await;
+            assert_eq!(sorted_reads(&root), [vec!["l_suppkey"]]);
+            // Of two functions, only the one read is kept, with its columns.
+            let root = pruned_fragments(
+                "SELECT l_suppkey, r FROM (SELECT l_suppkey, \
+                 rank() OVER (PARTITION BY l_partkey ORDER BY l_quantity) AS r, \
+                 sum(l_tax) OVER (PARTITION BY l_shipmode) AS s FROM lineitem) t",
+            )
+            .await;
+            assert_eq!(
+                sorted_reads(&root),
+                [vec!["l_partkey", "l_quantity", "l_suppkey"]]
+            );
+        }
+
         /// What every scan reads, each sorted, for comparing as a set.
         fn sorted_reads(root: &PlanFragment) -> Vec<Vec<String>> {
             let mut read = all_columns_read(root);

@@ -995,3 +995,51 @@ async fn semi_and_anti_joins_on_tinyint_smallint_and_timestamp_keys() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #385: window functions whose output nobody reads are not computed, and a
+/// count reads the narrowest column; the results stay the same.
+#[tokio::test]
+async fn unread_windows_and_narrow_counts_keep_their_results() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (s VARCHAR, g INTEGER, v BIGINT)")
+        .await
+        .unwrap();
+    conn.sql("INSERT INTO t VALUES ('a', 1, 10), ('b', 1, 20), ('c', 2, 30), ('d', 2, 5)")
+        .await
+        .unwrap();
+    // The rank is read, the sum is not.
+    let read = conn
+        .sql(
+            "SELECT CAST(r AS VARCHAR) FROM (SELECT s, \
+             rank() OVER (PARTITION BY g ORDER BY v) AS r, \
+             sum(v) OVER (PARTITION BY s) AS total FROM t) x ORDER BY s",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&read), ["1", "2", "2", "1"]);
+    // Neither is read: every row is still there.
+    let none = conn
+        .sql(
+            "SELECT s FROM (SELECT s, rank() OVER (PARTITION BY g ORDER BY v) AS r \
+             FROM t) x ORDER BY s",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&none), ["a", "b", "c", "d"]);
+    let counted = conn
+        .sql(
+            "SELECT CAST(count(*) AS VARCHAR) FROM (SELECT s, v FROM t \
+             UNION ALL SELECT s, v FROM t WHERE g = 2) x",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&counted), ["6"]);
+    let windowed_count = conn
+        .sql(
+            "SELECT CAST(count(*) AS VARCHAR) FROM (SELECT s, \
+             row_number() OVER (ORDER BY v) AS n FROM t) x",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&windowed_count), ["4"]);
+}

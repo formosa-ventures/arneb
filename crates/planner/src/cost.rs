@@ -278,7 +278,7 @@ pub fn estimated_cardinality(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
             join_type,
             condition,
             ..
-        } => estimate_join(left, right, *join_type, condition, stats),
+        } => return estimate_join(left, right, *join_type, condition, stats),
 
         LogicalPlan::SemiJoin { left, .. } | LogicalPlan::AntiJoin { left, .. } => {
             // Semi/anti: at most |left|; conservatively use 50% selectivity
@@ -544,9 +544,28 @@ fn estimate_join(
     condition: &JoinCondition,
     stats: &CatalogStats,
 ) -> Cost {
-    let left_card = estimated_cardinality(left, stats);
-    let right_card = estimated_cardinality(right, stats);
+    estimate_join_with_cardinalities(
+        left,
+        right,
+        join_type,
+        condition,
+        stats,
+        (
+            estimated_cardinality(left, stats),
+            estimated_cardinality(right, stats),
+        ),
+    )
+}
 
+/// Estimate a join from its input cardinalities.
+pub(crate) fn estimate_join_with_cardinalities(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    join_type: ast::JoinType,
+    condition: &JoinCondition,
+    stats: &CatalogStats,
+    (left_card, right_card): (Cost, Cost),
+) -> Cost {
     let inner_estimate = match condition {
         // Cross join has no condition — product is exact.
         JoinCondition::None => left_card * right_card,
@@ -588,13 +607,13 @@ ndv={ndv:.0} keys=[{}]",
         }
     };
 
-    match join_type {
+    clamp(match join_type {
         ast::JoinType::Inner => inner_estimate,
         ast::JoinType::Left => left_card.max(inner_estimate),
         ast::JoinType::Right => right_card.max(inner_estimate),
         ast::JoinType::Full => left_card + right_card + inner_estimate,
         ast::JoinType::Cross => left_card * right_card,
-    }
+    })
 }
 
 fn collect_join_atoms<'a>(
@@ -1274,6 +1293,70 @@ mod tests {
     }
 
     // -- InnerJoin --
+
+    #[test]
+    fn join_estimate_reuses_supplied_cardinalities_and_clamps_results() {
+        let mut stats = CatalogStats::new();
+        stats.insert(
+            TableReference::table("a"),
+            make_stats_with_col(100, "ak", 100),
+        );
+        stats.insert(
+            TableReference::table("b"),
+            make_stats_with_col(50, "bk", 50),
+        );
+        let left = make_scan("a", vec!["ak"]);
+        let right = make_scan("b", vec!["bk"]);
+        let condition = JoinCondition::On(eq(col_expr(0, "ak"), col_expr(1, "bk")));
+        for (kind, condition, expected) in [
+            (JoinType::Inner, condition.clone(), 6.0),
+            (JoinType::Left, condition.clone(), 20.0),
+            (JoinType::Right, condition.clone(), 30.0),
+            (JoinType::Full, condition.clone(), 56.0),
+            (JoinType::Cross, JoinCondition::None, 600.0),
+        ] {
+            assert_eq!(
+                estimate_join_with_cardinalities(
+                    &left,
+                    &right,
+                    kind,
+                    &condition,
+                    &stats,
+                    (20.0, 30.0)
+                ),
+                expected,
+                "{kind:?}"
+            );
+            let cards = (
+                estimated_cardinality(&left, &stats),
+                estimated_cardinality(&right, &stats),
+            );
+            let plan = LogicalPlan::Join {
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+                join_type: kind,
+                condition: condition.clone(),
+                dynamic_filter_ids: vec![],
+            };
+            assert_eq!(
+                estimate_join_with_cardinalities(&left, &right, kind, &condition, &stats, cards),
+                estimated_cardinality(&plan, &stats)
+            );
+        }
+        for cards in [(0.0, 30.0), (1.0, 1.0), (f64::MAX, f64::MAX)] {
+            assert_eq!(
+                estimate_join_with_cardinalities(
+                    &left,
+                    &right,
+                    JoinType::Inner,
+                    &condition,
+                    &stats,
+                    cards
+                ),
+                1.0
+            );
+        }
+    }
 
     #[test]
     fn inner_join_uses_ndv_formula() {

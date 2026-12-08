@@ -27,8 +27,9 @@ use arneb_sql_parser::ast::{BinaryOp, JoinType};
 
 use crate::analyzer::{AnalysisPass, AnalyzerContext, Hint};
 use crate::cost::{
-    estimated_cardinality, selective_dim_first_enabled, selinger_cost, CatalogStats,
-    SELECTIVE_DIM_CHAIN_SMALL_ROWS, SELECTIVE_DIM_TINY_FILTER_ROWS,
+    estimate_join_with_cardinalities, estimated_cardinality, selective_dim_first_enabled,
+    selinger_cost, CatalogStats, Cost, SELECTIVE_DIM_CHAIN_SMALL_ROWS,
+    SELECTIVE_DIM_TINY_FILTER_ROWS,
 };
 use crate::plan::{JoinCondition, LogicalPlan, PlanExpr};
 
@@ -183,7 +184,7 @@ fn place_semi_join(
 ) -> LogicalPlan {
     let destination = match (&mut left_key, &right_key, &residual) {
         (PlanExpr::Column { index, name, .. }, PlanExpr::Column { .. }, None) => {
-            semi_join_destination(&mut probe, *index, name, stats).map(|(child, local)| {
+            semi_join_destination(&mut probe, &build, *index, name, stats).map(|(child, local)| {
                 *index = local;
                 child
             })
@@ -207,18 +208,123 @@ fn place_semi_join(
     probe
 }
 
-/// Follow the key through joined subtrees before comparing the final input
-/// with its sibling. A failed descent leaves every ancestor untouched.
+enum JoinSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum SemiJoinDestinationKind {
+    Leaf,
+    IntermediateJoin,
+}
+
+/// A deliberately narrow proof that each subtree can produce one
+/// non-FIXED fragment with an aligned schema. Blockers, projections,
+/// non-inner joins and other unproven shapes are not eligible.
+fn partitionable_semi_join_input(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::TableScan { .. } => true,
+        LogicalPlan::Filter { input, .. } => partitionable_semi_join_input(input),
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type: JoinType::Inner,
+            condition:
+                JoinCondition::On(PlanExpr::BinaryOp {
+                    left: lhs,
+                    op: BinaryOp::Eq,
+                    right: rhs,
+                    ..
+                }),
+            ..
+        } => {
+            let (PlanExpr::Column { index: lhs, .. }, PlanExpr::Column { index: rhs, .. }) =
+                (lhs.as_ref(), rhs.as_ref())
+            else {
+                return false;
+            };
+            let left_width = left.schema().len();
+            let width = left_width + right.schema().len();
+            let cross_input = (*lhs < left_width && *rhs >= left_width && *rhs < width)
+                || (*rhs < left_width && *lhs >= left_width && *lhs < width);
+            cross_input
+                && partitionable_semi_join_input(left)
+                && partitionable_semi_join_input(right)
+        }
+        _ => false,
+    }
+}
+
+/// Guard only the newly introduced intermediate-join fallback. When the
+/// semi join cannot be hash-partitioned, putting it mid-pipeline forces its
+/// ancestors into FIXED fragments (TPC-DS Q23b). The analyzer has no
+/// complete physical distribution context, so reject unproven shapes.
+fn intermediate_semi_join_safe(
+    probe: &LogicalPlan,
+    build: &LogicalPlan,
+    partitioned: bool,
+) -> bool {
+    partitioned && partitionable_semi_join_input(probe) && partitionable_semi_join_input(build)
+}
+
+/// Resolve the deepest qualifying destination before changing the probe.
 fn semi_join_destination<'a>(
     probe: &'a mut LogicalPlan,
+    build: &LogicalPlan,
     index: usize,
     name: &str,
     stats: &CatalogStats,
 ) -> Option<(&'a mut LogicalPlan, usize)> {
+    let SemiJoinSearch::Found { path, local, kind } =
+        semi_join_path(probe, index, name, stats, false)
+    else {
+        return None;
+    };
+    if matches!(kind, SemiJoinDestinationKind::IntermediateJoin)
+        && !intermediate_semi_join_safe(
+            probe,
+            build,
+            crate::fragment::partitioned_semi_join_config_enabled(),
+        )
+    {
+        return None;
+    }
+    let mut node = probe;
+    for side in path.into_iter().rev() {
+        let LogicalPlan::Join { left, right, .. } = node else {
+            unreachable!("semi join destination path");
+        };
+        node = match side {
+            JoinSide::Left => left,
+            JoinSide::Right => right,
+        };
+    }
+    Some((node, local))
+}
+
+enum SemiJoinSearch {
+    Found {
+        path: Vec<JoinSide>,
+        local: usize,
+        kind: SemiJoinDestinationKind,
+    },
+    /// No qualifying input; the estimated output cardinality if computed.
+    NotFound(Option<Cost>),
+}
+
+/// Find the deepest qualifying input, recording the path from input to root.
+fn semi_join_path(
+    probe: &LogicalPlan,
+    index: usize,
+    name: &str,
+    stats: &CatalogStats,
+    estimate_on_miss: bool,
+) -> SemiJoinSearch {
     let LogicalPlan::Join {
         join_type: JoinType::Inner,
         condition:
-            JoinCondition::On(PlanExpr::BinaryOp {
+            condition @ JoinCondition::On(PlanExpr::BinaryOp {
                 left: lhs,
                 op: BinaryOp::Eq,
                 right: rhs,
@@ -229,27 +335,68 @@ fn semi_join_destination<'a>(
         ..
     } = probe
     else {
-        return None;
+        return SemiJoinSearch::NotFound(None);
     };
     if !matches!(lhs.as_ref(), PlanExpr::Column { .. })
         || !matches!(rhs.as_ref(), PlanExpr::Column { .. })
     {
-        return None;
+        return SemiJoinSearch::NotFound(None);
     }
-    let width = left.schema().len();
-    let (child, sibling, local) = if index < width {
-        (left, right, index)
+    let left_schema = left.schema();
+    let width = left_schema.len();
+    let (side, child, sibling, local, child_schema) = if index < width {
+        (JoinSide::Left, left, right, index, left_schema)
     } else {
-        (right, left, index - width)
+        (JoinSide::Right, right, left, index - width, right.schema())
     };
-    if child.schema().get(local)?.name != name {
-        return None;
+    if child_schema
+        .get(local)
+        .is_none_or(|column| column.name != name)
+    {
+        return SemiJoinSearch::NotFound(None);
     }
-    if matches!(child.as_ref(), LogicalPlan::Join { .. }) {
-        return semi_join_destination(child, local, name, stats);
+    let child_card = match semi_join_path(child, local, name, stats, true) {
+        SemiJoinSearch::Found {
+            mut path,
+            local,
+            kind,
+        } => {
+            path.push(side);
+            return SemiJoinSearch::Found { path, local, kind };
+        }
+        SemiJoinSearch::NotFound(cardinality) => {
+            cardinality.unwrap_or_else(|| estimated_cardinality(child, stats))
+        }
+    };
+    let sibling_card = estimated_cardinality(sibling, stats);
+    if child_card < sibling_card {
+        return SemiJoinSearch::Found {
+            path: vec![side],
+            local,
+            kind: if matches!(child.as_ref(), LogicalPlan::Join { .. }) {
+                SemiJoinDestinationKind::IntermediateJoin
+            } else {
+                SemiJoinDestinationKind::Leaf
+            },
+        };
     }
-    (estimated_cardinality(child, stats) < estimated_cardinality(sibling, stats))
-        .then_some((child, local))
+
+    // Reuse these input estimates if the parent considers this join.
+    let cardinality = estimate_on_miss.then(|| {
+        let input_cards = match side {
+            JoinSide::Left => (child_card, sibling_card),
+            JoinSide::Right => (sibling_card, child_card),
+        };
+        estimate_join_with_cardinalities(
+            left,
+            right,
+            JoinType::Inner,
+            condition,
+            stats,
+            input_cards,
+        )
+    });
+    SemiJoinSearch::NotFound(cardinality)
 }
 
 /// Apply a child's remap table to one expression. Column indices present in
@@ -2247,6 +2394,376 @@ mod tests {
         }
         walk(plan, &mut leaves);
         leaves
+    }
+
+    #[test]
+    fn semi_join_uses_the_deepest_qualifying_input() {
+        fn join(
+            left: LogicalPlan,
+            right: LogicalPlan,
+            left_key: usize,
+            right_key: usize,
+        ) -> LogicalPlan {
+            let left_schema = left.schema();
+            let right_schema = right.schema();
+            let condition = eq(
+                col_expr(left_key, &left_schema[left_key].name),
+                col_expr(left_schema.len() + right_key, &right_schema[right_key].name),
+            );
+            LogicalPlan::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(condition),
+                dynamic_filter_ids: vec![],
+            }
+        }
+
+        fn semi_join_input(plan: &LogicalPlan) -> Option<(&LogicalPlan, usize)> {
+            match plan {
+                LogicalPlan::SemiJoin {
+                    left,
+                    left_key: PlanExpr::Column { index, .. },
+                    ..
+                } => Some((left, *index)),
+                LogicalPlan::Join { left, right, .. } => {
+                    semi_join_input(left).or_else(|| semi_join_input(right))
+                }
+                _ => None,
+            }
+        }
+
+        let mut stats = CatalogStats::new();
+        stats.insert(
+            TableReference::table("fact"),
+            stats_for("fact", 1000, &[("fk", 1000), ("fg", 2)]),
+        );
+        stats.insert(
+            TableReference::table("dim"),
+            stats_for("dim", 10, &[("dk", 10)]),
+        );
+        stats.insert(
+            TableReference::table("other"),
+            stats_for("other", 100, &[("ok", 2)]),
+        );
+
+        // The fact key moves to the ten-row inner join, while the dim key
+        // reaches the dim scan.
+        for outer_left in [true, false] {
+            for (key, inner_index, expected_index, expected_tables) in
+                [("fg", 1, 1, vec!["fact", "dim"]), ("dk", 2, 0, vec!["dim"])]
+            {
+                let inner = join(scan("fact", &["fk", "fg"]), scan("dim", &["dk"]), 0, 0);
+                let other = scan("other", &["ok"]);
+                let (probe, input_index) = if outer_left {
+                    (join(inner, other, 1, 0), inner_index)
+                } else {
+                    (join(other, inner, 0, 1), 1 + inner_index)
+                };
+                let schema = probe.schema();
+                let original_rows = estimated_cardinality(&probe, &stats);
+                let plan = place_semi_join(
+                    probe,
+                    scan("keys", &["k"]),
+                    col_expr(input_index, key),
+                    col_expr(0, "k"),
+                    None,
+                    &stats,
+                );
+                assert_eq!(plan.schema(), schema);
+                assert!(indices_consistent(&plan), "{plan}");
+                if key == "fg" && !crate::fragment::partitioned_semi_join_config_enabled() {
+                    assert!(
+                        matches!(
+                            plan,
+                            LogicalPlan::SemiJoin { left_key: PlanExpr::Column { index, .. }, .. }
+                            if index == input_index
+                        ),
+                        "intermediate fallback must be disabled: {plan}"
+                    );
+                    continue;
+                }
+                assert!(matches!(plan, LogicalPlan::Join { .. }), "{plan}");
+                let (kept, index) = semi_join_input(&plan).expect("semi join");
+                assert_eq!(index, expected_index, "{plan}");
+                assert!(
+                    estimated_cardinality(kept, &stats) < original_rows,
+                    "{plan}"
+                );
+                assert_eq!(
+                    collect_join_leaves_left_deep(kept),
+                    expected_tables,
+                    "{plan}"
+                );
+            }
+        }
+
+        // A blocking build must not create a single-task semi join inside
+        // the parallel join pipeline. A qualifying leaf keeps the old
+        // placement even when the build is not partitionable.
+        let probe = join(
+            join(scan("fact", &["fk", "fg"]), scan("dim", &["dk"]), 0, 0),
+            scan("other", &["ok"]),
+            1,
+            0,
+        );
+        let keys = scan("keys", &["k"]);
+        let key_schema = keys.schema();
+        assert!(intermediate_semi_join_safe(&probe, &keys, true));
+        assert!(!intermediate_semi_join_safe(&probe, &keys, false));
+        let filtered_keys = LogicalPlan::Filter {
+            input: Box::new(keys.clone()),
+            predicate: eq(col_expr(0, "k"), lit(1)),
+        };
+        assert!(intermediate_semi_join_safe(&probe, &filtered_keys, true));
+        for build in [
+            LogicalPlan::Aggregate {
+                input: Box::new(keys.clone()),
+                group_by: vec![col_expr(0, "k")],
+                aggr_exprs: vec![],
+                schema: key_schema.clone(),
+            },
+            LogicalPlan::Distinct {
+                input: Box::new(keys.clone()),
+            },
+            LogicalPlan::Limit {
+                input: Box::new(keys.clone()),
+                limit: Some(5),
+                offset: None,
+            },
+            LogicalPlan::Projection {
+                input: Box::new(keys.clone()),
+                exprs: vec![col_expr(0, "k")],
+                schema: key_schema.clone(),
+            },
+        ] {
+            assert!(!intermediate_semi_join_safe(&probe, &build, true));
+            let plan = place_semi_join(
+                probe.clone(),
+                build.clone(),
+                col_expr(1, "fg"),
+                col_expr(0, "k"),
+                None,
+                &stats,
+            );
+            let LogicalPlan::SemiJoin {
+                left,
+                left_key: PlanExpr::Column { index: 1, .. },
+                ..
+            } = &plan
+            else {
+                panic!("expected intermediate fallback to be rejected: {plan}");
+            };
+            assert_eq!(left.to_string(), probe.to_string());
+            assert_eq!(plan.schema(), probe.schema());
+            assert!(indices_consistent(&plan));
+            let leaf = place_semi_join(
+                probe.clone(),
+                build,
+                col_expr(2, "dk"),
+                col_expr(0, "k"),
+                None,
+                &stats,
+            );
+            let (kept, index) = semi_join_input(&leaf).expect("leaf semi join");
+            assert_eq!(collect_join_leaves_left_deep(kept), ["dim"]);
+            assert_eq!(index, 0);
+            assert_eq!(leaf.schema(), probe.schema());
+            assert!(indices_consistent(&leaf));
+        }
+
+        // A rejected path carries the same estimate as the cost model.
+        stats.insert(
+            TableReference::table("small"),
+            stats_for("small", 5, &[("sk", 2)]),
+        );
+        let probe = join(
+            join(scan("fact", &["fk", "fg"]), scan("dim", &["dk"]), 0, 0),
+            scan("small", &["sk"]),
+            1,
+            0,
+        );
+        match semi_join_path(&probe, 1, "fg", &stats, true) {
+            SemiJoinSearch::NotFound(Some(cardinality)) => {
+                assert_eq!(cardinality, estimated_cardinality(&probe, &stats));
+            }
+            _ => panic!("expected a rejected estimate"),
+        }
+        assert!(matches!(
+            semi_join_path(&probe, 1, "fg", &stats, false),
+            SemiJoinSearch::NotFound(None)
+        ));
+    }
+
+    #[test]
+    fn semi_join_path_preserves_probe_on_missing_or_nonqualifying_key() {
+        let mut stats = CatalogStats::new();
+        for (table, key) in [("a", "ak"), ("b", "bk")] {
+            stats.insert(
+                TableReference::table(table),
+                stats_for(table, 10, &[(key, 10)]),
+            );
+        }
+        let probe = LogicalPlan::Join {
+            left: Box::new(scan("a", &["ak"])),
+            right: Box::new(scan("b", &["bk"])),
+            join_type: JoinType::Inner,
+            condition: JoinCondition::On(eq(col_expr(0, "ak"), col_expr(1, "bk"))),
+            dynamic_filter_ids: vec![],
+        };
+        for (index, name) in [(0, "wrong"), (2, "bk")] {
+            let mut plan = probe.clone();
+            let before = plan.to_string();
+            assert!(matches!(
+                semi_join_path(&plan, index, name, &stats, true),
+                SemiJoinSearch::NotFound(None)
+            ));
+            assert!(
+                semi_join_destination(&mut plan, &scan("keys", &["k"]), index, name, &stats)
+                    .is_none()
+            );
+            assert_eq!(plan.to_string(), before);
+        }
+        // Equal cardinalities never qualify, on either side.
+        for (index, name) in [(0, "ak"), (1, "bk")] {
+            assert!(matches!(semi_join_path(&probe, index, name, &stats, true),
+                SemiJoinSearch::NotFound(Some(cardinality)) if cardinality == estimated_cardinality(&probe, &stats)));
+            let mut plan = probe.clone();
+            assert!(
+                semi_join_destination(&mut plan, &scan("keys", &["k"]), index, name, &stats)
+                    .is_none()
+            );
+            let placed = place_semi_join(
+                plan,
+                scan("keys", &["k"]),
+                col_expr(index, name),
+                col_expr(0, "k"),
+                None,
+                &stats,
+            );
+            assert!(
+                matches!(placed, LogicalPlan::SemiJoin { left_key: PlanExpr::Column { index: i, .. }, .. } if i == index)
+            );
+        }
+    }
+
+    #[test]
+    fn semi_join_fallback_rejects_nonpartitionable_join_subtrees() {
+        use crate::analyzer::inner_join_below_left_join::InnerJoinBelowLeftJoin;
+        let mut stats = CatalogStats::new();
+        for (table, key, rows) in [("fact", "fk", 10), ("dim", "dk", 2), ("other", "ok", 1000)] {
+            stats.insert(
+                TableReference::table(table),
+                stats_for(table, rows, &[(key, rows)]),
+            );
+        }
+        for (kind, condition) in [
+            (
+                JoinType::Left,
+                JoinCondition::On(eq(col_expr(0, "fk"), col_expr(2, "dk"))),
+            ),
+            (
+                JoinType::Inner,
+                JoinCondition::On(and(
+                    eq(col_expr(0, "fk"), col_expr(2, "dk")),
+                    eq(col_expr(1, "fg"), col_expr(3, "dg")),
+                )),
+            ),
+            (
+                JoinType::Inner,
+                JoinCondition::On(eq(
+                    PlanExpr::BinaryOp {
+                        left: Box::new(col_expr(0, "fk")),
+                        op: BinaryOp::Plus,
+                        right: Box::new(lit(1)),
+                        span: None,
+                    },
+                    col_expr(2, "dk"),
+                )),
+            ),
+            (JoinType::Cross, JoinCondition::None),
+        ] {
+            let inner = LogicalPlan::Join {
+                left: Box::new(scan("fact", &["fk", "fg"])),
+                right: Box::new(scan("dim", &["dk", "dg"])),
+                join_type: kind,
+                condition,
+                dynamic_filter_ids: vec![],
+            };
+            assert!(matches!(
+                semi_join_path(&inner, 0, "fk", &stats, true),
+                SemiJoinSearch::NotFound(None)
+            ));
+            for on_left in [true, false] {
+                let (left, right, fact_index, other_index) = if on_left {
+                    (inner.clone(), scan("other", &["ok"]), 0, 4)
+                } else {
+                    (scan("other", &["ok"]), inner.clone(), 1, 0)
+                };
+                let probe = LogicalPlan::Join {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    join_type: JoinType::Inner,
+                    condition: JoinCondition::On(eq(
+                        col_expr(fact_index, "fk"),
+                        col_expr(other_index, "ok"),
+                    )),
+                    dynamic_filter_ids: vec![],
+                };
+                let schema = probe.schema();
+                let plan = place_semi_join(
+                    probe,
+                    scan("keys", &["k"]),
+                    col_expr(fact_index, "fk"),
+                    col_expr(0, "k"),
+                    None,
+                    &stats,
+                );
+                assert_eq!(plan.schema(), schema);
+                assert!(indices_consistent(&plan), "{plan}");
+                let LogicalPlan::SemiJoin {
+                    left,
+                    left_key: PlanExpr::Column { index, name, .. },
+                    ..
+                } = &plan
+                else {
+                    panic!("expected semi join above the whole probe: {plan}");
+                };
+                assert_eq!(*index, fact_index);
+                assert_eq!(name, "fk");
+                assert!(matches!(
+                    left.as_ref(),
+                    LogicalPlan::Join {
+                        join_type: JoinType::Inner,
+                        ..
+                    }
+                ));
+                // With the SemiJoin above the pipeline, the subsequent pass
+                // may still move an inner join below the preserved LEFT JOIN.
+                let optimized = InnerJoinBelowLeftJoin::new()
+                    .analyze(plan, &mut AnalyzerContext::new())
+                    .unwrap();
+                assert_eq!(optimized.schema(), schema);
+                assert!(indices_consistent(&optimized), "{optimized}");
+                if kind == JoinType::Left {
+                    let LogicalPlan::SemiJoin { left, .. } = &optimized else {
+                        panic!("expected semi join")
+                    };
+                    let left_join = match left.as_ref() {
+                        LogicalPlan::Projection { input, .. } => input.as_ref(),
+                        other => other,
+                    };
+                    assert!(
+                        matches!(
+                            left_join,
+                            LogicalPlan::Join { join_type: JoinType::Left, left, .. }
+                            if matches!(left.as_ref(), LogicalPlan::Join { join_type: JoinType::Inner, .. })
+                        ),
+                        "expected the inner join below the LEFT JOIN: {optimized}"
+                    );
+                }
+            }
+        }
     }
 
     // -- No-op cases ---------------------------------------------------

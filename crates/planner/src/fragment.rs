@@ -600,6 +600,12 @@ fn partitioned_semi_join_enabled() -> bool {
         return *override_value;
     }
 
+    partitioned_semi_join_config_enabled()
+}
+
+/// The production partitioned-semi-join setting, shared with logical planning.
+/// Fragmenter-specific test overrides do not affect unrelated analyzer tests.
+pub(crate) fn partitioned_semi_join_config_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
 
     *ENABLED.get_or_init(|| {

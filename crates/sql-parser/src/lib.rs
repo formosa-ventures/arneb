@@ -174,6 +174,41 @@ mod tests {
     }
 
     #[test]
+    fn bare_session_keywords_are_calls_and_quoted_names_columns() {
+        let stmt = parse(
+            "SELECT current_schema, CURRENT_ROLE, current_catalog, current_user, \
+             \"current_schema\", \"current_catalog\", current_database",
+        )
+        .unwrap();
+        let Statement::Query { query, .. } = stmt else {
+            panic!("expected Query");
+        };
+        let shapes: Vec<String> = select_body(&query)
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::UnnamedExpr(Expr::Function { name, args, .. }) if args.is_empty() => {
+                    format!("{}()", name.to_lowercase())
+                }
+                SelectItem::UnnamedExpr(Expr::Column { col_ref, .. }) => col_ref.name.clone(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                "current_schema()",
+                "current_role()",
+                "current_catalog()",
+                "current_user()",
+                "current_schema",
+                "current_catalog",
+                "current_database"
+            ]
+        );
+    }
+
+    #[test]
     fn parse_select_wildcard() {
         let stmt = parse("SELECT * FROM t").unwrap();
         let Statement::Query { query, .. } = stmt else {

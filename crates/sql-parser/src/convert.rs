@@ -520,11 +520,33 @@ fn qualified_wildcard_to_table_reference(
     }
 }
 
+/// A bare (unquoted) `current_schema` or `current_role`: PostgreSQL's and
+/// Trino's niladic session functions, read as a call with no arguments, as
+/// sqlparser already reads `current_catalog`, `current_user` and
+/// `session_user`. The keyword is the function even when a column of that
+/// name is in scope; a quoted `"current_schema"` stays an identifier.
+fn niladic_session_function(ident: &sp::Ident, span: Span) -> Option<ast::Expr> {
+    let niladic = ident.quote_style.is_none()
+        && ["current_schema", "current_role"]
+            .iter()
+            .any(|n| ident.value.eq_ignore_ascii_case(n));
+    niladic.then(|| ast::Expr::Function {
+        name: ident.value.clone(),
+        args: vec![],
+        distinct: false,
+        order_by: vec![],
+        span,
+    })
+}
+
 /// Convert a `sqlparser` [`sp::Expr`] into a arneb [`ast::Expr`].
 pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
     let span = expr.span();
     match expr {
         sp::Expr::Identifier(ident) => {
+            if let Some(call) = niladic_session_function(&ident, span) {
+                return Ok(call);
+            }
             let ident_span = ident.span;
             Ok(ast::Expr::Column {
                 col_ref: ast::ColumnRef {
@@ -554,6 +576,9 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 })
             }
             1 => {
+                if let Some(call) = niladic_session_function(&idents[0], span) {
+                    return Ok(call);
+                }
                 let ident_span = idents[0].span;
                 Ok(ast::Expr::Column {
                     col_ref: ast::ColumnRef {

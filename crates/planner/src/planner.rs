@@ -2837,20 +2837,11 @@ impl<'a> QueryPlanner<'a> {
         let node_span = Some(expr.span());
         match expr {
             ast::Expr::Column { col_ref, .. } => {
-                let resolved = ctx.resolve_column(
+                let (index, col_info) = ctx.resolve_column(
                     &col_ref.name,
                     col_ref.table.as_deref(),
                     Some(col_ref.span.start),
-                );
-                // The parser reads a bare `current_schema` as a column.
-                if resolved.is_err() && col_ref.table.is_none() {
-                    if let Some(literal) =
-                        session_literal(self.catalog, &col_ref.name, false, node_span)
-                    {
-                        return Ok(literal);
-                    }
-                }
-                let (index, col_info) = resolved?;
+                )?;
                 Ok(PlanExpr::Column {
                     index,
                     name: col_info.name,
@@ -2923,7 +2914,7 @@ impl<'a> QueryPlanner<'a> {
                     return self.plan_grouping(args, ctx, node_span).await;
                 }
                 if args.is_empty() {
-                    if let Some(literal) = session_literal(self.catalog, name, true, node_span) {
+                    if let Some(literal) = session_literal(self.catalog, name, node_span) {
                         return Ok(literal);
                     }
                 }
@@ -5855,19 +5846,19 @@ fn using_pairs(
         .collect()
 }
 
-/// A session function the planner folds to a literal: `current_catalog` and
-/// `current_schema` (Trino's niladic forms) and `current_database()` (a
-/// call, `call`), from the session's defaults; `current_user`,
-/// `session_user` and `current_role` from the session's user when the
-/// catalog knows it. `None` for any other name.
+/// A call with no arguments that the planner folds to a literal:
+/// `current_catalog`, `current_database()` and `current_schema` from the
+/// session's defaults; `current_user`, `session_user` and `current_role`
+/// from the session's user when the catalog knows it. `None` for any other
+/// name. The parser reads the bare keywords (`current_schema`, not
+/// `"current_schema"`) as these calls.
 fn session_literal(
     catalog: &CatalogManager,
     name: &str,
-    call: bool,
     span: Option<arneb_sql_parser::Span>,
 ) -> Option<PlanExpr> {
     let is = |n: &str| name.eq_ignore_ascii_case(n);
-    let value = if is("current_catalog") || (call && is("current_database")) {
+    let value = if is("current_catalog") || is("current_database") {
         catalog.default_catalog()
     } else if is("current_schema") {
         catalog.default_schema()
@@ -5886,16 +5877,20 @@ fn session_literal(
 /// (`current_catalog`, `current_database()`, ...) that the planner folds to
 /// a literal: the function's name, not the literal's text.
 fn session_function_name(expr: &ast::Expr) -> Option<String> {
-    let (name, call) = match expr {
-        ast::Expr::Column { col_ref, .. } if col_ref.table.is_none() => (&col_ref.name, false),
-        ast::Expr::Function { name, args, .. } if args.is_empty() => (name, true),
-        _ => return None,
+    let ast::Expr::Function { name, args, .. } = expr else {
+        return None;
     };
     let lower = name.to_ascii_lowercase();
-    let folds = matches!(
-        lower.as_str(),
-        "current_catalog" | "current_schema" | "current_user" | "session_user" | "current_role"
-    ) || (call && lower == "current_database");
+    let folds = args.is_empty()
+        && matches!(
+            lower.as_str(),
+            "current_catalog"
+                | "current_database"
+                | "current_schema"
+                | "current_user"
+                | "session_user"
+                | "current_role"
+        );
     folds.then_some(lower)
 }
 
@@ -7449,6 +7444,22 @@ mod tests {
         let (exprs, _) = projection(&plan_sql("SELECT current_user").await.unwrap());
         assert!(!exprs[0].starts_with('\''), "{exprs:?}");
         assert!(plan_sql("SELECT current_database").await.is_err());
+        // A quoted name is an identifier, never the session function.
+        assert!(plan_sql("SELECT \"current_schema\"").await.is_err());
+        assert!(plan_sql("SELECT \"current_catalog\"").await.is_err());
+        let (exprs, names) = projection(
+            &plan_with(&catalog, "SELECT current_role, CURRENT_SCHEMA")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            exprs,
+            [
+                "'alice'".to_string(),
+                format!("'{}'", catalog.default_schema())
+            ]
+        );
+        assert_eq!(names, ["current_role", "current_schema"]);
     }
 
     #[tokio::test]

@@ -320,6 +320,31 @@ result. A query that sorts tens of thousands of rows and returns them all
 whole stage also runs on one worker, on top of that worker's share of the
 other stages.
 
+### Seeing the stages
+
+`EXPLAIN` on a coordinator with workers prints the stages a query would run
+as, without running any of them: each stage's id, its type, how its output is
+partitioned, and its plan, where `Exchange: stage=N` reads from stage `N`.
+
+```
+Distributed plan: 4 stage(s) on 2 worker(s)
+
+Stage 3 [FIXED, output Single]
+  Sort: k ASC NULLS LAST
+    Exchange: stage=1 [k, count(*)]
+
+Stage 1 [HASH_PARTITIONED, output Hash(columns=[], partitions=2)]
+  FinalAggregate: group_by=[k], aggr=[SUM(count(*))]
+    Exchange: stage=0 [k, count(*)]
+
+Stage 0 [SOURCE, output Hash(columns=[0], partitions=2)]
+  PartialAggregate: group_by=[k], aggr=[count(*)]
+    TableScan: t [k, v]
+```
+
+`EXPLAIN ANALYZE` runs the query on the workers and reports the rows it
+returned.
+
 ## Multi-Node Example
 
 Start a coordinator and two workers on a single machine:

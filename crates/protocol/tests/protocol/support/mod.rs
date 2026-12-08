@@ -1,5 +1,6 @@
-//! Test certificates shared by the TLS integration tests: a throwaway CA and
-//! a `localhost` / `127.0.0.1` leaf it signed, written to a temp directory.
+//! Helpers shared by the integration tests: test certificates for the TLS
+//! tests (a throwaway CA and a `localhost` / `127.0.0.1` leaf it signed,
+//! written to a temp directory) and the lock over the fallback counter.
 
 #![allow(dead_code)]
 
@@ -9,6 +10,12 @@ use std::sync::Arc;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
+
+/// The pg_catalog fallback counter is process-global and every test runs in
+/// this one binary, in parallel. A test that reads the counter, or makes it
+/// move on purpose, holds this lock for its whole body, so a test that
+/// expects no fallback never counts another test's.
+pub static FALLBACK_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct TestPki {
     pub dir: PathBuf,

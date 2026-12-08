@@ -3063,10 +3063,14 @@ fn spread_single_scan_probe(
     )
 }
 
+/// A leaf for the hash-shuffle choice: a table scan (a joined remote scan,
+/// `RemoteJoinScanExec`, is one too: under a lifted filter it already
+/// counted as `FilterExec`), or a filter or projection.
 fn is_scan_like(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.display_name() == "ScanExec"
-        || plan.display_name() == "FilterExec"
-        || plan.display_name() == "ProjectionExec"
+    matches!(
+        plan.display_name(),
+        "ScanExec" | "RemoteJoinScanExec" | "FilterExec" | "ProjectionExec"
+    )
 }
 
 #[cfg(test)]
@@ -3970,6 +3974,68 @@ mod tests {
         ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
             self.seen.lock().unwrap().push(ctx.limit);
             self.inner.scan(ctx, partition).await
+        }
+    }
+
+    /// A two-partition source that names its scan like a connector does.
+    #[derive(Debug)]
+    struct NamedScanSource(&'static str);
+
+    #[async_trait::async_trait]
+    impl DataSource for NamedScanSource {
+        fn scan_name(&self) -> &'static str {
+            self.0
+        }
+
+        fn schema(&self) -> Vec<ColumnInfo> {
+            vec![ColumnInfo {
+                name: "k".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }]
+        }
+
+        fn partition_count(&self) -> usize {
+            2
+        }
+
+        async fn scan(
+            &self,
+            _ctx: &ScanContext,
+            _partition: usize,
+        ) -> Result<SendableRecordBatchStream, ExecutionError> {
+            unreachable!("only planned")
+        }
+    }
+
+    #[test]
+    fn a_remote_join_scan_takes_the_leaf_hash_shuffle() {
+        let scan = |name: &'static str| -> Arc<dyn ExecutionPlan> {
+            Arc::new(ScanExec {
+                source: Arc::new(NamedScanSource(name)),
+                _table_name: "t".to_string(),
+                scan_context: ScanContext::default(),
+                dynamic_filters: Default::default(),
+                dynamic_filters_consumed: Vec::new(),
+                dynamic_filter_collector: None,
+                dynamic_filtering_enabled: false,
+                dynamic_filtering_wait_timeout: Duration::from_secs(10),
+                scan_task_index: 0,
+                scan_task_count: 1,
+            })
+        };
+        let budget = Arc::new(InflightBudget::new(0));
+        for name in ["ScanExec", "RemoteJoinScanExec"] {
+            let (left, right) = build_join_inputs(
+                scan(name),
+                scan("ScanExec"),
+                &[0],
+                &[0],
+                ast::JoinType::Inner,
+                &budget,
+            );
+            assert_eq!(left.display_name(), "RepartitionExec", "{name}");
+            assert_eq!(right.display_name(), "RepartitionExec", "{name}");
         }
     }
 
@@ -5319,36 +5385,27 @@ mod tests {
             (output_schema.clone(), expected.clone())
         );
 
-        // TIMESTAMP keys are not a hash key type: the join stays a nested
-        // loop that evaluates `=` itself, and still returns the rows.
+        // TIMESTAMP keys hash too (they used to fall back to a nested loop),
+        // alone and next to a BIGINT key.
         let timestamp = DataType::Timestamp {
             unit: arneb_common::types::TimeUnit::Microsecond,
             timezone: None,
         };
-        let unsupported = join(cast_keys_equal(timestamp.clone()));
-        let exec = ctx.create_physical_plan(&unsupported).unwrap();
-        assert!(exec.as_any().downcast_ref::<NestedLoopJoinExec>().is_some());
-        assert_eq!(
-            collect_i32_rows(&ctx, &unsupported).await,
-            (output_schema.clone(), expected.clone())
-        );
-
-        // Both together: the BIGINT key hashes, the TIMESTAMP equality is
-        // checked as a residual on the widened join schema.
-        let mixed = join(PlanExpr::BinaryOp {
+        let both = join(PlanExpr::BinaryOp {
             left: Box::new(cast_keys_equal(DataType::Int64)),
             op: ast::BinaryOp::And,
-            right: Box::new(cast_keys_equal(timestamp)),
+            right: Box::new(cast_keys_equal(timestamp.clone())),
             span: None,
         });
-        let exec = ctx.create_physical_plan(&mixed).unwrap();
-        let hash_join = expression_hash_join(&exec).expect("BIGINT key should hash-join");
-        assert_eq!(hash_join.left_keys.len(), 1);
-        assert!(hash_join.residual.is_some());
-        assert_eq!(
-            collect_i32_rows(&ctx, &mixed).await,
-            (output_schema, expected)
-        );
+        for plan in [join(cast_keys_equal(timestamp)), both] {
+            let exec = ctx.create_physical_plan(&plan).unwrap();
+            let hash_join = expression_hash_join(&exec).expect("TIMESTAMP keys should hash-join");
+            assert!(hash_join.residual.is_none());
+            assert_eq!(
+                collect_i32_rows(&ctx, &plan).await,
+                (output_schema.clone(), expected.clone())
+            );
+        }
     }
 
     // ---------------------------------------------------------------

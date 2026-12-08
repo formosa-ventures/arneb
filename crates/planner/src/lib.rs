@@ -17,6 +17,7 @@ mod plan;
 mod planner;
 pub mod properties;
 pub mod pushdown;
+pub mod remote_join;
 pub mod selectivity;
 pub mod topn;
 

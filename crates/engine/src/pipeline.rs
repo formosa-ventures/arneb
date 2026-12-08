@@ -55,6 +55,17 @@ pub trait DistributedExecutor: Send + Sync {
 
     /// Check if workers are available for distributed execution.
     fn has_workers(&self) -> bool;
+
+    /// The text plain `EXPLAIN` shows for `plan` on this cluster: the plan
+    /// as it would be split into stages, without running any of them.
+    /// `None` (the default) prints the local plan instead.
+    fn explain(
+        &self,
+        _plan: LogicalPlan,
+        _exec_ctx: &ExecutionContext,
+    ) -> Result<Option<String>, ArnebError> {
+        Ok(None)
+    }
 }
 
 fn distribute_scalar_subquery_enabled() -> bool {
@@ -488,16 +499,47 @@ pub(crate) async fn execute_logical_plan(
     )
     .await?;
 
+    // Plain EXPLAIN only renders the plan: it runs nothing. It must not
+    // resolve the scalar subqueries (that runs them) nor go to the workers
+    // as a query (the coordinator would run every stage below its root,
+    // with those subqueries unresolved: #446). On a cluster the coordinator
+    // renders the stages instead (`DistributedExecutor::explain`).
+    let runs_nothing = matches!(logical_plan, LogicalPlan::Explain { analyze: false, .. });
+
     // The plan before its scalar subqueries are resolved: on the distributed
     // path, a local physical plan of it gives the result's schema.
     let schema_plan = logical_plan.clone();
 
     // Step 3.5: Resolve scalar subqueries in expressions (pre-evaluate them)
-    let logical_plan =
-        resolve_plan_subqueries(&exec_ctx, distributed_executor, logical_plan).await?;
+    let logical_plan = if runs_nothing {
+        logical_plan
+    } else {
+        resolve_plan_subqueries(&exec_ctx, distributed_executor, logical_plan).await?
+    };
+
+    // Plain EXPLAIN on a cluster shows the stages the query would run as,
+    // rendered by the coordinator without dispatching any task.
+    if let (true, Some(executor), LogicalPlan::Explain { input, .. }) =
+        (runs_nothing, distributed_executor, &logical_plan)
+    {
+        if executor.has_workers() {
+            if let Some(text) = executor.explain((**input).clone(), &exec_ctx)? {
+                let local_plan = exec_ctx.create_physical_plan(&schema_plan)?;
+                let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+                    arrow::datatypes::Field::new("plan", arrow::datatypes::DataType::Utf8, false),
+                ]));
+                let batch = arrow::record_batch::RecordBatch::try_new(
+                    schema,
+                    vec![Arc::new(arrow::array::StringArray::from(vec![text]))],
+                )
+                .map_err(|e| ArnebError::Execution(e.into()))?;
+                return Ok((local_plan, vec![batch]));
+            }
+        }
+    }
 
     // Step 3.6: Check for distributed execution
-    if let Some(executor) = distributed_executor {
+    if let Some(executor) = distributed_executor.filter(|_| !runs_nothing) {
         if executor.has_workers() {
             tracing::info!("routing query to distributed executor");
             let batches = match row_cap {
@@ -646,6 +688,24 @@ async fn resolve_plan_subqueries(
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan, ArnebError> {
+    // EXPLAIN ANALYZE runs its input, so that input's scalar subqueries
+    // are resolved as the query's own would be. Plain EXPLAIN never gets
+    // here (`execute_logical_plan` renders it without running). An EXPLAIN
+    // is only ever the plan's root, so it is unwrapped here rather than in
+    // `walk_plan_subqueries`: an arm there grows the stack frame of every
+    // level of that recursion, enough to overflow a 2 MiB test thread in
+    // debug builds.
+    if let LogicalPlan::Explain {
+        input,
+        analyze: true,
+    } = plan
+    {
+        let input = Box::pin(resolve_plan_subqueries(ctx, distributed_executor, *input)).await?;
+        return Ok(LogicalPlan::Explain {
+            input: Box::new(input),
+            analyze: true,
+        });
+    }
     SCALAR_RESULTS
         .scope(
             Default::default(),

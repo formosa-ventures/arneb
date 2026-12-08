@@ -65,7 +65,9 @@ and Azure through one storage layer.
 PostgreSQL now takes more of each query: single-table aggregates (`COUNT`,
 `SUM`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`, `AVG` over integers, and a
 `GROUP BY` with no aggregates), behind a per-catalog switch, and
-`ORDER BY ... LIMIT` (TopN). Left: a MySQL connector and join pushdown.
+`ORDER BY ... LIMIT` (TopN), and joins between tables of one catalog
+(`INNER`, and `LEFT` on key equalities only), behind the per-catalog switch
+`join_pushdown_enabled`. Left: a MySQL connector.
 
 ## Path to production — v0.1.6 to v0.2.x
 

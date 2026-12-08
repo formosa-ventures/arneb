@@ -19,8 +19,7 @@ use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySche
 use arneb_connectors::ConnectorRegistry;
 use arneb_protocol::{AuthMethod, ProtocolConfig, ProtocolServer, ScramVerifier, UserCredentials};
 
-mod token_source;
-use token_source::TokenSource;
+use crate::token_source::TokenSource;
 
 fn users_table_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     let schema = Arc::new(Schema::new(vec![

@@ -251,6 +251,13 @@ async fn prepared_statements_bind_typed_values() {
         })
         .collect();
     assert_eq!(row, ["true", "true"]);
+
+    let decimal = conn.prepare("SELECT $1 * 2");
+    let result = decimal
+        .query(&[Value::Decimal("-1.25".into())])
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["-2.50"]);
 }
 
 #[tokio::test]
@@ -259,6 +266,22 @@ async fn errors_carry_the_engine_message() {
     let err = conn.sql("SELECT * FROM missing").await.unwrap_err();
     assert!(matches!(err, Error::Query(_)), "{err:?}");
     assert!(err.to_string().contains("missing"), "{err}");
+    let Error::Query(query) = &err else {
+        unreachable!()
+    };
+    assert_eq!(query.sqlstate(), "42P01");
+    let Error::Query(query) = conn.sql("SELECT 1 / 0").await.unwrap_err() else {
+        panic!("a query error")
+    };
+    assert_eq!(query.sqlstate(), "22012");
+    let Error::Query(query) = conn
+        .sql("SELECT 1 INTERSECT ALL SELECT 1")
+        .await
+        .unwrap_err()
+    else {
+        panic!("a query error")
+    };
+    assert_eq!(query.sqlstate(), "0A000");
 
     let err = conn.register_batches("t", vec![]).await.unwrap_err();
     assert!(err.to_string().contains("no batches"), "{err}");
@@ -806,4 +829,169 @@ async fn timestamps_cast_to_varchar_as_trino_writes_them() {
             "2020-01-01 00:00:02.250",
         ]
     );
+}
+
+/// Equi-joins on TINYINT, SMALLINT and TIMESTAMP columns run as hash joins
+/// instead of failing with "unsupported key type", NULL keys match
+/// nothing, and integer keys of different widths match by value.
+#[tokio::test]
+async fn joins_on_tinyint_smallint_and_timestamp_keys() {
+    let conn = Connection::open_in_memory().unwrap();
+    for (ty, left, right, expected) in [
+        (
+            "TINYINT",
+            "(1),(2),(NULL),(-3)",
+            "(2),(3),(NULL),(-3)",
+            vec!["-3", "2"],
+        ),
+        ("SMALLINT", "(1),(300),(NULL)", "(300),(NULL)", vec!["300"]),
+        (
+            "TIMESTAMP",
+            "('2020-01-01 00:00:01'),('2020-01-01 00:00:02'),(NULL)",
+            "('2020-01-01 00:00:02'),(NULL)",
+            vec!["2"],
+        ),
+    ] {
+        let sql = format!(
+            "WITH a AS (SELECT CAST(x AS {ty}) AS k FROM (VALUES {left}) t(x)), \
+                  b AS (SELECT CAST(x AS {ty}) AS k FROM (VALUES {right}) t(x)) \
+             SELECT CAST({value} AS VARCHAR) FROM a JOIN b ON a.k = b.k ORDER BY a.k",
+            value = if ty == "TIMESTAMP" {
+                "second(a.k)"
+            } else {
+                "a.k"
+            }
+        );
+        let result = conn.sql(&sql).await.unwrap_or_else(|e| panic!("{ty}: {e}"));
+        assert_eq!(first_column(&result), expected, "{ty}");
+    }
+    let mixed = conn
+        .sql(
+            "WITH a AS (SELECT CAST(x AS SMALLINT) AS k FROM (VALUES (1),(300)) t(x)), \
+                  b AS (SELECT CAST(x AS BIGINT) AS k FROM (VALUES (300),(5)) t(x)) \
+             SELECT CAST(b.k AS VARCHAR) FROM a JOIN b ON a.k = b.k",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&mixed), ["300"]);
+    let left = conn
+        .sql(
+            "WITH a AS (SELECT CAST(x AS TINYINT) AS k FROM (VALUES (1),(2)) t(x)), \
+                  b AS (SELECT CAST(x AS TINYINT) AS k FROM (VALUES (2)) t(x)) \
+             SELECT CAST(b.k AS VARCHAR) FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.k",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&left), ["", "2"]);
+}
+
+/// IN, NOT IN, EXISTS and NOT EXISTS on TINYINT, SMALLINT and TIMESTAMP
+/// keys (any unit, with or without a time zone) run as semi and anti joins
+/// instead of failing with "unsupported semi-join key type", integer keys
+/// of different widths match by value, and SQL's NULL rules hold: a NULL
+/// key matches nothing, and NOT IN over a subquery holding a NULL returns
+/// no rows. BIGINT, which always worked, is the control.
+#[tokio::test]
+async fn semi_and_anti_joins_on_tinyint_smallint_and_timestamp_keys() {
+    use arrow::array::{
+        ArrayRef, Int16Array, Int32Array, Int8Array, TimestampMicrosecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+    };
+    // Each key column holds {k1, k2, k3, NULL}: `a` takes rows 0, 1 and 3
+    // (k1, k2, NULL), `b` rows 1 and 2 (k2, k3), and `b_null` rows 1, 2
+    // and 3. `label` names the row's key and `g` is 1 everywhere.
+    fn keys(kind: &str) -> ArrayRef {
+        let v = [Some(1), Some(-2), Some(300), None];
+        match kind {
+            "BIGINT" => Arc::new(Int64Array::from(v.map(|k| k.map(i64::from)).to_vec())),
+            "TINYINT" => Arc::new(Int8Array::from(
+                v.map(|k| k.map(|k| (k % 100) as i8)).to_vec(),
+            )),
+            "SMALLINT" => Arc::new(Int16Array::from(v.map(|k| k.map(|k| k as i16)).to_vec())),
+            "TIMESTAMP(6)" => Arc::new(TimestampMicrosecondArray::from(
+                v.map(|k| k.map(i64::from)).to_vec(),
+            )),
+            "TIMESTAMP(9)" => Arc::new(TimestampNanosecondArray::from(
+                v.map(|k| k.map(i64::from)).to_vec(),
+            )),
+            "TIMESTAMP(6) WITH TIME ZONE" => Arc::new(
+                TimestampMicrosecondArray::from(v.map(|k| k.map(i64::from)).to_vec())
+                    .with_timezone("Asia/Taipei"),
+            ),
+            "TIMESTAMP(0) WITH TIME ZONE" => Arc::new(
+                TimestampSecondArray::from(v.map(|k| k.map(i64::from)).to_vec())
+                    .with_timezone("+08:00"),
+            ),
+            other => unreachable!("{other}"),
+        }
+    }
+    let conn = Connection::open_in_memory().unwrap();
+    let table = |keys: ArrayRef, rows: &[u32]| {
+        let rows = arrow::array::UInt32Array::from(rows.to_vec());
+        let k = arrow::compute::take(&keys, &rows, None).unwrap();
+        let label: ArrayRef = Arc::new(StringArray::from(
+            rows.values()
+                .iter()
+                .map(|r| ["k1", "k2", "k3", "null"][*r as usize])
+                .collect::<Vec<_>>(),
+        ));
+        let g: ArrayRef = Arc::new(Int64Array::from(vec![1; rows.len()]));
+        RecordBatch::try_from_iter([("k", k), ("label", label), ("g", g)]).unwrap()
+    };
+    let mut failures = Vec::new();
+    for (left, right) in [
+        ("BIGINT", "BIGINT"),
+        ("TINYINT", "TINYINT"),
+        ("SMALLINT", "SMALLINT"),
+        ("TINYINT", "BIGINT"),
+        ("SMALLINT", "INTEGER"),
+        ("TIMESTAMP(6)", "TIMESTAMP(6)"),
+        ("TIMESTAMP(9)", "TIMESTAMP(9)"),
+        ("TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP(6) WITH TIME ZONE"),
+        ("TIMESTAMP(0) WITH TIME ZONE", "TIMESTAMP(0) WITH TIME ZONE"),
+    ] {
+        let right_keys = if right == "INTEGER" {
+            Arc::new(Int32Array::from(vec![Some(1), Some(-2), Some(300), None])) as ArrayRef
+        } else {
+            keys(right)
+        };
+        for (name, batch) in [
+            ("a", table(keys(left), &[0, 1, 3])),
+            ("b", table(right_keys.clone(), &[1, 2])),
+            ("b_null", table(right_keys, &[1, 2, 3])),
+        ] {
+            conn.register_batches(name, vec![batch]).await.unwrap();
+        }
+        for (predicate, expected) in [
+            ("k IN (SELECT k FROM b_null)", vec!["k2"]),
+            ("k NOT IN (SELECT k FROM b)", vec!["k1"]),
+            ("k NOT IN (SELECT k FROM b_null)", vec![]),
+            (
+                "EXISTS (SELECT 1 FROM b_null WHERE b_null.k = a.k)",
+                vec!["k2"],
+            ),
+            (
+                "NOT EXISTS (SELECT 1 FROM b_null WHERE b_null.k = a.k)",
+                vec!["k1", "null"],
+            ),
+            // The key type as a `<>` residual beside an equi-key.
+            (
+                "EXISTS (SELECT 1 FROM b_null WHERE b_null.g = a.g AND b_null.k <> a.k)",
+                vec!["k1", "k2"],
+            ),
+            (
+                "NOT EXISTS (SELECT 1 FROM b_null WHERE b_null.g = a.g AND b_null.k <> a.k)",
+                vec!["null"],
+            ),
+        ] {
+            let sql = format!("SELECT label FROM a WHERE {predicate} ORDER BY label");
+            let case = format!("{left} vs {right}: {predicate}");
+            match conn.sql(&sql).await {
+                Ok(result) if first_column(&result) == expected => {}
+                Ok(result) => failures.push(format!("{case}: got {:?}", first_column(&result))),
+                Err(e) => failures.push(format!("{case}: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

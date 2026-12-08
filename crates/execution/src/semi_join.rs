@@ -25,12 +25,12 @@ use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
 use arrow::array::{
     cast::AsArray, Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array,
-    Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray, UInt32Array,
 };
 use arrow::compute;
 use arrow::datatypes::{
     DataType as ArrowDataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type,
-    Int32Type, Int64Type, Schema,
+    Int16Type, Int32Type, Int64Type, Int8Type, Schema,
 };
 use async_trait::async_trait;
 
@@ -538,6 +538,8 @@ impl fmt::Display for SemiJoinExec {
 /// one slice access. Mirrors `TypedCol` in `hash_join.rs` but only
 /// covers the single-column key shape that SemiJoin uses.
 enum TypedKey<'a> {
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
     Int32(&'a Int32Array),
     Int64(&'a Int64Array),
     Utf8(&'a StringArray),
@@ -546,11 +548,20 @@ enum TypedKey<'a> {
     Float64(&'a Float64Array),
     Date32(&'a arrow::array::Date32Array),
     Decimal128(&'a Decimal128Array),
+    /// A timestamp of any unit and time zone, as its raw `i64` values; the
+    /// planner gives both sides of a key the same type.
+    Timestamp(&'a dyn Array, &'a [i64]),
 }
 
 impl<'a> TypedKey<'a> {
     fn from_array(arr: &'a ArrayRef) -> Result<Self, ExecutionError> {
         Ok(match arr.data_type() {
+            ArrowDataType::Int8 => TypedKey::Int8(arr.as_primitive::<Int8Type>()),
+            ArrowDataType::Int16 => TypedKey::Int16(arr.as_primitive::<Int16Type>()),
+            ArrowDataType::Timestamp(_, _) => TypedKey::Timestamp(
+                arr.as_ref(),
+                crate::hash_join::timestamp_values(arr).expect("a timestamp"),
+            ),
             ArrowDataType::Int32 => TypedKey::Int32(arr.as_primitive::<Int32Type>()),
             ArrowDataType::Int64 => TypedKey::Int64(arr.as_primitive::<Int64Type>()),
             ArrowDataType::Utf8 => TypedKey::Utf8(arr.as_string::<i32>()),
@@ -576,6 +587,9 @@ impl<'a> TypedKey<'a> {
     #[inline]
     fn is_null(&self, row: usize) -> bool {
         match self {
+            TypedKey::Int8(a) => a.is_null(row),
+            TypedKey::Int16(a) => a.is_null(row),
+            TypedKey::Timestamp(a, _) => a.is_null(row),
             TypedKey::Int32(a) => a.is_null(row),
             TypedKey::Int64(a) => a.is_null(row),
             TypedKey::Utf8(a) => a.is_null(row),
@@ -592,6 +606,10 @@ impl<'a> TypedKey<'a> {
         use std::hash::{Hash, Hasher};
         let mut hasher = FastHasher::default();
         match self {
+            // Every integer width hashes as i64, so mixed widths agree.
+            TypedKey::Int8(a) => i64::from(a.value(row)).hash(&mut hasher),
+            TypedKey::Int16(a) => i64::from(a.value(row)).hash(&mut hasher),
+            TypedKey::Timestamp(_, v) => v[row].hash(&mut hasher),
             TypedKey::Int32(a) => i64::from(a.value(row)).hash(&mut hasher),
             TypedKey::Int64(a) => a.value(row).hash(&mut hasher),
             TypedKey::Utf8(a) => a.value(row).hash(&mut hasher),
@@ -747,6 +765,8 @@ impl<T: Default + PartialEq> CompactNe<T> {
 
 enum CompactNeMap {
     Boolean(FastHashMap<u64, CompactNe<bool>>),
+    Int8(FastHashMap<u64, CompactNe<i8>>),
+    Int16(FastHashMap<u64, CompactNe<i16>>),
     Int32(FastHashMap<u64, CompactNe<i32>>),
     Int64(FastHashMap<u64, CompactNe<i64>>),
     Float32(FastHashMap<u64, CompactNe<f32>>),
@@ -754,6 +774,8 @@ enum CompactNeMap {
     Date32(FastHashMap<u64, CompactNe<i32>>),
     Decimal128(FastHashMap<u64, CompactNe<i128>>),
     Utf8(FastHashMap<u64, CompactNe<String>>),
+    /// A timestamp of any unit and time zone; both sides have one type.
+    Timestamp(FastHashMap<u64, CompactNe<i64>>),
 }
 
 macro_rules! compact_insert_primitive {
@@ -765,10 +787,19 @@ macro_rules! compact_insert_primitive {
     }};
 }
 
+/// The raw `i64` value at `row` of a timestamp array of any unit.
+#[inline]
+fn timestamp_value(values: &ArrayRef, row: usize) -> i64 {
+    crate::hash_join::timestamp_values(values).expect("a timestamp")[row]
+}
+
 impl CompactNeMap {
     fn new(data_type: &ArrowDataType) -> Option<Self> {
         Some(match data_type {
             ArrowDataType::Boolean => Self::Boolean(FastHashMap::default()),
+            ArrowDataType::Int8 => Self::Int8(FastHashMap::default()),
+            ArrowDataType::Int16 => Self::Int16(FastHashMap::default()),
+            ArrowDataType::Timestamp(_, _) => Self::Timestamp(FastHashMap::default()),
             ArrowDataType::Int32 => Self::Int32(FastHashMap::default()),
             ArrowDataType::Int64 => Self::Int64(FastHashMap::default()),
             ArrowDataType::Float32 => Self::Float32(FastHashMap::default()),
@@ -787,6 +818,18 @@ impl CompactNeMap {
                 values.as_any().downcast_ref::<BooleanArray>().unwrap(),
                 (hash, row)
             ),
+            Self::Int8(map) => {
+                compact_insert_primitive!(map, values.as_primitive::<Int8Type>(), (hash, row))
+            }
+            Self::Int16(map) => {
+                compact_insert_primitive!(map, values.as_primitive::<Int16Type>(), (hash, row))
+            }
+            Self::Timestamp(map) => {
+                let entry = map.entry(hash).or_default();
+                if !values.is_null(row) {
+                    entry.insert(timestamp_value(values, row));
+                }
+            }
             Self::Int32(map) => {
                 compact_insert_primitive!(map, values.as_primitive::<Int32Type>(), (hash, row))
             }
@@ -828,6 +871,14 @@ impl CompactNeMap {
             Self::Boolean(map) => {
                 primitive_matches!(map, values.as_any().downcast_ref::<BooleanArray>().unwrap())
             }
+            Self::Int8(map) => primitive_matches!(map, values.as_primitive::<Int8Type>()),
+            Self::Int16(map) => primitive_matches!(map, values.as_primitive::<Int16Type>()),
+            Self::Timestamp(map) => {
+                !values.is_null(row)
+                    && map
+                        .get(&hash)
+                        .is_some_and(|entry| entry.matches(&timestamp_value(values, row)))
+            }
             Self::Int32(map) => primitive_matches!(map, values.as_primitive::<Int32Type>()),
             Self::Int64(map) => primitive_matches!(map, values.as_primitive::<Int64Type>()),
             Self::Float32(map) => primitive_matches!(map, values.as_primitive::<Float32Type>()),
@@ -856,7 +907,9 @@ impl CompactNeMap {
         match self {
             Self::Boolean(map) => fixed_bytes!(map, bool),
             Self::Int32(map) | Self::Date32(map) => fixed_bytes!(map, i32),
-            Self::Int64(map) => fixed_bytes!(map, i64),
+            Self::Int8(map) => fixed_bytes!(map, i8),
+            Self::Int16(map) => fixed_bytes!(map, i16),
+            Self::Int64(map) | Self::Timestamp(map) => fixed_bytes!(map, i64),
             Self::Float32(map) => fixed_bytes!(map, f32),
             Self::Float64(map) => fixed_bytes!(map, f64),
             Self::Decimal128(map) => fixed_bytes!(map, i128),
@@ -3936,6 +3989,34 @@ mod tests {
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 
     static ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Every hash-join key type is a semi-join key type too, integer keys
+    /// of every width hash alike, and a NULL key is seen as NULL.
+    #[test]
+    fn typed_key_takes_every_hash_join_key_type() {
+        use arrow::array::{
+            Int16Array, Int8Array, TimestampMillisecondArray, TimestampSecondArray,
+        };
+        let hash = |array: ArrayRef| TypedKey::from_array(&array).unwrap().hash_row(0);
+        let wide = hash(Arc::new(Int64Array::from(vec![100])));
+        assert_eq!(hash(Arc::new(Int8Array::from(vec![100]))), wide);
+        assert_eq!(hash(Arc::new(Int16Array::from(vec![100]))), wide);
+        assert_eq!(hash(Arc::new(Int32Array::from(vec![100]))), wide);
+
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Int8Array::from(vec![None, Some(1)])),
+            Arc::new(Int16Array::from(vec![None, Some(1)])),
+            Arc::new(TimestampSecondArray::from(vec![None, Some(1)])),
+            Arc::new(
+                TimestampMillisecondArray::from(vec![None, Some(1)]).with_timezone("Asia/Taipei"),
+            ),
+        ];
+        for array in arrays {
+            assert!(crate::hash_join::is_hash_join_key_type(array.data_type()));
+            let key = TypedKey::from_array(&array).unwrap();
+            assert!(key.is_null(0) && !key.is_null(1), "{}", array.data_type());
+        }
+    }
 
     fn scan_of_batches(name: &str, batches: Vec<RecordBatch>) -> Arc<dyn ExecutionPlan> {
         scan_of_batches_with_nullable(name, batches, false)

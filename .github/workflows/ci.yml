@@ -157,3 +157,70 @@ jobs:
         run: python scripts/k8s-smoke/gen_tpch.py "$RUNNER_TEMP/tpch" 1
       - name: Smoke test
         run: ROUNDS=5 scripts/client-smoke/run.sh "$RUNNER_TEMP/tpch"
+
+  python-wheel:
+    # The Python package (python/, its own cargo workspace): lint the
+    # extension and build one abi3 wheel, which every Python >= 3.11 installs.
+    # (scripts/check-embedded-deps.sh, in the embedded job, checks that it
+    # links no server crates.)
+    name: Python wheel (abi3)
+    # Pinned, so a new ubuntu-latest image cannot drop a Python version
+    # from the matrix under us; move it on purpose.
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python -> target
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: cargo fmt --manifest-path python/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path python/Cargo.toml --all-targets -- -D warnings
+      - run: pip install "maturin>=1.9.4,<2"
+      - run: maturin build --release --manifest-path python/Cargo.toml --out dist
+      - name: Wheel size
+        run: |
+          ls -l dist
+          echo "Python wheel: $(du -h dist/*.whl | cut -f1) ($(basename dist/*.whl))" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-wheel
+          path: dist/*.whl
+          retention-days: 1
+
+  python-test:
+    # The same wheel on every supported Python (docs/guide/python.md): embedded
+    # tests, and remote tests against the release server binary with token
+    # auth (python/tests/test_remote.py starts it).
+    name: Python tests (${{ matrix.python }})
+    runs-on: ubuntu-26.04
+    needs: [python-wheel, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-wheel
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: arneb-release
+          path: target/release
+      - run: chmod +x target/release/arneb
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install dist/*.whl pytest pyarrow pandas polars
+      # From the repository root, so `import arneb` is the installed wheel,
+      # not python/arneb (which has no built extension).
+      - run: pytest python/tests -v
+        env:
+          ARNEB_BIN: ${{ github.workspace }}/target/release/arneb
+          ARNEB_REQUIRE_REMOTE_TESTS: "1"

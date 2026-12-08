@@ -14,6 +14,7 @@ pub mod dynamic_filter;
 pub mod error;
 pub mod identifiers;
 pub mod inflight_budget;
+pub mod like_pattern;
 pub mod memory_pool;
 pub mod memory_profile;
 pub mod metrics;

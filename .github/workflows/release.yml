@@ -54,7 +54,10 @@ jobs:
           # --workspace only rewrites workspace members' versions; dependency
           # versions stay pinned.
           cargo update --workspace
-          if git diff --quiet Cargo.lock; then
+          # The Python extension is its own workspace (python/Cargo.toml),
+          # with path dependencies on the workspace crates.
+          cargo update --workspace --manifest-path python/Cargo.toml
+          if git diff --quiet Cargo.lock python/Cargo.lock; then
             echo "Cargo.lock already in sync"
             exit 0
           fi

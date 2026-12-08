@@ -10,8 +10,13 @@ use arneb_common::memory_pool::MemoryConsumer;
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{column_info_to_arrow_schema, DataSource, ScanContext};
-use arneb_rdbms::{build_select, translate_filters, RemoteTable, SplitPlan, TranslateOptions};
+use arneb_execution::{
+    column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext, TopNPushdown,
+};
+use arneb_rdbms::{
+    build_aggregate_select, build_select, translate_filters, RemoteTable, SplitPlan,
+    TranslateOptions,
+};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -64,6 +69,10 @@ impl ConnectorFactory for MysqlConnectorFactory {
             schema: schema.to_vec(),
             remote,
             split,
+            primary_key: properties
+                .get(arneb_planner::topn::TOPN_KEY)
+                .filter(|key| !key.is_empty())
+                .cloned(),
         }))
     }
 }
@@ -75,6 +84,7 @@ pub struct MysqlDataSource {
     schema: Vec<ColumnInfo>,
     remote: RemoteTable,
     split: SplitPlan,
+    primary_key: Option<String>,
 }
 
 /// One partition's statement and output columns with their decoders.
@@ -155,6 +165,87 @@ impl DataSource for MysqlDataSource {
         true
     }
 
+    fn pushdown_aggregate(&self, request: &AggregatePushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        if !self.state.config.aggregation_pushdown_enabled {
+            return None;
+        }
+        let plan = crate::pushdown::plan_aggregate(
+            &self.remote,
+            &self.schema,
+            request,
+            &self.state.server,
+        )?;
+        let count = if request.partial {
+            self.partition_count()
+        } else {
+            1
+        };
+        let statements = (0..count)
+            .map(|partition| {
+                let range = request
+                    .partial
+                    .then(|| self.split.range(partition))
+                    .flatten();
+                build_aggregate_select(
+                    &self.remote,
+                    &plan.select,
+                    &plan.group_by,
+                    &plan.filters,
+                    range.as_ref(),
+                    &MysqlDialect,
+                )
+            })
+            .collect();
+        Some(Arc::new(StatementSource {
+            state: self.state.clone(),
+            table: self.table_name(),
+            schema: request.output_schema.to_vec(),
+            kinds: plan.kinds,
+            statements,
+            scan_name: "ScanExec",
+            event: if request.partial {
+                "remote partial aggregate"
+            } else {
+                "remote aggregate"
+            },
+        }))
+    }
+
+    fn pushdown_topn(&self, request: &TopNPushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        if !self.state.config.topn_pushdown_enabled {
+            return None;
+        }
+        let select = |filters: &arneb_rdbms::Translation, partition: Option<usize>| {
+            let range = partition.and_then(|p| self.split.range(p));
+            build_select(
+                &self.remote,
+                Some(request.projection),
+                filters,
+                range.as_ref(),
+                None,
+                &MysqlDialect,
+            )
+            .ok()
+        };
+        let (plan, kinds) = crate::pushdown::plan_topn(
+            &self.remote,
+            &self.schema,
+            self.primary_key.as_deref(),
+            self.partition_count(),
+            request,
+            select,
+        )?;
+        Some(Arc::new(StatementSource {
+            state: self.state.clone(),
+            table: self.table_name(),
+            schema: request.output_schema.to_vec(),
+            kinds,
+            statements: plan.statements(),
+            scan_name: plan.scan_name(),
+            event: "remote TopN",
+        }))
+    }
+
     async fn scan(
         &self,
         ctx: &ScanContext,
@@ -181,6 +272,74 @@ impl DataSource for MysqlDataSource {
             sql = %plan.sql,
             "remote query"
         );
+        Ok(build_stream(&self.state, context, plan, ctx))
+    }
+}
+
+impl MysqlDataSource {
+    fn table_name(&self) -> String {
+        format!("{}.{}", self.remote.schema, self.remote.name)
+    }
+}
+
+/// A pushed-down aggregate or TopN: one prepared statement per partition.
+#[derive(Debug)]
+struct StatementSource {
+    state: Arc<CatalogState>,
+    table: String,
+    schema: Vec<ColumnInfo>,
+    kinds: Vec<(String, Kind)>,
+    statements: Vec<String>,
+    scan_name: &'static str,
+    /// The `arneb::rdbms` debug event naming each statement.
+    event: &'static str,
+}
+
+#[async_trait]
+impl DataSource for StatementSource {
+    fn scan_name(&self) -> &'static str {
+        self.scan_name
+    }
+
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    fn partition_count(&self) -> usize {
+        self.statements.len()
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext,
+        partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let context = format!(
+            "mysql catalog '{}', table '{}'",
+            self.state.name, self.table
+        );
+        let sql = self.statements.get(partition).ok_or_else(|| {
+            ExecutionError::InvalidOperation(format!(
+                "{context}: partition {partition} out of range ({} partitions)",
+                self.statements.len()
+            ))
+        })?;
+        tracing::debug!(
+            target: "arneb::rdbms",
+            catalog = %self.state.name,
+            table = %self.table,
+            partition,
+            strategy = self.scan_name,
+            sql = %sql,
+            "{}",
+            self.event
+        );
+        let plan = PartitionPlan {
+            sql: sql.clone(),
+            columns: self.schema.clone(),
+            kinds: self.kinds.clone(),
+            translation: Default::default(),
+        };
         Ok(build_stream(&self.state, context, plan, ctx))
     }
 }

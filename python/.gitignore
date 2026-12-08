@@ -1,0 +1,8 @@
+# maturin develop puts the built extension next to the Python sources.
+/arneb/*.so
+/arneb/*.pyd
+__pycache__/
+.pytest_cache/
+/target/
+/dist/
+*.egg-info/

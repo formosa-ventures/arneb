@@ -16,6 +16,7 @@ mod catalog;
 mod config;
 mod decode;
 mod dialect;
+mod pushdown;
 mod source;
 mod time;
 mod types;

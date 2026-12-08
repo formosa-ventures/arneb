@@ -315,3 +315,194 @@ fn collect_topn_columns(expr: &PlanExpr, columns: &mut Vec<usize>) -> Option<()>
     }
     Some(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arneb_common::types::TableReference;
+
+    fn col(index: usize) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: format!("c{index}"),
+            span: None,
+        }
+    }
+
+    fn sum(index: usize) -> PlanExpr {
+        PlanExpr::BinaryOp {
+            left: Box::new(col(index)),
+            op: BinaryOp::Plus,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Int32(1),
+                span: None,
+            }),
+            span: None,
+        }
+    }
+
+    fn scan() -> LogicalPlan {
+        LogicalPlan::TableScan {
+            table: TableReference::table("t"),
+            schema: [
+                DataType::Int32,
+                DataType::Utf8,
+                DataType::Int32,
+                DataType::Float64,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, data_type)| ColumnInfo {
+                name: format!("c{index}"),
+                data_type,
+                nullable: true,
+            })
+            .collect(),
+            alias: None,
+            properties: [
+                (TOPN_KEY.into(), "c0".into()),
+                (TOPN_ORDERED_COLUMNS.into(), "1".into()),
+            ]
+            .into(),
+            dynamic_filters_consumed: vec![],
+        }
+    }
+
+    fn topn(input: LogicalPlan, expr: PlanExpr, offset: Option<usize>) -> LogicalPlan {
+        LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Sort {
+                input: Box::new(input),
+                order_by: vec![SortExpr {
+                    expr,
+                    asc: false,
+                    nulls_first: true,
+                }],
+            }),
+            limit: Some(3),
+            offset,
+        }
+    }
+
+    #[test]
+    fn topn_operator_and_function_allowlists() {
+        use BinaryOp::*;
+        for (op, family, expected) in [
+            (Plus, "arithmetic", "+"),
+            (Minus, "arithmetic", "-"),
+            (Multiply, "arithmetic", "*"),
+            (Divide, "arithmetic", "/"),
+            (Modulo, "arithmetic", "%"),
+            (Eq, "comparison", "="),
+            (NotEq, "comparison", "<>"),
+            (Lt, "comparison", "<"),
+            (LtEq, "comparison", "<="),
+            (Gt, "comparison", ">"),
+            (GtEq, "comparison", ">="),
+            (And, "logical", "AND"),
+            (Or, "logical", "OR"),
+        ] {
+            let actual = match topn_binary_op(op).unwrap() {
+                TopNBinaryOp::Arithmetic(s) => ("arithmetic", s),
+                TopNBinaryOp::Comparison(s) => ("comparison", s),
+                TopNBinaryOp::Logical(s) => ("logical", s),
+            };
+            assert_eq!(actual, (family, expected), "{op:?}");
+        }
+        assert!(topn_binary_op(Like).is_none());
+        assert!(topn_binary_op(NotLike).is_none());
+        for name in ["abs", "ABS", "Abs"] {
+            assert!(matches!(topn_function(name), Some(TopNFunction::Abs)));
+        }
+        for name in ["length", "LENGTH", "Length"] {
+            assert!(matches!(topn_function(name), Some(TopNFunction::Length)));
+        }
+        for name in ["random", "lower", ""] {
+            assert!(topn_function(name).is_none());
+        }
+    }
+
+    #[test]
+    fn scan_topn_matches_expressions_and_rejects_unsupported_candidates() {
+        for (expr, expected) in [
+            (col(0), Some(true)),
+            (sum(0), Some(false)),
+            (col(1), Some(false)),
+            (col(3), None),
+            (col(99), None),
+        ] {
+            let plan = topn(scan(), expr, None);
+            assert_eq!(
+                scan_topn(&plan).map(|candidate| {
+                    assert_eq!(candidate.limit, 3);
+                    assert!(!candidate.order_by[0].asc);
+                    assert!(candidate.order_by[0].nulls_first);
+                    candidate.primary_key
+                }),
+                expected
+            );
+        }
+        assert!(scan_topn(&topn(scan(), col(0), Some(1))).is_none());
+        let mut disabled = scan();
+        let LogicalPlan::TableScan { properties, .. } = &mut disabled else {
+            unreachable!()
+        };
+        properties.clear();
+        assert!(scan_topn(&topn(disabled, sum(0), None)).is_none());
+        assert!(scan_topn(&topn(
+            scan(),
+            PlanExpr::Literal {
+                value: ScalarValue::Int32(1),
+                span: None
+            },
+            None
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn computed_projection_topn_remaps_aliases_and_preserves_sort_options() {
+        let input = scan();
+        let schema = vec![ColumnInfo {
+            name: "score".into(),
+            data_type: DataType::Int32,
+            nullable: true,
+        }];
+        let projection = LogicalPlan::Projection {
+            input: Box::new(input),
+            exprs: vec![sum(2)],
+            schema: schema.clone(),
+        };
+        let original = topn(projection, col(0), None);
+        let normalized = topn_below_projection(&original).expect("computed alias should normalize");
+        let LogicalPlan::Projection {
+            input,
+            exprs,
+            schema: output_schema,
+        } = normalized
+        else {
+            panic!("expected output projection");
+        };
+        assert_eq!(output_schema, schema);
+        let PlanExpr::BinaryOp { left, .. } = &exprs[0] else {
+            panic!("expected sum")
+        };
+        assert!(matches!(left.as_ref(), PlanExpr::Column { index: 0, .. }));
+        let candidate = scan_topn(&input).expect("expected remote candidate");
+        assert_eq!(candidate.limit, 3);
+        assert!(!candidate.primary_key);
+        assert!(!candidate.order_by[0].asc);
+        assert!(candidate.order_by[0].nulls_first);
+        let PlanExpr::BinaryOp { left, .. } = &candidate.order_by[0].expr else {
+            panic!("expected sort expression")
+        };
+        assert!(matches!(left.as_ref(), PlanExpr::Column { index: 0, .. }));
+        let LogicalPlan::Limit { input, .. } = input.as_ref() else {
+            panic!("expected limit")
+        };
+        let LogicalPlan::Sort { input, .. } = input.as_ref() else {
+            panic!("expected sort")
+        };
+        let path = resolve_scan_path(input).unwrap();
+        assert_eq!(path.projection, [2]);
+    }
+}

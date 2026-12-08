@@ -244,6 +244,103 @@ mod tests {
     use arneb_common::types::DataType;
 
     #[test]
+    fn rewrite_column_indices_preserves_unmapped_columns_and_subquery_scope() {
+        use arneb_sql_parser::ast::BinaryOp;
+        let col = |index| PlanExpr::Column {
+            index,
+            name: format!("c{index}"),
+            span: None,
+        };
+        let expr = PlanExpr::BinaryOp {
+            left: Box::new(PlanExpr::Cast {
+                expr: Box::new(col(2)),
+                data_type: DataType::Int64,
+                span: None,
+            }),
+            op: BinaryOp::Plus,
+            right: Box::new(col(9)),
+            span: None,
+        };
+        let mapping = HashMap::from([(2, 0)]);
+        let PlanExpr::BinaryOp {
+            left, right, op, ..
+        } = rewrite_column_indices(&expr, &mapping)
+        else {
+            panic!("expected binary op")
+        };
+        assert_eq!(op, BinaryOp::Plus);
+        assert!(matches!(right.as_ref(), PlanExpr::Column { index: 9, .. }));
+        let PlanExpr::Cast {
+            expr, data_type, ..
+        } = left.as_ref()
+        else {
+            panic!("expected cast")
+        };
+        assert_eq!(*data_type, DataType::Int64);
+        assert!(matches!(expr.as_ref(), PlanExpr::Column { index: 0, name, .. } if name == "c2"));
+        let subquery = PlanExpr::ScalarSubquery {
+            subplan: Box::new(LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::OneRow),
+                exprs: vec![col(2)],
+                schema: vec![],
+            }),
+            span: None,
+        };
+        let PlanExpr::ScalarSubquery { subplan, .. } = rewrite_column_indices(&subquery, &mapping)
+        else {
+            panic!("expected subquery")
+        };
+        let LogicalPlan::Projection { exprs, .. } = subplan.as_ref() else {
+            panic!("expected projection")
+        };
+        assert!(matches!(&exprs[0], PlanExpr::Column { index: 2, .. }));
+    }
+
+    #[test]
+    fn scan_path_rejects_computed_projections_and_dynamic_filters() {
+        use arneb_common::{dynamic_filter::DynamicFilterId, types::ScalarValue};
+        let schema = vec![ColumnInfo {
+            name: "c0".into(),
+            data_type: DataType::Int32,
+            nullable: false,
+        }];
+        let mut scan = LogicalPlan::TableScan {
+            table: TableReference::table("t"),
+            schema: schema.clone(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: vec![],
+        };
+        let path = resolve_scan_path(&scan).unwrap();
+        assert_eq!(path.projection, [0]);
+        assert!(path.resolve_filters().is_empty());
+        let computed = LogicalPlan::Projection {
+            input: Box::new(scan.clone()),
+            exprs: vec![PlanExpr::Literal {
+                value: ScalarValue::Int32(1),
+                span: None,
+            }],
+            schema,
+        };
+        assert!(resolve_scan_path(&computed).is_none());
+        let LogicalPlan::TableScan {
+            dynamic_filters_consumed,
+            ..
+        } = &mut scan
+        else {
+            unreachable!()
+        };
+        dynamic_filters_consumed.push(crate::DynamicFilterConsumer {
+            id: DynamicFilterId(1),
+            column_index: 0,
+            column_name: "c0".into(),
+            probe_side: false,
+        });
+        assert!(resolve_scan_path(&scan).is_none());
+        assert!(resolve_scan_path(&LogicalPlan::OneRow).is_none());
+    }
+
+    #[test]
     fn scan_path_composes_projections_and_filters() {
         fn column(index: usize) -> PlanExpr {
             PlanExpr::Column {

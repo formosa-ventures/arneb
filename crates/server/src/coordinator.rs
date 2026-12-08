@@ -334,6 +334,9 @@ impl QueryCoordinator {
         // admission-control D4: from here on, any exit other than success
         // (an error, a panic, or this future being dropped by a cancel,
         // timeout or client disconnect) cancels the query on every worker.
+        // #181: the cancel/release channels of workers that left the
+        // cluster or moved to another address go away here.
+        retain_live_worker_channels(arneb_rpc::query_channels(), &self.node_registry);
         let mut cancel_guard = CancelGuard::new(
             query_id,
             workers.iter().map(|w| flight_address(&w.address)).collect(),
@@ -866,6 +869,17 @@ pub(crate) fn flight_address(address: &str) -> String {
     } else {
         format!("http://{address}")
     }
+}
+
+/// Keep only `channels`' entries for live workers' current addresses, so
+/// a worker that left the registry, died or moved does not keep one.
+fn retain_live_worker_channels(channels: &arneb_rpc::QueryChannels, registry: &NodeRegistry) {
+    let live: std::collections::HashSet<String> = registry
+        .alive_workers()
+        .iter()
+        .map(|w| flight_address(&w.address))
+        .collect();
+    channels.retain(|address| live.contains(address));
 }
 
 /// Ends a distributed query on its workers (admission-control D4). From
@@ -2219,6 +2233,31 @@ mod tests {
         assert_eq!(seen_b.lock().unwrap().len(), 1);
         assert_eq!(*released_a.lock().unwrap(), vec![done]);
         assert!(released_b.lock().unwrap().is_empty(), "b ran no task");
+    }
+
+    /// #181: a query's start drops the cancel/release channels of workers
+    /// that are no longer live at that address.
+    #[tokio::test]
+    async fn channels_of_departed_workers_are_dropped() {
+        let (a, _, released_a) = recording_worker_with_releases().await;
+        let (b, _, _) = recording_worker_with_releases().await;
+        let channels = arneb_rpc::QueryChannels::new(Default::default());
+        for addr in [&a, &b] {
+            channels.release_query(addr, QueryId::new()).await.unwrap();
+        }
+        assert_eq!(channels.len(), 2);
+
+        let registry = NodeRegistry::new(30);
+        registry.heartbeat("w-a".into(), a.trim_start_matches("http://").into(), 8);
+        retain_live_worker_channels(&channels, &registry);
+        assert_eq!(channels.len(), 1, "b is not registered");
+        channels.release_query(&a, QueryId::new()).await.unwrap();
+        assert_eq!(released_a.lock().unwrap().len(), 2);
+
+        // a moves to another address: its old channel goes too.
+        registry.heartbeat("w-a".into(), "127.0.0.1:1".into(), 8);
+        retain_live_worker_channels(&channels, &registry);
+        assert!(channels.is_empty());
     }
 
     /// #145: workers are cancelled concurrently, so a worker that never

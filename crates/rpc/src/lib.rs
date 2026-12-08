@@ -5,6 +5,7 @@
 //! - [`ExchangeClient`]: Async client for fetching data from remote workers
 //! - [`FlightState`] + [`start_flight_server`]: Arrow Flight server for streaming RecordBatches
 //! - [`HeartbeatMessage`] + [`send_heartbeat`]: Worker → coordinator heartbeat
+//! - [`QueryChannels`]: reused coordinator → worker channels for cancel/release
 //! - [`CatalogSet`] + [`push_catalogs`] / [`fetch_catalogs`]: catalog sync
 
 mod catalog_sync;
@@ -13,6 +14,7 @@ mod exchange_client;
 mod flight_service;
 mod heartbeat;
 mod output_buffer;
+mod query_channels;
 mod security;
 pub mod task_descriptor;
 mod task_error;
@@ -45,6 +47,7 @@ pub use output_buffer::{
     BroadcastOutputBuffer, BroadcastStream, OutputBuffer, TrackedReceiver, TrackedSendOutcome,
     TrackedSender,
 };
+pub use query_channels::{query_channels, QueryChannels};
 pub use security::{
     cluster_security, connect, install_cluster_security, ClusterSecret, ClusterSecurity,
     ClusterTls, FlightClient, MIN_CLUSTER_SECRET_LEN,

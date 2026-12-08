@@ -651,6 +651,14 @@ mod tests {
                 bin(Gt, func("abs", col(0)), col(1)),
                 None,
             ),
+            (
+                "abs below is null",
+                PlanExpr::IsNull {
+                    expr: Box::new(func("abs", col(0))),
+                    span: None,
+                },
+                None,
+            ),
             ("unrecognized function", func("random", col(0)), None),
             ("missing column", col(99), None),
         ];

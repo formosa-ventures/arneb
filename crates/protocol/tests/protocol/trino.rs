@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
-    StringArray, TimestampMillisecondArray,
+    BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray,
+    TimestampMillisecondArray,
 };
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -16,36 +16,17 @@ use async_trait::async_trait;
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 
-use arneb_catalog::CatalogManager;
 use arneb_common::error::ArnebError;
-use arneb_common::types::{ColumnInfo, DataType};
-use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable};
-use arneb_connectors::ConnectorRegistry;
+use arneb_connectors::memory::{MemoryCatalog, MemorySchema};
 use arneb_execution::ExecutionContext;
 use arneb_planner::LogicalPlan;
-use arneb_protocol::{DistributedExecutor, TrinoConfig, TrinoServer};
+use arneb_protocol::{DistributedExecutor, TrinoConfig};
 use arneb_scheduler::{QueryState, QueryTracker};
 
-fn column_infos(schema: &Schema) -> Vec<ColumnInfo> {
-    schema
-        .fields()
-        .iter()
-        .map(|f| ColumnInfo {
-            name: f.name().clone(),
-            data_type: DataType::try_from(f.data_type().clone()).unwrap(),
-            nullable: f.is_nullable(),
-        })
-        .collect()
-}
-
-fn table(schema: Arc<Schema>, columns: Vec<ArrayRef>) -> Arc<MemoryTable> {
-    let infos = column_infos(&schema);
-    let batch = RecordBatch::try_new(schema, columns).unwrap();
-    Arc::new(MemoryTable::new(infos, vec![batch]))
-}
+use crate::support::{memory_state, memory_table, trino_server, State};
 
 /// `memory.default.{typed,numbers}` plus a second catalog `lake.sales.orders`.
-fn engine_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
+fn engine_state() -> State {
     let typed_schema = Arc::new(Schema::new(vec![
         Field::new("id", ArrowDataType::Int64, false),
         Field::new("small", ArrowDataType::Int32, true),
@@ -60,7 +41,7 @@ fn engine_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
         Field::new("flag", ArrowDataType::Boolean, true),
         Field::new("ratio", ArrowDataType::Float64, true),
     ]));
-    let typed = table(
+    let typed = memory_table(
         typed_schema,
         vec![
             Arc::new(Int64Array::from(vec![1, 2])),
@@ -86,7 +67,7 @@ fn engine_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
         ArrowDataType::Int64,
         false,
     )]));
-    let numbers = table(
+    let numbers = memory_table(
         numbers_schema,
         vec![Arc::new(Int64Array::from((1..=25).collect::<Vec<i64>>()))],
     );
@@ -101,7 +82,7 @@ fn engine_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
         Field::new("order_id", ArrowDataType::Int64, false),
         Field::new("status", ArrowDataType::Utf8, false),
     ]));
-    let orders = table(
+    let orders = memory_table(
         orders_schema,
         vec![
             Arc::new(Int64Array::from(vec![10, 20, 30])),
@@ -113,37 +94,19 @@ fn engine_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     let lake = Arc::new(MemoryCatalog::new());
     lake.register_schema("sales", sales);
 
-    let cm = CatalogManager::new("memory", "default");
-    cm.register_catalog("memory", memory.clone());
-    cm.register_catalog("lake", lake.clone());
-    let registry = ConnectorRegistry::new();
-    registry.register(
-        "memory",
-        Arc::new(MemoryConnectorFactory::new(memory, "default")),
-    );
-    registry.register("lake", Arc::new(MemoryConnectorFactory::new(lake, "sales")));
-    (Arc::new(cm), Arc::new(registry))
+    memory_state(vec![("memory", memory, "default"), ("lake", lake, "sales")])
 }
 
 fn test_config() -> TrinoConfig {
     TrinoConfig {
-        bind_address: "127.0.0.1:0".into(),
         max_wait: Duration::from_millis(200),
         max_page_rows: 10,
         ..TrinoConfig::default()
     }
 }
 
-async fn start(server: TrinoServer) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { server.serve(listener).await });
-    format!("http://{addr}")
-}
-
 async fn start_default() -> String {
-    let (cm, registry) = engine_state();
-    start(TrinoServer::new(test_config(), cm, registry)).await
+    trino_server(test_config(), engine_state(), |s| s).await
 }
 
 /// Everything a Trino client accumulates while draining a query.
@@ -728,15 +691,16 @@ impl DistributedExecutor for HangingExecutor {
 }
 
 async fn start_hanging(config: TrinoConfig) -> (String, Arc<AtomicBool>, Arc<QueryTracker>) {
-    let (cm, registry) = engine_state();
     let dropped = Arc::new(AtomicBool::new(false));
     let tracker = Arc::new(QueryTracker::new());
-    let server = TrinoServer::new(config, cm, registry)
-        .with_distributed_executor(Arc::new(HangingExecutor {
+    let base = trino_server(config, engine_state(), |s| {
+        s.with_distributed_executor(Arc::new(HangingExecutor {
             dropped: Arc::clone(&dropped),
         }))
-        .with_query_tracker(Arc::clone(&tracker));
-    (start(server).await, dropped, tracker)
+        .with_query_tracker(Arc::clone(&tracker))
+    })
+    .await;
+    (base, dropped, tracker)
 }
 
 #[tokio::test]

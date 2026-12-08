@@ -3,65 +3,24 @@
 //! both protocols.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value;
-use tokio::net::TcpListener;
-use tokio_postgres::{NoTls, SimpleQueryMessage};
+use tokio_postgres::SimpleQueryMessage;
 
-use arneb_catalog::CatalogManager;
-use arneb_connectors::ConnectorRegistry;
-use arneb_protocol::{ProtocolConfig, ProtocolServer, TrinoConfig, TrinoServer};
 use arneb_scheduler::QueryTracker;
 
-fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
-    (
-        Arc::new(CatalogManager::new("memory", "default")),
-        Arc::new(ConnectorRegistry::new()),
-    )
-}
+use crate::support::{self, empty_state, pg_connect, trino_config};
 
 async fn pg(tracker: Arc<QueryTracker>, user: &str) -> tokio_postgres::Client {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = ProtocolServer::new(
-        ProtocolConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-        },
-        cm,
-        cr,
-    )
-    .with_query_tracker(tracker);
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    let (client, conn) =
-        tokio_postgres::connect(&format!("host=127.0.0.1 port={port} user={user}"), NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(conn);
-    client
+    let port = support::pg_server(empty_state(), |s| s.with_query_tracker(tracker)).await;
+    pg_connect(port, &format!("user={user}")).await
 }
 
 async fn trino(tracker: Arc<QueryTracker>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (cm, cr) = state();
-    let server = TrinoServer::new(
-        TrinoConfig {
-            bind_address: format!("127.0.0.1:{port}"),
-            max_wait: Duration::from_millis(50),
-            ..TrinoConfig::default()
-        },
-        cm,
-        cr,
-    )
-    .with_query_tracker(tracker);
-    tokio::spawn(async move {
-        let _ = server.serve(listener).await;
-    });
-    format!("http://127.0.0.1:{port}")
+    support::trino_server(trino_config(), empty_state(), |s| {
+        s.with_query_tracker(tracker)
+    })
+    .await
 }
 
 /// Submit `sql` as `user` and follow nextUri; returns every data row.

@@ -10,6 +10,7 @@
 mod catalog_sync;
 mod dynamic_filter;
 mod exchange_client;
+mod flight_conn;
 mod flight_service;
 mod heartbeat;
 mod output_buffer;

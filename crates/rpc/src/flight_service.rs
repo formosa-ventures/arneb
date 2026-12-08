@@ -18,6 +18,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::catalog_sync::{CatalogSet, CatalogSourceCallback, CatalogSyncCallback};
 use crate::dynamic_filter::{NotifyDynamicFilterRequest, ReportDynamicFilterRequest};
+use crate::flight_conn::FlightConn;
 use crate::heartbeat::{HeartbeatMessage, HeartbeatReply};
 use crate::output_buffer::{BroadcastOutputBuffer, OutputBuffer};
 use crate::task_descriptor::TaskDescriptor;
@@ -1011,10 +1012,16 @@ pub async fn serve_flight(
 /// with `TCP_NODELAY` set. `serve_with_incoming` ignores the builder's
 /// `tcp_nodelay` (on by default for `serve(addr)`), and Flight's small
 /// request/response frames otherwise stall on Nagle + delayed ACK.
+///
+/// Each socket is wrapped in a [`FlightConn`], which retries writes that
+/// fail with `ENOBUFS` instead of failing the connection (#139).
 pub(crate) fn flight_incoming(
     listener: tokio::net::TcpListener,
-) -> tonic::transport::server::TcpIncoming {
-    tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true))
+) -> impl Stream<Item = std::io::Result<FlightConn<tokio::net::TcpStream>>> {
+    futures::StreamExt::map(
+        tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)),
+        |accepted| accepted.map(FlightConn::new),
+    )
 }
 
 #[cfg(test)]
@@ -1077,7 +1084,7 @@ mod tests {
         let mut incoming = flight_incoming(listener);
         let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let accepted = incoming.next().await.unwrap().unwrap();
-        assert!(accepted.nodelay().unwrap());
+        assert!(accepted.get_ref().nodelay().unwrap());
     }
 
     fn served(frames: usize, error_last: bool) -> ServedStream {

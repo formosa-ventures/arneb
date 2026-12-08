@@ -1700,7 +1700,9 @@ impl PlanFragmenter {
     /// serves clients and receives heartbeats (Trino's
     /// `node-scheduler.include-coordinator=false`). A root that only
     /// projects, filters or limits its exchanges stays on the coordinator,
-    /// as does one that scans a table or writes data. Default `false`.
+    /// as does one that scans a table or writes data. Root work that reads
+    /// only an INTERSECT or EXCEPT runs in the set operation's own
+    /// single-task fragment instead of a new one. Default `false`.
     pub fn with_coordinator_offload(mut self, enabled: bool) -> Self {
         self.offload_coordinator_work = enabled;
         self
@@ -2001,6 +2003,19 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         {
             return root;
         }
+        // The root reads only a set operation's single-task fragment: its
+        // work (an ORDER BY, say) runs in that task, instead of a second
+        // single-task stage the whole set-op result would move to first.
+        if let [set_op] = root.source_fragments.as_mut_slice() {
+            if is_single_task_set_op(set_op) {
+                let plan = std::mem::replace(&mut root.root, LogicalPlan::OneRow);
+                let fused;
+                (root.root, fused) = fuse_over_fragment(plan, set_op);
+                if fused {
+                    return root;
+                }
+            }
+        }
         let schema = root.root.schema();
         let stage = PlanFragment {
             id: self.next_id(),
@@ -2051,8 +2066,16 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         right: LogicalPlan,
         build: impl FnOnce(Box<LogicalPlan>, Box<LogicalPlan>) -> LogicalPlan,
     ) -> (LogicalPlan, Vec<PlanFragment>) {
+        // Both inputs end in the set operation's single task, whatever reads
+        // its result: a join or semi join above it must not shape them (a
+        // parallel final aggregate, a fixed stage for a union's literal
+        // branch), as in `split_rollup_aggregate`.
+        let join_child = std::mem::replace(&mut self.join_child, false);
+        let force_parallel_final_agg = std::mem::replace(&mut self.force_parallel_final_agg, false);
         let (left, mut fragments) = self.split(left);
         let (right, right_fragments) = self.split(right);
+        self.join_child = join_child;
+        self.force_parallel_final_agg = force_parallel_final_agg;
         fragments.extend(right_fragments);
         let plan = build(Box::new(left), Box::new(right));
         if fragments.is_empty() && !self.join_child {
@@ -3563,6 +3586,32 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             }
         }
 
+        // Over a set operation's single-task fragment, the partial step runs
+        // in that task: a fragment of its own would be one more task that the
+        // whole set-op result moves to first (`SELECT count(*) FROM (..
+        // INTERSECT ..)`, TPC-DS q38 / q87).
+        if let [set_op] = input_frags.as_slice() {
+            if is_single_task_set_op(set_op) {
+                if let Some(fused_input) =
+                    inline_source_exchange(input_plan.clone(), set_op.id, &set_op.root)
+                {
+                    let mut set_op = input_frags.pop().unwrap();
+                    set_op.root = LogicalPlan::PartialAggregate {
+                        input: Box::new(fused_input),
+                        group_by: group_by.clone(),
+                        aggr_exprs: aggr_exprs.clone(),
+                        schema: partial_schema.clone(),
+                    };
+                    set_op.output_partitioning = partial_output_partitioning;
+                    let partial_exchange = LogicalPlan::ExchangeNode {
+                        stage_id: set_op.id,
+                        schema: partial_schema,
+                    };
+                    return finish_aggregate_split(self, partial_exchange, vec![set_op]);
+                }
+            }
+        }
+
         // Separate-fragment path: the input isn't a single scan
         // source (e.g. a post-join aggregate, whose input is already
         // reduced). Keep the partial in its own single-task fragment.
@@ -4262,6 +4311,42 @@ fn inline_source_exchange(
             })
         }
         _ => None,
+    }
+}
+
+/// A fragment that runs an INTERSECT or EXCEPT in one task (see
+/// `PlanFragmenter::split_set_op`).
+fn is_single_task_set_op(fragment: &PlanFragment) -> bool {
+    fragment.fragment_type == FragmentType::Fixed
+        && fragment.output_partitioning == PartitioningScheme::Single
+        && matches!(
+            fragment.root,
+            LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. }
+        )
+}
+
+/// Moves `plan`, which reads `fragment` through its exchange, into
+/// `fragment` over the fragment's root, and returns the exchange that now
+/// reads the result, and `true`. `plan` unchanged and `false` when it reads
+/// the exchange through an operator [`replace_first_exchange`] does not
+/// descend into. Only for a fragment that runs one task: `plan` then sees
+/// all its rows, as it did through the exchange.
+fn fuse_over_fragment(plan: LogicalPlan, fragment: &mut PlanFragment) -> (LogicalPlan, bool) {
+    let fragment_root = std::mem::replace(&mut fragment.root, LogicalPlan::OneRow);
+    match replace_first_exchange(plan, fragment.id, fragment_root) {
+        (fused, None) => {
+            let schema = fused.schema();
+            fragment.root = fused;
+            let exchange = LogicalPlan::ExchangeNode {
+                stage_id: fragment.id,
+                schema,
+            };
+            (exchange, true)
+        }
+        (plan, Some(fragment_root)) => {
+            fragment.root = fragment_root;
+            (plan, false)
+        }
     }
 }
 

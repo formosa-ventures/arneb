@@ -22,6 +22,8 @@ mod group_by_hash;
 mod group_key;
 mod hash_join;
 pub mod inflight_budget;
+mod loser_tree;
+pub mod merge;
 /// Re-export of the memory-budget framework, relocated to `arneb_common`
 /// so non-execution crates (e.g. `arneb_rpc`) can account allocations
 /// against the same pool. Internal `crate::memory_pool::*` paths and
@@ -39,6 +41,7 @@ mod scalar_subquery;
 mod scan_context;
 mod semi_join;
 mod set_ops;
+pub mod sort_comparator;
 mod task_guard;
 mod window;
 

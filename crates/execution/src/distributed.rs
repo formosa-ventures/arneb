@@ -5,15 +5,14 @@ use std::sync::Arc;
 use arneb_common::error::ExecutionError;
 use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
-use arneb_planner::SortExpr;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
-use arrow::compute;
 use arrow::datatypes::{self, DataType as ArrowDataType};
 use async_trait::async_trait;
 
 use crate::datasource::column_info_to_arrow_schema;
-use crate::expression;
 use crate::operator::ExecutionPlan;
+
+pub use crate::merge::MergeExec;
 
 // ===========================================================================
 // ShuffleWriteExec
@@ -114,88 +113,6 @@ impl ExecutionPlan for BroadcastExec {
 }
 
 // ===========================================================================
-// MergeExec
-// ===========================================================================
-
-/// K-way merge of multiple pre-sorted input streams into one sorted stream.
-#[derive(Debug)]
-pub struct MergeExec {
-    /// Multiple input plans, each producing sorted data.
-    pub inputs: Vec<Arc<dyn ExecutionPlan>>,
-    /// Sort key specification.
-    pub order_by: Vec<SortExpr>,
-    /// Output schema.
-    pub output_schema: Vec<ColumnInfo>,
-}
-
-#[async_trait]
-impl ExecutionPlan for MergeExec {
-    fn schema(&self) -> Vec<ColumnInfo> {
-        self.output_schema.clone()
-    }
-
-    async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
-        // Collect all inputs into sorted batch lists.
-        let mut all_batches: Vec<RecordBatch> = Vec::new();
-
-        let _ = partition; // MergeExec is single-output (partition always 0).
-        for input in &self.inputs {
-            let stream = input.execute(0).await?;
-            let batches = collect_stream(stream)
-                .await
-                .map_err(|e| ExecutionError::upstream("merge collect", e))?;
-            all_batches.extend(batches);
-        }
-
-        if all_batches.is_empty() {
-            let schema = column_info_to_arrow_schema(&self.output_schema);
-            return Ok(stream_from_batches(schema, vec![]));
-        }
-
-        // Concatenate all batches and sort.
-        let schema = all_batches[0].schema();
-        let combined = if all_batches.len() == 1 {
-            all_batches.into_iter().next().unwrap()
-        } else {
-            compute::concat_batches(&schema, all_batches.iter())?
-        };
-
-        if combined.num_rows() == 0 {
-            return Ok(stream_from_batches(schema, vec![]));
-        }
-
-        // Sort using the same logic as SortExec.
-        let sort_columns: Vec<arrow::compute::SortColumn> = self
-            .order_by
-            .iter()
-            .map(|s| {
-                let col = expression::evaluate(&s.expr, &combined, None)?;
-                Ok(arrow::compute::SortColumn {
-                    values: col,
-                    options: Some(arrow::compute::SortOptions {
-                        descending: !s.asc,
-                        nulls_first: s.nulls_first,
-                    }),
-                })
-            })
-            .collect::<Result<_, ExecutionError>>()?;
-
-        let indices = compute::lexsort_to_indices(&sort_columns, None)?;
-
-        let sorted_columns: Vec<ArrayRef> = (0..combined.num_columns())
-            .map(|i| compute::take(combined.column(i), &indices, None).map_err(Into::into))
-            .collect::<Result<_, ExecutionError>>()?;
-
-        let result = RecordBatch::try_new(schema.clone(), sorted_columns)?;
-        Ok(stream_from_batches(schema, vec![result]))
-    }
-
-    fn display_name(&self) -> &str {
-        "MergeExec"
-    }
-}
-
-// ===========================================================================
 // Hash helpers
 // ===========================================================================
 
@@ -268,6 +185,7 @@ mod tests {
     use crate::datasource::InMemoryDataSource;
     use crate::operator::ScanExec;
     use crate::scan_context::ScanContext;
+    use arneb_common::memory_pool::UnboundedMemoryPool;
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
 
@@ -345,13 +263,16 @@ mod tests {
 
     #[tokio::test]
     async fn merge_two_sorted_inputs() {
+        use crate::merge::MergeConfig;
+        use arneb_planner::{PlanExpr, SortExpr};
+
         let src1 = make_source(vec![1, 3, 5], vec!["a", "c", "e"]);
         let src2 = make_source(vec![2, 4, 6], vec!["b", "d", "f"]);
-
-        let merge = MergeExec {
-            inputs: vec![src1, src2],
-            order_by: vec![SortExpr {
-                expr: arneb_planner::PlanExpr::Column {
+        let schema = src1.schema();
+        let merge = MergeExec::new(
+            vec![src1, src2],
+            vec![SortExpr {
+                expr: PlanExpr::Column {
                     index: 0,
                     name: "id".into(),
                     span: None,
@@ -359,51 +280,37 @@ mod tests {
                 asc: true,
                 nulls_first: false,
             }],
-            output_schema: vec![
-                ColumnInfo {
-                    name: "id".into(),
-                    data_type: arneb_common::types::DataType::Int32,
-                    nullable: false,
-                },
-                ColumnInfo {
-                    name: "name".into(),
-                    data_type: arneb_common::types::DataType::Utf8,
-                    nullable: false,
-                },
-            ],
-        };
-
+            schema,
+            MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
+        );
         let stream = merge.execute(0).await.unwrap();
         let batches = collect_stream(stream).await.unwrap();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_rows(), 6);
-
-        let ids = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        // Should be sorted: 1, 2, 3, 4, 5, 6
-        for i in 0..5 {
-            assert!(ids.value(i) <= ids.value(i + 1), "not sorted at index {i}");
-        }
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_primitive::<datatypes::Int32Type>()
+                .values(),
+            &[1, 2, 3, 4, 5, 6]
+        );
     }
 
     #[tokio::test]
     async fn merge_empty_inputs() {
-        let merge = MergeExec {
-            inputs: vec![],
-            order_by: vec![],
-            output_schema: vec![ColumnInfo {
+        let merge = MergeExec::new(
+            vec![],
+            vec![],
+            vec![ColumnInfo {
                 name: "id".into(),
                 data_type: arneb_common::types::DataType::Int32,
                 nullable: false,
             }],
-        };
-
+            crate::merge::MergeConfig::default(),
+            Arc::new(UnboundedMemoryPool::new()),
+        );
         let stream = merge.execute(0).await.unwrap();
-        let batches = collect_stream(stream).await.unwrap();
-        assert!(batches.is_empty());
+        assert!(collect_stream(stream).await.unwrap().is_empty());
     }
 
     #[test]

@@ -39,6 +39,7 @@ use crate::group_by_hash::{
 };
 use crate::group_key::GroupKey;
 use crate::scan_context::{DynamicFilterDomain, ScanContext};
+use crate::sort_comparator::{evaluate_sort_key, sort_options, MergeComparator, RowComparator};
 use crate::spill::PartitionedSpillWriter;
 use crate::task_guard::AbortOnDrop;
 
@@ -3765,14 +3766,9 @@ impl ExecutionPlan for SortExec {
             .order_by
             .iter()
             .map(|s| {
-                let col = expression::evaluate(&s.expr, &combined, None)
-                    .and_then(|c| materialize_dictionary_array(&c))?;
                 Ok(arrow::compute::SortColumn {
-                    values: col,
-                    options: Some(arrow::compute::SortOptions {
-                        descending: !s.asc,
-                        nulls_first: s.nulls_first,
-                    }),
+                    values: evaluate_sort_key(s, &combined)?,
+                    options: Some(sort_options(s)),
                 })
             })
             .collect::<Result<_, ExecutionError>>()?;
@@ -3924,7 +3920,7 @@ impl RecordBatchStream for LimitOutputStream {
 // TopKExec
 // ===========================================================================
 
-/// Heap-style ORDER BY ... LIMIT k. Avoids the full O(n log n) sort
+/// Partial selection for ORDER BY ... LIMIT k. Avoids the full O(n log n) sort
 /// that `SortExec` + `LimitExec` would perform — `select_nth_unstable`
 /// partitions the rows into "top k" and "rest" in O(n), then sorts
 /// only those k rows in O(k log k).
@@ -3936,7 +3932,7 @@ impl RecordBatchStream for LimitOutputStream {
 ///
 /// Planner emits this in place of `LimitExec(SortExec)` whenever
 /// `limit.is_some()` and `offset.is_none()`. Falls back to a full sort
-/// when `n_rows <= fetch` (heap optimisation has no benefit).
+/// when `n_rows <= fetch` (partial selection has no benefit).
 #[derive(Debug)]
 pub(crate) struct TopKExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
@@ -3959,8 +3955,6 @@ impl ExecutionPlan for TopKExec {
     }
 
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
-        use arrow::row::{RowConverter, SortField};
-
         let t_total = Instant::now();
         let stream = self.input.execute(partition).await?;
         let t_collect = Instant::now();
@@ -4000,39 +3994,8 @@ impl ExecutionPlan for TopKExec {
             "TopKExec materialising",
         );
 
-        // Evaluate sort expressions once over the concatenated input.
-        let sort_arrays: Vec<ArrayRef> = self
-            .order_by
-            .iter()
-            .map(|s| {
-                expression::evaluate(&s.expr, &combined, None)
-                    .and_then(|c| materialize_dictionary_array(&c))
-            })
-            .collect::<Result<_, ExecutionError>>()?;
-
-        // RowConverter packs each row's sort columns into a single
-        // byte slice that compares lexicographically — much faster
-        // than per-column scalar dispatch in a tight inner loop.
-        let fields: Vec<SortField> = self
-            .order_by
-            .iter()
-            .zip(sort_arrays.iter())
-            .map(|(s, a)| {
-                SortField::new_with_options(
-                    a.data_type().clone(),
-                    arrow::compute::SortOptions {
-                        descending: !s.asc,
-                        nulls_first: s.nulls_first,
-                    },
-                )
-            })
-            .collect();
-        let converter = RowConverter::new(fields).map_err(|e| {
-            ExecutionError::InvalidOperation(format!("TopKExec RowConverter init: {e}"))
-        })?;
-        let rows = converter.convert_columns(&sort_arrays).map_err(|e| {
-            ExecutionError::InvalidOperation(format!("TopKExec convert_columns: {e}"))
-        })?;
+        let mut comparator = RowComparator::new(self.order_by.clone());
+        let rows = comparator.prepare(&combined)?;
 
         let k = self.fetch.min(n_rows);
 
@@ -4044,10 +4007,10 @@ impl ExecutionPlan for TopKExec {
         let mut indices: Vec<u32> = (0..n_rows as u32).collect();
         if k < n_rows {
             indices.select_nth_unstable_by(k - 1, |&a, &b| {
-                rows.row(a as usize).cmp(&rows.row(b as usize))
+                comparator.compare(&rows, a as usize, &rows, b as usize)
             });
         }
-        indices[..k].sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
+        indices[..k].sort_by(|&a, &b| comparator.compare(&rows, a as usize, &rows, b as usize));
 
         let take_indices = UInt32Array::from(indices[..k].to_vec());
         let cols: Vec<ArrayRef> = (0..combined.num_columns())

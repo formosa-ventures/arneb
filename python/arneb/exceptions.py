@@ -7,10 +7,8 @@ Embedded errors carry the SQLSTATE the server would send over pgwire
 
 from __future__ import annotations
 
-from typing import Optional
 
-
-class Warning(Exception):  # noqa: A001 - the name PEP 249 requires
+class Warning(Exception):
     """An important warning (not raised by this package today)."""
 
 
@@ -19,11 +17,11 @@ class Error(Exception):
 
     #: The PostgreSQL SQLSTATE of the error (``42P01``, ``22012``, ...),
     #: when known.
-    sqlstate: Optional[str] = None
+    sqlstate: str | None = None
     #: The ``/api/v2`` error code of a remote error (``table_not_found``).
-    code: Optional[str] = None
+    code: str | None = None
     #: What to do next, when the server says.
-    hint: Optional[str] = None
+    hint: str | None = None
 
 
 class InterfaceError(Error):
@@ -60,7 +58,7 @@ class NotSupportedError(DatabaseError):
     """The engine or this client does not support what was asked."""
 
 
-def _class_for_sqlstate(sqlstate: Optional[str]) -> type:
+def _class_for_sqlstate(sqlstate: str | None) -> type:
     """The exception class for an error with this SQLSTATE."""
     if not sqlstate:
         return DatabaseError
@@ -120,14 +118,14 @@ def _from_remote(error: dict) -> Error:
 
 
 __all__ = [
-    "Warning",
-    "Error",
-    "InterfaceError",
-    "DatabaseError",
     "DataError",
-    "OperationalError",
+    "DatabaseError",
+    "Error",
     "IntegrityError",
+    "InterfaceError",
     "InternalError",
-    "ProgrammingError",
     "NotSupportedError",
+    "OperationalError",
+    "ProgrammingError",
+    "Warning",
 ]

@@ -201,7 +201,11 @@ def test_dictionary_columns_fetch_their_values(conn):
 def test_register_polars(conn):
     pl = pytest.importorskip("polars")
     df = pl.DataFrame(
-        {"k": ["a", "b", "a"], "v": [1, 2, 3], "u": pl.Series([1, 2, 3], dtype=pl.UInt32)}
+        {
+            "k": ["a", "b", "a"],
+            "v": [1, 2, 3],
+            "u": pl.Series([1, 2, 3], dtype=pl.UInt32),
+        }
     )
     conn.register("kv", df)
     out = conn.sql("SELECT k, sum(v) AS s, sum(u) AS su FROM kv GROUP BY k ORDER BY k").pl()
@@ -266,7 +270,7 @@ def test_parameter_errors(conn):
     with pytest.raises(arneb.NotSupportedError):
         conn.sql("SELECT :a", {"a": 1})
     with pytest.raises(arneb.NotSupportedError, match="timezone"):
-        conn.sql("SELECT ?", [datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)])
+        conn.sql("SELECT ?", [datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)])
 
 
 def test_ddl_and_dml(conn):
@@ -439,7 +443,7 @@ def test_ctrl_c_stops_the_statement(conn):
 
 
 def test_time_zones_and_other_arrow_types(conn):
-    utc = datetime.timezone.utc
+    utc = datetime.UTC
     noon = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=utc)
     table = pa.table(
         {
@@ -471,14 +475,14 @@ def _query_in_child(queue):
     try:
         fresh = arneb.connect()
         queue.put(("ok", fresh.sql("SELECT 40 + 2 AS n").fetchone()))
-    except BaseException as e:  # report anything, a panic included
+    except BaseException as e:  # noqa: BLE001 - report anything, a panic included
         queue.put(("error", repr(e)))
 
 
 def _query_inherited_in_child(conn, queue):
     try:
         queue.put(("ok", conn.sql("SELECT sum(x) FROM forked").fetchone()))
-    except BaseException as e:
+    except BaseException as e:  # noqa: BLE001 - as above
         queue.put(("error", repr(e)))
 
 

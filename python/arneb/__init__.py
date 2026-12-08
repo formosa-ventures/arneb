@@ -18,7 +18,7 @@ Both connections are also DB-API 2.0 (PEP 249) connections:
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from collections.abc import Sequence
 
 from ._arneb import Result, __version__
 from ._dbapi import (
@@ -61,8 +61,8 @@ paramstyle = "qmark"
 
 
 def connect(
-    memory_limit: Optional[int] = None,
-    file_roots: Optional[Sequence[str]] = None,
+    memory_limit: int | None = None,
+    file_roots: Sequence[str] | None = None,
     read_only: bool = False,
 ) -> Connection:
     """Opens an in-process engine with no tables.
@@ -79,12 +79,12 @@ def connect(
 
 def remote(
     url: str,
-    token: Optional[str] = None,
+    token: str | None = None,
     *,
-    user: Optional[str] = None,
-    catalog: Optional[str] = None,
-    schema: Optional[str] = None,
-    max_rows: Optional[int] = 10000,
+    user: str | None = None,
+    catalog: str | None = None,
+    schema: str | None = None,
+    max_rows: int | None = 10000,
     timeout: float = 60.0,
 ) -> RemoteConnection:
     """A connection to an Arneb server's HTTP API at ``url`` (its Web port,
@@ -108,38 +108,37 @@ def remote(
 
 
 __all__ = [
-    "connect",
-    "remote",
-    "Connection",
-    "RemoteConnection",
-    "BaseConnection",
-    "Cursor",
-    "Result",
-    "apilevel",
-    "threadsafety",
-    "paramstyle",
-    "Warning",
-    "Error",
-    "InterfaceError",
-    "DatabaseError",
-    "DataError",
-    "OperationalError",
-    "IntegrityError",
-    "InternalError",
-    "ProgrammingError",
-    "NotSupportedError",
-    "STRING",
     "BINARY",
-    "NUMBER",
     "DATETIME",
+    "NUMBER",
     "ROWID",
-    "Date",
-    "Time",
-    "Timestamp",
+    "STRING",
+    "BaseConnection",
     "Binary",
+    "Connection",
+    "Cursor",
+    "DataError",
+    "DatabaseError",
+    "Date",
     "DateFromTicks",
+    "Error",
+    "IntegrityError",
+    "InterfaceError",
+    "InternalError",
+    "NotSupportedError",
+    "OperationalError",
+    "ProgrammingError",
+    "RemoteConnection",
+    "Result",
+    "Time",
     "TimeFromTicks",
+    "Timestamp",
     "TimestampFromTicks",
+    "Warning",
     "__version__",
+    "apilevel",
+    "connect",
+    "paramstyle",
+    "remote",
+    "threadsafety",
 ]
-

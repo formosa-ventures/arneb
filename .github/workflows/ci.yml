@@ -224,3 +224,117 @@ jobs:
         env:
           ARNEB_BIN: ${{ github.workspace }}/target/release/arneb
           ARNEB_REQUIRE_REMOTE_TESTS: "1"
+
+  python-lint:
+    # ruff over the package and its tests (config: [tool.ruff] in
+    # python/pyproject.toml). The version is pinned because ruff's default
+    # rule set changes between releases; move it on purpose.
+    name: Python lint (ruff)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - working-directory: python
+        run: |
+          uvx ruff@0.17.6 check arneb tests
+          uvx ruff@0.17.6 format --check arneb tests
+
+  python-test-lowest:
+    # The dependency floors pyproject.toml promises (the `test` extra:
+    # pytest, pyarrow, pandas, polars), on the oldest supported Python.
+    # `lowest-direct` lowers only direct requirements, so they are read from
+    # pyproject.toml (`-r --extra test`), not through the wheel's extras
+    # (which would make them transitive and resolve to the newest); their
+    # own dependencies (numpy, ...) resolve to the newest that fit.
+    name: Python tests (3.11, lowest dependencies)
+    runs-on: ubuntu-26.04
+    needs: [python-wheel, build]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-wheel
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: arneb-release
+          path: target/release
+      - run: chmod +x target/release/arneb
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install (lowest direct dependencies)
+        run: |
+          uv venv --python "$(which python)" .venv
+          uv pip install --python .venv --resolution lowest-direct -r python/pyproject.toml --extra test
+          uv pip install --python .venv --no-deps dist/*.whl
+          uv pip list --python .venv
+      - run: .venv/bin/pytest python/tests -v
+        env:
+          ARNEB_BIN: ${{ github.workspace }}/target/release/arneb
+          ARNEB_REQUIRE_REMOTE_TESTS: "1"
+
+  python-test-macos:
+    # The oldest and newest supported Python on macOS. The CI wheel is built
+    # on Linux, so this job builds its own (arm64, abi3) with maturin.
+    # Embedded tests only: the remote tests need the server binary, and
+    # building it here would add a full release build of the server workspace
+    # (and the web frontend it embeds) on a macOS runner per run; the remote
+    # client is pure Python (urllib) and is covered by the Linux jobs.
+    # test_remote.py skips itself without ARNEB_BIN.
+    name: Python tests (macOS, ${{ matrix.python }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python -> target
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install "maturin>=1.9.4,<2"
+      - run: maturin build --release --manifest-path python/Cargo.toml --out dist
+      - run: pip install dist/*.whl pytest pyarrow pandas polars
+      # From the repository root, as in python-test.
+      - run: pytest python/tests -v
+
+  python-test-prerelease:
+    # The next CPython, while it is still a pre-release: catches breakage
+    # before it ships. Allowed to fail. pyarrow, pandas and polars are
+    # installed only from wheels, one at a time, and skipped when there is
+    # none for this CPython yet; the tests that need them importorskip.
+    name: Python tests (3.16 pre-release)
+    runs-on: ubuntu-26.04
+    needs: [python-wheel, build]
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-wheel
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: arneb-release
+          path: target/release
+      - run: chmod +x target/release/arneb
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.16"
+          allow-prereleases: true
+      - run: pip install dist/*.whl pytest
+      - name: Install optional dataframe libraries that have wheels
+        run: |
+          for pkg in pyarrow pandas polars; do
+            pip install --only-binary=:all: "$pkg" || echo "::notice::no $pkg wheel for this CPython; its tests skip"
+          done
+      - run: pytest python/tests -v
+        env:
+          ARNEB_BIN: ${{ github.workspace }}/target/release/arneb
+          ARNEB_REQUIRE_REMOTE_TESTS: "1"

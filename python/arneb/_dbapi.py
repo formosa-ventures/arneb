@@ -6,14 +6,15 @@ from __future__ import annotations
 import datetime
 import re
 import time
-from typing import Any, Iterator, List, Optional, Sequence
+from collections.abc import Iterator, Sequence
+from typing import Any, Self
 
 from . import exceptions
 from ._arneb import NativeConnection, Result
 
 # A statement whose result is a row count, not rows: its first keyword,
 # after comments.
-_COMMENTS = re.compile(r"(\s+|--[^\n]*\n?|/\*.*?\*/)", re.S)
+_COMMENTS = re.compile(r"(\s+|--[^\n]*\n?|/\*.*?\*/)", re.DOTALL)
 _COUNTED = {"insert", "delete", "update", "merge", "copy", "create"}
 
 
@@ -36,15 +37,15 @@ class Cursor:
     #: Rows ``fetchmany`` returns by default.
     arraysize: int = 1
 
-    def __init__(self, connection: "BaseConnection") -> None:
+    def __init__(self, connection: BaseConnection) -> None:
         self.connection = connection
-        self._result: Optional[Result] = None
-        self._description: Optional[List[tuple]] = None
+        self._result: Result | None = None
+        self._description: list[tuple] | None = None
         self._rowcount = -1
         self._closed = False
 
     @property
-    def description(self) -> Optional[List[tuple]]:
+    def description(self) -> list[tuple] | None:
         """Per column of the last result ``(name, type_code, None, None,
         precision, scale, null_ok)``; ``None`` for a statement without
         rows (DDL, DML) or before any."""
@@ -66,7 +67,7 @@ class Cursor:
             raise exceptions.ProgrammingError("no statement with rows has been executed")
         return self._result
 
-    def execute(self, operation: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
+    def execute(self, operation: str, parameters: Sequence[Any] | None = None) -> Cursor:
         """Runs ``operation``, binding ``parameters`` to its ``?``
         placeholders. Returns the cursor."""
         self._check()
@@ -90,7 +91,7 @@ class Cursor:
             self._rowcount = len(result)
         return self
 
-    def executemany(self, operation: str, seq_of_parameters: Sequence[Sequence[Any]]) -> "Cursor":
+    def executemany(self, operation: str, seq_of_parameters: Sequence[Sequence[Any]]) -> Cursor:
         """Runs ``operation`` once per parameter sequence. ``rowcount`` is
         the total rows changed."""
         self._check()
@@ -104,15 +105,15 @@ class Cursor:
         self._rowcount = total if counted else -1
         return self
 
-    def fetchone(self) -> Optional[tuple]:
+    def fetchone(self) -> tuple | None:
         """The next row, or ``None``."""
         return self._rows().fetchone()
 
-    def fetchmany(self, size: Optional[int] = None) -> List[tuple]:
+    def fetchmany(self, size: int | None = None) -> list[tuple]:
         """The next ``size`` rows (default ``arraysize``)."""
         return self._rows().fetchmany(self.arraysize if size is None else size)
 
-    def fetchall(self) -> List[tuple]:
+    def fetchall(self) -> list[tuple]:
         """The remaining rows."""
         return self._rows().fetchall()
 
@@ -136,16 +137,16 @@ class Cursor:
     def setinputsizes(self, sizes: Any) -> None:
         """Does nothing (DB-API)."""
 
-    def setoutputsize(self, size: Any, column: Optional[int] = None) -> None:
+    def setoutputsize(self, size: Any, column: int | None = None) -> None:
         """Does nothing (DB-API)."""
 
     def __iter__(self) -> Iterator[tuple]:
         return iter(self._rows())
 
-    def __enter__(self) -> "Cursor":
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
 
@@ -153,14 +154,14 @@ class BaseConnection:
     """What the embedded and the remote connection share: ``sql``, the
     DB-API ``cursor``, ``commit`` and ``close``."""
 
-    def sql(self, query: str, params: Optional[Sequence[Any]] = None) -> Result:
+    def sql(self, query: str, params: Sequence[Any] | None = None) -> Result:
         raise NotImplementedError
 
     def cursor(self) -> Cursor:
         """A new DB-API cursor."""
         return Cursor(self)
 
-    def execute(self, query: str, params: Optional[Sequence[Any]] = None) -> Cursor:
+    def execute(self, query: str, params: Sequence[Any] | None = None) -> Cursor:
         """A new cursor with ``query`` executed on it."""
         return self.cursor().execute(query, params)
 
@@ -174,10 +175,10 @@ class BaseConnection:
     def close(self) -> None:
         raise NotImplementedError
 
-    def __enter__(self) -> "BaseConnection":
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
 
@@ -188,14 +189,14 @@ class Connection(BaseConnection):
 
     def __init__(
         self,
-        memory_limit: Optional[int] = None,
-        file_roots: Optional[Sequence[str]] = None,
+        memory_limit: int | None = None,
+        file_roots: Sequence[str] | None = None,
         read_only: bool = False,
     ) -> None:
         roots = None if file_roots is None else [str(r) for r in file_roots]
         self._native = NativeConnection(memory_limit, roots, read_only)
 
-    def sql(self, query: str, params: Optional[Sequence[Any]] = None) -> Result:
+    def sql(self, query: str, params: Sequence[Any] | None = None) -> Result:
         """Runs one SQL statement and returns its result. ``params`` binds
         the ``?`` (or ``$1``, ``$2``, ...) placeholders. Ctrl-C stops it."""
         return self._native.sql(query, params)
@@ -234,7 +235,7 @@ class Connection(BaseConnection):
         ``name``; column types are inferred from its first 8 MiB."""
         self._native.register_csv(name, str(path))
 
-    def tables(self) -> List[str]:
+    def tables(self) -> list[str]:
         """The registered tables' names, sorted."""
         return self._native.tables()
 
@@ -302,5 +303,3 @@ def TimeFromTicks(ticks: float) -> datetime.time:
 
 def TimestampFromTicks(ticks: float) -> datetime.datetime:
     return Timestamp(*time.localtime(ticks)[:6])
-
-

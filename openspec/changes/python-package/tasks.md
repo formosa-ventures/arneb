@@ -33,6 +33,10 @@
 - [x] 5.2 `python-wheels.yml` (manual): macOS arm64 / x86_64, Linux x86_64 / aarch64 wheels and the sdist as artifacts, no publishing
 - [x] 5.3 release-please bumps `python/Cargo.toml`; the release workflow syncs `python/Cargo.lock`
 - [x] 5.4 `docs/guide/python.md` + sidebar, README "Try it", roadmap ("in review")
+- [x] 5.5 `ci.yml` `python-lint`: `ruff check` / `ruff format --check` (pinned ruff; `[tool.ruff]` in `python/pyproject.toml`, `target-version = "py311"`)
+- [x] 5.6 `ci.yml` `python-test-macos`: own maturin wheel, embedded tests on 3.11 and 3.15
+- [x] 5.7 `ci.yml` `python-test-lowest`: `uv pip install --resolution lowest-direct` of the `test` extra on 3.11 (floors pyarrow 15, pandas 1.5, polars 1.0, pytest 7 hold)
+- [x] 5.8 `ci.yml` `python-test-prerelease`: the next CPython pre-release (3.16), allowed to fail
 
 ## 6. Follow-ups (not in this change)
 

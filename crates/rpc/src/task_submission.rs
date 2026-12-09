@@ -124,14 +124,18 @@ pub async fn notify_dynamic_filter(
 
 /// Coord → worker: cancel every task of `query_id` on that worker
 /// (admission-control D4). Idempotent; an unknown query is a no-op ack.
+/// Reuses the worker's channel in [`crate::query_channels`].
 pub async fn cancel_query(
     worker_address: &str,
     query_id: arneb_common::QueryId,
 ) -> Result<(), String> {
-    cancel_query_with(worker_address, query_id, cluster_security()).await
+    crate::query_channels()
+        .cancel_query(worker_address, query_id)
+        .await
 }
 
-/// [`cancel_query`] with explicit cluster security instead of the installed one.
+/// [`cancel_query`] with explicit cluster security instead of the installed
+/// one, over a connection of its own.
 pub async fn cancel_query_with(
     worker_address: &str,
     query_id: arneb_common::QueryId,
@@ -171,18 +175,15 @@ pub async fn ping_with(
 }
 
 /// Coord → worker: `query_id` finished, so drop its tasks and buffers on
-/// that worker. Idempotent; an unknown query is a no-op ack.
+/// that worker. Idempotent; an unknown query is a no-op ack. Reuses the
+/// worker's channel in [`crate::query_channels`].
 pub async fn release_query(
     worker_address: &str,
     query_id: arneb_common::QueryId,
 ) -> Result<(), String> {
-    query_action(
-        worker_address,
-        "release_query",
-        query_id,
-        cluster_security(),
-    )
-    .await
+    crate::query_channels()
+        .release_query(worker_address, query_id)
+        .await
 }
 
 async fn query_action(

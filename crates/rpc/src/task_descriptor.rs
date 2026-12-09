@@ -63,7 +63,7 @@ pub struct TaskDescriptor {
     /// broken pipe) instead. `false` (the default) for producers feeding a
     /// `Limit`-rooted consumer or the coordinator's gather, where an early
     /// consumer-drop is a legitimate `LIMIT` short-circuit. Computed by the
-    /// coordinator via [`arneb_planner::LogicalPlan::may_stop_input_early`].
+    /// coordinator via `arneb_planner::LogicalPlan::may_stop_input_early`.
     #[serde(default)]
     pub must_drain: bool,
     /// runtime-config: the coordinator's catalog set the query was planned

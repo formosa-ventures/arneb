@@ -41,6 +41,13 @@ pub struct TaskDescriptor {
     /// flag pattern (Apache-2.0). Default `false` keeps prior semantics.
     #[serde(default)]
     pub broadcast: bool,
+    /// How many consumer tasks read this task's broadcast output, as
+    /// consumers `0..n` (the `partition_id` of their tickets). Once all of
+    /// them have read it to the end the worker frees the buffer without
+    /// waiting for `release_query` (#181). `0` (the default): unknown, the
+    /// buffer waits for `release_query` or the cleanup ceiling.
+    #[serde(default)]
+    pub broadcast_consumers: u32,
     /// Source exchange addresses: (task_id_str, worker_flight_address).
     pub source_exchanges: Vec<SourceExchange>,
     /// Multi-worker scan parallelism `M`: how many parallel tasks the
@@ -93,8 +100,9 @@ pub struct SourceExchange {
     pub source_task_id: String,
     /// The Flight RPC address of the worker holding the data.
     pub flight_address: String,
-    /// The partition index to fetch. Ignored when `broadcast = true` —
-    /// the consumer pulls the full upstream output regardless of partition.
+    /// The partition index to fetch. When `broadcast = true` the consumer
+    /// pulls the full upstream output, and this is the consumer task's
+    /// index instead, so the producer knows when every consumer is done.
     pub partition_id: u32,
     /// B.1 (2026-05-20): mirror of [`TaskDescriptor::broadcast`] on the
     /// consumer side. When `true`, the worker's `ExchangeExec` should

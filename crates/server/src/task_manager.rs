@@ -124,6 +124,14 @@ pub enum TaskStatus {
 /// How long a cancelled query's tombstone refuses its late tasks: the
 /// cleanup ceiling, by which an orphaned task would have been freed anyway.
 const TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// How often a finished task's cleanup checks whether its output was read.
+const CLEANUP_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a broadcast buffer every consumer has read stays registered,
+/// with no stream opening or closing, before it is freed (#181). It covers a
+/// consumer whose connection broke after the last frame left: the client's
+/// keep-alive (10 s interval, 20 s timeout) notices, then it resumes the
+/// read (#139) within a second.
+const BROADCAST_RESUME_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 /// Most tombstones kept at once; past it the oldest is dropped.
 const MAX_TOMBSTONES: usize = 4096;
 
@@ -220,6 +228,8 @@ pub struct TaskManager {
     /// the error when the pull does not bring it. `None` keeps the old
     /// behaviour (the scan is skipped and planning reports it).
     catalog_puller: Option<(crate::catalogs::CatalogPuller, String)>,
+    /// [`CLEANUP_POLL`] and [`BROADCAST_RESUME_GRACE`]; tests shorten them.
+    cleanup_timing: (std::time::Duration, std::time::Duration),
 }
 
 impl TaskManager {
@@ -277,6 +287,7 @@ impl TaskManager {
             query_pools: Arc::new(Mutex::new(HashMap::new())),
             query_tasks: Arc::new(Mutex::new(QueryTasks::default())),
             catalog_puller: None,
+            cleanup_timing: (CLEANUP_POLL, BROADCAST_RESUME_GRACE),
         }
     }
 
@@ -290,6 +301,17 @@ impl TaskManager {
         worker_id: String,
     ) -> Self {
         self.catalog_puller = Some((puller, worker_id));
+        self
+    }
+
+    /// Shorten the cleanup poll and the broadcast resume grace.
+    #[cfg(test)]
+    fn with_cleanup_timing(
+        mut self,
+        poll: std::time::Duration,
+        broadcast_grace: std::time::Duration,
+    ) -> Self {
+        self.cleanup_timing = (poll, broadcast_grace);
         self
     }
 
@@ -624,9 +646,13 @@ impl TaskManager {
             emit_memory_profile(&task_id_for_cleanup, &manager.memory_pool);
 
             // Consume-aware cleanup: poll every 5 s until all receivers
-            // have been taken by consumers (do_get), then drop the entry.
-            // 600 s safety ceiling for tasks whose consumers never connect
-            // (query cancelled, coordinator crashed, broadcast buffers).
+            // have been taken by consumers (do_get), or every expected
+            // consumer has read a broadcast buffer to the end (#181), then
+            // drop the entry. 600 s safety ceiling for tasks whose consumers
+            // never connect (query cancelled, coordinator crashed, a
+            // broadcast with an unknown consumer count or a producer still
+            // running under a satisfied LIMIT that `release_query` missed).
+            let (poll, broadcast_grace) = manager.cleanup_timing;
             let flight_state = manager.flight_state.clone();
             let task_statuses = Arc::clone(&manager.task_statuses);
             let df_collectors = Arc::clone(&manager.df_collectors);
@@ -634,7 +660,7 @@ impl TaskManager {
             tokio::spawn(async move {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(poll).await;
                     if tokio::time::Instant::now() >= deadline {
                         break;
                     }
@@ -642,8 +668,18 @@ impl TaskManager {
                         Some(arneb_rpc::BufferKind::Partitioned(buf)) => {
                             buf.lock().await.all_receivers_taken()
                         }
+                        Some(arneb_rpc::BufferKind::Broadcast(buf)) => {
+                            let consumed = buf.fully_consumed(broadcast_grace);
+                            if consumed {
+                                tracing::debug!(
+                                    target: "arneb::cluster",
+                                    task_id = %task_id_for_cleanup,
+                                    "broadcast output read by every consumer, freed"
+                                );
+                            }
+                            consumed
+                        }
                         None => true,
-                        _ => false,
                     };
                     if consumed {
                         break;
@@ -935,7 +971,10 @@ impl TaskManager {
                     format!("broadcast task expected output_partitions=1, got {n_out}").into(),
                 );
             }
-            let bbuf = Arc::new(arneb_rpc::BroadcastOutputBuffer::new(output_schema_arrow));
+            let bbuf = Arc::new(
+                arneb_rpc::BroadcastOutputBuffer::new(output_schema_arrow)
+                    .with_expected_consumers(descriptor.broadcast_consumers as usize),
+            );
             let failure_flag = bbuf.failure_handle();
             self.flight_state
                 .register_broadcast_buffer(task_id_str.clone(), Arc::clone(&bbuf));
@@ -2484,11 +2523,164 @@ mod tests {
             pending_dynamic_filters: Vec::new(),
             output_hash_columns: Vec::new(),
             broadcast: false,
+            broadcast_consumers: 0,
             source_exchanges: Vec::new(),
             scan_task_count: 1,
             must_drain: false,
             catalog_version: None,
         }
+    }
+
+    /// A worker serving Flight on a free port whose `memory.default.t`
+    /// holds `rows` ids, running a broadcast task of query `q` that scans
+    /// it for `consumers` consumer tasks, with a 50 ms cleanup poll and a
+    /// 300 ms resume grace. Returns the worker, its address and the key of
+    /// the task's buffer.
+    async fn broadcast_worker(rows: i32, consumers: u32) -> (TaskManager, String, String) {
+        use arneb_connectors::memory::{
+            MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable,
+        };
+        use arneb_execution::memory_pool::UnboundedMemoryPool;
+
+        let ids = Int32Array::from((0..rows).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema(), vec![Arc::new(ids)]).unwrap();
+        let table = Arc::new(MemoryTable::new(
+            vec![arneb_common::types::ColumnInfo {
+                name: "id".into(),
+                data_type: arneb_common::types::DataType::Int32,
+                nullable: false,
+            }],
+            vec![batch],
+        ));
+        let mem_schema = Arc::new(MemorySchema::new());
+        mem_schema.register_table("t", table);
+        let catalog = Arc::new(MemoryCatalog::new());
+        catalog.register_schema("default", mem_schema);
+        let cm = Arc::new(CatalogManager::new("memory", "default"));
+        cm.register_catalog("memory", catalog.clone());
+        let registry = ConnectorRegistry::new();
+        registry.register(
+            "memory",
+            Arc::new(MemoryConnectorFactory::new(catalog, "default")),
+        );
+        let statement = arneb_sql_parser::parse("SELECT id FROM t").unwrap();
+        let plan = arneb_planner::QueryPlanner::new(&cm)
+            .plan_statement(&statement)
+            .await
+            .unwrap();
+
+        let mut state = FlightState::new();
+        let tm = TaskManager::new(
+            state.clone(),
+            cm,
+            Arc::new(registry),
+            Arc::new(UnboundedMemoryPool::new()),
+        )
+        .with_cleanup_timing(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(300),
+        );
+        let for_status = tm.clone();
+        state.set_task_status_callback(Arc::new(move |id| for_status.task_status_as_response(id)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(arneb_rpc::__serve_flight_for_test(listener, state));
+
+        let q = QueryId::new();
+        let mut task = descriptor(q);
+        task.plan_json = serde_json::to_string(&plan).unwrap();
+        task.broadcast = true;
+        task.broadcast_consumers = consumers;
+        tm.handle_task(task);
+        (tm, addr, format!("{q}.1.0"))
+    }
+
+    /// Read consumer `consumer`'s ticket of broadcast `key` to the end.
+    async fn read_broadcast(addr: &str, key: &str, consumer: usize) -> usize {
+        let mut stream = arneb_rpc::ExchangeClient::new(addr)
+            .fetch_partition(key, consumer)
+            .await
+            .unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.unwrap().num_rows();
+        }
+        rows
+    }
+
+    /// Poll `done` every 20 ms for up to `within`.
+    async fn eventually(within: std::time::Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        done()
+    }
+
+    /// #181: once every expected consumer has read a broadcast buffer to
+    /// the end, the cleanup frees it and the query leaves this worker,
+    /// without a `release_query`. Until the last consumer has, it stays,
+    /// and the consumers that are done can still resume a read.
+    #[tokio::test]
+    async fn broadcast_buffer_is_freed_once_every_consumer_read_it() {
+        let (tm, addr, key) = broadcast_worker(10_000, 2).await;
+        assert_eq!(read_broadcast(&addr, &key, 0).await, 10_000);
+        assert_eq!(read_broadcast(&addr, &key, 0).await, 10_000, "re-read");
+
+        // Well past the poll and the grace: consumer 1 has not read it.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(tm.flight_state.get_buffer(&key).is_some());
+        assert_eq!(tm.active_queries(), 1);
+
+        assert_eq!(read_broadcast(&addr, &key, 1).await, 10_000);
+        assert!(
+            eventually(std::time::Duration::from_secs(10), || tm
+                .flight_state
+                .get_buffer(&key)
+                .is_none())
+            .await,
+            "the buffer was not freed"
+        );
+        assert_eq!(tm.active_queries(), 0);
+        assert!(tm.task_status(&key).is_none());
+    }
+
+    /// #181: a draining worker whose only query is a broadcast its
+    /// consumers have read ends the drain without a `release_query`, long
+    /// before the drain timeout.
+    #[tokio::test]
+    async fn draining_worker_exits_once_its_broadcast_is_consumed() {
+        let (tm, addr, key) = broadcast_worker(1_000, 1).await;
+        assert!(
+            eventually(std::time::Duration::from_secs(10), || tm.active_queries()
+                == 1)
+            .await
+        );
+        let timeout = std::time::Duration::from_secs(60);
+        let started = tokio::time::Instant::now();
+        let drained = tokio::spawn({
+            let tm = tm.clone();
+            async move {
+                crate::drain::wait_until_idle(
+                    || tm.active_queries(),
+                    || false,
+                    std::time::Duration::ZERO,
+                    timeout,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            }
+        });
+        assert_eq!(read_broadcast(&addr, &key, 0).await, 1_000);
+        assert!(matches!(
+            drained.await.unwrap(),
+            crate::drain::DrainOutcome::Idle
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(tm.flight_state.get_buffer(&key).is_none());
     }
 
     /// #145: a cancel that reaches the worker before the query's task is

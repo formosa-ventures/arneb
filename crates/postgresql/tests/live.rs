@@ -519,7 +519,7 @@ async fn expression_topn_sql_plans_keep_global_candidates() {
         ("SELECT id FROM all_types ORDER BY LENGTH(c_text) DESC NULLS LAST LIMIT 2", vec![2, 1]),
         ("SELECT id FROM all_types ORDER BY LENGTH(c_text) + 1 DESC NULLS LAST LIMIT 2", vec![2, 1]),
         ("SELECT id FROM all_types ORDER BY (c_dec + CAST(1 AS DECIMAL(12,2))) * CAST(2 AS DECIMAL(12,2)) DESC NULLS LAST LIMIT 2", vec![1, 2]),
-        ("SELECT id FROM all_types ORDER BY ABS(c_int4) DESC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY ABS(id - 2) DESC, id ASC LIMIT 2", vec![1, 3]),
         ("SELECT id FROM all_types ORDER BY c_int4 IS NULL DESC, id ASC LIMIT 2", vec![3, 1]),
         (
             "SELECT id FROM keyed ORDER BY grp * 2 DESC, id DESC LIMIT 2",
@@ -577,6 +577,60 @@ async fn expression_topn_sql_plans_keep_global_candidates() {
     }
 }
 
+/// ABS of an integer keeps its type, so ABS of the type's smallest value is
+/// an error whether PostgreSQL computes it (pushed TopN) or Arneb does.
+#[tokio::test]
+async fn abs_of_the_smallest_integer_fails_pushed_or_local() {
+    use arneb_catalog::CatalogManager;
+    use arneb_planner::{LogicalOptimizer, PlanFragmenter, QueryPlanner};
+
+    let url = require_postgres!();
+    for pushdown in [true, false] {
+        let cat = Arc::new(catalog(&url, |c| c.topn_pushdown_enabled = pushdown).await);
+        let source = source(&cat, "arneb_test", "all_types").await;
+        let manager = CatalogManager::new("pg", "arneb_test");
+        manager.register_catalog("pg", cat);
+        // Row 2 holds -2147483648 in c_int4, row 1 -32768 and the smallest
+        // BIGINT in c_int2 and c_int8.
+        for column in ["c_int2", "c_int4", "c_int8"] {
+            let sql = format!("SELECT id FROM all_types ORDER BY ABS({column}) DESC LIMIT 2");
+            let statement = arneb_sql_parser::parse(&sql).unwrap();
+            let (plan, _) = QueryPlanner::new(&manager)
+                .plan_statement_with_context(&statement)
+                .await
+                .unwrap();
+            let plan = LogicalOptimizer::default_rules().optimize(plan).unwrap();
+            let mut ctx = arneb_execution::ExecutionContext::new();
+            ctx.register_data_source("all_types", source.clone());
+            // With pushdown, run the source fragment: PostgreSQL computes
+            // ABS there. Without, Arneb computes it in the local plan.
+            let exec = if pushdown {
+                let fragment = PlanFragmenter::new()
+                    .with_worker_count(2)
+                    .fragment(plan.clone());
+                let exec = ctx
+                    .create_physical_plan(&fragment.source_fragments[0].root)
+                    .unwrap();
+                assert_eq!(exec.display_name(), "RemoteTopNExec", "{sql}");
+                exec
+            } else {
+                ctx.create_physical_plan(&plan).unwrap()
+            };
+            let e = match exec.execute(0).await {
+                Ok(stream) => collect_stream(stream)
+                    .await
+                    .expect_err(&format!("{sql} (pushdown {pushdown})"))
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                e.contains("out of range"),
+                "{sql} (pushdown {pushdown}): {e}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn expression_topn_rejects_inexact_orderings() {
     let url = require_postgres!();
@@ -593,9 +647,10 @@ async fn expression_topn_rejects_inexact_orderings() {
             order_by: None,
             span: None,
         },
+        // ABS of a decimal is DOUBLE in Arneb (#495); integers are pushed.
         PlanExpr::Function {
             name: "abs".into(),
-            args: vec![col(4)],
+            args: vec![col(7)],
             distinct: false,
             order_by: None,
             span: None,

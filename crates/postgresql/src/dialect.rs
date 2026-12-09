@@ -222,13 +222,19 @@ fn analyze_sort_expr(
                     format!("(pg_catalog.char_length({})::bigint)", arg.sql),
                     DataType::Int64,
                 ),
-                // Narrow integer ABS returns f64 in Arneb; allow it only at the root.
+                // ABS of an integer keeps its type and fails on the type's
+                // smallest value, in Arneb (as in Trino) and in PostgreSQL
+                // alike, so it is pushed as is. Kept to the root of a sort key.
                 TopNFunction::Abs
-                    if root && matches!(arg.data_type, DataType::Int16 | DataType::Int32) =>
+                    if root
+                        && matches!(
+                            arg.data_type,
+                            DataType::Int16 | DataType::Int32 | DataType::Int64
+                        ) =>
                 {
                     (
-                        format!("pg_catalog.abs({}::double precision)", arg.sql),
-                        DataType::Float64,
+                        format!("pg_catalog.abs({})", arg.sql),
+                        arg.data_type.clone(),
                     )
                 }
                 _ => return None,
@@ -637,14 +643,19 @@ mod tests {
             (
                 "root abs",
                 func("ABS", col(0)),
-                Some(r#"pg_catalog.abs("i"::double precision)"#),
+                Some(r#"pg_catalog.abs("i")"#),
             ),
             (
                 "smallint abs",
                 func("abs", col(10)),
-                Some(r#"pg_catalog.abs("small"::double precision)"#),
+                Some(r#"pg_catalog.abs("small")"#),
             ),
-            ("bigint abs", func("abs", col(2)), None),
+            (
+                "bigint abs",
+                func("abs", col(2)),
+                Some(r#"pg_catalog.abs("wide")"#),
+            ),
+            ("decimal abs", func("abs", col(3)), None),
             ("nested abs", func("abs", func("abs", col(0))), None),
             (
                 "abs below comparison",

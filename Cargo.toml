@@ -76,7 +76,6 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 
 # HTTP framework
 axum = "0.8"
-tower-http = { version = "0.7", features = ["cors"] }
 # MCP server (streamable HTTP, served by the coordinator Web port at /mcp)
 rmcp = { version = "3.8.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server", "transport-io"] }
 schemars = "1"

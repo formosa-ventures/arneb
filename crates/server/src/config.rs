@@ -39,16 +39,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub trino: TrinoProtocolConfig,
 
-    /// TLS for the client-facing listeners (pgwire, Trino). Raw file values;
-    /// the effective settings (env applied, validated) are in
-    /// [`AppConfig::tls_settings`].
+    /// TLS for the client-facing listeners (pgwire, Trino); effective
+    /// settings in [`TlsConfig::settings`] after [`AppConfig::load`].
     #[serde(default)]
-    pub tls: Option<TlsConfig>,
-
-    /// Effective TLS settings after env overrides and validation; `None`
-    /// means TLS is off.
-    #[serde(skip)]
-    pub tls_settings: Option<TlsSettings>,
+    pub tls: TlsConfig,
 
     /// Web UI listener (coordinator/standalone only).
     #[serde(default)]
@@ -448,15 +442,40 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// ```
 ///
 /// Setting both `ARNEB_TLS_*_PATH` variables enables TLS without the section.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// After [`AppConfig::load`], [`TlsConfig::settings`] holds the effective
+/// settings (env applied, validated); `None` means TLS is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "TlsSection")]
 pub struct TlsConfig {
-    #[serde(default)]
-    pub cert_path: Option<PathBuf>,
-    #[serde(default)]
-    pub key_path: Option<PathBuf>,
-    #[serde(default)]
-    pub pgwire: Option<String>,
+    /// Effective settings, set by [`TlsConfig::apply_env`]; `None` = off.
+    pub settings: Option<TlsSettings>,
+    /// Whether the file has a `[tls]` section. A section turns TLS on, so
+    /// one without paths is an error, while no section and no path env
+    /// leaves TLS off. Only deserializing a section sets it.
+    present: bool,
+    /// The file's values, kept raw so env overrides apply before
+    /// validation (env > file): a valid `ARNEB_TLS_PGWIRE` still wins over a
+    /// bad file value.
+    file: TlsSection,
+}
+
+/// The `[tls]` keys as written in the file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TlsSection {
+    cert_path: Option<PathBuf>,
+    key_path: Option<PathBuf>,
+    pgwire: Option<String>,
+}
+
+impl From<TlsSection> for TlsConfig {
+    fn from(file: TlsSection) -> Self {
+        Self {
+            settings: None,
+            present: true,
+            file,
+        }
+    }
 }
 
 /// Validated `[tls]` settings.
@@ -468,14 +487,11 @@ pub struct TlsSettings {
 }
 
 impl TlsConfig {
-    /// Apply `ARNEB_TLS_*` overrides (looked up through `env`) on top of the
-    /// file section and validate. `Ok(None)` means TLS is off.
-    pub fn resolve(
-        file: Option<&TlsConfig>,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> Result<Option<TlsSettings>> {
-        let mut c = file.cloned().unwrap_or_default();
-        let section = file.is_some();
+    /// Apply `ARNEB_TLS_*` overrides (looked up through `env`) over the file
+    /// section (env > file > defaults), validate, and store the result in
+    /// [`TlsConfig::settings`].
+    pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let mut c = self.file.clone();
         if let Some(v) = env("ARNEB_TLS_CERT_PATH") {
             c.cert_path = Some(PathBuf::from(v));
         }
@@ -491,13 +507,13 @@ impl TlsConfig {
                 .parse()
                 .map_err(|e| anyhow::anyhow!("[tls] pgwire: {e}"))?,
         };
-        match (c.cert_path, c.key_path) {
-            (Some(cert_path), Some(key_path)) => Ok(Some(TlsSettings {
+        self.settings = match (c.cert_path, c.key_path) {
+            (Some(cert_path), Some(key_path)) => Some(TlsSettings {
                 cert_path,
                 key_path,
                 pgwire,
-            })),
-            (None, None) if !section && c.pgwire.is_none() => Ok(None),
+            }),
+            (None, None) if !self.present && c.pgwire.is_none() => None,
             (Some(_), None) => {
                 bail!("[tls] key_path is required when cert_path is set (or ARNEB_TLS_KEY_PATH)")
             }
@@ -507,7 +523,8 @@ impl TlsConfig {
             (None, None) => bail!(
                 "[tls] cert_path and key_path are required (or ARNEB_TLS_CERT_PATH / ARNEB_TLS_KEY_PATH)"
             ),
-        }
+        };
+        Ok(())
     }
 }
 
@@ -2571,8 +2588,7 @@ impl AppConfig {
                         memory: MemoryConfig::default(),
                         auth: AuthConfig::default(),
                         trino: TrinoProtocolConfig::default(),
-                        tls: None,
-                        tls_settings: None,
+                        tls: TlsConfig::default(),
                         web: WebConfig::default(),
                         admission: AdmissionConfig::default(),
                         agent_api: AgentApiConfig::default(),
@@ -2593,7 +2609,8 @@ impl AppConfig {
         server.validate()?;
         let mut trino = config.trino;
         trino.apply_env_overrides()?;
-        let tls_settings = TlsConfig::resolve(config.tls.as_ref(), |k| std::env::var(k).ok())?;
+        let mut tls = config.tls;
+        tls.apply_env(|k| std::env::var(k).ok())?;
         let mut web = config.web;
         web.apply_env_overrides(|k| std::env::var(k).ok())?;
         let mut admission = config.admission;
@@ -2641,8 +2658,7 @@ impl AppConfig {
             memory: config.memory,
             auth: config.auth,
             trino,
-            tls: config.tls,
-            tls_settings,
+            tls,
             web,
             admission,
             agent_api,
@@ -2837,85 +2853,90 @@ port = 18080
         move |k| map.get(k).cloned()
     }
 
+    /// The presence marker: only a `[tls]` section sets it, even an empty one.
     #[test]
-    fn test_tls_section_omitted_is_off() {
-        let config: AppConfig = toml::from_str("port = 5432").unwrap();
-        assert!(config.tls.is_none());
-        assert_eq!(TlsConfig::resolve(None, env_from(&[])).unwrap(), None);
+    fn test_tls_section_presence() {
+        let none: AppConfig = toml::from_str("port = 5432").unwrap();
+        assert_eq!(none.tls, TlsConfig::default());
+        assert!(!none.tls.present);
+        let empty: AppConfig = toml::from_str("[tls]\n").unwrap();
+        assert!(empty.tls.present);
+        assert_eq!(empty.tls.settings, None);
     }
 
-    #[test]
-    fn test_tls_section_defaults_to_required() {
-        let config: AppConfig = toml::from_str(
-            r#"
-[tls]
-cert_path = "/c.pem"
-key_path = "/k.pem"
-"#,
-        )
-        .unwrap();
-        let tls = TlsConfig::resolve(config.tls.as_ref(), env_from(&[]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(tls.cert_path, PathBuf::from("/c.pem"));
-        assert_eq!(tls.key_path, PathBuf::from("/k.pem"));
-        assert_eq!(tls.pgwire, PgwireTlsMode::Required);
+    /// Effective TLS for a config file body and env, through the same steps
+    /// as [`AppConfig::load`].
+    fn effective_tls(
+        toml_text: &str,
+        env: &[(&str, &str)],
+    ) -> std::result::Result<Option<TlsSettings>, String> {
+        let config: AppConfig = toml::from_str(toml_text).map_err(|e| e.to_string())?;
+        let mut tls = config.tls;
+        tls.apply_env(env_from(env)).map_err(|e| e.to_string())?;
+        Ok(tls.settings)
     }
 
+    /// Every way TLS can be configured, with its outcome. `[tls]` present
+    /// with no paths is an error; no section and no path env is off.
     #[test]
-    fn test_tls_env_overrides_file() {
-        let config: AppConfig = toml::from_str(
-            r#"
-[tls]
-cert_path = "/c.pem"
-key_path = "/k.pem"
-pgwire = "required"
-"#,
-        )
-        .unwrap();
-        let tls = TlsConfig::resolve(
-            config.tls.as_ref(),
-            env_from(&[
-                ("ARNEB_TLS_CERT_PATH", "/env.pem"),
-                ("ARNEB_TLS_PGWIRE", "optional"),
-            ]),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(tls.cert_path, PathBuf::from("/env.pem"));
-        assert_eq!(tls.key_path, PathBuf::from("/k.pem"));
-        assert_eq!(tls.pgwire, PgwireTlsMode::Optional);
-
-        // Both path variables enable TLS without a [tls] section.
-        let tls = TlsConfig::resolve(
-            None,
-            env_from(&[("ARNEB_TLS_CERT_PATH", "/c"), ("ARNEB_TLS_KEY_PATH", "/k")]),
-        )
-        .unwrap();
-        assert!(tls.is_some());
-    }
-
-    #[test]
-    fn test_tls_validation_errors() {
-        let only_cert: AppConfig = toml::from_str("[tls]\ncert_path = \"/c.pem\"\n").unwrap();
-        let err = TlsConfig::resolve(only_cert.tls.as_ref(), env_from(&[])).unwrap_err();
-        assert!(err.to_string().contains("key_path"), "{err}");
-
-        let bad_mode: AppConfig =
-            toml::from_str("[tls]\ncert_path = \"/c\"\nkey_path = \"/k\"\npgwire = \"prefer\"\n")
-                .unwrap();
-        let err = TlsConfig::resolve(bad_mode.tls.as_ref(), env_from(&[])).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("required") && msg.contains("optional"),
-            "{msg}"
-        );
-
-        assert!(toml::from_str::<AppConfig>("[tls]\ncert = \"/c\"\n").is_err());
-
-        let err =
-            TlsConfig::resolve(None, env_from(&[("ARNEB_TLS_PGWIRE", "optional")])).unwrap_err();
-        assert!(err.to_string().contains("cert_path"), "{err}");
+    fn test_tls_case_table() {
+        const BOTH: &str = "[tls] cert_path and key_path are required \
+                            (or ARNEB_TLS_CERT_PATH / ARNEB_TLS_KEY_PATH)";
+        const NO_KEY: &str =
+            "[tls] key_path is required when cert_path is set (or ARNEB_TLS_KEY_PATH)";
+        const NO_CERT: &str =
+            "[tls] cert_path is required when key_path is set (or ARNEB_TLS_CERT_PATH)";
+        const BAD_MODE: &str = "[tls] pgwire: ";
+        let on = |c: &str, k: &str, m: PgwireTlsMode| {
+            Ok(Some(TlsSettings {
+                cert_path: PathBuf::from(c),
+                key_path: PathBuf::from(k),
+                pgwire: m,
+            }))
+        };
+        let err = |m: &str| Err::<Option<TlsSettings>, String>(m.to_string());
+        type Outcome = std::result::Result<Option<TlsSettings>, String>;
+        /// (name, file, env, outcome)
+        type Case<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, Outcome);
+        let full = "[tls]\ncert_path = \"/c\"\nkey_path = \"/k\"\n";
+        let cert_env = ("ARNEB_TLS_CERT_PATH", "/ec");
+        let key_env = ("ARNEB_TLS_KEY_PATH", "/ek");
+        use PgwireTlsMode::{Optional, Required};
+        #[rustfmt::skip]
+        let cases: Vec<Case> = vec![
+            ("nothing", "", vec![], Ok(None)),
+            ("other sections only", "port = 5432\n[web]\n", vec![], Ok(None)),
+            ("env: both paths", "", vec![cert_env, key_env], on("/ec", "/ek", Required)),
+            ("env: both paths + pgwire", "", vec![cert_env, key_env, ("ARNEB_TLS_PGWIRE", "optional")], on("/ec", "/ek", Optional)),
+            ("env: cert only", "", vec![cert_env], err(NO_KEY)),
+            ("env: key only", "", vec![key_env], err(NO_CERT)),
+            ("env: pgwire only", "", vec![("ARNEB_TLS_PGWIRE", "optional")], err(BOTH)),
+            ("env: bad pgwire only", "", vec![("ARNEB_TLS_PGWIRE", "prefer")], err(BAD_MODE)),
+            ("file: empty [tls]", "[tls]\n", vec![], err(BOTH)),
+            ("file: [tls] pgwire only", "[tls]\npgwire = \"optional\"\n", vec![], err(BOTH)),
+            ("file: cert only", "[tls]\ncert_path = \"/c\"\n", vec![], err(NO_KEY)),
+            ("file: key only", "[tls]\nkey_path = \"/k\"\n", vec![], err(NO_CERT)),
+            ("file: both paths", full, vec![], on("/c", "/k", Required)),
+            ("file: both paths + optional", "[tls]\ncert_path = \"/c\"\nkey_path = \"/k\"\npgwire = \"optional\"\n", vec![], on("/c", "/k", Optional)),
+            ("file: bad pgwire", "[tls]\ncert_path = \"/c\"\nkey_path = \"/k\"\npgwire = \"prefer\"\n", vec![], err(BAD_MODE)),
+            ("file: empty [tls] + bad pgwire", "[tls]\npgwire = \"prefer\"\n", vec![], err(BAD_MODE)),
+            ("both: empty [tls] + env paths", "[tls]\n", vec![cert_env, key_env], on("/ec", "/ek", Required)),
+            ("both: file cert + env key", "[tls]\ncert_path = \"/c\"\n", vec![key_env], on("/c", "/ek", Required)),
+            ("both: env overrides file", full, vec![cert_env, ("ARNEB_TLS_PGWIRE", "optional")], on("/ec", "/k", Optional)),
+            ("both: env pgwire wins over bad file", "[tls]\ncert_path = \"/c\"\nkey_path = \"/k\"\npgwire = \"prefer\"\n", vec![("ARNEB_TLS_PGWIRE", "required")], on("/c", "/k", Required)),
+            ("both: bad env pgwire over good file", full, vec![("ARNEB_TLS_PGWIRE", "prefer")], err(BAD_MODE)),
+            ("file: unknown key", "[tls]\ncert = \"/c\"\n", vec![], err("unknown field `cert`")),
+        ];
+        for (name, file, env, want) in cases {
+            let got = effective_tls(file, &env);
+            match (&got, &want) {
+                (Err(g), Err(w)) => assert!(
+                    g.contains(w.as_str()),
+                    "{name}: got error {g:?}, want {w:?}"
+                ),
+                _ => assert_eq!(got, want, "{name}"),
+            }
+        }
     }
 
     #[test]

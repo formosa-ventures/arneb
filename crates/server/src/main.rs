@@ -399,7 +399,7 @@ fn preflight(config: &AppConfig, role: ServerRole) -> Result<Preflight<'_>> {
     };
     // Client-facing TLS ([tls] / ARNEB_TLS_*): one certificate for pgwire and
     // the Trino listener. Workers serve neither, so they skip loading it.
-    let server_tls = match (&config.tls_settings, role) {
+    let server_tls = match (&config.tls.settings, role) {
         (Some(t), ServerRole::Coordinator | ServerRole::Standalone) => Some(
             ServerTls::load(&t.cert_path, &t.key_path).context("invalid [tls] configuration")?,
         ),
@@ -1340,7 +1340,7 @@ async fn run(
     }
 
     if !matches!(role, ServerRole::Worker) {
-        match &config.tls_settings {
+        match &config.tls.settings {
             Some(t) => tracing::info!(
                 target: "arneb::config",
                 tls_pgwire = t.pgwire.name(),
@@ -1356,7 +1356,7 @@ async fn run(
     }
     let pgwire_tls = server_tls
         .as_ref()
-        .zip(config.tls_settings.as_ref())
+        .zip(config.tls.settings.as_ref())
         .map(|(tls, t)| PgwireTls {
             acceptor: tls.pgwire_acceptor(),
             mode: t.pgwire,

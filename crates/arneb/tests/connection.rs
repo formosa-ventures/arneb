@@ -1044,12 +1044,12 @@ async fn unread_windows_and_narrow_counts_keep_their_results() {
     assert_eq!(first_column(&windowed_count), ["4"]);
 }
 
-/// `ABS`, `CEIL` and `FLOOR` of any integer column are BIGINT when they
-/// run, as the planner types them, so arithmetic, comparisons and
-/// ORDER BY over them work; `abs` of the smallest BIGINT is an error, not
-/// a panic.
+/// `ABS`, `CEIL` and `FLOOR` of an integer column keep its type when they
+/// run, as the planner types them (and as Trino does), so arithmetic,
+/// comparisons and ORDER BY over them work; `abs` of the smallest value
+/// of each width is an error, not a panic.
 #[tokio::test]
-async fn abs_ceil_and_floor_of_integers_are_bigint() {
+async fn abs_ceil_and_floor_of_integers_keep_their_type() {
     let conn = Connection::open_in_memory().unwrap();
     conn.sql("CREATE TABLE t (i INTEGER, s SMALLINT, y TINYINT, b BIGINT)")
         .await
@@ -1080,10 +1080,30 @@ async fn abs_ceil_and_floor_of_integers_are_bigint() {
         .unwrap();
     assert_eq!(first_column(&ordered), ["2", "-3"]);
 
-    let e = conn
-        .sql("SELECT abs(CAST(-9223372036854775807 AS BIGINT) - 1)")
+    for (sql, ty) in [
+        (
+            "SELECT abs(CAST(-9223372036854775807 AS BIGINT) - 1)",
+            "bigint",
+        ),
+        ("SELECT abs(CAST(-2147483648 AS INTEGER))", "integer"),
+        ("SELECT abs(CAST(-32768 AS SMALLINT))", "smallint"),
+        ("SELECT abs(CAST(-128 AS TINYINT))", "tinyint"),
+    ] {
+        let e = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("out of range for abs({ty})")),
+            "{sql}: {e}"
+        );
+    }
+    let typed = conn
+        .sql("SELECT abs(i), abs(s), abs(y), abs(b), ceil(i), floor(s) FROM t LIMIT 1")
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("out of range for abs(bigint)"), "{e}");
+        .unwrap();
+    let types: Vec<String> = typed.batches()[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.data_type().to_string())
+        .collect();
+    assert_eq!(types, ["Int32", "Int16", "Int8", "Int64", "Int32", "Int16"]);
 }

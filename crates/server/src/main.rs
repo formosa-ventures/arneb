@@ -1960,11 +1960,39 @@ struct HeartbeatTarget {
     /// first answer). Shared by clones. A Tokio instant, so paused-time
     /// tests can move it.
     last_answer: std::sync::Arc<std::sync::Mutex<tokio::time::Instant>>,
-    /// The largest coordinator epoch a heartbeat answer named (0: none
-    /// yet, or a coordinator that names none). Epochs grow with each
-    /// coordinator start, so a larger one means the coordinator restarted.
-    /// Shared by clones.
-    coordinator_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The coordinator epochs heartbeat answers have named, and the last
+    /// one. Shared by clones.
+    coordinator_epochs: std::sync::Arc<std::sync::Mutex<AnsweredEpochs>>,
+}
+
+/// The coordinator epochs a worker's heartbeats were answered with (#181).
+///
+/// Epochs are not compared by size: they come from the coordinator's wall
+/// clock, which can be behind the previous coordinator's after a restart.
+/// A query is abandoned when its epoch was answered before and is not the
+/// last one answered: that coordinator has been replaced. An epoch never
+/// answered (a new coordinator's task that arrived before its first
+/// heartbeat answer) is not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AnsweredEpochs {
+    seen: std::collections::HashSet<u64>,
+    last: Option<u64>,
+}
+
+impl AnsweredEpochs {
+    /// Record an answer naming `epoch` (0: a coordinator that names none).
+    fn record(&mut self, epoch: u64) {
+        if epoch != 0 {
+            self.seen.insert(epoch);
+            self.last = Some(epoch);
+        }
+    }
+
+    /// Whether a query planned under `epoch` belongs to a coordinator that
+    /// has since been replaced.
+    fn is_abandoned(&self, epoch: u64) -> bool {
+        self.last.is_some_and(|last| last != epoch) && self.seen.contains(&epoch)
+    }
 }
 
 impl HeartbeatTarget {
@@ -2001,18 +2029,25 @@ impl HeartbeatTarget {
             coordinator_address,
             message,
             last_answer: std::sync::Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
-            coordinator_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            coordinator_epochs: std::sync::Arc::default(),
         }
     }
 
-    /// The epoch of the coordinator answering heartbeats now: the largest
-    /// one an answer named, or `None` before any did.
-    fn coordinator_epoch(&self) -> Option<u64> {
-        Some(
-            self.coordinator_epoch
-                .load(std::sync::atomic::Ordering::SeqCst),
-        )
-        .filter(|e| *e != 0)
+    /// A snapshot of the epochs heartbeat answers have named; `last` is the
+    /// epoch of the coordinator answering now.
+    fn answered_epochs(&self) -> AnsweredEpochs {
+        self.coordinator_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Record a heartbeat answer naming `epoch`.
+    fn record_coordinator_epoch(&self, epoch: u64) {
+        self.coordinator_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(epoch);
     }
 
     /// How long ago the coordinator last answered a heartbeat.
@@ -2044,8 +2079,7 @@ impl HeartbeatTarget {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     tokio::time::Instant::now();
                 if let Some(epoch) = reply.catalog_epoch {
-                    self.coordinator_epoch
-                        .fetch_max(epoch, std::sync::atomic::Ordering::SeqCst);
+                    self.record_coordinator_epoch(epoch);
                 }
                 return Some(reply);
             }
@@ -2267,8 +2301,9 @@ const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// `drain_timeout` passes (after `settle`, see [`drain::wait_until_idle`]).
 ///
 /// Each poll first releases the queries a restarted coordinator abandoned
-/// (#181): ones planned by an older epoch than the one answering
-/// heartbeats now, with every task finished. A coordinator that restarts
+/// (#181): ones planned under an epoch that answered heartbeats before but
+/// is not the one answering now (see [`AnsweredEpochs`]), with every task
+/// finished. A coordinator that restarts
 /// within the heartbeat timeout answers again, so the silence check alone
 /// would leave those outputs waiting for the full drain timeout.
 async fn drain_wait(
@@ -2280,8 +2315,9 @@ async fn drain_wait(
 ) -> drain::DrainOutcome {
     drain::wait_until_idle(
         || {
-            if let Some(epoch) = target.coordinator_epoch() {
-                tasks.release_abandoned(epoch);
+            let answered = target.answered_epochs();
+            if answered.last.is_some() {
+                tasks.release_abandoned(|epoch| answered.is_abandoned(epoch));
             }
             tasks.active_queries()
         },
@@ -3580,9 +3616,7 @@ mod tests {
             "http://127.0.0.1:1".into(),
             arneb_rpc::HeartbeatMessage::new("w1".into(), "http://localhost:1".into(), 8),
         );
-        target
-            .coordinator_epoch
-            .store(epoch, std::sync::atomic::Ordering::SeqCst);
+        target.record_coordinator_epoch(epoch);
         let beats = target.clone();
         tokio::spawn(async move {
             let start = tokio::time::Instant::now();
@@ -3591,9 +3625,7 @@ mod tests {
                 *beats.last_answer.lock().unwrap() = tokio::time::Instant::now();
                 if let Some((after, new_epoch)) = restart {
                     if start.elapsed() >= after {
-                        beats
-                            .coordinator_epoch
-                            .fetch_max(new_epoch, std::sync::atomic::Ordering::SeqCst);
+                        beats.record_coordinator_epoch(new_epoch);
                     }
                 }
             }
@@ -3615,9 +3647,7 @@ mod tests {
             "http://127.0.0.1:1".into(),
             arneb_rpc::HeartbeatMessage::new("w1".into(), "http://localhost:1".into(), 8),
         );
-        target
-            .coordinator_epoch
-            .store(7, std::sync::atomic::Ordering::SeqCst);
+        target.record_coordinator_epoch(7);
         let start = tokio::time::Instant::now();
         let outcome = drain_wait(&target, &tasks, SETTLE, HEARTBEAT_TIMEOUT, DRAIN_TIMEOUT).await;
         assert_eq!(outcome, drain::DrainOutcome::CoordinatorGone(1));
@@ -3694,6 +3724,59 @@ mod tests {
         let outcome = drain_wait(&target, &tasks, SETTLE, HEARTBEAT_TIMEOUT, DRAIN_TIMEOUT).await;
         assert_eq!(outcome, drain::DrainOutcome::TimedOut(1));
         assert_eq!(start.elapsed(), DRAIN_TIMEOUT);
+    }
+
+    /// #181: an epoch is abandoned only once it answered and a different
+    /// one answered after it, whatever their order by size.
+    #[test]
+    fn answered_epochs_mark_only_replaced_coordinators() {
+        let mut epochs = AnsweredEpochs::default();
+        assert!(!epochs.is_abandoned(9), "nothing answered yet");
+        epochs.record(0);
+        assert_eq!(epochs.last, None, "an answer without an epoch");
+        epochs.record(9);
+        assert!(!epochs.is_abandoned(9), "the coordinator answering now");
+        assert!(
+            !epochs.is_abandoned(5),
+            "never answered: a new coordinator's task"
+        );
+        assert!(
+            !epochs.is_abandoned(12),
+            "never answered: a new coordinator's task"
+        );
+        // Restarted with a clock behind the old one.
+        epochs.record(5);
+        assert!(epochs.is_abandoned(9), "replaced");
+        assert!(!epochs.is_abandoned(5));
+        // Restarted again, now ahead.
+        epochs.record(12);
+        assert!(epochs.is_abandoned(9) && epochs.is_abandoned(5));
+        assert!(!epochs.is_abandoned(12));
+    }
+
+    /// #181: epochs come from the wall clock, so a coordinator restarted on
+    /// a clock that is behind answers with a smaller epoch than the old
+    /// one. Its queries are not abandoned: a draining worker keeps their
+    /// finished outputs for its `release_query` (here at 30 s) instead of
+    /// releasing them as if planned by an older coordinator.
+    #[tokio::test(start_paused = true)]
+    async fn drain_keeps_outputs_of_a_coordinator_restarted_with_a_smaller_epoch() {
+        let (tasks, query, _body) = drain_fixture(5, true).await;
+        let target = answering_coordinator(9, Some((std::time::Duration::from_secs(1), 5)));
+        let releaser = tasks.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            releaser.release_query(query);
+        });
+        let start = tokio::time::Instant::now();
+        let outcome = drain_wait(&target, &tasks, SETTLE, HEARTBEAT_TIMEOUT, DRAIN_TIMEOUT).await;
+        assert_eq!(outcome, drain::DrainOutcome::Idle);
+        let waited = start.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_secs(30)
+                && waited <= std::time::Duration::from_secs(31),
+            "released before the new coordinator did: {waited:?}"
+        );
     }
 
     /// Only an answered heartbeat resets how long the coordinator has been
@@ -3793,7 +3876,7 @@ mod tests {
             puller.after_heartbeat(&reply).await
         };
         assert!(!beat().await, "in sync: no pull");
-        assert_eq!(target.coordinator_epoch(), Some(100));
+        assert_eq!(target.answered_epochs().last, Some(100));
 
         // Restart with an in-memory state: new epoch, lower generation.
         *set.lock().unwrap() = arneb_rpc::CatalogSet {
@@ -3804,7 +3887,7 @@ mod tests {
         };
         assert!(beat().await);
         assert_eq!(
-            target.coordinator_epoch(),
+            target.answered_epochs().last,
             Some(200),
             "the drain sees the restart"
         );

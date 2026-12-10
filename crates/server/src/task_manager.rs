@@ -437,16 +437,15 @@ impl TaskManager {
         tasks.running.len()
     }
 
-    /// Release every query planned by a coordinator older than
-    /// `coordinator_epoch` (the epoch the coordinator answers heartbeats
-    /// with now) whose tasks have all finished, so only their outputs are
-    /// left waiting for a `release_query` (#181). The coordinator that
-    /// planned such a query has restarted; the new one holds no record of
-    /// it, so nothing will ever read or release those outputs. A query
-    /// with a task still running, one from the current (or a newer)
-    /// epoch, and one with no epoch are left alone. Returns the number of
+    /// Release every query whose coordinator epoch `abandoned` accepts
+    /// (a coordinator that has since been replaced) and whose tasks have
+    /// all finished, so only their outputs are left waiting for a
+    /// `release_query` (#181). The new coordinator holds no record of such
+    /// a query, so nothing will ever read or release those outputs. A
+    /// query with a task still running, one whose epoch `abandoned`
+    /// rejects, and one with no epoch are left alone. Returns the number of
     /// queries released.
-    pub fn release_abandoned(&self, coordinator_epoch: u64) -> usize {
+    pub fn release_abandoned(&self, abandoned: impl Fn(u64) -> bool) -> usize {
         let abandoned: Vec<(QueryId, u64)> = {
             let tasks = self.query_tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks
@@ -455,7 +454,7 @@ impl TaskManager {
                 .filter_map(|(query_id, entry)| {
                     let epoch = *tasks.epochs.get(query_id)?;
                     let finished = entry.values().flatten().all(|h| h.is_finished());
-                    (epoch < coordinator_epoch && finished).then_some((*query_id, epoch))
+                    (finished && abandoned(epoch)).then_some((*query_id, epoch))
                 })
                 .collect()
         };
@@ -465,7 +464,6 @@ impl TaskManager {
                 target: "arneb::cluster",
                 query_id = %query_id,
                 query_epoch,
-                coordinator_epoch,
                 tasks = released,
                 "outputs of a query from a restarted coordinator released: \
                  the new coordinator will never read or release them"
@@ -2432,10 +2430,10 @@ mod tests {
         assert_eq!(tm.active_queries(), 0);
     }
 
-    /// #181: after a coordinator restart (a newer epoch) only the queries
-    /// of an older epoch whose tasks have all finished are released; a
-    /// running task, a query of the current epoch and an untagged query
-    /// keep waiting for the coordinator.
+    /// #181: after a coordinator restart only the queries of the replaced
+    /// epoch whose tasks have all finished are released; a running task, a
+    /// query of the current epoch and an untagged query keep waiting for
+    /// the coordinator.
     #[tokio::test]
     async fn release_abandoned_takes_only_finished_queries_of_an_older_epoch() {
         use arneb_execution::memory_pool::UnboundedMemoryPool;
@@ -2489,18 +2487,19 @@ mod tests {
         assert_eq!(tm.active_queries(), 4);
 
         // The coordinator still answers with the epoch that planned them.
-        assert_eq!(tm.release_abandoned(1), 0);
+        assert_eq!(tm.release_abandoned(|_| false), 0);
         assert_eq!(tm.active_queries(), 4);
 
-        // It restarted.
-        assert_eq!(tm.release_abandoned(2), 1);
+        // It restarted: epoch 1 is replaced, 2 answers now.
+        let replaced = |epoch| epoch == 1;
+        assert_eq!(tm.release_abandoned(replaced), 1);
         assert!(tm.flight_state.get_buffer(&old_done_key).is_none());
         assert_eq!(tm.active_queries(), 3);
         assert!(!r.is_finished(), "a running task is left alone");
 
         r.abort();
         let _ = r.await;
-        assert_eq!(tm.release_abandoned(2), 1);
+        assert_eq!(tm.release_abandoned(replaced), 1);
         assert_eq!(tm.active_queries(), 2);
     }
 

@@ -120,25 +120,24 @@ impl ScalarFunction for SubstringFunction {
 
         let result: StringArray = (0..str_arr.len())
             .map(|i| {
-                if str_arr.is_null(i) || start_arr.is_null(i) {
+                if str_arr.is_null(i)
+                    || start_arr.is_null(i)
+                    || len_arr.is_some_and(|a| a.is_null(i))
+                {
                     return None;
                 }
                 let s = str_arr.value(i);
-                // SQL SUBSTRING is 1-based
-                let start = (start_arr.value(i) - 1).max(0) as usize;
-                let chars: Vec<char> = s.chars().collect();
-                if start >= chars.len() {
-                    return Some(String::new());
+                let skip = start_arr.value(i).max(1) - 1;
+                let mut chars = s.char_indices();
+                if skip > 0 {
+                    chars.nth(usize::try_from(skip - 1).unwrap_or(usize::MAX));
                 }
-                let end = if let Some(la) = len_arr {
-                    if la.is_null(i) {
-                        return None;
-                    }
-                    (start + la.value(i).max(0) as usize).min(chars.len())
-                } else {
-                    chars.len()
-                };
-                Some(chars[start..end].iter().collect())
+                let suffix = chars.as_str();
+                let end = len_arr
+                    .and_then(|a| usize::try_from(a.value(i).max(0)).ok())
+                    .and_then(|len| suffix.char_indices().nth(len))
+                    .map_or(suffix.len(), |(offset, _)| offset);
+                Some(&suffix[..end])
             })
             .collect();
         Ok(Arc::new(result))
@@ -1311,5 +1310,181 @@ mod tests {
                 Arc::new(StringArray::from(vec!["/"])),
             ])
             .is_err());
+    }
+
+    fn substr(
+        vals: &[Option<&str>],
+        start: &[Option<i64>],
+        len: Option<&[Option<i64>]>,
+    ) -> Vec<Option<String>> {
+        let mut args = vec![strs(vals), make_int64_array(start)];
+        if let Some(l) = len {
+            args.push(make_int64_array(l));
+        }
+        as_str_vec(&SubstringFunction.evaluate(&args).unwrap())
+    }
+
+    #[test]
+    fn substring_counts_characters_not_bytes() {
+        assert_eq!(
+            substr(
+                &[Some("héllo wörld"), Some("臺灣大學"), Some("a😀b")],
+                &[Some(2), Some(3), Some(2)],
+                Some(&[Some(4), Some(2), Some(1)]),
+            ),
+            vec![s("éllo"), s("大學"), s("😀")]
+        );
+        assert_eq!(
+            substr(
+                &[Some("héllo wörld"), Some("臺灣大學")],
+                &[Some(8), Some(2)],
+                None
+            ),
+            vec![s("örld"), s("灣大學")]
+        );
+    }
+
+    #[test]
+    fn substring_past_the_end_is_empty_and_a_long_length_stops_at_the_end() {
+        assert_eq!(
+            substr(
+                &[
+                    Some("hello"),
+                    Some("hello"),
+                    Some("hello"),
+                    Some(""),
+                    Some("héllo")
+                ],
+                &[Some(6), Some(99), Some(4), Some(1), Some(5)],
+                Some(&[Some(1), Some(1), Some(i64::MAX), Some(3), Some(10)]),
+            ),
+            vec![s(""), s(""), s("lo"), s(""), s("o")]
+        );
+        assert_eq!(
+            substr(&[Some("hello"), Some("")], &[Some(6), Some(1)], None),
+            vec![s(""), s("")]
+        );
+    }
+
+    #[test]
+    fn substring_with_a_zero_or_negative_length_is_empty() {
+        assert_eq!(
+            substr(
+                &[Some("hello"), Some("hello"), Some("héllo")],
+                &[Some(1), Some(3), Some(2)],
+                Some(&[Some(0), Some(-2), Some(0)]),
+            ),
+            vec![s(""), s(""), s("")]
+        );
+    }
+
+    /// Current behavior, kept as is here: a start at or below 1 reads from
+    /// the first character. Trino differs for a start of 0 or below; that
+    /// is a separate change.
+    #[test]
+    fn substring_start_at_or_below_one_reads_from_the_first_character() {
+        assert_eq!(
+            substr(
+                &[Some("hello"), Some("hello"), Some("héllo")],
+                &[Some(0), Some(-3), Some(1)],
+                Some(&[Some(2), Some(2), Some(2)]),
+            ),
+            vec![s("he"), s("he"), s("hé")]
+        );
+    }
+
+    #[test]
+    fn substring_is_null_when_any_argument_is_null() {
+        assert_eq!(
+            substr(
+                &[None, Some("hello"), Some("hello")],
+                &[Some(1), None, Some(1)],
+                Some(&[Some(2), Some(2), None]),
+            ),
+            vec![None, None, None]
+        );
+        assert_eq!(
+            substr(&[None, Some("hi")], &[Some(1), None], None),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn substring_of_a_sliced_array_reads_the_sliced_rows() {
+        let full: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("skip me"),
+            Some("héllo"),
+            None,
+            Some("world"),
+            Some("skip too"),
+        ]));
+        let sliced = full.slice(1, 3);
+        let out = SubstringFunction
+            .evaluate(&[
+                sliced,
+                make_int64_array(&[Some(2), Some(1), Some(2)]),
+                make_int64_array(&[Some(3), Some(1), Some(10)]),
+            ])
+            .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(as_str_vec(&out), vec![s("éll"), None, s("orld")]);
+    }
+
+    #[test]
+    fn substring_many_rows_match_a_per_character_reference() {
+        let words = [
+            "",
+            "a",
+            "hello world",
+            "héllo wörld",
+            "臺灣大學資訊系",
+            "a😀b😀c",
+            "  spaced  ",
+        ];
+        let mut vals = Vec::new();
+        let mut starts = Vec::new();
+        let mut lens = Vec::new();
+        let mut expected = Vec::new();
+        for w in words.iter() {
+            for start in -2i64..12 {
+                for len in -1i64..12 {
+                    vals.push(Some(*w));
+                    starts.push(Some(start));
+                    lens.push(Some(len));
+                    let chars: Vec<char> = w.chars().collect();
+                    let st = (start - 1).max(0) as usize;
+                    let e = if st >= chars.len() {
+                        String::new()
+                    } else {
+                        let end = (st + len.max(0) as usize).min(chars.len());
+                        chars[st..end].iter().collect()
+                    };
+                    expected.push(Some(e));
+                }
+            }
+        }
+        assert_eq!(substr(&vals, &starts, Some(&lens)), expected);
+    }
+
+    #[test]
+    fn substring_with_a_null_length_is_null_even_past_the_end() {
+        assert_eq!(
+            substr(
+                &[Some("abc"), Some("abc")],
+                &[Some(2), Some(9)],
+                Some(&[None, None])
+            ),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn substring_with_the_smallest_start_does_not_panic() {
+        let args = vec![
+            strs(&[Some("abc")]),
+            make_int64_array(&[Some(i64::MIN)]),
+            make_int64_array(&[Some(2)]),
+        ];
+        assert!(SubstringFunction.evaluate(&args).is_ok());
     }
 }

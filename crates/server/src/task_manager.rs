@@ -139,6 +139,11 @@ struct QueryTasks {
     /// `submit_task` for the same query does (#145); the tombstone makes
     /// `handle_task` refuse that late task instead of running it orphaned.
     cancelled: HashMap<QueryId, std::time::Instant>,
+    /// The epoch of the coordinator that planned each query in `running`,
+    /// from its tasks' catalog version (#181). A query from an older epoch
+    /// belongs to a coordinator that has since restarted, which will never
+    /// release it. Queries whose tasks carry no epoch are not listed.
+    epochs: HashMap<QueryId, u64>,
 }
 
 impl QueryTasks {
@@ -319,10 +324,25 @@ impl TaskManager {
     /// `cancel_query` can abort it. When the query was already cancelled
     /// the handle is aborted instead, and `false` returned.
     fn track(&self, query_id: QueryId, task_key: &str, handle: tokio::task::AbortHandle) -> bool {
+        self.track_with_epoch(query_id, task_key, handle, None)
+    }
+
+    /// [`track`](Self::track), also recording `epoch`, the epoch of the
+    /// coordinator that planned the query (`None` or 0: unknown).
+    pub(crate) fn track_with_epoch(
+        &self,
+        query_id: QueryId,
+        task_key: &str,
+        handle: tokio::task::AbortHandle,
+        epoch: Option<u64>,
+    ) -> bool {
         let mut tasks = self.query_tasks.lock().unwrap_or_else(|e| e.into_inner());
         if tasks.is_cancelled(query_id, std::time::Instant::now()) {
             handle.abort();
             return false;
+        }
+        if let Some(epoch) = epoch.filter(|e| *e != 0) {
+            tasks.epochs.insert(query_id, epoch);
         }
         tasks
             .running
@@ -386,6 +406,7 @@ impl TaskManager {
             entry.remove(task_key);
             if entry.is_empty() {
                 tasks.running.remove(&query_id);
+                tasks.epochs.remove(&query_id);
             }
         }
     }
@@ -416,6 +437,43 @@ impl TaskManager {
         tasks.running.len()
     }
 
+    /// Release every query planned by a coordinator older than
+    /// `coordinator_epoch` (the epoch the coordinator answers heartbeats
+    /// with now) whose tasks have all finished, so only their outputs are
+    /// left waiting for a `release_query` (#181). The coordinator that
+    /// planned such a query has restarted; the new one holds no record of
+    /// it, so nothing will ever read or release those outputs. A query
+    /// with a task still running, one from the current (or a newer)
+    /// epoch, and one with no epoch are left alone. Returns the number of
+    /// queries released.
+    pub fn release_abandoned(&self, coordinator_epoch: u64) -> usize {
+        let abandoned: Vec<(QueryId, u64)> = {
+            let tasks = self.query_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks
+                .running
+                .iter()
+                .filter_map(|(query_id, entry)| {
+                    let epoch = *tasks.epochs.get(query_id)?;
+                    let finished = entry.values().flatten().all(|h| h.is_finished());
+                    (epoch < coordinator_epoch && finished).then_some((*query_id, epoch))
+                })
+                .collect()
+        };
+        for (query_id, query_epoch) in &abandoned {
+            let released = self.release_query(*query_id);
+            tracing::info!(
+                target: "arneb::cluster",
+                query_id = %query_id,
+                query_epoch,
+                coordinator_epoch,
+                tasks = released,
+                "outputs of a query from a restarted coordinator released: \
+                 the new coordinator will never read or release them"
+            );
+        }
+        abandoned.len()
+    }
+
     fn end_query(&self, query_id: QueryId, released: bool) -> usize {
         let entry = {
             let mut tasks = self.query_tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,6 +482,7 @@ impl TaskManager {
             if !released {
                 tasks.tombstone(query_id, std::time::Instant::now());
             }
+            tasks.epochs.remove(&query_id);
             tasks.running.remove(&query_id)
         };
         let Some(entry) = entry else {
@@ -580,6 +639,7 @@ impl TaskManager {
         let df_collector_key = (descriptor.query_id, descriptor.task_id);
 
         let query_id = descriptor.query_id;
+        let planned_epoch = descriptor.catalog_version.as_ref().map(|v| v.epoch);
         let task_key = task_id_str.clone();
         let report_to = self.coord_address.clone();
         let tracker = self.clone();
@@ -659,7 +719,7 @@ impl TaskManager {
                 TaskManager::untrack(&query_tasks, df_collector_key.0, &task_id_for_cleanup);
             });
         });
-        if tracker.track(query_id, &task_key, handle.abort_handle()) {
+        if tracker.track_with_epoch(query_id, &task_key, handle.abort_handle(), planned_epoch) {
             let _ = start_tx.send(());
         } else {
             tracing::info!(
@@ -2370,6 +2430,78 @@ mod tests {
         assert_eq!(tm.release_query(q), 0);
         assert_eq!(tm.release_query(other), 1);
         assert_eq!(tm.active_queries(), 0);
+    }
+
+    /// #181: after a coordinator restart (a newer epoch) only the queries
+    /// of an older epoch whose tasks have all finished are released; a
+    /// running task, a query of the current epoch and an untagged query
+    /// keep waiting for the coordinator.
+    #[tokio::test]
+    async fn release_abandoned_takes_only_finished_queries_of_an_older_epoch() {
+        use arneb_execution::memory_pool::UnboundedMemoryPool;
+        let tm = manager_with_limit(Arc::new(UnboundedMemoryPool::new()), None);
+        let done = || tokio::spawn(async {});
+        let sleeper = || tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(600)));
+        let (old_done, old_running, current, untagged) = (
+            QueryId::new(),
+            QueryId::new(),
+            QueryId::new(),
+            QueryId::new(),
+        );
+        let old_done_key = format!("{old_done}.1.0");
+        tm.flight_state.register_broadcast_buffer(
+            old_done_key.clone(),
+            Arc::new(arneb_rpc::BroadcastOutputBuffer::new(schema())),
+        );
+        let finished = done();
+        tm.track_with_epoch(old_done, &old_done_key, finished.abort_handle(), Some(1));
+        finished.await.unwrap();
+        // One task finished, one still running.
+        let (f, r) = (done(), sleeper());
+        tm.track_with_epoch(
+            old_running,
+            &format!("{old_running}.1.0"),
+            f.abort_handle(),
+            Some(1),
+        );
+        tm.track_with_epoch(
+            old_running,
+            &format!("{old_running}.2.0"),
+            r.abort_handle(),
+            Some(1),
+        );
+        f.await.unwrap();
+        let c = done();
+        tm.track_with_epoch(
+            current,
+            &format!("{current}.1.0"),
+            c.abort_handle(),
+            Some(2),
+        );
+        let u = done();
+        tm.track_with_epoch(
+            untagged,
+            &format!("{untagged}.1.0"),
+            u.abort_handle(),
+            Some(0),
+        );
+        let _ = (c.await, u.await);
+        assert_eq!(tm.active_queries(), 4);
+
+        // The coordinator still answers with the epoch that planned them.
+        assert_eq!(tm.release_abandoned(1), 0);
+        assert_eq!(tm.active_queries(), 4);
+
+        // It restarted.
+        assert_eq!(tm.release_abandoned(2), 1);
+        assert!(tm.flight_state.get_buffer(&old_done_key).is_none());
+        assert_eq!(tm.active_queries(), 3);
+        assert!(!r.is_finished(), "a running task is left alone");
+
+        r.abort();
+        let _ = r.await;
+        assert_eq!(tm.release_abandoned(2), 1);
+        assert_eq!(tm.active_queries(), 2);
     }
 
     /// admission-control D4: `cancel_query` aborts every tracked task body

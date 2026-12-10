@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
-use arrow::array::{Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
+};
 use arrow::datatypes::{DataType as ArrowDataType, Float64Type, Int64Type};
 
 use super::args::{check_arity, float64, int64, invalid};
@@ -88,6 +90,49 @@ fn is_integer_type(dt: &DataType) -> bool {
     matches!(
         dt,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+    )
+}
+
+/// `ABS`, `CEIL` and `FLOOR` return an integer argument's own type, as
+/// in Trino (`abs(x) → [same as input]`), and DOUBLE otherwise.
+fn integer_or_double(arg_types: &[DataType]) -> DataType {
+    match arg_types.first() {
+        Some(t) if is_integer_type(t) => t.clone(),
+        _ => DataType::Float64,
+    }
+}
+
+/// `abs` of a signed integer array in its own width. The smallest value
+/// has no positive counterpart, so it is an error, as in Trino.
+fn integer_abs(arr: &ArrayRef) -> Result<Option<ArrayRef>, ExecutionError> {
+    macro_rules! abs_of {
+        ($ty:ty, $sql:literal) => {{
+            let a = arr.as_primitive::<$ty>();
+            let out: arrow::array::PrimitiveArray<$ty> = a.try_unary(|x| {
+                x.checked_abs().ok_or_else(|| {
+                    ExecutionError::InvalidOperation(format!(
+                        "Value {x} is out of range for abs({})",
+                        $sql
+                    ))
+                })
+            })?;
+            Ok(Some(Arc::new(out) as ArrayRef))
+        }};
+    }
+    match arr.data_type() {
+        ArrowDataType::Int8 => abs_of!(arrow::datatypes::Int8Type, "tinyint"),
+        ArrowDataType::Int16 => abs_of!(arrow::datatypes::Int16Type, "smallint"),
+        ArrowDataType::Int32 => abs_of!(arrow::datatypes::Int32Type, "integer"),
+        ArrowDataType::Int64 => abs_of!(Int64Type, "bigint"),
+        _ => Ok(None),
+    }
+}
+
+/// `ceil` / `floor` of a signed integer array: the array itself.
+fn is_signed_integer_arrow(dt: &ArrowDataType) -> bool {
+    matches!(
+        dt,
+        ArrowDataType::Int8 | ArrowDataType::Int16 | ArrowDataType::Int32 | ArrowDataType::Int64
     )
 }
 
@@ -378,7 +423,7 @@ impl ScalarFunction for AbsFunction {
                 "ABS requires 1 argument".to_string(),
             ));
         }
-        Ok(arg_types[0].clone())
+        Ok(integer_or_double(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
@@ -386,18 +431,12 @@ impl ScalarFunction for AbsFunction {
                 "ABS requires 1 argument".to_string(),
             ));
         }
-        match args[0].data_type() {
-            ArrowDataType::Int64 => {
-                let arr = args[0].as_any().downcast_ref::<Int64Array>().unwrap();
-                let result: Int64Array = arr.iter().map(|v| v.map(|x| x.abs())).collect();
-                Ok(Arc::new(result))
-            }
-            _ => {
-                let arr = as_f64_array(&args[0])?;
-                let result: Float64Array = arr.iter().map(|v| v.map(|x| x.abs())).collect();
-                Ok(Arc::new(result))
-            }
+        if let Some(out) = integer_abs(&args[0])? {
+            return Ok(out);
         }
+        let arr = as_f64_array(&args[0])?;
+        let result: Float64Array = arr.iter().map(|v| v.map(|x| x.abs())).collect();
+        Ok(Arc::new(result))
     }
 }
 
@@ -546,14 +585,17 @@ impl ScalarFunction for CeilFunction {
     fn name(&self) -> &str {
         "CEIL"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Float64)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(integer_or_double(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
             return Err(ExecutionError::InvalidOperation(
                 "CEIL requires 1 argument".to_string(),
             ));
+        }
+        if is_signed_integer_arrow(args[0].data_type()) {
+            return Ok(Arc::clone(&args[0]));
         }
         let arr = as_f64_array(&args[0])?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.ceil())).collect();
@@ -570,14 +612,17 @@ impl ScalarFunction for FloorFunction {
     fn name(&self) -> &str {
         "FLOOR"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Float64)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(integer_or_double(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
             return Err(ExecutionError::InvalidOperation(
                 "FLOOR requires 1 argument".to_string(),
             ));
+        }
+        if is_signed_integer_arrow(args[0].data_type()) {
+            return Ok(Arc::clone(&args[0]));
         }
         let arr = as_f64_array(&args[0])?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.floor())).collect();
@@ -693,8 +738,9 @@ mod tests {
         let f = AbsFunction;
         let input: ArrayRef = Arc::new(Int32Array::from(vec![Some(-10), Some(20)]));
         let result = f.evaluate(&[input]).unwrap();
-        let arr = result.as_any().downcast_ref::<Float64Array>().unwrap();
-        assert!((arr.value(0) - 10.0).abs() < f64::EPSILON);
+        // INTEGER, the argument's own type, as in Trino.
+        let arr = result.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(arr.values(), &[10, 20]);
     }
 
     #[test]

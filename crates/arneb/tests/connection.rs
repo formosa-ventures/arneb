@@ -1043,3 +1043,67 @@ async fn unread_windows_and_narrow_counts_keep_their_results() {
         .unwrap();
     assert_eq!(first_column(&windowed_count), ["4"]);
 }
+
+/// `ABS`, `CEIL` and `FLOOR` of an integer column keep its type when they
+/// run, as the planner types them (and as Trino does), so arithmetic,
+/// comparisons and ORDER BY over them work; `abs` of the smallest value
+/// of each width is an error, not a panic.
+#[tokio::test]
+async fn abs_ceil_and_floor_of_integers_keep_their_type() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (i INTEGER, s SMALLINT, y TINYINT, b BIGINT)")
+        .await
+        .unwrap();
+    conn.sql("INSERT INTO t VALUES (-3, -3, -3, -3), (2, 2, 2, 2), (NULL, NULL, NULL, NULL)")
+        .await
+        .unwrap();
+    for (expr, expected) in [
+        ("abs(i) + 1", ["4", "3", ""]),
+        ("abs(s) + 1", ["4", "3", ""]),
+        ("abs(y) + 1", ["4", "3", ""]),
+        ("abs(b) + 1", ["4", "3", ""]),
+        ("ceil(i) + 1", ["-2", "3", ""]),
+        ("ceiling(s) * 2", ["-6", "4", ""]),
+        ("floor(y) - 1", ["-4", "1", ""]),
+        ("CAST(abs(i) = 3 AS VARCHAR)", ["true", "false", ""]),
+    ] {
+        let sql = format!("SELECT CAST({expr} AS VARCHAR) FROM t ORDER BY i ASC NULLS LAST");
+        let result = conn
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(first_column(&result), expected, "{expr}");
+    }
+    let ordered = conn
+        .sql("SELECT CAST(i AS VARCHAR) FROM t WHERE i IS NOT NULL ORDER BY abs(i) + 1")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&ordered), ["2", "-3"]);
+
+    for (sql, ty) in [
+        (
+            "SELECT abs(CAST(-9223372036854775807 AS BIGINT) - 1)",
+            "bigint",
+        ),
+        ("SELECT abs(CAST(-2147483648 AS INTEGER))", "integer"),
+        ("SELECT abs(CAST(-32768 AS SMALLINT))", "smallint"),
+        ("SELECT abs(CAST(-128 AS TINYINT))", "tinyint"),
+    ] {
+        let e = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("out of range for abs({ty})")),
+            "{sql}: {e}"
+        );
+    }
+    let typed = conn
+        .sql("SELECT abs(i), abs(s), abs(y), abs(b), ceil(i), floor(s) FROM t LIMIT 1")
+        .await
+        .unwrap();
+    let types: Vec<String> = typed.batches()[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.data_type().to_string())
+        .collect();
+    assert_eq!(types, ["Int32", "Int16", "Int8", "Int64", "Int32", "Int16"]);
+}

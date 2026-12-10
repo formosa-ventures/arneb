@@ -173,8 +173,7 @@ impl QueryCoordinator {
         plan: LogicalPlan,
         exec_ctx: &ExecutionContext,
     ) -> Result<String, ExecutionError> {
-        let (workers, _in_flight, mut fragmenter) =
-            self.schedule_attempt(exec_ctx).map_err(|e| e.error)?;
+        let (workers, _in_flight, mut fragmenter) = self.schedule_attempt(exec_ctx)?;
         let mut root = fragmenter.fragment(plan);
         prune_fragment_tree(&mut root);
         let mut out = format!(
@@ -221,14 +220,13 @@ impl QueryCoordinator {
             arneb_scheduler::InFlightGuard,
             arneb_planner::PlanFragmenter,
         ),
-        AttemptError,
+        ExecutionError,
     > {
         let (workers, in_flight) = self.node_registry.schedule_workers();
         if workers.is_empty() {
-            return Err(AttemptError {
-                error: ExecutionError::InvalidOperation(no_workers_message(&self.node_registry)),
-                worker_ids: Vec::new(),
-            });
+            return Err(ExecutionError::InvalidOperation(no_workers_message(
+                &self.node_registry,
+            )));
         }
         // dist-adaptive-partition: feed the scheduled worker count + the
         // resolved partition policy so the fragmenter sizes hash fan-out to
@@ -273,14 +271,14 @@ impl QueryCoordinator {
 
     /// One run of [`Self::execute`] (or of [`Self::execute_into`], when
     /// `sink` is given: the root batches go there, starting from a reset
-    /// sink, and none are returned). A failure carries the workers the run
-    /// used, so the caller can tell whether one of them was lost.
+    /// sink, and none are returned). A run that failed because one of its
+    /// workers was lost fails with [`ExecutionError::WorkerLost`].
     async fn execute_once(
         &self,
         plan: &LogicalPlan,
         exec_ctx: &ExecutionContext,
         sink: Option<&std::sync::Mutex<&mut dyn BatchSink>>,
-    ) -> Result<Vec<RecordBatch>, AttemptError> {
+    ) -> Result<Vec<RecordBatch>, ExecutionError> {
         if let Some(sink) = sink {
             sink.lock().unwrap_or_else(|e| e.into_inner()).reset();
         }
@@ -582,8 +580,7 @@ impl QueryCoordinator {
                 let error = report.failure().into_execution_error(format_args!("task {} failed", report.task_id));
                 Err(attribute_worker_failure(error, &workers, &self.node_registry))
             }
-        }
-        .map_err(|error| AttemptError { error, worker_ids })?;
+        }?;
 
         tracing::info!(
             query_id = %query_id,
@@ -635,15 +632,10 @@ impl QueryRetry {
     }
 }
 
-/// A failed run of a distributed query and the workers it used.
-struct AttemptError {
-    error: ExecutionError,
-    worker_ids: Vec<String>,
-}
-
 /// Run `attempt` until it succeeds, or fails for a reason other than a
-/// lost worker, or `retry` allows no further re-run, or no worker is left.
-/// The error returned is the last run's.
+/// lost worker ([`ExecutionError::WorkerLost`]), or `retry` allows no
+/// further re-run, or no worker is left. The error returned is the last
+/// run's.
 async fn with_query_retry<T, F, Fut>(
     retry: Option<QueryRetry>,
     registry: &NodeRegistry,
@@ -651,23 +643,28 @@ async fn with_query_retry<T, F, Fut>(
 ) -> Result<T, ExecutionError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, AttemptError>>,
+    Fut: std::future::Future<Output = Result<T, ExecutionError>>,
 {
     let mut done = 0;
     loop {
-        let failed = match attempt().await {
+        let error = match attempt().await {
             Ok(value) => {
                 if done > 0 {
                     tracing::info!(target: "arneb::cluster", retries = done, "query succeeded after retry");
                 }
                 return Ok(value);
             }
-            Err(failed) => failed,
+            Err(error) => error,
         };
-        // Retry only a run that one of its own workers failed; the lost
-        // worker is out of the active workers until it heartbeats again.
-        let Some(lost) = registry.lost_worker(&failed.worker_ids) else {
-            return Err(failed.error);
+        // Retry only a run that failed because one of its own workers was
+        // lost, as the run's own error says: not a SQL error that ran into
+        // a loss elsewhere, and still a loss whose worker has since
+        // heartbeated back. The re-run schedules on the active workers.
+        let ExecutionError::WorkerLost {
+            worker_id, reason, ..
+        } = &error
+        else {
+            return Err(error);
         };
         let retry = retry.filter(|r| done < r.max_retries && registry.has_active_workers());
         let Some(retry) = retry else {
@@ -675,12 +672,12 @@ where
             // loss that is retried logs only the retry below.
             tracing::warn!(
                 target: "arneb::cluster",
-                worker_id = %lost.worker_id,
-                reason = %lost.reason,
+                worker_id = %worker_id,
+                reason = %reason,
                 retries = done,
                 "failing query: worker lost"
             );
-            return Err(failed.error);
+            return Err(error);
         };
         let delay = retry.delay(done);
         done += 1;
@@ -689,9 +686,9 @@ where
             target: "arneb::cluster",
             retry = done,
             max_retries = retry.max_retries,
-            worker_id = %lost.worker_id,
+            worker_id = %worker_id,
             delay_ms = delay.as_millis() as u64,
-            error = %failed.error,
+            error = %error,
             "retrying query after worker loss"
         );
         tokio::time::sleep(delay).await;
@@ -739,10 +736,11 @@ async fn watch_workers(
 }
 
 fn lost_worker_error(lost: &arneb_scheduler::LostWorker) -> ExecutionError {
-    ExecutionError::InvalidOperation(format!(
-        "worker '{}' ({}) lost: {}",
-        lost.worker_id, lost.address, lost.reason
-    ))
+    ExecutionError::WorkerLost {
+        worker_id: lost.worker_id.clone(),
+        address: lost.address.clone(),
+        reason: format!("lost: {}", lost.reason),
+    }
 }
 
 /// Whether an RPC error means the peer could not be reached or the
@@ -765,15 +763,20 @@ fn is_transport_failure(message: &str) -> bool {
 }
 
 /// A transport failure from one of the query's workers marks that worker
-/// dead (until its next heartbeat) and names it in the error. Any other
-/// error, including typed ones such as a memory limit, is returned as is.
+/// dead (until its next heartbeat) and becomes
+/// [`ExecutionError::WorkerLost`] naming it. Any other error, including
+/// typed ones such as a memory limit or an already attributed loss, is
+/// returned as is.
 fn attribute_worker_failure(
     err: ExecutionError,
     workers: &[arneb_scheduler::WorkerInfo],
     registry: &arneb_scheduler::NodeRegistry,
 ) -> ExecutionError {
+    if matches!(err, ExecutionError::WorkerLost { .. }) {
+        return err;
+    }
     let message = err.to_string();
-    if !is_transport_failure(&message) || message.contains("worker '") {
+    if !is_transport_failure(&message) {
         return err;
     }
     // Errors nest outermost first ("stream from worker-1 failed: … stream
@@ -792,10 +795,11 @@ fn attribute_worker_failure(
         return err;
     };
     registry.mark_dead(&worker.worker_id, "transport failure during query");
-    ExecutionError::InvalidOperation(format!(
-        "worker '{}' ({address}) failed: {message}",
-        worker.worker_id
-    ))
+    ExecutionError::WorkerLost {
+        worker_id: worker.worker_id.clone(),
+        address,
+        reason: format!("failed: {message}"),
+    }
 }
 
 /// `version` with only the catalogs `plan` (a serialized fragment) scans:
@@ -1186,10 +1190,11 @@ async fn execute_child_on_worker(
         if let Err(e) = arneb_rpc::submit_task(&flight_addr, &descriptor).await {
             if is_transport_failure(&e) {
                 registry.mark_dead(&worker.worker_id, &e);
-                return Err(ExecutionError::InvalidOperation(format!(
-                    "worker '{}' ({}) unreachable: task submission failed: {e}",
-                    worker.worker_id, flight_addr
-                )));
+                return Err(ExecutionError::WorkerLost {
+                    worker_id: worker.worker_id.clone(),
+                    address: flight_addr,
+                    reason: format!("unreachable: task submission failed: {e}"),
+                });
             }
             return Err(ExecutionError::InvalidOperation(format!(
                 "task submission failed: {e}"
@@ -2012,6 +2017,44 @@ mod tests {
         assert_eq!(alive, vec!["worker-1".to_string()]);
     }
 
+    /// #187: the loss is typed where it is detected, and an already
+    /// attributed loss is kept as it is, even when wrapped by operators.
+    #[test]
+    fn a_broken_stream_becomes_a_typed_worker_loss() {
+        let registry = two_worker_registry();
+        let workers = [
+            worker("worker-1", "http://w1:9090"),
+            worker("worker-2", "http://w2:9090"),
+        ];
+        let err = ExecutionError::InvalidOperation(
+            "Flight stream error from http://w2:9090: broken pipe".to_string(),
+        );
+        let lost = attribute_worker_failure(err, &workers, &registry);
+        assert!(
+            matches!(&lost, ExecutionError::WorkerLost { worker_id, address, .. }
+                if worker_id == "worker-2" && address == "http://w2:9090"),
+            "{lost:?}"
+        );
+
+        // A loss raised earlier (the task submission found worker-1
+        // unreachable) is not re-attributed to the worker named last.
+        let earlier = ExecutionError::upstream(
+            "root stage collection failed",
+            ExecutionError::WorkerLost {
+                worker_id: "worker-1".into(),
+                address: "http://w1:9090".into(),
+                reason: "unreachable: task submission failed: \
+                         transport error from http://w2:9090"
+                    .into(),
+            },
+        );
+        let kept = attribute_worker_failure(earlier, &workers, &registry);
+        assert!(
+            matches!(&kept, ExecutionError::WorkerLost { worker_id, .. } if worker_id == "worker-1"),
+            "{kept:?}"
+        );
+    }
+
     #[test]
     fn a_remote_error_is_not_blamed_on_a_worker() {
         let registry = arneb_scheduler::NodeRegistry::new(30);
@@ -2039,10 +2082,17 @@ mod tests {
         registry
     }
 
-    fn failure(message: &str) -> AttemptError {
-        AttemptError {
-            error: ExecutionError::InvalidOperation(message.to_string()),
-            worker_ids: vec!["worker-1".to_string(), "worker-2".to_string()],
+    fn failure(message: &str) -> ExecutionError {
+        ExecutionError::InvalidOperation(message.to_string())
+    }
+
+    /// `worker-2` lost to a broken connection, as `attribute_worker_failure`
+    /// reports it.
+    fn worker_2_lost() -> ExecutionError {
+        ExecutionError::WorkerLost {
+            worker_id: "worker-2".to_string(),
+            address: "http://w2:9090".to_string(),
+            reason: "failed: broken pipe".to_string(),
         }
     }
 
@@ -2053,6 +2103,11 @@ mod tests {
         Lose,
         /// Fails with a SQL error.
         Error,
+        /// Fails with a SQL error while `worker-2` is lost at the same moment.
+        ErrorWhileLosing,
+        /// Loses `worker-2`, which heartbeats back before the run's failure
+        /// reaches the retry loop.
+        LoseAndRecover,
         /// Succeeds.
         Ok,
     }
@@ -2072,11 +2127,18 @@ mod tests {
                 match step {
                     Step::Lose => {
                         registry.mark_dead("worker-2", "transport failure during query");
-                        Err(failure(
-                            "worker 'worker-2' (http://w2:9090) failed: broken pipe",
-                        ))
+                        Err(worker_2_lost())
                     }
                     Step::Error => Err(failure("division by zero")),
+                    Step::ErrorWhileLosing => {
+                        registry.mark_dead("worker-2", "transport failure during query");
+                        Err(failure("division by zero"))
+                    }
+                    Step::LoseAndRecover => {
+                        registry.mark_dead("worker-2", "transport failure during query");
+                        registry.heartbeat("worker-2".into(), "http://w2:9090".into(), 256);
+                        Err(worker_2_lost())
+                    }
                     Step::Ok => Ok(n as u32),
                 }
             }
@@ -2116,6 +2178,32 @@ mod tests {
         assert_eq!(runs, 1);
     }
 
+    /// #187: the cause is the run's own error, so a SQL error is not
+    /// re-run because a worker happened to be lost at the same moment.
+    #[tokio::test]
+    async fn a_sql_error_is_not_retried_when_a_worker_is_lost_at_the_same_moment() {
+        let registry = two_worker_registry();
+        let (result, runs) = run_script(
+            quick_retry(4),
+            &registry,
+            &[Step::ErrorWhileLosing, Step::Ok],
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "invalid operation: division by zero");
+        assert_eq!(runs, 1);
+    }
+
+    /// #187: a run that failed because a worker was lost is re-run even if
+    /// that worker heartbeats back before the retry loop sees the failure.
+    #[tokio::test]
+    async fn a_lost_worker_that_heartbeats_back_is_still_retried() {
+        let registry = two_worker_registry();
+        let (result, runs) =
+            run_script(quick_retry(4), &registry, &[Step::LoseAndRecover, Step::Ok]).await;
+        assert_eq!(result, Ok(1));
+        assert_eq!(runs, 2);
+    }
+
     #[tokio::test]
     async fn retries_stop_at_the_limit_with_the_last_error() {
         let registry = two_worker_registry();
@@ -2127,9 +2215,7 @@ mod tests {
             registry_ref.heartbeat("worker-2".into(), "http://w2:9090".into(), 256);
             async move {
                 registry_ref.mark_dead("worker-2", "transport failure during query");
-                Err(failure(
-                    "worker 'worker-2' (http://w2:9090) failed: broken pipe",
-                ))
+                Err(worker_2_lost())
             }
         })
         .await;

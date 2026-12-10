@@ -87,8 +87,8 @@ impl ExchangeClient {
     ///   immediately with the worker's error message.
     ///
     /// A transport break before the response arrives (`Unknown`, #139)
-    /// reconnects and asks again, up to [`MAX_RESUME_ATTEMPTS`] times
-    /// ([`classify`] has the whole policy). A
+    /// reconnects and asks again, up to `MAX_RESUME_ATTEMPTS` (3) times
+    /// (`classify` has the whole policy). A
     /// partitioned buffer the lost response already took answers the
     /// retry with `AlreadyExists`; the transport error is reported then.
     pub async fn fetch_partition(

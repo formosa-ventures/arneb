@@ -170,7 +170,7 @@ pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// [`send_heartbeat`] with explicit cluster security, keeping the
 /// rejected-secret case distinct. Returns the coordinator's reply, or an
-/// error once [`HEARTBEAT_TIMEOUT`] passes without one.
+/// error once `HEARTBEAT_TIMEOUT` (5 s) passes without one.
 pub async fn send_heartbeat_with(
     coordinator_address: &str,
     message: &HeartbeatMessage,

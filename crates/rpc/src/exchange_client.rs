@@ -253,9 +253,9 @@ impl ExchangeClient {
     /// - every `subscribe` of a `BroadcastOutputBuffer` replays the buffer
     ///   from its first row, and `subscribe_from_row` skips exactly the
     ///   rows already delivered;
-    /// - the task manager keeps a broadcast buffer registered until the
-    ///   query's 600 s ceiling (its early cleanup removes only partitioned
-    ///   buffers), so the reopened ticket still finds it.
+    /// - the task manager keeps a broadcast buffer registered while a
+    ///   stream is open on it, and for a grace period after the last one
+    ///   closed (#181), so the reopened ticket still finds it.
     ///
     /// A partitioned ticket refuses the reopen, and the original error is
     /// surfaced as before.

@@ -419,6 +419,8 @@ impl QueryCoordinator {
                     &mut stage_results,
                     &query_id,
                     root_must_drain,
+                    // The coordinator's root plan is the one consumer.
+                    1,
                     exec_ctx.catalog_version(),
                 )
                 .await?;
@@ -969,6 +971,7 @@ impl Drop for CancelGuard {
 }
 
 /// Dispatch a child fragment to a worker.
+#[allow(clippy::too_many_arguments)]
 async fn execute_child_on_worker(
     fragment: &arneb_planner::PlanFragment,
     workers: &[arneb_scheduler::WorkerInfo],
@@ -980,9 +983,22 @@ async fn execute_child_on_worker(
     // this fragment's task descriptors; computed by the caller from the
     // consumer's root via `may_stop_input_early`.
     consumer_must_drain: bool,
+    // How many tasks consume this fragment's output: a broadcast producer
+    // frees its buffer once all of them have read it (#181).
+    consumer_tasks: u32,
     // The catalog set the query was planned against, for every task.
     catalog_version: Option<Arc<arneb_common::CatalogVersion>>,
 ) -> Result<(), ExecutionError> {
+    // Multi-worker scan (2026-06-10): a SOURCE fragment whose root is a
+    // PartialAggregate is an A1-fused scan-direct aggregate. Run it as one
+    // task per worker; each task strides 1/M of the scan's DataSource
+    // partitions (ScanExec reads its stride from the worker's
+    // `scan_task_count`) and emits O(groups) partials that the parent
+    // FinalAggregate gathers and combines. Bare-scan SOURCE fragments can
+    // use the same striding path when explicitly enabled.
+    let (task_count, scan_task_count) =
+        fragment_task_counts(fragment, workers.len(), data_parallel_scan_enabled());
+
     // Recursively execute children first. A child's consumer is THIS fragment,
     // so its producers must_drain unless this fragment can legitimately
     // early-stop (a Limit-rooted consumer); every other operator drains fully.
@@ -995,6 +1011,7 @@ async fn execute_child_on_worker(
             stage_results,
             query_id,
             child_must_drain,
+            task_count,
             catalog_version.clone(),
         ))
         .await?;
@@ -1042,15 +1059,6 @@ async fn execute_child_on_worker(
         _ => 1,
     };
 
-    // Multi-worker scan (2026-06-10): a SOURCE fragment whose root is a
-    // PartialAggregate is an A1-fused scan-direct aggregate. Run it as one
-    // task per worker; each task strides 1/M of the scan's DataSource
-    // partitions (ScanExec reads its stride from the worker's
-    // `scan_task_count`) and emits O(groups) partials that the parent
-    // FinalAggregate gathers and combines. Bare-scan SOURCE fragments can
-    // use the same striding path when explicitly enabled.
-    let (task_count, scan_task_count) =
-        fragment_task_counts(fragment, workers.len(), data_parallel_scan_enabled());
     let task_count = task_count as usize;
 
     // dist-mxn-nested-joins T2 (2026-06-05): log how each fragment is
@@ -1159,6 +1167,7 @@ async fn execute_child_on_worker(
                 fragment.output_partitioning,
                 arneb_planner::PartitioningScheme::Broadcast
             ),
+            broadcast_consumers: consumer_tasks,
             source_exchanges,
             // q21 SF30 fix: fail loud on a mid-stream consumer drop when the
             // consumer must drain this output fully (silent truncation guard).
@@ -1236,6 +1245,14 @@ fn exchange_partition_ids_for_consumer(
     consumer_k: u32,
     consumer_task_count: u32,
 ) -> Vec<u32> {
+    // Every consumer reads all of a broadcast output; the ticket's partition
+    // names the consumer, so the producer sees when all are done (#181).
+    if matches!(
+        producer.output_partitioning,
+        arneb_planner::PartitioningScheme::Broadcast
+    ) {
+        return vec![consumer_k];
+    }
     match hash_output_bucket_count(producer) {
         Some(partition_count) if consumer_task_count <= 1 => (0..partition_count as u32).collect(),
         Some(_) => vec![consumer_k],
@@ -2929,7 +2946,8 @@ mod tests {
 
         // Wiring that already holds and makes the split correct: task k pulls
         // only bucket k from every upstream task, and every downstream
-        // consumer pulls the (single) broadcast partition of EVERY task.
+        // consumer pulls the whole broadcast output of EVERY task, naming
+        // itself by the ticket's partition (#181).
         let source = &fragment.source_fragments[0];
         assert_eq!(exchange_partition_ids_for_consumer(source, 0, 2), vec![0]);
         assert_eq!(exchange_partition_ids_for_consumer(source, 1, 2), vec![1]);
@@ -2939,7 +2957,7 @@ mod tests {
         );
         assert_eq!(
             exchange_partition_ids_for_consumer(&fragment, 1, 2),
-            vec![0]
+            vec![1]
         );
     }
 

@@ -505,11 +505,10 @@ impl FlightService for TrinoFlightService {
                 // A2.1.2: each `do_get` subscribes a fresh independent
                 // `BroadcastStream` — multiple consumer tasks can pull
                 // the same full output set without coordination.
-                // `partition_id` is informational only (kept in the
-                // ticket format for protocol uniformity).
-                let _ = partition_id;
+                // `partition_id` names the consumer task (#181), so the
+                // worker can free the buffer once every consumer is done.
                 let schema = buffer.schema();
-                let stream = buffer.subscribe_from_row(from_row);
+                let stream = buffer.subscribe_consumer(partition_id, from_row);
                 let failure = buffer.failure_handle();
                 let flight_stream = async_stream_broadcast(schema, stream, failure);
                 Ok(Response::new(ServedStream::wrap(
@@ -1574,6 +1573,46 @@ mod tests {
             .await
             .expect("resumed read succeeds");
         assert_eq!(int_values(&batches), (0..200_000).collect::<Vec<i32>>());
+        handle.abort();
+    }
+
+    /// #181: the ticket's partition names the broadcast consumer. A read
+    /// that breaks and resumes leaves its consumer done once, and the
+    /// buffer is consumed only when the other consumer has read it too and
+    /// both streams have closed.
+    #[tokio::test]
+    async fn broadcast_consumers_over_flight_make_the_buffer_consumed() {
+        let schema = test_schema();
+        let buffer =
+            Arc::new(BroadcastOutputBuffer::new(schema.clone()).with_expected_consumers(2));
+        for b in 0..200 {
+            buffer.write_batch(numbered_batch(&schema, b, 1000));
+        }
+        buffer.finish();
+        let state = FlightState::new();
+        state.register_broadcast_buffer("q.bcast".into(), Arc::clone(&buffer));
+        let (addr, handle) = start_server_at(state).await;
+        let none = std::time::Duration::ZERO;
+        // Server-side streams close shortly after the client's read ends.
+        let settled = || async {
+            for _ in 0..100 {
+                if buffer.fully_consumed(none) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            false
+        };
+
+        let cut = cut_client(cutting_proxy(addr, 300_007).await);
+        let batches = read_all(&cut, "q.bcast:0").await.expect("resumed read");
+        assert_eq!(int_values(&batches).len(), 200_000);
+        assert!(!settled().await, "consumer 1 has not read it");
+
+        let direct = crate::ExchangeClient::new(format!("http://{addr}"));
+        let batches = read_all(&direct, "q.bcast:1").await.expect("read");
+        assert_eq!(int_values(&batches).len(), 200_000);
+        assert!(settled().await, "both consumers read it to the end");
         handle.abort();
     }
 

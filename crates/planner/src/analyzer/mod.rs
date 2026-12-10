@@ -588,28 +588,45 @@ pub(crate) fn function_return_type(
         "TO_REGTYPE" | "__REGCLASS_OID" => Some(DataType::Int64),
         "CURRENT_SCHEMAS" => Some(DataType::List(Box::new(DataType::Utf8))),
 
-        // Math — preserve integer-ness when the input is integral.
+        // Math — Trino types these as the input type: an integer keeps
+        // its width; a DECIMAL keeps its scale (`abs`, two-argument
+        // `round`) or drops it (`ceil`, `floor`, one-argument `round`).
+        // `crates/execution/src/functions/math.rs` MUST agree (enforced by
+        // `planner_and_registry_return_types_agree`).
         "ROUND" => args
             .first()
             .and_then(|a| plan_expr_type(a, schema))
             .map(|t| match t {
-                DataType::Decimal128 { precision, scale } => DataType::Decimal128 {
-                    precision: if args.len() > 1 {
-                        precision.saturating_add(1).min(38)
-                    } else {
-                        (precision as i16 - scale as i16 + (scale > 0) as i16).min(38) as u8
-                    },
-                    scale: if args.len() > 1 { scale } else { 0 },
-                },
-                DataType::Int32 | DataType::Int64 => DataType::Int64,
+                DataType::Decimal128 { precision, scale } if args.len() > 1 => {
+                    DataType::Decimal128 {
+                        precision: precision.saturating_add(1).min(38),
+                        scale,
+                    }
+                }
+                DataType::Decimal128 { precision, scale } => {
+                    integral_decimal_type(precision, scale)
+                }
+                t if is_integer_type(&t) => t,
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),
-        "CEIL" | "CEILING" | "FLOOR" | "ABS" => args
+        "CEIL" | "CEILING" | "FLOOR" => args
             .first()
             .and_then(|a| plan_expr_type(a, schema))
             .map(|t| match t {
-                t @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64) => t,
+                DataType::Decimal128 { precision, scale } => {
+                    integral_decimal_type(precision, scale)
+                }
+                t if is_integer_type(&t) => t,
+                _ => DataType::Float64,
+            })
+            .or(Some(DataType::Float64)),
+        "ABS" => args
+            .first()
+            .and_then(|a| plan_expr_type(a, schema))
+            .map(|t| match t {
+                t @ DataType::Decimal128 { .. } => t,
+                t if is_integer_type(&t) => t,
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),
@@ -678,6 +695,20 @@ fn timestamp_us() -> DataType {
     DataType::Timestamp {
         unit: arneb_common::types::TimeUnit::Microsecond,
         timezone: None,
+    }
+}
+
+/// `ceil`, `floor` and one-argument `round` of `DECIMAL(p, s)`: Trino's
+/// `DECIMAL(p - s + min(s, 1), 0)`. A scale of 0 or less already holds
+/// whole numbers, so the type is kept.
+pub fn integral_decimal_type(precision: u8, scale: i8) -> DataType {
+    if scale <= 0 {
+        DataType::Decimal128 { precision, scale }
+    } else {
+        DataType::Decimal128 {
+            precision: precision.saturating_sub(scale as u8) + 1,
+            scale: 0,
+        }
     }
 }
 

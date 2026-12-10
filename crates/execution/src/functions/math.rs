@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
+use arneb_planner::analyzer::integral_decimal_type;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
 };
-use arrow::datatypes::{DataType as ArrowDataType, Float64Type, Int64Type};
+use arrow::datatypes::{DataType as ArrowDataType, Decimal128Type, Float64Type, Int64Type};
 
 use super::args::{check_arity, float64, int64, invalid};
 use super::registry::ScalarFunction;
@@ -93,10 +94,24 @@ fn is_integer_type(dt: &DataType) -> bool {
     )
 }
 
-/// `ABS`, `CEIL` and `FLOOR` return an integer argument's own type, as
-/// in Trino (`abs(x) → [same as input]`), and DOUBLE otherwise.
-fn integer_or_double(arg_types: &[DataType]) -> DataType {
+/// `ABS` returns an integer or DECIMAL argument's own type, as in Trino
+/// (`abs(x) → [same as input]`), and DOUBLE otherwise.
+fn abs_type(arg_types: &[DataType]) -> DataType {
     match arg_types.first() {
+        Some(t @ DataType::Decimal128 { .. }) => t.clone(),
+        Some(t) if is_integer_type(t) => t.clone(),
+        _ => DataType::Float64,
+    }
+}
+
+/// `CEIL`, `FLOOR` and one-argument `ROUND` keep an integer argument's
+/// type, turn `DECIMAL(p, s)` into Trino's `DECIMAL(p - s + min(s, 1), 0)`
+/// and return DOUBLE otherwise.
+fn integral_type(arg_types: &[DataType]) -> DataType {
+    match arg_types.first() {
+        Some(DataType::Decimal128 { precision, scale }) => {
+            integral_decimal_type(*precision, *scale)
+        }
         Some(t) if is_integer_type(t) => t.clone(),
         _ => DataType::Float64,
     }
@@ -124,6 +139,117 @@ fn integer_abs(arr: &ArrayRef) -> Result<Option<ArrayRef>, ExecutionError> {
         ArrowDataType::Int16 => abs_of!(arrow::datatypes::Int16Type, "smallint"),
         ArrowDataType::Int32 => abs_of!(arrow::datatypes::Int32Type, "integer"),
         ArrowDataType::Int64 => abs_of!(Int64Type, "bigint"),
+        ArrowDataType::Decimal128(..) => {
+            // A valid DECIMAL(p <= 38) is below 10^38 in magnitude, so its
+            // absolute value fits the same precision and scale.
+            let a = arr.as_primitive::<Decimal128Type>();
+            let out = a
+                .try_unary::<_, Decimal128Type, _>(|x| {
+                    x.checked_abs().ok_or_else(|| {
+                        ExecutionError::InvalidOperation(format!(
+                            "Value {x} is out of range for abs(decimal)"
+                        ))
+                    })
+                })?
+                .with_data_type(arr.data_type().clone());
+            Ok(Some(Arc::new(out)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `ceil` (`up`) or `floor` of a DECIMAL array, typed by [`integral_type`].
+/// The result needs at most one digit more than the integer part, which
+/// that type has, so it cannot overflow.
+fn decimal_ceil_floor(arr: &ArrayRef, up: bool) -> Result<Option<ArrayRef>, ExecutionError> {
+    let ArrowDataType::Decimal128(precision, scale) = *arr.data_type() else {
+        return Ok(None);
+    };
+    if scale <= 0 {
+        return Ok(Some(Arc::clone(arr)));
+    }
+    let factor = 10i128.pow(scale as u32);
+    let out = arr
+        .as_primitive::<Decimal128Type>()
+        .unary::<_, Decimal128Type>(|x| {
+            let (q, r) = (x / factor, x % factor);
+            if up && r > 0 {
+                q + 1
+            } else if !up && r < 0 {
+                q - 1
+            } else {
+                q
+            }
+        });
+    let DataType::Decimal128 { precision, scale } = integral_decimal_type(precision, scale) else {
+        unreachable!("integral_decimal_type returns a decimal")
+    };
+    let out = out
+        .with_precision_and_scale(precision, scale)
+        .map_err(|e| ExecutionError::InvalidOperation(format!("decimal ceil/floor: {e}")))?;
+    Ok(Some(Arc::new(out)))
+}
+
+/// `round(x, d)` of a signed integer array, in its own width, as in Trino:
+/// `d >= 0` keeps `x`; `d < 0` rounds half away from zero to a multiple of
+/// `10^-d`. A multiple beyond BIGINT (`d <= -19`) or a result outside the
+/// type is an error. NULL `x` or `d` gives NULL.
+fn integer_round(
+    arr: &ArrayRef,
+    decimals: Option<&Int64Array>,
+) -> Result<Option<ArrayRef>, ExecutionError> {
+    fn round_i64(x: i64, d: i64, sql: &str) -> Result<i64, ExecutionError> {
+        if d >= 0 {
+            return Ok(x);
+        }
+        let out_of_range = || {
+            ExecutionError::InvalidOperation(format!(
+                "Value {x} is out of range for round({sql}, {d})"
+            ))
+        };
+        let factor = u32::try_from(d.unsigned_abs())
+            .ok()
+            .and_then(|n| 10i64.checked_pow(n))
+            .ok_or_else(out_of_range)?;
+        let (q, r) = (x / factor, x % factor);
+        // `r` has the sign of `x`; `|r| >= factor / 2` rounds away from 0.
+        let q = if r.unsigned_abs() * 2 >= factor as u64 {
+            q + x.signum()
+        } else {
+            q
+        };
+        q.checked_mul(factor).ok_or_else(out_of_range)
+    }
+    macro_rules! round_of {
+        ($ty:ty, $sql:literal) => {{
+            let Some(decimals) = decimals else {
+                return Ok(Some(Arc::clone(arr)));
+            };
+            let a = arr.as_primitive::<$ty>();
+            let out: arrow::array::PrimitiveArray<$ty> = a
+                .iter()
+                .zip(decimals.iter())
+                .map(|(x, d)| match (x, d) {
+                    (Some(x), Some(d)) => {
+                        let rounded = round_i64(x.into(), d, $sql)?;
+                        rounded.try_into().map(Some).map_err(|_| {
+                            ExecutionError::InvalidOperation(format!(
+                                "Value {rounded} is out of range for {}",
+                                $sql
+                            ))
+                        })
+                    }
+                    _ => Ok(None),
+                })
+                .collect::<Result<_, ExecutionError>>()?;
+            Ok(Some(Arc::new(out) as ArrayRef))
+        }};
+    }
+    match arr.data_type() {
+        ArrowDataType::Int8 => round_of!(arrow::datatypes::Int8Type, "tinyint"),
+        ArrowDataType::Int16 => round_of!(arrow::datatypes::Int16Type, "smallint"),
+        ArrowDataType::Int32 => round_of!(arrow::datatypes::Int32Type, "integer"),
+        ArrowDataType::Int64 => round_of!(Int64Type, "bigint"),
         _ => Ok(None),
     }
 }
@@ -423,7 +549,7 @@ impl ScalarFunction for AbsFunction {
                 "ABS requires 1 argument".to_string(),
             ));
         }
-        Ok(integer_or_double(arg_types))
+        Ok(abs_type(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
@@ -451,16 +577,13 @@ impl ScalarFunction for RoundFunction {
     }
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
         match arg_types.first() {
-            Some(DataType::Decimal128 { precision, scale }) => Ok(DataType::Decimal128 {
-                precision: if arg_types.len() > 1 {
-                    precision.saturating_add(1).min(38)
-                } else {
-                    (*precision as i16 - *scale as i16 + (*scale > 0) as i16).min(38) as u8
-                },
-                scale: if arg_types.len() > 1 { *scale } else { 0 },
-            }),
-            Some(DataType::Int32 | DataType::Int64) => Ok(DataType::Int64),
-            _ => Ok(DataType::Float64),
+            Some(DataType::Decimal128 { precision, scale }) if arg_types.len() > 1 => {
+                Ok(DataType::Decimal128 {
+                    precision: precision.saturating_add(1).min(38),
+                    scale: *scale,
+                })
+            }
+            _ => Ok(integral_type(arg_types)),
         }
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
@@ -492,6 +615,10 @@ impl ScalarFunction for RoundFunction {
             None
         };
         let decimals = decimal_values.as_ref();
+
+        if let Some(out) = integer_round(&args[0], decimals)? {
+            return Ok(out);
+        }
 
         if let ArrowDataType::Decimal128(precision, scale) = args[0].data_type() {
             let arr = args[0].as_any().downcast_ref::<Decimal128Array>().unwrap();
@@ -586,7 +713,7 @@ impl ScalarFunction for CeilFunction {
         "CEIL"
     }
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(integer_or_double(arg_types))
+        Ok(integral_type(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
@@ -596,6 +723,9 @@ impl ScalarFunction for CeilFunction {
         }
         if is_signed_integer_arrow(args[0].data_type()) {
             return Ok(Arc::clone(&args[0]));
+        }
+        if let Some(out) = decimal_ceil_floor(&args[0], true)? {
+            return Ok(out);
         }
         let arr = as_f64_array(&args[0])?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.ceil())).collect();
@@ -613,7 +743,7 @@ impl ScalarFunction for FloorFunction {
         "FLOOR"
     }
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(integer_or_double(arg_types))
+        Ok(integral_type(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
@@ -623,6 +753,9 @@ impl ScalarFunction for FloorFunction {
         }
         if is_signed_integer_arrow(args[0].data_type()) {
             return Ok(Arc::clone(&args[0]));
+        }
+        if let Some(out) = decimal_ceil_floor(&args[0], false)? {
+            return Ok(out);
         }
         let arr = as_f64_array(&args[0])?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.floor())).collect();
@@ -703,6 +836,7 @@ impl ScalarFunction for PowerFunction {
 mod tests {
     use super::*;
     use arrow::array::Int32Array;
+    use arrow::datatypes::Int32Type;
 
     fn make_f64(vals: &[Option<f64>]) -> ArrayRef {
         Arc::new(Float64Array::from(vals.to_vec()))
@@ -741,6 +875,203 @@ mod tests {
         // INTEGER, the argument's own type, as in Trino.
         let arr = result.as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(arr.values(), &[10, 20]);
+    }
+
+    fn dec(values: &[Option<i128>], precision: u8, scale: i8) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values.to_vec())
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        )
+    }
+
+    fn decs(a: &ArrayRef) -> (ArrowDataType, Vec<Option<i128>>) {
+        let values = a.as_primitive::<Decimal128Type>().iter().collect();
+        (a.data_type().clone(), values)
+    }
+
+    /// Every result is of the type `return_type` (and so the planner) gives.
+    #[test]
+    fn abs_ceil_floor_round_evaluate_to_their_return_type() {
+        let i8s: ArrayRef = Arc::new(arrow::array::Int8Array::from(vec![Some(-15), None]));
+        let i16s: ArrayRef = Arc::new(arrow::array::Int16Array::from(vec![Some(-15), None]));
+        let i32s: ArrayRef = Arc::new(Int32Array::from(vec![Some(-15), None]));
+        let i64s = make_i64(&[Some(-15), None]);
+        let digits = make_i64(&[Some(-1), Some(-1)]);
+        let inputs = [
+            i8s,
+            i16s,
+            i32s,
+            i64s,
+            dec(&[Some(-150), None], 5, 2),
+            dec(&[Some(-150), None], 38, 38),
+            dec(&[Some(-150), None], 5, 0),
+            dec(&[Some(-150), None], 5, -2),
+            make_f64(&[Some(-1.5), None]),
+        ];
+        let functions: [&dyn ScalarFunction; 4] =
+            [&AbsFunction, &CeilFunction, &FloorFunction, &RoundFunction];
+        for input in &inputs {
+            let arg_type = DataType::try_from(input.data_type().clone()).unwrap();
+            for f in functions {
+                let out = f.evaluate(std::slice::from_ref(input)).unwrap();
+                let expected = f.return_type(std::slice::from_ref(&arg_type)).unwrap();
+                assert_eq!(
+                    out.data_type(),
+                    &ArrowDataType::from(expected),
+                    "{}({arg_type:?})",
+                    f.name()
+                );
+            }
+            let out = RoundFunction
+                .evaluate(&[Arc::clone(input), Arc::clone(&digits)])
+                .unwrap();
+            let expected = RoundFunction
+                .return_type(&[arg_type.clone(), DataType::Int64])
+                .unwrap();
+            assert_eq!(
+                out.data_type(),
+                &ArrowDataType::from(expected),
+                "ROUND({arg_type:?}, d)"
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_abs_ceil_floor_round_keep_a_decimal() {
+        let input = dec(&[Some(-150), Some(151), Some(-1), Some(0), None], 5, 2);
+        let abs = AbsFunction.evaluate(std::slice::from_ref(&input)).unwrap();
+        assert_eq!(
+            decs(&abs),
+            (
+                ArrowDataType::Decimal128(5, 2),
+                vec![Some(150), Some(151), Some(1), Some(0), None]
+            )
+        );
+        let ceil = CeilFunction.evaluate(std::slice::from_ref(&input)).unwrap();
+        assert_eq!(
+            decs(&ceil),
+            (
+                ArrowDataType::Decimal128(4, 0),
+                vec![Some(-1), Some(2), Some(0), Some(0), None]
+            )
+        );
+        let floor = FloorFunction
+            .evaluate(std::slice::from_ref(&input))
+            .unwrap();
+        assert_eq!(
+            decs(&floor),
+            (
+                ArrowDataType::Decimal128(4, 0),
+                vec![Some(-2), Some(1), Some(-1), Some(0), None]
+            )
+        );
+        let round = RoundFunction.evaluate(&[input]).unwrap();
+        assert_eq!(
+            decs(&round),
+            (
+                ArrowDataType::Decimal128(4, 0),
+                vec![Some(-2), Some(2), Some(0), Some(0), None]
+            )
+        );
+
+        // The largest DECIMAL(38, s) values do not overflow.
+        let max = 10i128.pow(38) - 1;
+        let wide = dec(&[Some(-max), Some(max)], 38, 1);
+        assert_eq!(
+            decs(&AbsFunction.evaluate(std::slice::from_ref(&wide)).unwrap()).1,
+            vec![Some(max), Some(max)]
+        );
+        let tenth = 10i128.pow(37);
+        assert_eq!(
+            decs(&CeilFunction.evaluate(std::slice::from_ref(&wide)).unwrap()),
+            (
+                ArrowDataType::Decimal128(38, 0),
+                vec![Some(-tenth + 1), Some(tenth)]
+            )
+        );
+        assert_eq!(
+            decs(&FloorFunction.evaluate(&[wide]).unwrap()).1,
+            vec![Some(-tenth), Some(tenth - 1)]
+        );
+        // A scale of 0 or below already holds whole numbers.
+        let whole = dec(&[Some(-7)], 3, -1);
+        let out = CeilFunction.evaluate(std::slice::from_ref(&whole)).unwrap();
+        assert_eq!(decs(&out), decs(&whole));
+        let out = RoundFunction
+            .evaluate(std::slice::from_ref(&whole))
+            .unwrap();
+        assert_eq!(decs(&out), decs(&whole));
+    }
+
+    #[test]
+    fn integer_round_keeps_the_type_and_checks_range() {
+        let i32s =
+            |v: &ArrayRef| -> Vec<Option<i32>> { v.as_primitive::<Int32Type>().iter().collect() };
+        let input: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(-25),
+            Some(25),
+            Some(-24),
+            Some(14),
+            Some(7),
+            None,
+            Some(7),
+        ]));
+        let d = make_i64(&[
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            Some(3),
+            Some(-1),
+            None,
+        ]);
+        let out = RoundFunction.evaluate(&[Arc::clone(&input), d]).unwrap();
+        // Half away from zero, as in Trino; NULL places give NULL.
+        assert_eq!(
+            i32s(&out),
+            vec![
+                Some(-30),
+                Some(30),
+                Some(-20),
+                Some(10),
+                Some(7),
+                None,
+                None
+            ]
+        );
+        let out = RoundFunction
+            .evaluate(std::slice::from_ref(&input))
+            .unwrap();
+        assert_eq!(i32s(&out), i32s(&input));
+
+        // Exact for BIGINT values a DOUBLE cannot hold.
+        let out = RoundFunction
+            .evaluate(&[
+                make_i64(&[Some(9_007_199_254_740_993), Some(5_000_000_000_000_000_000)]),
+                make_i64(&[Some(-1), Some(-18)]),
+            ])
+            .unwrap();
+        assert_eq!(
+            out.as_primitive::<Int64Type>().values(),
+            &[9_007_199_254_740_990, 5_000_000_000_000_000_000]
+        );
+
+        let err = |arr: ArrayRef, d: i64| {
+            RoundFunction
+                .evaluate(&[arr, make_i64(&[Some(d)])])
+                .unwrap_err()
+                .to_string()
+        };
+        let tiny: ArrayRef = Arc::new(arrow::array::Int8Array::from(vec![125]));
+        assert!(err(tiny, -1).contains("out of range for tinyint"));
+        let int: ArrayRef = Arc::new(Int32Array::from(vec![i32::MAX]));
+        assert!(err(int, -1).contains("out of range for integer"));
+        assert!(err(make_i64(&[Some(i64::MAX)]), -1).contains("out of range for round(bigint, -1)"));
+        assert!(err(make_i64(&[Some(i64::MIN)]), -1).contains("out of range for round(bigint, -1)"));
+        // 10^19 is beyond BIGINT, so Trino rejects it whatever the value.
+        assert!(err(make_i64(&[Some(0)]), -19).contains("out of range for round(bigint, -19)"));
+        assert!(err(make_i64(&[Some(5)]), i64::MIN).contains("out of range for round(bigint"));
     }
 
     #[test]

@@ -56,19 +56,34 @@ pub fn topn_binary_op(op: BinaryOp) -> Option<TopNBinaryOp> {
 pub enum TopNFunction {
     /// Absolute value.
     Abs,
+    /// `ceil` / `ceiling`: smallest whole number not below the argument.
+    Ceil,
+    /// Largest whole number not above the argument.
+    Floor,
+    /// One-argument `round`: nearest whole number, half away from zero.
+    Round,
     /// Character count.
     Length,
 }
 
+impl TopNFunction {
+    /// Math functions typed after their argument (`abs`, `ceil`, `floor`,
+    /// `round`), as opposed to `length`.
+    pub fn is_math(&self) -> bool {
+        !matches!(self, TopNFunction::Length)
+    }
+}
+
 /// Resolve a supported scalar function.
 pub fn topn_function(name: &str) -> Option<TopNFunction> {
-    if name.eq_ignore_ascii_case("abs") {
-        Some(TopNFunction::Abs)
-    } else if name.eq_ignore_ascii_case("length") {
-        Some(TopNFunction::Length)
-    } else {
-        None
-    }
+    Some(match name.to_ascii_lowercase().as_str() {
+        "abs" => TopNFunction::Abs,
+        "ceil" | "ceiling" => TopNFunction::Ceil,
+        "floor" => TopNFunction::Floor,
+        "round" => TopNFunction::Round,
+        "length" => TopNFunction::Length,
+        _ => return None,
+    })
 }
 
 /// Move the output projection above TopN, retaining columns used for sorting.
@@ -127,8 +142,8 @@ fn topn_below_computed_projection(plan: &LogicalPlan, limit: usize) -> Option<Lo
         };
         let mut key = sort.clone();
         key.expr = exprs.get(*index)?.clone();
-        // ABS may require a cast to the projected type.
-        if matches!(&key.expr, PlanExpr::Function { name, .. } if matches!(topn_function(name), Some(TopNFunction::Abs)))
+        // Math functions may require a cast to the projected type.
+        if matches!(&key.expr, PlanExpr::Function { name, .. } if topn_function(name).is_some_and(|f| f.is_math()))
         {
             return None;
         }
@@ -413,6 +428,11 @@ mod tests {
         for name in ["abs", "ABS", "Abs"] {
             assert!(matches!(topn_function(name), Some(TopNFunction::Abs)));
         }
+        for name in ["ceil", "CEILING", "Ceiling"] {
+            assert!(matches!(topn_function(name), Some(TopNFunction::Ceil)));
+        }
+        assert!(matches!(topn_function("FLOOR"), Some(TopNFunction::Floor)));
+        assert!(matches!(topn_function("Round"), Some(TopNFunction::Round)));
         for name in ["length", "LENGTH", "Length"] {
             assert!(matches!(topn_function(name), Some(TopNFunction::Length)));
         }

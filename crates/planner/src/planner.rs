@@ -70,12 +70,59 @@ pub struct QueryPlanner<'a> {
     planning_parallelism: u64,
 }
 
+/// What qualifies a column in scope, outermost part first: an unaliased
+/// catalog table's full name (`catalog.schema.table`), or a single name
+/// (an alias, a CTE, the planner's own qualifiers). A qualified column
+/// reference matches it by suffix, as in Trino: `t.x`, `s.t.x` and
+/// `c.s.t.x` all reach column `x` of table `c.s.t`, so two tables `t` from
+/// different schemas are told apart by `s1.t.x` and `s2.t.x`. Trino matches
+/// against the name as written in FROM; the full name here also fills in
+/// the catalog and schema the table resolved in (as PostgreSQL does), so
+/// `c.s.t.x` keeps working on `FROM t`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Qualifier(Vec<String>);
+
+impl Qualifier {
+    /// The innermost part: the table name or alias.
+    fn name(&self) -> &str {
+        self.0.last().map_or("", String::as_str)
+    }
+
+    /// Whether `parts` (outermost first, as written) name this qualifier:
+    /// they equal its last `parts.len()` parts, ignoring ASCII case.
+    fn matches(&self, parts: &[&str]) -> bool {
+        !parts.is_empty()
+            && parts.len() <= self.0.len()
+            && self.0[self.0.len() - parts.len()..]
+                .iter()
+                .zip(parts)
+                .all(|(own, written)| own.eq_ignore_ascii_case(written))
+    }
+
+    /// The qualifier a column reference writes, `None` when it has none.
+    fn of(col_ref: &ast::ColumnRef) -> Option<Self> {
+        let parts = col_ref.qualifier();
+        (!parts.is_empty()).then(|| Self(parts.into_iter().map(str::to_string).collect()))
+    }
+}
+
+impl From<&str> for Qualifier {
+    fn from(name: &str) -> Self {
+        Self(vec![name.to_string()])
+    }
+}
+
+impl From<String> for Qualifier {
+    fn from(name: String) -> Self {
+        Self(vec![name])
+    }
+}
+
 /// Tracks the available columns from resolved tables during planning.
-/// Each entry is (optional_qualifier, column_info, global_index).
 struct PlanningContext {
     /// All columns available in the current scope.
     /// (qualifier, column_info)
-    columns: Vec<(Option<String>, ColumnInfo)>,
+    columns: Vec<(Option<Qualifier>, ColumnInfo)>,
     /// Right-hand copies of `JOIN ... USING` columns: reachable only with
     /// their table qualifier, and left out of `*`, so the joined column
     /// appears once (the left copy), as in PostgreSQL and Trino.
@@ -97,7 +144,7 @@ impl PlanningContext {
             .enumerate()
             .filter(|(i, (q, _))| {
                 !matches!(
-                    q.as_deref(),
+                    q.as_ref().map(Qualifier::name),
                     Some(WINDOW_QUALIFIER | SRF_QUALIFIER | SELECT_SUBQUERY_QUALIFIER)
                 ) && !self.merged.contains(i)
             })
@@ -113,14 +160,15 @@ impl PlanningContext {
     }
 
     /// Add columns from a table scan into the context.
-    fn add_table_columns(&mut self, qualifier: Option<&str>, schema: &[ColumnInfo]) {
+    fn add_table_columns(&mut self, qualifier: Option<Qualifier>, schema: &[ColumnInfo]) {
         for col in schema {
-            self.columns
-                .push((qualifier.map(|s| s.to_string()), col.clone()));
+            self.columns.push((qualifier.clone(), col.clone()));
         }
     }
 
     /// Resolve a column reference to a (global_index, ColumnInfo) pair.
+    /// `qualifier` holds the parts written before the column name,
+    /// outermost first (empty when unqualified).
     ///
     /// The optional `location` lets error variants carry the source
     /// position of the column reference. Call sites that happen to have
@@ -130,20 +178,17 @@ impl PlanningContext {
     fn resolve_column(
         &self,
         name: &str,
-        table: Option<&str>,
+        qualifier: &[&str],
         location: Option<arneb_common::error::Location>,
     ) -> Result<(usize, ColumnInfo), PlanError> {
         let mut found = None;
-        for (i, (qualifier, col)) in self.columns.iter().enumerate() {
-            if table.is_none() && self.merged.contains(&i) {
+        for (i, (own, col)) in self.columns.iter().enumerate() {
+            if qualifier.is_empty() && self.merged.contains(&i) {
                 continue;
             }
             let name_matches = col.name.eq_ignore_ascii_case(name);
-            let qualifier_matches = match (table, qualifier) {
-                (Some(t), Some(q)) => t.eq_ignore_ascii_case(q),
-                (Some(_), None) => false,
-                (None, _) => true,
-            };
+            let qualifier_matches =
+                qualifier.is_empty() || own.as_ref().is_some_and(|own| own.matches(qualifier));
             if name_matches && qualifier_matches {
                 if found.is_some() {
                     return Err(PlanError::AmbiguousReference {
@@ -155,7 +200,12 @@ impl PlanningContext {
             }
         }
         found.ok_or_else(|| PlanError::ColumnNotFound {
-            name: table.map_or_else(|| name.to_string(), |table| format!("{table}.{name}")),
+            name: qualifier
+                .iter()
+                .chain(std::iter::once(&name))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("."),
             location,
             candidates: arneb_common::suggest::nearest(
                 name,
@@ -165,22 +215,28 @@ impl PlanningContext {
         })
     }
 
+    /// [`Self::resolve_column`] for a column reference as written.
+    fn resolve_column_ref(
+        &self,
+        col_ref: &ast::ColumnRef,
+        location: Option<arneb_common::error::Location>,
+    ) -> Result<(usize, ColumnInfo), PlanError> {
+        self.resolve_column(&col_ref.name, &col_ref.qualifier(), location)
+    }
+
     /// Return all columns as ColumnInfo.
     #[allow(dead_code)]
     fn all_columns(&self) -> Vec<ColumnInfo> {
         self.columns.iter().map(|(_, c)| c.clone()).collect()
     }
 
-    /// Return columns matching a qualifier.
-    fn columns_for_qualifier(&self, qualifier: &str) -> Vec<(usize, ColumnInfo)> {
+    /// Return the columns whose qualifier `qualifier` (outermost part
+    /// first) names.
+    fn columns_for_qualifier(&self, qualifier: &[&str]) -> Vec<(usize, ColumnInfo)> {
         self.columns
             .iter()
             .enumerate()
-            .filter(|(_, (q, _))| {
-                q.as_ref()
-                    .map(|q| q.eq_ignore_ascii_case(qualifier))
-                    .unwrap_or(false)
-            })
+            .filter(|(_, (q, _))| q.as_ref().is_some_and(|q| q.matches(qualifier)))
             .map(|(i, (_, c))| (i, c.clone()))
             .collect()
     }
@@ -768,7 +824,7 @@ impl<'a> QueryPlanner<'a> {
                 ) = (item, expr)
                 {
                     if let Some(col) = input_ctx.columns.get_mut(*index) {
-                        col.0 = col_ref.table.clone();
+                        col.0 = Qualifier::of(col_ref);
                     }
                 }
             }
@@ -1311,7 +1367,7 @@ impl<'a> QueryPlanner<'a> {
             };
         }
         for col in plan.schema().into_iter().skip(base_width) {
-            ctx.columns.push((Some(WINDOW_QUALIFIER.to_string()), col));
+            ctx.columns.push((Some(WINDOW_QUALIFIER.into()), col));
         }
         Ok(plan)
     }
@@ -1411,15 +1467,15 @@ impl<'a> QueryPlanner<'a> {
                 nullable: true,
             };
             ctx.columns
-                .push((Some(SRF_QUALIFIER.to_string()), column.clone()));
+                .push((Some(SRF_QUALIFIER.into()), column.clone()));
             schema.push(column);
             srfs.push((kind, planned));
             let reference = ast::Expr::Column {
-                col_ref: ast::ColumnRef {
+                col_ref: ast::ColumnRef::qualified(
+                    SRF_QUALIFIER,
                     name,
-                    table: Some(SRF_QUALIFIER.to_string()),
-                    span: arneb_sql_parser::Span::empty(),
-                },
+                    arneb_sql_parser::Span::empty(),
+                ),
                 span: arneb_sql_parser::Span::empty(),
             };
             let (ast::SelectItem::UnnamedExpr(item_expr)
@@ -2162,19 +2218,11 @@ impl<'a> QueryPlanner<'a> {
             .name
             .clone();
         let placeholder = ast::Expr::Column {
-            col_ref: ast::ColumnRef {
-                name: value_col_name,
-                table: None,
-                span,
-            },
+            col_ref: ast::ColumnRef::unqualified(value_col_name, span),
             span,
         };
         let match_key = ast::Expr::Column {
-            col_ref: ast::ColumnRef {
-                name: spec.plan.schema()[0].name.clone(),
-                table: None,
-                span,
-            },
+            col_ref: ast::ColumnRef::unqualified(spec.plan.schema()[0].name.clone(), span),
             span,
         };
         let placeholder = ast::Expr::Case {
@@ -2649,7 +2697,7 @@ impl<'a> QueryPlanner<'a> {
                         let schema = plan.schema();
                         let qualifier = alias.as_deref().unwrap_or(&name.table);
                         let mut ctx = PlanningContext::new();
-                        ctx.add_table_columns(Some(qualifier), &schema);
+                        ctx.add_table_columns(Some(qualifier.into()), &schema);
                         return Ok((plan, ctx));
                     }
                 }
@@ -2689,6 +2737,13 @@ impl<'a> QueryPlanner<'a> {
                 };
 
                 let plan = apply_table_column_aliases(plan, column_aliases, qualifier)?;
+                // An alias replaces the table's name; without one, the
+                // table is qualified by its full name, so `schema.table.col`
+                // and `catalog.schema.table.col` reach its columns too.
+                let qualifier = match alias {
+                    Some(alias) => Qualifier::from(alias.as_str()),
+                    None => self.table_qualifier(name),
+                };
                 let mut ctx = PlanningContext::new();
                 ctx.add_table_columns(Some(qualifier), &plan.schema());
 
@@ -2735,7 +2790,7 @@ impl<'a> QueryPlanner<'a> {
                 };
                 let plan = apply_table_column_aliases(plan, column_aliases, &qualifier)?;
                 let mut ctx = PlanningContext::new();
-                ctx.add_table_columns(Some(&qualifier), &plan.schema());
+                ctx.add_table_columns(Some(qualifier.into()), &plan.schema());
                 Ok((plan, ctx))
             }
             ast::TableFactor::Subquery {
@@ -2747,7 +2802,7 @@ impl<'a> QueryPlanner<'a> {
                 let plan = apply_table_column_aliases(plan, column_aliases, alias)?;
                 let schema = plan.schema();
                 let mut ctx = PlanningContext::new();
-                ctx.add_table_columns(Some(alias.as_str()), &schema);
+                ctx.add_table_columns(Some(alias.as_str().into()), &schema);
                 Ok((plan, ctx))
             }
             ast::TableFactor::NestedJoin {
@@ -2758,7 +2813,7 @@ impl<'a> QueryPlanner<'a> {
                 let (mut plan, mut ctx) = Box::pin(self.plan_table_with_joins(relation)).await?;
                 if let Some(alias) = alias {
                     for (index, (qualifier, _)) in ctx.columns.iter_mut().enumerate() {
-                        *qualifier = (!ctx.merged.contains(&index)).then(|| alias.clone());
+                        *qualifier = (!ctx.merged.contains(&index)).then(|| alias.as_str().into());
                     }
                 }
                 if !column_aliases.is_empty() {
@@ -2791,7 +2846,7 @@ impl<'a> QueryPlanner<'a> {
                         })
                         .collect();
                     ctx = PlanningContext::new();
-                    ctx.add_table_columns(alias.as_deref(), &renamed_schema);
+                    ctx.add_table_columns(alias.as_deref().map(Qualifier::from), &renamed_schema);
                     plan = LogicalPlan::Projection {
                         input: Box::new(plan),
                         exprs,
@@ -2837,11 +2892,7 @@ impl<'a> QueryPlanner<'a> {
         let node_span = Some(expr.span());
         match expr {
             ast::Expr::Column { col_ref, .. } => {
-                let (index, col_info) = ctx.resolve_column(
-                    &col_ref.name,
-                    col_ref.table.as_deref(),
-                    Some(col_ref.span.start),
-                )?;
+                let (index, col_info) = ctx.resolve_column_ref(col_ref, Some(col_ref.span.start))?;
                 Ok(PlanExpr::Column {
                     index,
                     name: col_info.name,
@@ -3093,7 +3144,7 @@ impl<'a> QueryPlanner<'a> {
                 // (`plan_windows`), which exposes each call as a column
                 // named by the call's display string.
                 let (index, col_info) = ctx
-                    .resolve_column(&expr.to_string(), None, None)
+                    .resolve_column(&expr.to_string(), &[], None)
                     .map_err(|_| PlanError::UnsupportedExpression {
                         message: format!(
                             "window function {expr} is only supported in the SELECT list \
@@ -3185,10 +3236,10 @@ impl<'a> QueryPlanner<'a> {
                     }
                 }
                 ast::SelectItem::QualifiedWildcard(table_ref) => {
-                    let qualifier = &table_ref.table;
-                    let qualified_cols = ctx.columns_for_qualifier(qualifier);
+                    let qualified_cols =
+                        ctx.columns_for_qualifier(&table_reference_parts(table_ref));
                     if qualified_cols.is_empty() {
-                        return Err(PlanError::TableNotFound(qualifier.clone()));
+                        return Err(PlanError::TableNotFound(table_ref.to_string()));
                     }
                     for (i, col) in qualified_cols {
                         exprs.push(PlanExpr::Column {
@@ -3345,10 +3396,10 @@ impl<'a> QueryPlanner<'a> {
                     }
                 }
                 ast::SelectItem::QualifiedWildcard(table_ref) => {
-                    let qualifier = &table_ref.table;
-                    let qualified_cols = ctx.columns_for_qualifier(qualifier);
+                    let qualified_cols =
+                        ctx.columns_for_qualifier(&table_reference_parts(table_ref));
                     if qualified_cols.is_empty() {
-                        return Err(PlanError::TableNotFound(qualifier.clone()));
+                        return Err(PlanError::TableNotFound(table_ref.to_string()));
                     }
                     for (i, col) in qualified_cols {
                         exprs.push(PlanExpr::Column {
@@ -3395,7 +3446,7 @@ impl<'a> QueryPlanner<'a> {
                     .columns
                     .iter()
                     .skip(num_group_by)
-                    .filter(|(q, _)| q.as_deref() != Some(WINDOW_QUALIFIER))
+                    .filter(|(q, _)| q.as_ref().map(Qualifier::name) != Some(WINDOW_QUALIFIER))
                     .count();
                 if agg_count == 1 {
                     return Some(num_group_by);
@@ -3645,11 +3696,7 @@ impl<'a> QueryPlanner<'a> {
                 if let Some(idx) = self.find_aggregate_index(expr, ctx, num_group_by) {
                     if let Some((_, col)) = ctx.columns.get(idx) {
                         return ast::Expr::Column {
-                            col_ref: ast::ColumnRef {
-                                name: col.name.clone(),
-                                table: None,
-                                span: *span,
-                            },
+                            col_ref: ast::ColumnRef::unqualified(col.name.clone(), *span),
                             span: *span,
                         };
                     }
@@ -4013,6 +4060,21 @@ impl<'a> QueryPlanner<'a> {
     }
 
     /// Build a PlanningContext from an existing plan's output schema.
+    /// The qualifier of an unaliased catalog table's columns: its full
+    /// name, with the catalog and schema it was resolved in when not
+    /// written.
+    fn table_qualifier(&self, name: &arneb_common::types::TableReference) -> Qualifier {
+        Qualifier(vec![
+            name.catalog
+                .clone()
+                .unwrap_or_else(|| self.catalog.default_catalog().to_string()),
+            name.schema
+                .clone()
+                .unwrap_or_else(|| self.catalog.unqualified_table_schema().to_string()),
+            name.table.clone(),
+        ])
+    }
+
     fn context_from_plan(&self, plan: &LogicalPlan) -> PlanningContext {
         let mut ctx = PlanningContext::new();
         for col in plan.schema() {
@@ -5053,7 +5115,7 @@ fn same_correlation(
         let ast::Expr::Column { col_ref, .. } = expr else {
             return None;
         };
-        ctx.resolve_column(&col_ref.name, col_ref.table.as_deref(), None)
+        ctx.resolve_column_ref(col_ref, None)
             .ok()
             .map(|(index, _)| index)
     }
@@ -5140,18 +5202,10 @@ fn try_match_correlation(
         _ => return None,
     };
 
-    let left_in_inner = inner_ctx
-        .resolve_column(&lc.name, lc.table.as_deref(), None)
-        .is_ok();
-    let left_in_outer = outer_ctx
-        .resolve_column(&lc.name, lc.table.as_deref(), None)
-        .is_ok();
-    let right_in_inner = inner_ctx
-        .resolve_column(&rc.name, rc.table.as_deref(), None)
-        .is_ok();
-    let right_in_outer = outer_ctx
-        .resolve_column(&rc.name, rc.table.as_deref(), None)
-        .is_ok();
+    let left_in_inner = inner_ctx.resolve_column_ref(lc, None).is_ok();
+    let left_in_outer = outer_ctx.resolve_column_ref(lc, None).is_ok();
+    let right_in_inner = inner_ctx.resolve_column_ref(rc, None).is_ok();
+    let right_in_outer = outer_ctx.resolve_column_ref(rc, None).is_ok();
 
     // SQL resolves unqualified columns in the innermost scope first,
     // falling back to outer scopes. So a name appearing in both is
@@ -5194,10 +5248,7 @@ fn try_match_correlation(
 fn references_outer(expr: &ast::Expr, inner_ctx: &PlanningContext) -> bool {
     let mut found = false;
     walk_columns(expr, &mut |col_ref| {
-        if inner_ctx
-            .resolve_column(&col_ref.name, col_ref.table.as_deref(), None)
-            .is_err()
-        {
+        if inner_ctx.resolve_column_ref(col_ref, None).is_err() {
             found = true;
         }
     });
@@ -5614,11 +5665,20 @@ fn rollup_group_by_keys(group_by: &[ast::Expr]) -> Result<Option<Vec<ast::Expr>>
 /// post-aggregate context so a subsequent `SELECT t.col` resolves to
 /// the correct slot even when two aliases share a column name (e.g.
 /// self-joined `nation n1` / `nation n2`).
-fn group_by_qualifier(expr: &ast::Expr) -> Option<String> {
+fn group_by_qualifier(expr: &ast::Expr) -> Option<Qualifier> {
     match expr {
-        ast::Expr::Column { col_ref, .. } => col_ref.table.clone(),
+        ast::Expr::Column { col_ref, .. } => Qualifier::of(col_ref),
         _ => None,
     }
+}
+
+/// A table reference's parts as written, outermost first.
+fn table_reference_parts(reference: &arneb_common::types::TableReference) -> Vec<&str> {
+    [reference.catalog.as_deref(), reference.schema.as_deref()]
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(reference.table.as_str()))
+        .collect()
 }
 
 /// An aggregate call's `ORDER BY`, written as `PlanExpr`'s Display writes it
@@ -5839,8 +5899,8 @@ fn using_pairs(
     columns
         .iter()
         .map(|c| {
-            let (l, _) = left.resolve_column(c, None, None)?;
-            let (r, _) = right.resolve_column(c, None, None)?;
+            let (l, _) = left.resolve_column(c, &[], None)?;
+            let (r, _) = right.resolve_column(c, &[], None)?;
             Ok((l, r))
         })
         .collect()
@@ -8406,5 +8466,141 @@ mod tests {
         let stats = ctx.catalog_stats.get(&reference).expect("file statistics");
         assert_eq!(stats.row_count, Some(5_000_000));
         assert_eq!(stats.size_bytes, Some(40_000_000));
+    }
+
+    #[test]
+    fn a_qualifier_matches_the_end_of_a_full_table_name() {
+        let full = Qualifier(vec!["c".into(), "s".into(), "t".into()]);
+        for parts in [&["t"][..], &["S", "t"], &["c", "s", "T"]] {
+            assert!(full.matches(parts), "{parts:?}");
+        }
+        for parts in [
+            &[][..],
+            &["s"],
+            &["x", "t"],
+            &["s", "t", "c"],
+            &["d", "c", "s", "t"],
+        ] {
+            assert!(!full.matches(parts), "{parts:?}");
+        }
+        let alias = Qualifier::from("u");
+        assert!(alias.matches(&["u"]));
+        assert!(!alias.matches(&["s", "u"]));
+    }
+
+    /// Schemas `public` and `other` of catalog `default`, each holding a
+    /// table `users`: `public.users(id, name, age)` and `other.users(id)`.
+    fn two_schema_catalog() -> CatalogManager {
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let catalog = Arc::new(MemoryCatalog::new());
+        for (schema_name, columns) in [("public", vec!["id", "name", "age"]), ("other", vec!["id"])]
+        {
+            let schema = Arc::new(MemorySchema::new());
+            schema.register_table(
+                "users",
+                Arc::new(MemoryTable::new(columns.into_iter().map(column).collect())),
+            );
+            catalog.register_schema(schema_name, schema);
+        }
+        let mgr = CatalogManager::new("default", "public");
+        mgr.register_catalog("default", catalog);
+        mgr
+    }
+
+    async fn plan_on(catalog: &CatalogManager, sql: &str) -> Result<LogicalPlan, PlanError> {
+        let stmt = arneb_sql_parser::parse(sql).expect("parse failed");
+        QueryPlanner::new(catalog).plan_statement(&stmt).await
+    }
+
+    /// The column indices a plan's top projection reads.
+    fn projected_indices(plan: &LogicalPlan) -> Vec<usize> {
+        let LogicalPlan::Projection { exprs, .. } = plan else {
+            panic!("expected a projection, got {plan:?}");
+        };
+        exprs
+            .iter()
+            .map(|e| match e {
+                PlanExpr::Column { index, .. } => *index,
+                other => panic!("expected a column, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn schema_and_catalog_qualifiers_tell_same_named_tables_apart() {
+        let catalog = two_schema_catalog();
+        // `public.users` has three columns, so `other.users.id` is the fourth.
+        for sql in [
+            "SELECT public.users.id, other.users.id FROM public.users CROSS JOIN other.users",
+            "SELECT public.users.id, other.users.id FROM users CROSS JOIN other.users",
+            "SELECT default.public.users.id, default.other.users.id \
+             FROM users CROSS JOIN other.users",
+        ] {
+            let plan = plan_on(&catalog, sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(projected_indices(&plan), [0, 3], "{sql}");
+        }
+        for sql in [
+            "SELECT users.id FROM users CROSS JOIN other.users",
+            "SELECT id FROM users CROSS JOIN other.users",
+        ] {
+            let err = plan_on(&catalog, sql).await.expect_err(sql);
+            assert!(
+                matches!(err, PlanError::AmbiguousReference { .. }),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_column_qualifier_must_name_the_table_it_reads() {
+        let catalog = two_schema_catalog();
+        for sql in [
+            "SELECT users.id FROM users",
+            "SELECT public.users.id FROM users",
+            "SELECT default.public.users.id FROM users",
+            "SELECT u.id FROM users u",
+        ] {
+            let plan = plan_on(&catalog, sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(projected_indices(&plan), [0], "{sql}");
+        }
+        for (sql, name) in [
+            ("SELECT other.users.id FROM users", "other.users.id"),
+            ("SELECT public.users.id FROM users u", "public.users.id"),
+            (
+                "SELECT nope.public.users.id FROM users",
+                "nope.public.users.id",
+            ),
+        ] {
+            let err = plan_on(&catalog, sql).await.expect_err(sql);
+            assert!(
+                matches!(&err, PlanError::ColumnNotFound { name: n, .. } if n == name),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unqualified_table_schema_qualifies_tables_named_alone() {
+        let catalog = test_catalog().with_unqualified_table_schema("pg_catalog");
+        let plan = plan_on(&catalog, "SELECT pg_catalog.users.id FROM users")
+            .await
+            .unwrap();
+        assert_eq!(projected_indices(&plan), [0]);
+        assert!(plan_on(&catalog, "SELECT public.users.id FROM users")
+            .await
+            .is_err());
+        // A schema written in the FROM clause still qualifies the table.
+        let plan = plan_on(&catalog, "SELECT public.users.id FROM public.users")
+            .await
+            .unwrap();
+        assert_eq!(projected_indices(&plan), [0]);
     }
 }

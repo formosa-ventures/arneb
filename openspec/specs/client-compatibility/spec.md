@@ -36,11 +36,17 @@ with SQLSTATE `0A000`.
 ### Requirement: Names resolve like PostgreSQL and Trino clients expect
 A catalog, schema or table name that matches nothing as written SHALL match
 its lowercase form. A column reference SHALL accept `schema.table.column` and
-`catalog.schema.table.column`. `INNER` and `LEFT JOIN … USING (columns)`
+`catalog.schema.table.column`, matched against the end of the table's full
+name (an alias replacing it), so that same-named tables from different
+schemas or catalogs are told apart. `INNER` and `LEFT JOIN … USING (columns)`
 SHALL join on equality of the columns and show each once, and `RIGHT` /
 `FULL JOIN … USING` SHALL be refused. On the Trino protocol,
 `current_catalog` and `current_schema` SHALL return the session's catalog
 and schema, and `"system"."metadata"."table_comments"` SHALL be readable.
+
+#### Scenario: Same-named tables from two schemas
+- **WHEN** a query reads `a.t` and `b.t` and selects `a.t.x, b.t.x`
+- **THEN** each column comes from its own table, and `t.x` alone is ambiguous
 
 #### Scenario: Upper-case information schema
 - **WHEN** dbt-trino runs its catalog query on `"file".INFORMATION_SCHEMA.columns` joined `USING (...)`

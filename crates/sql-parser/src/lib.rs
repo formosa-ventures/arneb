@@ -1037,11 +1037,7 @@ mod tests {
     fn expr_display() {
         let expr = Expr::BinaryOp {
             left: Box::new(Expr::Column {
-                col_ref: ColumnRef {
-                    name: "a".to_string(),
-                    table: None,
-                    span: Span::empty(),
-                },
+                col_ref: ColumnRef::unqualified("a", Span::empty()),
                 span: Span::empty(),
             }),
             op: BinaryOp::Plus,
@@ -1400,11 +1396,7 @@ mod tests {
             operand: None,
             conditions: vec![Expr::BinaryOp {
                 left: Box::new(Expr::Column {
-                    col_ref: ColumnRef {
-                        name: "x".to_string(),
-                        table: None,
-                        span: Span::empty(),
-                    },
+                    col_ref: ColumnRef::unqualified("x", Span::empty()),
                     span: Span::empty(),
                 }),
                 op: BinaryOp::Gt,
@@ -1525,20 +1517,31 @@ mod tests {
     }
 
     #[test]
-    fn schema_and_catalog_qualified_columns_keep_the_table_qualifier() {
-        for sql in [
-            "SELECT \"default\".nation.n_name FROM \"default\".nation",
-            "SELECT file.\"default\".nation.n_name FROM file.\"default\".nation",
+    fn schema_and_catalog_qualified_columns_keep_the_full_qualifier() {
+        for (sql, qualifier) in [
+            (
+                "SELECT \"default\".nation.n_name FROM \"default\".nation",
+                vec!["default", "nation"],
+            ),
+            (
+                "SELECT file.\"default\".nation.n_name FROM file.\"default\".nation",
+                vec!["file", "default", "nation"],
+            ),
         ] {
             let Statement::Query { query, .. } = parse(sql).unwrap() else {
                 panic!("expected Query");
             };
             let body = select_body(&query);
-            let SelectItem::UnnamedExpr(Expr::Column { col_ref, .. }) = &body.projection[0] else {
+            let SelectItem::UnnamedExpr(expr @ Expr::Column { col_ref, .. }) = &body.projection[0]
+            else {
                 panic!("expected column projection");
             };
+            assert_eq!(col_ref.qualifier(), qualifier, "{sql}");
             assert_eq!(col_ref.table.as_deref(), Some("nation"), "{sql}");
             assert_eq!(col_ref.name, "n_name", "{sql}");
+            assert_eq!(expr.to_string(), format!("{}.n_name", qualifier.join(".")));
+            // The span covers the whole reference, from the first part on.
+            assert_eq!(col_ref.span.start.column, 8, "{sql}");
         }
         assert!(parse("SELECT a.b.c.d.e FROM t").is_err());
     }

@@ -94,6 +94,21 @@ pub trait GroupedAccumulator: Send + Sync {
     /// Drop variable-size payloads once these groups have been emitted.
     fn release_payloads(&mut self, _groups: std::ops::Range<usize>) {}
 
+    /// The state of `groups` as input rows: `(group ids, values)` in
+    /// `input_type`, the type `add_input` takes, such that passing them to
+    /// `add_input` after [`Self::release_payloads`] rebuilds exactly this
+    /// state. A spilling aggregate writes them to disk to free the state
+    /// (#316). `None` when there is nothing to free (fixed-size state) or
+    /// the rows would not rebuild the state exactly; the state then stays
+    /// in memory.
+    fn state_as_input(
+        &self,
+        _groups: std::ops::Range<usize>,
+        _input_type: &datatypes::DataType,
+    ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+        Ok(None)
+    }
+
     /// Materialise the aggregate for a single group.
     fn evaluate(&self, group_id: u32) -> Result<ScalarValue, ExecutionError>;
 
@@ -976,6 +991,42 @@ fn ord_input_payload_bytes(values: &ArrayRef) -> usize {
     }
 }
 
+/// MIN/MAX state as one input row per group that has a value. Only
+/// types with a heap payload are worth moving; the rows are checked to
+/// read back as the same value.
+fn ord_state_as_input(
+    state: &[Option<OrdScalar>],
+    groups: std::ops::Range<usize>,
+    input_type: &datatypes::DataType,
+) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+    if !matches!(
+        input_type,
+        datatypes::DataType::Utf8 | datatypes::DataType::Timestamp(_, Some(_))
+    ) {
+        return Ok(None);
+    }
+    let (ids, values): (Vec<u32>, Vec<ScalarValue>) = groups
+        .filter_map(|g| Some((g as u32, state.get(g)?.as_ref()?.to_scalar())))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let Some(array) = exact_array(&values, input_type) else {
+        return Ok(None);
+    };
+    let exact = values.iter().enumerate().all(|(i, v)| {
+        array.is_valid(i) && extract_ordscalar(&array, i).is_ok_and(|read| read.to_scalar() == *v)
+    });
+    Ok(exact.then_some((ids, array)))
+}
+
+/// `values` as an array of exactly `data_type`, or `None` if they do not
+/// convert to it.
+fn exact_array(values: &[ScalarValue], data_type: &datatypes::DataType) -> Option<ArrayRef> {
+    let array = crate::operator::scalars_to_array(values, data_type).ok()?;
+    (array.data_type() == data_type && array.len() == values.len()).then_some(array)
+}
+
 fn extract_ordscalar(arr: &ArrayRef, index: usize) -> Result<OrdScalar, ExecutionError> {
     use arrow::datatypes::DataType::*;
     match arr.data_type() {
@@ -1634,6 +1685,53 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
         Ok(bytes)
     }
 
+    fn state_as_input(
+        &self,
+        groups: std::ops::Range<usize>,
+        input_type: &datatypes::DataType,
+    ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+        let datatypes::DataType::Struct(fields) = input_type else {
+            return Ok(None);
+        };
+        let mut ids = Vec::new();
+        let mut columns: Vec<Vec<ScalarValue>> = vec![Vec::new(); fields.len()];
+        for g in groups {
+            for row in self.groups.get(g).map_or(&[][..], |b| &b.rows[..]) {
+                if row.keys.len() + 1 != fields.len() {
+                    return Ok(None);
+                }
+                ids.push(g as u32);
+                columns[0].push(row.value.clone());
+                for (column, key) in columns[1..].iter_mut().zip(&row.keys) {
+                    column.push(key.clone());
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let Some(arrays) = columns
+            .iter()
+            .zip(fields.iter())
+            .map(|(values, field)| exact_array(values, field.data_type()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let exact = columns.iter().zip(&arrays).all(|(values, array)| {
+            values.iter().enumerate().all(|(i, v)| {
+                crate::operator::extract_scalar(array, i).is_ok_and(|read| read == *v)
+            })
+        });
+        if !exact {
+            return Ok(None);
+        }
+        let Ok(packed) = arrow::array::StructArray::try_new(fields.clone(), arrays, None) else {
+            return Ok(None);
+        };
+        Ok(Some((ids, Arc::new(packed))))
+    }
+
     fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
         for group in &mut self.groups[groups] {
             let rows = std::mem::take(&mut group.rows);
@@ -1973,6 +2071,45 @@ impl GroupedAccumulator for GroupedPercentileAccumulator {
             bytes += (projected - capacity) * size_of::<ScalarValue>();
         }
         Ok(bytes)
+    }
+
+    fn state_as_input(
+        &self,
+        groups: std::ops::Range<usize>,
+        input_type: &datatypes::DataType,
+    ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+        let (datatypes::DataType::Struct(fields), Some(shape)) = (input_type, &self.shape) else {
+            return Ok(None);
+        };
+        if fields.len() != 2 || fields[1].data_type() != &datatypes::DataType::Float64 {
+            return Ok(None);
+        }
+        let (ids, values): (Vec<u32>, Vec<ScalarValue>) = groups
+            .flat_map(|g| {
+                let values = self.groups.get(g).map_or(&[][..], |v| &v[..]);
+                values.iter().map(move |v| (g as u32, v.clone()))
+            })
+            .unzip();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let Some(value) = exact_array(&values, fields[0].data_type()) else {
+            return Ok(None);
+        };
+        let fraction: ArrayRef = Arc::new(arrow::array::Float64Array::from(vec![
+            shape.fraction;
+            values.len()
+        ]));
+        let Ok(packed) =
+            arrow::array::StructArray::try_new(fields.clone(), vec![value, fraction], None)
+        else {
+            return Ok(None);
+        };
+        let exact = values
+            .iter()
+            .enumerate()
+            .all(|(i, v)| percentile_value(&packed, i).is_ok_and(|read| read.as_ref() == Some(v)));
+        Ok(exact.then(|| (ids, Arc::new(packed) as ArrayRef)))
     }
 
     fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
@@ -2599,6 +2736,14 @@ impl GroupedAccumulator for GroupedMinAccumulator {
         vec_bytes(&self.state, groups) + self.payload_bytes
     }
 
+    fn state_as_input(
+        &self,
+        groups: std::ops::Range<usize>,
+        input_type: &datatypes::DataType,
+    ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+        ord_state_as_input(&self.state, groups, input_type)
+    }
+
     fn batch_heap_bytes(
         &self,
         groups: usize,
@@ -2702,6 +2847,14 @@ impl GroupedMaxAccumulator {
 impl GroupedAccumulator for GroupedMaxAccumulator {
     fn heap_bytes(&self, groups: usize) -> usize {
         vec_bytes(&self.state, groups) + self.payload_bytes
+    }
+
+    fn state_as_input(
+        &self,
+        groups: std::ops::Range<usize>,
+        input_type: &datatypes::DataType,
+    ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+        ord_state_as_input(&self.state, groups, input_type)
     }
 
     fn batch_heap_bytes(
@@ -3161,6 +3314,111 @@ pub(crate) fn scalar_from_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes groups 1..3 as input rows, frees them, replays the rows and
+    /// checks every group evaluates as before (#316).
+    fn state_round_trips(mut acc: Box<dyn GroupedAccumulator>, ids: &[u32], values: ArrayRef) {
+        acc.ensure_capacity(4);
+        acc.add_input(ids, &values).unwrap();
+        let before: Vec<_> = (0..4).map(|g| acc.evaluate(g).unwrap()).collect();
+        let (state_ids, state) = acc
+            .state_as_input(1..3, values.data_type())
+            .unwrap()
+            .expect("state written as rows");
+        assert!(state_ids.iter().all(|g| (1..3).contains(g)));
+        let held = acc.heap_bytes(0);
+        acc.release_payloads(1..3);
+        assert!(acc.heap_bytes(0) < held);
+        acc.add_input(&state_ids, &state).unwrap();
+        let after: Vec<_> = (0..4).map(|g| acc.evaluate(g).unwrap()).collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn variable_size_state_round_trips_through_input_rows() {
+        let ids = [0, 1, 2, 1, 2, 3, 2, 1];
+        let strings: ArrayRef = Arc::new(arrow::array::StringArray::from(vec![
+            Some("q"),
+            Some("bb"),
+            None,
+            Some("zz"),
+            Some(""),
+            Some("x"),
+            Some("é"),
+            Some("a"),
+        ]));
+        for name in ["MIN", "MAX"] {
+            state_round_trips(
+                create_grouped_accumulator(name, false, false).unwrap(),
+                &ids,
+                strings.clone(),
+            );
+        }
+        let keys: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![
+            Some(3),
+            None,
+            Some(1),
+            Some(1),
+            Some(-2),
+            None,
+            Some(9),
+            Some(1),
+        ]));
+        let packed = pack_array_agg_input(strings.clone(), vec![(keys, false, true)]).unwrap();
+        state_round_trips(
+            Box::new(GroupedArrayAggAccumulator::default()),
+            &ids,
+            packed,
+        );
+        let unordered = pack_array_agg_input(strings.clone(), vec![]).unwrap();
+        state_round_trips(
+            Box::new(GroupedArrayAggAccumulator::default()),
+            &ids,
+            unordered,
+        );
+        let fraction: ArrayRef = Arc::new(arrow::array::Float64Array::from(vec![0.4; 8]));
+        let small: ArrayRef = Arc::new(arrow::array::Int8Array::from(vec![
+            Some(5),
+            Some(-1),
+            None,
+            Some(7),
+            Some(2),
+            Some(0),
+            Some(-1),
+            Some(3),
+        ]));
+        for continuous in [true, false] {
+            let percentile = pack_percentile_input(fraction.clone(), small.clone(), false).unwrap();
+            state_round_trips(
+                Box::new(GroupedPercentileAccumulator::new(continuous)),
+                &ids,
+                percentile,
+            );
+        }
+        let text = pack_percentile_input(fraction, strings, true).unwrap();
+        state_round_trips(
+            Box::new(GroupedPercentileAccumulator::new(false)),
+            &ids,
+            text,
+        );
+    }
+
+    /// Fixed-size state has nothing to free and is never written out.
+    #[test]
+    fn fixed_size_state_is_not_written_as_rows() {
+        let ints: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3]));
+        for name in ["SUM", "COUNT", "AVG", "MIN", "MAX", "STDDEV"] {
+            let mut acc = create_grouped_accumulator(name, false, false).unwrap();
+            acc.ensure_capacity(2);
+            acc.add_input(&[0, 1, 1], &ints).unwrap();
+            assert!(
+                acc.state_as_input(0..2, ints.data_type())
+                    .unwrap()
+                    .is_none(),
+                "{name}"
+            );
+        }
+    }
 
     /// `count(NULL)` counts no rows. Arrow's `NullArray` has no validity
     /// buffer, so its nulls are only visible as logical nulls.

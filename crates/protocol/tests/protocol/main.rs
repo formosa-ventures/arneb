@@ -56,6 +56,7 @@ mod order_by_qualified_hidden;
 mod outer_join_nullability;
 mod parenthesized_set_operations;
 mod pg_catalog;
+mod pg_catalog_build_cost;
 mod pg_catalog_surface;
 mod pg_reflection;
 mod query_history;

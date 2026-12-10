@@ -11,9 +11,10 @@
 //! the user may not see are absent. Oids come from
 //! [`arneb_common::pg_oid`], which `regclass` uses too.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use arneb_catalog::{CatalogManager, SessionPrivileges, TablePrivilege};
+use arneb_catalog::{AccessRules, CatalogManager, SessionPrivileges, TablePrivilege};
 use arneb_common::error::ArnebError;
 use arneb_common::pg_oid::{self, PG_CATALOG, PG_TYPES};
 use arneb_common::types::{ColumnInfo, DataType};
@@ -352,31 +353,130 @@ pub(crate) fn references_pg_catalog(sql: &str) -> bool {
         .any(|word| TABLES.iter().any(|(name, _)| *name == word))
 }
 
+/// A `pg_catalog` statement's catalog manager and connectors, built by
+/// [`build`].
+pub(crate) type BuiltCatalog = Arc<(CatalogManager, ConnectorRegistry)>;
+
+/// How long a connection reuses a built catalog ([`CatalogCache`]).
+pub(crate) const CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// The `pg_catalog` tables a connection built last, so the statements a
+/// client sends back to back (Describe then Execute of one statement, a
+/// reflection pass over many tables) build them once (#189). One per
+/// connection, in its session extensions.
+///
+/// Staleness rule: an entry is reused only while
+/// - its key still matches: the session's catalog, schema and user, the
+///   access rules in force (the same `Arc`), whether it loaded columns,
+///   and the [`CatalogManager::metadata_generation`], which every
+///   `CREATE` / `DROP` run through the engine (any connection, any
+///   protocol) and every catalog added or removed moves; and
+/// - it is younger than [`CACHE_TTL`], which bounds how long a change made
+///   outside Arneb (another writer to the metastore or the remote
+///   database) can go unseen.
+#[derive(Debug, Default)]
+pub(crate) struct CatalogCache {
+    /// One slot per value of `with_columns`: clients mix statements that
+    /// read `pg_attribute` with ones that do not.
+    slots: Mutex<[Option<CacheEntry>; 2]>,
+}
+
+#[derive(Debug)]
+struct CacheEntry {
+    key: CacheKey,
+    built_at: Instant,
+    built: BuiltCatalog,
+}
+
+#[derive(Debug)]
+struct CacheKey {
+    catalog: String,
+    schema: String,
+    user: Option<Arc<str>>,
+    rules: Option<Arc<AccessRules>>,
+    generation: u64,
+}
+
+impl PartialEq for CacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.catalog == other.catalog
+            && self.schema == other.schema
+            && self.user == other.user
+            && self.generation == other.generation
+            && match (&self.rules, &other.rules) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl CatalogCache {
+    fn get(&self, key: &CacheKey, with_columns: bool, now: Instant) -> Option<BuiltCatalog> {
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        slots[usize::from(with_columns)]
+            .as_ref()
+            .filter(|e| &e.key == key && now.duration_since(e.built_at) < CACHE_TTL)
+            .map(|e| Arc::clone(&e.built))
+    }
+
+    fn put(&self, key: CacheKey, with_columns: bool, built_at: Instant, built: BuiltCatalog) {
+        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        slots[usize::from(with_columns)] = Some(CacheEntry {
+            key,
+            built_at,
+            built,
+        });
+    }
+}
+
 /// The catalog manager and connectors a `pg_catalog` statement runs
-/// against, for `session` (its access view).
+/// against, for `session` (its access view) under `rules`, the access rules
+/// in force. With a `cache`, a matching entry built less than
+/// [`CACHE_TTL`] ago is reused (see [`CatalogCache`]).
 pub(crate) async fn catalog_for(
     sql: &str,
     session: &CatalogManager,
-) -> (CatalogManager, ConnectorRegistry) {
+    rules: Option<Arc<AccessRules>>,
+    cache: Option<&CatalogCache>,
+) -> BuiltCatalog {
     let lower = sql.to_ascii_lowercase();
-    build(
-        session,
-        lower.contains("pg_attribute") || lower.contains("columns"),
-    )
-    .await
+    let with_columns = lower.contains("pg_attribute") || lower.contains("columns");
+    let Some(cache) = cache else {
+        return Arc::new(build(session, with_columns).await);
+    };
+    // Read before building, so a change made while building leaves the
+    // entry keyed on the older generation.
+    let key = CacheKey {
+        catalog: session.default_catalog().to_string(),
+        schema: session.default_schema().to_string(),
+        user: session.session_user().map(Arc::from),
+        rules,
+        generation: session.metadata_generation(),
+    };
+    let started = Instant::now();
+    if let Some(built) = cache.get(&key, with_columns, started) {
+        return built;
+    }
+    let built = Arc::new(build(session, with_columns).await);
+    cache.put(key, with_columns, started, Arc::clone(&built));
+    built
 }
 
 /// Run `sql` over the `pg_catalog` tables of `session` (its access view).
 pub(crate) async fn run(
     sql: &str,
     session: &CatalogManager,
+    rules: Option<Arc<AccessRules>>,
+    cache: Option<&CatalogCache>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> Result<MetadataResponse, ArnebError> {
-    let (catalog_manager, registry) = catalog_for(sql, session).await;
+    let built = catalog_for(sql, session, rules, cache).await;
+    let (catalog_manager, registry) = &*built;
     let (plan, batches) = crate::handler::execute_query_with_limit(
         sql,
-        &catalog_manager,
-        &registry,
+        catalog_manager,
+        registry,
         None,
         memory_pool,
         None,
@@ -806,6 +906,35 @@ fn information_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_entries_expire_and_follow_their_key() {
+        let cache = CatalogCache::default();
+        let key = |generation| CacheKey {
+            catalog: "file".into(),
+            schema: "default".into(),
+            user: Some(Arc::from("smoke")),
+            rules: None,
+            generation,
+        };
+        let built: BuiltCatalog = Arc::new((
+            CatalogManager::new("file", "default"),
+            ConnectorRegistry::new(),
+        ));
+        let at = Instant::now();
+        cache.put(key(1), true, at, Arc::clone(&built));
+        assert!(cache.get(&key(1), true, at).is_some());
+        // The other slot, a newer generation and an old entry all miss.
+        assert!(cache.get(&key(1), false, at).is_none());
+        assert!(cache.get(&key(2), true, at).is_none());
+        assert!(cache.get(&key(1), true, at + CACHE_TTL).is_none());
+        let rules = Arc::new(AccessRules::from_json("{}").unwrap());
+        let ruled = CacheKey {
+            rules: Some(rules),
+            ..key(1)
+        };
+        assert!(cache.get(&ruled, true, at).is_none());
+    }
 
     #[test]
     fn references_pg_catalog_matches_table_names_only() {

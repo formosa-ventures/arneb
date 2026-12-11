@@ -2,7 +2,7 @@
 //! [`ExecutionPlan`] operator trees.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arneb_common::error::ExecutionError;
@@ -42,16 +42,30 @@ enum SortMode {
 }
 
 impl SortMode {
-    fn from_env() -> Self {
-        match std::env::var("ARNEB_SORT_MODE").as_deref() {
-            Ok("merge") => Self::Merge,
-            Ok("sort") | Err(_) => Self::Sort,
-            Ok(value) => {
-                tracing::warn!(target: "arneb::config", value, "Invalid ARNEB_SORT_MODE; using sort");
-                Self::Sort
-            }
-        }
+    fn configured() -> Self {
+        static MODE: OnceLock<SortMode> = OnceLock::new();
+
+        *MODE.get_or_init(|| {
+            let (mode, value) = match std::env::var_os("ARNEB_SORT_MODE") {
+                None => (Self::Sort, "sort"),
+                Some(value) => match value.to_str() {
+                    Some("sort") => (Self::Sort, "sort"),
+                    Some("merge") => (Self::Merge, "merge"),
+                    _ => {
+                        tracing::warn!(target: "arneb::config", ?value, "Invalid ARNEB_SORT_MODE; using sort");
+                        (Self::Sort, "sort")
+                    }
+                },
+            };
+            tracing::info!(target: "arneb::config", sort_mode = value, "ARNEB_SORT_MODE effective value");
+            mode
+        })
     }
+}
+
+/// Resolves and logs the process-wide global sort mode after tracing is initialized.
+pub fn init_sort_mode() {
+    SortMode::configured();
 }
 
 /// Execution context holding registered data sources and function registry.
@@ -175,7 +189,7 @@ impl Default for ExecutionContext {
             catalog_stats: None,
             catalog_version: None,
             scan_task_count: None,
-            sort_mode: SortMode::from_env(),
+            sort_mode: SortMode::configured(),
         }
     }
 }

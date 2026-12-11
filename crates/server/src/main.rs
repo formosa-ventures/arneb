@@ -106,6 +106,7 @@ use arneb_catalog::CatalogManager;
 use arneb_connectors::file::{FileCatalog, FileConnectorFactory, FileFormat, FileSchema};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
 use arneb_connectors::{ConnectorRegistry, StorageRegistry};
+use arneb_execution::init_sort_mode;
 use arneb_execution::memory_pool::MemoryPool;
 use arneb_protocol::{
     PgwireTls, ProtocolConfig, ProtocolServer, ServerTls, TrinoConfig, TrinoServer,
@@ -558,6 +559,7 @@ fn main() -> Result<()> {
                     .with_writer(std::io::stderr)
                     .init();
             }
+            init_sort_mode();
             std::process::exit(sql::run(args));
         }
         Invocation::Mcp(args) => std::process::exit(mcp_cli::run(args)),
@@ -668,6 +670,7 @@ async fn run(
         args.profile,
     ));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    init_sort_mode();
     if legacy {
         tracing::warn!(
             target: "arneb::config",

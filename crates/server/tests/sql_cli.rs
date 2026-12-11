@@ -59,6 +59,28 @@ fn data(dir: &Path) {
 }
 
 #[test]
+fn logs_the_sort_mode_without_running_a_query() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["sql", "--format", "csv"])
+        .env("ARNEB_SORT_MODE", "merge")
+        .env("RUST_LOG", "arneb::config=info")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty());
+    let log = strip_ansi(&text(&output.stderr));
+    assert!(
+        log.lines().any(|line| {
+            line.contains("arneb::config")
+                && line.contains("ARNEB_SORT_MODE effective value")
+                && line.contains("sort_mode=\"merge\"")
+        }),
+        "{log}"
+    );
+}
+
+#[test]
 fn full_order_by_uses_the_selected_sort_mode() {
     let dir = tempfile::tempdir().unwrap();
     for (name, rows) in [("part1", "(3), (1), (NULL)"), ("part2", "(2), (3), (0)")] {
@@ -74,25 +96,53 @@ fn full_order_by_uses_the_selected_sort_mode() {
         "SELECT id FROM read_parquet('{}/*.parquet') ORDER BY id DESC NULLS FIRST",
         dir.path().display()
     );
-    for (mode, operator) in [("sort", "SortExec"), ("merge", "MergeExec")] {
-        let output = Command::new(env!("CARGO_BIN_EXE_arneb"))
-            .args(["sql", "--format", "csv", "-c", &sql])
-            .env("ARNEB_SORT_MODE", mode)
-            .env("RUST_LOG", "warn,arneb::profile=info")
-            .output()
-            .unwrap();
+    for (mode, effective, operator) in [
+        (None, "sort", "SortExec"),
+        (Some("sort"), "sort", "SortExec"),
+        (Some("merge"), "merge", "MergeExec"),
+        (Some("invalid"), "sort", "SortExec"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_arneb"));
+        command
+            .args(["sql", "--format", "csv", "-c", &sql, "-c", &sql])
+            .env_remove("ARNEB_SORT_MODE")
+            .env("RUST_LOG", "warn,arneb::config=info,arneb::profile=info");
+        if let Some(mode) = mode {
+            command.env("ARNEB_SORT_MODE", mode);
+        }
+        let output = command.output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
-        assert_eq!(text(&output.stdout), "id\n\"\"\n3\n3\n2\n1\n0\n");
+        assert_eq!(text(&output.stdout), "id\n\"\"\n3\n3\n2\n1\n0\n".repeat(2));
         let log = strip_ansi(&text(&output.stderr));
-        let expected_operator = format!("op=\"{operator}\"");
+        let effective_setting = format!("sort_mode=\"{effective}\"");
+        let setting_log = "ARNEB_SORT_MODE effective value";
+        assert_eq!(log.matches(setting_log).count(), 1, "{log}");
         assert!(
             log.lines().any(|line| {
-                line.contains("global sort strategy")
-                    && line
-                        .split_whitespace()
-                        .any(|field| field == expected_operator)
+                line.contains("arneb::config")
+                    && line.contains(setting_log)
+                    && line.contains(&effective_setting)
             }),
-            "expected {expected_operator} for sort mode {mode}:\n{log}"
+            "{log}"
+        );
+        assert!(log.find(setting_log).unwrap() < log.find("global sort strategy").unwrap());
+        assert_eq!(
+            log.matches("Invalid ARNEB_SORT_MODE").count(),
+            usize::from(mode == Some("invalid")),
+            "{log}"
+        );
+        let expected_operator = format!("op=\"{operator}\"");
+        assert_eq!(
+            log.lines()
+                .filter(|line| {
+                    line.contains("global sort strategy")
+                        && line
+                            .split_whitespace()
+                            .any(|field| field == expected_operator)
+                })
+                .count(),
+            2,
+            "expected {expected_operator} for sort mode {mode:?}:\n{log}"
         );
     }
 }

@@ -549,28 +549,25 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             }
             let ident_span = ident.span;
             Ok(ast::Expr::Column {
-                col_ref: ast::ColumnRef {
-                    name: ident.value,
-                    table: None,
-                    span: ident_span,
-                },
+                col_ref: ast::ColumnRef::unqualified(ident.value, ident_span),
                 span,
             })
         }
         sp::Expr::CompoundIdentifier(idents) => match idents.len() {
-            // `[catalog.][schema.]table.column`: qualifiers match a table by
-            // its name or alias, so the schema and catalog parts (which
-            // SQLAlchemy's Trino dialect writes) are dropped. Two tables
-            // with the same name from different schemas therefore make
-            // `a.t.col` and `b.t.col` ambiguous; alias them to tell them apart.
+            // `[catalog.][schema.]table.column`: the planner matches the
+            // qualifier against the end of a table's full name, as Trino
+            // does, so `a.t.col` and `b.t.col` tell apart two tables `t`.
             n @ 2..=4 => {
-                let (table, column) = (&idents[n - 2], &idents[n - 1]);
-                let col_span = table.span.union(&column.span);
+                let column = &idents[n - 1];
+                let col_span = idents[0].span.union(&column.span);
+                // The parts before the column, innermost (the table) first.
+                let mut qualifier = idents[..n - 1].iter().rev().map(|i| i.value.clone());
                 Ok(ast::Expr::Column {
                     col_ref: ast::ColumnRef {
-                        table: Some(table.value.clone()),
-                        name: column.value.clone(),
-                        span: col_span,
+                        table: qualifier.next(),
+                        schema: qualifier.next(),
+                        catalog: qualifier.next(),
+                        ..ast::ColumnRef::unqualified(column.value.clone(), col_span)
                     },
                     span,
                 })
@@ -581,11 +578,7 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 }
                 let ident_span = idents[0].span;
                 Ok(ast::Expr::Column {
-                    col_ref: ast::ColumnRef {
-                        name: idents[0].value.clone(),
-                        table: None,
-                        span: ident_span,
-                    },
+                    col_ref: ast::ColumnRef::unqualified(idents[0].value.clone(), ident_span),
                     span,
                 })
             }

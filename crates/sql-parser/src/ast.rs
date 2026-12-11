@@ -587,7 +587,9 @@ pub enum AnyAllOp {
     NotEqAll,
 }
 
-/// A reference to a column, optionally qualified by a table name.
+/// A reference to a column, optionally qualified by a table name, which
+/// may itself be qualified by a schema and a catalog
+/// (`[[[catalog.]schema.]table.]column`).
 ///
 /// The `span` field covers the identifier (including any table qualifier)
 /// in the original source. Synthetic column references (inserted by
@@ -598,13 +600,50 @@ pub struct ColumnRef {
     pub name: String,
     /// Optional table qualifier.
     pub table: Option<String>,
+    /// The schema qualifying `table` (`schema.table.column`).
+    pub schema: Option<String>,
+    /// The catalog qualifying `schema` (`catalog.schema.table.column`).
+    pub catalog: Option<String>,
     /// Source span pointing at the column reference in the SQL text.
     pub span: Span,
 }
 
+impl ColumnRef {
+    /// An unqualified reference to the column `name`.
+    pub fn unqualified(name: impl Into<String>, span: Span) -> Self {
+        Self {
+            name: name.into(),
+            table: None,
+            schema: None,
+            catalog: None,
+            span,
+        }
+    }
+
+    /// A reference to column `name` qualified by the table (or alias) `table`.
+    pub fn qualified(table: impl Into<String>, name: impl Into<String>, span: Span) -> Self {
+        Self {
+            table: Some(table.into()),
+            ..Self::unqualified(name, span)
+        }
+    }
+
+    /// The qualifier's parts, outermost first: `[catalog, schema, table]`
+    /// without the ones not written. Empty for an unqualified reference.
+    pub fn qualifier(&self) -> Vec<&str> {
+        [&self.catalog, &self.schema, &self.table]
+            .into_iter()
+            .filter_map(|part| part.as_deref())
+            .collect()
+    }
+}
+
 impl PartialEq for ColumnRef {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.table == other.table
+        self.name == other.name
+            && self.table == other.table
+            && self.schema == other.schema
+            && self.catalog == other.catalog
     }
 }
 
@@ -614,6 +653,8 @@ impl std::hash::Hash for ColumnRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.name.hash(state);
         self.table.hash(state);
+        self.schema.hash(state);
+        self.catalog.hash(state);
     }
 }
 
@@ -941,11 +982,10 @@ impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Expr::Column { col_ref, .. } => {
-                if let Some(table) = &col_ref.table {
-                    write!(f, "{table}.{}", col_ref.name)
-                } else {
-                    write!(f, "{}", col_ref.name)
+                for part in col_ref.qualifier() {
+                    write!(f, "{part}.")?;
                 }
+                write!(f, "{}", col_ref.name)
             }
             Expr::Literal { value, .. } => write!(f, "{value}"),
             Expr::BinaryOp {

@@ -193,7 +193,7 @@ impl QueryPlanner<'_> {
             let schema = join.plan.schema();
             for column in &schema {
                 ctx.columns.push((
-                    Some(SELECT_SUBQUERY_QUALIFIER.to_string()),
+                    Some(SELECT_SUBQUERY_QUALIFIER.into()),
                     ColumnInfo {
                         nullable: true,
                         ..column.clone()
@@ -351,11 +351,7 @@ impl QueryPlanner<'_> {
         }
         let outer_keys: Vec<ast::Expr> = keys.iter().map(|(o, _)| o.clone()).collect();
         let column = |name: String| ast::Expr::Column {
-            col_ref: ast::ColumnRef {
-                name,
-                table: Some(SELECT_SUBQUERY_QUALIFIER.to_string()),
-                span,
-            },
+            col_ref: ast::ColumnRef::qualified(SELECT_SUBQUERY_QUALIFIER, name, span),
             span,
         };
         let with_guards = |cond: ast::Expr| {
@@ -420,7 +416,7 @@ impl QueryPlanner<'_> {
             if scope(c) != RefScope::Inner {
                 return;
             }
-            match inner.resolve_column(&c.name, c.table.as_deref(), Some(c.span.start)) {
+            match inner.resolve_column_ref(c, Some(c.span.start)) {
                 Ok((index, info)) => {
                     if !carried.iter().any(|(i, _, _)| *i == index) {
                         carried.push((index, column_expr(c), info));
@@ -532,9 +528,7 @@ impl QueryPlanner<'_> {
             if scope(c) != RefScope::Inner {
                 return None;
             }
-            let (index, _) = inner
-                .resolve_column(&c.name, c.table.as_deref(), None)
-                .ok()?;
+            let (index, _) = inner.resolve_column_ref(c, None).ok()?;
             let j = carried.iter().position(|(i, _, _)| *i == index)?;
             let carrier = column(names[key_count + j].clone());
             Some(match &casts_back[j] {
@@ -594,12 +588,12 @@ fn reference_error(err: PlanError, outer: &PlanningContext, what: &str) -> PlanE
     let PlanError::ColumnNotFound { name, location, .. } = &err else {
         return err;
     };
-    let (table, column) = match name.rsplit_once('.') {
-        Some((table, column)) => (Some(table), column),
-        None => (None, name.as_str()),
+    let (qualifier, column) = match name.rsplit_once('.') {
+        Some((qualifier, column)) => (qualifier.split('.').collect(), column),
+        None => (Vec::new(), name.as_str()),
     };
     if matches!(
-        outer.resolve_column(column, table, None),
+        outer.resolve_column(column, &qualifier, None),
         Err(PlanError::ColumnNotFound { .. })
     ) {
         return err;
@@ -623,7 +617,7 @@ enum RefScope {
 fn ref_scope(c: &ast::ColumnRef, outer: &PlanningContext, inner: &PlanningContext) -> RefScope {
     let resolves = |ctx: &PlanningContext| {
         !matches!(
-            ctx.resolve_column(&c.name, c.table.as_deref(), None),
+            ctx.resolve_column_ref(c, None),
             Err(PlanError::ColumnNotFound { .. })
         )
     };
@@ -726,7 +720,7 @@ fn nested_outer_reference(
     let has_qualifier = |ctx: &PlanningContext, t: &str| {
         ctx.columns
             .iter()
-            .any(|(q, _)| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(t)))
+            .any(|(q, _)| q.as_ref().is_some_and(|q| q.name().eq_ignore_ascii_case(t)))
     };
     refs.iter().any(|c| {
         let Some(t) = c.table.as_deref() else {
@@ -734,7 +728,7 @@ fn nested_outer_reference(
         };
         !declared.iter().any(|d| d.eq_ignore_ascii_case(t))
             && !has_qualifier(inner, t)
-            && outer.resolve_column(&c.name, Some(t), None).is_ok()
+            && outer.resolve_column_ref(c, None).is_ok()
     })
 }
 

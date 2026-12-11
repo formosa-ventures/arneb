@@ -40,6 +40,7 @@ mod ddl_dml;
 mod decimal_round;
 mod eager_aggregation_dimension_key;
 mod engine_entry_points;
+mod full_column_qualifier;
 mod group_by_rollup;
 mod in_subquery_not_false;
 mod in_subquery_over_multi_key_group_by;

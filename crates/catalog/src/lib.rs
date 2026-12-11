@@ -366,6 +366,10 @@ pub struct CatalogManager {
     /// `regclass` casts can name, when this manager is that statement's
     /// per-statement view and does not hold the tables itself.
     regclass_relations: Option<Arc<Vec<(String, String)>>>,
+    /// The schema a table named without one lives in, when that is not the
+    /// default schema (set by
+    /// [`CatalogManager::with_unqualified_table_schema`]).
+    unqualified_table_schema: Option<String>,
     /// The connection's user, as `current_user` reports it, when the client
     /// protocol knows it (set by [`CatalogManager::with_session_user`]).
     session_user: Option<Arc<str>>,
@@ -487,6 +491,7 @@ impl CatalogManager {
             qualify_references: false,
             access: None,
             regclass_relations: None,
+            unqualified_table_schema: None,
             session_user: None,
             session_privileges: None,
             files: None,
@@ -628,6 +633,7 @@ impl CatalogManager {
             qualify_references: true,
             access: self.access.clone(),
             regclass_relations: self.regclass_relations.clone(),
+            unqualified_table_schema: self.unqualified_table_schema.clone(),
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
@@ -649,6 +655,7 @@ impl CatalogManager {
                 rules,
             })),
             regclass_relations: self.regclass_relations.clone(),
+            unqualified_table_schema: self.unqualified_table_schema.clone(),
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
@@ -926,6 +933,7 @@ impl CatalogManager {
             qualify_references: self.qualify_references,
             access: self.access.clone(),
             regclass_relations: self.regclass_relations.clone(),
+            unqualified_table_schema: self.unqualified_table_schema.clone(),
             session_user: self.session_user.clone(),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
@@ -938,6 +946,25 @@ impl CatalogManager {
     pub fn with_regclass_relations(mut self, relations: Vec<(String, String)>) -> Self {
         self.regclass_relations = Some(Arc::new(relations));
         self
+    }
+
+    /// Sets the schema a table named without one lives in, for a manager
+    /// that holds only a statement's `pg_catalog` tables: they are reached
+    /// by name alone through the default schema, but are `pg_catalog`'s, so
+    /// `pg_catalog.pg_class.relname` qualifies a column of `FROM pg_class`,
+    /// as on PostgreSQL's search path.
+    pub fn with_unqualified_table_schema(mut self, schema: impl Into<String>) -> Self {
+        self.unqualified_table_schema = Some(schema.into());
+        self
+    }
+
+    /// The schema a table named without one lives in: the one set by
+    /// [`CatalogManager::with_unqualified_table_schema`], else the default
+    /// schema.
+    pub fn unqualified_table_schema(&self) -> &str {
+        self.unqualified_table_schema
+            .as_deref()
+            .unwrap_or(&self.default_schema)
     }
 
     /// The relations set by [`CatalogManager::with_regclass_relations`].
@@ -956,6 +983,7 @@ impl CatalogManager {
             qualify_references: self.qualify_references,
             access: self.access.clone(),
             regclass_relations: self.regclass_relations.clone(),
+            unqualified_table_schema: self.unqualified_table_schema.clone(),
             session_user: Some(user.into()),
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),

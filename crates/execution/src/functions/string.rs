@@ -120,25 +120,35 @@ impl ScalarFunction for SubstringFunction {
 
         let result: StringArray = (0..str_arr.len())
             .map(|i| {
-                if str_arr.is_null(i) || start_arr.is_null(i) {
+                if str_arr.is_null(i)
+                    || start_arr.is_null(i)
+                    || len_arr.is_some_and(|lengths| lengths.is_null(i))
+                {
                     return None;
                 }
-                let s = str_arr.value(i);
-                // SQL SUBSTRING is 1-based
-                let start = (start_arr.value(i) - 1).max(0) as usize;
-                let chars: Vec<char> = s.chars().collect();
-                if start >= chars.len() {
+                // TODO(string-utils): Migrate this implementation to shared string utilities
+                // once Unicode character indexing and string encoding handling are unified.
+                // Preserve Trino-compatible substring semantics.
+                let position = start_arr.value(i);
+                if position == 0 {
                     return Some(String::new());
                 }
-                let end = if let Some(la) = len_arr {
-                    if la.is_null(i) {
-                        return None;
-                    }
-                    (start + la.value(i).max(0) as usize).min(chars.len())
+                let chars: Vec<char> = str_arr.value(i).chars().collect();
+                let char_count = chars.len() as i64;
+                let start = if position < 0 {
+                    char_count + position
                 } else {
-                    chars.len()
+                    position - 1
                 };
-                Some(chars[start..end].iter().collect())
+                if !(0..char_count).contains(&start) {
+                    return Some(String::new());
+                }
+                let end = len_arr.map_or(char_count, |lengths| {
+                    start
+                        .saturating_add(lengths.value(i).max(0))
+                        .min(char_count)
+                });
+                Some(chars[start as usize..end as usize].iter().collect())
             })
             .collect();
         Ok(Arc::new(result))
@@ -964,6 +974,70 @@ mod tests {
         assert_eq!(arr.value(0), "ell"); // SUBSTRING('hello', 2, 3)
         assert_eq!(arr.value(1), "world"); // SUBSTRING('world', 1, 5)
         assert!(arr.is_null(2));
+    }
+
+    #[test]
+    fn substring_start_positions() {
+        let cases = [
+            ("abcdef", 0, ""),
+            ("abcdef", -1, "f"),
+            ("abcdef", -2, "ef"),
+            ("abcdef", -6, "abcdef"),
+            ("abcdef", -7, ""),
+            ("abcdef", 1, "abcdef"),
+            ("abcdef", 6, "f"),
+            ("abcdef", 7, ""),
+            ("abcdef", i64::MIN, ""),
+            ("abcdef", i64::MAX, ""),
+            ("é中🙂", -2, "中🙂"),
+            ("é中🙂", -3, "é中🙂"),
+            ("é中🙂", -4, ""),
+            ("", -1, ""),
+            ("", 1, ""),
+        ];
+        let strings: StringArray = cases.iter().map(|(value, _, _)| Some(*value)).collect();
+        let starts: Int64Array = cases.iter().map(|(_, start, _)| Some(*start)).collect();
+        let result = SubstringFunction
+            .evaluate(&[Arc::new(strings), Arc::new(starts)])
+            .unwrap();
+        let expected: Vec<_> = cases.iter().map(|(_, _, value)| Some(*value)).collect();
+        assert_eq!(
+            as_string_array(&result).iter().collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn substring_start_positions_with_length() {
+        let cases = [
+            (Some("abcdef"), Some(0), Some(3), Some("")),
+            (Some("abcdef"), Some(-3), Some(2), Some("de")),
+            (Some("abcdef"), Some(-6), Some(2), Some("ab")),
+            (Some("abcdef"), Some(-7), Some(2), Some("")),
+            (Some("abcdef"), Some(-2), Some(0), Some("")),
+            (Some("abcdef"), Some(-2), Some(-1), Some("")),
+            (Some("abcdef"), Some(-2), Some(i64::MAX), Some("ef")),
+            (Some("abcdef"), Some(i64::MIN), Some(1), Some("")),
+            (Some("abcdef"), Some(i64::MAX), Some(1), Some("")),
+            (Some("é中🙂"), Some(-2), Some(1), Some("中")),
+            (Some(""), Some(-1), Some(1), Some("")),
+            (None, Some(-1), Some(1), None),
+            (Some("abcdef"), None, Some(1), None),
+            (Some("abcdef"), Some(0), None, None),
+            (Some("abcdef"), Some(-7), None, None),
+            (Some("abcdef"), Some(-1), None, None),
+        ];
+        let strings: StringArray = cases.iter().map(|(value, _, _, _)| *value).collect();
+        let starts: Int64Array = cases.iter().map(|(_, start, _, _)| *start).collect();
+        let lengths: Int64Array = cases.iter().map(|(_, _, length, _)| *length).collect();
+        let result = SubstringFunction
+            .evaluate(&[Arc::new(strings), Arc::new(starts), Arc::new(lengths)])
+            .unwrap();
+        let expected: Vec<_> = cases.iter().map(|(_, _, _, value)| *value).collect();
+        assert_eq!(
+            as_string_array(&result).iter().collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

@@ -35,6 +35,25 @@ use crate::scan_context::ScanContext;
 /// tuning.
 pub const DEFAULT_DYNAMIC_FILTERING_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Sort,
+    Merge,
+}
+
+impl SortMode {
+    fn from_env() -> Self {
+        match std::env::var("ARNEB_SORT_MODE").as_deref() {
+            Ok("merge") => Self::Merge,
+            Ok("sort") | Err(_) => Self::Sort,
+            Ok(value) => {
+                tracing::warn!(target: "arneb::config", value, "Invalid ARNEB_SORT_MODE; using sort");
+                Self::Sort
+            }
+        }
+    }
+}
+
 /// Execution context holding registered data sources and function registry.
 ///
 /// Data sources are registered by a key that matches the table reference
@@ -120,6 +139,7 @@ pub struct ExecutionContext {
     /// DataSource partitions (stride index = `consumer_partition_id`).
     /// Standalone execution leaves this unset and reads every partition.
     scan_task_count: Option<usize>,
+    sort_mode: SortMode,
 }
 
 impl Default for ExecutionContext {
@@ -155,6 +175,7 @@ impl Default for ExecutionContext {
             catalog_stats: None,
             catalog_version: None,
             scan_task_count: None,
+            sort_mode: SortMode::from_env(),
         }
     }
 }
@@ -201,6 +222,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -224,6 +246,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -248,6 +271,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: Some(scan_task_count),
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -271,6 +295,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -292,6 +317,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -319,6 +345,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -342,6 +369,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -365,6 +393,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -392,6 +421,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -415,6 +445,7 @@ impl ExecutionContext {
             catalog_stats: self.catalog_stats.clone(),
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -437,6 +468,7 @@ impl ExecutionContext {
             catalog_stats: stats,
             catalog_version: self.catalog_version.clone(),
             scan_task_count: self.scan_task_count,
+            sort_mode: self.sort_mode,
         }
     }
 
@@ -1379,9 +1411,26 @@ impl ExecutionContext {
             })),
 
             LogicalPlan::Sort { input, order_by } => {
-                let input_plan = coalesce_if_multi(self.convert(input)?);
+                let input_plan = self.convert(input)?;
+                let partitions = input_plan.output_partitioning().partition_count();
+                if self.sort_mode == SortMode::Merge
+                    && partitions > 1
+                    && order_by
+                        .iter()
+                        .all(|sort| matches!(sort.expr, PlanExpr::Column { .. }))
+                {
+                    let parallelism = partitions.min(target_partitions());
+                    tracing::info!(target: "arneb::profile", op = "MergeExec", partitions, parallelism, "global sort strategy");
+                    return Ok(crate::parallel_sort::parallel_sort(
+                        input_plan,
+                        order_by.clone(),
+                        self.memory_pool.clone(),
+                        parallelism,
+                    ));
+                }
+                tracing::info!(target: "arneb::profile", op = "SortExec", partitions, parallelism = 1, "global sort strategy");
                 Ok(Arc::new(SortExec {
-                    input: input_plan,
+                    input: coalesce_if_multi(input_plan),
                     order_by: order_by.clone(),
                     memory_pool: self.memory_pool.clone(),
                 }))
@@ -3155,7 +3204,7 @@ mod tests {
     use crate::datasource::{column_info_to_arrow_schema, InMemoryDataSource};
     use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
     use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
-    use arneb_planner::{JoinCondition, PlanExpr, WindowFunctionDef};
+    use arneb_planner::{JoinCondition, PlanExpr, SortExpr, WindowFunctionDef};
     use arneb_sql_parser::ast;
     use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
@@ -4875,6 +4924,197 @@ mod tests {
             .unwrap();
         assert_eq!(ids.value(0), 5);
         assert_eq!(ids.value(4), 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_sort_matches_global_sort_and_preserves_topk() {
+        let schema = vec![
+            ColumnInfo {
+                name: "key".into(),
+                data_type: DataType::Int32,
+                nullable: true,
+            },
+            ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            },
+        ];
+        let arrow_schema = column_info_to_arrow_schema(&schema);
+        let batch = |keys: Vec<Option<i32>>, ids: Vec<i32>| {
+            RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(keys)),
+                    Arc::new(Int32Array::from(ids)),
+                ],
+            )
+            .unwrap()
+        };
+        let mut ctx = ExecutionContext::new();
+        ctx.register_data_source(
+            "t",
+            Arc::new(PartitionedResultSource {
+                schema: schema.clone(),
+                partitions: vec![
+                    batch(vec![Some(3), None, Some(1)], vec![1, 4, 6]),
+                    batch(vec![Some(3), Some(1), None], vec![2, 5, 7]),
+                    batch(vec![], vec![]),
+                    batch(vec![Some(3), Some(3)], vec![2, 8]),
+                ],
+            }),
+        );
+        let order_by = vec![
+            SortExpr {
+                expr: PlanExpr::Column {
+                    index: 0,
+                    name: "key".into(),
+                    span: None,
+                },
+                asc: false,
+                nulls_first: true,
+            },
+            SortExpr {
+                expr: PlanExpr::Column {
+                    index: 1,
+                    name: "id".into(),
+                    span: None,
+                },
+                asc: true,
+                nulls_first: false,
+            },
+        ];
+        let logical = LogicalPlan::Sort {
+            input: Box::new(LogicalPlan::TableScan {
+                table: TableReference::table("t"),
+                schema,
+                alias: None,
+                properties: Default::default(),
+                dynamic_filters_consumed: vec![],
+            }),
+            order_by,
+        };
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        let mut ctx = ctx.with_memory_pool(pool.clone());
+        ctx.sort_mode = SortMode::Sort;
+        let baseline = ctx.create_physical_plan(&logical).unwrap();
+        assert_eq!(baseline.display_name(), "SortExec");
+        let expected = collect_stream(baseline.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        ctx.sort_mode = SortMode::Merge;
+        let plan = ctx.create_physical_plan(&logical).unwrap();
+        assert_eq!(plan.display_name(), "MergeExec");
+        assert_eq!(plan.output_partitioning().partition_count(), 1);
+        let actual = collect_stream(plan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        let actual = arrow::compute::concat_batches(&arrow_schema, &actual).unwrap();
+        assert_eq!(&actual, &expected[0]);
+        assert_eq!(pool.reserved(), 0);
+
+        let stream = plan.execute(0).await.unwrap();
+        assert!(pool.reserved() > 0);
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
+
+        let topk = ctx
+            .create_physical_plan(&LogicalPlan::Limit {
+                input: Box::new(logical),
+                limit: Some(3),
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(topk.display_name(), "TopKExec");
+    }
+
+    #[tokio::test]
+    async fn parallel_sort_counts_shared_arrow_buffers_once() {
+        use crate::operator::COALESCE_TARGET_ROWS;
+        use arneb_common::memory_pool::GreedyMemoryPool;
+        use arrow::array::{AsArray, StringViewArray};
+        use arrow::datatypes::Int32Type;
+
+        let rows_per_partition = 24_000;
+        let schema = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "payload".into(),
+                data_type: DataType::Utf8,
+                nullable: false,
+            },
+        ];
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int32, false),
+            Field::new("payload", ArrowDataType::Utf8View, false),
+        ]));
+        let prefix = "x".repeat(300);
+        let partitions = (0..2)
+            .map(|partition| {
+                let ids = (0..rows_per_partition).rev().map(|row| row * 2 + partition);
+                RecordBatch::try_new(
+                    arrow_schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(ids.clone())),
+                        Arc::new(StringViewArray::from_iter_values(
+                            ids.map(|id| format!("{prefix}{id}")),
+                        )),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut ctx = ExecutionContext::new();
+        ctx.register_data_source(
+            "t",
+            Arc::new(PartitionedResultSource {
+                schema: schema.clone(),
+                partitions,
+            }),
+        );
+        let pool = Arc::new(GreedyMemoryPool::new(40 * 1024 * 1024));
+        let mut ctx = ctx.with_memory_pool(pool.clone());
+        ctx.sort_mode = SortMode::Merge;
+        let logical = LogicalPlan::Sort {
+            input: Box::new(LogicalPlan::TableScan {
+                table: TableReference::table("t"),
+                schema,
+                alias: None,
+                properties: Default::default(),
+                dynamic_filters_consumed: vec![],
+            }),
+            order_by: vec![SortExpr {
+                expr: PlanExpr::Column {
+                    index: 0,
+                    name: "id".into(),
+                    span: None,
+                },
+                asc: true,
+                nulls_first: false,
+            }],
+        };
+        let plan = ctx.create_physical_plan(&logical).unwrap();
+        assert_eq!(plan.display_name(), "MergeExec");
+        let stream = plan.execute(0).await.unwrap();
+        assert!(pool.reserved() > 0);
+        let batches = collect_stream(stream).await.unwrap();
+        let mut expected_id = 0;
+        for batch in batches {
+            assert!(batch.num_rows() <= COALESCE_TARGET_ROWS);
+            let ids = batch.column(0).as_primitive::<Int32Type>();
+            let payload = batch.column(1).as_string_view();
+            for (id, value) in ids.values().iter().zip(payload.iter()) {
+                assert_eq!(*id, expected_id);
+                assert_eq!(value, Some(format!("{prefix}{id}").as_str()));
+                expected_id += 1;
+            }
+        }
+        assert_eq!(expected_id, 2 * rows_per_partition);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

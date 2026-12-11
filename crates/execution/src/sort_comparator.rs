@@ -43,13 +43,18 @@ pub trait MergeComparator: Clone + Debug + Send + Sync + 'static {
 /// Default lexicographic comparator using Arrow's row encoding.
 #[derive(Debug, Clone)]
 pub struct RowComparator {
-    order_by: Vec<SortExpr>,
+    order_by: Arc<[SortExpr]>,
     converter: Option<Arc<RowConverter>>,
 }
 
 impl RowComparator {
     /// Create a comparator for the query's sort expressions and options.
     pub fn new(order_by: Vec<SortExpr>) -> Self {
+        Self::with_shared_order(order_by.into())
+    }
+
+    /// Create a comparator that shares the merge's sort expressions.
+    pub(crate) fn with_shared_order(order_by: Arc<[SortExpr]>) -> Self {
         Self {
             order_by,
             converter: None,

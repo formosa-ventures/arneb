@@ -55,6 +55,40 @@ fn data(dir: &Path) {
 }
 
 #[test]
+fn full_order_by_uses_the_selected_sort_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, rows) in [("part1", "(3), (1), (NULL)"), ("part2", "(2), (3), (0)")] {
+        let file = dir.path().join(format!("{name}.parquet"));
+        let sql = format!("SELECT * FROM (VALUES {rows}) AS t(id)");
+        let output = arneb_sql(
+            &["--format", "parquet", "-o", path(&file), "-c", &sql],
+            None,
+        );
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+    let sql = format!(
+        "SELECT id FROM read_parquet('{}/*.parquet') ORDER BY id DESC NULLS FIRST",
+        dir.path().display()
+    );
+    for (mode, operator) in [("sort", "SortExec"), ("merge", "MergeExec")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_arneb"))
+            .args(["sql", "--format", "csv", "-c", &sql])
+            .env("ARNEB_SORT_MODE", mode)
+            .env("RUST_LOG", "warn,arneb::profile=info")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), "id\n\"\"\n3\n3\n2\n1\n0\n");
+        let log = text(&output.stderr);
+        assert!(
+            log.lines().any(|line| line.contains("global sort strategy")
+                && line.contains(&format!("op=\"{operator}\""))),
+            "{log}"
+        );
+    }
+}
+
+#[test]
 fn files_open_as_tables_and_a_join_writes_a_file() {
     let dir = tempfile::tempdir().unwrap();
     data(dir.path());

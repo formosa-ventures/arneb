@@ -110,6 +110,7 @@ runs the in-binary defaults.
 | Broadcast build-side swap | on | `ARNEB_BROADCAST_BUILD_SIDE_SWAP=0` | Builds the estimated-smaller side of a broadcast join and streams the larger side. |
 | Broadcast build cap | `1000000000` bytes | `ARNEB_BROADCAST_MAX_BUILD_BYTES=<bytes>` (`0` disables broadcast) | Largest estimated build side that is broadcast rather than hash-partitioned. |
 | Scan batch size | `16384` rows | `ARNEB_SCAN_BATCH_SIZE=<rows>` | Arrow batch size for file and Hive scans; larger amortises per-batch overhead at the cost of in-flight memory. |
+| Global sort mode | `sort` | `ARNEB_SORT_MODE=merge` | Opt in to parallel, per-partition sorting followed by a streaming global merge for multi-partition `ORDER BY` on column keys. Single-partition input and other sort expressions use the original global sort. Sort concurrency is capped by available CPUs, and finite-limit TopK rewrites take precedence. Each partition sort materializes one sorted batch that lives until the merge consumes it. The sort and merge share the query memory pool and fail on pool exhaustion. |
 | Streaming hash probe | on | `ARNEB_STREAM_HASH_PROBE=0` (an empty value also turns it off) | Probes a shared Single-build hash join one batch at a time to avoid buffering the whole probe side. |
 | Probe prefetch | on | `ARNEB_PROBE_PREFETCH=0` | Hash-join probe prefetches the bucket a few rows ahead (CPU hint, no effect on results). |
 | Aggregate prefetch | on | `ARNEB_AGG_PREFETCH=0` | Same prefetch hint for hash-aggregate lookups. |

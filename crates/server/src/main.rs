@@ -551,7 +551,15 @@ fn main() -> Result<()> {
             legacy,
         } => (role, server, legacy),
         Invocation::HashPassword(iterations) => return hash_password(iterations),
-        Invocation::Sql(args) => std::process::exit(sql::run(args)),
+        Invocation::Sql(args) => {
+            if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_writer(std::io::stderr)
+                    .init();
+            }
+            std::process::exit(sql::run(args));
+        }
         Invocation::Mcp(args) => std::process::exit(mcp_cli::run(args)),
         Invocation::ConfigCheck { config, role } => return config_check(config.as_deref(), role),
         Invocation::Completions(shell) => {

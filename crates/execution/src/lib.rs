@@ -31,6 +31,7 @@ pub mod merge;
 pub use arneb_common::memory_pool;
 mod operator;
 mod optimizer;
+mod parallel_sort;
 pub mod partitioning;
 mod planner;
 mod project_set;

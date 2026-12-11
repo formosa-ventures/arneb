@@ -72,7 +72,7 @@ pub enum MergeState {
 #[derive(Debug)]
 pub struct MergeExec {
     inputs: Vec<Option<Arc<dyn ExecutionPlan>>>,
-    order_by: Vec<SortExpr>,
+    order_by: Arc<[SortExpr]>,
     output_schema: Vec<ColumnInfo>,
     config: MergeConfig,
     memory_pool: Arc<dyn MemoryPool>,
@@ -84,6 +84,17 @@ impl MergeExec {
     pub fn new(
         inputs: Vec<Arc<dyn ExecutionPlan>>,
         order_by: Vec<SortExpr>,
+        output_schema: Vec<ColumnInfo>,
+        config: MergeConfig,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self::with_shared_order(inputs, order_by.into(), output_schema, config, memory_pool)
+    }
+
+    /// Create a merge with sort expressions shared by the upstream sorters.
+    pub(crate) fn with_shared_order(
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        order_by: Arc<[SortExpr]>,
         output_schema: Vec<ColumnInfo>,
         config: MergeConfig,
         memory_pool: Arc<dyn MemoryPool>,
@@ -114,13 +125,22 @@ impl ExecutionPlan for MergeExec {
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
         let streams = open_merge_inputs(&self.inputs, partition, self.config).await?;
         let schema = merge_schema(&streams, &self.output_schema)?;
-        dispatch_comparator(
+        let stream = dispatch_comparator(
             streams,
             &self.order_by,
             schema,
             self.config,
             self.memory_pool.clone(),
-        )
+        )?;
+        if tracing::enabled!(target: "arneb::profile", tracing::Level::INFO) {
+            Ok(crate::operator::profile_stream(
+                "MergeExec",
+                partition,
+                stream,
+            ))
+        } else {
+            Ok(stream)
+        }
     }
 
     fn display_name(&self) -> &str {
@@ -207,7 +227,7 @@ fn merge_schema(
 
 fn dispatch_comparator(
     streams: Vec<Option<SendableRecordBatchStream>>,
-    order_by: &[SortExpr],
+    order_by: &Arc<[SortExpr]>,
     schema: SchemaRef,
     config: MergeConfig,
     pool: Arc<dyn MemoryPool>,
@@ -269,7 +289,7 @@ fn dispatch_comparator(
         Some(DataType::Utf8View) => native!(StringViewComparator),
         _ => dispatch_fan_in(
             streams,
-            RowComparator::new(order_by.to_vec()),
+            RowComparator::with_shared_order(Arc::clone(order_by)),
             None,
             schema,
             config,
@@ -583,8 +603,8 @@ impl<const K: usize> OutputBuffer<K> {
         }
     }
 
-    fn should_flush_after_retire(&self, bytes: usize) -> bool {
-        let retired_bytes = self.retired_bytes.saturating_add(bytes);
+    fn should_flush(&self, retiring_bytes: usize) -> bool {
+        let retired_bytes = self.retired_bytes.saturating_add(retiring_bytes);
         self.indices.len() >= self.capacity
             || (retired_bytes != 0 && retired_bytes >= self.max_buffer_bytes)
     }
@@ -596,11 +616,6 @@ impl<const K: usize> OutputBuffer<K> {
     // On upstream stalls, keep small prefixes buffered to avoid tiny batches.
     fn should_flush_on_pending(&self) -> bool {
         !self.is_empty() && self.indices.len() >= self.capacity.div_ceil(2)
-    }
-
-    fn should_flush(&self) -> bool {
-        self.indices.len() >= self.capacity
-            || (self.retired_bytes != 0 && self.retired_bytes >= self.max_buffer_bytes)
     }
 
     fn flush<T>(
@@ -1144,7 +1159,7 @@ impl<const K: usize, C: MergeComparator> Stream for MergeStream<K, C> {
             head.row += 1;
             if head.row == head.batch.batch.num_rows() {
                 this.pending_replay = Some(winner);
-                if this.buffer.should_flush_after_retire(head.batch.bytes)
+                if this.buffer.should_flush(head.batch.bytes)
                     || this.buffer.prepare_retire().is_err()
                 {
                     // Flush while the exhausted head is still in its lane.
@@ -1161,7 +1176,7 @@ impl<const K: usize, C: MergeComparator> Stream for MergeStream<K, C> {
             } else {
                 this.replay();
             }
-            if this.buffer.should_flush() {
+            if this.buffer.should_flush(0) {
                 return this.emit();
             }
         }

@@ -231,7 +231,7 @@ before relying on the cluster.
   - Size container limits with headroom well above the pool.
 - **Aggregate spill is partial.** Aggregate spill is on by default; `ARNEB_AGG_SPILL=0` (or `false`, `off`, `no`, in any case, or an empty value) turns it off. An aggregate whose state fits in the pool never spills. Its limits:
   - Only an aggregate whose input arrives as a single partition can spill. An aggregate over several input partitions, the usual case on a cluster, fails with `53200` when the pool is full, as it does with spill off.
-  - A single group whose state outgrows the whole pool (a huge `ARRAY_AGG`, say) still fails with `53200`.
+  - Groups admitted before the spill starts keep folding in memory; when their state can no longer grow, a range of them writes its state to disk and is merged back after the input ends (#316, #384). A single group whose state outgrows the whole pool (a huge `ARRAY_AGG`, say) still fails with `53200`.
 - **A semi or anti join can fail on a small memory pool instead of spilling.** On a cluster, when the compact build of a semi or anti join with a `<>` condition (TPC-H q21) outgrows its budget, the query fails with `53200` and a message that its input can't be read again. Standalone falls back to the spilling build. Pools sized for production are far larger, but treat this error as a sign that the pool is too small.
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).

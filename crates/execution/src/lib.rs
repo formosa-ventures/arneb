@@ -9,6 +9,7 @@
 //! for data providers and converts logical plans into physical execution
 //! operators.
 
+mod agg_resident_spill;
 mod aggregate;
 pub mod coalesce;
 mod datasource;

@@ -665,6 +665,22 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             })
         }
         sp::Expr::UnaryOp { op, expr } => {
+            // `-9223372036854775808` (i64::MIN) is lexed as a minus applied
+            // to `9223372036854775808`, which alone overflows BIGINT. Trino
+            // accepts the negated form as a BIGINT literal (and rejects the
+            // bare or parenthesised magnitude), so fold exactly this case.
+            if op == sp::UnaryOperator::Minus {
+                if let sp::Expr::Value(v) = expr.as_ref() {
+                    if let sp::Value::Number(s, _) = &v.value {
+                        if s.parse::<u64>() == Ok(i64::MIN.unsigned_abs()) {
+                            return Ok(ast::Expr::Literal {
+                                value: ScalarValue::Int64(i64::MIN),
+                                span,
+                            });
+                        }
+                    }
+                }
+            }
             let e = convert_expr(*expr)?;
             let un_op = convert_unary_op(op)?;
             Ok(ast::Expr::UnaryOp {

@@ -1430,6 +1430,9 @@ mod tests {
         assert_eq!(as_str_vec(&out), vec![s("éll"), None, s("orld")]);
     }
 
+    /// The reference below is the per-character algorithm this function
+    /// used before, so it pins today's semantics: it has to change along
+    /// with the function when a start of 0 or below follows Trino (#503).
     #[test]
     fn substring_many_rows_match_a_per_character_reference() {
         let words = [
@@ -1478,13 +1481,13 @@ mod tests {
         );
     }
 
+    /// Like any start below 1, it reads from the first character (see
+    /// `substring_start_at_or_below_one_reads_from_the_first_character`).
     #[test]
     fn substring_with_the_smallest_start_does_not_panic() {
-        let args = vec![
-            strs(&[Some("abc")]),
-            make_int64_array(&[Some(i64::MIN)]),
-            make_int64_array(&[Some(2)]),
-        ];
-        assert!(SubstringFunction.evaluate(&args).is_ok());
+        assert_eq!(
+            substr(&[Some("abc")], &[Some(i64::MIN)], Some(&[Some(2)])),
+            vec![s("ab")]
+        );
     }
 }

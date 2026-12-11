@@ -4,6 +4,11 @@
 //! must plan and execute without the pgwire `pg_catalog` fallback. No test in
 //! this binary triggers the fallback, so each asserts the process-global
 //! counter did not move.
+//!
+//! The `*_2_0` families are what SQLAlchemy 2.0 (2.0.59, the newest a
+//! Python 3.9 venv installs) sends for `get_columns` where 2.1 differs: an
+//! older columns statement, and the domain and enum lookups 2.0 runs on
+//! every `get_columns` call.
 
 use std::sync::Arc;
 
@@ -173,7 +178,37 @@ async fn reflect_empty(family: &str, columns: &[&str]) {
 
 #[tokio::test]
 async fn reflect_columns() {
-    for a in reflect("columns").await {
+    assert_columns("columns").await;
+}
+
+#[tokio::test]
+async fn reflect_columns_2_0() {
+    assert_columns("columns_2_0").await;
+}
+
+/// SQLAlchemy 2.0 reads the domains for every `get_columns` and indexes
+/// each row by `attype`. A statement that fell back used to answer with
+/// every `pg_type` row and none of the selected columns, so the inspector
+/// failed with `NoSuchColumnError: attype`. Arneb has no domains.
+#[tokio::test]
+async fn reflect_domains_2_0() {
+    reflect_empty(
+        "domains_2_0",
+        &[
+            "name", "attype", "nullable", "default", "visible", "schema", "condefs", "connames",
+            "collname",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reflect_enums_2_0() {
+    reflect_empty("enums_2_0", &["name", "visible", "schema", "labels"]).await;
+}
+
+async fn assert_columns(family: &str) {
+    for a in reflect(family).await {
         assert_eq!(
             a.columns,
             [

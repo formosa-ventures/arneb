@@ -344,27 +344,34 @@ SELECT REGEXP_COUNT('1a 2b 14m', '\d+');  -- 3
 
 ### ABS
 
-Returns the absolute value of a number.
+Returns the absolute value of a number. Integer and DECIMAL arguments keep their type, as in Trino; the absolute value of the smallest TINYINT, SMALLINT, INTEGER or BIGINT is out of range and an error.
 
 ```sql
-ABS(number) → same type for an integer, DOUBLE otherwise
+ABS(number) → same type for an integer or DECIMAL, DOUBLE otherwise
 ```
 
 ```sql
-SELECT ABS(-42);  -- 42
+SELECT ABS(-42);              -- 42
+SELECT ABS(DECIMAL '-1.50');  -- 1.50 (DECIMAL(3,2))
 ```
 
 ### ROUND
 
-Rounds a number to a specified number of decimal places.
+Rounds a number to `d` decimal places (0 by default), half away from zero.
 
 ```sql
-ROUND(number [, decimal_places]) → NUMBER
+ROUND(number [, d]) → same type for an integer;
+                      DECIMAL(p - s + min(s, 1), 0) for DECIMAL(p, s) without d,
+                      DECIMAL(p + 1, s) with d; DOUBLE otherwise
 ```
 
+For an integer, `d >= 0` returns the value unchanged and `d < 0` rounds to a multiple of `10^-d` exactly. A result outside the argument's type, or `d <= -19` (`10^-d` is beyond BIGINT), is an error, as in Trino. A NULL `d` gives NULL for an integer.
+
 ```sql
-SELECT ROUND(3.14159, 2);  -- 3.14
-SELECT ROUND(3.5);          -- 4
+SELECT ROUND(3.14159, 2);  -- 3.14000 (DECIMAL(7,5))
+SELECT ROUND(3.5);         -- 4 (DECIMAL(2,0))
+SELECT ROUND(-25, -1);     -- -30 (BIGINT)
+SELECT ROUND(CAST(125 AS TINYINT), -1);  -- error: 130 is out of range for tinyint
 ```
 
 ### CEIL / CEILING, FLOOR
@@ -372,13 +379,16 @@ SELECT ROUND(3.5);          -- 4
 Round up / down to the nearest integer.
 
 ```sql
-CEIL(number) → same type for an integer, DOUBLE otherwise
-FLOOR(number) → same type for an integer, DOUBLE otherwise
+CEIL(number) → same type for an integer, DECIMAL(p - s + min(s, 1), 0) for DECIMAL(p, s), DOUBLE otherwise
+FLOOR(number) → same type for an integer, DECIMAL(p - s + min(s, 1), 0) for DECIMAL(p, s), DOUBLE otherwise
 ```
 
+The DECIMAL result type has room for every result, so it cannot overflow.
+
 ```sql
-SELECT CEIL(3.2);    -- 4
-SELECT FLOOR(-3.2);  -- -4
+SELECT CEIL(3.2);              -- 4 (DECIMAL(2,0))
+SELECT FLOOR(-3.2);            -- -4 (DECIMAL(2,0))
+SELECT CEIL(DOUBLE '3.2');     -- 4.0
 ```
 
 ### TRUNCATE

@@ -102,6 +102,16 @@ fn lit(value: ScalarValue) -> PlanExpr {
     PlanExpr::Literal { value, span: None }
 }
 
+fn func(name: &str, args: Vec<PlanExpr>) -> PlanExpr {
+    PlanExpr::Function {
+        name: name.into(),
+        args,
+        distinct: false,
+        order_by: None,
+        span: None,
+    }
+}
+
 fn bin(l: PlanExpr, op: BinaryOp, r: PlanExpr) -> PlanExpr {
     PlanExpr::BinaryOp {
         left: Box::new(l),
@@ -521,6 +531,32 @@ async fn expression_topn_sql_plans_keep_global_candidates() {
         ("SELECT id FROM all_types ORDER BY (c_dec + CAST(1 AS DECIMAL(12,2))) * CAST(2 AS DECIMAL(12,2)) DESC NULLS LAST LIMIT 2", vec![1, 2]),
         ("SELECT id FROM all_types ORDER BY ABS(id - 2) DESC, id ASC LIMIT 2", vec![1, 3]),
         ("SELECT id FROM all_types ORDER BY c_int4 IS NULL DESC, id ASC LIMIT 2", vec![3, 1]),
+        // Math functions keep the argument's type (#495) and are pushed at
+        // the root of a sort key: `pg_catalog` functions on `numeric`, the
+        // argument itself for CEIL/FLOOR/ROUND of an integer.
+        ("SELECT id FROM all_types ORDER BY ABS(c_dec) ASC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY CEIL(c_dec) ASC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY FLOOR(c_dec) DESC NULLS FIRST LIMIT 2", vec![3, 1]),
+        ("SELECT id FROM all_types ORDER BY ROUND(c_int8) DESC NULLS LAST LIMIT 2", vec![2, 1]),
+        ("SELECT id FROM all_types ORDER BY CEILING(c_int2) ASC NULLS LAST LIMIT 2", vec![1, 2]),
+        // Ties broken by id: FLOOR(0.99) is 0, ROUND(0.50) is 1 (half away
+        // from zero in both systems).
+        (
+            "SELECT id FROM keyed ORDER BY FLOOR(amount) ASC, id DESC LIMIT 2",
+            vec![200000, 190099],
+        ),
+        (
+            "SELECT id FROM keyed ORDER BY ROUND(amount) ASC, id DESC LIMIT 2",
+            vec![200000, 190049],
+        ),
+        (
+            "SELECT id FROM keyed ORDER BY CEIL(amount) DESC, id ASC LIMIT 2",
+            vec![9901, 9902],
+        ),
+        (
+            "SELECT id FROM keyed ORDER BY FLOOR(grp) DESC, id DESC LIMIT 2",
+            vec![199996, 199989],
+        ),
         (
             "SELECT id FROM keyed ORDER BY grp * 2 DESC, id DESC LIMIT 2",
             vec![199996, 199989],
@@ -647,14 +683,22 @@ async fn expression_topn_rejects_inexact_orderings() {
             order_by: None,
             span: None,
         },
-        // ABS of a decimal is DOUBLE in Arneb (#495); integers are pushed.
-        PlanExpr::Function {
-            name: "abs".into(),
-            args: vec![col(7)],
-            distinct: false,
-            order_by: None,
-            span: None,
-        },
+        // Math functions of a decimal or integer are pushed at the root of
+        // a sort key; not of a float, an unconstrained numeric (Arneb reads
+        // it rounded), with digits, or below another operation.
+        func("abs", vec![col(6)]),
+        func("ceil", vec![col(8)]),
+        func("round", vec![col(7), lit(ScalarValue::Int32(1))]),
+        bin(
+            func("floor", vec![col(7)]),
+            BinaryOp::Plus,
+            func("floor", vec![col(7)]),
+        ),
+        bin(
+            func("round", vec![col(3)]),
+            BinaryOp::Plus,
+            lit(ScalarValue::Int32(1)),
+        ),
     ];
     for expr in expressions {
         for partial in [false, true] {

@@ -201,8 +201,9 @@ direction and NULL ordering, including keys omitted from the select list.
 Supported expressions include integer arithmetic and casts, numeric
 comparisons, boolean operations, `IS [NOT] NULL` and `LENGTH` on text.
 Decimal addition, subtraction and multiplication require result precision
-below 38 without reducing scale. `ABS` on `smallint` and `integer` is
-supported as a complete sort key.
+below 38 without reducing scale. `ABS`, `CEIL`/`CEILING`, `FLOOR` and
+one-argument `ROUND` on `smallint`, `integer`, `bigint` and `numeric(p,s)`
+are supported as a complete sort key.
 
 | Query | Execution |
 |---|---|

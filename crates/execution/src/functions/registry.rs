@@ -305,6 +305,18 @@ mod tests {
             precision: 12,
             scale: 2,
         };
+        let dec38 = DataType::Decimal128 {
+            precision: 38,
+            scale: 38,
+        };
+        let dec_whole = DataType::Decimal128 {
+            precision: 7,
+            scale: 0,
+        };
+        let dec_negative_scale = DataType::Decimal128 {
+            precision: 5,
+            scale: -2,
+        };
         let cases: Vec<(&str, Vec<DataType>)> = vec![
             ("__single_row_check", vec![i.clone(), s.clone()]),
             ("__single_row_check", vec![i.clone(), dec.clone()]),
@@ -349,6 +361,26 @@ mod tests {
             ("ceiling", vec![DataType::Int16]),
             ("floor", vec![i.clone()]),
             ("floor", vec![f.clone()]),
+            ("ceil", vec![dec.clone()]),
+            ("ceiling", vec![dec38.clone()]),
+            ("floor", vec![dec_whole.clone()]),
+            ("floor", vec![dec_negative_scale.clone()]),
+            ("abs", vec![dec38.clone()]),
+            ("round", vec![DataType::Int8]),
+            ("round", vec![DataType::Int16]),
+            ("round", vec![i32t.clone()]),
+            ("round", vec![i.clone()]),
+            ("round", vec![DataType::Int8, i32t.clone()]),
+            ("round", vec![DataType::Int16, i.clone()]),
+            ("round", vec![i32t.clone(), i.clone()]),
+            ("round", vec![i.clone(), i32t.clone()]),
+            ("round", vec![dec.clone()]),
+            ("round", vec![dec.clone(), i32t.clone()]),
+            ("round", vec![dec38.clone(), i32t.clone()]),
+            ("round", vec![dec_whole.clone()]),
+            ("round", vec![dec_negative_scale.clone()]),
+            ("round", vec![f.clone()]),
+            ("round", vec![f.clone(), i32t.clone()]),
             ("sign", vec![i32t.clone()]),
             ("sign", vec![dec.clone()]),
             ("truncate", vec![f.clone()]),

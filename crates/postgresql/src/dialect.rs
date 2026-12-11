@@ -1,7 +1,7 @@
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TimeUnit};
 use arneb_planner::{
-    analyzer::coercion_matrix::decimal_arithmetic_type,
-    topn::{topn_binary_op, topn_function, TopNBinaryOp, TopNFunction},
+    analyzer::{coercion_matrix::decimal_arithmetic_type, integral_decimal_type},
+    topn::{is_integer_type, topn_binary_op, topn_function, TopNBinaryOp, TopNFunction},
     PlanExpr,
 };
 use arneb_rdbms::{
@@ -217,25 +217,47 @@ fn analyze_sort_expr(
                 return None;
             };
             let arg = analyze(arg)?;
-            match topn_function(name)? {
+            let function = topn_function(name)?;
+            match function {
                 TopNFunction::Length if arg.data_type == DataType::Utf8 => (
                     format!("(pg_catalog.char_length({})::bigint)", arg.sql),
                     DataType::Int64,
                 ),
-                // ABS of an integer keeps its type and fails on the type's
-                // smallest value, in Arneb (as in Trino) and in PostgreSQL
-                // alike, so it is pushed as is. Kept to the root of a sort key.
-                TopNFunction::Abs
-                    if root
-                        && matches!(
-                            arg.data_type,
-                            DataType::Int16 | DataType::Int32 | DataType::Int64
-                        ) =>
+                // Kept to the root of a sort key, where the result type
+                // needs no cast. ABS of an integer keeps its type and fails
+                // on the type's smallest value, in Arneb (as in Trino) and
+                // in PostgreSQL alike, so it is pushed as is.
+                TopNFunction::Abs if root && is_integer_type(&arg.data_type) => (
+                    format!("pg_catalog.abs({})", arg.sql),
+                    arg.data_type.clone(),
+                ),
+                // CEIL, FLOOR and ROUND of an integer are the integer in
+                // Arneb; PostgreSQL would go through double precision, which
+                // merges BIGINT values past 2^53, so the argument is pushed.
+                TopNFunction::Ceil | TopNFunction::Floor | TopNFunction::Round
+                    if root && is_integer_type(&arg.data_type) =>
                 {
-                    (
-                        format!("pg_catalog.abs({})", arg.sql),
-                        arg.data_type.clone(),
-                    )
+                    (arg.sql, arg.data_type)
+                }
+                // On `numeric` all four are exact in PostgreSQL, ROUND
+                // half away from zero, as in Arneb, where a DECIMAL result
+                // cannot overflow.
+                TopNFunction::Abs
+                | TopNFunction::Ceil
+                | TopNFunction::Floor
+                | TopNFunction::Round
+                    if root =>
+                {
+                    let DataType::Decimal128 { precision, scale } = arg.data_type else {
+                        return None;
+                    };
+                    let (sql_name, data_type) = match function {
+                        TopNFunction::Abs => ("abs", arg.data_type.clone()),
+                        TopNFunction::Ceil => ("ceil", integral_decimal_type(precision, scale)),
+                        TopNFunction::Floor => ("floor", integral_decimal_type(precision, scale)),
+                        _ => ("round", integral_decimal_type(precision, scale)),
+                    };
+                    (format!("pg_catalog.{sql_name}({})", arg.sql), data_type)
                 }
                 _ => return None,
             }
@@ -655,7 +677,44 @@ mod tests {
                 func("abs", col(2)),
                 Some(r#"pg_catalog.abs("wide")"#),
             ),
-            ("decimal abs", func("abs", col(3)), None),
+            (
+                "decimal abs",
+                func("abs", col(3)),
+                Some(r#"pg_catalog.abs("d")"#),
+            ),
+            (
+                "decimal ceil",
+                func("CEILING", col(3)),
+                Some(r#"pg_catalog.ceil("d")"#),
+            ),
+            (
+                "decimal floor",
+                func("floor", col(4)),
+                Some(r#"pg_catalog.floor("e")"#),
+            ),
+            (
+                "decimal round",
+                func("round", col(5)),
+                Some(r#"pg_catalog.round("big")"#),
+            ),
+            ("precision 38 abs", func("abs", col(9)), None),
+            // PostgreSQL's ceil/floor/round(integer) are double precision.
+            ("integer ceil", func("ceil", col(0)), Some(r#""i""#)),
+            ("smallint floor", func("floor", col(10)), Some(r#""small""#)),
+            ("bigint round", func("ROUND", col(2)), Some(r#""wide""#)),
+            ("float abs", func("abs", col(6)), None),
+            ("float round", func("round", col(6)), None),
+            (
+                "round below arithmetic",
+                bin(Plus, func("round", col(0)), col(1)),
+                None,
+            ),
+            (
+                "decimal ceil below comparison",
+                bin(Gt, func("ceil", col(3)), func("ceil", col(3))),
+                None,
+            ),
+            ("nested floor", func("floor", func("floor", col(3))), None),
             ("nested abs", func("abs", func("abs", col(0))), None),
             (
                 "abs below comparison",

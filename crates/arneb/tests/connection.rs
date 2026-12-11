@@ -1107,3 +1107,174 @@ async fn abs_ceil_and_floor_of_integers_keep_their_type() {
         .collect();
     assert_eq!(types, ["Int32", "Int16", "Int8", "Int64", "Int32", "Int16"]);
 }
+
+fn column_types(result: &arneb::QueryResult) -> Vec<String> {
+    result.batches()[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.data_type().to_string())
+        .collect()
+}
+
+/// `round` of an integer keeps its type, as in Trino (#495): expressions
+/// over it work, `round(x, d)` with `d < 0` rounds half away from zero
+/// exactly, and a result outside the type is an error.
+#[tokio::test]
+async fn round_of_integers_keeps_their_type() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (i INTEGER, s SMALLINT, y TINYINT, b BIGINT)")
+        .await
+        .unwrap();
+    conn.sql(
+        "INSERT INTO t VALUES (-25, -25, -25, -25), (14, 14, 14, 14), (NULL, NULL, NULL, NULL)",
+    )
+    .await
+    .unwrap();
+    for (expr, expected) in [
+        ("round(i) + 1", ["-24", "15", ""]),
+        ("round(s) * 2", ["-50", "28", ""]),
+        ("round(y) - 1", ["-26", "13", ""]),
+        ("round(b, -1)", ["-30", "10", ""]),
+        ("round(i, -1) + 1", ["-29", "11", ""]),
+        ("round(s, -1)", ["-30", "10", ""]),
+        ("round(y, -1)", ["-30", "10", ""]),
+        ("round(i, 2)", ["-25", "14", ""]),
+        ("round(b, CAST(NULL AS INTEGER))", ["", "", ""]),
+        ("CAST(round(i, -1) = -30 AS VARCHAR)", ["true", "false", ""]),
+    ] {
+        let sql = format!("SELECT CAST({expr} AS VARCHAR) FROM t ORDER BY i ASC NULLS LAST");
+        let result = conn
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(first_column(&result), expected, "{expr}");
+    }
+    let ordered = conn
+        .sql("SELECT CAST(i AS VARCHAR) FROM t WHERE i IS NOT NULL ORDER BY round(i, -1) + 1 DESC")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&ordered), ["14", "-25"]);
+    let typed = conn
+        .sql("SELECT round(i), round(s), round(y), round(b), round(i, -1), round(y, 1) FROM t LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        column_types(&typed),
+        ["Int32", "Int16", "Int8", "Int64", "Int32", "Int8"]
+    );
+
+    // Exact past 2^53, where rounding through DOUBLE was not.
+    let exact = conn
+        .sql("SELECT round(CAST(9007199254740993 AS BIGINT), -1)")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&exact), ["9007199254740990"]);
+    for (sql, message) in [
+        (
+            "SELECT round(CAST(9223372036854775807 AS BIGINT), -1)",
+            "out of range for round(bigint, -1)",
+        ),
+        (
+            "SELECT round(5, -19)",
+            "out of range for round(bigint, -19)",
+        ),
+        (
+            "SELECT round(CAST(2147483647 AS INTEGER), -1)",
+            "out of range for integer",
+        ),
+        (
+            "SELECT round(CAST(32767 AS SMALLINT), -1)",
+            "out of range for smallint",
+        ),
+        (
+            "SELECT round(CAST(125 AS TINYINT), -1)",
+            "out of range for tinyint",
+        ),
+    ] {
+        let e = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(e.contains(message), "{sql}: {e}");
+    }
+}
+
+/// `abs`, `ceil` and `floor` of a DECIMAL keep a DECIMAL, as in Trino
+/// (#495): `abs` keeps `DECIMAL(p, s)`; `ceil`, `floor` and one-argument
+/// `round` give `DECIMAL(p - s + min(s, 1), 0)`, which holds every result.
+#[tokio::test]
+async fn abs_ceil_and_floor_of_decimals_keep_a_decimal() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (d DECIMAL(5, 2), w DECIMAL(38, 1))")
+        .await
+        .unwrap();
+    conn.sql(
+        "INSERT INTO t VALUES \
+         (-1.50, CAST('-9999999999999999999999999999999999999.9' AS DECIMAL(38, 1))), \
+         (2.25, CAST('9999999999999999999999999999999999999.9' AS DECIMAL(38, 1))), \
+         (NULL, NULL)",
+    )
+    .await
+    .unwrap();
+    for (expr, expected) in [
+        ("abs(d)", ["1.50", "2.25", ""]),
+        ("abs(d) + 1", ["2.50", "3.25", ""]),
+        ("ceil(d)", ["-1", "3", ""]),
+        ("ceiling(d) * 2", ["-2", "6", ""]),
+        ("floor(d)", ["-2", "2", ""]),
+        ("round(d)", ["-2", "2", ""]),
+        (
+            "CAST(abs(d) = DECIMAL '1.50' AS VARCHAR)",
+            ["true", "false", ""],
+        ),
+        (
+            "abs(w)",
+            [
+                "9999999999999999999999999999999999999.9",
+                "9999999999999999999999999999999999999.9",
+                "",
+            ],
+        ),
+        (
+            "ceil(w)",
+            [
+                "-9999999999999999999999999999999999999",
+                "10000000000000000000000000000000000000",
+                "",
+            ],
+        ),
+        (
+            "floor(w)",
+            [
+                "-10000000000000000000000000000000000000",
+                "9999999999999999999999999999999999999",
+                "",
+            ],
+        ),
+    ] {
+        let sql = format!("SELECT CAST({expr} AS VARCHAR) FROM t ORDER BY d ASC NULLS LAST");
+        let result = conn
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(first_column(&result), expected, "{expr}");
+    }
+    let ordered = conn
+        .sql("SELECT CAST(d AS VARCHAR) FROM t WHERE d IS NOT NULL ORDER BY abs(d) DESC")
+        .await
+        .unwrap();
+    assert_eq!(first_column(&ordered), ["2.25", "-1.50"]);
+    let typed = conn
+        .sql("SELECT abs(d), ceil(d), floor(d), round(d), abs(w), ceil(w) FROM t LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        column_types(&typed),
+        [
+            "Decimal128(5, 2)",
+            "Decimal128(4, 0)",
+            "Decimal128(4, 0)",
+            "Decimal128(4, 0)",
+            "Decimal128(38, 1)",
+            "Decimal128(38, 0)"
+        ]
+    );
+}

@@ -1795,6 +1795,62 @@ mod tests {
         assert!(err.to_string().contains("slice"), "{err}");
     }
 
+    #[test]
+    fn negated_i64_min_literal_folds_to_bigint() {
+        for sql in [
+            "SELECT -9223372036854775808",
+            "SELECT - 9223372036854775808",
+        ] {
+            let e = first_projection(sql);
+            assert!(
+                matches!(
+                    e,
+                    Expr::Literal {
+                        value: ScalarValue::Int64(i64::MIN),
+                        ..
+                    }
+                ),
+                "{sql}: {e:?}"
+            );
+        }
+        // Other negated literals keep their unary-minus shape.
+        let e = first_projection("SELECT -9223372036854775807");
+        assert!(
+            matches!(
+                e,
+                Expr::UnaryOp {
+                    op: UnaryOp::Minus,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        let e = first_projection("SELECT -1");
+        assert!(
+            matches!(
+                e,
+                Expr::UnaryOp {
+                    op: UnaryOp::Minus,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        // As in Trino, the magnitude alone (bare or parenthesised) and
+        // anything past i64::MIN stay invalid.
+        for sql in [
+            "SELECT 9223372036854775808",
+            "SELECT -(9223372036854775808)",
+            "SELECT -9223372036854775809",
+        ] {
+            let err = parse(sql).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid integer literal"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
     fn first_projection(sql: &str) -> Expr {
         let stmt = parse(sql).unwrap();
         let Statement::Query { query, .. } = stmt else {

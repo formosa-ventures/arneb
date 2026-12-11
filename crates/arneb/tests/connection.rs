@@ -1278,3 +1278,40 @@ async fn abs_ceil_and_floor_of_decimals_keep_a_decimal() {
         ]
     );
 }
+
+/// `-9223372036854775808` is i64::MIN as a BIGINT literal, as in Trino,
+/// wherever a literal can appear; the unsigned magnitude stays an error.
+#[tokio::test]
+async fn the_i64_min_literal_is_a_bigint() {
+    let conn = Connection::open_in_memory().unwrap();
+    let result = conn.sql("SELECT -9223372036854775808").await.unwrap();
+    let batch = &result.batches()[0];
+    // Integer literals are BIGINT in Arneb; i64::MIN is no exception.
+    assert_eq!(batch.column(0).data_type(), &DataType::Int64);
+    assert_eq!(
+        arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap(),
+        "-9223372036854775808"
+    );
+
+    let result = conn
+        .sql(
+            "SELECT x FROM (VALUES (-9223372036854775808), (1)) AS t(x) \
+             WHERE x = - 9223372036854775808 AND x IN (-9223372036854775808, 2)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["-9223372036854775808"]);
+
+    let by_param = conn.prepare("SELECT $1 = -9223372036854775808");
+    let result = by_param.query(params![i64::MIN]).await.unwrap();
+    assert_eq!(first_column(&result), ["true"]);
+
+    for sql in [
+        "SELECT 9223372036854775808",
+        "SELECT -(9223372036854775808)",
+        "SELECT -9223372036854775809",
+    ] {
+        let err = conn.sql(sql).await.unwrap_err().to_string();
+        assert!(err.contains("invalid integer literal"), "{sql}: {err}");
+    }
+}

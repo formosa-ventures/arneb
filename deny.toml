@@ -6,20 +6,15 @@ no-default-features = false
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# Unmaintained advisories are reported for the workspace's direct
+# dependencies only (cargo-deny's default, pinned here so a new default
+# cannot change it). Transitive unmaintained crates such as paste,
+# unsafe-libyaml, humantime and chrono-tz need no ignore entry.
+unmaintained = "workspace"
 ignore = [
-    # paste v1.0.15 is unmaintained but no replacement available;
-    # transitive dep via parquet -> arrow ecosystem
-    "RUSTSEC-2024-0436",
-    # unsafe-libyaml is unmaintained with no safe upgrade; it reaches us only
-    # through serde_yaml <- pilota-build/volo-build <- hive-metastore-thrift-build,
-    # the offline Thrift codegen tool, so it is never linked into arneb.
-    "RUSTSEC-2024-0449",
-    # chrono and humantime were marked unmaintained (chronotope/chrono#1768)
-    # with no replacement yet. chrono comes in through arrow, which Arneb is
-    # built on, and humantime through object_store. Unmaintained, not
-    # vulnerable; revisit when arrow moves. (chrono-tz, RUSTSEC-2026-0555, was
-    # marked at the same time but cargo-deny does not report it here.)
-    "RUSTSEC-2026-0542",
+    # chrono was marked unmaintained (chronotope/chrono#1768) with no
+    # replacement yet. Arneb uses it directly and arrow is built on it.
+    # Unmaintained, not vulnerable; revisit when arrow moves.
     "RUSTSEC-2026-0543",
 ]
 

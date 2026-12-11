@@ -108,8 +108,41 @@ pub(crate) fn done(tag: &'static str, rows: Option<u64>) -> Outcome {
     Ok((Arc::new(command), batches))
 }
 
-/// Run a DDL or DML plan ([`is_command`]).
+/// Run a DDL or DML plan ([`is_command`]). DDL, whether it succeeds or
+/// not, moves [`CatalogManager::metadata_generation`], so caches of what
+/// the catalogs list (the pgwire `pg_catalog` tables) see the change.
 pub(crate) async fn execute(
+    plan: LogicalPlan,
+    analyzer_ctx: &AnalyzerContext,
+    catalogs: &CatalogManager,
+    connectors: &ConnectorRegistry,
+    distributed_executor: Option<&dyn DistributedExecutor>,
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+) -> Outcome {
+    let ddl = matches!(
+        plan,
+        LogicalPlan::CreateTable { .. }
+            | LogicalPlan::DropTable { .. }
+            | LogicalPlan::CreateTableAsSelect { .. }
+            | LogicalPlan::CreateView { .. }
+            | LogicalPlan::DropView { .. }
+    );
+    let outcome = run(
+        plan,
+        analyzer_ctx,
+        catalogs,
+        connectors,
+        distributed_executor,
+        memory_pool,
+    )
+    .await;
+    if ddl {
+        catalogs.note_metadata_change();
+    }
+    outcome
+}
+
+async fn run(
     plan: LogicalPlan,
     analyzer_ctx: &AnalyzerContext,
     catalogs: &CatalogManager,

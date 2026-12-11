@@ -393,14 +393,21 @@ impl ConnectionHandler {
         &self,
         sql: &str,
         catalog_manager: &CatalogManager,
+        cache: &crate::pg_catalog::CatalogCache,
     ) -> Option<crate::metadata::MetadataResult> {
         if crate::pg_catalog::references_catalog_tables(sql) {
-            let error =
-                match crate::pg_catalog::run(sql, catalog_manager, self.engine.memory_pool()).await
-                {
-                    Ok(response) => return Some(Ok(response)),
-                    Err(error) => error,
-                };
+            let error = match crate::pg_catalog::run(
+                sql,
+                catalog_manager,
+                self.engine.access_rules().current(),
+                Some(cache),
+                self.engine.memory_pool(),
+            )
+            .await
+            {
+                Ok(response) => return Some(Ok(response)),
+                Err(error) => error,
+            };
             let mut fixed = None;
             if crate::pg_catalog::references_pg_catalog(sql) {
                 fixed = crate::metadata::fixed_pg_catalog(sql, catalog_manager).await;
@@ -445,7 +452,8 @@ impl ConnectionHandler {
             }
             return Some(result);
         }
-        self.metadata(sql, catalog_manager).await
+        self.metadata(sql, catalog_manager, &catalog_cache(client))
+            .await
     }
 
     /// The parameter and result types Describe Statement reports for `sql`
@@ -475,31 +483,37 @@ impl ConnectionHandler {
         // A pg_catalog or information_schema statement is planned over its
         // catalog tables, so its parameters get types (pg-catalog-tables).
         if crate::pg_catalog::references_catalog_tables(sql) {
-            let (pg_catalog, _) = crate::pg_catalog::catalog_for(sql, &catalog_manager).await;
-            if let Ok((fields, param_type_map)) = plan_for_describe(sql, &pg_catalog).await {
+            let built = crate::pg_catalog::catalog_for(
+                sql,
+                &catalog_manager,
+                self.engine.access_rules().current(),
+                Some(&catalog_cache(client)),
+            )
+            .await;
+            if let Ok((fields, param_type_map)) = plan_for_describe(sql, &built.0).await {
                 return Ok(describe(fields, param_type_map));
             }
         }
 
         // Intercept metadata queries for Describe too
-        if let Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) = self
+        match self
             .describe_intercept(client, sql.trim(), &catalog_manager)
             .await
         {
-            let field_info: Vec<FieldInfo> = fields
-                .iter()
-                .map(|f| {
-                    let pg_type = arrow_type_to_pg(f.data_type());
-                    FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
-                })
-                .collect();
-            return Ok(DescribeStatementResponse::new(vec![], field_info));
-        }
-        if let Some(Ok(crate::metadata::MetadataResponse::Command(_))) = self
-            .describe_intercept(client, sql.trim(), &catalog_manager)
-            .await
-        {
-            return Ok(DescribeStatementResponse::no_data());
+            Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
+                let field_info: Vec<FieldInfo> = fields
+                    .iter()
+                    .map(|f| {
+                        let pg_type = arrow_type_to_pg(f.data_type());
+                        FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
+                    })
+                    .collect();
+                return Ok(DescribeStatementResponse::new(vec![], field_info));
+            }
+            Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
+                return Ok(DescribeStatementResponse::no_data());
+            }
+            _ => {}
         }
 
         // Count parameter placeholders. The analyzer infers types
@@ -565,7 +579,8 @@ impl ConnectionHandler {
         {
             return Some(result);
         }
-        self.metadata(sql, catalog_manager).await
+        self.metadata(sql, catalog_manager, &catalog_cache(client))
+            .await
     }
 }
 
@@ -660,6 +675,13 @@ fn extract_params(
         .collect()
 }
 
+/// The connection's cache of built `pg_catalog` tables (#189).
+fn catalog_cache<C: ClientInfo>(client: &C) -> Arc<crate::pg_catalog::CatalogCache> {
+    client
+        .session_extensions()
+        .get_or_insert_with(crate::pg_catalog::CatalogCache::default)
+}
+
 /// The types the analyzer infers for the parameters of `portal` that arrive
 /// in binary without a declared type. tokio-postgres declares nothing in
 /// Parse and encodes each parameter as the type Describe reported, so those
@@ -667,6 +689,8 @@ fn extract_params(
 async fn infer_binary_param_types(
     portal: &Portal<String>,
     catalog_manager: &CatalogManager,
+    rules: Option<Arc<arneb_catalog::AccessRules>>,
+    cache: &crate::pg_catalog::CatalogCache,
 ) -> std::collections::HashMap<usize, Type> {
     // 1-based indexes of the binary, non-NULL parameters with no declared type.
     // Only these take an inferred type; every other parameter keeps the
@@ -695,8 +719,8 @@ async fn infer_binary_param_types(
     // same types.
     let sql = &portal.statement.statement;
     let planned = if crate::pg_catalog::references_catalog_tables(sql) {
-        let (pg_catalog, _) = crate::pg_catalog::catalog_for(sql, catalog_manager).await;
-        Box::pin(plan_for_describe(sql, &pg_catalog)).await
+        let built = crate::pg_catalog::catalog_for(sql, catalog_manager, rules, Some(cache)).await;
+        Box::pin(plan_for_describe(sql, &built.0)).await
     } else {
         Box::pin(plan_for_describe(sql, catalog_manager)).await
     };
@@ -1110,7 +1134,13 @@ impl ExtendedQueryHandler for ConnectionHandler {
     {
         let sql = &&portal.statement.statement;
         let catalog_manager = self.session_catalog(client)?;
-        let inferred = infer_binary_param_types(portal, &catalog_manager).await;
+        let inferred = infer_binary_param_types(
+            portal,
+            &catalog_manager,
+            self.engine.access_rules().current(),
+            &catalog_cache(client),
+        )
+        .await;
         let params = extract_params(portal, &inferred)?;
         let bound_sql = bind_parameters(sql, &params);
         let trimmed = bound_sql.trim();
@@ -1185,7 +1215,13 @@ impl ExtendedQueryHandler for ConnectionHandler {
     {
         let sql = &target.statement.statement;
         let catalog_manager = self.session_catalog(client)?;
-        let inferred = infer_binary_param_types(target, &catalog_manager).await;
+        let inferred = infer_binary_param_types(
+            target,
+            &catalog_manager,
+            self.engine.access_rules().current(),
+            &catalog_cache(client),
+        )
+        .await;
         let params = extract_params(target, &inferred)?;
         let bound_sql = bind_parameters(sql, &params);
         let trimmed = bound_sql.trim();
@@ -1195,27 +1231,27 @@ impl ExtendedQueryHandler for ConnectionHandler {
         }
 
         // Intercept metadata queries
-        if let Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) = self
+        match self
             .describe_intercept(client, trimmed, &catalog_manager)
             .await
         {
-            let field_info: Vec<FieldInfo> = fields
-                .iter()
-                .map(|f| {
-                    let pg_type = arrow_type_to_pg(f.data_type());
-                    FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
-                })
-                .collect();
-            return Ok(DescribePortalResponse::new(describe_formats(
-                field_info,
-                &target.result_column_format,
-            )));
-        }
-        if let Some(Ok(crate::metadata::MetadataResponse::Command(_))) = self
-            .describe_intercept(client, trimmed, &catalog_manager)
-            .await
-        {
-            return Ok(DescribePortalResponse::no_data());
+            Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
+                let field_info: Vec<FieldInfo> = fields
+                    .iter()
+                    .map(|f| {
+                        let pg_type = arrow_type_to_pg(f.data_type());
+                        FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
+                    })
+                    .collect();
+                return Ok(DescribePortalResponse::new(describe_formats(
+                    field_info,
+                    &target.result_column_format,
+                )));
+            }
+            Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
+                return Ok(DescribePortalResponse::no_data());
+            }
+            _ => {}
         }
 
         let fields = plan_for_schema(trimmed, &catalog_manager)

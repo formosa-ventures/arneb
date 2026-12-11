@@ -13,6 +13,7 @@ pub mod conformance;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use access::{
@@ -350,6 +351,12 @@ pub struct CatalogManager {
     /// [`CatalogManager::with_session_defaults`] observe catalogs registered
     /// (or deregistered) on the root manager after the view was created.
     catalogs: Arc<RwLock<HashMap<String, Arc<dyn CatalogProvider>>>>,
+    /// Counts the changes made through this manager or any view of it that
+    /// can change what its catalogs list: a catalog registered or removed,
+    /// and DDL ([`CatalogManager::note_metadata_change`]). Shared by every
+    /// view, pinned ones included, so a cache keyed on it sees a change
+    /// whichever view made it.
+    metadata_generation: Arc<AtomicU64>,
     default_catalog: String,
     default_schema: String,
     /// When `true`, [`CatalogManager::qualify_table_reference`] fills in the
@@ -486,6 +493,7 @@ impl CatalogManager {
     pub fn new(default_catalog: impl Into<String>, default_schema: impl Into<String>) -> Self {
         Self {
             catalogs: Arc::new(RwLock::new(HashMap::new())),
+            metadata_generation: Arc::new(AtomicU64::new(0)),
             default_catalog: default_catalog.into(),
             default_schema: default_schema.into(),
             qualify_references: false,
@@ -628,6 +636,7 @@ impl CatalogManager {
     ) -> Self {
         Self {
             catalogs: Arc::clone(&self.catalogs),
+            metadata_generation: Arc::clone(&self.metadata_generation),
             default_catalog: default_catalog.into(),
             default_schema: default_schema.into(),
             qualify_references: true,
@@ -647,6 +656,7 @@ impl CatalogManager {
     pub fn with_access(&self, user: impl Into<String>, rules: Arc<AccessRules>) -> Self {
         Self {
             catalogs: Arc::clone(&self.catalogs),
+            metadata_generation: Arc::clone(&self.metadata_generation),
             default_catalog: self.default_catalog.clone(),
             default_schema: self.default_schema.clone(),
             qualify_references: self.qualify_references,
@@ -928,6 +938,7 @@ impl CatalogManager {
         let catalogs = self.catalogs.read().unwrap().clone();
         Self {
             catalogs: Arc::new(RwLock::new(catalogs)),
+            metadata_generation: Arc::clone(&self.metadata_generation),
             default_catalog: self.default_catalog.clone(),
             default_schema: self.default_schema.clone(),
             qualify_references: self.qualify_references,
@@ -978,6 +989,7 @@ impl CatalogManager {
     pub fn with_session_user(&self, user: impl Into<Arc<str>>) -> Self {
         Self {
             catalogs: Arc::clone(&self.catalogs),
+            metadata_generation: Arc::clone(&self.metadata_generation),
             default_catalog: self.default_catalog.clone(),
             default_schema: self.default_schema.clone(),
             qualify_references: self.qualify_references,
@@ -1065,11 +1077,28 @@ impl CatalogManager {
     /// Registers a catalog with the given name.
     pub fn register_catalog(&self, name: impl Into<String>, catalog: Arc<dyn CatalogProvider>) {
         self.catalogs.write().unwrap().insert(name.into(), catalog);
+        self.note_metadata_change();
     }
 
     /// Removes a catalog, returning the removed catalog if it existed.
     pub fn deregister_catalog(&self, name: &str) -> Option<Arc<dyn CatalogProvider>> {
-        self.catalogs.write().unwrap().remove(name)
+        let removed = self.catalogs.write().unwrap().remove(name);
+        self.note_metadata_change();
+        removed
+    }
+
+    /// Records that what the catalogs list may have changed (DDL ran), so
+    /// [`CatalogManager::metadata_generation`] moves on every view.
+    pub fn note_metadata_change(&self) {
+        self.metadata_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A number that changes whenever a catalog is registered or removed,
+    /// or [`CatalogManager::note_metadata_change`] is called, through this
+    /// manager or any view of it. Changes made outside Arneb (another
+    /// writer to a metastore or a remote database) do not move it.
+    pub fn metadata_generation(&self) -> u64 {
+        self.metadata_generation.load(Ordering::SeqCst)
     }
 
     /// Returns the catalog with the given name, or `None` if not registered.

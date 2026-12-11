@@ -18,6 +18,16 @@ SF1 Parquet, with the client versions pinned in
 | SQLAlchemy 2.1 postgresql dialect (psycopg2 and psycopg 3) | pgwire | Inspector: schemas, tables, `has_table`, views, columns, primary key, foreign keys, indexes, unique and check constraints (the last five empty, because Arneb has none); `Table(..., autoload_with=engine)` queried with `GROUP BY` / `ORDER BY` / `LIMIT`; no `pg_catalog` fallback answer is counted. Also checks that arrays needing quotes round-trip through psycopg 3 |
 | dbt-postgres 1.11 | pgwire | `dbt debug`, `dbt test`, `dbt show`, `dbt docs generate` (the same project as dbt-trino) |
 
+SQLAlchemy's postgresql dialect is checked from 2.0 to 2.1. CI pins 2.1
+(2.1.10 when last checked by hand, on Python 3.11). SQLAlchemy 2.0 (2.0.59,
+the newest release a Python 3.9 venv installs) was checked by hand with
+psycopg2 2.9 and psycopg 3.2: the same inspector calls and `Table(...,
+autoload_with=engine)`. The `pg_reflection` protocol test replays the
+statements where 2.0 differs from 2.1: its columns statement and the domain
+and enum lookups it runs on every `get_columns`. SQLAlchemy 1.4 does not
+work: its index reflection reads `pg_index.indexprs`, which Arneb does not
+have.
+
 The same job checks the 22 TPC-H queries against DuckDB and runs 5 rounds of
 20 concurrent queries with the admission cap lifted, failing on any error.
 

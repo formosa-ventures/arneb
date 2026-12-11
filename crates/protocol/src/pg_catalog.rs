@@ -95,6 +95,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "typcollation#",
             "typnotnull?",
             "typisdefined?",
+            "typdefault",
         ],
     ),
     (
@@ -611,6 +612,7 @@ async fn build(
             i(0),
             b(false),
             b(true),
+            NULL,
         ]);
     }
 

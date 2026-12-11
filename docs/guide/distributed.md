@@ -272,6 +272,16 @@ without failing queries, as Kubernetes does on a rolling upgrade:
 3. If queries are still running after `drain_timeout_secs` (default 120 s),
    it logs `drain timed out` with the number left and exits; those queries
    fail as for a lost worker. A second SIGTERM or Ctrl-C exits at once.
+4. Without its coordinator, the worker does not wait for the drain timeout:
+   - If the coordinator has not answered a heartbeat for
+     `heartbeat_timeout_secs` (default 10 s), the worker logs
+     `coordinator not answering; ending the drain` and exits. By then the
+     coordinator, if it is still up, has dropped the worker too.
+   - If the coordinator restarted (it answers under a new epoch), queries
+     the old coordinator planned are never released. Once all of a query's
+     tasks here have finished, the worker frees its outputs and logs
+     `outputs of a query from a restarted coordinator released`. A task
+     that is still running keeps the drain waiting until it finishes.
 
 Give the process manager more time than `drain_timeout_secs` before it
 force-kills the worker. On Kubernetes, set `terminationGracePeriodSeconds`

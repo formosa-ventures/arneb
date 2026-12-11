@@ -4,6 +4,10 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+mod support;
+
+use support::strip_ansi;
+
 fn arneb_sql(args: &[&str], stdin: Option<&str>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))
         .arg("sql")
@@ -79,11 +83,16 @@ fn full_order_by_uses_the_selected_sort_mode() {
             .unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
         assert_eq!(text(&output.stdout), "id\n\"\"\n3\n3\n2\n1\n0\n");
-        let log = text(&output.stderr);
+        let log = strip_ansi(&text(&output.stderr));
+        let expected_operator = format!("op=\"{operator}\"");
         assert!(
-            log.lines().any(|line| line.contains("global sort strategy")
-                && line.contains(&format!("op=\"{operator}\""))),
-            "{log}"
+            log.lines().any(|line| {
+                line.contains("global sort strategy")
+                    && line
+                        .split_whitespace()
+                        .any(|field| field == expected_operator)
+            }),
+            "expected {expected_operator} for sort mode {mode}:\n{log}"
         );
     }
 }

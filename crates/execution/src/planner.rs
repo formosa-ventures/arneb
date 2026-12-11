@@ -1539,6 +1539,7 @@ impl ExecutionContext {
                         task_id,
                         partition_id,
                         schema.clone(),
+                        self.memory_pool.clone(),
                     )))
                 } else {
                     // M producer tasks — gather via UnionAll. Each sibling's
@@ -1557,6 +1558,7 @@ impl ExecutionContext {
                                 task_id.clone(),
                                 *partition_id,
                                 schema.clone(),
+                                self.memory_pool.clone(),
                             )) as Arc<dyn ExecutionPlan>
                         })
                         .collect();

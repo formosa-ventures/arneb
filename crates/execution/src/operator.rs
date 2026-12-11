@@ -321,6 +321,17 @@ pub(crate) const COALESCE_TARGET_ROWS: usize = 8192;
 /// dropped. On `Pending` it yields `Pending` (keeping the buffer) rather
 /// than emitting a partial batch — safe for pull-based upstreams like
 /// `ExchangeExec`'s Flight stream where batches arrive back-to-back.
+///
+/// **Memory accounting (#247).** The batches it holds are reserved on
+/// `reservation`: each decoded input batch while it waits in the buffer,
+/// the concatenated output while `concat_batches` builds it, and the
+/// emitted batch until the consumer polls again (by then a streaming
+/// consumer has processed it; a buffering consumer has reserved it
+/// itself). The reservation grows infallibly
+/// ([`crate::memory_pool::MemoryReservation::grow`]):
+/// at most `target_rows` rows plus one output batch are held, the rows
+/// were already sent, and failing here would fail the query instead of
+/// letting the spillable operators that read the pool spill first.
 // Only ExchangeExec uses the coalescing stream (and its tests).
 #[cfg_attr(not(feature = "distributed"), allow(dead_code))]
 pub(crate) struct CoalescingStream {
@@ -329,13 +340,33 @@ pub(crate) struct CoalescingStream {
     target_rows: usize,
     buffer: Vec<RecordBatch>,
     buffered_rows: usize,
+    /// Reserved bytes of the batches in `buffer`.
+    buffered_bytes: usize,
+    /// Reserved bytes of the batch last emitted, released on the next poll.
+    emitted_bytes: usize,
+    reservation: crate::memory_pool::MemoryReservation,
+    /// High-water mark of `reservation`, shared with the plan node.
+    peak: Arc<std::sync::atomic::AtomicUsize>,
     done: bool,
 }
 
 // Only ExchangeExec uses the coalescing stream (and its tests).
 #[cfg_attr(not(feature = "distributed"), allow(dead_code))]
 impl CoalescingStream {
+    /// An untracked coalescing stream (reserves on an unbounded pool).
+    #[cfg(test)]
     fn new(inner: SendableRecordBatchStream, target_rows: usize) -> Self {
+        let reservation = crate::memory_pool::MemoryConsumer::new("CoalescingStream")
+            .register(Arc::new(crate::memory_pool::UnboundedMemoryPool::new()));
+        Self::with_reservation(inner, target_rows, reservation, Arc::default())
+    }
+
+    fn with_reservation(
+        inner: SendableRecordBatchStream,
+        target_rows: usize,
+        reservation: crate::memory_pool::MemoryReservation,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
         let schema = inner.schema();
         Self {
             inner,
@@ -343,23 +374,46 @@ impl CoalescingStream {
             target_rows,
             buffer: Vec::new(),
             buffered_rows: 0,
+            buffered_bytes: 0,
+            emitted_bytes: 0,
+            reservation,
+            peak,
             done: false,
         }
     }
 
+    fn grow(&mut self, bytes: usize) {
+        self.reservation.grow(bytes);
+        self.peak.fetch_max(
+            self.reservation.size(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Concatenate and clear the buffer. Returns `None` when empty; for a
-    /// single buffered batch, returns it directly (no concat cost).
+    /// single buffered batch, returns it directly (no concat cost). The
+    /// returned batch's bytes stay reserved as `emitted_bytes`.
     fn flush(&mut self) -> Option<Result<RecordBatch, arneb_common::error::ArnebError>> {
         self.buffered_rows = 0;
+        let buffered_bytes = std::mem::take(&mut self.buffered_bytes);
         if self.buffer.is_empty() {
             return None;
         }
         if self.buffer.len() == 1 {
+            self.emitted_bytes = buffered_bytes;
             return Some(Ok(self.buffer.drain(..).next().unwrap()));
         }
         let res = compute::concat_batches(&self.schema, self.buffer.iter())
             .map_err(|e| arneb_common::error::ArnebError::from(ExecutionError::from(e)));
+        if let Ok(out) = &res {
+            // The output and its inputs are both alive until the buffer
+            // clears below.
+            let out_bytes = record_batch_bytes(out);
+            self.grow(out_bytes);
+            self.emitted_bytes = out_bytes;
+        }
         self.buffer.clear();
+        self.reservation.shrink(buffered_bytes);
         Some(res)
     }
 }
@@ -368,6 +422,10 @@ impl Stream for CoalescingStream {
     type Item = Result<RecordBatch, arneb_common::error::ArnebError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // The consumer is asking for the next batch: it is done with the
+        // one emitted last.
+        let emitted = std::mem::take(&mut self.emitted_bytes);
+        self.reservation.shrink(emitted);
         loop {
             if self.done {
                 return Poll::Ready(self.flush());
@@ -377,6 +435,9 @@ impl Stream for CoalescingStream {
                     if batch.num_rows() == 0 {
                         continue;
                     }
+                    let bytes = record_batch_bytes(&batch);
+                    self.grow(bytes);
+                    self.buffered_bytes += bytes;
                     self.buffered_rows += batch.num_rows();
                     self.buffer.push(batch);
                     if self.buffered_rows >= self.target_rows {
@@ -407,12 +468,22 @@ impl RecordBatchStream for CoalescingStream {
 }
 
 /// Wrap `inner` so consecutive small batches are merged up to
-/// `COALESCE_TARGET_ROWS` rows before being emitted. See
-/// [`CoalescingStream`].
+/// `COALESCE_TARGET_ROWS` rows before being emitted, with the batches it
+/// holds reserved on `reservation` and its high-water mark kept in `peak`.
+/// See [`CoalescingStream`].
 // Only ExchangeExec uses the coalescing stream (and its tests).
 #[cfg_attr(not(feature = "distributed"), allow(dead_code))]
-pub(crate) fn coalesce_stream(inner: SendableRecordBatchStream) -> SendableRecordBatchStream {
-    Box::pin(CoalescingStream::new(inner, COALESCE_TARGET_ROWS))
+pub(crate) fn coalesce_stream(
+    inner: SendableRecordBatchStream,
+    reservation: crate::memory_pool::MemoryReservation,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+) -> SendableRecordBatchStream {
+    Box::pin(CoalescingStream::with_reservation(
+        inner,
+        COALESCE_TARGET_ROWS,
+        reservation,
+        peak,
+    ))
 }
 
 /// Pool-tracked counterpart to [`collect_stream`]: pulls batches one
@@ -8786,6 +8857,123 @@ mod tests {
         let out = collect_stream(coalesced).await.unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].num_rows(), 1000);
+    }
+
+    /// A coalescing stream reserving on a fresh unbounded pool, with the
+    /// pool and the peak returned for inspection.
+    fn tracked_coalescing(
+        inner: SendableRecordBatchStream,
+        target_rows: usize,
+    ) -> (
+        Pin<Box<CoalescingStream>>,
+        Arc<dyn crate::memory_pool::MemoryPool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::UnboundedMemoryPool::new());
+        let reservation =
+            crate::memory_pool::MemoryConsumer::new("ExchangeExec").register(Arc::clone(&pool));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream = Box::pin(CoalescingStream::with_reservation(
+            inner,
+            target_rows,
+            reservation,
+            Arc::clone(&peak),
+        ));
+        (stream, pool, peak)
+    }
+
+    #[tokio::test]
+    async fn coalescing_reserves_buffered_and_emitted_batches() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let batches: Vec<RecordBatch> = (0..10)
+            .map(|i| int_batch(&schema, &(i * 100..i * 100 + 100).collect::<Vec<_>>()))
+            .collect();
+        let input_bytes: Vec<usize> = batches.iter().map(record_batch_bytes).collect();
+        let inner = stream_from_batches(schema.clone(), batches.clone());
+        let (mut stream, pool, peak) = tracked_coalescing(inner, 400);
+        assert_eq!(pool.reserved(), 0);
+
+        let mut out = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            // The emitted batch stays reserved until the next poll.
+            assert_eq!(pool.reserved(), record_batch_bytes(&batch));
+            out.push(batch);
+        }
+        // End of stream: nothing is held any more.
+        assert_eq!(pool.reserved(), 0);
+        // Four inputs plus their concatenation were alive together.
+        let four_inputs: usize = input_bytes[..4].iter().sum();
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::Relaxed),
+            four_inputs + record_batch_bytes(&out[0])
+        );
+        // Results are unchanged by the accounting.
+        assert_eq!(
+            compute::concat_batches(&schema, &out).unwrap(),
+            compute::concat_batches(&schema, &batches).unwrap()
+        );
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn coalescing_reservation_tracks_the_buffer_while_pending() {
+        // Batches arrive through a channel, so the buffer fills across
+        // `Pending` polls the way a Flight stream fills it.
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<RecordBatch, arneb_common::error::ArnebError>>(8);
+        struct ChannelStream {
+            schema: arrow::datatypes::SchemaRef,
+            rx: tokio::sync::mpsc::Receiver<Result<RecordBatch, arneb_common::error::ArnebError>>,
+        }
+        impl Stream for ChannelStream {
+            type Item = Result<RecordBatch, arneb_common::error::ArnebError>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.rx.poll_recv(cx)
+            }
+        }
+        impl RecordBatchStream for ChannelStream {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                self.schema.clone()
+            }
+        }
+        let inner: SendableRecordBatchStream = Box::pin(ChannelStream {
+            schema: schema.clone(),
+            rx,
+        });
+        let (mut stream, pool, _peak) = tracked_coalescing(inner, 300);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let a = int_batch(&schema, &(0..100).collect::<Vec<_>>());
+        let b = int_batch(&schema, &(100..200).collect::<Vec<_>>());
+        tx.send(Ok(a.clone())).await.unwrap();
+        assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(pool.reserved(), record_batch_bytes(&a));
+        tx.send(Ok(b.clone())).await.unwrap();
+        assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(
+            pool.reserved(),
+            record_batch_bytes(&a) + record_batch_bytes(&b)
+        );
+
+        // Dropping the stream mid-buffer releases everything it held.
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
     }
 
     // ---- collect_probe_within_budget / prepend_batches (q18 OOM fix) ----

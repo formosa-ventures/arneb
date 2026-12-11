@@ -218,7 +218,10 @@ runs again from the start on the remaining workers, like Trino's
 - Only a loss of one of the query's workers triggers a re-run: a crash, a
   broken connection, a missed heartbeat deadline, or a worker that left the
   cluster. A query that fails for any other reason (a SQL error, the memory
-  limit, a timeout, a cancel) is not re-run.
+  limit, a timeout, a cancel) is not re-run. The loss must be what failed
+  the run: a SQL error is not re-run because a worker was lost at the same
+  moment, and a run that failed on a lost worker is re-run even if that
+  worker heartbeats back before the retry.
 - A query is re-run at most `query_retry_attempts` times (default 4). The
   first re-run waits 1 s, and each later one waits twice as long, up to
   10 s. With no worker left, the query fails with the last error.

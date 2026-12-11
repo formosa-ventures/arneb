@@ -456,6 +456,25 @@ struct BroadcastInner {
     /// field so partitioned + broadcast share the same propagation
     /// model.
     failure: Arc<Mutex<Option<crate::TaskFailure>>>,
+    /// Who reads the buffer, so the worker can free it once every expected
+    /// consumer has read it to the end (#181).
+    readers: Mutex<ReaderState>,
+}
+
+/// The readers of a [`BroadcastOutputBuffer`].
+struct ReaderState {
+    /// Consumer tasks that will read the buffer, identified `0..n` by the
+    /// ticket's partition id. `None`: unknown, never [`fully consumed`].
+    ///
+    /// [`fully consumed`]: BroadcastOutputBuffer::fully_consumed
+    expected: Option<usize>,
+    /// Streams subscribed and not yet dropped.
+    open: usize,
+    /// Consumers whose stream reached the end of the finished buffer with
+    /// no failure.
+    done: std::collections::BTreeSet<usize>,
+    /// When a stream last opened or closed.
+    last_change: tokio::time::Instant,
 }
 
 struct BroadcastState {
@@ -484,8 +503,53 @@ impl BroadcastOutputBuffer {
                 }),
                 notify: Notify::new(),
                 failure: Arc::new(Mutex::new(None)),
+                readers: Mutex::new(ReaderState {
+                    expected: None,
+                    open: 0,
+                    done: std::collections::BTreeSet::new(),
+                    last_change: tokio::time::Instant::now(),
+                }),
             }),
         }
+    }
+
+    /// Declare that `consumers` tasks read this buffer, as consumers
+    /// `0..consumers` (the ticket's partition id), so
+    /// [`fully_consumed`](Self::fully_consumed) can tell when all of them
+    /// are done. `0` means unknown, as when never called.
+    pub fn with_expected_consumers(self, consumers: usize) -> Self {
+        self.inner.readers.lock().unwrap().expected = (consumers > 0).then_some(consumers);
+        self
+    }
+
+    /// Whether the buffer can be freed without waiting for `release_query`
+    /// (#181): the producer finished without a failure, every expected
+    /// consumer read it to the end, no stream is open, and none opened or
+    /// closed for `grace`. The grace leaves room for a consumer whose
+    /// connection broke after the last frame left this worker to resume
+    /// (#139) before the buffer goes away. A producer still running (one
+    /// under a satisfied `LIMIT`) never qualifies, nor does a buffer whose
+    /// consumer count is unknown.
+    pub fn fully_consumed(&self, grace: std::time::Duration) -> bool {
+        if !self.inner.state.lock().unwrap().closed {
+            return false;
+        }
+        if self
+            .inner
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return false;
+        }
+        let readers = self.inner.readers.lock().unwrap();
+        let Some(expected) = readers.expected else {
+            return false;
+        };
+        readers.open == 0
+            && (0..expected).all(|c| readers.done.contains(&c))
+            && readers.last_change.elapsed() >= grace
     }
 
     /// Output schema (shared with subscribers).
@@ -520,10 +584,25 @@ impl BroadcastOutputBuffer {
     /// `skip_rows` rows: a consumer resuming a broken read (#139) gets only
     /// the remainder, with the batch it stopped in sliced.
     pub fn subscribe_from_row(&self, skip_rows: usize) -> BroadcastStream {
+        self.open_stream(None, skip_rows)
+    }
+
+    /// Like [`subscribe_from_row`](Self::subscribe_from_row), for consumer
+    /// `consumer` (the ticket's partition id): reaching the end of the
+    /// finished buffer marks that consumer done.
+    pub fn subscribe_consumer(&self, consumer: usize, skip_rows: usize) -> BroadcastStream {
+        self.open_stream(Some(consumer), skip_rows)
+    }
+
+    fn open_stream(&self, consumer: Option<usize>, skip_rows: usize) -> BroadcastStream {
+        let mut readers = self.inner.readers.lock().unwrap();
+        readers.open += 1;
+        readers.last_change = tokio::time::Instant::now();
         BroadcastStream {
             inner: Arc::clone(&self.inner),
             next_idx: 0,
             skip_rows,
+            consumer,
         }
     }
 
@@ -555,6 +634,16 @@ pub struct BroadcastStream {
     next_idx: usize,
     /// Rows still to skip before the first batch is returned.
     skip_rows: usize,
+    /// The consumer this stream reads for, if known.
+    consumer: Option<usize>,
+}
+
+impl Drop for BroadcastStream {
+    fn drop(&mut self) {
+        let mut readers = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.open -= 1;
+        readers.last_change = tokio::time::Instant::now();
+    }
 }
 
 impl BroadcastStream {
@@ -584,10 +673,30 @@ impl BroadcastStream {
                     });
                 }
                 if state.closed {
+                    drop(state);
+                    self.mark_done();
                     return None;
                 }
             }
             notified.await;
+        }
+    }
+
+    /// The end of the finished buffer was reached: the consumer is done
+    /// unless the producer failed or a resume asked for rows it never had.
+    fn mark_done(&self) {
+        let Some(consumer) = self.consumer else {
+            return;
+        };
+        let failed = self
+            .inner
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !failed && self.skip_rows == 0 {
+            let mut readers = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
+            readers.done.insert(consumer);
         }
     }
 
@@ -944,5 +1053,120 @@ mod tests {
         let schema = test_schema();
         let buf = BroadcastOutputBuffer::new(schema.clone());
         assert!(Arc::ptr_eq(&buf.schema(), &schema));
+    }
+
+    /// Read `stream` to its end; returns the rows read.
+    async fn drain(mut stream: BroadcastStream) -> usize {
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.num_rows();
+        }
+        rows
+    }
+
+    /// A finished buffer of 3 rows read by `consumers` consumers.
+    fn finished_broadcast(consumers: usize) -> BroadcastOutputBuffer {
+        let schema = test_schema();
+        let buf = BroadcastOutputBuffer::new(schema.clone()).with_expected_consumers(consumers);
+        buf.write_batch(test_batch(&schema, vec![1, 2]));
+        buf.write_batch(test_batch(&schema, vec![3]));
+        buf.finish();
+        buf
+    }
+
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// #181: a broadcast buffer is consumed once every expected consumer
+    /// has read it to the end, no stream is open, and the grace has passed.
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_fully_consumed_needs_every_consumer_to_finish() {
+        let buf = finished_broadcast(2);
+        assert_eq!(drain(buf.subscribe_consumer(0, 0)).await, 3);
+        tokio::time::advance(GRACE).await;
+        assert!(!buf.fully_consumed(GRACE), "consumer 1 has not read it");
+
+        // Consumer 0 reading again does not stand in for consumer 1.
+        assert_eq!(drain(buf.subscribe_consumer(0, 0)).await, 3);
+        tokio::time::advance(GRACE).await;
+        assert!(!buf.fully_consumed(GRACE));
+
+        // Consumer 1 part-way: not done, and its stream is open.
+        let mut reading = buf.subscribe_consumer(1, 0);
+        assert_eq!(reading.next().await.unwrap().num_rows(), 2);
+        tokio::time::advance(GRACE).await;
+        assert!(!buf.fully_consumed(GRACE), "consumer 1 still reading");
+
+        // At its end but still open: a stream being sent is not done.
+        assert_eq!(reading.next().await.unwrap().num_rows(), 1);
+        assert!(reading.next().await.is_none());
+        tokio::time::advance(GRACE).await;
+        assert!(!buf.fully_consumed(GRACE), "a stream is still open");
+
+        drop(reading);
+        assert!(!buf.fully_consumed(GRACE), "within the grace");
+        tokio::time::advance(GRACE).await;
+        assert!(buf.fully_consumed(GRACE));
+    }
+
+    /// #181 / #139: within the grace a consumer whose connection broke
+    /// after the last frame left can resume, and its read restarts the
+    /// grace. A resume past the end does not count as done.
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_resume_within_the_grace_still_reads_and_restarts_it() {
+        let buf = finished_broadcast(1);
+        assert_eq!(drain(buf.subscribe_consumer(0, 0)).await, 3);
+        tokio::time::advance(GRACE / 2).await;
+        assert_eq!(drain(buf.subscribe_consumer(0, 2)).await, 1, "resumed");
+        tokio::time::advance(GRACE / 2).await;
+        assert!(!buf.fully_consumed(GRACE), "the resume restarted the grace");
+        tokio::time::advance(GRACE / 2).await;
+        assert!(buf.fully_consumed(GRACE));
+
+        let short = finished_broadcast(1);
+        let mut past_end = short.subscribe_consumer(0, 5);
+        assert!(past_end.next().await.is_none());
+        assert_eq!(past_end.rows_short(), 2);
+        drop(past_end);
+        tokio::time::advance(GRACE).await;
+        assert!(!short.fully_consumed(GRACE), "a short resume is not done");
+    }
+
+    /// #181: a producer still running (a consumer under a satisfied
+    /// `LIMIT` stopped early), a failed producer, or an unknown consumer
+    /// count never makes a buffer consumed: those wait for `release_query`.
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_never_consumed_while_running_failed_or_unknown() {
+        let schema = test_schema();
+        let running = BroadcastOutputBuffer::new(schema.clone()).with_expected_consumers(1);
+        running.write_batch(test_batch(&schema, vec![1]));
+        let mut early = running.subscribe_consumer(0, 0);
+        assert_eq!(early.next().await.unwrap().num_rows(), 1);
+        drop(early);
+        tokio::time::advance(GRACE).await;
+        assert!(!running.fully_consumed(GRACE), "producer still running");
+
+        let failed = BroadcastOutputBuffer::new(schema.clone()).with_expected_consumers(1);
+        failed.write_batch(test_batch(&schema, vec![1]));
+        *failed.failure_handle().lock().unwrap() = Some("boom".into());
+        failed.finish();
+        assert_eq!(drain(failed.subscribe_consumer(0, 0)).await, 1);
+        tokio::time::advance(GRACE).await;
+        assert!(!failed.fully_consumed(GRACE), "producer failed");
+
+        for unknown in [
+            finished_broadcast(0),
+            BroadcastOutputBuffer::new(schema.clone()),
+        ] {
+            unknown.finish();
+            drain(unknown.subscribe_consumer(0, 0)).await;
+            tokio::time::advance(GRACE).await;
+            assert!(!unknown.fully_consumed(GRACE), "consumer count unknown");
+        }
+
+        // A stream without a consumer id (`subscribe`) never marks one done.
+        let anonymous = finished_broadcast(1);
+        assert_eq!(drain(anonymous.subscribe()).await, 3);
+        tokio::time::advance(GRACE).await;
+        assert!(!anonymous.fully_consumed(GRACE));
     }
 }

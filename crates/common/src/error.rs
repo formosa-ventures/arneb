@@ -343,6 +343,26 @@ pub enum ExecutionError {
     /// effect (e.g. a query kill whose task was dropped mid-kill).
     #[error("interrupted: {0}")]
     Interrupted(String),
+
+    /// A worker running part of a distributed query was lost: it crashed,
+    /// its connection broke, it could not be reached, it missed its
+    /// heartbeat deadline, or it left the cluster. The coordinator raises
+    /// it where it detects the loss; operators re-raising it keep it
+    /// ([`ExecutionError::upstream`]), and query retry
+    /// (`retry_policy = "query"`) re-runs a query on this variant alone.
+    ///
+    /// The text is the one clients saw before the variant existed, so
+    /// `reason` starts with how the loss showed: `lost: no heartbeat for
+    /// 10 s`, `failed: <transport error>` or `unreachable: <error>`.
+    #[error("invalid operation: worker '{worker_id}' ({address}) {reason}")]
+    WorkerLost {
+        /// The lost worker's id.
+        worker_id: String,
+        /// Its Flight address (empty when unknown).
+        address: String,
+        /// How the loss showed, as above.
+        reason: String,
+    },
 }
 
 /// Arrow's own error variants say when a kernel hit a bad value
@@ -572,14 +592,17 @@ impl ExecutionError {
     /// task) re-raised by an operator under `context`. A memory-limit
     /// failure keeps its variant and its message, so it reaches the client
     /// as one (pgwire `53200`, Trino `EXCEEDED_LOCAL_MEMORY_LIMIT`) however
-    /// many operators re-raise it (admission-control D3). Anything else
-    /// becomes `InvalidOperation("{context}: {err}")`.
+    /// many operators re-raise it (admission-control D3). A data error and
+    /// a lost worker ([`ExecutionError::WorkerLost`], which query retry
+    /// matches on) are kept the same way. Anything else becomes
+    /// `InvalidOperation("{context}: {err}")`.
     pub fn upstream(context: impl std::fmt::Display, err: impl Into<ArnebError>) -> Self {
         match err.into() {
             ArnebError::Execution(ExecutionError::ResourceExhausted(msg)) => {
                 ExecutionError::ResourceExhausted(msg)
             }
             ArnebError::Execution(data @ ExecutionError::Data { .. }) => data,
+            ArnebError::Execution(lost @ ExecutionError::WorkerLost { .. }) => lost,
             other => ExecutionError::InvalidOperation(format!("{context}: {other}")),
         }
     }
@@ -619,6 +642,31 @@ mod tests {
             "invalid operation: aggregate input stream: invalid operation: boom"
         );
         assert!(!is_resource_exhausted(&ArnebError::Execution(other)));
+    }
+
+    /// #187: a lost worker keeps its variant and its text through any
+    /// number of operators, so query retry can match on it, and clients
+    /// see the same message and SQLSTATE as before the variant existed.
+    #[test]
+    fn worker_lost_survives_upstream_wrapping() {
+        let root = ExecutionError::WorkerLost {
+            worker_id: "worker-2".into(),
+            address: "http://w2:9090".into(),
+            reason: "lost: no heartbeat for 10 s".into(),
+        };
+        let once = ExecutionError::upstream("aggregate input stream", root);
+        let twice = ExecutionError::upstream("root stage collection failed", once);
+        assert!(
+            matches!(&twice, ExecutionError::WorkerLost { worker_id, .. } if worker_id == "worker-2"),
+            "{twice:?}"
+        );
+        let err = ArnebError::Execution(twice);
+        assert_eq!(
+            err.to_string(),
+            "invalid operation: worker 'worker-2' (http://w2:9090) lost: no heartbeat for 10 s"
+        );
+        assert_eq!(err.sqlstate(), "XX000");
+        assert!(!is_resource_exhausted(&err));
     }
 
     /// #145: classification never looks at the text. A table literally

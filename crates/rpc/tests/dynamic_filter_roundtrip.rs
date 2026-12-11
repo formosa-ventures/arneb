@@ -61,6 +61,7 @@ async fn submit_task_carries_pending_dynamic_filters() {
         output_partitions: 1,
         output_hash_columns: Vec::new(),
         broadcast: false,
+        broadcast_consumers: 0,
         source_exchanges: Vec::<SourceExchange>::new(),
         pending_dynamic_filters: vec![
             (DynamicFilterId(0), sample_domain()),

@@ -70,6 +70,7 @@ fn descriptor() -> TaskDescriptor {
         output_partitions: 1,
         output_hash_columns: Vec::new(),
         broadcast: false,
+        broadcast_consumers: 0,
         source_exchanges: Vec::<SourceExchange>::new(),
         pending_dynamic_filters: Vec::new(),
         scan_task_count: 1,

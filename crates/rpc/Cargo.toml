@@ -7,7 +7,6 @@ description = "Arrow Flight RPC layer for inter-node data exchange in arneb"
 
 [dependencies]
 arneb-common = { path = "../common" }
-arneb-planner = { path = "../planner" }
 arrow = { workspace = true }
 arrow-flight = "60"
 tonic = { version = "0.14", features = ["tls-aws-lc"] }

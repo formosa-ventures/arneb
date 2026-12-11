@@ -194,6 +194,15 @@ impl FlightPeer {
         self
     }
 
+    /// A client whose channel connects on its first call and reconnects
+    /// after a lost connection, for a caller that keeps it.
+    pub(crate) fn connect_lazy(&self) -> FlightClient {
+        FlightServiceClient::with_interceptor(
+            self.endpoint.connect_lazy(),
+            self.interceptor.clone(),
+        )
+    }
+
     pub(crate) async fn connect(&self) -> Result<FlightClient, String> {
         let channel = self
             .endpoint

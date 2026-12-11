@@ -609,7 +609,7 @@ pub(crate) fn function_return_type(
             .first()
             .and_then(|a| plan_expr_type(a, schema))
             .map(|t| match t {
-                DataType::Int32 | DataType::Int64 => DataType::Int64,
+                t @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64) => t,
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),

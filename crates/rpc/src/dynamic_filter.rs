@@ -64,7 +64,7 @@ pub struct NotifyDynamicFilterRequest {
     /// Query this notification belongs to.
     pub query_id: QueryId,
     /// Target task on the receiving worker. Routes the Domain to that
-    /// task's [`crate::DynamicFilterCollector`]-equivalent.
+    /// task's `DynamicFilterCollector` (in arneb-execution).
     pub task_id: TaskId,
     /// The dynamic filter that just resolved.
     pub df_id: DynamicFilterId,

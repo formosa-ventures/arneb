@@ -127,12 +127,23 @@ impl ScalarFunction for SubstringFunction {
                     return None;
                 }
                 let s = str_arr.value(i);
-                let skip = start_arr.value(i).max(1) - 1;
-                let mut chars = s.char_indices();
-                if skip > 0 {
-                    chars.nth(usize::try_from(skip - 1).unwrap_or(usize::MAX));
+                let position = start_arr.value(i);
+                if position == 0 {
+                    return Some("");
                 }
-                let suffix = chars.as_str();
+                // Both ends are 1-based. unsigned_abs also handles i64::MIN.
+                let Ok(index) = usize::try_from(position.unsigned_abs() - 1) else {
+                    return Some("");
+                };
+                let start = if position < 0 {
+                    s.char_indices().nth_back(index)
+                } else {
+                    s.char_indices().nth(index)
+                };
+                let Some((offset, _)) = start else {
+                    return Some("");
+                };
+                let suffix = &s[offset..];
                 let end = len_arr
                     .and_then(|a| usize::try_from(a.value(i).max(0)).ok())
                     .and_then(|len| suffix.char_indices().nth(len))
@@ -966,6 +977,70 @@ mod tests {
     }
 
     #[test]
+    fn substring_start_positions() {
+        let cases = [
+            ("abcdef", 0, ""),
+            ("abcdef", -1, "f"),
+            ("abcdef", -2, "ef"),
+            ("abcdef", -6, "abcdef"),
+            ("abcdef", -7, ""),
+            ("abcdef", 1, "abcdef"),
+            ("abcdef", 6, "f"),
+            ("abcdef", 7, ""),
+            ("abcdef", i64::MIN, ""),
+            ("abcdef", i64::MAX, ""),
+            ("é中🙂", -2, "中🙂"),
+            ("é中🙂", -3, "é中🙂"),
+            ("é中🙂", -4, ""),
+            ("", -1, ""),
+            ("", 1, ""),
+        ];
+        let strings: StringArray = cases.iter().map(|(value, _, _)| Some(*value)).collect();
+        let starts: Int64Array = cases.iter().map(|(_, start, _)| Some(*start)).collect();
+        let result = SubstringFunction
+            .evaluate(&[Arc::new(strings), Arc::new(starts)])
+            .unwrap();
+        let expected: Vec<_> = cases.iter().map(|(_, _, value)| Some(*value)).collect();
+        assert_eq!(
+            as_string_array(&result).iter().collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn substring_start_positions_with_length() {
+        let cases = [
+            (Some("abcdef"), Some(0), Some(3), Some("")),
+            (Some("abcdef"), Some(-3), Some(2), Some("de")),
+            (Some("abcdef"), Some(-6), Some(2), Some("ab")),
+            (Some("abcdef"), Some(-7), Some(2), Some("")),
+            (Some("abcdef"), Some(-2), Some(0), Some("")),
+            (Some("abcdef"), Some(-2), Some(-1), Some("")),
+            (Some("abcdef"), Some(-2), Some(i64::MAX), Some("ef")),
+            (Some("abcdef"), Some(i64::MIN), Some(1), Some("")),
+            (Some("abcdef"), Some(i64::MAX), Some(1), Some("")),
+            (Some("é中🙂"), Some(-2), Some(1), Some("中")),
+            (Some(""), Some(-1), Some(1), Some("")),
+            (None, Some(-1), Some(1), None),
+            (Some("abcdef"), None, Some(1), None),
+            (Some("abcdef"), Some(0), None, None),
+            (Some("abcdef"), Some(-7), None, None),
+            (Some("abcdef"), Some(-1), None, None),
+        ];
+        let strings: StringArray = cases.iter().map(|(value, _, _, _)| *value).collect();
+        let starts: Int64Array = cases.iter().map(|(_, start, _, _)| *start).collect();
+        let lengths: Int64Array = cases.iter().map(|(_, _, length, _)| *length).collect();
+        let result = SubstringFunction
+            .evaluate(&[Arc::new(strings), Arc::new(starts), Arc::new(lengths)])
+            .unwrap();
+        let expected: Vec<_> = cases.iter().map(|(_, _, _, value)| *value).collect();
+        assert_eq!(
+            as_string_array(&result).iter().collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
     fn test_trim() {
         let f = TrimFunction;
         let result = f
@@ -1378,18 +1453,15 @@ mod tests {
         );
     }
 
-    /// Current behavior, kept as is here: a start at or below 1 reads from
-    /// the first character. Trino differs for a start of 0 or below; that
-    /// is a separate change.
     #[test]
-    fn substring_start_at_or_below_one_reads_from_the_first_character() {
+    fn substring_zero_is_empty_and_negative_starts_count_from_the_end() {
         assert_eq!(
             substr(
                 &[Some("hello"), Some("hello"), Some("héllo")],
                 &[Some(0), Some(-3), Some(1)],
                 Some(&[Some(2), Some(2), Some(2)]),
             ),
-            vec![s("he"), s("he"), s("hé")]
+            vec![s(""), s("ll"), s("hé")]
         );
     }
 
@@ -1430,9 +1502,6 @@ mod tests {
         assert_eq!(as_str_vec(&out), vec![s("éll"), None, s("orld")]);
     }
 
-    /// The reference below is the per-character algorithm this function
-    /// used before, so it pins today's semantics: it has to change along
-    /// with the function when a start of 0 or below follows Trino (#503).
     #[test]
     fn substring_many_rows_match_a_per_character_reference() {
         let words = [
@@ -1455,10 +1524,15 @@ mod tests {
                     starts.push(Some(start));
                     lens.push(Some(len));
                     let chars: Vec<char> = w.chars().collect();
-                    let st = (start - 1).max(0) as usize;
-                    let e = if st >= chars.len() {
+                    let st = if start < 0 {
+                        chars.len() as i64 + start
+                    } else {
+                        start - 1
+                    };
+                    let e = if !(0..chars.len() as i64).contains(&st) {
                         String::new()
                     } else {
+                        let st = st as usize;
                         let end = (st + len.max(0) as usize).min(chars.len());
                         chars[st..end].iter().collect()
                     };
@@ -1481,13 +1555,11 @@ mod tests {
         );
     }
 
-    /// Like any start below 1, it reads from the first character (see
-    /// `substring_start_at_or_below_one_reads_from_the_first_character`).
     #[test]
-    fn substring_with_the_smallest_start_does_not_panic() {
+    fn substring_with_the_smallest_start_is_empty() {
         assert_eq!(
             substr(&[Some("abc")], &[Some(i64::MIN)], Some(&[Some(2)])),
-            vec![s("ab")]
+            vec![s("")]
         );
     }
 }

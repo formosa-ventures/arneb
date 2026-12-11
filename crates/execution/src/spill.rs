@@ -441,6 +441,11 @@ impl SpillWriter {
         })
     }
 
+    /// The schema of the batches this file takes.
+    pub fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
     /// Bytes written so far (in-memory estimate; on-wire is similar).
     pub fn bytes_written(&self) -> usize {
         self.bytes_written

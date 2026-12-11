@@ -87,6 +87,7 @@ SELECT LOWER('HELLO');  -- 'hello'
 ### SUBSTRING
 
 Extracts a substring starting at a 1-based position with an optional length. `SUBSTR` is an alias.
+Negative starting positions count characters from the end of the string, with `-1` selecting the last character. A zero or out-of-range starting position returns an empty string, as does a non-positive length.
 
 ```sql
 SUBSTRING(string FROM start [FOR length]) → VARCHAR
@@ -96,6 +97,8 @@ SUBSTRING(string, start [, length]) → VARCHAR
 ```sql
 SELECT SUBSTRING('Hello World' FROM 1 FOR 5);  -- 'Hello'
 SELECT SUBSTR('Hello World', 7);               -- 'World'
+SELECT SUBSTR('abcdef', -3, 2);               -- 'de'
+SELECT SUBSTR('abcdef', 0, 3);                -- ''
 ```
 
 ### TRIM

@@ -6,31 +6,16 @@ no-default-features = false
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# Unmaintained advisories are reported for the workspace's direct
+# dependencies only (cargo-deny's default, pinned here so a new default
+# cannot change it). Transitive unmaintained crates such as paste,
+# unsafe-libyaml, humantime and chrono-tz need no ignore entry.
+unmaintained = "workspace"
 ignore = [
-    # paste v1.0.15 is unmaintained but no replacement available;
-    # transitive dep via parquet -> arrow ecosystem
-    "RUSTSEC-2024-0436",
-    # unsafe-libyaml is unmaintained with no safe upgrade; it reaches us only
-    # through serde_yaml <- pilota-build/volo-build <- hive-metastore-thrift-build,
-    # the offline Thrift codegen tool, so it is never linked into arneb.
-    "RUSTSEC-2024-0449",
-    # zstd 0.13.3 / zstd-safe 7.3.0 stay in the tree only through the orc-rust
-    # git pin (apache-avro 0.23 is on zstd 0.14). orc-rust has no release on
-    # zstd 0.14 yet; remove these once it moves (#116, #199).
-    # with_context constructors only; orc uses Decoder::new / bulk.
-    "RUSTSEC-2026-0391",
-    # seekable feature only, which is not enabled.
-    "RUSTSEC-2026-0398",
-    # Reachable via the streaming Decoder on a corrupt legacy frame, which
-    # needs write access to the data lake. Accepted until #199.
-    "RUSTSEC-2026-0403",
-    # chrono, chrono-tz and humantime were marked unmaintained together
-    # (chronotope/chrono#1768) with no replacement yet. chrono and chrono-tz
-    # come in through arrow, which Arneb is built on, and humantime through
-    # object_store. Unmaintained, not vulnerable; revisit when arrow moves.
-    "RUSTSEC-2026-0542",
+    # chrono was marked unmaintained (chronotope/chrono#1768) with no
+    # replacement yet. Arneb uses it directly and arrow is built on it.
+    # Unmaintained, not vulnerable; revisit when arrow moves.
     "RUSTSEC-2026-0543",
-    "RUSTSEC-2026-0555",
 ]
 
 [licenses]
@@ -70,8 +55,8 @@ unknown-registry = "warn"
 unknown-git = "warn"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # TEMPORARY: orc-rust with the arrow 60 bump (Cargo.toml version bumps only),
-    # pinned by rev in the workspace Cargo.toml. Upstream PR:
+    # TEMPORARY: orc-rust with the arrow 60 and zstd 0.14 bumps (Cargo.toml
+    # version bumps only), pinned by rev in the workspace Cargo.toml. Upstream PR:
     # https://github.com/datafusion-contrib/orc-rust/pull/91 — switch back to
     # the crates.io release once it is published and remove this entry (#116).
     "https://github.com/jackypan1989/orc-rust",

@@ -468,9 +468,14 @@ pub fn selinger_cost(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
     selinger_cost_inner(plan, stats, outermost)
 }
 
-/// Enables a join-order scoring mode that charges each left-deep join's
-/// intermediate output at full cardinality. Default ON.
+/// Enables selective-dimension candidate selection and the scoring
+/// adjustment for qualifying joins. Default on.
 pub fn selective_dim_first_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = crate::analyzer::join_reorder::test_selective_dim_first_override() {
+        return enabled;
+    }
+
     // Read per call, not cached: the suite flips this variable between tests
     // and each call must observe the current value.
     std::env::var("ARNEB_SELECTIVE_DIM_FIRST")

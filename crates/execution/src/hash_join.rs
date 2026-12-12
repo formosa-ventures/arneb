@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use arneb_common::domain::GRACE_JOIN_FILTER_MAX_DISTINCT_VALUES;
 use arneb_common::error::ExecutionError;
 use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
@@ -1663,7 +1664,7 @@ pub(crate) async fn build_with_partitioned_spill_collecting_df(
                     .iter()
                     .map(|&col_idx| {
                         let dt = schema_ref.field(col_idx).data_type();
-                        DfDistinctCollector::for_type(dt, DEFAULT_DYNAMIC_FILTER_CAP_PRIMITIVE)
+                        DfDistinctCollector::for_type(dt, GRACE_JOIN_FILTER_MAX_DISTINCT_VALUES)
                     })
                     .collect()
             });
@@ -1886,12 +1887,6 @@ pub(crate) async fn build_with_partitioned_spill_collecting_df(
         df_collectors: df_collectors_final,
     })
 }
-
-/// Default cap used by the partitioned-build DF side-channel. Matches
-/// the legacy `dynamic_filter_cap` choice for primitive types — set
-/// at 50K distinct values per column before DF is dropped for that
-/// column.
-pub(crate) const DEFAULT_DYNAMIC_FILTER_CAP_PRIMITIVE: usize = 50_000;
 
 #[async_trait]
 impl ExecutionPlan for HashJoinExec {

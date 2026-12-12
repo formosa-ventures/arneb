@@ -1,37 +1,30 @@
 //! Cost-based join-reorder analyzer pass.
 //!
-//! Walks the [`LogicalPlan`] looking for inner-join chains and rewrites
-//! them so the smallest filtered cardinality leaf joins first (greedy
-//! Selinger-style heuristic). The pass is conservative: any plan shape it
-//! cannot confidently rewrite — outer joins, non-equi conditions, joins
-//! with subqueries inline, multi-leaf predicates — is returned unchanged.
+//! Flattens eligible inner-join chains into leaves and predicate edges.
+//! Selinger dynamic programming chooses a left-deep baseline for small
+//! chains, with a greedy fallback. A selective-dimension candidate can
+//! replace the baseline when it scores lower. For a point-filtered build,
+//! the comparison can include repartitioning the first join's inputs.
 //!
-//! Behaviour:
-//! - `LogicalPlan::Join { join_type: Inner, .. }` chains are flattened
-//!   into a `(leaves, edges)` graph (where each edge is one `On(expr)`
-//!   atom from the original tree's conditions, possibly AND-split).
-//! - Leaves are reordered greedily by ascending estimated cardinality;
-//!   tie-broken by lower NDV product on the join key.
-//! - The plan is re-emitted as a left-deep tree.
-//! - Column indices are re-resolved by name against each join's new
-//!   input schema (left ++ right).
-//! - If at any step we cannot place an edge (e.g., dangling predicate),
-//!   the pass aborts the rewrite and returns the original sub-plan.
+//! The rewrite remaps column references by leaf origin and column position.
+//! It keeps the original subplan when it cannot place the predicates safely.
 //!
 //! The pass also recurses into subquery sub-plans (`ScalarSubquery`,
 //! `InSubquery`, `ExistsSubquery`) so they are reordered independently.
 
+use arneb_common::domain::GRACE_JOIN_FILTER_MAX_DISTINCT_VALUES;
 use arneb_common::error::PlanError;
-use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_sql_parser::ast::{BinaryOp, JoinType};
 
 use crate::analyzer::{AnalysisPass, AnalyzerContext, Hint};
 use crate::cost::{
-    estimate_join_with_cardinalities, estimated_cardinality, selective_dim_first_enabled,
-    selinger_cost, CatalogStats, Cost, SELECTIVE_DIM_CHAIN_SMALL_ROWS,
+    estimate_join_with_cardinalities, estimate_partitions_for_stats, estimated_cardinality,
+    selective_dim_first_enabled, selinger_cost, CatalogStats, Cost, SELECTIVE_DIM_CHAIN_SMALL_ROWS,
     SELECTIVE_DIM_TINY_FILTER_ROWS,
 };
 use crate::plan::{JoinCondition, LogicalPlan, PlanExpr};
+use crate::pushdown::resolve_scan_path;
 
 const SELECTIVE_DIM_PREFACT_MAX_ROWS: u64 = 1_000_000;
 
@@ -41,8 +34,8 @@ const SELECTIVE_DIM_PREFACT_MAX_ROWS: u64 = 1_000_000;
 
 /// Selinger-style cost-based join reorderer.
 ///
-/// Runs after `TypeCoercion` in the analyzer pipeline. Conservative when
-/// unsure — never produces a worse plan than the input under the cost model.
+/// Runs after `TypeCoercion` in the analyzer pipeline. The final rewrite is
+/// checked for output cardinality and consistent column references.
 #[derive(Debug)]
 pub struct JoinReorder {
     config: ReorderConfig,
@@ -52,7 +45,7 @@ pub struct JoinReorder {
 #[derive(Debug, Clone)]
 pub struct ReorderConfig {
     /// Maximum number of tables for which full enumeration is attempted.
-    /// Beyond this, the greedy heuristic is used. v1 always uses greedy.
+    /// Beyond this, the greedy heuristic is used.
     pub dp_max_tables: usize,
     /// Fallback row count when a `TableScan` has no statistics.
     pub default_table_size: u64,
@@ -1130,25 +1123,50 @@ fn try_reorder_chain(
     } else {
         greedy_order(&leaves, &edges, stats)
     };
+    let mut rewritten = emit_left_deep(&leaves, &edges, &order);
+
     if selective_dim_first_enabled() {
-        if let Some(selective_order) = selective_dim_chain_order(&leaves, &edges, stats) {
+        if let Some((selective_order, selective_plan)) =
+            selective_dim_candidate(&leaves, &edges, &widths, &orig_off, stats)
+        {
             let selective_prefact_max =
                 left_deep_prefact_max_intermediate(&selective_order, &leaves, &edges, stats);
+
             if selective_prefact_max < SELECTIVE_DIM_PREFACT_MAX_ROWS as f64 {
-                order = selective_order;
+                let selective_cost = selinger_cost(&selective_plan, stats);
+                let select = rewritten.as_ref().is_none_or(|plan| {
+                    let base_cost = selinger_cost(plan, stats);
+                    selective_cost < base_cost
+                        || (scan_dynamic_filter_enabled()
+                            && selective_cost
+                                < base_cost
+                                    + estimate_extra_first_join_repartition_cost(
+                                        &leaves,
+                                        &edges,
+                                        &order,
+                                        &selective_order,
+                                        &widths,
+                                        &orig_off,
+                                        stats,
+                                    ))
+                });
+
+                if select {
+                    order = selective_order;
+                    rewritten = Some(selective_plan);
+                }
             }
         }
     }
+
+    let rewritten = rewritten?;
 
     // Diagnostic (2026-06-09, q08 join-order): dump the per-leaf
     // post-filter cardinality the cost model sees and the chosen order,
     // so we can tell whether a selective dimension (e.g. q08 `part`
     // p_type=1/150) is being scored as selective or not. Gated by the
     // same env the coordinator's FRAGTRACE uses.
-    if std::env::var("ARNEB_TRACE_FRAGMENTS")
-        .map(|v| v == "1")
-        .unwrap_or(false)
-    {
+    if std::env::var("ARNEB_TRACE_FRAGMENTS").is_ok_and(|value| value == "1") {
         eprintln!(
             "[REORDERTRACE] chain leaves={} order={order:?}",
             leaves.len()
@@ -1161,33 +1179,28 @@ fn try_reorder_chain(
                 estimated_cardinality(&strip_filters(leaf), stats),
             );
         }
-        // Compare the DP's chosen order against the variant that swaps the
+        // Compare the chosen order against the variant that swaps the
         // 2nd/3rd leaves (for q08: lineitem,orders,part -> lineitem,part,
         // orders). Prints each order's selinger_cost and per-join output
         // card, to expose whether the NDV fallback inflates the
         // part-first intermediate.
-        if let Some(chosen_plan) = emit_left_deep(&leaves, &edges, &order) {
-            eprintln!(
-                "[REORDERTRACE]   CHOSEN order={order:?} selinger_cost={:.0}",
-                selinger_cost(&chosen_plan, stats)
-            );
-            dump_join_outputs(&chosen_plan, stats, "CHOSEN");
-            if order.len() >= 3 {
-                let mut alt = order.clone();
-                alt.swap(1, 2);
-                if let Some(alt_plan) = emit_left_deep(&leaves, &edges, &alt) {
-                    eprintln!(
-                        "[REORDERTRACE]   ALT    order={alt:?} selinger_cost={:.0}",
-                        selinger_cost(&alt_plan, stats)
-                    );
-                    dump_join_outputs(&alt_plan, stats, "ALT");
-                }
+        eprintln!(
+            "[REORDERTRACE]   CHOSEN order={order:?} selinger_cost={:.0}",
+            selinger_cost(&rewritten, stats)
+        );
+        dump_join_outputs(&rewritten, stats, "CHOSEN");
+        if order.len() >= 3 {
+            let mut alt = order.clone();
+            alt.swap(1, 2);
+            if let Some(alt_plan) = emit_left_deep(&leaves, &edges, &alt) {
+                eprintln!(
+                    "[REORDERTRACE]   ALT    order={alt:?} selinger_cost={:.0}",
+                    selinger_cost(&alt_plan, stats)
+                );
+                dump_join_outputs(&alt_plan, stats, "ALT");
             }
         }
     }
-
-    // Re-emit a left-deep tree.
-    let rewritten = emit_left_deep(&leaves, &edges, &order)?;
 
     let new_cost = estimated_cardinality(&rewritten, stats);
     if new_cost > original_cost + 0.5 {
@@ -1217,6 +1230,177 @@ fn try_reorder_chain(
         .collect();
 
     Some((rewritten, table))
+}
+
+fn scan_dynamic_filter_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_JOIN_REORDER_FLAGS.get().map(|flags| flags.scan_filter) {
+        return enabled;
+    }
+
+    std::env::var_os("ARNEB_DISABLE_DF").is_none()
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct TestJoinReorderFlags {
+    scan_filter: bool,
+    selective_dim_first: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_JOIN_REORDER_FLAGS: std::cell::Cell<Option<TestJoinReorderFlags>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_selective_dim_first_override() -> Option<bool> {
+    TEST_JOIN_REORDER_FLAGS
+        .get()
+        .map(|flags| flags.selective_dim_first)
+}
+
+/// Estimate the extra first-join repartition work when the baseline moves
+/// a point-filtered build to a leaf join. A later shared build can supply
+/// a complete key filter to the fact scan, even if that scan is a build
+/// input lower in the tree. The estimate charges for shuffling rows only.
+/// Missing key statistics do not imply any savings from applying a filter.
+fn estimate_extra_first_join_repartition_cost(
+    leaves: &[LogicalPlan],
+    edges: &[PlanExpr],
+    base_order: &[usize],
+    selective_order: &[usize],
+    widths: &[usize],
+    offsets: &[usize],
+    stats: &CatalogStats,
+) -> f64 {
+    // Restrict the estimate to strongly asymmetric inputs as the relative
+    // cost of repartitioning and probing varies by physical plan.
+    const MIN_FACT_TO_BUILD_ROWS: f64 = 100.0;
+
+    let [fact, filter_build, ..] = base_order else {
+        return 0.0;
+    };
+    let (Some(fact_pos), Some(filter_pos)) = (
+        selective_order.iter().position(|i| i == fact),
+        selective_order.iter().position(|i| i == filter_build),
+    ) else {
+        return 0.0;
+    };
+
+    if fact_pos == 0 || fact_pos >= filter_pos {
+        return 0.0;
+    }
+
+    let (fact_plan, build_plan) = (&leaves[*fact], &leaves[*filter_build]);
+    let (Some(fact_scan), Some(build_scan)) =
+        (resolve_scan_path(fact_plan), resolve_scan_path(build_plan))
+    else {
+        return 0.0;
+    };
+    let (Some(fact_stats), Some(build_stats)) =
+        (stats.get(fact_scan.table), stats.get(build_scan.table))
+    else {
+        return 0.0;
+    };
+
+    let parallelism = stats.parallelism();
+    if fact_stats.row_count.is_none()
+        || build_stats.row_count.is_none()
+        || estimate_partitions_for_stats(fact_stats, parallelism)
+            .max(estimate_partitions_for_stats(build_stats, parallelism))
+            <= 1
+    {
+        return 0.0;
+    }
+
+    let fact_rows = estimated_cardinality(fact_plan, stats);
+    let build_rows = estimated_cardinality(build_plan, stats);
+    if fact_rows < MIN_FACT_TO_BUILD_ROWS * build_rows {
+        return 0.0;
+    }
+
+    let filters = build_scan.resolve_filters();
+    let [PlanExpr::BinaryOp {
+        left,
+        op: BinaryOp::Eq,
+        right,
+        ..
+    }] = filters.as_slice()
+    else {
+        return 0.0;
+    };
+    let filter_column = match (left.as_ref(), right.as_ref()) {
+        (PlanExpr::Column { index, .. }, PlanExpr::Literal { .. })
+        | (PlanExpr::Literal { .. }, PlanExpr::Column { index, .. }) => *index,
+        _ => return 0.0,
+    };
+
+    let fact_schema = fact_plan.schema();
+    let build_schema = build_plan.schema();
+    let can_filter_fact = edges.iter().any(|edge| {
+        let PlanExpr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } = edge
+        else {
+            return false;
+        };
+        let (PlanExpr::Column { index: left, .. }, PlanExpr::Column { index: right, .. }) =
+            (left.as_ref(), right.as_ref())
+        else {
+            return false;
+        };
+
+        let (Some((l, lc)), Some((r, rc))) = (
+            leaf_of_orig_index(*left, offsets, widths),
+            leaf_of_orig_index(*right, offsets, widths),
+        ) else {
+            return false;
+        };
+        let (fact_col, build_col) = if l == *fact && r == *filter_build {
+            (lc, rc)
+        } else if r == *fact && l == *filter_build {
+            (rc, lc)
+        } else {
+            return false;
+        };
+
+        let fact_type = &fact_schema[fact_col].data_type;
+        if fact_type != &build_schema[build_col].data_type
+            || !matches!(
+                fact_type,
+                DataType::Int32 | DataType::Int64 | DataType::Date32
+            )
+        {
+            return false;
+        }
+
+        let build_key = build_scan.projection[build_col];
+        if build_key == filter_column {
+            return true;
+        }
+        let stats = build_stats.columns.get(&build_scan.schema[build_key].name);
+        stats.and_then(|column| column.ndv).is_none_or(|ndv| {
+            build_rows.min(ndv as f64) <= GRACE_JOIN_FILTER_MAX_DISTINCT_VALUES as f64
+        })
+    });
+    if !can_filter_fact {
+        return 0.0;
+    }
+
+    // Allow for both inputs of the selective plan's first join even if it
+    // runs without a shuffle. Count each repartitioned row as one row of
+    // work and use the same parallelism as the Selinger score.
+    let selective_first_rows: f64 = selective_order
+        .iter()
+        .take(2)
+        .map(|&index| estimated_cardinality(&leaves[index], stats))
+        .sum();
+    (fact_rows + build_rows - selective_first_rows).max(0.0) / parallelism as f64
 }
 
 /// Diagnostic helper (q08 join-order): short label naming the table(s)
@@ -1325,20 +1509,21 @@ struct SelectiveDimChain {
 /// scorer: start at a leaf filtered to <=10 rows, walk only join-connected
 /// prefixes whose intermediate output stays dimension-sized, then accept the
 /// first large output as the propagated selective dimension subtree.
-fn selective_dim_chain_order(
+fn selective_dim_candidate(
     leaves: &[LogicalPlan],
     edges: &[PlanExpr],
+    widths: &[usize],
+    orig_off: &[usize],
     stats: &CatalogStats,
-) -> Option<Vec<usize>> {
+) -> Option<(Vec<usize>, LogicalPlan)> {
     let n = leaves.len();
     if !(3..=12).contains(&n) {
         return None;
     }
-    let widths = leaf_widths(leaves);
-    let orig_off = cumulative_offsets(&widths);
+
     let edge_refs: Vec<Vec<usize>> = edges
         .iter()
-        .map(|edge| leaves_referenced_by_index(edge, &orig_off, &widths))
+        .map(|edge| leaves_referenced_by_index(edge, orig_off, widths))
         .collect();
 
     let leaf_cards: Vec<f64> = leaves
@@ -1369,11 +1554,11 @@ fn selective_dim_chain_order(
     chains
         .into_iter()
         .filter_map(|chain| {
-            complete_selective_dim_order(leaves, edges, stats, chain.prefix)
-                .map(|order| (order, chain.output_card))
+            complete_selective_dim_candidate(leaves, edges, stats, &edge_refs, chain.prefix)
+                .map(|candidate| (candidate, chain.output_card))
         })
         .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(order, _)| order)
+        .map(|(candidate, _)| candidate)
 }
 
 fn find_selective_dim_chains(
@@ -1412,22 +1597,17 @@ fn find_selective_dim_chains(
     }
 }
 
-fn complete_selective_dim_order(
+fn complete_selective_dim_candidate(
     leaves: &[LogicalPlan],
     edges: &[PlanExpr],
     stats: &CatalogStats,
+    edge_refs: &[Vec<usize>],
     mut order: Vec<usize>,
-) -> Option<Vec<usize>> {
-    let widths = leaf_widths(leaves);
-    let orig_off = cumulative_offsets(&widths);
-    let edge_refs: Vec<Vec<usize>> = edges
-        .iter()
-        .map(|edge| leaves_referenced_by_index(edge, &orig_off, &widths))
-        .collect();
+) -> Option<(Vec<usize>, LogicalPlan)> {
     while order.len() < leaves.len() {
         let next = (0..leaves.len())
             .filter(|candidate| !order.contains(candidate))
-            .filter(|candidate| connected_to_prefix(&edge_refs, &order, *candidate))
+            .filter(|candidate| connected_to_prefix(edge_refs, &order, *candidate))
             .min_by(|&a, &b| {
                 let cost_a = candidate_cost(leaves, edges, stats, &order, a);
                 let cost_b = candidate_cost(leaves, edges, stats, &order, b);
@@ -1437,7 +1617,9 @@ fn complete_selective_dim_order(
             })?;
         order.push(next);
     }
-    emit_left_deep(leaves, edges, &order).map(|_| order)
+
+    let plan = emit_left_deep(leaves, edges, &order)?;
+    Some((order, plan))
 }
 
 /// Whether placing `candidate` after `prefix` gives that join step a
@@ -3684,6 +3866,226 @@ mod tests {
         LogicalPlan::Filter {
             input: Box::new(input),
             predicate,
+        }
+    }
+
+    fn analyze_join_reorder_case(
+        reorder: JoinReorder,
+        plan: LogicalPlan,
+        stats: CatalogStats,
+        scan_filter: bool,
+    ) -> LogicalPlan {
+        struct RestoreFlags(Option<TestJoinReorderFlags>);
+
+        impl Drop for RestoreFlags {
+            fn drop(&mut self) {
+                TEST_JOIN_REORDER_FLAGS.set(self.0);
+            }
+        }
+
+        let _restore = RestoreFlags(TEST_JOIN_REORDER_FLAGS.replace(Some(TestJoinReorderFlags {
+            scan_filter,
+            selective_dim_first: true,
+        })));
+
+        let mut ctx = AnalyzerContext::with_stats(std::sync::Arc::new(stats));
+        reorder.analyze(plan, &mut ctx).unwrap()
+    }
+
+    fn q05_chain(region_count: u64) -> (LogicalPlan, CatalogStats) {
+        let order_date = col_expr(2, "o_orderdate");
+        let date_bound = |op, days| PlanExpr::BinaryOp {
+            left: Box::new(order_date.clone()),
+            op,
+            right: Box::new(lit(days)),
+            span: None,
+        };
+        let leaves = [
+            scan("customer", &["c_custkey"]),
+            filter(
+                scan("orders", &["o_custkey", "o_orderkey", "o_orderdate"]),
+                and(
+                    date_bound(BinaryOp::GtEq, 8766),
+                    date_bound(BinaryOp::Lt, 9131),
+                ),
+            ),
+            scan("lineitem", &["l_orderkey", "l_suppkey"]),
+            scan("supplier", &["s_suppkey", "s_nationkey"]),
+            scan("nation", &["n_nationkey", "n_regionkey"]),
+            filter(
+                scan("region", &["r_regionkey", "r_name"]),
+                eq(col_expr(1, "r_name"), lit(1)),
+            ),
+        ];
+        let edges = [
+            eq(col_expr(0, "c_custkey"), col_expr(1, "o_custkey")),
+            eq(col_expr(4, "l_orderkey"), col_expr(2, "o_orderkey")),
+            eq(col_expr(5, "l_suppkey"), col_expr(6, "s_suppkey")),
+            eq(col_expr(7, "s_nationkey"), col_expr(8, "n_nationkey")),
+            eq(col_expr(9, "n_regionkey"), col_expr(10, "r_regionkey")),
+        ];
+        let mut stats = CatalogStats::new();
+        for (table, rows) in [
+            ("customer", 1_500_000),
+            ("orders", 15_000_000),
+            ("lineitem", 59_986_052),
+            ("supplier", 100_000),
+            ("nation", 25),
+        ] {
+            stats.insert(TableReference::table(table), stats_for(table, rows, &[]));
+        }
+        stats.insert(
+            TableReference::table("region"),
+            stats_for("region", region_count, &[("r_name", region_count)]),
+        );
+        let plan = emit_left_deep(&leaves, &edges, &[0, 1, 2, 3, 4, 5]).unwrap();
+        (plan, stats)
+    }
+
+    #[test]
+    fn q05_keeps_fact_on_probe_when_the_selective_chain_builds_it_at_higher_cost() {
+        let (plan, stats) = q05_chain(5);
+        let after = analyze_join_reorder_case(JoinReorder::new(), plan, stats, true);
+        let mut tables = Vec::new();
+        tables_under(&after, &mut tables);
+        assert_eq!(&tables[..2], &["lineitem", "orders"], "{after}");
+    }
+
+    #[test]
+    fn keeps_selective_chain_when_it_costs_less_than_the_greedy_plan() {
+        // One region now selects just one nation rather than five, so
+        // the selective-dimension scorer can credit the pruning.
+        let (plan, stats) = q05_chain(25);
+        let after = analyze_join_reorder_case(
+            JoinReorder::with_config(ReorderConfig {
+                dp_max_tables: 0,
+                ..ReorderConfig::default()
+            }),
+            plan,
+            stats,
+            false,
+        );
+        let mut tables = Vec::new();
+        tables_under(&after, &mut tables);
+        assert_eq!(
+            &tables[..4],
+            &["region", "nation", "supplier", "lineitem"],
+            "{after}"
+        );
+    }
+
+    fn q08_chain() -> (Vec<LogicalPlan>, Vec<PlanExpr>, CatalogStats) {
+        let leaves = [
+            filter(
+                scan("part", &["p_partkey", "p_type"]),
+                eq(col_expr(1, "p_type"), lit(1)),
+            ),
+            scan("lineitem", &["l_partkey", "l_suppkey", "l_orderkey"]),
+            scan("supplier", &["s_suppkey", "s_nationkey"]),
+            filter(
+                scan("orders", &["o_orderkey", "o_custkey", "o_orderdate"]),
+                PlanExpr::Between {
+                    expr: Box::new(col_expr(2, "o_orderdate")),
+                    negated: false,
+                    low: Box::new(lit(9131)),
+                    high: Box::new(lit(9861)),
+                    span: None,
+                },
+            ),
+            scan("customer", &["c_custkey", "c_nationkey"]),
+            scan("nation", &["n1_nationkey", "n_regionkey"]),
+            filter(
+                scan("region", &["r_regionkey", "r_name"]),
+                eq(col_expr(1, "r_name"), lit(1)),
+            ),
+            scan("nation", &["n2_nationkey"]),
+        ];
+        let edges = [
+            eq(col_expr(0, "p_partkey"), col_expr(2, "l_partkey")),
+            eq(col_expr(3, "l_suppkey"), col_expr(5, "s_suppkey")),
+            eq(col_expr(4, "l_orderkey"), col_expr(7, "o_orderkey")),
+            eq(col_expr(8, "o_custkey"), col_expr(10, "c_custkey")),
+            eq(col_expr(11, "c_nationkey"), col_expr(12, "n1_nationkey")),
+            eq(col_expr(13, "n_regionkey"), col_expr(14, "r_regionkey")),
+            eq(col_expr(6, "s_nationkey"), col_expr(16, "n2_nationkey")),
+        ];
+        let mut stats = CatalogStats::new();
+        for (table, rows) in [
+            ("part", 2_000_000),
+            ("lineitem", 59_986_052),
+            ("supplier", 100_000),
+            ("orders", 15_000_000),
+            ("customer", 1_500_000),
+            ("nation", 25),
+            ("region", 5),
+        ] {
+            let mut table_stats = stats_for(table, rows, &[]);
+            if table == "lineitem" {
+                table_stats.size_bytes = Some(2_100_000_000);
+            }
+            stats.insert(TableReference::table(table), table_stats);
+        }
+        (leaves.into(), edges.into(), stats)
+    }
+
+    #[test]
+    fn q08_accounts_for_the_first_join_shuffle_when_scan_filters_are_enabled() {
+        let (leaves, edges, stats) = q08_chain();
+        let original = emit_left_deep(&leaves, &edges, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+
+        let after =
+            analyze_join_reorder_case(JoinReorder::new(), original.clone(), stats.clone(), true);
+        let mut tables = Vec::new();
+        tables_under(&after, &mut tables);
+        assert_eq!(
+            &tables,
+            &["region", "nation", "customer", "orders", "lineitem", "part", "supplier", "nation"],
+            "{after}"
+        );
+
+        let after = analyze_join_reorder_case(JoinReorder::new(), original, stats, false);
+        let mut tables = Vec::new();
+        tables_under(&after, &mut tables);
+        assert_eq!(&tables[..2], &["lineitem", "part"], "{after}");
+    }
+
+    #[test]
+    fn q08_keeps_the_baseline_when_estimated_filter_keys_exceed_the_grace_limit() {
+        let (leaves, edges, mut stats) = q08_chain();
+        stats.insert(
+            TableReference::table("part"),
+            stats_for("part", 2_000_000, &[("p_partkey", 2_000_000)]),
+        );
+
+        let original = emit_left_deep(&leaves, &edges, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let after = analyze_join_reorder_case(JoinReorder::new(), original, stats, true);
+        let mut tables = Vec::new();
+        tables_under(&after, &mut tables);
+        assert_eq!(&tables[..2], &["lineitem", "part"], "{after}");
+    }
+
+    #[test]
+    fn repartition_estimate_requires_a_hundred_to_one_row_ratio() {
+        let (leaves, edges, mut stats) = q08_chain();
+        let fact = TableReference::table("lineitem");
+        let mut fact_stats = stats.get(&fact).unwrap().clone();
+        let widths = leaf_widths(&leaves);
+        let offsets = cumulative_offsets(&widths);
+
+        for (rows, expected) in [(19_999_999, false), (20_000_000, true)] {
+            fact_stats.row_count = Some(rows);
+            stats.insert(fact.clone(), fact_stats.clone());
+
+            let work = estimate_extra_first_join_repartition_cost(
+                &leaves,
+                &edges,
+                &[1, 0, 3, 4, 5, 6, 2, 7],
+                &[6, 5, 4, 3, 1, 0, 2, 7],
+                &widths,
+                &offsets,
+                &stats,
+            );
+            assert_eq!(work > 0.0, expected, "fact rows {rows}");
         }
     }
 

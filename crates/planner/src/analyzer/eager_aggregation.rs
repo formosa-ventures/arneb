@@ -286,7 +286,7 @@ fn try_rewrite_aggregate(
     schema: Vec<ColumnInfo>,
     stats: &CatalogStats,
 ) -> Option<LogicalPlan> {
-    if let Some(plan) = dimension_case_sum(&input, &group_by, &aggr_exprs, &schema) {
+    if let Some(plan) = dimension_case_sum(&input, &group_by, &aggr_exprs, &schema, stats) {
         return Some(plan);
     }
     if let Some(input) = unwrap_identity_projection(input.clone()) {
@@ -358,11 +358,17 @@ fn try_rewrite_aggregate(
 
 /// Fold a shared measure once per fact key. Keep the dimension join and the
 /// conditional sums above it so duplicate matches and all-NULL groups survive.
+///
+/// The plan is kept when statistics show the fold would not reduce the fact:
+/// the known NDVs of the join key and the fact-side group keys multiply to at
+/// least [`DIMENSION_CASE_MAX_GROUP_RATIO`] of the fact's estimated rows. An
+/// unknown NDV or row count does not keep the plan.
 fn dimension_case_sum(
     input: &LogicalPlan,
     groups: &[PlanExpr],
     sums: &[PlanExpr],
     schema: &[ColumnInfo],
+    stats: &CatalogStats,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Join {
         left,
@@ -412,6 +418,9 @@ fn dimension_case_sum(
             Some(column(keys.len() + 1 + j, dim.get(j)?))
         }
     };
+    if !fold_reduces_fact(left, &keys, &fact, stats) {
+        return None;
+    }
     let (_, _, measure) = dimension_case_args(sums.first()?)?;
     let measure_col = fact.get(measure)?;
     // Regroup only exact numeric sums; floating-point addition depends on order.
@@ -468,6 +477,31 @@ fn dimension_case_sum(
             dynamic_filter_ids: vec![],
         }),
     })
+}
+
+/// Groups per fact row at or above which folding the fact is not worth it.
+const DIMENSION_CASE_MAX_GROUP_RATIO: f64 = 0.8;
+
+/// Whether grouping `fact` by `keys` may leave fewer groups than rows. False
+/// only when the row count and NDVs that are known show it would not.
+fn fold_reduces_fact(
+    fact: &LogicalPlan,
+    keys: &[usize],
+    fact_schema: &[ColumnInfo],
+    stats: &CatalogStats,
+) -> bool {
+    if !all_scans_have_row_count(fact, stats) {
+        return true;
+    }
+    let rows = estimated_cardinality(fact, stats);
+    if !rows.is_finite() || rows <= 0.0 {
+        return true;
+    }
+    let groups = keys
+        .iter()
+        .filter_map(|&k| lookup_column_ndv_strict(&fact_schema.get(k)?.name, fact, stats))
+        .fold(1.0_f64, |product, ndv| product * ndv as f64);
+    groups.min(rows) < rows * DIMENSION_CASE_MAX_GROUP_RATIO
 }
 
 /// Match only deterministic dimension-column comparisons with a literal.
@@ -2749,5 +2783,136 @@ mod tests {
                 .any(|input| contains_table_scan(input, table_name)),
             _ => false,
         }
+    }
+
+    /// `SELECT <group>, SUM(CASE WHEN d_name = 1 THEN f_x END)` over
+    /// `f(f_k, f_s, f_x) JOIN d(d_k, d_name) ON f_k = d_k`, grouped by
+    /// `group` (a column of the joined row).
+    fn dimension_case_shape(group: PlanExpr) -> LogicalPlan {
+        let join = LogicalPlan::Join {
+            left: Box::new(scan("f", &["f_k", "f_s", "f_x"])),
+            right: Box::new(scan("d", &["d_k", "d_name"])),
+            join_type: ast::JoinType::Inner,
+            condition: JoinCondition::On(eq_expr(col(0, "f_k"), col(3, "d_k"))),
+            dynamic_filter_ids: vec![],
+        };
+        let joined = join.schema();
+        let sum = sum_expr(PlanExpr::CaseExpr {
+            operand: None,
+            when_clauses: vec![(
+                eq_expr(
+                    col(4, "d_name"),
+                    PlanExpr::Literal {
+                        value: ScalarValue::Int64(1),
+                        span: None,
+                    },
+                ),
+                col(2, "f_x"),
+            )],
+            else_result: None,
+            span: None,
+        });
+        let group_info = match &group {
+            PlanExpr::Column { index, .. } => joined[*index].clone(),
+            other => panic!("group key must be a column, got {other:?}"),
+        };
+        let output = ColumnInfo {
+            name: sum.to_string(),
+            data_type: crate::analyzer::plan_expr_type(&sum_expr(col(2, "f_x")), &joined)
+                .expect("SUM type"),
+            nullable: true,
+        };
+        LogicalPlan::Aggregate {
+            input: Box::new(join),
+            group_by: vec![group],
+            aggr_exprs: vec![sum],
+            schema: vec![group_info, output],
+        }
+    }
+
+    fn fact_stats(rows: u64, ndvs: &[(&str, u64)]) -> Arc<CatalogStats> {
+        let mut stats = CatalogStats::new();
+        stats.insert(TableReference::table("f"), stats_for("f", rows, ndvs));
+        stats.insert(
+            TableReference::table("d"),
+            stats_for("d", 100, &[("d_k", 100)]),
+        );
+        Arc::new(stats)
+    }
+
+    /// Whether the fact is summed before it meets the dimension.
+    fn fact_summed_before_join(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Aggregate { input, .. } => match input.as_ref() {
+                LogicalPlan::Join { left, .. } => {
+                    matches!(left.as_ref(), LogicalPlan::PartialAggregate { .. })
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn dimension_case_after(plan: LogicalPlan, stats: Option<Arc<CatalogStats>>) -> LogicalPlan {
+        let _override = set_eager_aggregation_for_test(true);
+        let mut ctx = match stats {
+            Some(stats) => AnalyzerContext::with_stats(stats),
+            None => AnalyzerContext::new(),
+        };
+        EagerAggregation::new().analyze(plan, &mut ctx).unwrap()
+    }
+
+    #[test]
+    fn dimension_case_sum_without_stats_sums_the_fact_first() {
+        let after = dimension_case_after(dimension_case_shape(col(4, "d_name")), None);
+        assert!(fact_summed_before_join(&after), "{after}");
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_reducing_join_key_sums_the_fact_first() {
+        let stats = fact_stats(1_000_000, &[("f_k", 1_000)]);
+        let after = dimension_case_after(dimension_case_shape(col(4, "d_name")), Some(stats));
+        assert!(fact_summed_before_join(&after), "{after}");
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_reducing_key_and_group_key_sums_the_fact_first() {
+        let stats = fact_stats(1_000_000, &[("f_k", 100), ("f_s", 100)]);
+        let after = dimension_case_after(dimension_case_shape(col(1, "f_s")), Some(stats));
+        assert!(fact_summed_before_join(&after), "{after}");
+    }
+
+    #[test]
+    fn dimension_case_sum_with_an_unknown_group_key_ndv_sums_the_fact_first() {
+        // Only the join key's NDV is known, and it alone reduces the fact.
+        let stats = fact_stats(1_000_000, &[("f_k", 1_000)]);
+        let after = dimension_case_after(dimension_case_shape(col(1, "f_s")), Some(stats));
+        assert!(fact_summed_before_join(&after), "{after}");
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_unique_join_key_keeps_its_plan() {
+        let plan = dimension_case_shape(col(4, "d_name"));
+        let stats = fact_stats(1_000_000, &[("f_k", 1_000_000)]);
+        let after = dimension_case_after(plan.clone(), Some(stats));
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_whose_key_and_group_key_are_unique_together_keeps_its_plan() {
+        // Neither key is unique alone; together they leave one row per group.
+        let plan = dimension_case_shape(col(1, "f_s"));
+        let stats = fact_stats(1_000_000, &[("f_k", 1_000), ("f_s", 1_000)]);
+        let after = dimension_case_after(plan.clone(), Some(stats));
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_unique_join_key_keeps_its_plan_whatever_the_group_key() {
+        // The group key's NDV is unknown, but the join key alone is unique.
+        let plan = dimension_case_shape(col(1, "f_s"));
+        let stats = fact_stats(1_000_000, &[("f_k", 1_000_000)]);
+        let after = dimension_case_after(plan.clone(), Some(stats));
+        assert_eq!(format!("{after}"), format!("{plan}"));
     }
 }

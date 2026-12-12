@@ -2380,6 +2380,83 @@ fn grouped_heap_bytes(accs: &[Box<dyn GroupedAccumulator>]) -> usize {
     accs.iter().map(|acc| acc.heap_bytes(0)).sum()
 }
 
+/// Assigns the group ids of one batch while checking the pool: every 1024
+/// rows as the key table grows, so a large batch cannot allocate its whole
+/// table before the limit is noticed, then for the batch's projected
+/// accumulator state. On `ResourceExhausted` the table may hold keys of this
+/// batch past the groups admitted before it; [`retain_admitted`] drops them.
+fn admit_batch(
+    gbh: &mut GroupByHash,
+    accs: &[Box<dyn GroupedAccumulator>],
+    reservation: &mut crate::memory_pool::MemoryReservation,
+    group_cols: &[ArrayRef],
+    aggr_input_cols: &[ArrayRef],
+    rows_seen: usize,
+) -> Result<Vec<u32>, ExecutionError> {
+    let n_rows = group_cols.first().map_or(0, |c| c.len());
+    let mut ids = Vec::new();
+    for start in (0..n_rows).step_by(1024) {
+        let len = (n_rows - start).min(1024);
+        let keys = group_cols
+            .iter()
+            .map(|c| c.slice(start, len))
+            .collect::<Vec<_>>();
+        ids.extend(gbh.get_group_ids(&keys)?);
+        reservation.try_resize(
+            gbh.heap_bytes()
+                + accs
+                    .iter()
+                    .map(|a| a.heap_bytes(gbh.num_groups()))
+                    .sum::<usize>(),
+        )?;
+    }
+    if n_rows == 0 {
+        gbh.get_group_ids(group_cols)?;
+    }
+    gbh.adaptive_reserve_after_batch(rows_seen);
+    let mut bytes = gbh.heap_bytes();
+    for (acc, col) in accs.iter().zip(aggr_input_cols) {
+        bytes += acc.batch_heap_bytes(gbh.num_groups(), &ids, col)?;
+    }
+    reservation.try_resize(bytes)?;
+    Ok(ids)
+}
+
+/// Reserves the state after an admitted batch has been folded. With spill,
+/// [`admit_batch`] already reserved the projected state, so a refusal here
+/// is the projection falling short of bytes that are allocated anyway: they
+/// are forced, and the next batch's admission spills.
+fn settle_admitted(
+    reservation: &mut crate::memory_pool::MemoryReservation,
+    bytes: usize,
+    spill: bool,
+) -> Result<(), ExecutionError> {
+    match reservation.try_resize(bytes) {
+        Err(ExecutionError::ResourceExhausted(_)) if spill => {
+            reservation.grow(bytes - reservation.size());
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// A table of the first `admitted` groups of `gbh`, with the same ids
+/// (`None` when there are none). Used after [`admit_batch`] is refused.
+fn retain_admitted(
+    gbh: GroupByHash,
+    admitted: usize,
+) -> Result<Option<GroupByHash>, ExecutionError> {
+    if admitted == 0 {
+        return Ok(None);
+    }
+    let keys = gbh.build_group_range(0..admitted)?;
+    drop(gbh);
+    // Sized for exactly these groups: a resident table does not grow.
+    let mut table = GroupByHash::with_estimated_groups(Some(admitted));
+    table.get_group_ids(&keys)?;
+    Ok(Some(table))
+}
+
 fn new_group_state(aggr_info: &[AggrInfo]) -> Result<GroupState, ExecutionError> {
     aggr_info
         .iter()
@@ -2763,48 +2840,17 @@ impl HashAggregateExec {
             let admitted_groups = gbh.num_groups();
             rows_seen = rows_seen.saturating_add(batch.num_rows());
             let group_ids = if spill_enabled {
-                // Check growing key storage incrementally so a large pressure batch
-                // cannot allocate its entire table before we notice the pool limit.
-                let mut ids = Vec::new();
-                let admission = (|| {
-                    for start in (0..batch.num_rows()).step_by(1024) {
-                        let len = (batch.num_rows() - start).min(1024);
-                        let keys = group_cols
-                            .iter()
-                            .map(|c| c.slice(start, len))
-                            .collect::<Vec<_>>();
-                        ids.extend(gbh.get_group_ids(&keys)?);
-                        reservation.try_resize(
-                            gbh.heap_bytes()
-                                + accs
-                                    .iter()
-                                    .map(|a| a.heap_bytes(gbh.num_groups()))
-                                    .sum::<usize>(),
-                        )?;
-                    }
-                    if batch.num_rows() == 0 {
-                        gbh.get_group_ids(&group_cols)?;
-                    }
-                    gbh.adaptive_reserve_after_batch(rows_seen);
-                    let mut bytes = gbh.heap_bytes();
-                    for (acc, col) in accs.iter().zip(&aggr_input_cols) {
-                        bytes += acc.batch_heap_bytes(gbh.num_groups(), &ids, col)?;
-                    }
-                    reservation.try_resize(bytes)
-                })();
-                match admission {
-                    Ok(()) => ids,
+                match admit_batch(
+                    &mut gbh,
+                    &accs,
+                    &mut reservation,
+                    &group_cols,
+                    &aggr_input_cols,
+                    rows_seen,
+                ) {
+                    Ok(ids) => ids,
                     Err(ExecutionError::ResourceExhausted(_)) => {
-                        drop(ids);
-                        let resident = if admitted_groups == 0 {
-                            None
-                        } else {
-                            let keys = gbh.build_group_range(0..admitted_groups)?;
-                            let mut table = GroupByHash::new();
-                            table.get_group_ids(&keys)?;
-                            Some(table)
-                        };
-                        drop(gbh);
+                        let resident = retain_admitted(gbh, admitted_groups)?;
                         return self
                             .execute_partitioned_spill_batch_aware(
                                 stream,
@@ -2828,8 +2874,10 @@ impl HashAggregateExec {
                 acc.ensure_capacity(n_groups);
                 acc.add_input(&group_ids, &aggr_input_cols[i])?;
             }
-            reservation.try_resize(
+            settle_admitted(
+                &mut reservation,
                 gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>(),
+                spill_enabled,
             )?;
         }
 
@@ -2877,130 +2925,27 @@ impl HashAggregateExec {
         first: (Vec<ArrayRef>, Vec<ArrayRef>),
     ) -> Result<Box<dyn OutputSource>, ExecutionError> {
         // Spill evaluated columns so each input expression runs once.
-        let schema = Arc::new(Schema::new(
-            first
-                .0
-                .iter()
-                .chain(&first.1)
-                .enumerate()
-                .map(|(i, c)| Field::new(i.to_string(), c.data_type().clone(), true))
-                .collect::<Vec<_>>(),
-        ));
-        // Later rows of the admitted (resident) groups fold into their state
-        // in memory; see `agg_resident_spill` for what happens when that
-        // state cannot grow.
-        let mut resident = match resident {
-            Some(table) => Some(ResidentGroups::new(
-                table,
-                resident_accs,
+        let schema = spilled_columns_schema(&first.0, &first.1);
+        let resident = match resident {
+            Some(table) => Some(crate::agg_state_grace::StateTable {
+                gbh: table,
+                accs: resident_accs,
                 reservation,
-                schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.as_ref().clone())
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                self.group_by.len(),
-            )?),
+            }),
             None => {
                 drop(resident_accs);
                 drop(reservation);
                 None
             }
         };
-        let mut level = resident.as_ref().map(ResidentGroups::top_level);
-        let mut writer =
-            PartitionedSpillWriter::new(schema.clone(), N_PARTITIONS, "agg_grace_input");
-        let mut input_rows = 0usize;
-        let mut input_bytes = 0usize;
-        let mut pending = Some(first);
-        loop {
-            let (group_cols, inputs) = if let Some(cols) = pending.take() {
-                cols
-            } else if let Some(batch) = stream.next().await {
-                let batch =
-                    batch.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
-                self.grouped_input_columns(&batch, aggr_info)?
-            } else {
-                break;
-            };
-            let assignments = group_partition_assignments(&group_cols, N_PARTITIONS)?;
-            let mut buckets: Vec<Vec<u32>> = (0..N_PARTITIONS).map(|_| Vec::new()).collect();
-            let matches = resident
-                .as_ref()
-                .map(|r| r.lookup(&group_cols))
-                .transpose()?;
-            let mut resident_rows = Vec::new();
-            let mut resident_ids = Vec::new();
-            for (row, &partition) in assignments.iter().enumerate() {
-                match matches.as_ref().and_then(|ids| ids[row]) {
-                    Some(id) => {
-                        resident_rows.push(row as u32);
-                        resident_ids.push(id);
-                    }
-                    None => buckets[partition as usize].push(row as u32),
-                }
-            }
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                group_cols.into_iter().chain(inputs).collect(),
-            )?;
-            input_rows += batch.num_rows();
-            input_bytes += record_batch_bytes(&batch);
-            if let (Some(resident), Some(level)) = (resident.as_mut(), level.as_mut()) {
-                if resident_rows.len() == batch.num_rows() {
-                    resident.fold(level, &resident_ids, batch.columns(), None)?;
-                } else if !resident_rows.is_empty() {
-                    let rows =
-                        compute::take_record_batch(&batch, &UInt32Array::from(resident_rows))?;
-                    resident.fold(level, &resident_ids, rows.columns(), None)?;
-                }
-            }
-            for (partition, indices) in buckets.into_iter().enumerate() {
-                if indices.is_empty() {
-                    continue;
-                }
-                let partition_batch =
-                    compute::take_record_batch(&batch, &UInt32Array::from(indices))?;
-                writer.write_partition(partition, &partition_batch)?;
-            }
+        let mut grace = GraceSpill::new(schema, resident, self.group_by.len())?;
+        grace.route(first.0, first.1)?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
+            let (group_cols, inputs) = self.grouped_input_columns(&batch, aggr_info)?;
+            grace.route(group_cols, inputs)?;
         }
-
-        let spill_file = writer.finish()?;
-        let resident_stats = resident
-            .as_ref()
-            .map(ResidentGroups::stats)
-            .unwrap_or_default();
-        tracing::info!(
-            target: "arneb::mem",
-            operator = "HashAggregateExec",
-            n_partitions = N_PARTITIONS,
-            input_rows,
-            input_bytes,
-            spilled_bytes = spill_file.total_bytes(),
-            resident_groups = resident.as_ref().map_or(0, ResidentGroups::num_groups),
-            resident_evicted_ranges = resident_stats.evicted_ranges,
-            resident_spilled_bytes = resident_stats.bytes,
-            "partitioned-agg-spill: starting partition reload"
-        );
-
-        Ok(Box::new(SpillOutput {
-            shape: self.output_shape(),
-            resident: resident.zip(level).map(|(r, l)| (r, Finish::new(l))),
-            resident_range: 0..0,
-            spill_file,
-            next_partition: 0,
-            current: None,
-            accumulators: aggr_info
-                .iter()
-                .map(|info| (info.name.clone(), info.is_count_star, info.distinct))
-                .collect(),
-            n_keys: self.group_by.len(),
-            estimated_groups: self
-                .estimated_groups
-                .map(|groups| groups.div_ceil(N_PARTITIONS)),
-            memory_pool: self.memory_pool.clone(),
-        }))
+        grace.finish(self, aggr_info)
     }
 
     /// Streaming batch-aware no-grouping aggregate. All rows fold into group 0.
@@ -3089,6 +3034,7 @@ impl HashAggregateExec {
         );
 
         let no_grouping = self.group_by.is_empty();
+        let spill = !no_grouping && agg_spill_enabled();
 
         let mut handles = Vec::with_capacity(n);
         for p in 0..n {
@@ -3105,6 +3051,7 @@ impl HashAggregateExec {
                     aggr_info,
                     estimated_groups,
                     pool,
+                    spill,
                 )
                 .await
             }));
@@ -3127,12 +3074,11 @@ impl HashAggregateExec {
                 acc.ensure_capacity(1);
             }
             for h in handles {
-                let (_partial_gbh, partial_accs, _partial_reservation) =
-                    h.await.map_err(|e| {
-                        ExecutionError::InvalidOperation(format!("aggregate partial task: {e}"))
-                    })??;
+                let partial = h.await.map_err(|e| {
+                    ExecutionError::InvalidOperation(format!("aggregate partial task: {e}"))
+                })??;
                 let remap = vec![0u32; 1];
-                for (i, pa) in partial_accs.iter().enumerate() {
+                for (i, pa) in partial.accs.iter().enumerate() {
                     final_accs[i].merge_from(pa.as_ref(), &remap)?;
                 }
             }
@@ -3151,68 +3097,16 @@ impl HashAggregateExec {
         // Grouped case: build global GroupByHash by inserting each
         // partial's keys, computing a per-partial remap, then call
         // merge_from once per partial per aggregate.
-        let mut global_gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
-        let mut final_accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
-            .iter()
-            .map(|info| {
-                aggregate::create_grouped_accumulator(&info.name, info.is_count_star, info.distinct)
-            })
-            .collect::<Result<_, _>>()?;
-
-        // exec-memory-accounting D3: reserve the merged global group state
-        // against the pool (the parallel path's 45 M-group accumulator is the
-        // q18 SF30 OOM site). Fail-fast on pool exhaustion; Unbounded default
-        // never fails. Reservation drops (releases) when the method returns.
-        let consumer = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.merge")
-            .with_can_spill(false);
-        let mut reservation = consumer.register(self.memory_pool.clone());
-
         let mut partials = Vec::with_capacity(handles.len());
         for h in handles {
             partials.push(h.await.map_err(|e| {
                 ExecutionError::InvalidOperation(format!("aggregate partial task: {e}"))
             })??);
         }
-        if agg_presize_adaptive_enabled() {
-            let final_groups_upper_bound = partials
-                .iter()
-                .map(|(partial_gbh, _, _)| partial_gbh.num_groups())
-                .sum();
-            global_gbh.reserve_groups(final_groups_upper_bound);
-        }
-
-        for (partial_gbh, partial_accs, partial_reservation) in partials {
-            // An input partition with zero rows never initialised its key
-            // storage, so it yields zero key columns; feeding that to the
-            // global hash errors (FlatRow expects one array per key).
-            if partial_gbh.num_groups() == 0 {
-                continue;
-            }
-            // Re-hash the partial's keys (typed Array columns) into the
-            // global GroupByHash. This goes through the same Bigint
-            // fast path the partial used, with zero `ScalarValue`
-            // round-trip — replacing the old `insert_or_get(clone)`
-            // loop that allocated a `GroupKey` per partial group.
-            let partial_arrays = partial_gbh.build_group_arrays()?;
-            let remap = global_gbh.get_group_ids(&partial_arrays)?;
-            let n_global = global_gbh.num_groups();
-            for (i, pa) in partial_accs.into_iter().enumerate() {
-                final_accs[i].ensure_capacity(n_global);
-                final_accs[i].merge_from(pa.as_ref(), &remap)?;
-            }
-            drop(partial_reservation);
-            let state_bytes =
-                global_gbh.heap_bytes() + final_accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>();
-            reservation.try_resize(state_bytes)?;
-        }
-
-        Ok(Box::new(GroupedOutput::new(
-            self.output_shape(),
-            global_gbh,
-            final_accs,
-            Some(reservation),
-            Some(self.memory_pool.clone()),
-        )))
+        // exec-memory-accounting D3: reserve the merged global group state
+        // against the pool (the parallel path's 45 M-group accumulator is the
+        // q18 SF30 OOM site).
+        self.merge_partials(partials, &aggr_info, spill, MergeReservation::Reserved)
     }
 
     /// Hash-partitioned grouped input should colocate every equal group key in
@@ -3252,6 +3146,7 @@ impl HashAggregateExec {
                 .collect::<Result<_, _>>()?,
         );
 
+        let spill = agg_spill_enabled();
         let mut handles = Vec::with_capacity(n);
         for p in 0..n {
             let input = Arc::clone(&self.input);
@@ -3267,18 +3162,11 @@ impl HashAggregateExec {
                     aggr_info,
                     estimated_groups,
                     pool,
+                    spill,
                 )
                 .await
             }));
         }
-
-        let mut global_gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
-        let mut final_accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
-            .iter()
-            .map(|info| {
-                aggregate::create_grouped_accumulator(&info.name, info.is_count_star, info.distinct)
-            })
-            .collect::<Result<_, _>>()?;
 
         let mut partials = Vec::with_capacity(handles.len());
         for h in handles {
@@ -3286,36 +3174,258 @@ impl HashAggregateExec {
                 ExecutionError::InvalidOperation(format!("aggregate partition task: {e}"))
             })??);
         }
-        if agg_presize_adaptive_enabled() {
-            let final_groups_upper_bound = partials
-                .iter()
-                .map(|(partial_gbh, _, _)| partial_gbh.num_groups())
-                .sum();
+        // Without spill the merged state has no reservation of its own on
+        // this path (the partials' reservations are released as they
+        // merge), as before. With spill it is reserved like the parallel
+        // path's.
+        let reservation = if spill {
+            MergeReservation::Reserved
+        } else {
+            MergeReservation::None
+        };
+        self.merge_partials(partials, &aggr_info, spill, reservation)
+    }
+
+    /// Merges the partial aggregates of a multi-partition grouped aggregate
+    /// into one group table, in partition order. The merged state reserves
+    /// as it grows (`HashAggregateExec.merge`) as `reservation` says.
+    ///
+    /// With `spill` (#513), the merge never asks the pool for the whole
+    /// table at once, and never allocates what the pool has not granted:
+    ///
+    /// - The table is presized to the partials' total groups only when the
+    ///   pool first grants what their tables hold. Otherwise the first
+    ///   partial becomes the merged state as it is.
+    /// - Before each partial merges, the merged state reserves what it
+    ///   grows to. If the pool refuses, the states stay as they are (the
+    ///   merged one and the partials left) and the output is built one
+    ///   grace partition at a time from them (`agg_state_grace`).
+    /// - Partials that overflowed replay their rows: once every partial has
+    ///   merged, rows of merged groups fold into them in memory (the merged
+    ///   groups are resident, as in `agg_resident_spill`) and every other
+    ///   row goes to a grace partition; in the state-grace output, every
+    ///   row goes to its partition.
+    fn merge_partials(
+        &self,
+        partials: Vec<PartialGroups>,
+        aggr_info: &[AggrInfo],
+        spill: bool,
+        reservation: MergeReservation,
+    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
+        let mut global_gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
+        let mut final_accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
+            .iter()
+            .map(|info| {
+                aggregate::create_grouped_accumulator(&info.name, info.is_count_star, info.distinct)
+            })
+            .collect::<Result<_, _>>()?;
+        // Fail-fast on pool exhaustion without spill; Unbounded default never
+        // fails. The reservation goes with the output.
+        let mut reservation = (reservation != MergeReservation::None).then(|| {
+            crate::memory_pool::MemoryConsumer::new("HashAggregateExec.merge")
+                .with_can_spill(spill)
+                .register(self.memory_pool.clone())
+        });
+        let columns = partials.iter().find_map(|p| p.columns.clone());
+
+        // Ask before allocating: the presized table takes about what the
+        // partials' tables hold, while they still hold it.
+        let mut pressure = false;
+        if let (Some(reservation), true) = (reservation.as_mut(), spill) {
+            let tables = partials.iter().map(|p| p.gbh.heap_bytes()).sum();
+            match reservation.try_resize(tables) {
+                Ok(()) => {}
+                Err(ExecutionError::ResourceExhausted(_)) => pressure = true,
+                Err(err) => return Err(err),
+            }
+        }
+        if agg_presize_adaptive_enabled() && !pressure {
+            let final_groups_upper_bound = partials.iter().map(|p| p.gbh.num_groups()).sum();
             global_gbh.reserve_groups(final_groups_upper_bound);
         }
 
-        for (partial_gbh, partial_accs, _partial_reservation) in partials {
-            // Empty input partition: no groups, no key columns — skip.
-            if partial_gbh.num_groups() == 0 {
+        let mut overflow = Vec::new();
+        let mut partials = partials.into_iter();
+        while let Some(partial) = partials.next() {
+            // An input partition with zero rows never initialised its key
+            // storage, so it yields zero key columns; feeding that to the
+            // global hash errors (FlatRow expects one array per key).
+            if partial.gbh.num_groups() == 0 {
+                overflow.extend(partial.overflow);
                 continue;
             }
+            if let (Some(merged), true) = (reservation.as_mut(), spill) {
+                if pressure && global_gbh.num_groups() == 0 {
+                    // The first partial becomes the merged state as it is
+                    // (the same group ids as merging it into an empty table).
+                    let PartialGroups {
+                        gbh,
+                        accs,
+                        reservation: partial_reservation,
+                        overflow: partial_overflow,
+                        ..
+                    } = partial;
+                    overflow.extend(partial_overflow);
+                    global_gbh = gbh;
+                    final_accs = accs;
+                    merged.grow(partial_reservation.size());
+                    continue;
+                }
+                let groups = global_gbh.num_groups() + partial.gbh.num_groups();
+                let projected = global_gbh
+                    .projected_heap_bytes(groups)
+                    .unwrap_or_else(|| partial.gbh.heap_bytes())
+                    + final_accs
+                        .iter()
+                        .map(|a| a.heap_bytes(groups))
+                        .sum::<usize>();
+                match merged.try_resize(projected.max(merged.size())) {
+                    Ok(()) => {}
+                    Err(ExecutionError::ResourceExhausted(_)) => {
+                        let Some(merged) = reservation.take() else {
+                            unreachable!("checked above");
+                        };
+                        let mut states = Vec::new();
+                        if global_gbh.num_groups() > 0 {
+                            states.push(crate::agg_state_grace::StateTable {
+                                gbh: global_gbh,
+                                accs: final_accs,
+                                reservation: merged,
+                            });
+                        }
+                        for partial in std::iter::once(partial).chain(partials) {
+                            overflow.extend(partial.overflow);
+                            states.push(crate::agg_state_grace::StateTable {
+                                gbh: partial.gbh,
+                                accs: partial.accs,
+                                reservation: partial.reservation,
+                            });
+                        }
+                        let columns = columns.ok_or_else(|| {
+                            ExecutionError::InvalidOperation(
+                                "aggregate state grace without input columns".into(),
+                            )
+                        })?;
+                        return self.state_grace(&columns, states, overflow, aggr_info);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            let PartialGroups {
+                gbh: partial_gbh,
+                accs: partial_accs,
+                reservation: partial_reservation,
+                overflow: partial_overflow,
+                ..
+            } = partial;
+            overflow.extend(partial_overflow);
+            // Re-hash the partial's keys (typed Array columns) into the
+            // global GroupByHash. This goes through the same Bigint
+            // fast path the partial used, with zero `ScalarValue`
+            // round-trip — replacing the old `insert_or_get(clone)`
+            // loop that allocated a `GroupKey` per partial group.
             let partial_arrays = partial_gbh.build_group_arrays()?;
             let remap = global_gbh.get_group_ids(&partial_arrays)?;
+            drop(partial_arrays);
             let n_global = global_gbh.num_groups();
-            for (i, pa) in partial_accs.iter().enumerate() {
+            for (i, pa) in partial_accs.into_iter().enumerate() {
                 final_accs[i].ensure_capacity(n_global);
                 final_accs[i].merge_from(pa.as_ref(), &remap)?;
             }
+            drop(partial_reservation);
+            drop(partial_gbh);
+            if let Some(reservation) = reservation.as_mut() {
+                let state_bytes = global_gbh.heap_bytes()
+                    + final_accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>();
+                match reservation.try_resize(state_bytes) {
+                    Ok(()) => {}
+                    // Past what was granted before the merge: those bytes
+                    // are allocated either way.
+                    Err(ExecutionError::ResourceExhausted(_)) if spill => {
+                        reservation.grow(state_bytes - reservation.size());
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
-        // The merged state has no reservation of its own on this path (the
-        // partials' reservations were released as they merged), as before.
-        Ok(Box::new(GroupedOutput::new(
+
+        if overflow.is_empty() {
+            return Ok(Box::new(GroupedOutput::new(
+                self.output_shape(),
+                global_gbh,
+                final_accs,
+                reservation,
+                Some(self.memory_pool.clone()),
+            )));
+        }
+
+        let reservation = reservation.ok_or_else(|| {
+            ExecutionError::InvalidOperation(
+                "aggregate overflow without a merge reservation".into(),
+            )
+        })?;
+        let merged_groups = global_gbh.num_groups();
+        tracing::info!(
+            target: "arneb::mem",
+            operator = "HashAggregateExec",
+            overflowed_partitions = overflow.len(),
+            overflow_bytes = overflow.iter().map(|f| f.bytes_written()).sum::<usize>(),
+            merged_groups,
+            "parallel-agg-spill: replaying overflowed partitions"
+        );
+        let resident = (merged_groups > 0).then_some(crate::agg_state_grace::StateTable {
+            gbh: global_gbh,
+            accs: final_accs,
+            reservation,
+        });
+        let n_keys = self.group_by.len();
+        let mut grace = GraceSpill::new(overflow[0].schema(), resident, n_keys)?;
+        for file in overflow {
+            for batch in file.open_reader()? {
+                let batch = batch?;
+                let (keys, inputs) = batch.columns().split_at(n_keys);
+                grace.route(keys.to_vec(), inputs.to_vec())?;
+            }
+        }
+        grace.finish(self, aggr_info)
+    }
+
+    /// The state-grace output of [`Self::merge_partials`]: `states` stay in
+    /// memory and the output is built one grace partition at a time; the
+    /// `overflow` rows go to their partitions.
+    fn state_grace(
+        &self,
+        columns: &Schema,
+        states: Vec<crate::agg_state_grace::StateTable>,
+        overflow: Vec<crate::spill::SpillFile>,
+        aggr_info: &[AggrInfo],
+    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
+        let fields = columns
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect::<Vec<_>>();
+        let names = aggr_info.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let mut grace = crate::agg_state_grace::StateGrace::new(
+            &fields,
+            self.group_by.len(),
+            &names,
+            N_PARTITIONS,
+            states,
+        )?;
+        for file in overflow {
+            for batch in file.open_reader()? {
+                grace.add_rows(batch?.columns())?;
+            }
+        }
+        grace.finish(
             self.output_shape(),
-            global_gbh,
-            final_accs,
-            None,
-            Some(self.memory_pool.clone()),
-        )))
+            aggr_info
+                .iter()
+                .map(|info| (info.name.clone(), info.is_count_star, info.distinct))
+                .collect(),
+            self.memory_pool.clone(),
+        )
     }
 
     /// How this aggregate lays out its output.
@@ -3355,6 +3465,169 @@ impl HashAggregateExec {
             },
             |i, data_type| scalars_to_array(std::slice::from_ref(&values[i]), data_type),
         )
+    }
+}
+
+/// The schema of the rows a spilling aggregate writes: its evaluated group
+/// keys, then its evaluated aggregate inputs, all nullable.
+fn spilled_columns_schema(
+    group_cols: &[ArrayRef],
+    inputs: &[ArrayRef],
+) -> arrow::datatypes::SchemaRef {
+    Arc::new(Schema::new(
+        group_cols
+            .iter()
+            .chain(inputs)
+            .enumerate()
+            .map(|(i, c)| Field::new(i.to_string(), c.data_type().clone(), true))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Routes the rows of a spilling aggregate: rows of the resident (admitted)
+/// groups fold into their state in memory (see `agg_resident_spill` for
+/// what happens when that state cannot grow), every other row goes to one
+/// of [`N_PARTITIONS`] grace partitions by its key hash.
+struct GraceSpill {
+    schema: arrow::datatypes::SchemaRef,
+    resident: Option<(ResidentGroups, crate::agg_resident_spill::Level)>,
+    writer: PartitionedSpillWriter,
+    input_rows: usize,
+    input_bytes: usize,
+}
+
+impl GraceSpill {
+    fn new(
+        schema: arrow::datatypes::SchemaRef,
+        resident: Option<crate::agg_state_grace::StateTable>,
+        n_keys: usize,
+    ) -> Result<Self, ExecutionError> {
+        let resident = match resident {
+            Some(crate::agg_state_grace::StateTable {
+                gbh: table,
+                accs,
+                mut reservation,
+            }) => {
+                // The state is allocated either way (a rebuilt resident table
+                // need not match what was reserved for the one it replaces).
+                let state =
+                    table.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>();
+                if state > reservation.size() {
+                    reservation.grow(state - reservation.size());
+                }
+                let fields = schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone())
+                    .collect::<Vec<_>>();
+                let resident = ResidentGroups::new(table, accs, reservation, &fields, n_keys)?;
+                let level = resident.top_level();
+                Some((resident, level))
+            }
+            None => None,
+        };
+        let writer = PartitionedSpillWriter::new(schema.clone(), N_PARTITIONS, "agg_grace_input");
+        Ok(Self {
+            schema,
+            resident,
+            writer,
+            input_rows: 0,
+            input_bytes: 0,
+        })
+    }
+
+    /// Routes one batch of evaluated keys and aggregate inputs.
+    fn route(
+        &mut self,
+        group_cols: Vec<ArrayRef>,
+        inputs: Vec<ArrayRef>,
+    ) -> Result<(), ExecutionError> {
+        let assignments = group_partition_assignments(&group_cols, N_PARTITIONS)?;
+        let mut buckets: Vec<Vec<u32>> = (0..N_PARTITIONS).map(|_| Vec::new()).collect();
+        let matches = self
+            .resident
+            .as_ref()
+            .map(|(r, _)| r.lookup(&group_cols))
+            .transpose()?;
+        let mut resident_rows = Vec::new();
+        let mut resident_ids = Vec::new();
+        for (row, &partition) in assignments.iter().enumerate() {
+            match matches.as_ref().and_then(|ids| ids[row]) {
+                Some(id) => {
+                    resident_rows.push(row as u32);
+                    resident_ids.push(id);
+                }
+                None => buckets[partition as usize].push(row as u32),
+            }
+        }
+        let batch = RecordBatch::try_new(
+            self.schema.clone(),
+            group_cols.into_iter().chain(inputs).collect(),
+        )?;
+        self.input_rows += batch.num_rows();
+        self.input_bytes += record_batch_bytes(&batch);
+        if let Some((resident, level)) = self.resident.as_mut() {
+            if resident_rows.len() == batch.num_rows() {
+                resident.fold(level, &resident_ids, batch.columns(), None)?;
+            } else if !resident_rows.is_empty() {
+                let rows = compute::take_record_batch(&batch, &UInt32Array::from(resident_rows))?;
+                resident.fold(level, &resident_ids, rows.columns(), None)?;
+            }
+        }
+        for (partition, indices) in buckets.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let partition_batch = compute::take_record_batch(&batch, &UInt32Array::from(indices))?;
+            self.writer.write_partition(partition, &partition_batch)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the input: the output emits the resident groups, then each
+    /// grace partition re-aggregated from disk.
+    fn finish(
+        self,
+        agg: &HashAggregateExec,
+        aggr_info: &[AggrInfo],
+    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
+        let spill_file = self.writer.finish()?;
+        let resident_stats = self
+            .resident
+            .as_ref()
+            .map(|(r, _)| r.stats())
+            .unwrap_or_default();
+        tracing::info!(
+            target: "arneb::mem",
+            operator = "HashAggregateExec",
+            n_partitions = N_PARTITIONS,
+            input_rows = self.input_rows,
+            input_bytes = self.input_bytes,
+            spilled_bytes = spill_file.total_bytes(),
+            resident_groups = self.resident.as_ref().map_or(0, |(r, _)| r.num_groups()),
+            resident_evicted_ranges = resident_stats.evicted_ranges,
+            resident_spilled_bytes = resident_stats.bytes,
+            "partitioned-agg-spill: starting partition reload"
+        );
+
+        Ok(Box::new(SpillOutput {
+            shape: agg.output_shape(),
+            resident: self.resident.map(|(r, l)| (r, Finish::new(l))),
+            resident_range: 0..0,
+            partition_share: spill_file.total_bytes() / N_PARTITIONS,
+            spill_file,
+            next_partition: 0,
+            current: None,
+            accumulators: aggr_info
+                .iter()
+                .map(|info| (info.name.clone(), info.is_count_star, info.distinct))
+                .collect(),
+            n_keys: agg.group_by.len(),
+            estimated_groups: agg
+                .estimated_groups
+                .map(|groups| groups.div_ceil(N_PARTITIONS)),
+            memory_pool: agg.memory_pool.clone(),
+        }))
     }
 }
 
@@ -3420,6 +3693,8 @@ struct SpillOutput {
     n_keys: usize,
     /// Expected groups per grace partition.
     estimated_groups: Option<usize>,
+    /// A partition's even share of the spilled bytes.
+    partition_share: usize,
     memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
 }
 
@@ -3482,6 +3757,7 @@ impl SpillOutput {
             ))
             .with_can_spill(false);
             let mut reservation = consumer.register(self.memory_pool.clone());
+            let bound = crate::agg_state_grace::partition_bound(self.partition_share);
 
             let reader = partition_file.open_reader()?;
             for batch_res in reader {
@@ -3495,7 +3771,9 @@ impl SpillOutput {
                 }
                 let state_bytes =
                     gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>();
-                reservation.try_resize(state_bytes)?;
+                // Forced up to a bound: the partition cannot spill further,
+                // while the rest of the query may hold the pool.
+                crate::agg_state_grace::reserve_partition(&mut reservation, state_bytes, bound)?;
             }
             return Ok(Some(GroupedOutput::new(
                 self.shape.clone(),
@@ -3632,10 +3910,42 @@ async fn build_partial_groups(
     Ok((groups, reservation))
 }
 
+/// Whether the merged state of a multi-partition aggregate reserves (see
+/// [`HashAggregateExec::merge_partials`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeReservation {
+    /// Not reserved.
+    None,
+    /// Reserved. Without spill a refusal fails the query.
+    Reserved,
+}
+
+/// One input partition's partial aggregate (see
+/// [`build_partial_groups_batch_aware`]).
+struct PartialGroups {
+    gbh: GroupByHash,
+    accs: Vec<Box<dyn GroupedAccumulator>>,
+    reservation: crate::memory_pool::MemoryReservation,
+    /// With spill enabled: the partition's rows from the batch the pool
+    /// refused onwards, as evaluated keys and aggregate inputs. Their groups
+    /// are aggregated once the partials are merged.
+    overflow: Option<crate::spill::SpillFile>,
+    /// The fields of those evaluated columns (see [`spilled_columns_schema`]),
+    /// once the partition has seen a batch.
+    columns: Option<arrow::datatypes::SchemaRef>,
+}
+
 /// Batch-aware counterpart to [`build_partial_groups`]. Returns a
-/// per-partition `(GroupByHash, Vec<Box<dyn GroupedAccumulator>>)` that
-/// the merge step in `execute_parallel_batch_aware` collapses via
-/// `insert_or_get` + `merge_from`.
+/// per-partition [`PartialGroups`] that the merge step
+/// ([`HashAggregateExec::merge_partials`]) collapses via
+/// `get_group_ids` + `merge_from`.
+///
+/// With `spill`, the group table is reserved with the accumulators and
+/// checked as it grows, as on the single-partition path. When the pool
+/// refuses a batch, the partial keeps the groups it has (dropping the keys
+/// the refused batch added) and writes that batch and every later one to
+/// its `overflow` file instead of failing. It keeps draining its input, so
+/// a producer feeding several partitions is never blocked by this one.
 async fn build_partial_groups_batch_aware(
     input: Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -3643,20 +3953,14 @@ async fn build_partial_groups_batch_aware(
     aggr_info: Arc<Vec<AggrInfo>>,
     estimated_groups: Option<usize>,
     memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
-) -> Result<
-    (
-        GroupByHash,
-        Vec<Box<dyn GroupedAccumulator>>,
-        crate::memory_pool::MemoryReservation,
-    ),
-    ExecutionError,
-> {
+    spill: bool,
+) -> Result<PartialGroups, ExecutionError> {
     let mut stream = input.execute(partition).await?;
-    // Only the accumulators' growing state reserves here (see
+    // Without spill only the accumulators' growing state reserves here (see
     // `GroupedAccumulator::heap_bytes`); the group table is reserved once
     // merged, as before.
     let mut reservation = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.partial")
-        .with_can_spill(false)
+        .with_can_spill(spill)
         .register(memory_pool);
 
     let mut gbh = GroupByHash::with_estimated_groups(estimated_groups);
@@ -3695,10 +3999,18 @@ async fn build_partial_groups_batch_aware(
             }
             reservation.try_resize(grouped_heap_bytes(&accs))?;
         }
-        return Ok((gbh, accs, reservation));
+        return Ok(PartialGroups {
+            gbh,
+            accs,
+            reservation,
+            overflow: None,
+            columns: None,
+        });
     }
 
     let mut rows_seen = 0usize;
+    let mut overflow: Option<crate::spill::SpillWriter> = None;
+    let mut columns = None;
     while let Some(batch_res) = stream.next().await {
         let batch = batch_res.map_err(|e| {
             ExecutionError::upstream(
@@ -3721,18 +4033,88 @@ async fn build_partial_groups_batch_aware(
                 }
             })
             .collect::<Result<_, _>>()?;
-        let group_ids = gbh.get_group_ids(&group_cols)?;
         rows_seen = rows_seen.saturating_add(batch.num_rows());
-        gbh.adaptive_reserve_after_batch(rows_seen);
+        if columns.is_none() {
+            columns = Some(spilled_columns_schema(&group_cols, &aggr_input_cols));
+        }
+        if let Some(writer) = overflow.as_mut() {
+            write_overflow(writer, group_cols, aggr_input_cols)?;
+            continue;
+        }
+        let group_ids = if spill {
+            let admitted = gbh.num_groups();
+            match admit_batch(
+                &mut gbh,
+                &accs,
+                &mut reservation,
+                &group_cols,
+                &aggr_input_cols,
+                rows_seen,
+            ) {
+                Ok(ids) => ids,
+                Err(ExecutionError::ResourceExhausted(_)) => {
+                    gbh = retain_admitted(gbh, admitted)?.unwrap_or_default();
+                    // Usually a shrink (the refused keys are gone); if the
+                    // rebuilt table is larger the old reservation stays.
+                    match reservation.try_resize(gbh.heap_bytes() + grouped_heap_bytes(&accs)) {
+                        Ok(()) | Err(ExecutionError::ResourceExhausted(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                    let schema = spilled_columns_schema(&group_cols, &aggr_input_cols);
+                    let writer = overflow.insert(crate::spill::SpillWriter::new(
+                        schema,
+                        "agg_partial_overflow",
+                    )?);
+                    write_overflow(writer, group_cols, aggr_input_cols)?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let ids = gbh.get_group_ids(&group_cols)?;
+            gbh.adaptive_reserve_after_batch(rows_seen);
+            ids
+        };
         let n_groups = gbh.num_groups();
         for (i, acc) in accs.iter_mut().enumerate() {
             acc.ensure_capacity(n_groups);
             acc.add_input(&group_ids, &aggr_input_cols[i])?;
         }
-        reservation.try_resize(grouped_heap_bytes(&accs))?;
+        let table_bytes = if spill { gbh.heap_bytes() } else { 0 };
+        settle_admitted(
+            &mut reservation,
+            table_bytes + grouped_heap_bytes(&accs),
+            spill,
+        )?;
     }
 
-    Ok((gbh, accs, reservation))
+    let overflow = overflow
+        .map(crate::spill::SpillWriter::finish)
+        .transpose()?;
+    Ok(PartialGroups {
+        gbh,
+        accs,
+        reservation,
+        overflow,
+        columns,
+    })
+}
+
+/// Writes evaluated keys and aggregate inputs to a partial's overflow file.
+fn write_overflow(
+    writer: &mut crate::spill::SpillWriter,
+    group_cols: Vec<ArrayRef>,
+    inputs: Vec<ArrayRef>,
+) -> Result<(), ExecutionError> {
+    if group_cols.first().is_none_or(|c| c.is_empty()) {
+        return Ok(());
+    }
+    let batch = RecordBatch::try_new(
+        writer.schema(),
+        group_cols.into_iter().chain(inputs).collect(),
+    )?;
+    writer.write(&batch)?;
+    Ok(())
 }
 
 // ===========================================================================
@@ -9415,8 +9797,16 @@ mod tests {
         /// Every output row rendered as text, sorted; and the batch sizes.
         async fn rendered(agg: &HashAggregateExec) -> (Vec<String>, Vec<usize>) {
             let batches = collect_stream(agg.execute(0).await.unwrap()).await.unwrap();
+            (
+                render_rows(&batches),
+                batches.iter().map(RecordBatch::num_rows).collect(),
+            )
+        }
+
+        /// Every row of `batches` rendered as text, sorted.
+        fn render_rows(batches: &[RecordBatch]) -> Vec<String> {
             let mut rows = Vec::new();
-            for b in &batches {
+            for b in batches {
                 for i in 0..b.num_rows() {
                     rows.push(
                         b.columns()
@@ -9428,7 +9818,7 @@ mod tests {
                 }
             }
             rows.sort_unstable();
-            (rows, batches.iter().map(RecordBatch::num_rows).collect())
+            rows
         }
 
         fn unbounded() -> Arc<dyn crate::memory_pool::MemoryPool> {
@@ -9685,6 +10075,319 @@ mod tests {
                 e.untracked,
                 e.output
             );
+        }
+
+        /// `parts` partitions of (k INT NULL, v BIGINT, s VARCHAR) with `keys`
+        /// keys each (disjoint across partitions unless `shared`), every key
+        /// seen twice, in batches of `batch_rows`. `s` is `s{k % 7}`, and
+        /// every 997th key is NULL (so several groups have a NULL `k`).
+        fn keyed_input(
+            parts: usize,
+            keys: i32,
+            batch_rows: usize,
+            shared: bool,
+        ) -> Vec<Vec<RecordBatch>> {
+            let schema = crate::datasource::column_info_to_arrow_schema(&columns());
+            (0..parts)
+                .map(|p| {
+                    let base = if shared { 0 } else { p as i32 * keys };
+                    let all: Vec<i32> = (0..2).flat_map(|_| base..base + keys).collect();
+                    all.chunks(batch_rows)
+                        .map(|chunk| {
+                            let k: Vec<Option<i32>> =
+                                chunk.iter().map(|&k| (k % 997 != 0).then_some(k)).collect();
+                            let v: Vec<i64> = chunk.iter().map(|&k| i64::from(k % 1000)).collect();
+                            let s: Vec<String> =
+                                chunk.iter().map(|k| format!("s{}", k % 7)).collect();
+                            RecordBatch::try_new(
+                                schema.clone(),
+                                vec![
+                                    Arc::new(Int32Array::from(k)),
+                                    Arc::new(Int64Array::from(v)),
+                                    Arc::new(arrow::array::StringArray::from(s)),
+                                ],
+                            )
+                            .unwrap()
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// `SELECT k, s, SUM(v), COUNT(*), MAX(s) FROM input GROUP BY k, s`:
+        /// fixed-size state and a two-column key.
+        fn keyed_aggregate(
+            batches: Vec<Vec<RecordBatch>>,
+            partitioning: crate::partitioning::Partitioning,
+            pool: Arc<dyn crate::memory_pool::MemoryPool>,
+        ) -> HashAggregateExec {
+            let mut agg = aggregate(batches, partitioning, true, false, pool);
+            agg.group_by.push(arg(2, "s"));
+            agg.aggr_exprs.truncate(3);
+            let s = ColumnInfo {
+                name: "s".to_string(),
+                data_type: DataType::Utf8,
+                nullable: true,
+            };
+            agg.output_schema.truncate(4);
+            agg.output_schema.insert(1, s);
+            agg
+        }
+
+        fn capped(limit: usize) -> Arc<dyn crate::memory_pool::MemoryPool> {
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit))
+        }
+
+        /// #513, the merge asking for the whole table: with disjoint keys
+        /// across three partitions, the merged table is presized to every
+        /// partial's groups and grows by doubling. Under these caps the
+        /// partials fit but `main` failed with `HashAggregateExec.merge`
+        /// asking for the table at once (round-robin input).
+        /// Now the merge asks before it grows, and when the pool refuses, the
+        /// output is built one grace partition at a time from the states as
+        /// they are. The rows are those of an uncapped run, NULL keys
+        /// included.
+        ///
+        /// The caps are fractions of an uncapped run's pool peak (about 4/5
+        /// of it: the partials fit, the merge does not), not fixed sizes, so
+        /// a smaller accumulator state still reaches the path; and the test
+        /// fails if no cap does.
+        #[tokio::test]
+        async fn merge_under_a_cap_spills_instead_of_failing() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let single = || {
+                keyed_input(3, 100_000, 4096, false)
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            };
+            let (expected, _) = rendered(&keyed_aggregate(
+                vec![single()],
+                Partitioning::UnknownPartitioning(1),
+                unbounded(),
+            ))
+            .await;
+            assert!(expected.len() > 299_000, "{}", expected.len());
+            let hash = Partitioning::Hash(vec![arg(0, "k"), arg(2, "s")], 3);
+            for (name, partitioning) in [
+                ("parallel", Partitioning::UnknownPartitioning(3)),
+                ("hash", hash),
+            ] {
+                let peak = {
+                    let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(usize::MAX));
+                    let agg = keyed_aggregate(
+                        keyed_input(3, 100_000, 4096, false),
+                        partitioning.clone(),
+                        pool.clone(),
+                    );
+                    let (rows, _) = rendered(&agg).await;
+                    assert!(rows == expected, "{name} uncapped: rows differ");
+                    crate::memory_pool::MemoryPool::reserved_peak(&*pool)
+                };
+                // Nearest 4/5 of the peak first; stop at the first cap where
+                // the merge was refused and no partial overflowed.
+                let (mut seen, mut found) = (Vec::new(), false);
+                for twentieths in [16, 15, 17, 14, 18, 13, 19] {
+                    let cap = peak / 20 * twentieths;
+                    crate::agg_state_grace::take_stats_for_test();
+                    let agg = keyed_aggregate(
+                        keyed_input(3, 100_000, 4096, false),
+                        partitioning.clone(),
+                        capped(cap),
+                    );
+                    let (rows, _) = rendered(&agg).await;
+                    assert!(rows == expected, "{name} {cap} B: rows differ");
+                    let stats = crate::agg_state_grace::take_stats_for_test();
+                    let merge_refused = stats
+                        .as_ref()
+                        .is_some_and(|s| s.states > 0 && s.input_rows == 0);
+                    seen.push((cap, stats));
+                    if merge_refused {
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(
+                    found,
+                    "{name}: no cap built the output from the states alone \
+                     (uncapped peak {peak} B): {seen:?}"
+                );
+            }
+        }
+
+        /// #513, the partial refused: one batch of a partition's partial
+        /// aggregate does not fit (`main` failed with
+        /// `HashAggregateExec.partial` at every one of these caps). The
+        /// partial keeps what it has and writes the rest of its input to
+        /// disk; the rows are those of an uncapped run, `ARRAY_AGG` included.
+        /// With spill writes forbidden the same run fails, so it did spill.
+        #[tokio::test]
+        async fn refused_partial_overflows_instead_of_failing() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let groups = 30_000;
+            let single = || input(groups, 3).into_iter().flatten().collect::<Vec<_>>();
+            let (expected, _) = rendered(&aggregate(
+                vec![single()],
+                Partitioning::UnknownPartitioning(1),
+                true,
+                false,
+                unbounded(),
+            ))
+            .await;
+            let hash = Partitioning::Hash(vec![arg(0, "k")], 3);
+            for (name, partitioning) in [
+                ("parallel", Partitioning::UnknownPartitioning(3)),
+                ("hash", hash),
+            ] {
+                for kib in [512, 1024, 4096] {
+                    let agg = aggregate(
+                        input(groups, 3),
+                        partitioning.clone(),
+                        true,
+                        false,
+                        capped(kib << 10),
+                    );
+                    {
+                        let _no_spill = crate::spill::forbid_spill_writes_for_test();
+                        let failed = match agg.execute(0).await {
+                            Ok(stream) => collect_stream(stream).await.is_err(),
+                            Err(_) => true,
+                        };
+                        assert!(failed, "{name} {kib} KiB: did not spill");
+                    }
+                    let (rows, _) = rendered(&agg).await;
+                    assert!(rows == expected, "{name} {kib} KiB: rows differ");
+                }
+            }
+        }
+
+        /// Both at once, with keys shared by every partition: the partials
+        /// overflow, the merge is refused, and the states, the `ARRAY_AGG`
+        /// state written as rows and the overflowed rows all meet in their
+        /// grace partitions. Then a cap under which the merge fits and the
+        /// overflowed rows replay against the merged (resident) groups.
+        ///
+        /// Which cap takes which path depends on how large the accumulator
+        /// states are, so the caps are swept in 1 MiB steps until both paths
+        /// have run, rather than fixed; the test fails if either never does.
+        #[tokio::test]
+        async fn overflow_and_state_grace_together() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let groups = 30_000;
+            let single = || input(groups, 3).into_iter().flatten().collect::<Vec<_>>();
+            let (expected, _) = rendered(&aggregate(
+                vec![single()],
+                Partitioning::UnknownPartitioning(1),
+                true,
+                false,
+                unbounded(),
+            ))
+            .await;
+            let (mut state_grace, mut resident) = (None, None);
+            for mib in 1..=32 {
+                crate::agg_state_grace::take_stats_for_test();
+                crate::agg_resident_spill::take_stats_for_test();
+                let agg = aggregate(
+                    input(groups, 3),
+                    Partitioning::UnknownPartitioning(3),
+                    true,
+                    false,
+                    capped(mib << 20),
+                );
+                let (rows, _) = rendered(&agg).await;
+                assert!(rows == expected, "{mib} MiB: rows differ");
+                if let Some(stats) = crate::agg_state_grace::take_stats_for_test() {
+                    // Overflowed input rows and states (ARRAY_AGG's as rows)
+                    // met in the grace partitions.
+                    if stats.states > 0 && stats.state_rows > 0 && stats.input_rows > 0 {
+                        state_grace.get_or_insert(mib);
+                    }
+                }
+                if crate::agg_resident_spill::take_stats_for_test().is_some() {
+                    resident.get_or_insert(mib);
+                }
+                if state_grace.is_some() && resident.is_some() {
+                    break;
+                }
+            }
+            assert!(
+                state_grace.is_some(),
+                "no cap up to 32 MiB met overflowed rows with states in grace partitions"
+            );
+            assert!(
+                resident.is_some(),
+                "no cap up to 32 MiB replayed overflowed rows against resident groups"
+            );
+        }
+
+        /// Groups of other grace partitions are left out of a partition's
+        /// merge rather than summed into a spare slot: every group here sums
+        /// to 2e14, but a partial's ~100k groups together pass `i64::MAX`, so
+        /// summing them anywhere failed with `bigint addition overflow` under
+        /// a cap although the uncapped query succeeds.
+        #[tokio::test]
+        async fn state_grace_sink_does_not_overflow_bigint_sum() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let input = || {
+                keyed_input(3, 100_000, 4096, false)
+                    .into_iter()
+                    .map(|part| {
+                        part.into_iter()
+                            .map(|b| {
+                                let mut cols = b.columns().to_vec();
+                                cols[1] = Arc::new(Int64Array::from(vec![
+                                    100_000_000_000_000i64;
+                                    b.num_rows()
+                                ]));
+                                RecordBatch::try_new(b.schema(), cols).unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (expected, _) = rendered(&keyed_aggregate(
+                vec![input().into_iter().flatten().collect()],
+                Partitioning::UnknownPartitioning(1),
+                unbounded(),
+            ))
+            .await;
+            let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(usize::MAX));
+            let (rows, _) = rendered(&keyed_aggregate(
+                input(),
+                Partitioning::UnknownPartitioning(3),
+                pool.clone(),
+            ))
+            .await;
+            assert!(rows == expected, "uncapped: rows differ");
+            let peak = crate::memory_pool::MemoryPool::reserved_peak(&*pool);
+            let mut reached = false;
+            for twentieths in [16, 15, 17, 14, 18, 13, 19] {
+                let cap = peak / 20 * twentieths;
+                crate::agg_state_grace::take_stats_for_test();
+                let agg =
+                    keyed_aggregate(input(), Partitioning::UnknownPartitioning(3), capped(cap));
+                let result = match agg.execute(0).await {
+                    Ok(stream) => collect_stream(stream).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let stats = crate::agg_state_grace::take_stats_for_test();
+                let batches =
+                    result.unwrap_or_else(|e| panic!("{cap} B (state grace {stats:?}): {e}"));
+                assert!(render_rows(&batches) == expected, "{cap} B: rows differ");
+                if stats.is_some_and(|s| s.states > 0) {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "state grace never ran");
         }
     }
 }

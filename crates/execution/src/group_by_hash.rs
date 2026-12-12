@@ -551,6 +551,59 @@ impl GroupByHash {
             KeyStorage::Generic { keys, types, .. } => build_generic_arrays(&keys[range], types),
         }
     }
+
+    /// The key columns of the groups `ids`, in that order.
+    pub(crate) fn build_group_ids(&self, ids: &[u32]) -> Result<Vec<ArrayRef>, ExecutionError> {
+        match &self.storage {
+            KeyStorage::Uninit => Ok(vec![]),
+            KeyStorage::Bigint {
+                keys,
+                null_group_id,
+                ..
+            } => {
+                let picked: Vec<i64> = ids.iter().map(|&g| keys[g as usize]).collect();
+                let null_pos = null_group_id
+                    .and_then(|null| ids.iter().position(|&g| g == null))
+                    .map(|pos| pos as u32);
+                Ok(vec![build_bigint_array(&picked, null_pos)])
+            }
+            KeyStorage::FlatRow {
+                converter,
+                parser,
+                buffer,
+                ranges,
+                ..
+            } => {
+                let picked: Vec<(u32, u32)> = ids.iter().map(|&g| ranges[g as usize]).collect();
+                build_flat_arrays(converter, parser, buffer, &picked)
+            }
+            KeyStorage::Generic { keys, types, .. } => {
+                let picked: Vec<GroupKey> = ids.iter().map(|&g| keys[g as usize].clone()).collect();
+                build_generic_arrays(&picked, types)
+            }
+        }
+    }
+
+    /// Roughly what [`Self::heap_bytes`] becomes once the table holds
+    /// `groups` groups: the bytes per slot now, times the capacity the
+    /// table doubles to. `None` while the table is empty.
+    pub(crate) fn projected_heap_bytes(&self, groups: usize) -> Option<usize> {
+        let n = self.num_groups();
+        if n == 0 {
+            return None;
+        }
+        let capacity = self.storage_capacity().max(n);
+        let now = self.heap_bytes();
+        if groups <= capacity {
+            // Variable-width keys still add their bytes.
+            return Some(now + now / capacity * (groups.saturating_sub(n)));
+        }
+        let mut grown = capacity;
+        while grown < groups {
+            grown = grown.saturating_mul(2);
+        }
+        Some(now / capacity * grown)
+    }
 }
 
 /// Assign input rows to grace-spill partitions using the same typed,

@@ -30,6 +30,8 @@ use crate::repartition::HashPartitioner;
 use crate::spill::{PartitionedSpillFile, PartitionedSpillWriter, SpillFile, SpillWriter};
 use futures::StreamExt;
 
+mod outer_grace;
+
 // ===========================================================================
 // JoinHashMap
 // ===========================================================================
@@ -2110,6 +2112,19 @@ impl ExecutionPlan for HashJoinExec {
             n_partitions,
         } = &build.side
         {
+            if !self.multipass_supported() {
+                // LEFT / residual shared build that spilled (#513).
+                return self.execute_grace_outer(
+                    outer_grace::GraceOuterBuildRef {
+                        in_mem: Arc::clone(in_mem_hash_maps),
+                        partitions: Arc::clone(partitions),
+                        right_schema: right_schema.clone(),
+                        n_partitions: *n_partitions,
+                    },
+                    left_stream,
+                    None,
+                );
+            }
             return self
                 .execute_grace_shared(
                     Arc::clone(in_mem_hash_maps),
@@ -2622,9 +2637,31 @@ impl HashJoinExec {
         partition: usize,
         right_stream: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let right_batches = collect_stream(right_stream).await.map_err(|e| {
-            ExecutionError::upstream(format_args!("hash join right collect (p={partition})"), e)
-        })?;
+        let mut _build_reservation = None;
+        let right_batches = if self.outer_spill_enabled() {
+            // This build holds one slice of the keys: inject no filter.
+            let (built, _) = self
+                .spillable_outer_build(right_stream, ProbeDfInjection::Skip)
+                .await?;
+            match built {
+                outer_grace::OuterBuildResult::Fit {
+                    batches,
+                    reservation,
+                } => {
+                    _build_reservation = Some(reservation);
+                    batches
+                }
+                outer_grace::OuterBuildResult::Partitioned(build) => {
+                    let left_stream = self.left.execute(partition).await?;
+                    let (build, hold) = build.into_parts();
+                    return self.execute_grace_outer(build, left_stream, Some(hold));
+                }
+            }
+        } else {
+            collect_stream(right_stream).await.map_err(|e| {
+                ExecutionError::upstream(format_args!("hash join right collect (p={partition})"), e)
+            })?
+        };
         let right_combined = if right_batches.is_empty() {
             None
         } else if right_batches.len() == 1 {
@@ -3476,6 +3513,30 @@ impl HashJoinExec {
                 // pre-spill collect-and-concat path so we don't trip
                 // gate_multipass on queries like TPC-H Q13 that fit
                 // in container memory but exceed the pool budget.
+                if !self.multipass_supported() && self.outer_spill_enabled() {
+                    // Collect under the pool; on a refusal, partition the
+                    // build and spill it (#513). A build that fits takes
+                    // the same path as before.
+                    return match outer_grace::collect_build_or_overflow(
+                        right_stream,
+                        Arc::clone(&self.memory_pool),
+                        "HashJoinExec.collect_build",
+                    )
+                    .await?
+                    {
+                        outer_grace::CollectedBuild::Fit {
+                            batches,
+                            reservation,
+                        } => {
+                            let state = self.build_state_from_collected(batches);
+                            drop(reservation);
+                            state
+                        }
+                        outer_grace::CollectedBuild::Overflow(stream) => {
+                            self.build_grace_shared(stream).await
+                        }
+                    };
+                }
                 if !self.multipass_supported() {
                     // Record the collect in the pool as it grows (#247).
                     // Infallible: this path has no spill, so a full pool
@@ -4748,6 +4809,41 @@ impl HashJoinExec {
     /// Pre-3b.3 single-partition path: collect both sides without
     /// spill, then probe. Used as the fallback for join shapes the
     /// multipass spill path can't yet support (outer joins, residual).
+    /// Build side of a join the INNER Grace path does not cover (outer
+    /// or residual), collected under the pool and partitioned + spilled
+    /// on a refusal (#513). The flag says whether dynamic filters were
+    /// already handled by the partitioned build.
+    async fn spillable_outer_build(
+        &self,
+        right_stream: SendableRecordBatchStream,
+        probe_df: ProbeDfInjection,
+    ) -> Result<(outer_grace::OuterBuildResult, bool), ExecutionError> {
+        match outer_grace::collect_build_or_overflow(
+            right_stream,
+            Arc::clone(&self.memory_pool),
+            "HashJoinExec.collect_build",
+        )
+        .await?
+        {
+            outer_grace::CollectedBuild::Fit {
+                batches,
+                reservation,
+            } => Ok((
+                outer_grace::OuterBuildResult::Fit {
+                    batches,
+                    reservation,
+                },
+                false,
+            )),
+            outer_grace::CollectedBuild::Overflow(stream) => {
+                let result = self
+                    .build_grace(stream, grace_partition_count(), probe_df)
+                    .await?;
+                Ok((self.grace_outer_build(result)?, true))
+            }
+        }
+    }
+
     async fn execute_single_no_spill(
         &self,
         left_stream: Option<SendableRecordBatchStream>,
@@ -4758,6 +4854,66 @@ impl HashJoinExec {
                 .await
                 .map_err(|e| ExecutionError::upstream("hash join left collect", e))
         };
+        if self.outer_spill_enabled() {
+            let build = async {
+                let (built, dfs_done) = self
+                    .spillable_outer_build(right_stream, ProbeDfInjection::Inject)
+                    .await?;
+                Ok(match built {
+                    outer_grace::OuterBuildResult::Fit {
+                        batches,
+                        reservation,
+                    } => {
+                        let right_combined = match batches.len() {
+                            0 => None,
+                            1 => batches.into_iter().next(),
+                            _ => Some(compute::concat_batches(
+                                &batches[0].schema(),
+                                batches.iter(),
+                            )?),
+                        };
+                        if !dfs_done {
+                            self.emit_cross_fragment_dfs(right_combined.as_ref());
+                        }
+                        Ok((right_combined, reservation))
+                    }
+                    outer_grace::OuterBuildResult::Partitioned(build) => Err(build),
+                })
+            };
+            // With no filter to publish the probe is read first, as
+            // before: its input may wait on it before the build can run.
+            let (built, left_batches) = match left_stream {
+                Some(stream) => {
+                    let left_batches = collect_left(stream).await?;
+                    (build.await?, Ok(left_batches))
+                }
+                None => {
+                    let (built, stream) = self.join_single_probe(build, None).await?;
+                    (built, Err(stream))
+                }
+            };
+            return match built {
+                Ok((right_combined, reservation)) => {
+                    let left_batches = match left_batches {
+                        Ok(batches) => batches,
+                        Err(stream) => collect_left(stream).await?,
+                    };
+                    let stream = self.execute_single_finish(left_batches, right_combined)?;
+                    Ok(hold_reservations(stream, vec![reservation]))
+                }
+                Err(build) => {
+                    let left_stream = match left_batches {
+                        Ok(batches) => stream_from_batches(
+                            column_info_to_arrow_schema(&self.left.schema()),
+                            batches,
+                        ),
+                        Err(stream) => stream,
+                    };
+                    let (build, hold) = build.into_parts();
+                    self.execute_grace_outer(build, left_stream, Some(hold))
+                }
+            };
+        }
         let build = async {
             let right_batches = collect_stream(right_stream)
                 .await
@@ -6312,7 +6468,38 @@ fn probe_one_left_batch(
     if left_rows == 0 {
         return Ok(Vec::new());
     }
+    let (left_indices, right_indices) = probe_match_pairs(
+        left_batch,
+        right_batch,
+        hash_map,
+        left_keys,
+        right_keys,
+        residual,
+        output_schema,
+    )?;
+    emit_probe_output(
+        left_batch,
+        right_batch,
+        &left_indices,
+        &right_indices,
+        join_type,
+        output_schema,
+        right_matched,
+    )
+}
 
+/// The `(left, right)` row pairs of one probe batch that join: equal,
+/// non-NULL keys and, with a residual, a residual that is TRUE.
+fn probe_match_pairs(
+    left_batch: &RecordBatch,
+    right_batch: &RecordBatch,
+    hash_map: &JoinHashMap,
+    left_keys: &[usize],
+    right_keys: &[usize],
+    residual: Option<&PlanExpr>,
+    output_schema: &Arc<Schema>,
+) -> Result<(Vec<u32>, Vec<u32>), ExecutionError> {
+    let left_rows = left_batch.num_rows();
     // Phase 1 — equi-match candidate collection. Same loop body as the
     // monolithic `probe()`; lifted here to operate over the per-batch
     // left/right pair instead of the concatenated mega-batches.
@@ -6341,7 +6528,7 @@ fn probe_one_left_batch(
     }
 
     // Phase 2 — residual filter (one batched pass over candidates).
-    let (left_indices, right_indices) = if let Some(residual) = residual {
+    if let Some(residual) = residual {
         filter_candidates_free(
             left_batch,
             right_batch,
@@ -6349,18 +6536,32 @@ fn probe_one_left_batch(
             cand_left,
             cand_right,
             residual,
-        )?
+        )
     } else {
-        (cand_left, cand_right)
-    };
+        Ok((cand_left, cand_right))
+    }
+}
 
+/// Emit one probe batch's output from its joined pairs: the joined rows,
+/// then (LEFT/FULL) its unmatched rows padded with NULLs. Marks the
+/// matched build rows in `right_matched` for a RIGHT/FULL tail.
+fn emit_probe_output(
+    left_batch: &RecordBatch,
+    right_batch: &RecordBatch,
+    left_indices: &[u32],
+    right_indices: &[u32],
+    join_type: ast::JoinType,
+    output_schema: &Arc<Schema>,
+    right_matched: &mut [bool],
+) -> Result<Vec<RecordBatch>, ExecutionError> {
+    let left_rows = left_batch.num_rows();
     // Local left_matched (this batch only). Right_matched is the
     // caller's accumulator across all left batches.
     let mut left_matched = vec![false; left_rows];
-    for &l in &left_indices {
+    for &l in left_indices {
         left_matched[l as usize] = true;
     }
-    for &r in &right_indices {
+    for &r in right_indices {
         right_matched[r as usize] = true;
     }
 
@@ -6371,8 +6572,8 @@ fn probe_one_left_batch(
         out.extend(build_joined_slice(
             left_batch,
             right_batch,
-            &left_indices,
-            &right_indices,
+            left_indices,
+            right_indices,
             output_schema,
         )?);
     }
@@ -6387,25 +6588,46 @@ fn probe_one_left_batch(
             .filter(|(_, m)| !**m)
             .map(|(i, _)| i as u32)
             .collect();
-        if !unmatched.is_empty() {
-            for range in take_output_ranges(left_batch, &unmatched) {
-                let idx = UInt32Array::from(unmatched[range].to_vec());
-                let null_len = idx.len();
-                let mut cols: Vec<ArrayRef> = Vec::new();
-                for col_i in 0..left_batch.num_columns() {
-                    cols.push(compute::take(left_batch.column(col_i), &idx, None)?);
-                }
-                for col_i in 0..right_batch.num_columns() {
-                    cols.push(arrow::array::new_null_array(
-                        right_batch.column(col_i).data_type(),
-                        null_len,
-                    ));
-                }
-                out.push(RecordBatch::try_new(output_schema.clone(), cols)?);
-            }
-        }
+        let right_types: Vec<ArrowDataType> = right_batch
+            .columns()
+            .iter()
+            .map(|c| c.data_type().clone())
+            .collect();
+        out.extend(unmatched_left_rows(
+            left_batch,
+            &unmatched,
+            &right_types,
+            output_schema,
+        )?);
     }
 
+    Ok(out)
+}
+
+/// The `unmatched` rows of `left_batch`, padded with NULL right columns
+/// of `right_types` (LEFT/FULL output for left rows with no match).
+fn unmatched_left_rows(
+    left_batch: &RecordBatch,
+    unmatched: &[u32],
+    right_types: &[ArrowDataType],
+    output_schema: &Arc<Schema>,
+) -> Result<Vec<RecordBatch>, ExecutionError> {
+    let mut out = Vec::new();
+    if unmatched.is_empty() {
+        return Ok(out);
+    }
+    for range in take_output_ranges(left_batch, unmatched) {
+        let idx = UInt32Array::from(unmatched[range].to_vec());
+        let null_len = idx.len();
+        let mut cols: Vec<ArrayRef> = Vec::new();
+        for col_i in 0..left_batch.num_columns() {
+            cols.push(compute::take(left_batch.column(col_i), &idx, None)?);
+        }
+        for dt in right_types {
+            cols.push(arrow::array::new_null_array(dt, null_len));
+        }
+        out.push(RecordBatch::try_new(output_schema.clone(), cols)?);
+    }
     Ok(out)
 }
 
@@ -12264,5 +12486,281 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0], (DynamicFilterId(7), Domain::All));
+    }
+
+    /// Two-column `(k, v)` Int32 source with a nullable key, one batch
+    /// per chunk.
+    fn kv_source(name: &str, chunks: Vec<Vec<(Option<i32>, i32)>>) -> Arc<dyn ExecutionPlan> {
+        let kname = format!("{name}_k");
+        let vname = format!("{name}_v");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(&kname, ArrowDataType::Int32, true),
+            Field::new(&vname, ArrowDataType::Int32, false),
+        ]));
+        let batches: Vec<RecordBatch> = chunks
+            .into_iter()
+            .map(|rows| {
+                let k: Int32Array = rows.iter().map(|r| r.0).collect();
+                let v: Int32Array = rows.iter().map(|r| Some(r.1)).collect();
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(k), Arc::new(v)]).unwrap()
+            })
+            .collect();
+        let ds = InMemoryDataSource::new(
+            vec![
+                ColumnInfo {
+                    name: kname,
+                    data_type: DataType::Int32,
+                    nullable: true,
+                },
+                ColumnInfo {
+                    name: vname,
+                    data_type: DataType::Int32,
+                    nullable: false,
+                },
+            ],
+            batches,
+        );
+        Arc::new(ScanExec {
+            source: Arc::new(ds),
+            _table_name: name.into(),
+            scan_context: ScanContext::default(),
+            dynamic_filters: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+            dynamic_filter_collector: None,
+            dynamic_filtering_enabled: false,
+            dynamic_filtering_wait_timeout: std::time::Duration::from_secs(10),
+            scan_task_index: 0,
+            scan_task_count: 1,
+        })
+    }
+
+    type OuterRow = (Option<i32>, Option<i32>, Option<i32>, Option<i32>);
+
+    /// Run `left JOIN right ON l_k = r_k [AND l_v < r_v]` on `pool` and
+    /// return its rows sorted. `probe_partitions > 1` takes the shared
+    /// build path (INNER/LEFT only); 1 takes `execute_single`.
+    async fn run_outer_join(
+        join_type: ast::JoinType,
+        residual: bool,
+        probe_partitions: usize,
+        left: Vec<Vec<(Option<i32>, i32)>>,
+        right: Vec<Vec<(Option<i32>, i32)>>,
+        pool: Arc<dyn crate::memory_pool::MemoryPool>,
+    ) -> Result<Vec<OuterRow>, arneb_common::error::ArnebError> {
+        let left_plan = kv_source("l", left);
+        let left_plan: Arc<dyn ExecutionPlan> = if probe_partitions > 1 {
+            Arc::new(crate::repartition::RepartitionExec::new(
+                left_plan,
+                crate::partitioning::Partitioning::RoundRobinBatch(probe_partitions),
+            ))
+        } else {
+            left_plan
+        };
+        let residual = residual.then(|| PlanExpr::BinaryOp {
+            left: Box::new(PlanExpr::Column {
+                index: 1,
+                name: "l_v".into(),
+                span: None,
+            }),
+            op: ast::BinaryOp::Lt,
+            right: Box::new(PlanExpr::Column {
+                index: 3,
+                name: "r_v".into(),
+                span: None,
+            }),
+            span: None,
+        });
+        let join = HashJoinExec {
+            left: left_plan,
+            right: kv_source("r", right),
+            join_type,
+            left_keys: vec![0],
+            right_keys: vec![0],
+            residual,
+            build_state: Default::default(),
+            peak_build_bytes: Default::default(),
+            memory_pool: pool,
+            dynamic_filter_producers: Vec::new(),
+            dynamic_filter_publisher: None,
+            dynamic_filtering_enabled: false,
+            df_targets: Vec::new(),
+        };
+        let mut streams = Vec::new();
+        for partition in 0..join.output_partitioning().partition_count() {
+            let join = &join;
+            streams.push(async move { collect_stream(join.execute(partition).await?).await });
+        }
+        // Drain every probe partition together: the round-robin
+        // repartition has bounded channels.
+        let outputs = futures::future::try_join_all(streams).await?;
+        let mut rows: Vec<OuterRow> = Vec::new();
+        for batch in outputs.into_iter().flatten() {
+            let col = |i: usize| {
+                batch
+                    .column(i)
+                    .as_primitive::<datatypes::Int32Type>()
+                    .clone()
+            };
+            let (a, b, c, d) = (col(0), col(1), col(2), col(3));
+            let get = |arr: &Int32Array, i: usize| (!arr.is_null(i)).then(|| arr.value(i));
+            rows.extend(
+                (0..batch.num_rows()).map(|i| (get(&a, i), get(&b, i), get(&c, i), get(&d, i))),
+            );
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    }
+
+    /// Left: 20 batches of 300 rows, keys 0..2000 (some twice), every
+    /// 37th key NULL. Right: 30 batches of 300 rows, keys 1000..4000
+    /// (some twice), every 41st key NULL. Values vary so the residual
+    /// keeps some pairs and drops others.
+    type KvChunks = Vec<Vec<(Option<i32>, i32)>>;
+
+    fn outer_join_inputs() -> (KvChunks, KvChunks) {
+        let left = (0..20)
+            .map(|b| {
+                (0..300)
+                    .map(|i| {
+                        let n = b * 300 + i;
+                        let k = (n % 37 != 0).then_some(n % 2_000);
+                        (k, n % 11)
+                    })
+                    .collect()
+            })
+            .collect();
+        let right = (0..30)
+            .map(|b| {
+                (0..300)
+                    .map(|i| {
+                        let n = b * 300 + i;
+                        let k = (n % 41 != 0).then_some(1_000 + n % 3_000);
+                        (k, n % 13)
+                    })
+                    .collect()
+            })
+            .collect();
+        (left, right)
+    }
+
+    /// #513: LEFT / RIGHT / FULL joins and joins with a residual had no
+    /// spill path; their build was collected whole whatever the pool
+    /// said. Under a pool the rest of the query holds, the build must now
+    /// spill (a run with spill writes forbidden fails) and every join
+    /// must return exactly the uncapped rows, including NULL keys,
+    /// duplicate keys and the residual. Headroom 0 joins every spilled
+    /// partition in one-batch chunks (the cross-chunk matched bits);
+    /// 32 KiB keeps some partitions in memory.
+    #[tokio::test]
+    async fn outer_and_residual_joins_spill_under_a_held_pool() {
+        let _g = env_test_guard().await;
+        std::env::remove_var("ARNEB_GRACE_HJ");
+        let (left, right) = outer_join_inputs();
+        let shapes = [
+            (ast::JoinType::Inner, true, 1),
+            (ast::JoinType::Inner, true, 2),
+            (ast::JoinType::Left, false, 1),
+            (ast::JoinType::Left, false, 2),
+            (ast::JoinType::Left, true, 1),
+            (ast::JoinType::Left, true, 2),
+            (ast::JoinType::Right, false, 1),
+            (ast::JoinType::Right, true, 1),
+            (ast::JoinType::Full, false, 1),
+            (ast::JoinType::Full, true, 1),
+        ];
+        for (join_type, residual, parts) in shapes {
+            let label = format!("{join_type:?} residual={residual} probe_partitions={parts}");
+            let expected = run_outer_join(
+                join_type,
+                residual,
+                parts,
+                left.clone(),
+                right.clone(),
+                Arc::new(crate::memory_pool::UnboundedMemoryPool::new()),
+            )
+            .await
+            .unwrap();
+            assert!(!expected.is_empty(), "{label}");
+            for headroom in [0usize, 32 * 1024] {
+                let held_pool = || {
+                    let limit = 64 << 20;
+                    let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+                        Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit));
+                    let mut rest = crate::memory_pool::MemoryConsumer::new("rest_of_query")
+                        .register(Arc::clone(&pool));
+                    rest.try_grow(limit - headroom).unwrap();
+                    (pool, rest)
+                };
+                let (pool, rest) = held_pool();
+                let actual = run_outer_join(
+                    join_type,
+                    residual,
+                    parts,
+                    left.clone(),
+                    right.clone(),
+                    Arc::clone(&pool),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label} headroom {headroom}: {e}"));
+                assert_eq!(actual, expected, "{label} headroom {headroom}");
+                assert_eq!(pool.reserved(), rest.size(), "{label} headroom {headroom}");
+
+                let (pool, _rest) = held_pool();
+                let _no_spill = crate::spill::forbid_spill_writes_for_test();
+                let forbidden = run_outer_join(
+                    join_type,
+                    residual,
+                    parts,
+                    left.clone(),
+                    right.clone(),
+                    pool,
+                )
+                .await;
+                assert!(
+                    forbidden.is_err(),
+                    "{label} headroom {headroom}: the capped join must take the spill path"
+                );
+            }
+        }
+    }
+
+    /// Empty sides under a held pool: an empty probe must still emit
+    /// every build row for RIGHT/FULL (including the spilled ones), and
+    /// an empty build must pad every probe row for LEFT/FULL.
+    #[tokio::test]
+    async fn outer_join_spill_handles_empty_sides() {
+        let _g = env_test_guard().await;
+        std::env::remove_var("ARNEB_GRACE_HJ");
+        let (left, right) = outer_join_inputs();
+        for join_type in [
+            ast::JoinType::Inner,
+            ast::JoinType::Left,
+            ast::JoinType::Right,
+            ast::JoinType::Full,
+        ] {
+            for (l, r) in [(Vec::new(), right.clone()), (left.clone(), Vec::new())] {
+                let expected = run_outer_join(
+                    join_type,
+                    false,
+                    1,
+                    l.clone(),
+                    r.clone(),
+                    Arc::new(crate::memory_pool::UnboundedMemoryPool::new()),
+                )
+                .await
+                .unwrap();
+                let limit = 64 << 20;
+                let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+                    Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit));
+                let mut rest = crate::memory_pool::MemoryConsumer::new("rest_of_query")
+                    .register(Arc::clone(&pool));
+                rest.try_grow(limit).unwrap();
+                let actual = run_outer_join(join_type, false, 1, l, r, Arc::clone(&pool))
+                    .await
+                    .unwrap();
+                assert_eq!(actual, expected, "{join_type:?}");
+                assert_eq!(pool.reserved(), rest.size(), "{join_type:?}");
+            }
+        }
     }
 }

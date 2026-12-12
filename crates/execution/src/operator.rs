@@ -3774,18 +3774,7 @@ impl ExecutionPlan for SortExec {
         }
 
         let t_sort = Instant::now();
-        let sort_columns: Vec<arrow::compute::SortColumn> = self
-            .order_by
-            .iter()
-            .map(|s| {
-                Ok(arrow::compute::SortColumn {
-                    values: evaluate_sort_key(s, &combined)?,
-                    options: Some(sort_options(s)),
-                })
-            })
-            .collect::<Result<_, ExecutionError>>()?;
-
-        let indices = compute::lexsort_to_indices(&sort_columns, None)?;
+        let indices = sort_indices(&combined, &self.order_by)?;
         let sort_ms = t_sort.elapsed().as_millis() as u64;
 
         let t_take = Instant::now();
@@ -3806,6 +3795,7 @@ impl ExecutionPlan for SortExec {
             take_ms,
             rows = n_rows as u64,
             batches = n_batches as u64,
+            pool_peak_bytes = self.memory_pool.reserved_peak(),
             "SortExec phases"
         );
         Ok(profile_stream(
@@ -3818,6 +3808,22 @@ impl ExecutionPlan for SortExec {
     fn display_name(&self) -> &str {
         "SortExec"
     }
+}
+
+pub(crate) fn sort_indices(
+    batch: &RecordBatch,
+    order_by: &[SortExpr],
+) -> Result<UInt32Array, ExecutionError> {
+    let sort_columns = order_by
+        .iter()
+        .map(|sort| {
+            Ok(arrow::compute::SortColumn {
+                values: evaluate_sort_key(sort, batch)?,
+                options: Some(sort_options(sort)),
+            })
+        })
+        .collect::<Result<Vec<_>, ExecutionError>>()?;
+    Ok(compute::lexsort_to_indices(&sort_columns, None)?)
 }
 
 // ===========================================================================

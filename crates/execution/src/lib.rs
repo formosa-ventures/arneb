@@ -32,6 +32,7 @@ pub mod merge;
 pub use arneb_common::memory_pool;
 mod operator;
 mod optimizer;
+mod parallel_sort;
 pub mod partitioning;
 mod planner;
 mod project_set;
@@ -64,7 +65,7 @@ pub use operator::ExecutionPlan;
 pub use optimizer::{OptimizationRule, PhysicalPlanOptimizer};
 pub use partitioning::Partitioning;
 pub use planner::{
-    prune_for_columns, prune_for_columns_with_exchange_fallback, ExecutionContext,
+    init_sort_mode, prune_for_columns, prune_for_columns_with_exchange_fallback, ExecutionContext,
     DEFAULT_DYNAMIC_FILTERING_WAIT_TIMEOUT,
 };
 pub use repartition::RepartitionExec;

@@ -10,12 +10,13 @@ use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::SortExpr;
-use arrow::array::RecordBatch;
-use arrow::compute::interleave_record_batch;
+use arrow::array::{Array, ArrayRef, PrimitiveArray, RecordBatch};
+use arrow::buffer::Buffer;
+use arrow::compute::{interleave, interleave_record_batch};
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Decimal128Type, Decimal64Type, Field, Float32Type,
-    Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Schema, SchemaRef, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal64Type, Field,
+    Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Schema, SchemaRef,
+    TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
 use arrow::record_batch::RecordBatchOptions;
@@ -24,11 +25,11 @@ use futures::future::try_join_all;
 use futures::Stream;
 
 use crate::datasource::column_info_to_arrow_schema;
-use crate::loser_tree::LoserTree;
+use crate::loser_tree::{LoserTree, TreeEntry};
 use crate::operator::{record_batch_bytes, ExecutionPlan, COALESCE_TARGET_ROWS};
 use crate::sort_comparator::{
-    direct_sort_key_type, BooleanComparator, MergeComparator, PrimitiveComparator, RowComparator,
-    StringComparator, StringViewComparator,
+    direct_sort_key_type, BooleanComparator, CachedKey, MergeComparator, PrimitiveComparator,
+    RowComparator, StringComparator, StringViewComparator,
 };
 
 /// Output buffering and row limit for a merge.
@@ -71,7 +72,7 @@ pub enum MergeState {
 #[derive(Debug)]
 pub struct MergeExec {
     inputs: Vec<Option<Arc<dyn ExecutionPlan>>>,
-    order_by: Vec<SortExpr>,
+    order_by: Arc<[SortExpr]>,
     output_schema: Vec<ColumnInfo>,
     config: MergeConfig,
     memory_pool: Arc<dyn MemoryPool>,
@@ -83,6 +84,17 @@ impl MergeExec {
     pub fn new(
         inputs: Vec<Arc<dyn ExecutionPlan>>,
         order_by: Vec<SortExpr>,
+        output_schema: Vec<ColumnInfo>,
+        config: MergeConfig,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self::with_shared_order(inputs, order_by.into(), output_schema, config, memory_pool)
+    }
+
+    /// Create a merge with sort expressions shared by the upstream sorters.
+    pub(crate) fn with_shared_order(
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        order_by: Arc<[SortExpr]>,
         output_schema: Vec<ColumnInfo>,
         config: MergeConfig,
         memory_pool: Arc<dyn MemoryPool>,
@@ -113,13 +125,22 @@ impl ExecutionPlan for MergeExec {
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
         let streams = open_merge_inputs(&self.inputs, partition, self.config).await?;
         let schema = merge_schema(&streams, &self.output_schema)?;
-        dispatch_comparator(
+        let stream = dispatch_comparator(
             streams,
             &self.order_by,
             schema,
             self.config,
             self.memory_pool.clone(),
-        )
+        )?;
+        if tracing::enabled!(target: "arneb::profile", tracing::Level::INFO) {
+            Ok(crate::operator::profile_stream(
+                "MergeExec",
+                partition,
+                stream,
+            ))
+        } else {
+            Ok(stream)
+        }
     }
 
     fn display_name(&self) -> &str {
@@ -206,7 +227,7 @@ fn merge_schema(
 
 fn dispatch_comparator(
     streams: Vec<Option<SendableRecordBatchStream>>,
-    order_by: &[SortExpr],
+    order_by: &Arc<[SortExpr]>,
     schema: SchemaRef,
     config: MergeConfig,
     pool: Arc<dyn MemoryPool>,
@@ -216,6 +237,19 @@ fn dispatch_comparator(
             dispatch_fan_in(
                 streams,
                 <$comparator>::new(order_by[0].clone()),
+                None,
+                schema,
+                config,
+                pool,
+            )
+        };
+    }
+    macro_rules! cached {
+        ($type:ty) => {
+            dispatch_fan_in(
+                streams,
+                PrimitiveComparator::<$type>::new(order_by[0].clone()),
+                Some(PrimitiveComparator::<$type>::cached_key),
                 schema,
                 config,
                 pool,
@@ -223,31 +257,31 @@ fn dispatch_comparator(
         };
     }
     match direct_sort_key_type(order_by, &schema) {
-        Some(DataType::Int8) => native!(PrimitiveComparator<Int8Type>),
-        Some(DataType::Int16) => native!(PrimitiveComparator<Int16Type>),
-        Some(DataType::Int32) => native!(PrimitiveComparator<Int32Type>),
-        Some(DataType::Int64) => native!(PrimitiveComparator<Int64Type>),
-        Some(DataType::UInt8) => native!(PrimitiveComparator<UInt8Type>),
-        Some(DataType::UInt16) => native!(PrimitiveComparator<UInt16Type>),
-        Some(DataType::UInt32) => native!(PrimitiveComparator<UInt32Type>),
-        Some(DataType::UInt64) => native!(PrimitiveComparator<UInt64Type>),
-        Some(DataType::Float32) => native!(PrimitiveComparator<Float32Type>),
-        Some(DataType::Float64) => native!(PrimitiveComparator<Float64Type>),
-        Some(DataType::Decimal64(_, _)) => native!(PrimitiveComparator<Decimal64Type>),
+        Some(DataType::Int8) => cached!(Int8Type),
+        Some(DataType::Int16) => cached!(Int16Type),
+        Some(DataType::Int32) => cached!(Int32Type),
+        Some(DataType::Int64) => cached!(Int64Type),
+        Some(DataType::UInt8) => cached!(UInt8Type),
+        Some(DataType::UInt16) => cached!(UInt16Type),
+        Some(DataType::UInt32) => cached!(UInt32Type),
+        Some(DataType::UInt64) => cached!(UInt64Type),
+        Some(DataType::Float32) => cached!(Float32Type),
+        Some(DataType::Float64) => cached!(Float64Type),
+        Some(DataType::Decimal64(_, _)) => cached!(Decimal64Type),
         Some(DataType::Decimal128(_, _)) => native!(PrimitiveComparator<Decimal128Type>),
-        Some(DataType::Date32) => native!(PrimitiveComparator<Date32Type>),
-        Some(DataType::Date64) => native!(PrimitiveComparator<Date64Type>),
+        Some(DataType::Date32) => cached!(Date32Type),
+        Some(DataType::Date64) => cached!(Date64Type),
         Some(DataType::Timestamp(TimeUnit::Second, _)) => {
-            native!(PrimitiveComparator<TimestampSecondType>)
+            cached!(TimestampSecondType)
         }
         Some(DataType::Timestamp(TimeUnit::Millisecond, _)) => {
-            native!(PrimitiveComparator<TimestampMillisecondType>)
+            cached!(TimestampMillisecondType)
         }
         Some(DataType::Timestamp(TimeUnit::Microsecond, _)) => {
-            native!(PrimitiveComparator<TimestampMicrosecondType>)
+            cached!(TimestampMicrosecondType)
         }
         Some(DataType::Timestamp(TimeUnit::Nanosecond, _)) => {
-            native!(PrimitiveComparator<TimestampNanosecondType>)
+            cached!(TimestampNanosecondType)
         }
         Some(DataType::Boolean) => native!(BooleanComparator),
         Some(DataType::Utf8) => native!(StringComparator<i32>),
@@ -255,7 +289,8 @@ fn dispatch_comparator(
         Some(DataType::Utf8View) => native!(StringViewComparator),
         _ => dispatch_fan_in(
             streams,
-            RowComparator::new(order_by.to_vec()),
+            RowComparator::with_shared_order(Arc::clone(order_by)),
+            None,
             schema,
             config,
             pool,
@@ -264,10 +299,18 @@ fn dispatch_comparator(
 }
 
 const MAX_MERGE_WAYS: usize = 64;
+// Independent of tree fan-in: a flush may refer to multiple batches per lane.
+const INLINE_OUTPUT_SOURCES: usize = 64;
+// Common fixed-width batches can account for their buffers without allocating.
+const INLINE_BUFFER_CAPACITY: usize = 32;
+// A partial zero-copy output may retain at most twice its estimated
+// materialized fixed-width data size.
+const MAX_SLICE_RETENTION_RATIO: usize = 2;
 
 fn dispatch_fan_in<C: MergeComparator>(
     mut streams: Vec<Option<SendableRecordBatchStream>>,
     comparator: C,
+    key_reader: Option<HeadKeyReader<C>>,
     schema: SchemaRef,
     config: MergeConfig,
     pool: Arc<dyn MemoryPool>,
@@ -286,6 +329,7 @@ fn dispatch_fan_in<C: MergeComparator>(
             groups.push(Some(dispatch_capacity(
                 group,
                 comparator.clone(),
+                key_reader,
                 schema.clone(),
                 config,
                 pool.clone(),
@@ -293,19 +337,20 @@ fn dispatch_fan_in<C: MergeComparator>(
         }
         streams = groups;
     }
-    dispatch_capacity(streams, comparator, schema, config, pool)
+    dispatch_capacity(streams, comparator, key_reader, schema, config, pool)
 }
 
 fn dispatch_capacity<C: MergeComparator>(
     streams: Vec<Option<SendableRecordBatchStream>>,
     comparator: C,
+    key_reader: Option<HeadKeyReader<C>>,
     schema: SchemaRef,
     config: MergeConfig,
     pool: Arc<dyn MemoryPool>,
 ) -> Result<SendableRecordBatchStream, ExecutionError> {
     macro_rules! tree {
         ($capacity:literal) => {
-            open_tree::<$capacity, C>(streams, comparator, schema, config, pool)
+            open_tree::<$capacity, C>(streams, comparator, key_reader, schema, config, pool)
         };
     }
     match streams.len() {
@@ -322,6 +367,7 @@ fn dispatch_capacity<C: MergeComparator>(
 fn open_tree<const K: usize, C: MergeComparator>(
     mut streams: Vec<Option<SendableRecordBatchStream>>,
     comparator: C,
+    key_reader: Option<HeadKeyReader<C>>,
     schema: SchemaRef,
     config: MergeConfig,
     pool: Arc<dyn MemoryPool>,
@@ -336,7 +382,7 @@ fn open_tree<const K: usize, C: MergeComparator>(
         .try_into()
         .map_err(|_| ExecutionError::InvalidOperation("MergeExec input count mismatch".into()))?;
     Ok(Box::pin(LoserTreeMergeExec::<K, C>::merge_opened_streams(
-        streams, comparator, schema, config, pool,
+        streams, comparator, key_reader, schema, config, pool,
     )?))
 }
 
@@ -384,6 +430,7 @@ impl<const K: usize, C: MergeComparator> LoserTreeMergeExec<K, C> {
         Self::merge_opened_streams(
             streams,
             self.comparator.clone(),
+            None,
             schema,
             self.config,
             Arc::clone(&self.memory_pool),
@@ -392,6 +439,7 @@ impl<const K: usize, C: MergeComparator> LoserTreeMergeExec<K, C> {
     fn merge_opened_streams(
         streams: [Option<SendableRecordBatchStream>; K],
         comparator: C,
+        key_reader: Option<HeadKeyReader<C>>,
         schema: SchemaRef,
         config: MergeConfig,
         pool: Arc<dyn MemoryPool>,
@@ -411,15 +459,22 @@ impl<const K: usize, C: MergeComparator> LoserTreeMergeExec<K, C> {
         } else {
             0
         };
-        let buffer = OutputBuffer::new(capacity, config.max_buffer_bytes, &pool)?;
+        let buffer = OutputBuffer::new(
+            capacity,
+            streams.iter().flatten().count(),
+            config.max_buffer_bytes,
+            &pool,
+        )?;
         Ok(MergeStream {
             inputs: streams.map(|stream| InputCursor { stream, head: None }),
             comparator,
             schema,
             pool,
             tree: None,
+            key_reader,
             pending_replay: None,
             buffer,
+            scratch: BatchMemoryScratch::default(),
             limit: config.limit,
             selected_rows: 0,
             state,
@@ -456,10 +511,10 @@ struct RetainedBatch {
 }
 
 struct PreparedBatch<T> {
-    batch: Arc<RetainedBatch>,
+    batch: RetainedBatch,
     keys: T,
     row: usize,
-    _key_reservation: MemoryReservation,
+    _key_reservation: Option<MemoryReservation>,
 }
 
 struct InputCursor<T> {
@@ -470,7 +525,10 @@ struct InputCursor<T> {
 /// Selectors into retained Arrow batches. An exhausted input batch stays
 /// alive only until the next flush if it contributes to the output.
 struct OutputBuffer<const K: usize> {
-    batches: Vec<Arc<RetainedBatch>>,
+    // A source below K is an active lane. Larger values index retired
+    // batches (source - K). Selectors reference this list, not the lane.
+    sources: Vec<usize>,
+    retired: Vec<RetainedBatch>,
     indices: Vec<(usize, usize)>,
     slots: [Option<usize>; K],
     retired_bytes: usize,
@@ -482,28 +540,32 @@ struct OutputBuffer<const K: usize> {
 impl<const K: usize> OutputBuffer<K> {
     fn new(
         capacity: usize,
+        fan_in: usize,
         max_buffer_bytes: usize,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Self, ExecutionError> {
+        let source_capacity = capacity.min(fan_in);
         let mut reservation = MemoryConsumer::new("MergeExec.output").register(pool.clone());
         let bytes = capacity
-            .checked_mul(
-                std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<Arc<RetainedBatch>>(),
-            )
+            .checked_mul(std::mem::size_of::<(usize, usize)>())
+            .and_then(|bytes| {
+                bytes.checked_add(source_capacity.checked_mul(std::mem::size_of::<usize>())?)
+            })
             .ok_or_else(|| {
                 ExecutionError::ResourceExhausted("MergeExec buffer size overflow".into())
             })?;
         reservation.try_grow(bytes)?;
         let mut indices = Vec::new();
-        let mut batches = Vec::new();
+        let mut sources = Vec::new();
         indices
             .try_reserve_exact(capacity)
             .map_err(|err| ExecutionError::ResourceExhausted(err.to_string()))?;
-        batches
-            .try_reserve_exact(capacity)
+        sources
+            .try_reserve_exact(source_capacity)
             .map_err(|err| ExecutionError::ResourceExhausted(err.to_string()))?;
         Ok(Self {
-            batches,
+            sources,
+            retired: Vec::new(),
             indices,
             slots: [None; K],
             retired_bytes: 0,
@@ -513,19 +575,38 @@ impl<const K: usize> OutputBuffer<K> {
         })
     }
 
-    fn push(&mut self, lane: usize, batch: &Arc<RetainedBatch>, row: usize) {
-        let slot = *self.slots[lane].get_or_insert_with(|| {
-            let slot = self.batches.len();
-            self.batches.push(Arc::clone(batch));
+    fn push(&mut self, lane: usize, row: usize) -> Result<(), ExecutionError> {
+        let slot = if let Some(slot) = self.slots[lane] {
             slot
-        });
+        } else {
+            reserve_merge_slot(&mut self.sources, self.capacity, &mut self.reservation)?;
+            let slot = self.sources.len();
+            self.sources.push(lane);
+            self.slots[lane] = Some(slot);
+            slot
+        };
         self.indices.push((slot, row));
+        Ok(())
     }
 
-    fn retire(&mut self, lane: usize) {
+    // Reserve before moving the current head, so a budget failure can flush
+    // the selected rows directly while the head is still available.
+    fn prepare_retire(&mut self) -> Result<(), ExecutionError> {
+        reserve_merge_slot(&mut self.retired, self.capacity, &mut self.reservation)
+    }
+
+    fn retire(&mut self, lane: usize, batch: RetainedBatch) {
         if let Some(slot) = self.slots[lane].take() {
-            self.retired_bytes = self.retired_bytes.saturating_add(self.batches[slot].bytes);
+            self.retired_bytes = self.retired_bytes.saturating_add(batch.bytes);
+            self.sources[slot] = K + self.retired.len();
+            self.retired.push(batch);
         }
+    }
+
+    fn should_flush(&self, retiring_bytes: usize) -> bool {
+        let retired_bytes = self.retired_bytes.saturating_add(retiring_bytes);
+        self.indices.len() >= self.capacity
+            || (retired_bytes != 0 && retired_bytes >= self.max_buffer_bytes)
     }
 
     fn is_empty(&self) -> bool {
@@ -537,23 +618,90 @@ impl<const K: usize> OutputBuffer<K> {
         !self.is_empty() && self.indices.len() >= self.capacity.div_ceil(2)
     }
 
-    fn should_flush(&self) -> bool {
-        self.indices.len() >= self.capacity
-            || (self.retired_bytes != 0 && self.retired_bytes >= self.max_buffer_bytes)
-    }
-
-    fn flush(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
+    fn flush<T>(
+        &mut self,
+        inputs: &mut [InputCursor<T>; K],
+    ) -> Result<Option<RecordBatch>, ExecutionError> {
         if self.is_empty() {
             return Ok(None);
         }
-        let batches: Vec<_> = self.batches.iter().map(|batch| &batch.batch).collect();
-        let result = interleave_record_batch(&batches, &self.indices)?;
+        if self.sources.len() == 1 {
+            let source = self.sources[0];
+            let retained = if source < K {
+                &inputs[source]
+                    .head
+                    .as_ref()
+                    .expect("active merge batch")
+                    .batch
+            } else {
+                &self.retired[source - K]
+            };
+            let batch = &retained.batch;
+            let first_row = self.indices[0].1;
+            let len = self.indices.len();
+            // Merge advances each batch in order, so a single source implies
+            // a contiguous range without scanning the selectors.
+            debug_assert_eq!(self.indices[len - 1], (0, first_row + len - 1));
+            if can_slice_output(retained, len) {
+                let result = if first_row == 0 && len == batch.num_rows() {
+                    if source >= K {
+                        // Transfer an exhausted whole batch, including its
+                        // column vector, rather than cloning even its refs.
+                        debug_assert_eq!(source - K, self.retired.len() - 1);
+                        self.retired.pop().expect("retired merge batch").batch
+                    } else if inputs[source]
+                        .head
+                        .as_ref()
+                        .is_some_and(|head| head.row == len)
+                    {
+                        // The head has been consumed and need not enter retired storage.
+                        inputs[source]
+                            .head
+                            .take()
+                            .expect("exhausted merge batch")
+                            .batch
+                            .batch
+                    } else {
+                        batch.clone()
+                    }
+                } else {
+                    batch.slice(first_row, len)
+                };
+                self.clear();
+                return Ok(Some(result));
+            }
+        }
+        let source_batch = |source: usize| {
+            if source < K {
+                &inputs[source]
+                    .head
+                    .as_ref()
+                    .expect("active merge batch")
+                    .batch
+                    .batch
+            } else {
+                &self.retired[source - K].batch
+            }
+        };
+        // Keep the common small-source flush allocation-free. A flush with
+        // many tiny retired batches can exceed the fan-in, so retain a fallback.
+        let result = if self.sources.len() <= INLINE_OUTPUT_SOURCES {
+            let mut batches = [source_batch(self.sources[0]); INLINE_OUTPUT_SOURCES];
+            for (batch, &source) in batches.iter_mut().zip(&self.sources) {
+                *batch = source_batch(source);
+            }
+            materialize_merge_batch(&batches[..self.sources.len()], &self.indices)?
+        } else {
+            let batches: Vec<_> = self.sources.iter().map(|&s| source_batch(s)).collect();
+            interleave_record_batch(&batches, &self.indices)?
+        };
         self.clear();
         Ok(Some(result))
     }
 
     fn clear(&mut self) {
-        self.batches.clear();
+        self.sources.clear();
+        self.retired.clear();
         self.indices.clear();
         self.slots.fill(None);
         self.retired_bytes = 0;
@@ -561,10 +709,216 @@ impl<const K: usize> OutputBuffer<K> {
 
     fn release(&mut self) {
         self.clear();
-        self.batches = Vec::new();
+        self.sources = Vec::new();
+        self.retired = Vec::new();
         self.indices = Vec::new();
         self.reservation.free();
     }
+}
+
+/// Grow reusable output bookkeeping only as needed, charging its capacity
+/// to the existing reservation. No data buffers are copied.
+fn reserve_merge_slot<T>(
+    storage: &mut Vec<T>,
+    limit: usize,
+    reservation: &mut MemoryReservation,
+) -> Result<(), ExecutionError> {
+    if storage.len() < storage.capacity() {
+        return Ok(());
+    }
+    let old = storage.capacity();
+    let next = old.saturating_mul(2).max(1).min(limit);
+    let additional = next.checked_sub(old).filter(|&n| n != 0).ok_or_else(|| {
+        ExecutionError::ResourceExhausted("MergeExec output bookkeeping limit exceeded".into())
+    })?;
+    let bytes = additional
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| {
+            ExecutionError::ResourceExhausted("MergeExec output bookkeeping size overflow".into())
+        })?;
+    reservation.try_grow(bytes)?;
+    if let Err(err) = storage.try_reserve_exact(additional) {
+        reservation.shrink(bytes);
+        return Err(ExecutionError::ResourceExhausted(err.to_string()));
+    }
+    Ok(())
+}
+
+/// Whole batches transfer ownership. Partial slices use the retained
+/// allocation size, not just a row-count heuristic. Variable-width and
+/// nested columns have no cheap reliable output-size estimate, so copy them.
+fn can_slice_output(retained: &RetainedBatch, rows: usize) -> bool {
+    if rows == retained.batch.num_rows() {
+        return true;
+    }
+    let mut materialized_bytes = 0usize;
+    for column in retained.batch.columns() {
+        let Some(width) = column.data_type().primitive_width() else {
+            return false;
+        };
+        materialized_bytes = materialized_bytes.saturating_add(width.saturating_mul(rows));
+        if column.nulls().is_some() {
+            materialized_bytes = materialized_bytes.saturating_add(rows.div_ceil(8));
+        }
+    }
+    retained.bytes <= materialized_bytes.saturating_mul(MAX_SLICE_RETENTION_RATIO)
+}
+
+/// Materialize a non-null fixed-width primitive column without allocating
+/// Arrow's temporary typed-array reference vector. The output values must
+/// still have independent ownership; previously emitted batches may be live.
+fn gather_primitive<T: ArrowPrimitiveType>(
+    arrays: &[&dyn Array],
+    indices: &[(usize, usize)],
+) -> Option<ArrayRef> {
+    let mut values = [&[][..]; INLINE_OUTPUT_SOURCES];
+    let data_type = arrays.first()?.data_type();
+    for (slot, array) in values.iter_mut().zip(arrays) {
+        let array = array.as_any().downcast_ref::<PrimitiveArray<T>>()?;
+        if array.data_type() != data_type || array.null_count() != 0 {
+            return None;
+        }
+        *slot = array.values().as_ref();
+    }
+    let mut output = Vec::with_capacity(indices.len());
+    // Independent loads preserve the memory-level parallelism of Arrow's
+    // primitive interleave, without an extra heap allocation for typed refs.
+    let (chunks, remainder) = indices.as_chunks::<8>();
+    for chunk in chunks {
+        output.extend([
+            values[chunk[0].0][chunk[0].1],
+            values[chunk[1].0][chunk[1].1],
+            values[chunk[2].0][chunk[2].1],
+            values[chunk[3].0][chunk[3].1],
+            values[chunk[4].0][chunk[4].1],
+            values[chunk[5].0][chunk[5].1],
+            values[chunk[6].0][chunk[6].1],
+            values[chunk[7].0][chunk[7].1],
+        ]);
+    }
+    output.extend(remainder.iter().map(|&(source, row)| values[source][row]));
+    Some(Arc::new(
+        PrimitiveArray::<T>::new(output.into(), None).with_data_type(data_type.clone()),
+    ))
+}
+
+/// The common <=64-source case keeps per-column reference lists on the
+/// stack. Arrow remains responsible for nullable and unsupported arrays.
+fn materialize_merge_batch(
+    batches: &[&RecordBatch],
+    indices: &[(usize, usize)],
+) -> Result<RecordBatch, ExecutionError> {
+    let first = batches[0];
+    let schema = first.schema_ref();
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for i in 0..schema.fields().len() {
+        let mut arrays = [first.column(i).as_ref(); INLINE_OUTPUT_SOURCES];
+        for (slot, batch) in arrays.iter_mut().zip(batches) {
+            *slot = batch.column(i).as_ref();
+        }
+        let arrays = &arrays[..batches.len()];
+        macro_rules! gather {
+            ($t:ty) => {
+                gather_primitive::<$t>(arrays, indices)
+            };
+        }
+        let gathered = arrow::array::downcast_primitive! {
+            arrays[0].data_type() => (gather),
+            _ => None,
+        };
+        columns.push(match gathered {
+            Some(array) => array,
+            None => interleave(arrays, indices)?,
+        });
+    }
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(indices.len())),
+    )?)
+}
+
+/// Merge-local, allocation-free scratch for common fixed-width batches.
+/// The common memory sizer is still authoritative for unsupported shapes or
+/// batches with more buffers than the inline scratch can hold.
+#[derive(Default)]
+struct BatchMemoryScratch {
+    seen: [usize; INLINE_BUFFER_CAPACITY],
+    len: usize,
+    bytes: usize,
+}
+
+impl BatchMemoryScratch {
+    fn add(&mut self, buffer: &Buffer) -> bool {
+        let key = buffer.data_ptr().as_ptr() as usize;
+        if self.seen[..self.len].contains(&key) {
+            return true;
+        }
+        let Some(slot) = self.seen.get_mut(self.len) else {
+            return false;
+        };
+        *slot = key;
+        self.len += 1;
+        self.bytes += buffer.capacity();
+        true
+    }
+
+    fn primitive<T: ArrowPrimitiveType>(&mut self, array: &dyn Array) -> bool {
+        let Some(array) = array.as_any().downcast_ref::<PrimitiveArray<T>>() else {
+            return false;
+        };
+        self.add(array.values().inner())
+            && array.nulls().is_none_or(|nulls| self.add(nulls.buffer()))
+    }
+
+    fn measure(&mut self, batch: &RecordBatch) -> usize {
+        self.len = 0;
+        self.bytes = 0;
+        for column in batch.columns() {
+            let array = column.as_ref();
+            macro_rules! measure {
+                ($t:ty) => {
+                    self.primitive::<$t>(array)
+                };
+            }
+            let supported = arrow::array::downcast_primitive! {
+                array.data_type() => (measure),
+                _ => false,
+            };
+            if !supported {
+                return record_batch_bytes(batch);
+            }
+        }
+        self.bytes
+    }
+}
+
+type HeadKeyReader<C> = fn(&C, &<C as MergeComparator>::Keys, usize) -> CachedKey;
+
+enum MergeTree<const K: usize> {
+    // The indirect tree treats absent heads as logical MaxSource in its
+    // comparator. Keep its entries index-only for custom and row comparators.
+    Indexed(LoserTree<K, ()>),
+    Cached(LoserTree<K, CachedKey>),
+}
+
+impl<const K: usize> MergeTree<K> {
+    fn winner(&self) -> Option<usize> {
+        match self {
+            Self::Indexed(tree) => tree.winner().map(|entry| entry.lane),
+            Self::Cached(tree) => tree
+                .winner()
+                .filter(|entry| entry.key != CachedKey::Max)
+                .map(|entry| entry.lane),
+        }
+    }
+}
+
+#[inline]
+fn compare_cached(left: TreeEntry<CachedKey>, right: TreeEntry<CachedKey>) -> Ordering {
+    left.key
+        .cmp(&right.key)
+        .then_with(|| left.lane.cmp(&right.lane))
 }
 
 /// Pull-based stream retaining one current batch per input and a bounded
@@ -574,9 +928,11 @@ pub struct MergeStream<const K: usize, C: MergeComparator> {
     comparator: C,
     schema: SchemaRef,
     pool: Arc<dyn MemoryPool>,
-    tree: Option<LoserTree<K>>,
+    tree: Option<MergeTree<K>>,
+    key_reader: Option<HeadKeyReader<C>>,
     pending_replay: Option<usize>,
     buffer: OutputBuffer<K>,
+    scratch: BatchMemoryScratch,
     limit: Option<usize>,
     selected_rows: usize,
     state: MergeState,
@@ -613,32 +969,34 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
                     if batch.num_rows() == 0 {
                         continue;
                     }
-                    let batch = if batch.schema() == self.schema {
+                    let batch = if batch.schema_ref() == &self.schema {
                         batch
                     } else {
-                        let options =
-                            RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-                        RecordBatch::try_new_with_options(
-                            self.schema.clone(),
-                            batch.columns().to_vec(),
-                            &options,
-                        )
-                        .map_err(ExecutionError::from)?
+                        let (_, columns, rows) = batch.into_parts();
+                        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+                        RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
+                            .map_err(ExecutionError::from)?
                     };
-                    let bytes = record_batch_bytes(&batch);
+                    let bytes = self.scratch.measure(&batch);
                     let mut reservation =
                         MemoryConsumer::new("MergeExec.input").register(self.pool.clone());
                     reservation.try_grow(bytes)?;
                     let keys = self.comparator.prepare(&batch)?;
-                    let mut key_reservation =
-                        MemoryConsumer::new("MergeExec.keys").register(self.pool.clone());
-                    key_reservation.try_grow(self.comparator.key_bytes(&keys))?;
+                    let key_bytes = self.comparator.key_bytes(&keys);
+                    let key_reservation = if key_bytes == 0 {
+                        None
+                    } else {
+                        let mut r =
+                            MemoryConsumer::new("MergeExec.keys").register(self.pool.clone());
+                        r.try_grow(key_bytes)?;
+                        Some(r)
+                    };
                     cursor.head = Some(PreparedBatch {
-                        batch: Arc::new(RetainedBatch {
+                        batch: RetainedBatch {
                             batch,
                             bytes,
                             _reservation: reservation,
-                        }),
+                        },
                         keys,
                         row: 0,
                         _key_reservation: key_reservation,
@@ -651,21 +1009,28 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
         Poll::Pending
     }
 
-    fn compare(
+    fn compare_indexed(
         inputs: &[InputCursor<C::Keys>; K],
         comparator: &C,
-        left: usize,
-        right: usize,
+        left: TreeEntry<()>,
+        right: TreeEntry<()>,
     ) -> Ordering {
-        let order = match (&inputs[left].head, &inputs[right].head) {
-            (Some(left), Some(right)) => {
-                comparator.compare(&left.keys, left.row, &right.keys, right.row)
-            }
+        let order = match (&inputs[left.lane].head, &inputs[right.lane].head) {
+            (Some(a), Some(b)) => comparator.compare(&a.keys, a.row, &b.keys, b.row),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => Ordering::Equal,
         };
-        order.then_with(|| left.cmp(&right))
+        order.then_with(|| left.lane.cmp(&right.lane))
+    }
+
+    fn cached_head(&self, lane: usize, read: HeadKeyReader<C>) -> CachedKey {
+        self.inputs[lane]
+            .head
+            .as_ref()
+            .map_or(CachedKey::Max, |head| {
+                read(&self.comparator, &head.keys, head.row)
+            })
     }
 
     fn poll_initialize(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ArnebError>> {
@@ -680,17 +1045,40 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
             return Poll::Pending;
         }
 
-        self.tree = Some(LoserTree::new(|left, right| {
-            Self::compare(&self.inputs, &self.comparator, left, right)
-        }));
+        self.tree = Some(if let Some(read) = self.key_reader {
+            MergeTree::Cached(LoserTree::new(
+                std::array::from_fn(|lane| self.cached_head(lane, read)),
+                compare_cached,
+            ))
+        } else {
+            MergeTree::Indexed(LoserTree::new([(); K], |left, right| {
+                Self::compare_indexed(&self.inputs, &self.comparator, left, right)
+            }))
+        });
         Poll::Ready(Ok(()))
     }
 
     fn replay(&mut self) {
-        self.tree
-            .as_mut()
-            .expect("loser tree initialized")
-            .replay(|left, right| Self::compare(&self.inputs, &self.comparator, left, right));
+        // The previous winner remains the leaf being updated, even if its
+        // input was exhausted. Pending never reaches this path.
+        match self.tree.as_mut().expect("loser tree initialized") {
+            MergeTree::Cached(tree) => {
+                let lane = tree.winner().expect("merge winner").lane;
+                let read = self.key_reader.expect("cached key reader");
+                let key = self.inputs[lane]
+                    .head
+                    .as_ref()
+                    .map_or(CachedKey::Max, |head| {
+                        read(&self.comparator, &head.keys, head.row)
+                    });
+                tree.replay(key, compare_cached);
+            }
+            MergeTree::Indexed(tree) => {
+                tree.replay((), |left, right| {
+                    Self::compare_indexed(&self.inputs, &self.comparator, left, right)
+                });
+            }
+        }
     }
 
     fn release_resources(&mut self) {
@@ -708,7 +1096,7 @@ impl<const K: usize, C: MergeComparator> MergeStream<K, C> {
     }
 
     fn emit(&mut self) -> Poll<Option<Result<RecordBatch, ArnebError>>> {
-        match self.buffer.flush() {
+        match self.buffer.flush(&mut self.inputs) {
             Ok(batch) => Poll::Ready(batch.map(Ok)),
             Err(err) => self.fail(err.into()),
         }
@@ -750,13 +1138,19 @@ impl<const K: usize, C: MergeComparator> Stream for MergeStream<K, C> {
                     }
                 }
             }
-            let Some(winner) = this.tree.as_ref().and_then(LoserTree::winner) else {
+            let Some(winner) = this.tree.as_ref().and_then(MergeTree::winner) else {
                 return this.finish(MergeState::Eof);
             };
             let Some(head) = this.inputs[winner].head.as_mut() else {
                 return this.finish(MergeState::Eof);
             };
-            this.buffer.push(winner, &head.batch, head.row);
+            if let Err(err) = this.buffer.push(winner, head.row) {
+                // Flush before consuming this row if source bookkeeping cannot grow.
+                if !this.buffer.is_empty() {
+                    return this.emit();
+                }
+                return this.fail(err.into());
+            }
             this.selected_rows += 1;
             if this.limit == Some(this.selected_rows) {
                 // No further input poll is needed once the requested prefix is complete.
@@ -764,13 +1158,25 @@ impl<const K: usize, C: MergeComparator> Stream for MergeStream<K, C> {
             }
             head.row += 1;
             if head.row == head.batch.batch.num_rows() {
-                this.buffer.retire(winner);
-                this.inputs[winner].head = None;
                 this.pending_replay = Some(winner);
+                if this.buffer.should_flush(head.batch.bytes)
+                    || this.buffer.prepare_retire().is_err()
+                {
+                    // Flush while the exhausted head is still in its lane.
+                    // No extra retired allocation is necessary, even on a tight pool.
+                    let result = this.emit();
+                    this.inputs[winner].head = None;
+                    return result;
+                }
+                let head = this.inputs[winner]
+                    .head
+                    .take()
+                    .expect("exhausted merge batch");
+                this.buffer.retire(winner, head.batch);
             } else {
                 this.replay();
             }
-            if this.buffer.should_flush() {
+            if this.buffer.should_flush(0) {
                 return this.emit();
             }
         }
@@ -811,6 +1217,7 @@ mod tests {
         counters: Arc<Counters>,
         gate: Option<(usize, Arc<AtomicBool>)>,
         fail_at: Option<usize>,
+        fail_open: bool,
         partitions: usize,
         reexecutable: bool,
     }
@@ -823,6 +1230,7 @@ mod tests {
                 counters: Arc::new(Counters::default()),
                 gate: None,
                 fail_at: None,
+                fail_open: false,
                 partitions: 1,
                 reexecutable: true,
             }
@@ -840,6 +1248,9 @@ mod tests {
             _partition: usize,
         ) -> Result<SendableRecordBatchStream, ExecutionError> {
             self.counters.opens.fetch_add(1, AtomicOrdering::Relaxed);
+            if self.fail_open {
+                return Err(ExecutionError::InvalidOperation("input open failed".into()));
+            }
             Ok(Box::pin(TestStream {
                 batches: self.batches.clone().into(),
                 schema: self
@@ -1042,6 +1453,14 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn merge_config_default_is_unlimited_and_buffered() {
+        let config = MergeConfig::default();
+        assert_eq!(config.output_batch_rows, COALESCE_TARGET_ROWS);
+        assert!(config.max_buffer_bytes > 0);
+        assert_eq!(config.limit, None);
+    }
+
     #[tokio::test]
     async fn merge_public_plans_validate_execution_arguments() {
         for (partition, output_batch_rows, partitions, expected) in [
@@ -1088,6 +1507,11 @@ mod tests {
                 assert_eq!(exec.display_name(), name);
                 assert_eq!(exec.schema(), columns());
                 assert_eq!(exec.output_partitioning().partition_count(), 1);
+                assert!(exec.required_input_partitioning().is_empty());
+                assert!(!exec.is_leaf_scan_subtree());
+                assert_eq!(exec.peak_bytes_reserved(), 0);
+                // Merge currently inherits the default no-op dynamic filter.
+                exec.inject_dynamic_filter(sort(0, true, false).expr, 0);
                 assert_eq!(exec.can_reexecute(), reexecutable);
                 for _ in 0..if reexecutable { 2 } else { 1 } {
                     let stream = exec.execute(0).await.unwrap();
@@ -1141,6 +1565,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_public_plans_release_opened_inputs_on_open_failure() {
+        for (a_fails, b_fails) in [(false, true), (true, false)] {
+            let mut a = TestInput::new(vec![values(&[1])]);
+            let mut b = TestInput::new(vec![values(&[2])]);
+            a.fail_open = a_fails;
+            b.fail_open = b_fails;
+            let a = Arc::new(a);
+            let b = Arc::new(b);
+            let pool = Arc::new(UnboundedMemoryPool::new());
+            for exec in
+                both_merge_plans([a.clone(), b.clone()], MergeConfig::default(), pool.clone())
+            {
+                assert!(
+                    matches!(exec.execute(0).await, Err(ExecutionError::InvalidOperation(msg)) if msg == "input open failed")
+                );
+                assert_eq!(pool.reserved(), 0);
+            }
+            for input in [&a, &b] {
+                let opens = input.counters.opens.load(AtomicOrdering::Relaxed);
+                let drops = input.counters.drops.load(AtomicOrdering::Relaxed);
+                assert_eq!(drops, if input.fail_open { 0 } else { opens });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_public_plans_drop_pending_and_release_all_reservations() {
+        for gate_at in [0, 1] {
+            let ready = Arc::new(AtomicBool::new(false));
+            let mut a = TestInput::new(vec![values(&[1]), values(&[2])]);
+            a.gate = Some((gate_at, ready));
+            let a = Arc::new(a);
+            let b = Arc::new(TestInput::new(vec![values(&[10])]));
+            let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+            for exec in both_merge_plans(
+                [a.clone(), b.clone()],
+                MergeConfig {
+                    output_batch_rows: 4,
+                    ..Default::default()
+                },
+                pool.clone(),
+            ) {
+                let mut stream = exec.execute(0).await.unwrap();
+                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+                assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+                assert!(pool.reserved() > 0);
+                drop(stream);
+                assert_eq!(pool.reserved(), 0);
+            }
+            for source in [&a, &b] {
+                assert_eq!(
+                    source.counters.opens.load(AtomicOrdering::Relaxed),
+                    source.counters.drops.load(AtomicOrdering::Relaxed)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_public_plans_propagate_upstream_error_after_output() {
+        let mut a = TestInput::new(vec![values(&[1])]);
+        a.fail_at = Some(1);
+        let a = Arc::new(a);
+        let b = Arc::new(TestInput::new(vec![values(&[10])]));
+        let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        for exec in both_merge_plans(
+            [a.clone(), b.clone()],
+            MergeConfig {
+                output_batch_rows: 1,
+                ..Default::default()
+            },
+            pool.clone(),
+        ) {
+            let mut stream = exec.execute(0).await.unwrap();
+            assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
+            assert!(
+                matches!(stream.next().await, Some(Err(ArnebError::Execution(ExecutionError::InvalidOperation(msg)))) if msg == "input failed")
+            );
+            assert!(stream.next().await.is_none());
+            assert_eq!(pool.reserved(), 0);
+        }
+        for source in [&a, &b] {
+            assert_eq!(
+                source.counters.opens.load(AtomicOrdering::Relaxed),
+                source.counters.drops.load(AtomicOrdering::Relaxed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_incompatible_physical_types_release_resources() {
+        let a = Arc::new(TestInput::new(vec![values(&[1])]));
+        let b = Arc::new(TestInput::new(vec![RecordBatch::try_from_iter(vec![
+            (
+                "key",
+                Arc::new(arrow::array::Int64Array::from(vec![2])) as ArrayRef,
+            ),
+            ("id", Arc::new(Int32Array::from(vec![2])) as ArrayRef),
+        ])
+        .unwrap()]));
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        for exec in both_merge_plans([a.clone(), b.clone()], MergeConfig::default(), pool.clone()) {
+            // An execution- or poll-time schema error is acceptable; silent
+            // conversion, dropping input rows or leaking memory is not.
+            if let Ok(mut stream) = exec.execute(0).await {
+                assert!(matches!(stream.next().await, Some(Err(_))));
+                assert!(stream.next().await.is_none());
+            }
+            assert_eq!(pool.reserved(), 0);
+        }
+        for source in [&a, &b] {
+            assert_eq!(
+                source.counters.opens.load(AtomicOrdering::Relaxed),
+                source.counters.drops.load(AtomicOrdering::Relaxed)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn merge_public_plans_reject_schema_width_mismatch() {
         let a = Arc::new(TestInput::new(vec![values(&[1])]));
         let b = Arc::new(TestInput::new(vec![RecordBatch::try_from_iter([(
@@ -1187,8 +1730,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_max_source_is_distinct_from_real_extrema_and_nulls() {
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let cmp = |a: &Option<i32>, b: &Option<i32>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    if asc {
+                        a.cmp(b)
+                    } else {
+                        b.cmp(a)
+                    }
+                }
+                (None, Some(_)) => {
+                    if nulls_first {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (Some(_), None) => {
+                    if nulls_first {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (None, None) => Ordering::Equal,
+            };
+            let mut a = vec![(Some(i32::MIN), 1), (Some(i32::MAX), 2), (None, 3)];
+            let mut b = vec![(Some(0), 4), (Some(i32::MAX), 5), (None, 6)];
+            a.sort_by(|a, b| cmp(&a.0, &b.0));
+            b.sort_by(|a, b| cmp(&a.0, &b.0));
+            let mut expected: Vec<_> = a.iter().chain(&b).copied().collect();
+            expected.sort_by(|a, b| cmp(&a.0, &b.0));
+            let input = |rows: &[(Option<i32>, i32)]| -> Arc<dyn ExecutionPlan> {
+                Arc::new(TestInput::new(
+                    rows.iter().map(|&(k, id)| batch(&[k], &[id])).collect(),
+                ))
+            };
+            let exec = MergeExec::new(
+                vec![input(&a), input(&[]), input(&b)],
+                vec![sort(0, asc, nulls_first)],
+                columns(),
+                MergeConfig {
+                    output_batch_rows: 2,
+                    ..Default::default()
+                },
+                Arc::new(UnboundedMemoryPool::new()),
+            );
+            let result = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                result.iter().flat_map(ids).collect::<Vec<_>>(),
+                expected.iter().map(|r| r.1).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn merge_exec_dispatches_runtime_fan_in_and_opens_each_input_once() {
-        for ways in [1, 2, 3, 5, 17, 65, 129] {
+        for ways in [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 63, 64, 65, 128, 129] {
             for limit in [None, Some(ways / 2 + 1)] {
                 let inputs: Vec<_> = (0..ways)
                     .map(|lane| {
@@ -1220,12 +1821,483 @@ mod tests {
                 let actual: Vec<_> = batches.iter().flat_map(ids).collect();
                 assert_eq!(
                     actual,
-                    (0..limit.unwrap_or(ways * 2) as i32).collect::<Vec<_>>(),
+                    (0..limit.unwrap_or(ways * 2).min(ways * 2) as i32).collect::<Vec<_>>(),
                     "ways={ways} limit={limit:?}"
                 );
                 for input in inputs {
                     assert_eq!(input.counters.opens.load(AtomicOrdering::Relaxed), 1);
                     assert_eq!(input.counters.drops.load(AtomicOrdering::Relaxed), 1);
+                }
+            }
+        }
+    }
+
+    // Test the physical dispatch, including arrays not represented separately
+    // in the logical schema (unsigned integers, Date64 and string views).
+    fn runtime_key_cases() -> Vec<(DataType, ArrayRef)> {
+        use arrow::array::*;
+        let mut cases = Vec::new();
+        macro_rules! case {
+            ($logical:expr, $array:expr) => {
+                cases.push(($logical, Arc::new($array) as ArrayRef));
+            };
+        }
+        macro_rules! signed {
+            ($logical:expr, $array:ident, $native:ty) => {
+                case!(
+                    $logical,
+                    $array::from(vec![
+                        Some(<$native>::MAX),
+                        None,
+                        Some(-1),
+                        Some(<$native>::MIN),
+                        Some(0),
+                        Some(<$native>::MAX)
+                    ])
+                );
+            };
+        }
+        macro_rules! unsigned {
+            ($logical:expr, $array:ident, $native:ty) => {
+                case!(
+                    $logical,
+                    $array::from(vec![
+                        Some(<$native>::MAX),
+                        None,
+                        Some(1),
+                        Some(0),
+                        Some(2),
+                        Some(<$native>::MAX)
+                    ])
+                );
+            };
+        }
+        signed!(DataType::Int8, Int8Array, i8);
+        signed!(DataType::Int16, Int16Array, i16);
+        signed!(DataType::Int32, Int32Array, i32);
+        signed!(DataType::Int64, Int64Array, i64);
+        unsigned!(DataType::Int8, UInt8Array, u8);
+        unsigned!(DataType::Int16, UInt16Array, u16);
+        unsigned!(DataType::Int32, UInt32Array, u32);
+        unsigned!(DataType::Int64, UInt64Array, u64);
+        case!(
+            DataType::Float32,
+            Float32Array::from(vec![
+                Some(f32::NAN),
+                None,
+                Some(-0.0),
+                Some(0.0),
+                Some(-f32::NAN),
+                Some(f32::INFINITY)
+            ])
+        );
+        case!(
+            DataType::Float64,
+            Float64Array::from(vec![
+                Some(f64::NAN),
+                None,
+                Some(-0.0),
+                Some(0.0),
+                Some(f64::NEG_INFINITY),
+                Some(f64::NAN)
+            ])
+        );
+        case!(
+            DataType::Decimal64 {
+                precision: 10,
+                scale: 2
+            },
+            Decimal64Array::from(vec![
+                Some(123),
+                None,
+                Some(-123),
+                Some(0),
+                Some(1),
+                Some(123)
+            ])
+            .with_precision_and_scale(10, 2)
+            .unwrap()
+        );
+        case!(
+            DataType::Decimal128 {
+                precision: 20,
+                scale: 4
+            },
+            Decimal128Array::from(vec![
+                Some(123),
+                None,
+                Some(-123),
+                Some(0),
+                Some(1),
+                Some(123)
+            ])
+            .with_precision_and_scale(20, 4)
+            .unwrap()
+        );
+        signed!(DataType::Date32, Date32Array, i32);
+        case!(
+            DataType::Date32,
+            Date64Array::from(vec![
+                Some(86400000),
+                None,
+                Some(-86400000),
+                Some(0),
+                Some(172800000),
+                Some(86400000)
+            ])
+        );
+        macro_rules! timestamp {
+            ($array:ident) => {{
+                let array =
+                    $array::from(vec![Some(42), None, Some(-42), Some(0), Some(1), Some(42)])
+                        .with_timezone("Asia/Shanghai");
+                let logical = DataType::try_from(array.data_type().clone()).unwrap();
+                case!(logical, array);
+            }};
+        }
+        timestamp!(TimestampSecondArray);
+        timestamp!(TimestampMillisecondArray);
+        timestamp!(TimestampMicrosecondArray);
+        timestamp!(TimestampNanosecondArray);
+        case!(
+            DataType::Boolean,
+            BooleanArray::from(vec![
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+                None,
+                Some(false)
+            ])
+        );
+        let strings = vec![Some("é"), None, Some(""), Some("中"), Some("a"), Some("é")];
+        case!(DataType::Utf8, StringArray::from(strings.clone()));
+        case!(DataType::LargeUtf8, LargeStringArray::from(strings.clone()));
+        case!(DataType::Utf8, StringViewArray::from(strings));
+        cases
+    }
+
+    async fn assert_runtime_dispatch_matches_arrow(logical: DataType, key: ArrayRef) {
+        let mut declared = columns();
+        declared[0].data_type = logical;
+        let original = RecordBatch::try_from_iter(vec![
+            ("key", key),
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let sort_columns = |batch: &RecordBatch| {
+                vec![
+                    SortColumn {
+                        values: batch.column(0).clone(),
+                        options: Some(SortOptions {
+                            descending: !asc,
+                            nulls_first,
+                        }),
+                    },
+                    // IDs encode lane order and in-lane order, independently
+                    // enforcing the merge's tie rule in the reference sort.
+                    SortColumn {
+                        values: batch.column(1).clone(),
+                        options: Some(SortOptions {
+                            descending: false,
+                            nulls_first: false,
+                        }),
+                    },
+                ]
+            };
+            let mut plans = Vec::new();
+            // Uneven, ragged sources, an empty input, and multiple batches.
+            for range in [0..2, 2..2, 2..6] {
+                let lane = original.slice(range.start, range.len());
+                let order = lexsort_to_indices(&sort_columns(&lane), None).unwrap();
+                let lane = take_record_batch(&lane, &order).unwrap();
+                let first = lane.num_rows().min(1);
+                let mut input = TestInput::new(vec![
+                    lane.slice(0, first),
+                    lane.slice(first, lane.num_rows() - first),
+                ]);
+                input.columns = declared.clone();
+                plans.push(Arc::new(input));
+            }
+            let expected_order = lexsort_to_indices(&sort_columns(&original), None).unwrap();
+            let expected = take_record_batch(&original, &expected_order).unwrap();
+            for limit in [None, Some(3)] {
+                let pool = Arc::new(UnboundedMemoryPool::new());
+                let exec = MergeExec::new(
+                    plans
+                        .iter()
+                        .cloned()
+                        .map(|p| p as Arc<dyn ExecutionPlan>)
+                        .collect(),
+                    vec![sort(0, asc, nulls_first)],
+                    declared.clone(),
+                    MergeConfig {
+                        output_batch_rows: 2,
+                        limit,
+                        ..Default::default()
+                    },
+                    pool.clone(),
+                );
+                let stream = exec.execute(0).await.unwrap();
+                let schema = stream.schema();
+                let result = arneb_common::stream::collect_stream(stream).await.unwrap();
+                let actual = arrow::compute::concat_batches(&schema, result.iter()).unwrap();
+                let expected = expected.slice(0, limit.unwrap_or(expected.num_rows()));
+                assert_eq!(
+                    actual.schema().field(0).data_type(),
+                    expected.schema().field(0).data_type()
+                );
+                assert_eq!(
+                    ids(&actual),
+                    ids(&expected),
+                    "type={}, asc={asc}, nulls_first={nulls_first}, limit={limit:?}",
+                    original.column(0).data_type()
+                );
+                assert_eq!(actual.column(0).to_data(), expected.column(0).to_data());
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_dispatch_all_supported_types_match_arrow() {
+        for (logical, array) in runtime_key_cases() {
+            assert_runtime_dispatch_matches_arrow(logical, array).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hierarchical_merge_preserves_equal_key_lane_order_and_limit() {
+        let ways = 2 * MAX_MERGE_WAYS + 1;
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            for limit in [None, Some(MAX_MERGE_WAYS), Some(MAX_MERGE_WAYS + 1)] {
+                let inputs: Vec<Arc<dyn ExecutionPlan>> = (0..ways)
+                    .map(|lane| {
+                        let keys = if nulls_first {
+                            [None, Some(7)]
+                        } else {
+                            [Some(7), None]
+                        };
+                        Arc::new(TestInput::new(vec![batch(
+                            &keys,
+                            &[lane as i32, (lane + ways) as i32],
+                        )])) as Arc<dyn ExecutionPlan>
+                    })
+                    .collect();
+                let pool = Arc::new(UnboundedMemoryPool::new());
+                let exec = MergeExec::new(
+                    inputs,
+                    vec![sort(0, asc, nulls_first)],
+                    columns(),
+                    MergeConfig {
+                        output_batch_rows: 7,
+                        limit,
+                        ..Default::default()
+                    },
+                    pool.clone(),
+                );
+                let batches = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    batches.iter().flat_map(ids).collect::<Vec<_>>(),
+                    (0..limit.unwrap_or(2 * ways) as i32).collect::<Vec<_>>()
+                );
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_numeric_dictionary_keys_match_decoded_values() {
+        use arrow::array::PrimitiveDictionaryBuilder;
+        use arrow::datatypes::Int8Type;
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let make = |values: &[Option<i32>], ids: &[i32]| {
+                let mut builder = PrimitiveDictionaryBuilder::<Int8Type, Int32Type>::new();
+                for value in values {
+                    builder.append_option(*value);
+                }
+                let batch = RecordBatch::try_from_iter(vec![
+                    ("key", Arc::new(builder.finish()) as ArrayRef),
+                    ("id", Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef),
+                ])
+                .unwrap();
+                let indices = lexsort_to_indices(
+                    &[
+                        SortColumn {
+                            values: crate::operator::materialize_dictionary_array(batch.column(0))
+                                .unwrap(),
+                            options: Some(SortOptions {
+                                descending: !asc,
+                                nulls_first,
+                            }),
+                        },
+                        SortColumn {
+                            values: batch.column(1).clone(),
+                            options: None,
+                        },
+                    ],
+                    None,
+                )
+                .unwrap();
+                Arc::new(TestInput::new(vec![
+                    take_record_batch(&batch, &indices).unwrap()
+                ])) as Arc<dyn ExecutionPlan>
+            };
+            let a = [Some(i32::MAX), None, Some(i32::MIN)];
+            let b = [Some(0), Some(i32::MAX), None];
+            let reference = batch(&[a[0], a[1], a[2], b[0], b[1], b[2]], &[0, 1, 2, 3, 4, 5]);
+            let order = lexsort_to_indices(
+                &[
+                    SortColumn {
+                        values: reference.column(0).clone(),
+                        options: Some(SortOptions {
+                            descending: !asc,
+                            nulls_first,
+                        }),
+                    },
+                    SortColumn {
+                        values: reference.column(1).clone(),
+                        options: None,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+            let expected = take_record_batch(&reference, &order).unwrap();
+            let exec = MergeExec::new(
+                vec![make(&a, &[0, 1, 2]), make(&b, &[3, 4, 5])],
+                vec![sort(0, asc, nulls_first)],
+                columns(),
+                MergeConfig {
+                    output_batch_rows: 2,
+                    ..Default::default()
+                },
+                Arc::new(UnboundedMemoryPool::new()),
+            );
+            let batches = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                batches.iter().flat_map(ids).collect::<Vec<_>>(),
+                ids(&expected)
+            );
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    crate::operator::materialize_dictionary_array(b.column(0))
+                        .unwrap()
+                        .as_primitive::<Int32Type>()
+                        .iter()
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                expected
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .iter()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deterministic_ragged_merges_match_arrow_with_and_without_cache() {
+        // Fixed seed, no dependency on machine RNG or a new test dependency.
+        let mut rng = 0x6a09e667f3bcc909u64;
+        let mut random = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) as usize
+        };
+        for ways in [1, 3, 8, 33, 65] {
+            for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+                for multi_key in [false, true] {
+                    let sort_columns = |b: &RecordBatch| {
+                        vec![
+                            SortColumn {
+                                values: b.column(0).clone(),
+                                options: Some(SortOptions {
+                                    descending: !asc,
+                                    nulls_first,
+                                }),
+                            },
+                            SortColumn {
+                                values: b.column(1).clone(),
+                                options: Some(SortOptions {
+                                    descending: multi_key,
+                                    nulls_first: false,
+                                }),
+                            },
+                        ]
+                    };
+                    let mut plans = Vec::new();
+                    let mut all = Vec::new();
+                    let mut next_id = 0;
+                    for _ in 0..ways {
+                        let n = random() % 9;
+                        let keys: Vec<_> = (0..n)
+                            .map(|_| {
+                                let k = random() % 8;
+                                (k != 0).then_some(k as i32 - 4)
+                            })
+                            .collect();
+                        let ids: Vec<_> = (next_id..next_id + n as i32).collect();
+                        next_id += n as i32;
+                        let raw = batch(&keys, &ids);
+                        let order = lexsort_to_indices(&sort_columns(&raw), None).unwrap();
+                        let ordered = take_record_batch(&raw, &order).unwrap();
+                        let mut chunks = vec![ordered.slice(0, 0)];
+                        let mut at = 0;
+                        while at < n {
+                            let len = (random() % 3 + 1).min(n - at);
+                            chunks.push(ordered.slice(at, len));
+                            at += len;
+                        }
+                        all.push(raw);
+                        plans.push(Arc::new(TestInput::new(chunks)) as Arc<dyn ExecutionPlan>);
+                    }
+                    let schema = column_info_to_arrow_schema(&columns());
+                    let combined = arrow::compute::concat_batches(&schema, all.iter()).unwrap();
+                    let order = lexsort_to_indices(&sort_columns(&combined), None).unwrap();
+                    let reference = take_record_batch(&combined, &order).unwrap();
+                    let limit = if random() % 2 == 0 {
+                        None
+                    } else {
+                        Some(random() % (reference.num_rows() + 1))
+                    };
+                    let mut order_by = vec![sort(0, asc, nulls_first)];
+                    if multi_key {
+                        order_by.push(sort(1, false, false));
+                    }
+                    let pool = Arc::new(UnboundedMemoryPool::new());
+                    let exec = MergeExec::new(
+                        plans,
+                        order_by,
+                        columns(),
+                        MergeConfig {
+                            output_batch_rows: random() % 5 + 1,
+                            limit,
+                            ..Default::default()
+                        },
+                        pool.clone(),
+                    );
+                    let results =
+                        arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
+                            .await
+                            .unwrap();
+                    let actual = arrow::compute::concat_batches(&schema, results.iter()).unwrap();
+                    assert_eq!(
+                        actual,
+                        reference.slice(0, limit.unwrap_or(reference.num_rows()))
+                    );
+                    assert_eq!(pool.reserved(), 0);
                 }
             }
         }
@@ -1509,6 +2581,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_source_pending_is_not_max_at_start_or_refill() {
+        for gate_at in [0, 1] {
+            let ready = Arc::new(AtomicBool::new(false));
+            let mut a = TestInput::new(vec![values(&[1]), values(&[2])]);
+            a.gate = Some((gate_at, ready.clone()));
+            let b = Arc::new(TestInput::new(vec![values(&[10])]));
+            let exec = MergeExec::new(
+                vec![Arc::new(a), b],
+                vec![sort(0, true, false)],
+                columns(),
+                MergeConfig {
+                    output_batch_rows: 1,
+                    ..Default::default()
+                },
+                Arc::new(UnboundedMemoryPool::new()),
+            );
+            let mut stream = exec.execute(0).await.unwrap();
+            if gate_at == 1 {
+                assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
+            }
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+            ready.store(true, AtomicOrdering::Relaxed);
+            if gate_at == 0 {
+                assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
+            }
+            assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [2]);
+            assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [10]);
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn pending_head_prevents_out_of_order_output() {
         let ready = Arc::new(AtomicBool::new(false));
         let mut a = TestInput::new(vec![values(&[1]), values(&[2])]);
@@ -1787,6 +2892,682 @@ mod tests {
             output.iter().flat_map(ids).collect::<Vec<_>>(),
             [6, 5, 4, 3, 2, 1]
         );
+    }
+
+    #[derive(Clone, Debug)]
+    struct RejectingComparator;
+
+    impl MergeComparator for RejectingComparator {
+        type Keys = ();
+        fn prepare(&mut self, _: &RecordBatch) -> Result<Self::Keys, ExecutionError> {
+            Err(ExecutionError::InvalidOperation(
+                "key preparation failed".into(),
+            ))
+        }
+        fn compare(&self, _: &(), _: usize, _: &(), _: usize) -> Ordering {
+            panic!("failed comparator must never be called")
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_comparator_prepare_failure_releases_input_and_output() {
+        let a = Arc::new(TestInput::new(vec![values(&[1])]));
+        let b = Arc::new(TestInput::new(vec![values(&[2])]));
+        let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let exec = LoserTreeMergeExec::new(
+            [
+                Some(a.clone() as Arc<dyn ExecutionPlan>),
+                Some(b.clone() as Arc<dyn ExecutionPlan>),
+            ],
+            RejectingComparator,
+            columns(),
+            MergeConfig::default(),
+            pool.clone(),
+        );
+        let mut stream = exec.execute_stream(0).await.unwrap();
+        assert!(
+            matches!(stream.next().await, Some(Err(ArnebError::Execution(ExecutionError::InvalidOperation(msg)))) if msg == "key preparation failed")
+        );
+        assert_eq!(stream.state(), MergeState::Failed);
+        assert!(stream.next().await.is_none());
+        assert_eq!(pool.reserved(), 0);
+        for source in [&a, &b] {
+            assert_eq!(
+                source.counters.opens.load(AtomicOrdering::Relaxed),
+                source.counters.drops.load(AtomicOrdering::Relaxed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_source_growth_failure_flushes_without_losing_winner() {
+        // Charge one source slot, one retired slot and two input batches,
+        // but leave no room to grow the source index. The second head is
+        // ready but not yet consumed when the first prefix must flush.
+        let first = values(&[1]);
+        let second = values(&[2]);
+        let output_batch_rows = 4;
+        let budget = output_batch_rows * std::mem::size_of::<(usize, usize)>()
+            + std::mem::size_of::<usize>()
+            + std::mem::size_of::<RetainedBatch>()
+            + record_batch_bytes(&first)
+            + record_batch_bytes(&second);
+        let pool = Arc::new(GreedyMemoryPool::new(budget));
+        let input = Arc::new(TestInput::new(vec![first, second]));
+        let exec = MergeExec::new(
+            vec![input.clone()],
+            vec![sort(0, true, false)],
+            columns(),
+            MergeConfig {
+                output_batch_rows,
+                max_buffer_bytes: usize::MAX,
+                ..Default::default()
+            },
+            pool.clone(),
+        );
+        let mut stream = exec.execute(0).await.unwrap();
+        assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1]);
+        assert_eq!(input.counters.polls.load(AtomicOrdering::Relaxed), 2);
+        assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [2]);
+        assert!(stream.next().await.is_none());
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(input.counters.drops.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_flushes_exhausted_head_under_exact_memory_budget() {
+        for output_batch_rows in [1, 4] {
+            let batch = values(&[1]);
+            let bytes = record_batch_bytes(&batch);
+            let budget = bytes
+                + output_batch_rows * std::mem::size_of::<(usize, usize)>()
+                + std::mem::size_of::<usize>();
+            let pool = Arc::new(GreedyMemoryPool::new(budget));
+            let input = Arc::new(TestInput::new(vec![batch.clone(), values(&[2])]));
+            let exec = MergeExec::new(
+                vec![input],
+                vec![sort(0, true, false)],
+                columns(),
+                MergeConfig {
+                    output_batch_rows,
+                    ..Default::default()
+                },
+                pool.clone(),
+            );
+            let mut stream = exec.execute(0).await.unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(ids(&first), [1]);
+            assert!(Arc::ptr_eq(first.column(1), batch.column(1)));
+            assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [2]);
+            assert!(stream.next().await.is_none());
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[test]
+    fn merge_primitive_gather_preserves_type_metadata() {
+        use arrow::array::{Decimal128Array, Float64Array, TimestampMicrosecondArray};
+        let a = RecordBatch::try_from_iter(vec![
+            (
+                "decimal",
+                Arc::new(
+                    Decimal128Array::from(vec![123, 456])
+                        .with_precision_and_scale(12, 3)
+                        .unwrap(),
+                ) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![10, 20]).with_timezone("Asia/Shanghai"),
+                ) as ArrayRef,
+            ),
+            (
+                "float",
+                Arc::new(Float64Array::from(vec![1.5, 2.5])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let b = a.slice(1, 1);
+        let indices = [(0, 0), (1, 0), (0, 1)];
+        let expected = interleave_record_batch(&[&a, &b], &indices).unwrap();
+        let actual = materialize_merge_batch(&[&a, &b], &indices).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.schema(), a.schema());
+        let mut scratch = BatchMemoryScratch::default();
+        assert_eq!(scratch.measure(&a), record_batch_bytes(&a));
+        assert_eq!(scratch.measure(&b), record_batch_bytes(&b));
+    }
+
+    #[test]
+    fn partial_slice_policy_checks_backing_bytes_and_variable_width() {
+        use arrow::array::{Int64Array, StringArray};
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+        let retain = |batch: RecordBatch| RetainedBatch {
+            bytes: record_batch_bytes(&batch),
+            batch,
+            _reservation: MemoryConsumer::new("test").register(pool.clone()),
+        };
+        let backing = RecordBatch::try_from_iter(vec![(
+            "i",
+            Arc::new(Int64Array::from_iter_values(0..1024)) as ArrayRef,
+        )])
+        .unwrap();
+        let small_view = retain(backing.slice(0, 8));
+        assert!(!can_slice_output(&small_view, 4));
+        assert!(can_slice_output(&small_view, 8));
+        let wide = "x".repeat(4096);
+        let strings = retain(
+            RecordBatch::try_from_iter(vec![(
+                "s",
+                Arc::new(StringArray::from(vec![
+                    "a",
+                    "b",
+                    wide.as_str(),
+                    wide.as_str(),
+                ])) as ArrayRef,
+            )])
+            .unwrap(),
+        );
+        assert!(!can_slice_output(&strings, 2));
+        assert!(can_slice_output(&strings, 4));
+    }
+
+    #[tokio::test]
+    async fn merge_slices_contiguous_batches_without_copying_values() {
+        let original = values(&(0..8).collect::<Vec<_>>());
+        let original_ptr = original
+            .column(1)
+            .as_primitive::<Int32Type>()
+            .values()
+            .inner()
+            .data_ptr();
+        for output_batch_rows in [4, 8] {
+            let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+            let input = Arc::new(TestInput::new(vec![original.clone()]));
+            let exec = merge_with_pool(
+                [Some(input)],
+                MergeConfig {
+                    output_batch_rows,
+                    ..Default::default()
+                },
+                pool.clone(),
+            );
+            let mut stream = exec.execute_stream(0).await.unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                ids(&first),
+                (0..output_batch_rows as i32).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                first
+                    .column(1)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .inner()
+                    .data_ptr(),
+                original_ptr
+            );
+            if output_batch_rows == 4 {
+                let second = stream.next().await.unwrap().unwrap();
+                assert_eq!(ids(&second), [4, 5, 6, 7]);
+                assert_eq!(
+                    second
+                        .column(1)
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .inner()
+                        .data_ptr(),
+                    original_ptr
+                );
+            } else {
+                assert!(Arc::ptr_eq(first.column(1), original.column(1)));
+            }
+            assert!(stream.next().await.is_none());
+            assert_eq!(pool.reserved(), 0);
+            assert_eq!(
+                ids(&first),
+                (0..output_batch_rows as i32).collect::<Vec<_>>()
+            );
+        }
+
+        // Do not pin all eight rows to return a one-row LIMIT.
+        let input = Arc::new(TestInput::new(vec![original.clone()]));
+        let exec = merge(
+            [Some(input)],
+            MergeConfig {
+                limit: Some(1),
+                ..Default::default()
+            },
+        );
+        let mut stream = exec.execute_stream(0).await.unwrap();
+        let prefix = stream.next().await.unwrap().unwrap();
+        assert_eq!(ids(&prefix), [0]);
+        assert_ne!(
+            prefix
+                .column(1)
+                .as_primitive::<Int32Type>()
+                .values()
+                .inner()
+                .data_ptr(),
+            original_ptr
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn whole_complex_payloads_transfer_and_partial_outputs_match_arrow() {
+        use arrow::array::{BinaryArray, ListArray, StringArray, StringDictionaryBuilder};
+        use arrow::datatypes::Int8Type;
+        let mut dictionary = StringDictionaryBuilder::<Int8Type>::new();
+        for value in [Some("large"), None, Some("a"), Some("large")] {
+            match value {
+                Some(value) => {
+                    dictionary.append(value).unwrap();
+                }
+                None => dictionary.append_null(),
+            }
+        }
+        let large = "x".repeat(1024);
+        let payloads: Vec<(DataType, ArrayRef)> = vec![
+            (
+                DataType::Utf8,
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    None,
+                    Some(large.as_str()),
+                    Some("b"),
+                ])),
+            ),
+            (
+                DataType::Binary,
+                Arc::new(BinaryArray::from(vec![
+                    Some(b"a".as_slice()),
+                    None,
+                    Some(large.as_bytes()),
+                    Some(b"b".as_slice()),
+                ])),
+            ),
+            (
+                DataType::List(Box::new(DataType::Int32)),
+                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+                    Some(vec![Some(1)]),
+                    None,
+                    Some(vec![Some(2), None]),
+                    Some(vec![]),
+                ])),
+            ),
+            (DataType::Utf8, Arc::new(dictionary.finish())),
+        ];
+        for (logical, payload) in payloads {
+            let mut declared = columns();
+            declared.push(ColumnInfo {
+                name: "payload".into(),
+                data_type: logical,
+                nullable: true,
+            });
+            let original = RecordBatch::try_from_iter(vec![
+                (
+                    "key",
+                    Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+                ),
+                (
+                    "id",
+                    Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+                ),
+                ("payload", payload),
+            ])
+            .unwrap();
+            for output_batch_rows in [2, 4] {
+                let mut source = TestInput::new(vec![original.clone()]);
+                source.columns = declared.clone();
+                let pool = Arc::new(UnboundedMemoryPool::new());
+                let exec = MergeExec::new(
+                    vec![Arc::new(source)],
+                    vec![sort(0, true, false)],
+                    declared.clone(),
+                    MergeConfig {
+                        output_batch_rows,
+                        ..Default::default()
+                    },
+                    pool.clone(),
+                );
+                let results = arneb_common::stream::collect_stream(exec.execute(0).await.unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(results.len(), 4 / output_batch_rows);
+                for (i, result) in results.iter().enumerate() {
+                    let indices: Vec<_> = (i * output_batch_rows..(i + 1) * output_batch_rows)
+                        .map(|row| (0, row))
+                        .collect();
+                    let expected = interleave_record_batch(&[&original], &indices).unwrap();
+                    let decode =
+                        |a: &ArrayRef| crate::operator::materialize_dictionary_array(a).unwrap();
+                    assert_eq!(
+                        decode(result.column(2)).to_data(),
+                        decode(expected.column(2)).to_data()
+                    );
+                    assert_eq!(result.column(2).data_type(), original.column(2).data_type());
+                    if output_batch_rows == 4 {
+                        assert!(Arc::ptr_eq(result.column(2), original.column(2)));
+                    }
+                }
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_zero_column_batches_preserves_row_count_and_limit() {
+        let schema = Arc::new(Schema::empty());
+        let make = |rows| {
+            RecordBatch::try_new_with_options(
+                schema.clone(),
+                vec![],
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )
+            .unwrap()
+        };
+        for limit in [None, Some(3)] {
+            let mut input = TestInput::new(vec![make(2), make(0), make(3)]);
+            input.columns.clear();
+            let pool = Arc::new(UnboundedMemoryPool::new());
+            let exec = MergeExec::new(
+                vec![Arc::new(input)],
+                vec![],
+                vec![],
+                MergeConfig {
+                    output_batch_rows: 2,
+                    limit,
+                    ..Default::default()
+                },
+                pool.clone(),
+            );
+            let stream = exec.execute(0).await.unwrap();
+            assert!(stream.schema().fields().is_empty());
+            let output = arneb_common::stream::collect_stream(stream).await.unwrap();
+            assert!(output
+                .iter()
+                .all(|b| b.num_columns() == 0 && b.num_rows() <= 2));
+            assert_eq!(
+                output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                limit.unwrap_or(5)
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_materializes_mixed_sources_after_contiguous_prefix() {
+        let a = Arc::new(TestInput::new(vec![values(&[1, 2, 3, 5])]));
+        let b = Arc::new(TestInput::new(vec![values(&[4, 6])]));
+        let exec = merge(
+            [Some(a), Some(b)],
+            MergeConfig {
+                output_batch_rows: 5,
+                ..Default::default()
+            },
+        );
+        let mut stream = exec.execute_stream(0).await.unwrap();
+        assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [1, 2, 3, 4, 5]);
+        assert_eq!(ids(&stream.next().await.unwrap().unwrap()), [6]);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn merge_materialization_matches_arrow_for_slices_and_nullable_columns() {
+        use arrow::array::{Int64Array, StringArray, UInt64Array};
+        let a = RecordBatch::try_from_iter(vec![
+            (
+                "i",
+                Arc::new(Int64Array::from(vec![1, 3, 5, 7])) as ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(UInt64Array::from(vec![10, 30, 50, 70])) as ArrayRef,
+            ),
+            (
+                "n",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(5), None])) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["a", "c", "e", "g"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let b = RecordBatch::try_from_iter(vec![
+            (
+                "i",
+                Arc::new(Int64Array::from(vec![2, 4, 6, 8])) as ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(UInt64Array::from(vec![20, 40, 60, 80])) as ArrayRef,
+            ),
+            (
+                "n",
+                Arc::new(Int32Array::from(vec![None, Some(4), None, Some(8)])) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["b", "d", "f", "h"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let a = a.slice(1, 3);
+        let b = b.slice(0, 3);
+        let batches = [&a, &b];
+        let indices = [
+            (1, 0),
+            (0, 0),
+            (1, 1),
+            (0, 1),
+            (1, 2),
+            (0, 2),
+            (1, 0),
+            (0, 0),
+            (1, 1),
+        ];
+        assert_eq!(
+            materialize_merge_batch(&batches, &indices).unwrap(),
+            interleave_record_batch(&batches, &indices).unwrap(),
+        );
+    }
+
+    #[test]
+    fn materialization_and_scratch_cover_all_primitive_and_complex_payloads() {
+        use arrow::array::{new_null_array, BinaryArray, ListArray, StringArray};
+        use arrow::datatypes::{DataType as Physical, IntervalUnit, TimeUnit as Unit};
+        let mut arrays: Vec<ArrayRef> = runtime_key_cases().into_iter().map(|(_, a)| a).collect();
+        // Physical primitive types supported by Arrow's gather, even when
+        // not used as a runtime comparator. Exercise metadata independently.
+        for data_type in [
+            Physical::Float16,
+            Physical::Decimal32(8, 2),
+            Physical::Decimal256(60, 10),
+            Physical::Time32(Unit::Second),
+            Physical::Time32(Unit::Millisecond),
+            Physical::Time64(Unit::Microsecond),
+            Physical::Time64(Unit::Nanosecond),
+            Physical::Duration(Unit::Second),
+            Physical::Duration(Unit::Millisecond),
+            Physical::Duration(Unit::Microsecond),
+            Physical::Duration(Unit::Nanosecond),
+            Physical::Interval(IntervalUnit::YearMonth),
+            Physical::Interval(IntervalUnit::DayTime),
+            Physical::Interval(IntervalUnit::MonthDayNano),
+        ] {
+            macro_rules! make {
+                ($t:ty) => {{
+                    Arc::new(
+                        PrimitiveArray::<$t>::new(
+                            vec![<$t as ArrowPrimitiveType>::Native::default(); 6].into(),
+                            None,
+                        )
+                        .with_data_type(data_type.clone()),
+                    ) as ArrayRef
+                }};
+            }
+            let array =
+                arrow::array::downcast_primitive! { &data_type => (make), _ => unreachable!() };
+            arrays.push(array);
+            arrays.push(new_null_array(&data_type, 6));
+        }
+        arrays.push(Arc::new(StringArray::from(vec![
+            Some("a"),
+            None,
+            Some(""),
+            Some("long"),
+            None,
+            Some("z"),
+        ])));
+        arrays.push(Arc::new(BinaryArray::from(vec![
+            Some(b"a".as_slice()),
+            None,
+            Some(b"".as_slice()),
+            Some(b"long".as_slice()),
+            None,
+            Some(b"z".as_slice()),
+        ])));
+        arrays.push(Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            vec![
+                Some(vec![Some(1), None]),
+                None,
+                Some(vec![]),
+                Some(vec![Some(3)]),
+                None,
+                Some(vec![Some(4)]),
+            ],
+        )));
+        let mut scratch = BatchMemoryScratch::default();
+        for array in arrays {
+            let valid: Vec<u32> = (0..array.len())
+                .filter(|&i| !array.is_null(i))
+                .map(|i| i as u32)
+                .collect();
+            let mut variants = vec![array.clone()];
+            if !valid.is_empty() && valid.len() != array.len() {
+                variants
+                    .push(arrow::compute::take(&array, &UInt32Array::from(valid), None).unwrap());
+            }
+            for array in variants {
+                let batch = RecordBatch::try_from_iter(vec![("payload", array)]).unwrap();
+                let n = batch.num_rows();
+                assert!(n > 0);
+                let offset = usize::from(n > 1);
+                let second = batch.slice(offset, n - offset);
+                assert_eq!(scratch.measure(&batch), record_batch_bytes(&batch));
+                assert_eq!(scratch.measure(&second), record_batch_bytes(&second));
+                let refs = [&batch, &second];
+                let indices: Vec<_> = (0..11)
+                    .map(|i| {
+                        if i % 2 == 0 {
+                            (0, i % n)
+                        } else {
+                            (1, i % second.num_rows())
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    materialize_merge_batch(&refs, &indices).unwrap(),
+                    interleave_record_batch(&refs, &indices).unwrap(),
+                    "type {}",
+                    batch.column(0).data_type()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_memory_scratch_matches_common_sizer() {
+        use arrow::array::{Int64Array, StringArray};
+
+        let mut scratch = BatchMemoryScratch::default();
+        let shared: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(4)]));
+        // Slices share both the values and validity allocations.
+        let shared_batch =
+            RecordBatch::try_from_iter(vec![("a", shared.slice(0, 2)), ("b", shared.slice(2, 2))])
+                .unwrap();
+        let distinct_batch = RecordBatch::try_from_iter(vec![
+            ("a", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            ("b", Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef),
+        ])
+        .unwrap();
+        let wide_batch = RecordBatch::try_from_iter((0..(INLINE_BUFFER_CAPACITY + 1)).map(|i| {
+            (
+                format!("c{i}"),
+                Arc::new(Int64Array::from(vec![i as i64])) as ArrayRef,
+            )
+        }))
+        .unwrap();
+        let mixed = RecordBatch::try_from_iter(vec![
+            ("a", shared.slice(0, 2)),
+            ("b", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
+        ])
+        .unwrap();
+
+        // Repeat the shared batch after fallback and a different batch:
+        // the scratch must not deduplicate allocations across batches.
+        for batch in [
+            &shared_batch,
+            &distinct_batch,
+            &wide_batch,
+            &mixed,
+            &shared_batch,
+        ] {
+            assert_eq!(scratch.measure(batch), record_batch_bytes(batch));
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_reuses_retired_storage_without_retaining_output_batches() {
+        for rows in [4, INLINE_OUTPUT_SOURCES + 8] {
+            let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+            let a = Arc::new(TestInput::new(
+                (0..rows * 3)
+                    .step_by(2)
+                    .map(|n| values(&[n as i32]))
+                    .collect(),
+            ));
+            let b = Arc::new(TestInput::new(
+                (1..rows * 3)
+                    .step_by(2)
+                    .map(|n| values(&[n as i32]))
+                    .collect(),
+            ));
+            let exec = merge_with_pool(
+                [Some(a), Some(b)],
+                MergeConfig {
+                    output_batch_rows: rows,
+                    ..Default::default()
+                },
+                pool.clone(),
+            );
+            let mut stream = exec.execute_stream(0).await.unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            let first_ids: Vec<_> = (0..rows as i32).collect();
+            assert_eq!(ids(&first), first_ids);
+            assert!(stream.buffer.retired.is_empty());
+            let capacity = stream.buffer.retired.capacity();
+            assert!(capacity >= rows - 1);
+            let second = stream.next().await.unwrap().unwrap();
+            let second_ids: Vec<_> = (rows as i32..(2 * rows) as i32).collect();
+            assert_eq!(ids(&second), second_ids);
+            assert_eq!(stream.buffer.retired.capacity(), capacity);
+            assert!(stream.buffer.retired.is_empty());
+            let third = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                ids(&third),
+                ((2 * rows) as i32..(3 * rows) as i32).collect::<Vec<_>>()
+            );
+            assert!(stream.next().await.is_none());
+            assert_eq!(stream.buffer.retired.capacity(), 0);
+            assert_eq!(pool.reserved(), 0);
+            // Downstream may keep an emitted batch across later flushes.
+            assert_eq!(ids(&first), first_ids);
+            assert_eq!(ids(&second), second_ids);
+        }
     }
 
     #[tokio::test]

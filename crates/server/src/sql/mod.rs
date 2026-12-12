@@ -299,6 +299,8 @@ impl Session {
             _ => None,
         };
         let mut writer = format::ResultWriter::new(self.format, parquet_path.as_deref());
+        let mut first_batch_ms = None;
+        let mut rows = 0usize;
         loop {
             let next = self.block_on(async {
                 tokio::select! {
@@ -307,6 +309,8 @@ impl Session {
                 }
             })?;
             let Some(batch) = next else { break };
+            first_batch_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+            rows += batch.num_rows();
             self.check_parquet_output(&writer)?;
             if writer.writes_file() {
                 writer.write(&batch, &mut std::io::sink())?;
@@ -329,6 +333,15 @@ impl Session {
         if self.timing {
             eprintln!("Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
         }
+        tracing::info!(
+            target: "arneb::profile",
+            op = "SqlCli",
+            rows,
+            first_batch_ms = first_batch_ms.unwrap_or(0),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            pool_peak_bytes = self.conn.engine().memory_pool().reserved_peak(),
+            "statement output complete"
+        );
         Ok(())
     }
 

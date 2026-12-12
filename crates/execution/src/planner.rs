@@ -1689,6 +1689,7 @@ impl ExecutionContext {
                 Ok(Arc::new(crate::window::WindowExec::new(
                     child,
                     functions.clone(),
+                    self.memory_pool.clone(),
                 )))
             }
 

@@ -122,10 +122,8 @@ impl JoinHashMap {
         self.next[row as usize]
     }
 
-    /// Heap bytes held by the flat arrays. Accessor for the pool-tracking
-    /// follow-up: the flat table is small and deterministic, so the build
-    /// reservation can register it (the old hashbrown table was untracked).
-    #[allow(dead_code)] // wired in by the hash-map pool-track follow-up
+    /// Heap bytes held by the flat arrays, held in the pool by the shared
+    /// build (`HashJoinExec::hold_shared_build_bytes`).
     pub(crate) fn heap_bytes(&self) -> usize {
         (self.head.len() + self.next.len()) * std::mem::size_of::<u32>()
     }
@@ -1366,6 +1364,12 @@ pub(crate) struct HashJoinExec {
 #[derive(Debug)]
 pub(crate) struct BuildState {
     pub(crate) side: BuildSide,
+    /// Pool reservation for the in-memory part of `side` (#247). The
+    /// shared build lives in `HashJoinExec::build_state` for the whole
+    /// probe, so it holds its bytes in the pool until the state drops;
+    /// otherwise the pool forgets the build as soon as it is built and
+    /// sibling operators grow into memory that is still in use.
+    pub(crate) _reservation: MemoryReservation,
 }
 
 #[derive(Debug)]
@@ -3438,10 +3442,23 @@ impl HashJoinExec {
                 // gate_multipass on queries like TPC-H Q13 that fit
                 // in container memory but exceed the pool budget.
                 if !self.multipass_supported() {
-                    let right_batches = collect_stream(right_stream).await.map_err(|e| {
-                        ExecutionError::upstream("hash join right collect", e)
-                    })?;
-                    return self.build_state_from_collected(right_batches);
+                    // Record the collect in the pool as it grows (#247).
+                    // Infallible: this path has no spill, so a full pool
+                    // must not fail it; it only makes the pressure visible.
+                    let mut collect_reservation = MemoryConsumer::new("HashJoinExec.collect_build")
+                        .register(Arc::clone(&self.memory_pool));
+                    let mut right_stream = right_stream;
+                    let mut right_batches = Vec::new();
+                    while let Some(batch) = right_stream.next().await {
+                        let batch = batch.map_err(|e| {
+                            ExecutionError::upstream("hash join right collect", e)
+                        })?;
+                        collect_reservation.grow(crate::operator::record_batch_bytes(&batch));
+                        right_batches.push(batch);
+                    }
+                    let state = self.build_state_from_collected(right_batches);
+                    drop(collect_reservation);
+                    return state;
                 }
 
                 // Phase M.2c (2026-05-22): when Grace HJ is enabled,
@@ -3484,11 +3501,22 @@ impl HashJoinExec {
                             spilled_chunks = chunks.len(),
                             "hash join build complete (multipass)",
                         );
+                        let in_memory_bytes: usize = chunks
+                            .iter()
+                            .map(|c| match c {
+                                BuildChunk::InMemory(batches) => batches
+                                    .iter()
+                                    .map(crate::operator::record_batch_bytes)
+                                    .sum(),
+                                BuildChunk::Spilled(_) => 0,
+                            })
+                            .sum();
                         Ok::<Arc<BuildState>, ExecutionError>(Arc::new(BuildState {
                             side: BuildSide::Multipass {
                                 chunks: Arc::new(chunks),
                                 right_schema: schema,
                             },
+                            _reservation: self.hold_shared_build_bytes(in_memory_bytes),
                         }))
                     }
                     BuildChunksResult::Single {
@@ -3642,6 +3670,17 @@ impl HashJoinExec {
         });
     }
 
+    /// Reserve `bytes` for a shared build that stays in memory for the
+    /// whole probe (#247). Infallible: the bytes are already allocated,
+    /// so a full pool must not fail the join; recording them still makes
+    /// the operators that run alongside it see the pressure and spill.
+    fn hold_shared_build_bytes(&self, bytes: usize) -> MemoryReservation {
+        let mut reservation = MemoryConsumer::new("HashJoinExec.shared_build")
+            .register(Arc::clone(&self.memory_pool));
+        reservation.grow(bytes);
+        reservation
+    }
+
     /// Shared inner helper: from a (possibly empty) `right_combined`
     /// batch, build the JoinHashMap, run DF injection, and return
     /// the `BuildState::Single`. Called by both the spill and
@@ -3685,11 +3724,17 @@ impl HashJoinExec {
         self.emit_cross_fragment_dfs(right_combined.as_ref());
         self.emit_single_build_profile(0, right_combined.as_ref(), &hash_map);
 
+        let held_bytes = right_combined
+            .as_ref()
+            .map(crate::operator::record_batch_bytes)
+            .unwrap_or(0)
+            .saturating_add(hash_map.heap_bytes());
         Ok(Arc::new(BuildState {
             side: BuildSide::Single {
                 right_combined,
                 hash_map,
             },
+            _reservation: self.hold_shared_build_bytes(held_bytes),
         }))
     }
 
@@ -3781,7 +3826,15 @@ impl HashJoinExec {
                     "grace shared build complete",
                 );
 
+                let held_bytes: usize = in_mem_hash_maps
+                    .iter()
+                    .flatten()
+                    .map(|(batch, hm)| {
+                        crate::operator::record_batch_bytes(batch).saturating_add(hm.heap_bytes())
+                    })
+                    .sum();
                 Ok(Arc::new(BuildState {
+                    _reservation: self.hold_shared_build_bytes(held_bytes),
                     side: BuildSide::Partitioned {
                         in_mem_hash_maps: Arc::new(in_mem_hash_maps),
                         partitions: Arc::new(partitions),
@@ -10502,6 +10555,82 @@ mod tests {
             0,
             "all held reservations released once the output stream drops"
         );
+    }
+
+    /// #247: the shared build (`ensure_built`, taken when the probe side has
+    /// several partitions and the inputs are not co-partitioned) lives in
+    /// the join's `OnceCell` for the whole probe. It must keep its bytes in
+    /// the pool until the join drops; it used to release them as soon as
+    /// the build finished, so the pool never saw the build during the
+    /// probe. Covers INNER (grace and non-grace) and LEFT (the no-spill
+    /// collect path, which reserved nothing at all).
+    async fn assert_shared_build_held(join_type: ast::JoinType, grace: bool) {
+        if grace {
+            std::env::set_var("ARNEB_GRACE_HJ", "1");
+        } else {
+            std::env::set_var("ARNEB_GRACE_HJ", "0");
+        }
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(10_000_000));
+        let join = HashJoinExec {
+            left: Arc::new(crate::repartition::RepartitionExec::new(
+                left_source(),
+                crate::partitioning::Partitioning::RoundRobinBatch(2),
+            )),
+            right: right_source(),
+            join_type,
+            left_keys: vec![0],
+            right_keys: vec![0],
+            residual: None,
+            build_state: Default::default(),
+            peak_build_bytes: Default::default(),
+            memory_pool: Arc::clone(&pool),
+            dynamic_filter_producers: Vec::new(),
+            dynamic_filter_publisher: None,
+            dynamic_filtering_enabled: false,
+            df_targets: Vec::new(),
+        };
+        assert!(!join.is_hash_copartitioned());
+
+        let mut rows = 0;
+        for partition in 0..2 {
+            let stream = join.execute(partition).await.expect("execute ok");
+            let batches = collect_stream(stream).await.expect("collect ok");
+            rows += batches.iter().map(|b| b.num_rows()).sum::<usize>();
+        }
+        std::env::remove_var("ARNEB_GRACE_HJ");
+        let expected = if matches!(join_type, ast::JoinType::Left) {
+            4
+        } else {
+            2
+        };
+        assert_eq!(rows, expected, "{join_type:?} grace={grace}: row count");
+
+        let state = join.build_state.get().expect("shared build ran");
+        let held = state._reservation.size();
+        assert!(
+            held > 0,
+            "{join_type:?} grace={grace}: shared build must stay reserved while the join is alive"
+        );
+        assert_eq!(
+            pool.reserved(),
+            held,
+            "{join_type:?} grace={grace}: only the shared build is reserved after the probe"
+        );
+        drop(join);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "{join_type:?} grace={grace}: dropping the join releases the shared build"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_build_stays_reserved_until_join_drops() {
+        let _g = env_test_guard().await;
+        assert_shared_build_held(ast::JoinType::Inner, true).await;
+        assert_shared_build_held(ast::JoinType::Inner, false).await;
+        assert_shared_build_held(ast::JoinType::Left, true).await;
     }
 
     /// q09 SF30 concat-free build (2026-06-11): the multi-batch INNER probe

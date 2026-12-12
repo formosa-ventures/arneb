@@ -10139,6 +10139,11 @@ mod tests {
         /// output is built one grace partition at a time from the states as
         /// they are. The rows are those of an uncapped run, NULL keys
         /// included.
+        ///
+        /// The caps are fractions of an uncapped run's pool peak (about 4/5
+        /// of it: the partials fit, the merge does not), not fixed sizes, so
+        /// a smaller accumulator state still reaches the path; and the test
+        /// fails if no cap does.
         #[tokio::test]
         async fn merge_under_a_cap_spills_instead_of_failing() {
             use crate::partitioning::Partitioning;
@@ -10158,25 +10163,50 @@ mod tests {
             .await;
             assert!(expected.len() > 299_000, "{}", expected.len());
             let hash = Partitioning::Hash(vec![arg(0, "k"), arg(2, "s")], 3);
-            let mut state_grace = 0;
             for (name, partitioning) in [
                 ("parallel", Partitioning::UnknownPartitioning(3)),
                 ("hash", hash),
             ] {
-                for mib in [40, 48] {
+                let peak = {
+                    let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(usize::MAX));
+                    let agg = keyed_aggregate(
+                        keyed_input(3, 100_000, 4096, false),
+                        partitioning.clone(),
+                        pool.clone(),
+                    );
+                    let (rows, _) = rendered(&agg).await;
+                    assert!(rows == expected, "{name} uncapped: rows differ");
+                    crate::memory_pool::MemoryPool::reserved_peak(&*pool)
+                };
+                // Nearest 4/5 of the peak first; stop at the first cap where
+                // the merge was refused and no partial overflowed.
+                let (mut seen, mut found) = (Vec::new(), false);
+                for twentieths in [16, 15, 17, 14, 18, 13, 19] {
+                    let cap = peak / 20 * twentieths;
                     crate::agg_state_grace::take_stats_for_test();
                     let agg = keyed_aggregate(
                         keyed_input(3, 100_000, 4096, false),
                         partitioning.clone(),
-                        capped(mib << 20),
+                        capped(cap),
                     );
                     let (rows, _) = rendered(&agg).await;
-                    assert!(rows == expected, "{name} {mib} MiB: rows differ");
-                    state_grace +=
-                        usize::from(crate::agg_state_grace::take_stats_for_test().is_some());
+                    assert!(rows == expected, "{name} {cap} B: rows differ");
+                    let stats = crate::agg_state_grace::take_stats_for_test();
+                    let merge_refused = stats
+                        .as_ref()
+                        .is_some_and(|s| s.states > 0 && s.input_rows == 0);
+                    seen.push((cap, stats));
+                    if merge_refused {
+                        found = true;
+                        break;
+                    }
                 }
+                assert!(
+                    found,
+                    "{name}: no cap built the output from the states alone \
+                     (uncapped peak {peak} B): {seen:?}"
+                );
             }
-            assert!(state_grace > 0, "no run built its output from the states");
         }
 
         /// #513, the partial refused: one batch of a partition's partial
@@ -10232,6 +10262,10 @@ mod tests {
         /// state written as rows and the overflowed rows all meet in their
         /// grace partitions. Then a cap under which the merge fits and the
         /// overflowed rows replay against the merged (resident) groups.
+        ///
+        /// Which cap takes which path depends on how large the accumulator
+        /// states are, so the caps are swept in 1 MiB steps until both paths
+        /// have run, rather than fixed; the test fails if either never does.
         #[tokio::test]
         async fn overflow_and_state_grace_together() {
             use crate::partitioning::Partitioning;
@@ -10247,8 +10281,8 @@ mod tests {
                 unbounded(),
             ))
             .await;
-            let mut paths = std::collections::BTreeSet::new();
-            for kib in [1024, 6144, 8192] {
+            let (mut state_grace, mut resident) = (None, None);
+            for mib in 1..=32 {
                 crate::agg_state_grace::take_stats_for_test();
                 crate::agg_resident_spill::take_stats_for_test();
                 let agg = aggregate(
@@ -10256,19 +10290,32 @@ mod tests {
                     Partitioning::UnknownPartitioning(3),
                     true,
                     false,
-                    capped(kib << 10),
+                    capped(mib << 20),
                 );
                 let (rows, _) = rendered(&agg).await;
-                assert!(rows == expected, "{kib} KiB: rows differ");
+                assert!(rows == expected, "{mib} MiB: rows differ");
                 if let Some(stats) = crate::agg_state_grace::take_stats_for_test() {
-                    assert!(stats.state_rows > 0 || stats.input_rows > 0, "{stats:?}");
-                    paths.insert("state grace");
+                    // Overflowed input rows and states (ARRAY_AGG's as rows)
+                    // met in the grace partitions.
+                    if stats.states > 0 && stats.state_rows > 0 && stats.input_rows > 0 {
+                        state_grace.get_or_insert(mib);
+                    }
                 }
                 if crate::agg_resident_spill::take_stats_for_test().is_some() {
-                    paths.insert("resident replay");
+                    resident.get_or_insert(mib);
+                }
+                if state_grace.is_some() && resident.is_some() {
+                    break;
                 }
             }
-            assert_eq!(paths.len(), 2, "{paths:?}");
+            assert!(
+                state_grace.is_some(),
+                "no cap up to 32 MiB met overflowed rows with states in grace partitions"
+            );
+            assert!(
+                resident.is_some(),
+                "no cap up to 32 MiB replayed overflowed rows against resident groups"
+            );
         }
     }
 }

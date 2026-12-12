@@ -99,7 +99,7 @@ runs the in-binary defaults.
 | Knob | Default | Disable with | What it does |
 |------|---------|--------------|--------------|
 | Grace hash join | on | `ARNEB_GRACE_HJ=0` | An inner join without a residual predicate that has to spill partitions both sides by hash instead of re-scanning the probe side once per build chunk. |
-| Selective-dim-first join order | on | `ARNEB_SELECTIVE_DIM_FIRST=0` | Join-order scoring charges each left-deep intermediate at full cardinality, so filtered dimensions join before the fact table. |
+| Selective-dim-first join order | on | `ARNEB_SELECTIVE_DIM_FIRST=0` | Compares a selective-dimension plan with the normal left-deep join order by estimated cost. The comparison can include first-join repartitioning when the selective plan keeps an early filtering opportunity. |
 | Eager aggregation | on | `ARNEB_EAGER_AGG=0` | Pre-aggregates below a join when the group keys are the join keys (q13: orders 45M → 4.5M rows before the join). |
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
 | Partial aggregate over a join | on | `ARNEB_PARTIAL_AGG_OVER_JOIN=0` | Runs the partial aggregate inside the join's fragment, so each join task sends its aggregated partials instead of every joined row through the exchange (`SELECT count(*)` over a lineitem self-join at SF1: 1.8 billion rows → 1 per task; worker memory 2.7 GB → 0.2 GB). |
@@ -121,6 +121,16 @@ runs the in-binary defaults.
 | Spill free-space floor | `1073741824` bytes (1 GiB) | `ARNEB_SPILL_MIN_FREE_BYTES=<bytes>` (`0` disables) | A spill write that would leave less than this free on the spill directory's filesystem (the OS temp dir, `TMPDIR`) fails the query instead of filling the disk under the rest of the host. The worker logs the failed task with a `spill disk full` error that names the limit; the client gets `53200` when that error reaches it directly (standalone), and on a cluster it can arrive wrapped in the downstream fragment's error. |
 | Spill byte limit | none | `ARNEB_SPILL_MAX_BYTES=<bytes>` | Most spill data one node holds at once, across all its queries; a write past it fails the query the same way, with a `spill limit exceeded` error. Spill files are removed, and their bytes released, as soon as the query that wrote them ends. |
 | CTE self-aggregate window | on | `ARNEB_CTE_SELF_AGG_WINDOW=0` | A CTE referenced both directly and in a `col >= (SELECT MAX(col) FROM cte)` subquery is computed once as a window (q15). |
+
+The repartition estimate requires known row counts and a first join with an
+input estimated to have multiple partitions. It applies when the fact input
+is estimated to have at least 100 times as many rows as the build input after
+a single column-to-literal equality filter, and the inputs join directly on
+matching `Int32`, `Int64`, or `Date32` keys. The planner skips this adjustment
+when the estimated distinct build keys are known to exceed the Grace hash join
+filter limit. The cost adjustment accounts for estimated repartitioned rows.
+Actual scan filtering depends on the build keys and execution strategy. Setting
+`ARNEB_DISABLE_DF` to any value, including an empty string, skips this adjustment.
 
 `ARNEB_NARROW_KEYS` is deliberately **not** a default: its column allowlist is a
 TPC-H-specific stopgap for the Hive connector's missing plan-time min/max stats.

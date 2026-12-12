@@ -19,6 +19,10 @@ use std::sync::OnceLock;
 /// (DynamicFilterConfig.java:145).
 pub const DEFAULT_MAX_DISTINCT_VALUES: usize = 20_000;
 
+/// Maximum exact keys collected per column by a Grace hash-join build.
+/// Only an exact key set can be injected as a same-fragment scan filter.
+pub const GRACE_JOIN_FILTER_MAX_DISTINCT_VALUES: usize = 50_000;
+
 /// Fixed bloom-filter bit count used for dynamic filters (8 MiB).
 pub const BLOOM_FILTER_NUM_BITS: u64 = 1 << 26;
 

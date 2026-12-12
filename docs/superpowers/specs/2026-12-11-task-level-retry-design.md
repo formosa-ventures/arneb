@@ -2,9 +2,10 @@
 
 **Date:** 2026-12-11
 **Issue:** #248
-**Status:** Proposed design. The open questions at the end need a maintainer
-decision before it becomes an OpenSpec change; each step of the
-implementation plan then lands as its own PR.
+**Status:** Design accepted with the changes from the #510 review; the
+questions it left open were decided there (see "Review decisions" at the
+end). Next it becomes an OpenSpec change, and each step of the
+implementation plan lands as its own PR.
 
 ## Problem
 
@@ -116,7 +117,8 @@ read the live table.
   spool is not a recovery log.
 - Speculative execution (running a second attempt of a slow task).
 - Retrying a task that failed deterministically: SQL and data errors, and a
-  task over `query_max_memory_per_node` (see Q5).
+  task refused by the memory pool (`ResourceExhausted`, Q5). A worker that
+  is OOM-killed is a different case: it is a `WorkerLost` and is retried.
 - A per-session `retry_policy`.
 - GCS and Azure spool storage (follows `StorageRegistry`).
 - Standalone mode.
@@ -192,18 +194,27 @@ at all across the tasks of a stage. Per connector:
 - Iceberg: repeatable; the snapshot travels in the plan.
 - Hive: **not repeatable as is.** Each task lists the files itself, and a
   striped task reads every M-th file of its own listing. A file added between
-  attempt 0 of task 0 and attempt 1 of task 1 shifts the stride, so a file is
-  read twice or skipped. The fix (step 6) is a **source fingerprint**: a scan
-  task records a digest of its data source's partition list (paths, sizes,
-  modification times) in its manifest. Every later attempt of any task of the
-  same scan compares it before reading, and if it differs fails the query
-  with a non-retryable "table changed during the query" error. Pinning the
-  listing in the plan, as Iceberg does, would be better but is a larger change
-  (Q4).
+  the listings of two tasks shifts the stride, so a file is read twice or
+  skipped. That happens between a failed attempt and its re-run, and also
+  between two attempt-0 tasks of the same stage, which all start at once and
+  list on their own (a skew that exists today under every policy). The fix
+  (step 6) is a **source fingerprint**: a scan task records a digest of its
+  data source's partition list (paths, sizes, modification times) in its
+  manifest. The **coordinator** compares the fingerprint in every committed
+  manifest of a scan stage with the first one it accepted for that stage. On
+  a difference it fails the query with a non-retryable "table changed during
+  the query" error. One check covers both the attempt-0 skew and re-runs, and
+  workers need no fingerprint of their own to compare. Consumers are told a
+  stage's winners only after its last task commits (D6), so every manifest
+  of the stage has been compared before any row of it is read. The check
+  applies under `task` only, and only to spooled scan stages, since only
+  they write manifests; a scan stage feeding a streaming edge (D11) is
+  re-run as a whole group and is not checked in v1. Pinning the listing in the
+  plan, as Iceberg pins its snapshot, is left for later (Q4).
 - PostgreSQL and MySQL: each split reads the live table on its own
   connection, so there is no snapshot across splits even today. A re-run
-  widens the time window but adds no new kind of anomaly. They stay eligible;
-  the user guide says so (Q4).
+  widens the time window but adds no new kind of anomaly. They stay eligible
+  (Q4); the user guide says so.
 
 ### D3. Spool location and storage
 
@@ -278,6 +289,8 @@ Layout, under the root:
 - **Exactly-once rule:** a commit is accepted only if it names the task's
   *current* attempt and the task has no winner yet. The coordinator answers
   any other commit with `superseded`, and that attempt's files are garbage.
+  For a scan stage, accepting a commit also runs the source fingerprint
+  check (D2), which can fail the query instead.
   Consumers are only ever told the winning attempt (D6), and read only the
   files its manifest lists. v1 runs one live attempt per task, so only a
   zombie races a winner: an attempt whose worker was declared lost but is
@@ -323,14 +336,16 @@ this design exists to avoid, plus row-level dedup across attempts. Trino's
 fault-tolerant execution takes the same barrier for the same reason. The
 per-input barrier keeps the one overlap that matters most, a join building
 while its probe side is still scanning. The cost is measured in the
-Performance section, and Q2 asks whether it is acceptable.
+Performance section; Q2 accepts it for an opt-in policy, measured in step 9
+first.
 
 ### D7. Coordinator scheduling changes
 
 - `QueryCoordinator::execute` and `execute_into` pick the path from the
   policy. `task` runs a new `execute_with_task_retry`, which does **not**
   wrap `with_query_retry`: one retry layer per query, so attempts don't
-  multiply.
+  multiply. There is no fallback from `task` to `query`: when a task runs out
+  of attempts the query fails (Q6).
 - Dispatch is as today (all stages, bottom-up, `execute_child_on_worker`).
   Each descriptor carries `attempt = 0` and its `SpoolTarget`, and every task
   starts as Running in the task table.
@@ -361,7 +376,8 @@ Performance section, and Q2 asks whether it is acceptable.
   `FailureClass::Retryable` in `crates/rpc/src/task_error.rs` for spool I/O
   errors (object store timeouts, throttling, a manifest/row-count mismatch)
   and for a transport break on a streaming edge. Data errors, SQL errors,
-  `ResourceExhausted`, cancels and timeouts are not.
+  `ResourceExhausted`, cancels and timeouts are not (Q5). A source
+  fingerprint mismatch (D2) is not either.
 - **When the query ends** (success, failure, cancel, timeout or drop),
   `CancelGuard` still cancels or releases on every worker that had a task.
   It now also covers re-run workers, because the guard's worker list grows as
@@ -505,8 +521,10 @@ logged with its effective value on `arneb::config`.
 
 `query_retry_attempts` keeps applying to `query` only. Workers need no new
 setting beyond the `[storage.s3]` they already have for Hive. The Helm chart
-gains the spool path and docs on the S3 credentials every pod needs. Whether
-these fields go in `[cluster]` or a new `[exchange]` table is Q6.
+gains the spool path and docs on the S3 credentials every pod needs. The
+fields live in `[cluster]`, next to `retry_policy`, not in a new table (Q6).
+`exchange_spool_path` has no default, not even for single-host clusters:
+with `task` and no path, startup fails (Q7).
 
 ### D15. Observability
 
@@ -534,6 +552,8 @@ Log events:
   - `retrying task after worker loss` and `retrying task after failure`
     (warn: query, task, attempt, worker, error, delay).
   - `failing query: task retries used up` (warn).
+  - `failing query: table changed during the query` (warn: query, stage,
+    task, both fingerprints).
   - `ignoring commit from a superseded attempt` (info).
   - `task attempt committed` (debug: rows, bytes, segments, write ms).
 - On `arneb::exchange`:
@@ -555,7 +575,7 @@ to emit *and be captured* on the Tier 2 stack before any Tier 3 run.
   a worker loss then re-runs every committed task on that worker plus their
   inputs' lineage. That is close to a stage re-run in the SF30 case the issue
   describes, and it makes the scheduler recursive. Worth revisiting as a
-  "no S3" mode (Q1).
+  "no S3" mode if a deployment needs one (Q1).
 - **Stage-level retry.** Simpler, but it redoes the finished tasks of the
   failed stage (D1).
 - **Keep `query` retry and only make it cheaper.** It doesn't address the
@@ -600,14 +620,19 @@ spool): plumbing and correctness.**
   arrival per query, `task` vs `none`. Not used as final numbers.
 
 **Tier 3 (remote SF30): final numbers only.**
-- No-fault overhead: TPC-H 22 and the TPC-DS queries that failed in the
-  SF30 validation, `task` vs `none`. Report the latency ratio, peak worker
-  memory and spooled bytes per query, with the spool on S3-compatible
-  storage near the cluster.
+- No-fault overhead: all 22 TPC-H and all 103 TPC-DS queries, `task` vs
+  `none`. The barrier cost grows with the number of stages on the critical
+  path, so the deep multi-stage TPC-DS queries are where it shows, and they
+  are also the queries compared against Trino. Report the latency ratio,
+  peak worker memory, spooled bytes and filter arrival per query, with the
+  spool on S3-compatible storage near the cluster.
 - Fault recovery: kill one worker at about 70% of a long query's runtime.
   Compare time-to-result under `task`, `query`, and a no-fault run.
-- The full-22 cell-diff under `task`.
-- An acceptance threshold for the no-fault overhead is Q3.
+- The full-22 TPC-H cell-diff under `task`.
+- The bar for recommending `task` in the production checklist (Q3): median
+  no-fault ratio ≤ 1.3×, worst query ≤ 2×, and recovery from a worker lost
+  at 70% faster than under `query`. Below the bar, `task` stays documented
+  as opt-in only.
 
 ## Implementation plan
 
@@ -653,78 +678,101 @@ Each step is one PR with its own tests. Steps 1–4 change no behaviour, and
    (spooled) and a scalar subquery; the prefix is deleted at the end and on
    cancel.
 6. **Source fingerprint.** Scans record their partition-list digest in the
-   manifest; a later attempt of the same scan compares it.
+   manifest; the coordinator compares every committed manifest of a scan
+   stage with the first one it accepted for that stage (D2).
    *Tests:* a Hive table on `InMemory` storage gains a file between two
-   attempts → non-retryable "table changed during the query"; an unchanged
-   table re-runs cleanly; Iceberg is unaffected.
+   attempt-0 tasks of one stage → non-retryable "table changed during the
+   query"; the same between an attempt and its re-run → the same error; an
+   unchanged table re-runs cleanly; Iceberg, PostgreSQL and MySQL scans are
+   unaffected.
 7. **Task re-runs.** Failure handling in the run loop (D7), placement,
    backoff, superseded commits, filter seeding and push re-targeting (D9),
    streaming-group re-runs with `BatchSink::reset`, and the config accepting
    `task` with the D14 knobs. Docs: `distributed.md` (a "Task retry"
-   section), `configuration.md`, the production checklist.
+   section), `configuration.md`, and the production checklist (`task` listed
+   as opt-in until step 9 shows it meets the Q3 bar).
    *Tests:* the in-process cluster kills one worker mid-stage. Only its
    uncommitted tasks re-run, results are identical, and committed tasks on the
    dead worker are not re-run. Also: a zombie commit is ignored; retries run
-   out → the last error; a data error is not retried; a re-run probe gets the
+   out → the last error, with no `query`-level re-run; a data error and a
+   `ResourceExhausted` task are not retried; a re-run probe gets the
    resolved filter inline; config parsing tests mirroring the existing
-   `retry_policy` ones. Tier 2 `fault_injection.sh RETRY=task`.
+   `retry_policy` ones, including `task` without `exchange_spool_path`
+   failing startup and the knobs read from `[cluster]`. Tier 2 `fault_injection.sh RETRY=task`.
 8. **Lifecycle, quota and observability.** Early release per stage, the
    superseded-attempt delete, the orphan sweep, the per-query quota, D15
    metrics, log events, query-history columns, and `observability.md`.
    *Tests:* the sweep deletes only old, non-running prefixes; the quota fails
    with the spool-limit error; metrics render. Tier 2 capture check.
-9. **Measurement.** Tier 2 plumbing numbers, then the Tier 3 runs. Results
-   go into this document's progress notes, and any follow-up (build-first
-   scheduling, a broadcast read cache) becomes its own issue.
+9. **Measurement.** Tier 2 plumbing numbers, then the Tier 3 runs (all of
+   TPC-H and TPC-DS). Results go into this document's progress notes and are
+   checked against the Q3 bar, which decides whether the production
+   checklist recommends `task`. Any follow-up (build-first scheduling, a
+   broadcast read cache, the per-query policy under Q2) becomes its own
+   issue.
 
 ## Risks
 
 - **No-fault slowdown from the barrier and from later dynamic filters**
   (D6, D9). This is why the policy is opt-in, and why Tier 3 measures it
-  before anyone recommends `task`.
+  against the Q3 bar before the checklist recommends `task`.
 - **Object-store request volume.** Small segments times many partitions
   times many tasks can mean many requests. The segment size and early
   release bound it; Tier 2 counts requests.
 - **Zombie attempts writing after the query ends.** The prefix may come
   back after the end-of-query delete. The sweep and the S3 lifecycle rule
   catch it.
-- **Hive tables changing mid-query** now fail a query that would have
+- **Hive tables changing mid-query** now fail a `task` query that would have
   silently read an inconsistent set before. That is arguably a fix, but it
   is a visible change (D2).
 - **A retried task that OOM-kills its new worker too** costs one worker per
   attempt. Placement prefers the least-loaded worker and attempts are
-  capped, but see Q5.
+  capped (`task_retry_attempts`); an OOM kill is a `WorkerLost`, so it is
+  retried (Q5).
 
-## Open questions (maintainer decision needed)
+## Review decisions
 
-1. **Shared storage only?** v1 requires a spool every node can read (S3 or
-   a shared filesystem). Is that acceptable for the deployments we target
-   (kind/Helm with RustFS, the SF30 host), or is a worker-local spool with
-   lineage re-runs needed as well?
-2. **Barrier cost.** Are we fine with a no-fault slowdown from per-input
-   barriers in exchange for task retry, given that `task` is opt-in? Or
-   should step 9 also prototype build-first stage scheduling before the
-   feature ships?
-3. **Acceptance threshold.** What no-fault overhead at SF30 (median and
-   worst query, `task` vs `none`) makes `task` the recommended policy in the
-   production checklist? A proposal to react to: median ≤ 1.3×, worst ≤ 2×,
-   and recovery from a lost worker at 70% faster than `query`.
-4. **Mutable sources.** Is "fail with *table changed during the query*" the
-   right answer for Hive under `task`, or should step 6 pin the file
-   listing in the plan, as Iceberg pins its snapshot? And should PostgreSQL
-   and MySQL scans stay eligible, or should a stage that scans them be
-   retried as a whole stage?
-5. **Memory-limit failures.** Trino's fault-tolerant execution retries a
-   task that ran out of memory with a larger memory estimate. Here
-   `query_max_memory_per_node` is a fixed per-node limit, so re-running the
-   same task elsewhere hits the same limit. Should a `ResourceExhausted` task
-   be retried at all, for example only when the node pool (not the query
-   limit) refused it?
-6. **Config home.** Should the spool knobs go in `[cluster]`, next to
-   `retry_policy`, or in a new `[exchange]` table? And should `task` imply a
-   `query`-level fallback when task retries run out?
-7. **Default spool path.** No default (startup fails without one), or a
-   default under the state store's directory for single-host clusters?
+These were the open questions of the first draft. They were decided in the
+#510 review (bochengyang). The sections above refer to them as Q1–Q7 and
+follow them.
+
+- **Q1. Shared storage only.** Yes for v1. The kind acceptance run in CI and
+  the SF30 host both have RustFS, and a Helm deployment that reads from S3
+  already has a bucket to point at. A worker-local spool with lineage
+  re-runs can come later if a deployment needs it (Alternatives).
+- **Q2. Barrier cost.** Acceptable for an opt-in policy. Step 9 measures it
+  first; build-first stage scheduling follows only if the numbers call for
+  it.
+  *Future direction, not part of this design:* since `task` costs time on
+  every run and pays off only on long queries, the policy could be chosen
+  per query. `estimated_bytes` in `crates/planner/src/cost.rs` already
+  drives the fragmenter's broadcast decision; summing the estimated scan
+  and exchange bytes and using `task` above a threshold (set from the step 9
+  numbers) would leave short queries on `query`, with no spool cost. A
+  cheaper complement is to run a query that failed under `query` again under
+  `task`, so a worker that keeps getting OOM-killed does not cost a second
+  full run. Each run would still have one retry layer, chosen before it
+  starts (D7); the complement goes from `query` to `task` between runs and
+  is not a fallback inside a `task` run.
+- **Q3. Acceptance threshold.** The bar for recommending `task` in the
+  production checklist: at SF30, median no-fault ratio ≤ 1.3×, worst query
+  ≤ 2× (`task` vs `none`), and recovery from a worker lost at 70% of the
+  runtime faster than under `query` (Performance, Tier 3).
+- **Q4. Mutable sources.** Fail with "table changed during the query" in v1,
+  using the coordinator's fingerprint check over every committed manifest
+  of a scan stage (D2), which also catches skew between attempt-0 tasks.
+  Pinning the listing in the plan can come later. PostgreSQL and MySQL
+  scans stay eligible.
+- **Q5. Memory-limit failures.** `ResourceExhausted` is not retried in v1. A
+  pool refusal means an operator that does not spill asked for more than
+  the limit, and the same task on another worker hits the same limit (#513
+  lists such cases at SF30). An OOM-killed worker is still a `WorkerLost`
+  and is retried (D7, D8).
+- **Q6. Config home and fallback.** The knobs go in `[cluster]`, next to
+  `retry_policy` (D14). No fallback to `query` when task retries run out
+  (D7).
+- **Q7. Default spool path.** None. With `task`, startup fails without
+  `exchange_spool_path` (D14).
 
 ## References
 

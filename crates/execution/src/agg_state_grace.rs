@@ -16,10 +16,10 @@
 //!   and freed. So is every row the partials could not hold (untagged).
 //! - For each partition, a new table first takes the keys of every state's
 //!   groups in that partition and of the partition's rows on disk. Its
-//!   group set is then final, so one slot past its last group can serve as
-//!   a sink: each state merges into it with `merge_from`, its groups of
-//!   other partitions mapped to the sink, which is never emitted (its
-//!   payload is freed after each merge). The rows on disk are folded in
+//!   group set is then final: each state merges into it with `merge_from`,
+//!   its groups of other partitions mapped to [`SKIP_GROUP`], so their
+//!   state is not added anywhere (summed into a spare slot, it could
+//!   overflow where no real group does). The rows on disk are folded in
 //!   last, and the partition is emitted and dropped before the next one.
 //!
 //! The fixed-size state of the states (SUM, COUNT, AVG, ...) cannot be
@@ -36,7 +36,7 @@ use arrow::compute;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 
 use crate::agg_output::{GroupedOutput, OutputShape, OutputSource};
-use crate::aggregate::{self, GroupedAccumulator};
+use crate::aggregate::{self, GroupedAccumulator, SKIP_GROUP};
 use crate::group_by_hash::{group_partition_assignments, GroupByHash};
 use crate::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use crate::spill::{PartitionedSpillFile, PartitionedSpillWriter};
@@ -383,7 +383,11 @@ impl StateGraceOutput {
         }
 
         let n = table.num_groups();
-        let sink = n as u32;
+        if n >= SKIP_GROUP as usize {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "aggregate state grace: {n} groups in one partition"
+            )));
+        }
         let mut accs: Vec<Box<dyn GroupedAccumulator>> = self
             .accumulators
             .iter()
@@ -392,20 +396,19 @@ impl StateGraceOutput {
             })
             .collect::<Result<_, _>>()?;
         for acc in &mut accs {
-            acc.ensure_capacity(n + 1);
+            acc.ensure_capacity(n);
         }
         reserve_partition(&mut reservation, Self::state_bytes(&table, &accs), bound)?;
         for (state, (groups, ids)) in self.states.iter_mut().zip(&selected) {
             if groups.is_empty() {
                 continue;
             }
-            let mut remap = vec![sink; state.slots];
+            let mut remap = vec![SKIP_GROUP; state.slots];
             for (&g, &id) in groups.iter().zip(ids) {
                 remap[g as usize] = id;
             }
             for (acc, from) in accs.iter_mut().zip(&mut state.accs) {
                 acc.merge_from(from.as_ref(), &remap)?;
-                acc.release_payloads(n..n + 1);
                 // These groups are done in the state; free what can be.
                 for &g in groups {
                     from.release_payloads(g as usize..g as usize + 1);

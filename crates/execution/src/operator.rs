@@ -9797,8 +9797,16 @@ mod tests {
         /// Every output row rendered as text, sorted; and the batch sizes.
         async fn rendered(agg: &HashAggregateExec) -> (Vec<String>, Vec<usize>) {
             let batches = collect_stream(agg.execute(0).await.unwrap()).await.unwrap();
+            (
+                render_rows(&batches),
+                batches.iter().map(RecordBatch::num_rows).collect(),
+            )
+        }
+
+        /// Every row of `batches` rendered as text, sorted.
+        fn render_rows(batches: &[RecordBatch]) -> Vec<String> {
             let mut rows = Vec::new();
-            for b in &batches {
+            for b in batches {
                 for i in 0..b.num_rows() {
                     rows.push(
                         b.columns()
@@ -9810,7 +9818,7 @@ mod tests {
                 }
             }
             rows.sort_unstable();
-            (rows, batches.iter().map(RecordBatch::num_rows).collect())
+            rows
         }
 
         fn unbounded() -> Arc<dyn crate::memory_pool::MemoryPool> {
@@ -10316,6 +10324,70 @@ mod tests {
                 resident.is_some(),
                 "no cap up to 32 MiB replayed overflowed rows against resident groups"
             );
+        }
+
+        /// Groups of other grace partitions are left out of a partition's
+        /// merge rather than summed into a spare slot: every group here sums
+        /// to 2e14, but a partial's ~100k groups together pass `i64::MAX`, so
+        /// summing them anywhere failed with `bigint addition overflow` under
+        /// a cap although the uncapped query succeeds.
+        #[tokio::test]
+        async fn state_grace_sink_does_not_overflow_bigint_sum() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let input = || {
+                keyed_input(3, 100_000, 4096, false)
+                    .into_iter()
+                    .map(|part| {
+                        part.into_iter()
+                            .map(|b| {
+                                let mut cols = b.columns().to_vec();
+                                cols[1] = Arc::new(Int64Array::from(vec![
+                                    100_000_000_000_000i64;
+                                    b.num_rows()
+                                ]));
+                                RecordBatch::try_new(b.schema(), cols).unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (expected, _) = rendered(&keyed_aggregate(
+                vec![input().into_iter().flatten().collect()],
+                Partitioning::UnknownPartitioning(1),
+                unbounded(),
+            ))
+            .await;
+            let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(usize::MAX));
+            let (rows, _) = rendered(&keyed_aggregate(
+                input(),
+                Partitioning::UnknownPartitioning(3),
+                pool.clone(),
+            ))
+            .await;
+            assert!(rows == expected, "uncapped: rows differ");
+            let peak = crate::memory_pool::MemoryPool::reserved_peak(&*pool);
+            let mut reached = false;
+            for twentieths in [16, 15, 17, 14, 18, 13, 19] {
+                let cap = peak / 20 * twentieths;
+                crate::agg_state_grace::take_stats_for_test();
+                let agg =
+                    keyed_aggregate(input(), Partitioning::UnknownPartitioning(3), capped(cap));
+                let result = match agg.execute(0).await {
+                    Ok(stream) => collect_stream(stream).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let stats = crate::agg_state_grace::take_stats_for_test();
+                let batches =
+                    result.unwrap_or_else(|e| panic!("{cap} B (state grace {stats:?}): {e}"));
+                assert!(render_rows(&batches) == expected, "{cap} B: rows differ");
+                if stats.is_some_and(|s| s.states > 0) {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "state grace never ran");
         }
     }
 }

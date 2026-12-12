@@ -47,6 +47,12 @@ pub(crate) fn scalar_heap_bytes(value: &ScalarValue) -> usize {
     }
 }
 
+/// A `group_remap` entry that [`GroupedAccumulator::merge_from`] skips: the
+/// group is left out of the merge. A grace partition merges only its own
+/// groups of a state this way (`agg_state_grace`), so the state of other
+/// partitions is never added anywhere, where it could overflow.
+pub(crate) const SKIP_GROUP: u32 = u32::MAX;
+
 /// A batch-aware aggregate accumulator that owns the per-group state for
 /// **one** aggregate function across **all** groups.
 ///
@@ -117,7 +123,9 @@ pub trait GroupedAccumulator: Send + Sync {
 
     /// Merge `other`'s state into `self`, mapping each `g` in
     /// `0..other.num_groups()` through `group_remap` (so
-    /// `self.state[group_remap[g]] ⊕= other.state[g]`).
+    /// `self.state[group_remap[g]] ⊕= other.state[g]`). Groups mapped to
+    /// [`SKIP_GROUP`] are left out: their state is neither read into `self`
+    /// nor does it make `self` grow.
     ///
     /// Used by the parallel partial-merge step in
     /// `HashAggregateExec::execute_parallel`. Default impl returns
@@ -739,6 +747,9 @@ impl GroupedAccumulator for GroupedVarianceAccumulator {
             )
         })?;
         for (i, &group) in group_remap.iter().enumerate().take(other.states.len()) {
+            if group == SKIP_GROUP {
+                continue;
+            }
             self.states[group as usize].merge(other.states[i]);
         }
         Ok(())
@@ -1376,6 +1387,9 @@ impl GroupedAccumulator for GroupedBoolAndAccumulator {
                 )
             })?;
         for (g, &o_slot) in other.state.iter().enumerate() {
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -1795,6 +1809,9 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
             self.shape = other.shape.clone();
         }
         for (g, buf) in other.groups.iter().enumerate() {
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.groups.len() <= dest {
                 self.groups.resize_with(dest + 1, ArrayAggBuffer::default);
@@ -2167,6 +2184,9 @@ impl GroupedAccumulator for GroupedPercentileAccumulator {
             self.shape = other.shape.clone();
         }
         for (g, values) in other.groups.iter().enumerate() {
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.groups.len() <= dest {
                 self.groups.resize_with(dest + 1, Vec::new);
@@ -2275,6 +2295,9 @@ impl GroupedAccumulator for GroupedCountAccumulator {
                 )
             })?;
         for (g, &count) in other.counts.iter().enumerate() {
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.counts.len() <= dest {
                 self.counts.resize(dest + 1, 0);
@@ -2492,6 +2515,9 @@ impl GroupedAccumulator for GroupedSumAccumulator {
             if !other.has_values[g] {
                 continue;
             }
+            if mapped == SKIP_GROUP {
+                continue;
+            }
             let dest = mapped as usize;
             if self.has_values.len() <= dest {
                 self.sums_i64.resize(dest + 1, 0);
@@ -2695,6 +2721,9 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
             if other.counts[g] == 0 {
                 continue;
             }
+            if mapped == SKIP_GROUP {
+                continue;
+            }
             let dest = mapped as usize;
             if self.counts.len() <= dest {
                 self.sums.resize(dest + 1, 0.0);
@@ -2810,6 +2839,9 @@ impl GroupedAccumulator for GroupedMinAccumulator {
             })?;
         for (g, slot) in other.state.iter().enumerate() {
             let Some(o) = slot else { continue };
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -2923,6 +2955,9 @@ impl GroupedAccumulator for GroupedMaxAccumulator {
             })?;
         for (g, slot) in other.state.iter().enumerate() {
             let Some(o) = slot else { continue };
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -3028,6 +3063,9 @@ impl GroupedAccumulator for GroupedBoolOrAccumulator {
                 )
             })?;
         for (g, &o_slot) in other.state.iter().enumerate() {
+            if group_remap[g] == SKIP_GROUP {
+                continue;
+            }
             let dest = group_remap[g] as usize;
             if self.state.len() <= dest {
                 self.state.resize(dest + 1, None);
@@ -3415,6 +3453,58 @@ mod tests {
                 acc.state_as_input(0..2, ints.data_type())
                     .unwrap()
                     .is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Groups mapped to `SKIP_GROUP` are left out of `merge_from`: the
+    /// target neither grows for them nor adds their state, so two groups of
+    /// `i64::MAX` that are skipped cannot overflow (`agg_state_grace`).
+    #[test]
+    fn merge_from_leaves_out_skipped_groups() {
+        use arrow::array::{BooleanArray, StructArray};
+        use arrow::datatypes::Field;
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX, 1, i64::MAX, 2]));
+        let bools: ArrayRef = Arc::new(BooleanArray::from(vec![false, true, false, true]));
+        let packed: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("v", datatypes::DataType::Int64, true)),
+            ints.clone(),
+        )]));
+        let fraction: ArrayRef = Arc::new(Float64Array::from(vec![0.5; 4]));
+        let percentile = pack_percentile_input(fraction, ints.clone(), false).unwrap();
+        let cases: Vec<(&str, &ArrayRef)> = vec![
+            ("SUM", &ints),
+            ("COUNT", &ints),
+            ("AVG", &ints),
+            ("MIN", &ints),
+            ("MAX", &ints),
+            ("STDDEV", &ints),
+            ("BOOL_AND", &bools),
+            ("BOOL_OR", &bools),
+            ("ARRAY_AGG", &packed),
+            ("PERCENTILE_CONT", &percentile),
+            ("PERCENTILE_DISC", &percentile),
+        ];
+        for (name, values) in cases {
+            // Groups 0 and 2 hold the extremes; 1 and 3 are merged.
+            let mut other = create_grouped_accumulator(name, false, false).unwrap();
+            other.ensure_capacity(4);
+            other.add_input(&[0, 1, 2, 3], values).unwrap();
+            let mut merged = create_grouped_accumulator(name, false, false).unwrap();
+            merged.ensure_capacity(2);
+            merged
+                .merge_from(other.as_ref(), &[SKIP_GROUP, 1, SKIP_GROUP, 0])
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(merged.num_groups(), 2, "{name}");
+            assert_eq!(
+                merged.evaluate(0).unwrap(),
+                other.evaluate(3).unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                merged.evaluate(1).unwrap(),
+                other.evaluate(1).unwrap(),
                 "{name}"
             );
         }

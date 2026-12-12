@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.3](https://github.com/formosa-ventures/arneb/compare/v0.3.2...v0.3.3) (2026-12-12)
+
+
+### Features
+
+* **postgresql:** push down TopN expressions ([#483](https://github.com/formosa-ventures/arneb/issues/483)) ([64fabb9](https://github.com/formosa-ventures/arneb/commit/64fabb9d7b391f9fe8b3db80b1620861d57feb16))
+* **rpc:** free a broadcast buffer once every consumer has read it ([#498](https://github.com/formosa-ventures/arneb/issues/498)) ([5f2438b](https://github.com/formosa-ventures/arneb/commit/5f2438b81395523d231c9db66b65453e9648ceb2)), closes [#181](https://github.com/formosa-ventures/arneb/issues/181)
+
+
+### Bug Fixes
+
+* **execution:** ABS, CEIL and FLOOR of an integer keep its type when they run ([#487](https://github.com/formosa-ventures/arneb/issues/487)) ([97f0fb6](https://github.com/formosa-ventures/arneb/commit/97f0fb6fc0af2f295f8e1b85501a34e66242b993))
+* **execution:** keep a shared hash-join build reserved through the probe ([#511](https://github.com/formosa-ventures/arneb/issues/511)) ([5d37eeb](https://github.com/formosa-ventures/arneb/commit/5d37eeb69e7d21073fea2d3dddd70fba68537a90))
+* **execution:** ROUND of an integer and ABS/CEIL/FLOOR of a DECIMAL keep the input type ([#505](https://github.com/formosa-ventures/arneb/issues/505)) ([1281077](https://github.com/formosa-ventures/arneb/commit/1281077df554d521eb79893ad40f1327d6ff713d)), closes [#495](https://github.com/formosa-ventures/arneb/issues/495)
+* **planner:** keep the full catalog.schema.table qualifier on column references ([#501](https://github.com/formosa-ventures/arneb/issues/501)) ([2fce6ef](https://github.com/formosa-ventures/arneb/commit/2fce6ef2716f41e47f9fe65509c336512bc0877b))
+* **protocol:** add pg_type.typdefault so SQLAlchemy 2.0 reflects columns ([#508](https://github.com/formosa-ventures/arneb/issues/508)) ([1184a59](https://github.com/formosa-ventures/arneb/commit/1184a59b00899fec9505b93f7cf01d57652e880d))
+* **rpc:** retry ENOBUFS writes on Flight server connections ([#493](https://github.com/formosa-ventures/arneb/issues/493)) ([f6f7c48](https://github.com/formosa-ventures/arneb/commit/f6f7c48788ce165c071481dba83e32d505498216))
+* **server:** release a restarted coordinator's finished outputs during a worker drain ([#502](https://github.com/formosa-ventures/arneb/issues/502)) ([80c6bc6](https://github.com/formosa-ventures/arneb/commit/80c6bc6883b39da3f98371129ebd5a191da643ab))
+* **sql-parser:** accept the i64::MIN literal -9223372036854775808 ([#518](https://github.com/formosa-ventures/arneb/issues/518)) ([5dfa0cd](https://github.com/formosa-ventures/arneb/commit/5dfa0cd8c97ba180c31ae30b82a5b161b2b96595))
+
+
+### Performance Improvements
+
+* **execution:** fold resident aggregate groups in memory, spill their state only when it can't grow ([#507](https://github.com/formosa-ventures/arneb/issues/507)) ([712a496](https://github.com/formosa-ventures/arneb/commit/712a496dc1efc7eaa0a82269d2a5d952d926a16b))
+* **execution:** merge sorted streams with a loser tree ([#486](https://github.com/formosa-ventures/arneb/issues/486)) ([275e32b](https://github.com/formosa-ventures/arneb/commit/275e32b3f11fc3746deab5d46e23668ee638535b))
+* **execution:** prune unread window functions and count the narrowest column ([#482](https://github.com/formosa-ventures/arneb/issues/482)) ([74ecce3](https://github.com/formosa-ventures/arneb/commit/74ecce32261da92485abb9db3707335fac382811))
+* **planner:** keep work over a set operation in its single task ([#454](https://github.com/formosa-ventures/arneb/issues/454)) ([#475](https://github.com/formosa-ventures/arneb/issues/475)) ([8a3530d](https://github.com/formosa-ventures/arneb/commit/8a3530d6250001acaea1b966da9b339ff4500797))
+* **planner:** place a semi join below the deepest qualifying join ([#484](https://github.com/formosa-ventures/arneb/issues/484)) ([911146d](https://github.com/formosa-ventures/arneb/commit/911146d65675c2ee5baaa88ef00926df7f36b402))
+* **protocol:** reuse the built pg_catalog across statements of a connection ([#506](https://github.com/formosa-ventures/arneb/issues/506)) ([1751e3e](https://github.com/formosa-ventures/arneb/commit/1751e3e6ee7dc6edda7b104ba7e2b87fd9e95eb8))
+* **rpc:** reuse one channel per worker for cancel_query and release_query ([#491](https://github.com/formosa-ventures/arneb/issues/491)) ([5da4636](https://github.com/formosa-ventures/arneb/commit/5da46366d2cf13aebcd0994ba04e1e1a35319312))
+
 ## [0.3.2](https://github.com/formosa-ventures/arneb/compare/v0.3.1...v0.3.2) (2026-12-07)
 
 

@@ -297,6 +297,57 @@ fn tpcds_q23b_customer_joins_remain_parallel() {
 }
 
 /// TPC-DS q97 FULL JOINs two `GROUP BY customer, item` CTEs on those keys.
+/// TPC-DS q02 and q59 sum a fact per week and day of week:
+/// `sum(CASE WHEN d_day_name = 'Sunday' THEN price END)` over the fact joined
+/// to date_dim. The fact is summed per join key before the join, so neither
+/// the join nor the CASE runs once per fact row.
+#[test]
+fn tpcds_q02_and_q59_sum_their_facts_before_the_date_join() {
+    for (sql, facts) in [
+        (
+            include_str!("../../../benchmarks/tpcds/queries/q02.sql"),
+            &["web_sales", "catalog_sales"][..],
+        ),
+        (
+            include_str!("../../../benchmarks/tpcds/queries/q59.sql"),
+            &["store_sales"][..],
+        ),
+    ] {
+        let plan = optimized_tpcds_plan(sql).to_string();
+        let lines: Vec<&str> = plan.lines().collect();
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        for fact in facts {
+            let scans: Vec<usize> = (0..lines.len())
+                .filter(|&i| {
+                    lines[i]
+                        .trim_start()
+                        .starts_with(&format!("TableScan: {fact} "))
+                })
+                .collect();
+            assert!(!scans.is_empty(), "no scan of {fact}:\n{plan}");
+            for scan in scans {
+                let mut level = indent(lines[scan]);
+                let mut summed = false;
+                for line in lines[..scan].iter().rev() {
+                    if indent(line) >= level {
+                        continue;
+                    }
+                    level = indent(line);
+                    let node = line.trim_start();
+                    if node.contains("Aggregate") {
+                        summed = true;
+                        break;
+                    }
+                    if node.starts_with("Join") {
+                        break;
+                    }
+                }
+                assert!(summed, "{fact} reaches a join unsummed:\n{plan}");
+            }
+        }
+    }
+}
+
 /// The join and both de-duplications run hash-partitioned on the keys, in
 /// several tasks, not in one task over every row.
 #[test]

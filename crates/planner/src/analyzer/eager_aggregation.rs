@@ -286,6 +286,9 @@ fn try_rewrite_aggregate(
     schema: Vec<ColumnInfo>,
     stats: &CatalogStats,
 ) -> Option<LogicalPlan> {
+    if let Some(plan) = dimension_case_sum(&input, &group_by, &aggr_exprs, &schema) {
+        return Some(plan);
+    }
     if let Some(input) = unwrap_identity_projection(input.clone()) {
         return try_rewrite_join_aggregate(input, group_by, aggr_exprs, schema, stats);
     }
@@ -351,6 +354,183 @@ fn try_rewrite_aggregate(
         remapped_aggr_exprs,
         schema,
     )
+}
+
+/// Fold a shared measure once per fact key. Keep the dimension join and the
+/// conditional sums above it so duplicate matches and all-NULL groups survive.
+fn dimension_case_sum(
+    input: &LogicalPlan,
+    groups: &[PlanExpr],
+    sums: &[PlanExpr],
+    schema: &[ColumnInfo],
+) -> Option<LogicalPlan> {
+    let LogicalPlan::Join {
+        left,
+        right,
+        join_type: ast::JoinType::Inner,
+        condition: JoinCondition::On(on),
+        ..
+    } = input
+    else {
+        return None;
+    };
+    let PlanExpr::BinaryOp {
+        left: a,
+        op: BinaryOp::Eq,
+        right: b,
+        ..
+    } = on
+    else {
+        return None;
+    };
+    let fact = left.schema();
+    let dim = right.schema();
+    let (fk, dk) = (
+        column_index(a)?.min(column_index(b)?),
+        column_index(a)?.max(column_index(b)?),
+    );
+    if fk >= fact.len() || dk < fact.len() {
+        return None;
+    }
+    let column = |index: usize, info: &ColumnInfo| PlanExpr::Column {
+        index,
+        name: info.name.clone(),
+        span: None,
+    };
+    let mut keys = vec![fk];
+    for group in groups {
+        let i = column_index(group)?;
+        if i < fact.len() && !keys.contains(&i) {
+            keys.push(i);
+        }
+    }
+    let mut remap_key = |i: usize| {
+        if i < fact.len() {
+            Some(column(keys.iter().position(|k| *k == i)?, fact.get(i)?))
+        } else {
+            let j = i - fact.len();
+            Some(column(keys.len() + 1 + j, dim.get(j)?))
+        }
+    };
+    let (_, _, measure) = dimension_case_args(sums.first()?)?;
+    let measure_col = fact.get(measure)?;
+    // Regroup only exact numeric sums; floating-point addition depends on order.
+    use arneb_common::types::DataType;
+    if !matches!(
+        measure_col.data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Decimal128 { .. }
+    ) {
+        return None;
+    }
+    let partial_sum = sum_of(column(measure, measure_col));
+    let partial = ColumnInfo {
+        name: partial_sum.to_string(),
+        data_type: super::plan_expr_type(&partial_sum, &fact)?,
+        nullable: true,
+    };
+    let mut final_sums = Vec::with_capacity(sums.len());
+    for (sum, output) in sums.iter().zip(schema.get(groups.len()..)?) {
+        let (predicate, attr, value) = dimension_case_args(sum)?;
+        if attr < fact.len() || value != measure || output.data_type != partial.data_type {
+            return None;
+        }
+        let predicate = remap_expr_columns(predicate, &mut remap_key)?;
+        final_sums.push(sum_of(PlanExpr::CaseExpr {
+            operand: None,
+            when_clauses: vec![(predicate, column(keys.len(), &partial))],
+            else_result: None,
+            span: None,
+        }));
+    }
+    let mut partial_schema: Vec<_> = keys.iter().map(|&k| fact[k].clone()).collect();
+    partial_schema.push(partial);
+    Some(LogicalPlan::Aggregate {
+        group_by: groups
+            .iter()
+            .map(|g| remap_key(column_index(g)?))
+            .collect::<Option<_>>()?,
+        aggr_exprs: final_sums,
+        schema: schema.to_vec(),
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::PartialAggregate {
+                input: left.clone(),
+                group_by: keys.iter().map(|&k| column(k, &fact[k])).collect(),
+                aggr_exprs: vec![partial_sum],
+                schema: partial_schema,
+            }),
+            right: right.clone(),
+            join_type: ast::JoinType::Inner,
+            condition: JoinCondition::On(eq_expr(remap_key(fk)?, remap_key(dk)?)),
+            dynamic_filter_ids: vec![],
+        }),
+    })
+}
+
+/// Match only deterministic dimension-column comparisons with a literal.
+fn dimension_case_args(sum: &PlanExpr) -> Option<(&PlanExpr, usize, usize)> {
+    let PlanExpr::Function {
+        name,
+        args,
+        distinct: false,
+        order_by: None,
+        ..
+    } = sum
+    else {
+        return None;
+    };
+    let [PlanExpr::CaseExpr {
+        operand: None,
+        when_clauses,
+        else_result,
+        ..
+    }] = args.as_slice()
+    else {
+        return None;
+    };
+    let [(predicate, value)] = when_clauses.as_slice() else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("sum") || !else_result.as_deref().is_none_or(is_null_literal) {
+        return None;
+    }
+    let PlanExpr::BinaryOp {
+        left: attr,
+        op: BinaryOp::Eq,
+        right: literal,
+        ..
+    } = predicate
+    else {
+        return None;
+    };
+    if !matches!(literal.as_ref(), PlanExpr::Literal { .. }) {
+        return None;
+    }
+    Some((predicate, column_index(attr)?, column_index(value)?))
+}
+
+fn is_null_literal(expr: &PlanExpr) -> bool {
+    match expr {
+        PlanExpr::Literal {
+            value: ScalarValue::Null,
+            ..
+        } => true,
+        PlanExpr::Cast { expr, .. } => is_null_literal(expr),
+        _ => false,
+    }
+}
+
+fn sum_of(expr: PlanExpr) -> PlanExpr {
+    PlanExpr::Function {
+        name: "SUM".into(),
+        args: vec![expr],
+        distinct: false,
+        order_by: None,
+        span: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

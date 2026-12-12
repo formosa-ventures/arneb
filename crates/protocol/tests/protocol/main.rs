@@ -60,6 +60,7 @@ mod pg_catalog;
 mod pg_catalog_build_cost;
 mod pg_catalog_surface;
 mod pg_reflection;
+mod pre_aggregation_under_dimension_case;
 mod query_history;
 mod read_files;
 mod rollup_evaluates_input_once;

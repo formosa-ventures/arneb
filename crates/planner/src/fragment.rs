@@ -2203,6 +2203,41 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
                     right,
                 })
             }
+            // Eager aggregation can introduce a worker-local SUM before a join.
+            // Its groups need no exchange: the outer SUM merges them after the join.
+            LogicalPlan::PartialAggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                schema,
+            } => {
+                let (input, mut fragments) = self.split(*input);
+                let aggregate = |input| LogicalPlan::PartialAggregate {
+                    input: Box::new(input),
+                    group_by,
+                    aggr_exprs,
+                    schema: schema.clone(),
+                };
+                if let (LogicalPlan::ExchangeNode { stage_id, .. }, [source]) =
+                    (&input, fragments.as_mut_slice())
+                {
+                    if *stage_id == source.id
+                        && source.fragment_type == FragmentType::Source
+                        && source.output_partitioning == PartitioningScheme::RoundRobin
+                    {
+                        let root = std::mem::replace(&mut source.root, LogicalPlan::OneRow);
+                        source.root = aggregate(root);
+                        return (
+                            LogicalPlan::ExchangeNode {
+                                stage_id: *stage_id,
+                                schema,
+                            },
+                            fragments,
+                        );
+                    }
+                }
+                (aggregate(input), fragments)
+            }
             LogicalPlan::UnionAll { inputs } => self.split_union_all(inputs),
             LogicalPlan::Distinct { input } => {
                 let (input, fragments) = self.split(*input);

@@ -1592,6 +1592,49 @@ pub(crate) struct PartitionedBuildOutcome {
     pub(crate) df_collectors: Vec<DfDistinctCollector>,
 }
 
+/// Read the next chunk of a spilled Grace build partition: as many
+/// batches as `reservation` admits, concatenated, with the bytes
+/// reserved for them. At least one batch even past a refusal, so the
+/// join always makes progress (a spilled batch is one partition's
+/// slice of an input batch). `None` once the partition is exhausted.
+fn next_grace_build_chunk(
+    reader: &mut std::iter::Peekable<crate::spill::SpillReader>,
+    reservation: &mut MemoryReservation,
+    schema: &Arc<Schema>,
+) -> Result<Option<(RecordBatch, usize)>, ExecutionError> {
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(next) = reader.peek() {
+        let batch_bytes = match next {
+            Ok(batch) if batch.num_rows() == 0 => {
+                reader.next();
+                continue;
+            }
+            Ok(batch) => crate::operator::record_batch_bytes(batch),
+            Err(_) => {
+                return Err(reader
+                    .next()
+                    .and_then(Result::err)
+                    .expect("peeked an error"))
+            }
+        };
+        if reservation.try_grow(batch_bytes).is_err() {
+            if !batches.is_empty() {
+                break;
+            }
+            reservation.grow(batch_bytes);
+        }
+        bytes += batch_bytes;
+        batches.push(reader.next().expect("peeked a batch")?);
+    }
+    let combined = match batches.len() {
+        0 => return Ok(None),
+        1 => batches.pop().expect("one batch"),
+        _ => compute::concat_batches(schema, batches.iter())?,
+    };
+    Ok(Some((combined, bytes)))
+}
+
 #[allow(dead_code)] // Routed in by Phase 3b.5d (execute_grace_inner)
 pub(crate) async fn build_with_partitioned_spill(
     right_stream: SendableRecordBatchStream,
@@ -1732,11 +1775,10 @@ pub(crate) async fn build_with_partitioned_spill_collecting_df(
                             })
                             .max_by_key(|(_, bytes)| *bytes)
                             .map(|(i, _)| i);
-                        let Some(victim) = victim else {
-                            return Err(ExecutionError::ResourceExhausted(format!(
-                                "{consumer_name}: single sub-batch ({sub_bytes} bytes) exceeds memory budget; no partition to spill"
-                            )));
-                        };
+                        // Nothing in memory to spill (the rest of the
+                        // query holds the pool): spill this partition
+                        // itself, starting with the sub-batch (#513).
+                        let victim = victim.unwrap_or(p);
 
                         let victim_bytes = in_mem_bytes[victim];
                         let victim_batches = in_mem[victim].take().unwrap();
@@ -2950,82 +2992,75 @@ impl HashJoinExec {
                     .partition(p)
                     .expect("has_partition(p) → partition(p) must succeed");
 
-                // Load build partition into memory.
-                let build_reader = build_p_file.open_reader()?;
-                let mut build_batches: Vec<RecordBatch> = Vec::new();
-                let mut build_loaded_bytes: usize = 0;
-                for b in build_reader {
-                    let batch = b?;
-                    let bytes = crate::operator::record_batch_bytes(&batch);
-                    load_reservation.try_grow(bytes)?;
-                    build_loaded_bytes += bytes;
-                    build_batches.push(batch);
-                }
-                if build_batches.is_empty() {
-                    load_reservation.shrink(build_loaded_bytes);
-                    continue;
-                }
-                let combined = if build_batches.len() == 1 {
-                    build_batches.into_iter().next().unwrap()
-                } else {
-                    compute::concat_batches(&right_schema, build_batches.iter())?
-                };
-                if combined.num_rows() == 0 {
-                    load_reservation.shrink(build_loaded_bytes);
-                    continue;
-                }
-                let hash_map = JoinHashMap::build_single(&combined, &right_keys)?;
+                // Load the build partition in chunks the pool admits
+                // (#513). A partition that fits is one chunk, as before.
+                // One that does not is joined chunk by chunk, re-reading
+                // the probe partition for each chunk. Grace runs only for
+                // INNER joins without a residual, where every build row
+                // sits in exactly one chunk, so the chunk joins together
+                // emit each matching pair exactly once.
+                let mut build_reader = build_p_file.open_reader()?.peekable();
+                let mut chunk = 0usize;
+                while let Some((combined, build_loaded_bytes)) = next_grace_build_chunk(
+                    &mut build_reader,
+                    &mut load_reservation,
+                    &right_schema,
+                )? {
+                    let hash_map = JoinHashMap::build_single(&combined, &right_keys)?;
 
-                tracing::info!(
-                    target: "arneb::mem",
-                    operator = "HashJoinExec",
-                    path = "execute_grace_shared",
-                    grace_partition = p,
-                    right_rows = combined.num_rows(),
-                    "grace pass-2: loaded build partition + opening probe partition",
-                );
+                    tracing::info!(
+                        target: "arneb::mem",
+                        operator = "HashJoinExec",
+                        path = "execute_grace_shared",
+                        grace_partition = p,
+                        chunk,
+                        right_rows = combined.num_rows(),
+                        "grace pass-2: loaded build partition + opening probe partition",
+                    );
+                    chunk += 1;
 
-                // Stream the probe partition file through probe().
-                let probe_reader = probe_p_file.open_reader()?;
-                for probe_batch_res in probe_reader {
-                    let probe_batch = probe_batch_res?;
-                    if probe_batch.num_rows() == 0 {
-                        continue;
-                    }
-                    let (cand_left, cand_right) = multipass_collect_candidates(
-                        &probe_batch,
-                        &combined,
-                        &hash_map,
-                        &left_keys,
-                        &right_keys,
-                    )?;
-                    if cand_left.is_empty() {
-                        continue;
-                    }
-                    for slice_start in
-                        (0..cand_left.len()).step_by(MULTIPASS_OUTPUT_BATCH_ROWS)
-                    {
-                        let slice_end =
-                            (slice_start + MULTIPASS_OUTPUT_BATCH_ROWS).min(cand_left.len());
-                        let out_batches = build_joined_slice(
+                    // Stream the probe partition file through probe().
+                    let probe_reader = probe_p_file.open_reader()?;
+                    for probe_batch_res in probe_reader {
+                        let probe_batch = probe_batch_res?;
+                        if probe_batch.num_rows() == 0 {
+                            continue;
+                        }
+                        let (cand_left, cand_right) = multipass_collect_candidates(
                             &probe_batch,
                             &combined,
-                            &cand_left[slice_start..slice_end],
-                            &cand_right[slice_start..slice_end],
-                            &output_schema_for_stream,
+                            &hash_map,
+                            &left_keys,
+                            &right_keys,
                         )?;
-                        for out in out_batches {
-                            yield out;
+                        if cand_left.is_empty() {
+                            continue;
+                        }
+                        for slice_start in
+                            (0..cand_left.len()).step_by(MULTIPASS_OUTPUT_BATCH_ROWS)
+                        {
+                            let slice_end =
+                                (slice_start + MULTIPASS_OUTPUT_BATCH_ROWS).min(cand_left.len());
+                            let out_batches = build_joined_slice(
+                                &probe_batch,
+                                &combined,
+                                &cand_left[slice_start..slice_end],
+                                &cand_right[slice_start..slice_end],
+                                &output_schema_for_stream,
+                            )?;
+                            for out in out_batches {
+                                yield out;
+                            }
                         }
                     }
-                }
 
-                // Drop this build partition's hash + batch + probe file
-                // before processing the next — keeps Pass 2 peak bounded.
-                drop(hash_map);
-                drop(combined);
+                    // Drop this chunk's hash + batch before the next —
+                    // keeps Pass 2 peak bounded.
+                    drop(hash_map);
+                    drop(combined);
+                    load_reservation.shrink(build_loaded_bytes);
+                }
                 drop(probe_p_file);
-                load_reservation.shrink(build_loaded_bytes);
             }
         };
 
@@ -10623,6 +10658,104 @@ mod tests {
             0,
             "{join_type:?} grace={grace}: dropping the join releases the shared build"
         );
+    }
+
+    /// #513: a shared Grace build whose pool the rest of the query
+    /// already holds. On main the build failed with "no partition to
+    /// spill" (`HashJoinExec.grace_build`) and, past that, the pass-2
+    /// reload of a partition that does not fit failed in
+    /// `HashJoinExec.grace_shared_load`. Now the build spills its
+    /// sub-batches and pass 2 joins each partition chunk by chunk; the
+    /// rows must equal an uncapped join's.
+    #[tokio::test]
+    async fn grace_shared_join_spills_when_the_pool_is_held() {
+        let _g = env_test_guard().await;
+        std::env::set_var("ARNEB_GRACE_HJ", "1");
+        let left_chunks: Vec<Vec<i32>> = (0..20)
+            .map(|b| (0..500).map(|i| (b * 500 + i) % 7_000).collect())
+            .collect();
+        let right_chunks: Vec<Vec<i32>> = (0..40)
+            .map(|b| (0..500).map(|i| (b * 500 + i) % 15_000).collect())
+            .collect();
+        let run = |pool: Arc<dyn crate::memory_pool::MemoryPool>| {
+            let left_chunks = left_chunks.clone();
+            let right_chunks = right_chunks.clone();
+            async move {
+                let join = HashJoinExec {
+                    left: Arc::new(crate::repartition::RepartitionExec::new(
+                        left_source_multi_batch(left_chunks),
+                        crate::partitioning::Partitioning::RoundRobinBatch(2),
+                    )),
+                    right: right_source_multi_batch(right_chunks),
+                    join_type: ast::JoinType::Inner,
+                    left_keys: vec![0],
+                    right_keys: vec![0],
+                    residual: None,
+                    build_state: Default::default(),
+                    peak_build_bytes: Default::default(),
+                    memory_pool: pool,
+                    dynamic_filter_producers: Vec::new(),
+                    dynamic_filter_publisher: None,
+                    dynamic_filtering_enabled: false,
+                    df_targets: Vec::new(),
+                };
+                let mut rows: Vec<(i32, i32)> = Vec::new();
+                // Drain both probe partitions together: the round-robin
+                // repartition has bounded channels.
+                let (a, b) = futures::try_join!(
+                    async { collect_stream(join.execute(0).await?).await },
+                    async { collect_stream(join.execute(1).await?).await },
+                )?;
+                for batches in [a, b] {
+                    for batch in batches {
+                        let l = batch.column(0).as_primitive::<datatypes::Int32Type>();
+                        let r = batch.column(1).as_primitive::<datatypes::Int32Type>();
+                        rows.extend((0..batch.num_rows()).map(|i| (l.value(i), r.value(i))));
+                    }
+                }
+                let spilled = matches!(
+                    join.build_state.get().map(|s| &s.side),
+                    Some(BuildSide::Partitioned { .. })
+                );
+                rows.sort_unstable();
+                Ok::<_, arneb_common::error::ArnebError>((rows, spilled))
+            }
+        };
+
+        let (expected, _) = run(Arc::new(crate::memory_pool::UnboundedMemoryPool::new()))
+            .await
+            .unwrap();
+        // Left keys: 0..3000 twice, 3000..7000 once. Right keys: 0..5000
+        // twice, 5000..15000 once. 3000*4 + 2000*2 + 2000*1 matches.
+        assert_eq!(expected.len(), 18_000);
+
+        // No headroom: the first build sub-batch is refused with nothing
+        // in memory to spill (main: `grace_build`, "no partition to
+        // spill"). 1 KiB: the build spills as it goes, but no spilled
+        // partition fits back (main: `grace_shared_load`).
+        for headroom in [0, 1024] {
+            let limit = 1 << 20;
+            let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+                Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit));
+            let mut rest_of_query = crate::memory_pool::MemoryConsumer::new("rest_of_query")
+                .register(Arc::clone(&pool));
+            rest_of_query.try_grow(limit - headroom).unwrap();
+            let result = run(Arc::clone(&pool)).await;
+            let (actual, spilled) = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    std::env::remove_var("ARNEB_GRACE_HJ");
+                    panic!("headroom {headroom}: a held pool must spill the grace join: {e}");
+                }
+            };
+            assert!(
+                spilled,
+                "headroom {headroom}: the build must take the spilled grace path"
+            );
+            assert_eq!(actual, expected, "headroom {headroom}");
+            assert_eq!(pool.reserved(), rest_of_query.size(), "headroom {headroom}");
+        }
+        std::env::remove_var("ARNEB_GRACE_HJ");
     }
 
     #[tokio::test]

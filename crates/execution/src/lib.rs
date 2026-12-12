@@ -46,6 +46,7 @@ mod scan_context;
 mod semi_join;
 mod set_ops;
 pub mod sort_comparator;
+mod sort_spill;
 mod task_guard;
 mod window;
 

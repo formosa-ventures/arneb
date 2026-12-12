@@ -4221,13 +4221,37 @@ impl ExecutionPlan for SortExec {
         let t_total = Instant::now();
         let stream = self.input.execute(partition).await?;
         let t_collect = Instant::now();
-        let (batches, _reservation) =
-            collect_stream_pool_tracked(stream, Arc::clone(&self.memory_pool), "SortExec.input")
+        // Under a memory cap the input may not fit: a pool refusal spills
+        // sorted runs, merged here (#513). An input that fits takes the
+        // in-memory sort below, as before.
+        let (batches, reservation) = match crate::sort_spill::collect_or_spill(
+            stream,
+            Arc::clone(&self.memory_pool),
+            "SortExec.input",
+            &self.order_by,
+        )
+        .await?
+        {
+            crate::sort_spill::SortInput::InMemory {
+                batches,
+                reservation,
+            } => (batches, reservation),
+            crate::sort_spill::SortInput::Spilled { runs, schema } => {
+                let merged = crate::sort_spill::merge_runs(
+                    runs,
+                    schema,
+                    self.input.schema(),
+                    self.order_by.clone(),
+                    Arc::clone(&self.memory_pool),
+                )
                 .await?;
+                return Ok(profile_stream("SortExec", partition, merged));
+            }
+        };
         let collect_ms = t_collect.elapsed().as_millis() as u64;
         let n_batches = batches.len();
 
-        if batches.is_empty() {
+        let Some(schema) = batches.first().map(RecordBatch::schema) else {
             let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.input.schema());
             tracing::info!(
                 target: "arneb::profile",
@@ -4246,59 +4270,23 @@ impl ExecutionPlan for SortExec {
                 partition,
                 stream_from_batches(arrow_schema, vec![]),
             ));
-        }
-
-        let schema = batches[0].schema();
-        let t_concat = Instant::now();
-        let combined = if batches.len() == 1 {
-            batches.into_iter().next().unwrap()
-        } else {
-            compute::concat_batches(&schema, batches.iter())?
         };
-        let concat_ms = t_concat.elapsed().as_millis() as u64;
-        let n_rows = combined.num_rows();
 
-        if combined.num_rows() == 0 {
-            tracing::info!(
-                target: "arneb::profile",
-                op = "SortExec.phases",
-                partition,
-                collect_ms,
-                concat_ms,
-                sort_ms = 0u64,
-                take_ms = 0u64,
-                rows = 0u64,
-                batches = n_batches as u64,
-                "SortExec phases (zero rows)"
-            );
-            return Ok(profile_stream(
-                "SortExec",
-                partition,
-                stream_from_batches(schema, vec![combined]),
-            ));
-        }
-
-        let t_sort = Instant::now();
-        let indices = sort_indices(&combined, &self.order_by)?;
-        let sort_ms = t_sort.elapsed().as_millis() as u64;
-
-        let t_take = Instant::now();
-        let sorted_columns: Vec<ArrayRef> = (0..combined.num_columns())
-            .map(|i| compute::take(combined.column(i), &indices, None).map_err(Into::into))
-            .collect::<Result<_, ExecutionError>>()?;
-        let take_ms = t_take.elapsed().as_millis() as u64;
-
-        let result = RecordBatch::try_new(schema.clone(), sorted_columns)?;
+        // The reservation covers the input plus the sort's workspace
+        // (see `collect_or_spill`); the sorted batch keeps its share
+        // until the output stream drops.
+        let sorted =
+            crate::sort_spill::sort_in_memory(&schema, batches, &self.order_by, reservation)?;
         tracing::info!(
             target: "arneb::profile",
             op = "SortExec.phases",
             partition,
             total_ms = t_total.elapsed().as_millis() as u64,
             collect_ms,
-            concat_ms,
-            sort_ms,
-            take_ms,
-            rows = n_rows as u64,
+            concat_ms = sorted.concat_ms,
+            sort_ms = sorted.sort_ms,
+            take_ms = sorted.take_ms,
+            rows = sorted.batch.num_rows() as u64,
             batches = n_batches as u64,
             pool_peak_bytes = self.memory_pool.reserved_peak(),
             "SortExec phases"
@@ -4306,7 +4294,10 @@ impl ExecutionPlan for SortExec {
         Ok(profile_stream(
             "SortExec",
             partition,
-            stream_from_batches(schema, vec![result]),
+            crate::sort_spill::hold_reservation(
+                stream_from_batches(schema, vec![sorted.batch]),
+                sorted.reservation,
+            ),
         ))
     }
 

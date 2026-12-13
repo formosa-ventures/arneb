@@ -21,7 +21,9 @@ pub mod remote_join;
 pub mod selectivity;
 pub mod topn;
 
-pub use analyzer::{parse_hints, AnalysisPass, Analyzer, AnalyzerContext, Hint, HintSet};
+pub use analyzer::{
+    parse_hints, AnalysisPass, Analyzer, AnalyzerContext, Hint, HintSet, SqlDialect,
+};
 pub use cost::{
     estimate_row_width_bytes, estimated_bytes, estimated_cardinality, CatalogStats, Cost,
     DEFAULT_PLANNING_PARALLELISM, DEFAULT_TABLE_SIZE,

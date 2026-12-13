@@ -414,6 +414,38 @@ async fn errors_are_reported_as_trino_query_errors() {
     assert_eq!(err["errorCode"], 13);
 }
 
+/// A quoted literal against a BOOLEAN column is read as a boolean only in
+/// the PostgreSQL dialect (pgwire); Trino rejects `flag = 'f'`, and so
+/// does the Trino protocol.
+#[tokio::test]
+async fn boolean_column_against_string_literal_is_a_type_mismatch() {
+    let base = start_default().await;
+    for (sql, message) in [
+        (
+            "SELECT id FROM typed WHERE flag = 'f'",
+            "type mismatch: expected Boolean, found Utf8",
+        ),
+        (
+            "SELECT id FROM typed WHERE 'true' = flag",
+            "type mismatch: expected Utf8, found Boolean",
+        ),
+    ] {
+        let d = run(&base, sql, &[]).await;
+        let err = d
+            .error
+            .unwrap_or_else(|| panic!("{sql}: expected an error"));
+        assert_eq!(err["errorName"], "TYPE_MISMATCH", "{sql}: {err}");
+        assert_eq!(err["errorCode"], 58, "{sql}: {err}");
+        assert!(
+            err["message"].as_str().unwrap().contains(message),
+            "{sql}: {err}"
+        );
+    }
+    let d = run(&base, "SELECT id FROM typed WHERE flag = true", &[]).await;
+    assert!(d.error.is_none(), "{:?}", d.error);
+    assert_eq!(first_column(&d), vec![Value::from(1)]);
+}
+
 #[tokio::test]
 async fn empty_statement_is_rejected() {
     let base = start_default().await;

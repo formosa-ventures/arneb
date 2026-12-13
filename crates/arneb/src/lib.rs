@@ -307,6 +307,7 @@ impl Connection {
                     rows: usize::MAX,
                     sink: &mut sink,
                 }),
+                arneb_engine::SqlDialect::PostgreSql,
             )
             .await?;
             // A statement that is not a query (EXPLAIN, DDL) returns its

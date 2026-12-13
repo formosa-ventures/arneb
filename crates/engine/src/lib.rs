@@ -14,6 +14,7 @@ pub use command::CommandExec;
 pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
 pub use params::{bind_parameters, parameter_count};
 
+pub use arneb_planner::SqlDialect;
 pub use pipeline::{
     admission_label, check_write_privileges, execute_query, execute_query_capped,
     execute_query_with_limit, needs_admission, BatchSink, DistributedExecutor, RowCap,

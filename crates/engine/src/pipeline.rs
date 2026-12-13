@@ -11,7 +11,7 @@ use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::{ExecutionContext, ExecutionPlan};
 use arneb_planner::{
-    JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SrfKind,
+    JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect, SrfKind,
 };
 use arrow::array::AsArray;
 use arrow::array::{
@@ -190,6 +190,7 @@ pub async fn execute_query_with_limit(
         memory_pool,
         query_memory_limit,
         None,
+        SqlDialect::PostgreSql,
     )
     .await
 }
@@ -332,6 +333,11 @@ pub struct RowCap<'a> {
 /// returned batches are then empty): from the local plan's stream, or from
 /// the distributed root stage through [`DistributedExecutor::execute_into`].
 /// Other statements ignore the row limit.
+///
+/// `dialect` is the client dialect the statement is analyzed in (see
+/// [`SqlDialect`]): PostgreSQL for pgwire and the embedded engine, Trino
+/// for the Trino client protocol.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_query_capped(
     sql: &str,
     catalog_manager: &CatalogManager,
@@ -340,6 +346,7 @@ pub async fn execute_query_capped(
     memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
     query_memory_limit: Option<usize>,
     row_cap: Option<RowCap<'_>>,
+    dialect: SqlDialect,
 ) -> Result<
     (
         Arc<dyn ExecutionPlan>,
@@ -381,6 +388,7 @@ pub async fn execute_query_capped(
             connector_registry,
             distributed_executor,
             memory_pool,
+            dialect,
         ))
         .await;
     }
@@ -393,7 +401,7 @@ pub async fn execute_query_capped(
     // decision reads it via `ExecutionContext::catalog_stats()`.
     // `plan_statement(&statement)` discards stats; keeping them
     // costs only an `Arc` clone.
-    let planner = QueryPlanner::new(catalog_manager);
+    let planner = QueryPlanner::new(catalog_manager).with_dialect(dialect);
     let (logical_plan, analyzer_ctx) = planner.plan_statement_with_context(&statement).await?;
     let logical_plan = match (&row_cap, &statement) {
         (Some(cap), arneb_sql_parser::ast::Statement::Query { .. }) => {

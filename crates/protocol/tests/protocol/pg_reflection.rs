@@ -443,3 +443,24 @@ async fn reflect_indexes_1_4() {
     assert_eq!(a.columns[..3], ["relname", "indisunique", "indexprs"]);
     assert!(a.rows.is_empty(), "{:?}", a.rows);
 }
+
+/// Over pgwire a quoted literal against a BOOLEAN operand is read with
+/// PostgreSQL's boolean input (the Trino protocol rejects it; see
+/// `trino::boolean_column_against_string_literal_is_a_type_mismatch`).
+#[tokio::test]
+async fn boolean_column_against_string_literal() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT x FROM (VALUES (1, true), (2, false)) AS t (x, b)";
+    for (filter, expected) in [("b = 'f'", "2"), ("'yes' = b", "1"), ("b <> 'off'", "1")] {
+        let a = run(&client, &format!("{sql} WHERE {filter}")).await;
+        assert_eq!(a.rows, vec![vec![Some(expected.to_owned())]], "{filter}");
+    }
+    let err = client
+        .simple_query(&format!("{sql} WHERE b = 'o'"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("invalid input syntax for type boolean"),
+        "{err:?}"
+    );
+}

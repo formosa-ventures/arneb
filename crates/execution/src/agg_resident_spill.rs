@@ -16,7 +16,9 @@
 //!   an evicted range are written behind the state rows (#316).
 //! - At the end, the ranges still in memory are emitted first, freeing
 //!   their state; then each evicted range is replayed (state rows, then
-//!   later rows, in order) into the same accumulators and emitted. A replay
+//!   later rows, in order) into the same accumulators and emitted. The
+//!   output is pulled range by range ([`ResidentGroups::next_range`]), so
+//!   only the batch being built exists beside the state (#247). A replay
 //!   that does not fit evicts a sub-range of that range the same way, so
 //!   only a single group whose state outgrows the pool fails with `53200`.
 //!
@@ -38,7 +40,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 use crate::aggregate::GroupedAccumulator;
 use crate::group_by_hash::GroupByHash;
 use crate::memory_pool::MemoryReservation;
-use crate::spill::PartitionedSpillWriter;
+use crate::spill::{PartitionedSpillFile, PartitionedSpillWriter};
 
 /// Id ranges a set of resident groups is split into for eviction.
 const FANOUT: usize = 64;
@@ -77,9 +79,41 @@ pub(crate) fn take_stats_for_test() -> Option<ResidentSpillStats> {
     LAST_STATS.with(std::cell::Cell::take)
 }
 
-/// Builds the output of a range of resident groups.
-pub(crate) type Emit<'a> = dyn FnMut(&GroupByHash, Range<usize>, &[Box<dyn GroupedAccumulator>]) -> Result<(), ExecutionError>
-    + 'a;
+/// Where emitting the resident groups has got to: a stack of levels, the
+/// top one being replayed or emitted (see [`ResidentGroups::next_range`]).
+pub(crate) struct Finish {
+    stack: Vec<Frame>,
+}
+
+impl Finish {
+    /// Starts emitting every group of `level`.
+    pub(crate) fn new(level: Level) -> Self {
+        Self {
+            stack: vec![Frame::new(level)],
+        }
+    }
+}
+
+struct Frame {
+    level: Level,
+    /// The level's evicted rows, once its in-memory sub-ranges are emitted.
+    file: Option<PartitionedSpillFile>,
+    /// Whether the in-memory sub-ranges are done and evicted ones replay.
+    replaying: bool,
+    /// The next sub-range to look at.
+    sub: usize,
+}
+
+impl Frame {
+    fn new(level: Level) -> Self {
+        Self {
+            level,
+            file: None,
+            replaying: false,
+            sub: 0,
+        }
+    }
+}
 
 /// One split of a resident id range into evictable sub-ranges.
 pub(crate) struct Level {
@@ -354,29 +388,44 @@ impl ResidentGroups {
         self.reservation.try_resize(state)
     }
 
-    /// Emits every group of `level`: the sub-ranges still in memory first,
-    /// then each evicted one after replaying it. `emit` builds the output
-    /// of a range of resident groups.
-    pub(crate) fn finish(
+    /// The next range of groups ready to emit, or `None` once every group
+    /// of the level `finish` was started with has been returned: the
+    /// sub-ranges still in memory first, then each evicted one after
+    /// replaying it (depth first, as the ranges were split). The caller
+    /// emits each range through [`Self::emit`] before asking for the next
+    /// one, so a replay never runs beside state that was already emitted.
+    pub(crate) fn next_range(
         &mut self,
-        mut level: Level,
-        emit: &mut Emit<'_>,
-    ) -> Result<(), ExecutionError> {
-        for sub in 0..level.evicted.len() {
-            if !level.evicted[sub] {
-                self.emit_range(level.sub_range(sub), emit)?;
-            }
-        }
-        let mut file = match level.writer.take() {
-            Some(writer) => Some(writer.finish()?),
-            None => None,
-        };
-        for sub in 0..level.evicted.len() {
-            if !level.evicted[sub] {
+        finish: &mut Finish,
+    ) -> Result<Option<Range<usize>>, ExecutionError> {
+        loop {
+            let Some(frame) = finish.stack.last_mut() else {
+                return Ok(None);
+            };
+            let n = frame.level.evicted.len();
+            if !frame.replaying {
+                while frame.sub < n {
+                    let sub = frame.sub;
+                    frame.sub += 1;
+                    if !frame.level.evicted[sub] {
+                        return Ok(Some(frame.level.sub_range(sub)));
+                    }
+                }
+                frame.file = match frame.level.writer.take() {
+                    Some(writer) => Some(writer.finish()?),
+                    None => None,
+                };
+                frame.replaying = true;
+                frame.sub = 0;
                 continue;
             }
-            let mut child = Level::new(level.sub_range(sub));
-            if let Some(part) = file.as_mut().and_then(|f| f.take_partition(sub)) {
+            let Some(sub) = (frame.sub..n).find(|&s| frame.level.evicted[s]) else {
+                finish.stack.pop();
+                continue;
+            };
+            frame.sub = sub + 1;
+            let mut child = Level::new(frame.level.sub_range(sub));
+            if let Some(part) = frame.file.as_mut().and_then(|f| f.take_partition(sub)) {
                 for batch in part.open_reader()? {
                     let batch = batch?;
                     let (columns, tags) = batch.columns().split_at(batch.num_columns() - 1);
@@ -392,21 +441,27 @@ impl ResidentGroups {
                     self.fold(&mut child, &ids, columns, Some(tags))?;
                 }
             }
-            self.finish(child, emit)?;
+            finish.stack.push(Frame::new(child));
         }
-        Ok(())
     }
 
-    fn emit_range(
+    /// Builds the output of `range` (part of a range [`Self::next_range`]
+    /// returned) with `build`, then frees what those groups no longer need.
+    pub(crate) fn emit<T>(
         &mut self,
         range: Range<usize>,
-        emit: &mut Emit<'_>,
-    ) -> Result<(), ExecutionError> {
-        emit(&self.table, range.clone(), &self.accs)?;
+        build: impl FnOnce(
+            &GroupByHash,
+            Range<usize>,
+            &[Box<dyn GroupedAccumulator>],
+        ) -> Result<T, ExecutionError>,
+    ) -> Result<T, ExecutionError> {
+        let out = build(&self.table, range.clone(), &self.accs)?;
         for acc in &mut self.accs {
             acc.release_payloads(range.clone());
         }
         let state = self.state_bytes();
-        self.reservation.try_resize(state)
+        self.reservation.try_resize(state)?;
+        Ok(out)
     }
 }

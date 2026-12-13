@@ -445,6 +445,18 @@ struct RegionFailure {
     rows: Vec<RecordBatch>,
 }
 
+/// The most a batch read back from a spilled window partition may be
+/// forced past a refusing pool. A spilled run cannot spill any further,
+/// so when the pool refuses one read-back batch, it is forced (as for
+/// other consumers that cannot spill) up to this floor; past it, the
+/// refusal stands. The pool can be over the cap while a window spills:
+/// other operators of the query (scans still reading other UNION
+/// branches) hold memory with reservations that do not fail, and a strict
+/// reservation here failed TPC-DS q49 at 96 MiB for want of 11-24 KB right
+/// after spilling a few hundred rows. The same floor as the aggregate's
+/// spilled-partition reload.
+const SPILLED_BATCH_FLOOR: usize = 256 << 10;
+
 /// The streaming state of one [`WindowExec`] execution.
 struct WindowState {
     functions: Vec<WindowFunctionDef>,
@@ -466,6 +478,23 @@ impl WindowState {
             )),
             other => other,
         })
+    }
+
+    /// Reserves `bytes` for a batch read back from a spilled run, forced
+    /// past a refusing pool up to [`SPILLED_BATCH_FLOOR`].
+    fn reserve_spilled_batch(
+        reservation: &mut MemoryReservation,
+        bytes: usize,
+        rows: usize,
+    ) -> Result<(), ExecutionError> {
+        let what = "a batch of a spilled window partition";
+        match Self::reserve(reservation, bytes, what, rows) {
+            Err(ExecutionError::ResourceExhausted(_)) if bytes <= SPILLED_BATCH_FLOOR => {
+                reservation.grow(bytes);
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Degrades after `error`, a failed reservation: `rows` (whole
@@ -698,10 +727,9 @@ impl WindowState {
                     while let Some(output) = window.next_batch()? {
                         let held = record_batch_bytes(&output)
                             .saturating_add(window.read_ahead_bytes());
-                        Self::reserve(
+                        Self::reserve_spilled_batch(
                             &mut self.reservation,
                             held,
-                            "a batch of a spilled window partition",
                             output.num_rows(),
                         )?;
                         yield output;
@@ -1810,11 +1838,50 @@ mod tests {
         assert_spills_and_matches(&specs()[3], &input, &[2_000], cap).await;
     }
 
-    /// A read-back batch that does not fit either fails with a clear
-    /// error, and releases everything.
+    /// Another consumer holds the pool past its cap with reservations that
+    /// do not fail (a scan still reading other UNION branches): every
+    /// partition spills on its first input batch, and its read-back
+    /// batches, under [`SPILLED_BATCH_FLOOR`], are forced instead of
+    /// failing the query right after the spill (TPC-DS q49 at 96 MiB).
+    #[tokio::test]
+    async fn spilled_batches_under_the_floor_are_forced_past_a_full_pool() {
+        let input = sorted_rows(4_000, 40);
+        let batches = split(&input, &[100]);
+        let cap = 64 << 10;
+        for functions in specs() {
+            let pool = Arc::new(GreedyMemoryPool::new(cap));
+            let mut hog = MemoryConsumer::new("ParquetScan").register(pool.clone());
+            hog.grow(2 * cap);
+            let held = pool.reserved();
+            {
+                let _guard = crate::spill::forbid_spill_writes_for_test();
+                let err = run(&functions, batches.clone(), pool.clone())
+                    .await
+                    .expect_err("a full pool must force a spill");
+                assert!(err.to_string().contains("spilling it failed"), "{err}");
+                assert_eq!(pool.reserved(), held);
+            }
+            let out = run(&functions, batches.clone(), pool.clone())
+                .await
+                .unwrap();
+            let expected = reference(&functions, &input);
+            assert_eq!(concat(&out, &expected.schema()), expected);
+            assert_eq!(pool.reserved(), held, "only the hog is left reserved");
+            assert!(
+                pool.reserved_peak() <= held + SPILLED_BATCH_FLOOR,
+                "forced no further than the floor"
+            );
+            hog.free();
+        }
+    }
+
+    /// A read-back batch past the forced floor that does not fit either
+    /// fails with a clear error, and releases everything.
     #[tokio::test]
     async fn a_cap_below_one_batch_fails_clearly() {
-        let input = sorted_rows(5_000, 2);
+        // Two partitions of 20k rows: a read-back batch holds
+        // `COALESCE_TARGET_ROWS` rows, past `SPILLED_BATCH_FLOOR`.
+        let input = sorted_rows(40_000, 2);
         let pool = Arc::new(GreedyMemoryPool::new(4 << 10));
         let err = run(&specs()[2], split(&input, &[1_000]), pool.clone())
             .await

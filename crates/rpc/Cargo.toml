@@ -11,6 +11,8 @@ arrow = { workspace = true }
 arrow-flight = "60"
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 prost = "0.14"
+# Only to read the io error of a failed stream (`exchange_client`).
+h2 = "0.4"
 tokio = { workspace = true, features = ["sync", "time"] }
 futures.workspace = true
 async-trait.workspace = true

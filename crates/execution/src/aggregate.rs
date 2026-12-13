@@ -2604,6 +2604,7 @@ impl GroupedAccumulator for GroupedSumAccumulator {
         let needed = group_remap
             .iter()
             .take(other.has_values.len())
+            .filter(|&&g| g != SKIP_GROUP)
             .map(|&g| g as usize + 1)
             .max()
             .unwrap_or(0);
@@ -2886,6 +2887,7 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
         let needed = group_remap
             .iter()
             .take(other.counts.len())
+            .filter(|&&g| g != SKIP_GROUP)
             .map(|&g| g as usize + 1)
             .max()
             .unwrap_or(0);

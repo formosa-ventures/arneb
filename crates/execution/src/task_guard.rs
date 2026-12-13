@@ -1,4 +1,4 @@
-//! Tasks an operator spawns that stop when nothing needs them any more.
+//! Abort handles for tasks an operator spawns.
 //!
 //! A task started with `tokio::spawn` keeps running after its `JoinHandle`
 //! is dropped. An operator that drives its input from such a task would
@@ -12,8 +12,8 @@ use std::task::{Context, Poll};
 
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
-/// A spawned task that is aborted when this handle is dropped. Awaiting it
-/// gives the task's result, like a [`JoinHandle`].
+/// A spawned task whose handle requests an abort on drop. Awaiting it gives
+/// the task's result, like a [`JoinHandle`].
 #[derive(Debug)]
 pub(crate) struct AbortOnDrop<T>(JoinHandle<T>);
 
@@ -24,6 +24,15 @@ impl<T: Send + 'static> AbortOnDrop<T> {
         F: Future<Output = T> + Send + 'static,
     {
         Self(tokio::spawn(future))
+    }
+
+    /// Spawn blocking work. Dropping this handle can prevent queued work from
+    /// starting. Running work must check for cancellation cooperatively.
+    pub(crate) fn spawn_blocking<F>(work: F) -> Self
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        Self(tokio::task::spawn_blocking(work))
     }
 }
 

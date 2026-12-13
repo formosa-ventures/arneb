@@ -43,13 +43,18 @@ pub trait MergeComparator: Clone + Debug + Send + Sync + 'static {
 /// Default lexicographic comparator using Arrow's row encoding.
 #[derive(Debug, Clone)]
 pub struct RowComparator {
-    order_by: Vec<SortExpr>,
+    order_by: Arc<[SortExpr]>,
     converter: Option<Arc<RowConverter>>,
 }
 
 impl RowComparator {
     /// Create a comparator for the query's sort expressions and options.
     pub fn new(order_by: Vec<SortExpr>) -> Self {
+        Self::with_shared_order(order_by.into())
+    }
+
+    /// Create a comparator that shares the merge's sort expressions.
+    pub(crate) fn with_shared_order(order_by: Arc<[SortExpr]>) -> Self {
         Self {
             order_by,
             converter: None,
@@ -223,11 +228,102 @@ impl<A: NativeSortArray> NativeComparator<A> {
     }
 }
 
+/// A cached scalar in final sort order. Max is an EOF marker, never a
+/// physical maximum value. NULL placement is independent of direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CachedKey {
+    NullFirst,
+    Value(u64),
+    NullLast,
+    Max,
+}
+
+/// Order-preserving representations for native values of at most 64 bits.
+/// The signed and floating transforms preserve Arrow's total ordering.
+pub(crate) trait OrderedKey {
+    fn ordered_bits(self) -> u64;
+}
+
+macro_rules! signed_key {
+    ($($t:ty),*) => { $(
+        impl OrderedKey for $t {
+            #[inline]
+            fn ordered_bits(self) -> u64 {
+                (self as i64 as u64) ^ (1u64 << 63)
+            }
+        }
+    )* };
+}
+macro_rules! unsigned_key {
+    ($($t:ty),*) => { $(
+        impl OrderedKey for $t {
+            #[inline]
+            fn ordered_bits(self) -> u64 { self as u64 }
+        }
+    )* };
+}
+signed_key!(i8, i16, i32, i64);
+unsigned_key!(u8, u16, u32, u64);
+
+impl OrderedKey for f32 {
+    #[inline]
+    fn ordered_bits(self) -> u64 {
+        let bits = self.to_bits();
+        let sign = 1u32 << 31;
+        (if bits & sign == 0 { bits ^ sign } else { !bits }) as u64
+    }
+}
+impl OrderedKey for f64 {
+    #[inline]
+    fn ordered_bits(self) -> u64 {
+        let bits = self.to_bits();
+        let sign = 1u64 << 63;
+        if bits & sign == 0 {
+            bits ^ sign
+        } else {
+            !bits
+        }
+    }
+}
+
+impl<T: ArrowPrimitiveType> NativeComparator<PrimitiveArray<T>> {
+    /// Read a new head once; subsequent tournament comparisons use this value.
+    pub(crate) fn cached_key(&self, keys: &NativeKeys<PrimitiveArray<T>>, row: usize) -> CachedKey
+    where
+        T::Native: OrderedKey,
+    {
+        if keys.array.is_null(row) {
+            if self.sort.nulls_first {
+                CachedKey::NullFirst
+            } else {
+                CachedKey::NullLast
+            }
+        } else {
+            let bits = keys.array.value(row).ordered_bits();
+            CachedKey::Value(if self.sort.asc { bits } else { !bits })
+        }
+    }
+}
+
 impl<A: NativeSortArray> MergeComparator for NativeComparator<A> {
     type Keys = NativeKeys<A>;
 
     fn prepare(&mut self, batch: &RecordBatch) -> Result<Self::Keys, ExecutionError> {
-        let array = evaluate_sort_key(&self.sort, batch)?;
+        // A direct non-dictionary key borrows the existing batch column.
+        // The typed clone below shares its buffers, without temporary ArrayRef
+        // clones or a scan over all input columns to detect ownership.
+        let evaluated;
+        let direct = match &self.sort.expr {
+            PlanExpr::Column { index, .. } => batch.columns().get(*index),
+            _ => None,
+        }
+        .filter(|array| !matches!(array.data_type(), DataType::Dictionary(_, _)));
+        let array = if let Some(array) = direct {
+            array
+        } else {
+            evaluated = evaluate_sort_key(&self.sort, batch)?;
+            &evaluated
+        };
         let typed = array.as_any().downcast_ref::<A>().ok_or_else(|| {
             ExecutionError::InvalidOperation(format!(
                 "NativeComparator cannot compare key type {}",
@@ -246,10 +342,11 @@ impl<A: NativeSortArray> MergeComparator for NativeComparator<A> {
         }
 
         // The input batch already accounts for direct column buffers.
-        let retained_bytes = if batch
-            .columns()
-            .iter()
-            .any(|column| Arc::ptr_eq(column, &array))
+        let retained_bytes = if direct.is_some()
+            || batch
+                .columns()
+                .iter()
+                .any(|column| Arc::ptr_eq(column, array))
         {
             0
         } else {
@@ -389,6 +486,112 @@ mod tests {
         assert_eq!(comparator.compare(&a, 0, &b, 0), Ordering::Greater);
         assert_eq!(comparator.compare(&a, 1, &b, 1), Ordering::Equal);
         assert_eq!(comparator.compare(&a, 1, &b, 0), Ordering::Less);
+    }
+
+    fn check_cached<T: ArrowPrimitiveType>(array: PrimitiveArray<T>)
+    where
+        T::Native: OrderedKey,
+    {
+        let batch = RecordBatch::try_from_iter(vec![("key", Arc::new(array) as ArrayRef)]).unwrap();
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut comparator = PrimitiveComparator::<T>::new(SortExpr {
+                expr: column(0, "key"),
+                asc,
+                nulls_first,
+            });
+            let keys = comparator.prepare(&batch).unwrap();
+            for i in 0..batch.num_rows() {
+                let cached = comparator.cached_key(&keys, i);
+                assert!(cached < CachedKey::Max);
+                for j in 0..batch.num_rows() {
+                    assert_eq!(
+                        cached.cmp(&comparator.cached_key(&keys, j)),
+                        comparator.compare(&keys, i, &keys, j),
+                        "asc={asc}, nulls_first={nulls_first}, rows {i}/{j}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_keys_match_native_order_including_extrema_and_nan() {
+        use arrow::array::{Float32Array, Float64Array, Int64Array, UInt64Array};
+        check_cached(Int64Array::from(vec![
+            None,
+            Some(i64::MIN),
+            Some(-1),
+            Some(0),
+            Some(i64::MAX),
+        ]));
+        check_cached(UInt64Array::from(vec![
+            None,
+            Some(0),
+            Some(1),
+            Some(u64::MAX),
+        ]));
+        check_cached(Float32Array::from(vec![
+            None,
+            Some(-f32::NAN),
+            Some(f32::NEG_INFINITY),
+            Some(-0.0),
+            Some(0.0),
+            Some(f32::INFINITY),
+            Some(f32::NAN),
+        ]));
+        check_cached(Float64Array::from(vec![
+            None,
+            Some(-f64::NAN),
+            Some(f64::NEG_INFINITY),
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+            Some(f64::from_bits(0x7ff8_0000_0000_0001)),
+        ]));
+    }
+
+    #[test]
+    fn cached_keys_cover_remaining_runtime_primitive_types() {
+        use arrow::array::*;
+        macro_rules! signed {
+            ($array:ident, $native:ty) => {
+                check_cached($array::from(vec![
+                    None,
+                    Some(<$native>::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(<$native>::MAX),
+                ]));
+            };
+        }
+        macro_rules! unsigned {
+            ($array:ident, $native:ty) => {
+                check_cached($array::from(vec![
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(<$native>::MAX),
+                ]));
+            };
+        }
+        signed!(Int8Array, i8);
+        signed!(Int16Array, i16);
+        signed!(Int32Array, i32);
+        unsigned!(UInt8Array, u8);
+        unsigned!(UInt16Array, u16);
+        unsigned!(UInt32Array, u32);
+        signed!(Date32Array, i32);
+        signed!(Date64Array, i64);
+        signed!(TimestampSecondArray, i64);
+        signed!(TimestampMillisecondArray, i64);
+        signed!(TimestampMicrosecondArray, i64);
+        signed!(TimestampNanosecondArray, i64);
+        check_cached(
+            Decimal64Array::from(vec![None, Some(-123), Some(0), Some(123)])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
     }
 
     fn check_native<A: NativeSortArray>(left: A, right: A) {

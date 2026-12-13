@@ -200,6 +200,11 @@ pub async fn execute_query_with_limit(
 /// physical planner can turn it into a Top-K over a sort or a limit hint over
 /// a bare scan.
 fn cap_plan_rows(plan: LogicalPlan, row_cap: usize) -> LogicalPlan {
+    // Callers pass usize::MAX to stream without adding a LIMIT. Remove this
+    // guard when callers stop using usize::MAX as the default row cap.
+    if row_cap == usize::MAX {
+        return plan;
+    }
     match plan {
         LogicalPlan::Projection {
             input,

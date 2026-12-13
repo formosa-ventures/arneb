@@ -353,21 +353,34 @@ pub struct ExchangeExec {
     partition_id: u32,
     /// Expected output schema.
     schema_info: Vec<ColumnInfo>,
+    /// The query's pool the received batches are reserved on while this
+    /// node holds them (#247; see [`crate::operator::CoalescingStream`]).
+    // Read only when the `distributed` feature reads remote workers.
+    #[cfg_attr(not(feature = "distributed"), allow(dead_code))]
+    memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
+    /// High-water mark of that reservation, for
+    /// [`ExecutionPlan::peak_bytes_reserved`].
+    peak_reserved: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ExchangeExec {
-    /// Create a new ExchangeExec for reading from a remote worker.
+    /// Create a new ExchangeExec for reading from a remote worker. The
+    /// batches it has received and not yet handed on are reserved on
+    /// `memory_pool`.
     pub fn new(
         remote_address: String,
         task_id: String,
         partition_id: u32,
         schema_info: Vec<ColumnInfo>,
+        memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
     ) -> Self {
         Self {
             remote_address,
             task_id,
             partition_id,
             schema_info,
+            memory_pool,
+            peak_reserved: Arc::default(),
         }
     }
 }
@@ -418,7 +431,14 @@ impl ExecutionPlan for ExchangeExec {
             // thousands of micro-batches (Q18 SF10: 35257 batches, 7.2 s in
             // ProjectionExec alone). Coalescing to ~8192 rows cuts the batch
             // count ~10×. Pure batching transform — preserves order + content.
-            let coalesced = crate::operator::coalesce_stream(inner);
+            // The batches it holds are reserved on the query's pool (#247).
+            let reservation = crate::memory_pool::MemoryConsumer::new("ExchangeExec")
+                .register(Arc::clone(&self.memory_pool));
+            let coalesced = crate::operator::coalesce_stream(
+                inner,
+                reservation,
+                Arc::clone(&self.peak_reserved),
+            );
             Ok(crate::operator::profile_stream(
                 "ExchangeExec",
                 self.partition_id as usize,
@@ -429,5 +449,82 @@ impl ExecutionPlan for ExchangeExec {
 
     fn display_name(&self) -> &str {
         "ExchangeExec"
+    }
+
+    fn peak_bytes_reserved(&self) -> usize {
+        self.peak_reserved
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(test, feature = "distributed"))]
+mod exchange_tests {
+    use super::*;
+    use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use arrow::array::Int32Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use futures::StreamExt;
+
+    /// `ExchangeExec` reserves the batches it receives over Flight on the
+    /// query's pool while it holds them, and the reservation returns to
+    /// zero once the stream is drained; the rows are unchanged.
+    #[tokio::test]
+    async fn exchange_reserves_received_batches_and_releases_them() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let state = arneb_rpc::FlightState::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(arneb_rpc::__serve_flight_for_test(listener, state.clone()));
+
+        // 50 batches of 500 rows, which the exchange coalesces.
+        let mut buf = arneb_rpc::OutputBuffer::single(64, schema.clone());
+        let sender = buf.take_senders().into_iter().next().unwrap();
+        state.register_partitioned_buffer("q.task-1".into(), buf);
+        let sent: Vec<i32> = (0..25_000).collect();
+        for chunk in sent.chunks(500) {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(chunk.to_vec()))],
+            )
+            .unwrap();
+            sender.send(batch).await.unwrap();
+        }
+        drop(sender);
+
+        let pool = Arc::new(GreedyMemoryPool::new(1 << 40));
+        let exchange = ExchangeExec::new(
+            addr,
+            "q.task-1".into(),
+            0,
+            vec![ColumnInfo {
+                name: "v".into(),
+                data_type: arneb_common::types::DataType::Int32,
+                nullable: false,
+            }],
+            pool.clone() as Arc<dyn MemoryPool>,
+        );
+        let mut stream = exchange.execute(0).await.unwrap();
+        let mut received = Vec::new();
+        let mut batches = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            // The batch handed on stays reserved until the next poll.
+            assert!(pool.reserved() >= crate::operator::record_batch_bytes(&batch));
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            received.extend(col.values().iter().copied());
+            batches += 1;
+        }
+        assert_eq!(received, sent);
+        // 500-row inputs flush at the first count >= 8192: 8500 + 8500 + 8000.
+        assert_eq!(batches, 3, "the received batches are coalesced");
+        assert_eq!(pool.reserved(), 0);
+        assert!(exchange.peak_bytes_reserved() > 0);
+        assert!(exchange.peak_bytes_reserved() <= pool.reserved_peak());
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
     }
 }

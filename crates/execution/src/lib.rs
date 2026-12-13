@@ -42,6 +42,7 @@ pub mod repartition;
 pub mod spill;
 // query_coordinator lives in server crate to avoid circular deps
 mod scalar_subquery;
+pub mod scan_admission;
 mod scan_context;
 mod semi_join;
 mod set_ops;

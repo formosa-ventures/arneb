@@ -80,7 +80,7 @@ conn.register_parquet("trips", "data/trips.parquet").await?;
 let result = conn.sql("SELECT vendor, count(*) FROM trips GROUP BY 1").await?;
 ```
 
-**From Python** ([Python](https://arneb.io/guide/python); in review, not on PyPI yet — `pip install ./python` builds it):
+**From Python** ([Python](https://arneb.io/guide/python); not on PyPI yet — `pip install ./python` builds it):
 
 ```python
 import arneb
@@ -173,6 +173,7 @@ database in one statement*.
   aggregations and sorts spill to disk to stay under it, and a query over its
   per-query limit fails cleanly (SQLSTATE `53200` /
   `EXCEEDED_LOCAL_MEMORY_LIMIT`) instead of taking the process down.
+  Aggregates spill by default, whether their input is one partition or many.
 - **Admission control.** A cap on running queries with a FIFO queue behind it,
   `statement_timeout`, and cancellation that reaches the workers.
 - **Security.** TLS on pgwire and the Trino listener, SCRAM-SHA-256 and HTTP
@@ -185,15 +186,17 @@ database in one statement*.
 
 - **An RDBMS connector framework** (dialects, conservative filter translation,
   pooling, primary-key-range splits) and a **read-only PostgreSQL connector**
-  on it, with filter, projection, limit, single-table aggregate and TopN
-  pushdown.
+  on it, with filter, projection, limit and single-table aggregate pushdown,
+  TopN pushdown on columns or expressions (`ORDER BY id + 1 LIMIT 10`), and
+  joins between tables of one catalog.
 - **Cross-source joins.** One statement joins PostgreSQL with Hive, Iceberg or
   file tables; join keys known only at run time reach PostgreSQL's `WHERE` as an
   `IN` list or a range. With dimensions in PostgreSQL and facts in Hive, TPC-H
   is still 22/22 cell-identical to Trino.
 - **A read-only MySQL connector** on the same framework, with Trino's type
   mapping and collation-aware filter pushdown (string filters reach MySQL only
-  where its collation compares exactly as Arneb does). With dimensions in
+  where its collation compares exactly as Arneb does), plus aggregate and TopN
+  pushdown. With dimensions in
   MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
@@ -246,9 +249,12 @@ The last chapter of Phase 3 removes "first, run a server":
   give it, or a relay to a remote cluster. Results come as JSON, CSV or
   markdown, with a column summary when truncated, plus a `profile_table` tool.
   A **Claude Code plugin** packages it with a skill.
+- **The `arneb` Python package** — the embedded engine in a Python process,
+  and the same calls against a server over `/api/v2`: `.to_arrow()`, `.df()`,
+  `.pl()` and DB-API 2.0.
 
-What is left — a MySQL connector, the Python package (in review), a remote
-REPL, `arneb admin` and prebuilt binaries — is on the
+What is left — publishing the Python package to PyPI, a remote REPL,
+`arneb admin` and prebuilt binaries — is on the
 [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server

@@ -220,18 +220,21 @@ runtime config, a coordinator restart and a worker delete.
 These are open issues, not configuration. Weigh them against the workload
 before relying on the cluster.
 
-- **Exchange stream breaks under concurrency (#139).**
-  - With about 20 concurrent SF10 queries on a local cluster, roughly one query per run failed with an h2 `BrokenPipe` or `ConnectionReset` on a worker-to-worker stream.
-  - No break has reproduced since the instrumentation landed.
+- **A broken partitioned exchange stream fails its query.**
   - A broken broadcast stream is read again from the first missing row; a broken partitioned stream fails its query.
-  - Watch `arneb_exchange_stream_breaks_total`.
+  - The breaks seen under concurrency (#139: about 20 concurrent SF10 queries on a local macOS cluster) came from a transient `ENOBUFS` on a Flight server's TCP write. Since v0.3.3 that write is retried for up to 5 s instead of failing the connection (#493), and #139 is closed.
+  - A break from any other error is still logged with its errno on `arneb::exchange`. Watch `arneb_exchange_stream_breaks_total`.
 - **Memory outside the pool (#247).** Some memory is still not reserved against the pool.
-  - At SF30, TPC-DS q04, q11 and q78 get 12 GiB workers OOM-killed while the pool counts 2-3 GB.
+  - At SF30, TPC-DS q04, q11 and q78 got 12 GiB workers OOM-killed while the pool counted 2-3 GB.
+  - v0.3.3 reserves three of the untracked sites: a shared hash-join build through its probe (#511), the batches an exchange receives (#515) and a hash aggregate's output (#516). Grouped `SUM`/`AVG` state is also smaller (#514). Whether this prevents those OOMs at SF30 has not been measured yet.
   - The growth in #258 most likely came from the same place, on the Hive + S3 scan path.
   - Size container limits with headroom well above the pool.
 - **Aggregate spill is partial.** Aggregate spill is on by default; `ARNEB_AGG_SPILL=0` (or `false`, `off`, `no`, in any case, or an empty value) turns it off. An aggregate whose state fits in the pool never spills. Its limits:
-  - Only an aggregate whose input arrives as a single partition can spill. An aggregate over several input partitions, the usual case on a cluster, fails with `53200` when the pool is full, as it does with spill off.
+  - Since v0.3.3 an aggregate over several input partitions, the usual case on a cluster, spills as well: its partials write the rows they can't admit to disk, and the merge falls back to rebuilding the state by key-hash partition (#519). Before, it failed with `53200` when the pool was full.
+  - A partition being rebuilt can't spill further, so it may take memory past a refusal, up to 4× an even share of the spilled state. This is the one place an aggregate can briefly go over a per-query limit.
   - Groups admitted before the spill starts keep folding in memory; when their state can no longer grow, a range of them writes its state to disk and is merged back after the input ends (#316, #384). A single group whose state outgrows the whole pool (a huge `ARRAY_AGG`, say) still fails with `53200`.
+  - `DISTINCT` aggregates do not spill.
+- **Joins and sorts under a per-query limit (#513).** With `query_max_memory_per_node` set, some large queries still fail with `53200` in a hash join's grace build or a sort's input instead of spilling.
 - **A semi or anti join can fail on a small memory pool instead of spilling.** On a cluster, when the compact build of a semi or anti join with a `<>` condition (TPC-H q21) outgrows its budget, the query fails with `53200` and a message that its input can't be read again. Standalone falls back to the spilling build. Pools sized for production are far larger, but treat this error as a sign that the pool is too small.
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).

@@ -49,8 +49,9 @@ both client protocols and between nodes; per-user
 **Federated.** [Hive Metastore](/connectors/hive) catalogs (Parquet, ORC,
 partitions), [Iceberg](/connectors/iceberg) tables through the same
 metastore, [object stores](/connectors/object-store), and
-[PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate and TopN
-pushdown — joined in one statement.
+[PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
+and join pushdown, and [MySQL](/connectors/mysql) catalogs with filter,
+aggregate and TopN pushdown — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -68,6 +69,7 @@ and an [MCP](/guide/mcp) tool, with API tokens or OAuth.
 | [SQL from the Command Line](/guide/sql-cli) | `arneb sql`: a REPL and script runner with streamed output in seven formats |
 | [Embedding in Rust](/guide/embedding) | The `arneb` crate: `Connection`, `sql()`, register Arrow, Parquet or CSV, prepared statements |
 | [MCP Server](/guide/mcp) | `arneb mcp`: MCP over stdio on local files, or relayed to a cluster; a Claude Code plugin |
+| [Python](/guide/python) | The `arneb` package: the embedded engine in Python, or the same calls against a server; `.to_arrow()`, `.df()`, `.pl()`, DB-API 2.0 |
 
 ## Supported data sources
 
@@ -78,6 +80,7 @@ and an [MCP](/guide/mcp) tool, with API tokens or OAuth.
 | Hive Metastore | Parquet, ORC | HMS 4.x; partitioned tables read the partitions registered in HMS. See [Hive](/connectors/hive) |
 | Iceberg (via HMS) | Parquet | Read-only, current snapshot. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
+| MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status

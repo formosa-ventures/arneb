@@ -298,7 +298,10 @@ mod tests {
     async fn partition_sort_releases_input_when_concat_exceeds_budget() {
         let batches = vec![id_batch(), id_batch()];
         let input_bytes = batches.iter().map(record_batch_bytes).sum();
-        assert_sort_exhausted(batches, input_bytes, input_bytes).await;
+        // Let the indices fit so a missing concat reservation raises the observed peak.
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let index_bytes = rows * std::mem::size_of::<u32>();
+        assert_sort_exhausted(batches, input_bytes + index_bytes, input_bytes).await;
     }
 
     #[tokio::test]

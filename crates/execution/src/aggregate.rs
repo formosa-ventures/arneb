@@ -2289,18 +2289,127 @@ impl GroupedAccumulator for GroupedCountAccumulator {
     }
 }
 
+/// Per-group SUM state, typed by the input: only the vector the input
+/// type needs is allocated (#247). `Unset` until the first batch fixes
+/// the type; it holds no per-group vector.
+#[derive(Debug, Default)]
+enum SumState {
+    #[default]
+    Unset,
+    /// BIGINT sums (TINYINT..BIGINT input).
+    Int(Vec<i64>),
+    /// DOUBLE sums (REAL/DOUBLE input).
+    Float(Vec<f64>),
+    /// DECIMAL(38, scale) unscaled sums.
+    Decimal { sums: Vec<i128>, scale: i8 },
+}
+
+/// Which [`SumState`] variant an input type folds into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SumKind {
+    Int,
+    Float,
+    Decimal(i8),
+}
+
+impl SumKind {
+    fn of(dt: &datatypes::DataType) -> Result<Self, ExecutionError> {
+        use arrow::datatypes::DataType::*;
+        match dt {
+            Int8 | Int16 | Int32 | Int64 => Ok(Self::Int),
+            Float32 | Float64 => Ok(Self::Float),
+            Decimal128(_, s) => Ok(Self::Decimal(*s)),
+            dt => Err(ExecutionError::InvalidOperation(format!(
+                "SUM not supported for type {dt:?}"
+            ))),
+        }
+    }
+
+    /// Bytes of one group's sum in this kind's state.
+    fn width(self) -> usize {
+        match self {
+            Self::Int => size_of::<i64>(),
+            Self::Float => size_of::<f64>(),
+            Self::Decimal(_) => size_of::<i128>(),
+        }
+    }
+}
+
+impl SumState {
+    fn kind(&self) -> Option<SumKind> {
+        match self {
+            Self::Unset => None,
+            Self::Int(_) => Some(SumKind::Int),
+            Self::Float(_) => Some(SumKind::Float),
+            Self::Decimal { scale, .. } => Some(SumKind::Decimal(*scale)),
+        }
+    }
+
+    fn heap_bytes(&self, groups: usize) -> usize {
+        match self {
+            Self::Unset => 0,
+            Self::Int(v) => vec_bytes(v, groups),
+            Self::Float(v) => vec_bytes(v, groups),
+            Self::Decimal { sums, .. } => vec_bytes(sums, groups),
+        }
+    }
+
+    fn resize(&mut self, n: usize) {
+        match self {
+            Self::Unset => {}
+            Self::Int(v) => v.resize(n, 0),
+            Self::Float(v) => v.resize(n, 0.0),
+            Self::Decimal { sums, .. } => sums.resize(n, 0),
+        }
+    }
+
+    /// Makes the state able to take `kind` input over `n` groups. An unset
+    /// state allocates the kind's vector; a BIGINT state widens to DOUBLE
+    /// for float input (and DOUBLE takes integer input as is). DECIMAL
+    /// never mixes with the other kinds.
+    fn adopt(&mut self, kind: SumKind, n: usize) -> Result<(), ExecutionError> {
+        match (self.kind(), kind) {
+            (None, SumKind::Int) => *self = Self::Int(vec![0; n]),
+            (None, SumKind::Float) => *self = Self::Float(vec![0.0; n]),
+            (None, SumKind::Decimal(scale)) => {
+                *self = Self::Decimal {
+                    sums: vec![0; n],
+                    scale,
+                }
+            }
+            (Some(SumKind::Int), SumKind::Int)
+            | (Some(SumKind::Float), SumKind::Int | SumKind::Float) => {}
+            (Some(SumKind::Int), SumKind::Float) => {
+                let Self::Int(v) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                *self = Self::Float(v.into_iter().map(|x| x as f64).collect());
+            }
+            (Some(SumKind::Decimal(_)), SumKind::Decimal(scale)) => {
+                if let Self::Decimal { scale: s, .. } = self {
+                    *s = scale;
+                }
+            }
+            (Some(have), want) => {
+                return Err(ExecutionError::InvalidOperation(format!(
+                    "SUM state mismatch: {have:?} state cannot take {want:?} input"
+                )))
+            }
+        }
+        Ok(())
+    }
+}
+
 /// SUM(col), with per-group state. Supports `Int8/16/32/64`, `Float32/64`,
 /// `Decimal128(p, s)` — matches the single-instance `SumAccumulator`.
+///
+/// The per-group sums live in one vector typed by the input (see
+/// [`SumState`]), plus one `bool` per group marking groups that saw a
+/// non-null value: 9 B per group for BIGINT/DOUBLE, 17 B for DECIMAL.
 #[derive(Debug, Default)]
 pub struct GroupedSumAccumulator {
-    sums_i64: Vec<i64>,
-    sums_f64: Vec<f64>,
-    sums_decimal: Vec<i128>,
+    state: SumState,
     has_values: Vec<bool>,
-    is_float: bool,
-    is_decimal: bool,
-    decimal_precision: u8,
-    decimal_scale: i8,
 }
 
 impl GroupedSumAccumulator {
@@ -2308,50 +2417,68 @@ impl GroupedSumAccumulator {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Grows `has_values` and the typed sums to `n` groups.
+    fn grow(&mut self, n: usize) {
+        if self.has_values.len() < n {
+            self.has_values.resize(n, false);
+            self.state.resize(n);
+        }
+    }
 }
 
 impl GroupedAccumulator for GroupedSumAccumulator {
     fn heap_bytes(&self, groups: usize) -> usize {
-        vec_bytes(&self.sums_i64, groups)
-            + vec_bytes(&self.sums_f64, groups)
-            + vec_bytes(&self.sums_decimal, groups)
-            + vec_bytes(&self.has_values, groups)
+        self.state.heap_bytes(groups) + vec_bytes(&self.has_values, groups)
+    }
+
+    fn batch_heap_bytes(
+        &self,
+        groups: usize,
+        _ids: &[u32],
+        values: &ArrayRef,
+    ) -> Result<usize, ExecutionError> {
+        let mut bytes = self.heap_bytes(groups);
+        // The first batch fixes the type and allocates its sums; a BIGINT
+        // state widening to DOUBLE is rebuilt at the same width.
+        if self.state.kind().is_none() {
+            bytes += SumKind::of(values.data_type())?.width() * groups.max(self.has_values.len());
+        }
+        Ok(bytes)
     }
 
     fn ensure_capacity(&mut self, n: usize) {
-        if self.sums_i64.len() < n {
-            self.sums_i64.resize(n, 0);
-            self.sums_f64.resize(n, 0.0);
-            self.sums_decimal.resize(n, 0);
-            self.has_values.resize(n, false);
-        }
+        self.grow(n);
     }
 
     fn add_input(&mut self, group_ids: &[u32], values: &ArrayRef) -> Result<(), ExecutionError> {
         use arrow::datatypes::DataType::*;
         debug_assert_eq!(group_ids.len(), values.len());
         let values = &widen_small_int(values)?;
+        self.state
+            .adopt(SumKind::of(values.data_type())?, self.has_values.len())?;
+        let has_values = &mut self.has_values;
 
-        match values.data_type() {
-            Int32 => {
+        match (&mut self.state, values.data_type()) {
+            (SumState::Int(sums), Int32) => {
                 let arr = values.as_primitive::<datatypes::Int32Type>();
                 let mut overflowed = false;
                 for (i, &g) in group_ids.iter().enumerate() {
                     if !arr.is_null(i) {
                         let g = g as usize;
                         add_flagging_overflow(
-                            &mut self.sums_i64[g],
+                            &mut sums[g],
                             i64::from(arr.value(i)),
                             &mut overflowed,
                         );
-                        self.has_values[g] = true;
+                        has_values[g] = true;
                     }
                 }
                 if overflowed {
                     return Err(bigint_sum_overflow());
                 }
             }
-            Int64 => {
+            (SumState::Int(sums), Int64) => {
                 let arr = values.as_primitive::<datatypes::Int64Type>();
                 // Fast path: no null bitmap (typical for TPC-H lineitem
                 // keys/measures). Eliminates per-row `is_null` branch
@@ -2362,19 +2489,15 @@ impl GroupedAccumulator for GroupedSumAccumulator {
                     let vs = arr.values();
                     for (g, v) in group_ids.iter().zip(vs.iter()) {
                         let g = *g as usize;
-                        add_flagging_overflow(&mut self.sums_i64[g], *v, &mut overflowed);
-                        self.has_values[g] = true;
+                        add_flagging_overflow(&mut sums[g], *v, &mut overflowed);
+                        has_values[g] = true;
                     }
                 } else {
                     for (i, &g) in group_ids.iter().enumerate() {
                         if !arr.is_null(i) {
                             let g = g as usize;
-                            add_flagging_overflow(
-                                &mut self.sums_i64[g],
-                                arr.value(i),
-                                &mut overflowed,
-                            );
-                            self.has_values[g] = true;
+                            add_flagging_overflow(&mut sums[g], arr.value(i), &mut overflowed);
+                            has_values[g] = true;
                         }
                     }
                 }
@@ -2382,61 +2505,33 @@ impl GroupedAccumulator for GroupedSumAccumulator {
                     return Err(bigint_sum_overflow());
                 }
             }
-            Float32 => {
-                self.is_float = true;
+            (SumState::Float(sums), Int32) => {
+                let arr = values.as_primitive::<datatypes::Int32Type>();
+                fold_f64(sums, has_values, group_ids, arr, |v| v as f64);
+            }
+            (SumState::Float(sums), Int64) => {
+                let arr = values.as_primitive::<datatypes::Int64Type>();
+                fold_f64(sums, has_values, group_ids, arr, |v| v as f64);
+            }
+            (SumState::Float(sums), Float32) => {
                 let arr = values.as_primitive::<datatypes::Float32Type>();
-                if arr.null_count() == 0 {
-                    let vs = arr.values();
-                    for (g, v) in group_ids.iter().zip(vs.iter()) {
-                        let g = *g as usize;
-                        self.sums_f64[g] += *v as f64;
-                        self.has_values[g] = true;
-                    }
-                } else {
-                    for (i, &g) in group_ids.iter().enumerate() {
-                        if !arr.is_null(i) {
-                            let g = g as usize;
-                            self.sums_f64[g] += arr.value(i) as f64;
-                            self.has_values[g] = true;
-                        }
-                    }
-                }
+                fold_f64(sums, has_values, group_ids, arr, |v| v as f64);
             }
-            Float64 => {
-                self.is_float = true;
+            (SumState::Float(sums), Float64) => {
                 let arr = values.as_primitive::<datatypes::Float64Type>();
-                if arr.null_count() == 0 {
-                    let vs = arr.values();
-                    for (g, v) in group_ids.iter().zip(vs.iter()) {
-                        let g = *g as usize;
-                        self.sums_f64[g] += *v;
-                        self.has_values[g] = true;
-                    }
-                } else {
-                    for (i, &g) in group_ids.iter().enumerate() {
-                        if !arr.is_null(i) {
-                            let g = g as usize;
-                            self.sums_f64[g] += arr.value(i);
-                            self.has_values[g] = true;
-                        }
-                    }
-                }
+                fold_f64(sums, has_values, group_ids, arr, |v| v);
             }
-            Decimal128(p, s) => {
-                self.is_decimal = true;
-                self.decimal_precision = *p;
-                self.decimal_scale = *s;
+            (SumState::Decimal { sums, .. }, Decimal128(..)) => {
                 let arr = values.as_primitive::<datatypes::Decimal128Type>();
                 for (i, &g) in group_ids.iter().enumerate() {
                     if !arr.is_null(i) {
                         let g = g as usize;
-                        self.sums_decimal[g] =
-                            checked_decimal38_add(self.sums_decimal[g], arr.value(i))?;
-                        self.has_values[g] = true;
+                        sums[g] = checked_decimal38_add(sums[g], arr.value(i))?;
+                        has_values[g] = true;
                     }
                 }
             }
-            dt => {
+            (_, dt) => {
                 return Err(ExecutionError::InvalidOperation(format!(
                     "SUM not supported for type {dt:?}"
                 )))
@@ -2450,19 +2545,16 @@ impl GroupedAccumulator for GroupedSumAccumulator {
         if g >= self.has_values.len() || !self.has_values[g] {
             return Ok(ScalarValue::Null);
         }
-        if self.is_decimal {
-            Ok(ScalarValue::Decimal128 {
-                value: self.sums_decimal[g],
+        Ok(match &self.state {
+            SumState::Unset => ScalarValue::Null,
+            SumState::Int(sums) => ScalarValue::Int64(sums[g]),
+            SumState::Float(sums) => ScalarValue::Float64(sums[g]),
+            SumState::Decimal { sums, scale } => ScalarValue::Decimal128 {
+                value: sums[g],
                 precision: 38,
-                scale: self.decimal_scale,
-            })
-        } else if self.is_float {
-            Ok(ScalarValue::Float64(
-                self.sums_f64[g] + self.sums_i64[g] as f64,
-            ))
-        } else {
-            Ok(ScalarValue::Int64(self.sums_i64[g]))
-        }
+                scale: *scale,
+            },
+        })
     }
 
     fn num_groups(&self) -> usize {
@@ -2482,27 +2574,34 @@ impl GroupedAccumulator for GroupedSumAccumulator {
                     "GroupedSumAccumulator::merge_from: type mismatch".to_string(),
                 )
             })?;
-        self.is_float |= other.is_float;
-        if other.is_decimal {
-            self.is_decimal = true;
-            self.decimal_precision = self.decimal_precision.max(other.decimal_precision);
-            self.decimal_scale = other.decimal_scale;
-        }
+        let Some(kind) = other.state.kind() else {
+            // Nothing folded into `other` yet.
+            return Ok(());
+        };
+        let needed = group_remap
+            .iter()
+            .take(other.has_values.len())
+            .map(|&g| g as usize + 1)
+            .max()
+            .unwrap_or(0);
+        self.grow(needed);
+        self.state.adopt(kind, self.has_values.len())?;
         for (g, &mapped) in group_remap.iter().enumerate().take(other.has_values.len()) {
             if !other.has_values[g] {
                 continue;
             }
             let dest = mapped as usize;
-            if self.has_values.len() <= dest {
-                self.sums_i64.resize(dest + 1, 0);
-                self.sums_f64.resize(dest + 1, 0.0);
-                self.sums_decimal.resize(dest + 1, 0);
-                self.has_values.resize(dest + 1, false);
+            match (&mut self.state, &other.state) {
+                (SumState::Int(d), SumState::Int(s)) => {
+                    d[dest] = checked_bigint_add(d[dest], s[g])?
+                }
+                (SumState::Float(d), SumState::Int(s)) => d[dest] += s[g] as f64,
+                (SumState::Float(d), SumState::Float(s)) => d[dest] += s[g],
+                (SumState::Decimal { sums: d, .. }, SumState::Decimal { sums: s, .. }) => {
+                    d[dest] = checked_decimal38_add(d[dest], s[g])?
+                }
+                _ => unreachable!("adopt rejects mixed SUM states"),
             }
-            self.sums_i64[dest] = checked_bigint_add(self.sums_i64[dest], other.sums_i64[g])?;
-            self.sums_f64[dest] += other.sums_f64[g];
-            self.sums_decimal[dest] =
-                checked_decimal38_add(self.sums_decimal[dest], other.sums_decimal[g])?;
             self.has_values[dest] = true;
         }
         Ok(())
@@ -2513,13 +2612,127 @@ impl GroupedAccumulator for GroupedSumAccumulator {
     }
 }
 
-/// AVG(col), with per-group `(sum_f64, count_i64)` state, plus an exact
-/// `i128` sum per group for `DECIMAL(p, s)` input (see [`AvgAccumulator`]).
+/// Folds `arr` into DOUBLE `sums`, converting each value with `to_f64`.
+#[inline]
+fn fold_f64<T: datatypes::ArrowPrimitiveType>(
+    sums: &mut [f64],
+    has_values: &mut [bool],
+    group_ids: &[u32],
+    arr: &arrow::array::PrimitiveArray<T>,
+    to_f64: impl Fn(T::Native) -> f64,
+) {
+    if arr.null_count() == 0 {
+        for (g, v) in group_ids.iter().zip(arr.values().iter()) {
+            let g = *g as usize;
+            sums[g] += to_f64(*v);
+            has_values[g] = true;
+        }
+    } else {
+        for (i, &g) in group_ids.iter().enumerate() {
+            if !arr.is_null(i) {
+                let g = g as usize;
+                sums[g] += to_f64(arr.value(i));
+                has_values[g] = true;
+            }
+        }
+    }
+}
+
+/// Per-group AVG sums, typed by the input like [`SumState`]: DOUBLE sums
+/// for integer/float input, exact `i128` sums for `DECIMAL(p, s)` input
+/// (see [`AvgAccumulator`]). `Unset` until the first batch.
+#[derive(Debug, Default)]
+enum AvgSums {
+    #[default]
+    Unset,
+    Float(Vec<f64>),
+    Decimal {
+        sums: Vec<i128>,
+        precision: u8,
+        scale: i8,
+    },
+}
+
+impl AvgSums {
+    fn heap_bytes(&self, groups: usize) -> usize {
+        match self {
+            Self::Unset => 0,
+            Self::Float(v) => vec_bytes(v, groups),
+            Self::Decimal { sums, .. } => vec_bytes(sums, groups),
+        }
+    }
+
+    fn resize(&mut self, n: usize) {
+        match self {
+            Self::Unset => {}
+            Self::Float(v) => v.resize(n, 0.0),
+            Self::Decimal { sums, .. } => sums.resize(n, 0),
+        }
+    }
+
+    /// Bytes of one group's sum for input of type `dt`.
+    fn width(dt: &datatypes::DataType) -> usize {
+        if matches!(dt, datatypes::DataType::Decimal128(..)) {
+            size_of::<i128>()
+        } else {
+            size_of::<f64>()
+        }
+    }
+
+    /// Makes the sums able to take input of type `dt` over `n` groups.
+    /// DECIMAL and non-DECIMAL input never mix.
+    fn adopt(&mut self, dt: &datatypes::DataType, n: usize) -> Result<(), ExecutionError> {
+        use arrow::datatypes::DataType::*;
+        match (&mut *self, dt) {
+            (Self::Unset, Decimal128(p, s)) => {
+                *self = Self::Decimal {
+                    sums: vec![0; n],
+                    precision: *p,
+                    scale: *s,
+                }
+            }
+            (Self::Unset, Int8 | Int16 | Int32 | Int64 | Float32 | Float64) => {
+                *self = Self::Float(vec![0.0; n])
+            }
+            (
+                Self::Decimal {
+                    precision, scale, ..
+                },
+                Decimal128(p, s),
+            ) => {
+                (*precision, *scale) = (*p, *s);
+            }
+            (Self::Float(_), Int8 | Int16 | Int32 | Int64 | Float32 | Float64) => {}
+            (Self::Unset, dt) => {
+                return Err(ExecutionError::InvalidOperation(format!(
+                    "AVG not supported for type {dt:?}"
+                )))
+            }
+            (_, dt) => {
+                return Err(ExecutionError::InvalidOperation(format!(
+                    "AVG state mismatch: cannot take {dt:?} input"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    fn decimal(&self) -> Option<(u8, i8)> {
+        match self {
+            Self::Decimal {
+                precision, scale, ..
+            } => Some((*precision, *scale)),
+            _ => None,
+        }
+    }
+}
+
+/// AVG(col), with per-group `count_i64` plus a sum typed by the input
+/// (see [`AvgSums`]): 16 B per group for integer/float input, 24 B for
+/// DECIMAL.
 #[derive(Debug, Default)]
 pub struct GroupedAvgAccumulator {
-    sums: Vec<f64>,
-    decimal_sums: Vec<i128>,
-    decimal: Option<(u8, i8)>,
+    sums: AvgSums,
     counts: Vec<i64>,
 }
 
@@ -2528,16 +2741,18 @@ impl GroupedAvgAccumulator {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn grow(&mut self, n: usize) {
+        if self.counts.len() < n {
+            self.counts.resize(n, 0);
+            self.sums.resize(n);
+        }
+    }
 }
 
 impl GroupedAccumulator for GroupedAvgAccumulator {
     fn heap_bytes(&self, groups: usize) -> usize {
-        vec_bytes(&self.sums, groups)
-            + vec_bytes(&self.counts, groups)
-            + vec_bytes(
-                &self.decimal_sums,
-                if self.decimal.is_some() { groups } else { 0 },
-            )
+        self.sums.heap_bytes(groups) + vec_bytes(&self.counts, groups)
     }
 
     fn batch_heap_bytes(
@@ -2547,111 +2762,51 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
         values: &ArrayRef,
     ) -> Result<usize, ExecutionError> {
         let mut bytes = self.heap_bytes(groups);
-        if self.decimal.is_none()
-            && matches!(values.data_type(), datatypes::DataType::Decimal128(..))
-        {
-            bytes += vec_bytes(&self.decimal_sums, groups);
+        if matches!(self.sums, AvgSums::Unset) {
+            bytes += AvgSums::width(values.data_type()) * groups.max(self.counts.len());
         }
         Ok(bytes)
     }
 
     fn ensure_capacity(&mut self, n: usize) {
-        if self.sums.len() < n {
-            self.sums.resize(n, 0.0);
-            self.counts.resize(n, 0);
-            if self.decimal.is_some() {
-                self.decimal_sums.resize(n, 0);
-            }
-        }
+        self.grow(n);
     }
 
     fn add_input(&mut self, group_ids: &[u32], values: &ArrayRef) -> Result<(), ExecutionError> {
         use arrow::datatypes::DataType::*;
         debug_assert_eq!(group_ids.len(), values.len());
         let values = &widen_small_int(values)?;
+        self.sums.adopt(values.data_type(), self.counts.len())?;
+        let counts = &mut self.counts;
 
-        match values.data_type() {
-            Int32 => {
+        match (&mut self.sums, values.data_type()) {
+            (AvgSums::Float(sums), Int32) => {
                 let arr = values.as_primitive::<datatypes::Int32Type>();
-                for (i, &g) in group_ids.iter().enumerate() {
-                    if !arr.is_null(i) {
-                        let g = g as usize;
-                        self.sums[g] += arr.value(i) as f64;
-                        self.counts[g] += 1;
-                    }
-                }
+                fold_avg_f64(sums, counts, group_ids, arr, |v| v as f64);
             }
-            Int64 => {
+            (AvgSums::Float(sums), Int64) => {
                 let arr = values.as_primitive::<datatypes::Int64Type>();
-                if arr.null_count() == 0 {
-                    let vs = arr.values();
-                    for (g, v) in group_ids.iter().zip(vs.iter()) {
-                        let g = *g as usize;
-                        self.sums[g] += *v as f64;
-                        self.counts[g] += 1;
-                    }
-                } else {
-                    for (i, &g) in group_ids.iter().enumerate() {
-                        if !arr.is_null(i) {
-                            let g = g as usize;
-                            self.sums[g] += arr.value(i) as f64;
-                            self.counts[g] += 1;
-                        }
-                    }
-                }
+                fold_avg_f64(sums, counts, group_ids, arr, |v| v as f64);
             }
-            Float32 => {
+            (AvgSums::Float(sums), Float32) => {
                 let arr = values.as_primitive::<datatypes::Float32Type>();
-                if arr.null_count() == 0 {
-                    let vs = arr.values();
-                    for (g, v) in group_ids.iter().zip(vs.iter()) {
-                        let g = *g as usize;
-                        self.sums[g] += *v as f64;
-                        self.counts[g] += 1;
-                    }
-                } else {
-                    for (i, &g) in group_ids.iter().enumerate() {
-                        if !arr.is_null(i) {
-                            let g = g as usize;
-                            self.sums[g] += arr.value(i) as f64;
-                            self.counts[g] += 1;
-                        }
-                    }
-                }
+                fold_avg_f64(sums, counts, group_ids, arr, |v| v as f64);
             }
-            Float64 => {
+            (AvgSums::Float(sums), Float64) => {
                 let arr = values.as_primitive::<datatypes::Float64Type>();
-                if arr.null_count() == 0 {
-                    let vs = arr.values();
-                    for (g, v) in group_ids.iter().zip(vs.iter()) {
-                        let g = *g as usize;
-                        self.sums[g] += *v;
-                        self.counts[g] += 1;
-                    }
-                } else {
-                    for (i, &g) in group_ids.iter().enumerate() {
-                        if !arr.is_null(i) {
-                            let g = g as usize;
-                            self.sums[g] += arr.value(i);
-                            self.counts[g] += 1;
-                        }
-                    }
-                }
+                fold_avg_f64(sums, counts, group_ids, arr, |v| v);
             }
-            Decimal128(p, s) => {
-                self.decimal = Some((*p, *s));
-                self.decimal_sums.resize(self.counts.len(), 0);
+            (AvgSums::Decimal { sums, .. }, Decimal128(..)) => {
                 let arr = values.as_primitive::<datatypes::Decimal128Type>();
                 for (i, &g) in group_ids.iter().enumerate() {
                     if !arr.is_null(i) {
                         let g = g as usize;
-                        self.decimal_sums[g] =
-                            checked_decimal_add(self.decimal_sums[g], arr.value(i))?;
-                        self.counts[g] += 1;
+                        sums[g] = checked_decimal_add(sums[g], arr.value(i))?;
+                        counts[g] += 1;
                     }
                 }
             }
-            dt => {
+            (_, dt) => {
                 return Err(ExecutionError::InvalidOperation(format!(
                     "AVG not supported for type {dt:?}"
                 )))
@@ -2665,12 +2820,16 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
         if g >= self.counts.len() {
             return Ok(ScalarValue::Null);
         }
-        let decimal_sum = self.decimal_sums.get(g).copied().unwrap_or(0);
+        let (sum, decimal_sum) = match &self.sums {
+            AvgSums::Unset => (0.0, 0),
+            AvgSums::Float(sums) => (sums[g], 0),
+            AvgSums::Decimal { sums, .. } => (0.0, sums[g]),
+        };
         Ok(avg_value(
             self.counts[g],
-            self.sums[g],
+            sum,
             decimal_sum,
-            self.decimal,
+            self.sums.decimal(),
         ))
     }
 
@@ -2691,22 +2850,33 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
                     "GroupedAvgAccumulator::merge_from: type mismatch".to_string(),
                 )
             })?;
+        let input_type = match &other.sums {
+            AvgSums::Unset => return Ok(()),
+            AvgSums::Float(_) => datatypes::DataType::Float64,
+            AvgSums::Decimal {
+                precision, scale, ..
+            } => datatypes::DataType::Decimal128(*precision, *scale),
+        };
+        let needed = group_remap
+            .iter()
+            .take(other.counts.len())
+            .map(|&g| g as usize + 1)
+            .max()
+            .unwrap_or(0);
+        self.grow(needed);
+        self.sums.adopt(&input_type, self.counts.len())?;
         for (g, &mapped) in group_remap.iter().enumerate().take(other.counts.len()) {
             if other.counts[g] == 0 {
                 continue;
             }
             let dest = mapped as usize;
-            if self.counts.len() <= dest {
-                self.sums.resize(dest + 1, 0.0);
-                self.counts.resize(dest + 1, 0);
-            }
-            self.sums[dest] += other.sums[g];
             self.counts[dest] += other.counts[g];
-            if other.decimal.is_some() {
-                self.decimal = other.decimal;
-                self.decimal_sums.resize(self.counts.len(), 0);
-                self.decimal_sums[dest] =
-                    checked_decimal_add(self.decimal_sums[dest], other.decimal_sums[g])?;
+            match (&mut self.sums, &other.sums) {
+                (AvgSums::Float(d), AvgSums::Float(s)) => d[dest] += s[g],
+                (AvgSums::Decimal { sums: d, .. }, AvgSums::Decimal { sums: s, .. }) => {
+                    d[dest] = checked_decimal_add(d[dest], s[g])?
+                }
+                _ => unreachable!("adopt rejects mixed AVG states"),
             }
         }
         Ok(())
@@ -2714,6 +2884,32 @@ impl GroupedAccumulator for GroupedAvgAccumulator {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// Folds `arr` into DOUBLE AVG `sums` and `counts`.
+#[inline]
+fn fold_avg_f64<T: datatypes::ArrowPrimitiveType>(
+    sums: &mut [f64],
+    counts: &mut [i64],
+    group_ids: &[u32],
+    arr: &arrow::array::PrimitiveArray<T>,
+    to_f64: impl Fn(T::Native) -> f64,
+) {
+    if arr.null_count() == 0 {
+        for (g, v) in group_ids.iter().zip(arr.values().iter()) {
+            let g = *g as usize;
+            sums[g] += to_f64(*v);
+            counts[g] += 1;
+        }
+    } else {
+        for (i, &g) in group_ids.iter().enumerate() {
+            if !arr.is_null(i) {
+                let g = g as usize;
+                sums[g] += to_f64(arr.value(i));
+                counts[g] += 1;
+            }
+        }
     }
 }
 
@@ -4454,5 +4650,325 @@ mod tests {
         assert!(acc.as_any().is::<GroupedMinAccumulator>());
         let acc = create_grouped_accumulator("MAX", false, false).unwrap();
         assert!(acc.as_any().is::<GroupedMaxAccumulator>());
+    }
+
+    fn grouped_sum(values: ArrayRef, ids: &[u32], groups: usize) -> GroupedSumAccumulator {
+        let mut acc = GroupedSumAccumulator::new();
+        acc.ensure_capacity(groups);
+        acc.add_input(ids, &values).unwrap();
+        acc
+    }
+
+    #[test]
+    fn grouped_sum_each_integer_width_sums_as_bigint() {
+        let ids = [0u32, 1, 0, 2];
+        let inputs: Vec<ArrayRef> = vec![
+            Arc::new(arrow::array::Int8Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+            ])),
+            Arc::new(arrow::array::Int16Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+            ])),
+            Arc::new(arrow::array::Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+            ])),
+            Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3), None])),
+        ];
+        for values in inputs {
+            let dt = values.data_type().clone();
+            let acc = grouped_sum(values, &ids, 3);
+            assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Int64(4), "{dt}");
+            assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Int64(2), "{dt}");
+            // Group 2 saw only a NULL; group 3 is out of range.
+            assert_eq!(acc.evaluate(2).unwrap(), ScalarValue::Null, "{dt}");
+            assert_eq!(acc.evaluate(3).unwrap(), ScalarValue::Null, "{dt}");
+        }
+    }
+
+    #[test]
+    fn grouped_sum_bigint_overflow_errors() {
+        let mut acc = GroupedSumAccumulator::new();
+        acc.ensure_capacity(1);
+        let err = acc
+            .add_input(
+                &[0, 0],
+                &(Arc::new(Int64Array::from(vec![i64::MAX, 1])) as ArrayRef),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("bigint"), "{err}");
+    }
+
+    #[test]
+    fn grouped_sum_floats_sum_as_double() {
+        let ids = [0u32, 1, 0, 2];
+        let inputs: Vec<ArrayRef> = vec![
+            Arc::new(arrow::array::Float32Array::from(vec![
+                Some(1.5),
+                Some(2.0),
+                Some(3.25),
+                None,
+            ])),
+            Arc::new(arrow::array::Float64Array::from(vec![
+                Some(1.5),
+                Some(2.0),
+                Some(3.25),
+                None,
+            ])),
+        ];
+        for values in inputs {
+            let acc = grouped_sum(values, &ids, 3);
+            assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Float64(4.75));
+            assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Float64(2.0));
+            assert_eq!(acc.evaluate(2).unwrap(), ScalarValue::Null);
+        }
+    }
+
+    #[test]
+    fn grouped_sum_decimal_with_nulls_keeps_scale() {
+        let values: ArrayRef = Arc::new(
+            arrow::array::Decimal128Array::from(vec![Some(125), None, Some(-25), None])
+                .with_precision_and_scale(7, 2)
+                .unwrap(),
+        );
+        let acc = grouped_sum(values, &[0, 1, 0, 2], 3);
+        assert_eq!(
+            acc.evaluate(0).unwrap(),
+            ScalarValue::Decimal128 {
+                value: 100,
+                precision: 38,
+                scale: 2,
+            }
+        );
+        assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Null);
+        assert_eq!(acc.evaluate(2).unwrap(), ScalarValue::Null);
+    }
+
+    #[test]
+    fn grouped_sum_decimal_past_i64_stays_exact() {
+        // Sums beyond i64 but within DECIMAL(38) are kept exactly in i128.
+        let big = i64::MAX as i128 * 4;
+        let values: ArrayRef = Arc::new(
+            arrow::array::Decimal128Array::from(vec![big, big, big])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let acc = grouped_sum(values, &[0, 0, 0], 1);
+        assert_eq!(
+            acc.evaluate(0).unwrap(),
+            ScalarValue::Decimal128 {
+                value: big * 3,
+                precision: 38,
+                scale: 0,
+            }
+        );
+    }
+
+    /// The state holds only the input type's sums: 9 B per group for
+    /// BIGINT/DOUBLE and 17 B for DECIMAL, not the 33 B of four vectors
+    /// (#247 item 5).
+    #[test]
+    fn grouped_sum_and_avg_size_only_the_input_types_state() {
+        const N: usize = 10_000;
+        let ids: Vec<u32> = (0..N as u32).collect();
+        let int: ArrayRef = Arc::new(Int64Array::from(vec![1i64; N]));
+        let float: ArrayRef = Arc::new(arrow::array::Float64Array::from(vec![1.0; N]));
+        let decimal: ArrayRef = Arc::new(
+            arrow::array::Decimal128Array::from(vec![1i128; N])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        );
+        let old_sum_bytes = N * (8 + 8 + 16 + 1);
+        for (values, per_group) in [(&int, 9), (&float, 9), (&decimal, 17)] {
+            let mut acc = GroupedSumAccumulator::new();
+            acc.ensure_capacity(N);
+            // Before the first batch only the flags exist; the projection
+            // covers the sums the batch allocates.
+            assert_eq!(acc.heap_bytes(0), N);
+            let projected = acc.batch_heap_bytes(N, &ids, values).unwrap();
+            acc.add_input(&ids, values).unwrap();
+            assert_eq!(acc.heap_bytes(0), N * per_group);
+            assert_eq!(projected, acc.heap_bytes(0));
+            assert!(acc.heap_bytes(0) < old_sum_bytes);
+        }
+        // AVG: an i64 count plus an f64 (24 B with the i128 sum for DECIMAL,
+        // which used to carry an unused f64 sum too).
+        for (values, per_group) in [(&int, 16), (&float, 16), (&decimal, 24)] {
+            let mut acc = GroupedAvgAccumulator::new();
+            acc.ensure_capacity(N);
+            assert_eq!(acc.heap_bytes(0), N * 8);
+            let projected = acc.batch_heap_bytes(N, &ids, values).unwrap();
+            acc.add_input(&ids, values).unwrap();
+            assert_eq!(acc.heap_bytes(0), N * per_group);
+            assert_eq!(projected, acc.heap_bytes(0));
+        }
+    }
+
+    #[test]
+    fn grouped_sum_capacity_grows_typed_state() {
+        let mut acc = GroupedSumAccumulator::new();
+        acc.ensure_capacity(1);
+        acc.add_input(&[0], &(Arc::new(Int64Array::from(vec![5])) as ArrayRef))
+            .unwrap();
+        acc.ensure_capacity(3);
+        acc.add_input(&[2], &(Arc::new(Int64Array::from(vec![7])) as ArrayRef))
+            .unwrap();
+        assert_eq!(acc.num_groups(), 3);
+        assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Int64(5));
+        assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Null);
+        assert_eq!(acc.evaluate(2).unwrap(), ScalarValue::Int64(7));
+    }
+
+    #[test]
+    fn grouped_sum_bigint_state_widens_for_float_input() {
+        let mut acc = grouped_sum(Arc::new(Int64Array::from(vec![2, 3])), &[0, 1], 2);
+        acc.add_input(
+            &[0],
+            &(Arc::new(arrow::array::Float64Array::from(vec![0.5])) as ArrayRef),
+        )
+        .unwrap();
+        assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Float64(2.5));
+        assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Float64(3.0));
+    }
+
+    #[test]
+    fn grouped_sum_and_avg_reject_decimal_mixed_with_other_types() {
+        let decimal: ArrayRef = Arc::new(
+            arrow::array::Decimal128Array::from(vec![1i128])
+                .with_precision_and_scale(10, 0)
+                .unwrap(),
+        );
+        let int: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        let mut acc = grouped_sum(decimal.clone(), &[0], 1);
+        assert!(acc.add_input(&[0], &int).is_err());
+        let mut acc = grouped_sum(int.clone(), &[0], 1);
+        assert!(acc.add_input(&[0], &decimal).is_err());
+
+        let mut acc = GroupedAvgAccumulator::new();
+        acc.ensure_capacity(1);
+        acc.add_input(&[0], &decimal).unwrap();
+        assert!(acc.add_input(&[0], &int).is_err());
+    }
+
+    #[test]
+    fn grouped_sum_unsupported_type_errors() {
+        let mut acc = GroupedSumAccumulator::new();
+        acc.ensure_capacity(1);
+        let values: ArrayRef = Arc::new(arrow::array::StringArray::from(vec!["x"]));
+        assert!(acc.add_input(&[0], &values).is_err());
+        assert!(acc.batch_heap_bytes(1, &[0], &values).is_err());
+    }
+
+    #[test]
+    fn grouped_sum_merge_into_unset_and_from_unset() {
+        let decimal: ArrayRef = Arc::new(
+            arrow::array::Decimal128Array::from(vec![150i128, 250])
+                .with_precision_and_scale(10, 1)
+                .unwrap(),
+        );
+        let partial = grouped_sum(decimal, &[0, 1], 2);
+        // An empty final accumulator adopts the partial's type and grows
+        // to the remapped ids.
+        let mut final_acc = GroupedSumAccumulator::new();
+        final_acc.merge_from(&partial, &[3, 1]).unwrap();
+        assert_eq!(final_acc.num_groups(), 4);
+        assert_eq!(
+            final_acc.evaluate(3).unwrap(),
+            ScalarValue::Decimal128 {
+                value: 150,
+                precision: 38,
+                scale: 1,
+            }
+        );
+        assert_eq!(final_acc.evaluate(0).unwrap(), ScalarValue::Null);
+        // Merging an accumulator that never saw input changes nothing.
+        let mut empty = GroupedSumAccumulator::new();
+        empty.ensure_capacity(2);
+        final_acc.merge_from(&empty, &[0, 2]).unwrap();
+        assert_eq!(final_acc.evaluate(0).unwrap(), ScalarValue::Null);
+        // Float partials merge into a float final.
+        let f = |v: Vec<f64>| -> ArrayRef { Arc::new(arrow::array::Float64Array::from(v)) };
+        let a = grouped_sum(f(vec![1.5]), &[0], 1);
+        let b = grouped_sum(f(vec![2.0]), &[0], 1);
+        let mut final_acc = GroupedSumAccumulator::new();
+        final_acc.merge_from(&a, &[0]).unwrap();
+        final_acc.merge_from(&b, &[0]).unwrap();
+        assert_eq!(final_acc.evaluate(0).unwrap(), ScalarValue::Float64(3.5));
+    }
+
+    #[test]
+    fn grouped_avg_types_and_nulls() {
+        let mut acc = GroupedAvgAccumulator::new();
+        acc.ensure_capacity(3);
+        acc.add_input(
+            &[0, 0, 1, 2],
+            &(Arc::new(arrow::array::Int16Array::from(vec![
+                Some(1),
+                Some(2),
+                None,
+                Some(4),
+            ])) as ArrayRef),
+        )
+        .unwrap();
+        assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Float64(1.5));
+        assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Null);
+        assert_eq!(acc.evaluate(2).unwrap(), ScalarValue::Float64(4.0));
+
+        let mut acc = GroupedAvgAccumulator::new();
+        acc.ensure_capacity(2);
+        acc.add_input(
+            &[0, 0, 1],
+            &(Arc::new(
+                arrow::array::Decimal128Array::from(vec![Some(100), Some(105), None])
+                    .with_precision_and_scale(5, 2)
+                    .unwrap(),
+            ) as ArrayRef),
+        )
+        .unwrap();
+        // (1.00 + 1.05) / 2 = 1.025, rounded half up to 1.03.
+        assert_eq!(
+            acc.evaluate(0).unwrap(),
+            ScalarValue::Decimal128 {
+                value: 103,
+                precision: 5,
+                scale: 2,
+            }
+        );
+        assert_eq!(acc.evaluate(1).unwrap(), ScalarValue::Null);
+        let mut final_acc = GroupedAvgAccumulator::new();
+        final_acc.merge_from(&acc, &[1, 0]).unwrap();
+        assert_eq!(final_acc.evaluate(1).unwrap(), acc.evaluate(0).unwrap());
+        assert_eq!(final_acc.evaluate(0).unwrap(), ScalarValue::Null);
+    }
+
+    /// SUM/AVG state is fixed-size, so a spilling aggregate keeps it in
+    /// memory rather than writing it as rows (#507).
+    #[test]
+    fn grouped_sum_and_avg_state_stays_resident() {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3, 4]));
+        let mut sum = grouped_sum(values.clone(), &[0, 1, 2, 3], 4);
+        assert!(sum
+            .state_as_input(1..3, values.data_type())
+            .unwrap()
+            .is_none());
+        sum.release_payloads(1..3);
+        assert_eq!(sum.evaluate(1).unwrap(), ScalarValue::Int64(2));
+        let mut avg = GroupedAvgAccumulator::new();
+        avg.ensure_capacity(4);
+        avg.add_input(&[0, 1, 2, 3], &values).unwrap();
+        assert!(avg
+            .state_as_input(1..3, values.data_type())
+            .unwrap()
+            .is_none());
+        avg.release_payloads(1..3);
+        assert_eq!(avg.evaluate(2).unwrap(), ScalarValue::Float64(3.0));
     }
 }

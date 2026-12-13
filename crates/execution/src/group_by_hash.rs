@@ -612,6 +612,18 @@ pub(crate) fn group_partition_assignments(
     group_cols: &[ArrayRef],
     n_partitions: usize,
 ) -> Result<Vec<u32>, ExecutionError> {
+    group_partition_assignments_at(group_cols, n_partitions, 0)
+}
+
+/// [`group_partition_assignments`] at repartitioning `level`: level 0 is
+/// the top-level grace split; each further level hashes with other seeds,
+/// so the rows of one partition (which share their level-0 partition)
+/// spread over all partitions again when it is split.
+pub(crate) fn group_partition_assignments_at(
+    group_cols: &[ArrayRef],
+    n_partitions: usize,
+    level: u32,
+) -> Result<Vec<u32>, ExecutionError> {
     if n_partitions == 0 {
         return Err(ExecutionError::InvalidOperation(
             "aggregate spill partition count must be greater than zero".to_string(),
@@ -628,7 +640,13 @@ pub(crate) fn group_partition_assignments(
         }
     }
 
-    let state = RandomState::with_seeds(STATE_SEEDS.0, STATE_SEEDS.1, STATE_SEEDS.2, STATE_SEEDS.3);
+    let salt = u64::from(level).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let state = RandomState::with_seeds(
+        STATE_SEEDS.0 ^ salt,
+        STATE_SEEDS.1 ^ salt.rotate_left(17),
+        STATE_SEEDS.2 ^ salt.rotate_left(31),
+        STATE_SEEDS.3 ^ salt.rotate_left(47),
+    );
     let typed: Vec<TypedGroupCol> = group_cols
         .iter()
         .map(TypedGroupCol::from_array)

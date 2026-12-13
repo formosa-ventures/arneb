@@ -220,6 +220,10 @@ crates/
 │                  # information_schema + system.jdbc, Trino JSON type encoding
 ├── scheduler/     # QueryTracker (state machine), NodeRegistry (worker heartbeat),
 │                  # ResourceGroupManager, NodeScheduler
+├── spool/         # Exchange spool for task-level retry (#248, not wired in yet):
+│                  # LZ4 Arrow IPC segments + `_manifest.json` commit per task
+│                  # attempt on an object store, manifest-driven reader with
+│                  # row/byte checks, cleanup by prefix
 ├── rpc/           # Arrow Flight RPC server/client for distributed task execution,
 │                  # heartbeat protocol, output buffer management
 └── server/        # Main binary (arneb), CLI (clap), config loading,

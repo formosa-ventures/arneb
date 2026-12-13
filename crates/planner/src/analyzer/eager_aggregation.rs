@@ -359,10 +359,20 @@ fn try_rewrite_aggregate(
 /// Fold a shared measure once per fact key. Keep the dimension join and the
 /// conditional sums above it so duplicate matches and all-NULL groups survive.
 ///
-/// The plan is kept when statistics show the fold would not reduce the fact:
-/// the known NDVs of the join key and the fact-side group keys multiply to at
-/// least [`DIMENSION_CASE_MAX_GROUP_RATIO`] of the fact's estimated rows. An
-/// unknown NDV or row count does not keep the plan.
+/// The plan is kept in three cases:
+/// - The measure's sum could overflow. The fold sums every fact key, also
+///   keys whose dimension row fails the CASE and keys with no dimension row,
+///   which the query's own sum never adds. Only measures whose per-key sum
+///   cannot realistically overflow are folded: integers narrower than BIGINT
+///   (summed as BIGINT) and DECIMALs of at most
+///   [`DIMENSION_CASE_MAX_DECIMAL_PRECISION`] digits (summed as DECIMAL(38)).
+///   Within one output group the fold also adds the rows in a different
+///   order, per key first.
+/// - The dimension side is anything but a plain scan. A filter there makes
+///   the join selective and lets its dynamic filter prune the fact scan;
+///   summing the whole fact first would lose both.
+/// - Statistics do not show that the fold reduces the fact; see
+///   [`fold_reduces_fact`].
 fn dimension_case_sum(
     input: &LogicalPlan,
     groups: &[PlanExpr],
@@ -418,21 +428,20 @@ fn dimension_case_sum(
             Some(column(keys.len() + 1 + j, dim.get(j)?))
         }
     };
-    if !fold_reduces_fact(left, &keys, &fact, stats) {
+    if !is_unfiltered_scan(right) || !fold_reduces_fact(left, &keys, &fact, stats) {
         return None;
     }
     let (_, _, measure) = dimension_case_args(sums.first()?)?;
     let measure_col = fact.get(measure)?;
-    // Regroup only exact numeric sums; floating-point addition depends on order.
+    // Regroup only exact numeric sums (floating-point addition depends on
+    // order) whose per-key sum cannot overflow.
     use arneb_common::types::DataType;
-    if !matches!(
-        measure_col.data_type,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Decimal128 { .. }
-    ) {
+    let foldable = match measure_col.data_type {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 => true,
+        DataType::Decimal128 { precision, .. } => precision <= DIMENSION_CASE_MAX_DECIMAL_PRECISION,
+        _ => false,
+    };
+    if !foldable {
         return None;
     }
     let partial_sum = sum_of(column(measure, measure_col));
@@ -482,8 +491,27 @@ fn dimension_case_sum(
 /// Groups per fact row at or above which folding the fact is not worth it.
 const DIMENSION_CASE_MAX_GROUP_RATIO: f64 = 0.8;
 
-/// Whether grouping `fact` by `keys` may leave fewer groups than rows. False
-/// only when the row count and NDVs that are known show it would not.
+/// Widest DECIMAL measure the fold sums per key: its sum is a DECIMAL(38),
+/// which leaves at least 20 digits of headroom.
+const DIMENSION_CASE_MAX_DECIMAL_PRECISION: u8 = 18;
+
+/// Whether `plan` is a table scan, possibly below projections.
+fn is_unfiltered_scan(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::TableScan { .. } => true,
+        LogicalPlan::Projection { input, .. } => is_unfiltered_scan(input),
+        _ => false,
+    }
+}
+
+/// Whether grouping `fact` by `keys` may leave fewer groups than rows.
+///
+/// With no row count, or with no NDV for any key (a catalog without column
+/// statistics), nothing is known and the fold goes ahead. With an NDV for
+/// every key, the fold goes ahead when their product is below
+/// [`DIMENSION_CASE_MAX_GROUP_RATIO`] of the fact's estimated rows. With an
+/// NDV for only some keys the number of groups is unknown (a key without
+/// one could be unique), and the plan is kept.
 fn fold_reduces_fact(
     fact: &LogicalPlan,
     keys: &[usize],
@@ -497,10 +525,19 @@ fn fold_reduces_fact(
     if !rows.is_finite() || rows <= 0.0 {
         return true;
     }
-    let groups = keys
+    let ndvs: Vec<u64> = keys
         .iter()
         .filter_map(|&k| lookup_column_ndv_strict(&fact_schema.get(k)?.name, fact, stats))
-        .fold(1.0_f64, |product, ndv| product * ndv as f64);
+        .collect();
+    if ndvs.is_empty() {
+        return true;
+    }
+    if ndvs.len() < keys.len() {
+        return false;
+    }
+    let groups = ndvs
+        .iter()
+        .fold(1.0_f64, |product, &ndv| product * ndv as f64);
     groups.min(rows) < rows * DIMENSION_CASE_MAX_GROUP_RATIO
 }
 
@@ -2787,11 +2824,36 @@ mod tests {
 
     /// `SELECT <group>, SUM(CASE WHEN d_name = 1 THEN f_x END)` over
     /// `f(f_k, f_s, f_x) JOIN d(d_k, d_name) ON f_k = d_k`, grouped by
-    /// `group` (a column of the joined row).
+    /// `group` (a column of the joined row). `f_x` is an INTEGER.
     fn dimension_case_shape(group: PlanExpr) -> LogicalPlan {
+        dimension_case_shape_with(group, DataType::Int32, scan("d", &["d_k", "d_name"]))
+    }
+
+    /// [`dimension_case_shape`] with `f_x` of type `measure` and with
+    /// `dimension` (same columns as `d`) as the join's right side.
+    fn dimension_case_shape_with(
+        group: PlanExpr,
+        measure: DataType,
+        dimension: LogicalPlan,
+    ) -> LogicalPlan {
+        let fact = LogicalPlan::TableScan {
+            table: TableReference::table("f"),
+            schema: vec![
+                ci("f_k"),
+                ci("f_s"),
+                ColumnInfo {
+                    name: "f_x".to_string(),
+                    data_type: measure,
+                    nullable: true,
+                },
+            ],
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
         let join = LogicalPlan::Join {
-            left: Box::new(scan("f", &["f_k", "f_s", "f_x"])),
-            right: Box::new(scan("d", &["d_k", "d_name"])),
+            left: Box::new(fact),
+            right: Box::new(dimension),
             join_type: ast::JoinType::Inner,
             condition: JoinCondition::On(eq_expr(col(0, "f_k"), col(3, "d_k"))),
             dynamic_filter_ids: vec![],
@@ -2883,10 +2945,140 @@ mod tests {
     }
 
     #[test]
-    fn dimension_case_sum_with_an_unknown_group_key_ndv_sums_the_fact_first() {
-        // Only the join key's NDV is known, and it alone reduces the fact.
-        let stats = fact_stats(1_000_000, &[("f_k", 1_000)]);
+    fn dimension_case_sum_with_row_counts_but_no_ndvs_sums_the_fact_first() {
+        // What a catalog without column statistics reports (Hive).
+        let stats = fact_stats(1_000_000, &[]);
         let after = dimension_case_after(dimension_case_shape(col(1, "f_s")), Some(stats));
+        assert!(fact_summed_before_join(&after), "{after}");
+    }
+
+    #[test]
+    fn dimension_case_sum_with_a_known_join_key_ndv_and_an_unknown_group_key_ndv_keeps_its_plan() {
+        // The join key alone would reduce the fact, but the group key next
+        // to it could be unique: with only part of the NDVs the number of
+        // groups is unknown.
+        let plan = dimension_case_shape(col(1, "f_s"));
+        let stats = fact_stats(1_000_000, &[("f_k", 1_000)]);
+        let after = dimension_case_after(plan.clone(), Some(stats));
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_with_an_unknown_join_key_ndv_and_a_known_group_key_ndv_keeps_its_plan() {
+        let plan = dimension_case_shape(col(1, "f_s"));
+        let stats = fact_stats(1_000_000, &[("f_s", 1_000)]);
+        let after = dimension_case_after(plan.clone(), Some(stats));
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    /// The fact is summed for every key, also for keys whose dimension row
+    /// fails the CASE and for keys with no dimension row. A BIGINT or wide
+    /// DECIMAL sum over those rows can overflow where the query's own sum
+    /// never adds them, so such measures keep their plan.
+    #[test]
+    fn dimension_case_sum_over_a_bigint_measure_keeps_its_plan() {
+        let plan = dimension_case_shape_with(
+            col(4, "d_name"),
+            DataType::Int64,
+            scan("d", &["d_k", "d_name"]),
+        );
+        let after = dimension_case_after(plan.clone(), None);
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_wide_decimal_measure_keeps_its_plan() {
+        let plan = dimension_case_shape_with(
+            col(4, "d_name"),
+            DataType::Decimal128 {
+                precision: 19,
+                scale: 2,
+            },
+            scan("d", &["d_k", "d_name"]),
+        );
+        let after = dimension_case_after(plan.clone(), None);
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_over_narrow_exact_measures_sums_the_fact_first() {
+        for measure in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Decimal128 {
+                precision: 7,
+                scale: 2,
+            },
+            DataType::Decimal128 {
+                precision: 18,
+                scale: 2,
+            },
+        ] {
+            let plan = dimension_case_shape_with(
+                col(4, "d_name"),
+                measure.clone(),
+                scan("d", &["d_k", "d_name"]),
+            );
+            let after = dimension_case_after(plan, None);
+            assert!(fact_summed_before_join(&after), "{measure}: {after}");
+        }
+    }
+
+    /// A filtered dimension makes the join selective, and its dynamic
+    /// filter prunes the fact scan. Summing the whole fact first would lose
+    /// both, so the plan is kept.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_keeps_its_plan() {
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(scan("d", &["d_k", "d_name"])),
+            predicate: gt_expr(
+                col(0, "d_k"),
+                PlanExpr::Literal {
+                    value: ScalarValue::Int64(90),
+                    span: None,
+                },
+            ),
+        };
+        let plan = dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered);
+        let after = dimension_case_after(plan.clone(), None);
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_dimension_filtered_below_a_projection_keeps_its_plan() {
+        let dimension = scan("d", &["d_k", "d_name"]);
+        let schema = dimension.schema();
+        let projected = LogicalPlan::Projection {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(dimension),
+                predicate: gt_expr(
+                    col(0, "d_k"),
+                    PlanExpr::Literal {
+                        value: ScalarValue::Int64(90),
+                        span: None,
+                    },
+                ),
+            }),
+            exprs: vec![col(0, "d_k"), col(1, "d_name")],
+            schema,
+        };
+        let plan = dimension_case_shape_with(col(4, "d_name"), DataType::Int32, projected);
+        let after = dimension_case_after(plan.clone(), None);
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    #[test]
+    fn dimension_case_sum_over_a_projected_unfiltered_dimension_sums_the_fact_first() {
+        let dimension = scan("d", &["d_k", "d_name"]);
+        let schema = dimension.schema();
+        let projected = LogicalPlan::Projection {
+            input: Box::new(dimension),
+            exprs: vec![col(0, "d_k"), col(1, "d_name")],
+            schema,
+        };
+        let plan = dimension_case_shape_with(col(4, "d_name"), DataType::Int32, projected);
+        let after = dimension_case_after(plan, None);
         assert!(fact_summed_before_join(&after), "{after}");
     }
 

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, Int32Array, StringArray};
+use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
@@ -30,6 +30,7 @@ use arneb_protocol::DistributedExecutor;
 
 enum Col {
     Int(Vec<Option<i32>>),
+    Big(Vec<Option<i64>>),
     Text(Vec<Option<&'static str>>),
 }
 
@@ -43,6 +44,11 @@ fn table(columns: Vec<(&str, Col)>) -> MemoryTable {
                 ArrowDataType::Int32,
                 DataType::Int32,
                 Arc::new(Int32Array::from(v)),
+            ),
+            Col::Big(v) => (
+                ArrowDataType::Int64,
+                DataType::Int64,
+                Arc::new(Int64Array::from(v)),
             ),
             Col::Text(v) => (
                 ArrowDataType::Utf8,
@@ -68,6 +74,9 @@ fn table(columns: Vec<(&str, Col)>) -> MemoryTable {
 ///   (2, 100, NULL) (3, 100, 4) (3, 200, 6) (4, 100, 9) (4, 300, 9)
 ///   (NULL, 100, 50) (5, 100, 70). Key NULL and key 5 match no dimension row.
 /// - `g(k, x)`: (1, 100) (3, NULL) (2, 20)
+/// - `bf(k, x)`, `x` a BIGINT: (1, i64::MAX) (1, 1) (2, 5) (9, i64::MAX)
+///   (9, 1). Summing `x` over key 1 or over key 9 overflows; key 9 matches
+///   no dimension row.
 fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     let schema = Arc::new(MemorySchema::new());
     schema.register_table(
@@ -145,6 +154,25 @@ fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
         Arc::new(table(vec![
             ("k", Col::Int(vec![Some(1), Some(3), Some(2)])),
             ("x", Col::Int(vec![Some(100), None, Some(20)])),
+        ])),
+    );
+    schema.register_table(
+        "bf",
+        Arc::new(table(vec![
+            (
+                "k",
+                Col::Int(vec![Some(1), Some(1), Some(2), Some(9), Some(9)]),
+            ),
+            (
+                "x",
+                Col::Big(vec![
+                    Some(i64::MAX),
+                    Some(1),
+                    Some(5),
+                    Some(i64::MAX),
+                    Some(1),
+                ]),
+            ),
         ])),
     );
     let catalog = Arc::new(MemoryCatalog::new());
@@ -368,4 +396,38 @@ async fn aggregates_that_cannot_be_summed_early_keep_their_values() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_bigint_sum_does_not_overflow_on_rows_the_case_discards() {
+    // Key 1's name is 'a' and key 9 has no dimension row, so the query
+    // never adds their values. Summing them per key first would fail with
+    // a BIGINT overflow.
+    check_rows(
+        "SELECT sum(CASE WHEN name = 'b' THEN x END) FROM bf JOIN d ON dk = k",
+        &[&["5"]],
+    )
+    .await;
+    check_rows(
+        "SELECT wk, sum(CASE WHEN name = 'b' THEN x END) FROM bf JOIN d ON dk = k \
+         GROUP BY wk ORDER BY wk",
+        &[&["10", "5"]],
+    )
+    .await;
+}
+
+const FILTERED_DIMENSION: &str = "SELECT wk, sum(CASE WHEN name = 'a' THEN x END) \
+     FROM f JOIN d ON dk = k WHERE wk = 10 GROUP BY wk ORDER BY wk";
+
+#[tokio::test]
+async fn a_filtered_dimension_keeps_its_values() {
+    check_rows(FILTERED_DIMENSION, &[&["10", "13"]]).await;
+}
+
+#[tokio::test]
+async fn the_fact_is_not_summed_before_a_filtered_dimension() {
+    // The filter makes the join selective and lets its dynamic filter
+    // prune the fact scan; summing all of the fact first would lose both.
+    let plan = explain(FILTERED_DIMENSION).await;
+    assert!(!aggregated_before_join(&plan, "f"), "{}", plan.join("\n"));
 }

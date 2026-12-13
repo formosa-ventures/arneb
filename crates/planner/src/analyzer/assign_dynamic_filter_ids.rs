@@ -19,6 +19,12 @@
 //!   pass-through operators (Filter / Sort / Limit / no-op Projection)
 //!   to a `TableScan` — required because the consumer annotation lives
 //!   on the scan node itself
+//! - a `PartialAggregate` passes the trace on when the column is one of its
+//!   plain-column group keys: a filter on a group key keeps or drops whole
+//!   groups, so it may run on the aggregate's input. Aggregate output
+//!   columns, computed keys and `RollupAggregate` (whose keys are NULLed
+//!   per grouping set) stop it. This is the pre-join per-key sum
+//!   `EagerAggregation` builds for a dimension CASE (TPC-DS q59)
 //!
 //! SemiJoins follow the same rules using `left_key` / `right_key`.
 //!
@@ -574,6 +580,42 @@ pub(crate) fn tag_consumer(
                 }
             }
         }
+        // A filter on a group key keeps or drops whole groups, so it can run
+        // on the aggregate's input instead. Only plain-column group keys are
+        // traced; an aggregate output column never is. ROLLUP, whose keys
+        // are NULLed per grouping set, is a separate node and stops here.
+        L::PartialAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        } => match group_by.get(idx) {
+            Some(PlanExpr::Column {
+                index: child_idx, ..
+            }) => {
+                let ci = *child_idx;
+                match tag_consumer(*input, ci, id, column_name) {
+                    Ok(tagged) => Ok(L::PartialAggregate {
+                        input: Box::new(tagged),
+                        group_by,
+                        aggr_exprs,
+                        schema,
+                    }),
+                    Err(untagged) => Err(L::PartialAggregate {
+                        input: Box::new(untagged),
+                        group_by,
+                        aggr_exprs,
+                        schema,
+                    }),
+                }
+            }
+            _ => Err(L::PartialAggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                schema,
+            }),
+        },
         // Operators we can't trace through cleanly — give up and
         // return the unmodified plan.
         other => Err(other),
@@ -608,9 +650,10 @@ fn mark_probe_side(plan: &mut LogicalPlan, id: arneb_common::DynamicFilterId) {
                 consumer.probe_side = true;
             }
         }
-        L::Filter { input, .. } | L::Sort { input, .. } | L::Projection { input, .. } => {
-            mark_probe_side(input, id)
-        }
+        L::Filter { input, .. }
+        | L::Sort { input, .. }
+        | L::Projection { input, .. }
+        | L::PartialAggregate { input, .. } => mark_probe_side(input, id),
         L::Join { left, right, .. } => {
             mark_probe_side(left, id);
             mark_probe_side(right, id);
@@ -738,7 +781,10 @@ mod tests {
             LogicalPlan::TableScan { .. } => Vec::new(),
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Projection { input, .. } => scan_consumers(input, table_name),
+            | LogicalPlan::Projection { input, .. }
+            | LogicalPlan::PartialAggregate { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::RollupAggregate { input, .. } => scan_consumers(input, table_name),
             LogicalPlan::Join { left, right, .. } => {
                 let mut consumers = scan_consumers(left, table_name);
                 consumers.extend(scan_consumers(right, table_name));
@@ -746,6 +792,183 @@ mod tests {
             }
             other => panic!("unexpected plan in scan_consumers: {other:?}"),
         }
+    }
+
+    /// Builds an aggregate node from its input, keys, aggregates and schema.
+    type MakeAggregate =
+        fn(Box<LogicalPlan>, Vec<PlanExpr>, Vec<PlanExpr>, Vec<ColumnInfo>) -> LogicalPlan;
+
+    /// `fact(fk, payload, amount)` summed per `(fk, payload)`: output
+    /// `[fk, payload, sum(amount)]`.
+    fn fact_by_keys(aggregate: MakeAggregate) -> LogicalPlan {
+        let sum = PlanExpr::Function {
+            name: "SUM".into(),
+            args: vec![col_expr(2, "amount")],
+            distinct: false,
+            order_by: None,
+            span: None,
+        };
+        aggregate(
+            Box::new(scan("fact", vec!["fk", "payload", "amount"])),
+            vec![col_expr(0, "fk"), col_expr(1, "payload")],
+            vec![sum],
+            vec![col("fk"), col("payload"), col("total")],
+        )
+    }
+
+    fn partial(
+        input: Box<LogicalPlan>,
+        group_by: Vec<PlanExpr>,
+        aggr_exprs: Vec<PlanExpr>,
+        schema: Vec<ColumnInfo>,
+    ) -> LogicalPlan {
+        LogicalPlan::PartialAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        }
+    }
+
+    fn rollup(
+        input: Box<LogicalPlan>,
+        group_by: Vec<PlanExpr>,
+        aggr_exprs: Vec<PlanExpr>,
+        schema: Vec<ColumnInfo>,
+    ) -> LogicalPlan {
+        LogicalPlan::RollupAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            schema,
+        }
+    }
+
+    fn analyze_join_on(
+        left: LogicalPlan,
+        left_idx: usize,
+        join_type: ast::JoinType,
+    ) -> LogicalPlan {
+        let width = left.schema().len();
+        let plan = join(
+            left,
+            scan("dim", vec!["dk"]),
+            join_type,
+            JoinCondition::On(eq_expr(left_idx, "k", width, "dk")),
+        );
+        AssignDynamicFilterIds::new()
+            .analyze(plan, &mut AnalyzerContext::default())
+            .unwrap()
+    }
+
+    fn producers(plan: &LogicalPlan) -> &[DynamicFilterProducer] {
+        let LogicalPlan::Join {
+            dynamic_filter_ids, ..
+        } = plan
+        else {
+            panic!("expected Join at root");
+        };
+        dynamic_filter_ids
+    }
+
+    #[test]
+    fn df_reaches_scan_below_partial_aggregate_on_a_group_key() {
+        for (key, scan_index) in [(0, 0), (1, 1)] {
+            let plan = analyze_join_on(fact_by_keys(partial), key, ast::JoinType::Inner);
+            assert_eq!(producers(&plan).len(), 1);
+            assert_eq!(producers(&plan)[0].probe_index, key);
+            let consumers = scan_consumers(&plan, "fact");
+            assert_eq!(consumers.len(), 1);
+            assert_eq!(consumers[0].id, producers(&plan)[0].id);
+            assert_eq!(consumers[0].column_index, scan_index);
+        }
+    }
+
+    #[test]
+    fn df_reaches_scan_below_partial_aggregate_through_a_reordered_key() {
+        // Group keys listed out of input order: output 0 reads input 1.
+        let plan = partial(
+            Box::new(scan("fact", vec!["fk", "payload", "amount"])),
+            vec![col_expr(1, "payload"), col_expr(0, "fk")],
+            vec![],
+            vec![col("payload"), col("fk")],
+        );
+        let plan = analyze_join_on(plan, 1, ast::JoinType::Inner);
+        let consumers = scan_consumers(&plan, "fact");
+        assert_eq!(consumers.len(), 1);
+        assert_eq!(consumers[0].column_index, 0);
+    }
+
+    #[test]
+    fn df_does_not_pass_partial_aggregate_on_an_aggregate_column() {
+        let plan = analyze_join_on(fact_by_keys(partial), 2, ast::JoinType::Inner);
+        assert!(producers(&plan).is_empty());
+        assert!(scan_consumers(&plan, "fact").is_empty());
+    }
+
+    #[test]
+    fn df_does_not_pass_partial_aggregate_on_a_computed_group_key() {
+        let plan = partial(
+            Box::new(scan("fact", vec!["fk", "payload", "amount"])),
+            vec![PlanExpr::BinaryOp {
+                left: Box::new(col_expr(0, "fk")),
+                op: BinaryOp::Plus,
+                right: Box::new(PlanExpr::Literal {
+                    value: arneb_common::types::ScalarValue::Int64(1),
+                    span: None,
+                }),
+                span: None,
+            }],
+            vec![],
+            vec![col("fk_plus_one")],
+        );
+        let plan = analyze_join_on(plan, 0, ast::JoinType::Inner);
+        assert!(producers(&plan).is_empty());
+        assert!(scan_consumers(&plan, "fact").is_empty());
+    }
+
+    #[test]
+    fn df_does_not_pass_rollup_or_single_step_aggregate() {
+        // ROLLUP NULLs keys per grouping set. A single-step Aggregate is
+        // out of scope here (its scan may sit in another fragment whose
+        // wait could stall on the join's own build).
+        for aggregate in [
+            rollup as MakeAggregate,
+            |input, group_by, aggr_exprs, schema| LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                schema,
+            },
+        ] {
+            let plan = analyze_join_on(fact_by_keys(aggregate), 0, ast::JoinType::Inner);
+            assert!(producers(&plan).is_empty());
+            assert!(scan_consumers(&plan, "fact").is_empty());
+        }
+    }
+
+    #[test]
+    fn df_does_not_pass_partial_aggregate_under_an_outer_join() {
+        for join_type in [
+            ast::JoinType::Left,
+            ast::JoinType::Right,
+            ast::JoinType::Full,
+        ] {
+            let plan = analyze_join_on(fact_by_keys(partial), 0, join_type);
+            assert!(producers(&plan).is_empty());
+            assert!(scan_consumers(&plan, "fact").is_empty());
+        }
+    }
+
+    #[test]
+    fn probe_side_consumer_below_partial_aggregate_is_marked() {
+        let id = DynamicFilterIdAllocator::new().allocate();
+        let tagged = tag_probe_side_consumer(fact_by_keys(partial), 0, id, "fk".into())
+            .unwrap_or_else(|p| panic!("not tagged: {p:?}"));
+        let consumers = scan_consumers(&tagged, "fact");
+        assert_eq!(consumers.len(), 1);
+        assert!(consumers[0].probe_side);
+        assert!(tag_probe_side_consumer(fact_by_keys(partial), 2, id, "total".into()).is_err());
     }
 
     #[test]

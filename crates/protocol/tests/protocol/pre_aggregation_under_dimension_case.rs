@@ -73,6 +73,7 @@ fn table(columns: Vec<(&str, Col)>) -> MemoryTable {
 /// - `f(k, s, x)`: (1, 100, 5) (1, 100, 7) (1, 200, 1) (2, 100, 3)
 ///   (2, 100, NULL) (3, 100, 4) (3, 200, 6) (4, 100, 9) (4, 300, 9)
 ///   (NULL, 100, 50) (5, 100, 70). Key NULL and key 5 match no dimension row.
+/// - `d1(dk, wk, name)`: (1, 10, 'a'). A dimension that holds one key.
 /// - `g(k, x)`: (1, 100) (3, NULL) (2, 20)
 /// - `bf(k, x)`, `x` a BIGINT: (1, i64::MAX) (1, 1) (2, 5) (9, i64::MAX)
 ///   (9, 1). Summing `x` over key 1 or over key 9 overflows; key 9 matches
@@ -147,6 +148,14 @@ fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
                     Some(70),
                 ]),
             ),
+        ])),
+    );
+    schema.register_table(
+        "d1",
+        Arc::new(table(vec![
+            ("dk", Col::Int(vec![Some(1)])),
+            ("wk", Col::Int(vec![Some(10)])),
+            ("name", Col::Text(vec![Some("a")])),
         ])),
     );
     schema.register_table(
@@ -430,4 +439,22 @@ async fn the_fact_is_not_summed_before_a_filtered_dimension() {
     // prune the fact scan; summing all of the fact first would lose both.
     let plan = explain(FILTERED_DIMENSION).await;
     assert!(!aggregated_before_join(&plan, "f"), "{}", plan.join("\n"));
+}
+
+const ONE_KEY_DIMENSION: &str = "SELECT wk, s, sum(CASE WHEN name = 'a' THEN x END) \
+     FROM f JOIN d1 ON dk = k GROUP BY wk, s ORDER BY wk, s";
+
+#[tokio::test]
+async fn a_dimension_holding_few_keys_keeps_its_values() {
+    // The fact is summed per key before the join, and the join's dynamic
+    // filter on `k`, a key of that sum, is tagged on the scan of `f` below
+    // it. Dropping whole keys there must leave the same rows: only key 1
+    // matches the dimension.
+    check_rows(
+        ONE_KEY_DIMENSION,
+        &[&["10", "100", "12"], &["10", "200", "1"]],
+    )
+    .await;
+    let plan = explain(ONE_KEY_DIMENSION).await;
+    assert!(aggregated_before_join(&plan, "f"), "{}", plan.join("\n"));
 }

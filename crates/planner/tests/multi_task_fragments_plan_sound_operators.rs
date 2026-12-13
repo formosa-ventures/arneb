@@ -348,6 +348,66 @@ fn tpcds_q02_and_q59_sum_their_facts_before_the_date_join() {
     }
 }
 
+/// In q59 the date join reads store_sales through the per-key sum: its
+/// dynamic filter on `ss_sold_date_sk`, a key of that sum, still reaches the
+/// store_sales scan. The sum's other columns never carry it.
+#[test]
+fn tpcds_q59_date_join_filters_the_fact_scan_below_its_per_key_sum() {
+    fn walk<'a>(
+        plan: &'a LogicalPlan,
+        under_partial: bool,
+        scans: &mut Vec<(bool, &'a LogicalPlan)>,
+        produced: &mut Vec<arneb_planner::DynamicFilterProducer>,
+    ) {
+        if let LogicalPlan::Join {
+            dynamic_filter_ids, ..
+        } = plan
+        {
+            produced.extend(dynamic_filter_ids.iter().cloned());
+        }
+        if let LogicalPlan::TableScan { table, .. } = plan {
+            if table.table == "store_sales" {
+                scans.push((under_partial, plan));
+            }
+        }
+        let under = under_partial || matches!(plan, LogicalPlan::PartialAggregate { .. });
+        for child in arneb_planner::plan_children(plan) {
+            walk(child, under, scans, produced);
+        }
+    }
+    let (_, q59) = benchmark_plans()
+        .into_iter()
+        .find(|(key, _)| key == "tpcds q59")
+        .expect("tpcds q59 is a benchmark query");
+    let mut scans = Vec::new();
+    let mut produced = Vec::new();
+    for_each_fragment(&q59, &mut |fragment| {
+        walk(&fragment.root, false, &mut scans, &mut produced)
+    });
+    assert_eq!(scans.len(), 2, "{}", describe(&q59, 0));
+    for (under_partial, scan) in scans {
+        let LogicalPlan::TableScan {
+            schema,
+            dynamic_filters_consumed,
+            ..
+        } = scan
+        else {
+            unreachable!()
+        };
+        assert!(under_partial, "{}", describe(&q59, 0));
+        assert_eq!(dynamic_filters_consumed.len(), 1, "{}", describe(&q59, 0));
+        let consumer = &dynamic_filters_consumed[0];
+        assert_eq!(schema[consumer.column_index].name, "ss_sold_date_sk");
+        assert!(
+            produced
+                .iter()
+                .any(|p| p.id == consumer.id && p.column_name == "d_date_sk"),
+            "no date join produces {:?}: {produced:?}",
+            consumer.id
+        );
+    }
+}
+
 /// The join and both de-duplications run hash-partitioned on the keys, in
 /// several tasks, not in one task over every row.
 #[test]

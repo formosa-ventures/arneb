@@ -661,9 +661,10 @@ fn unify_binary_operands(
         return Ok((left, right));
     }
 
-    // An untyped string literal against a numeric operand takes that
-    // operand's type (`bigint_col = '0'`), as in PostgreSQL. Literals
-    // only: a string column against a numeric one still mismatches.
+    // An untyped string literal against a numeric or boolean operand
+    // takes that operand's type (`bigint_col = '0'`, `bool_col = 'f'`), as
+    // in PostgreSQL. Literals only: a string column against a numeric one
+    // still mismatches.
     if let Some(left) = resolve_string_literal(&left, &rt, location)? {
         return unify_binary_operands(left, right, op, schema, location, ctx);
     }
@@ -776,8 +777,9 @@ fn unify_binary_operands(
     ))
 }
 
-/// `expr` as a numeric literal when it is a string literal and `other`
-/// is a numeric type; `None` when the rule does not apply.
+/// `expr` as a numeric or boolean literal when it is a string literal and
+/// `other` is a numeric type or `BOOLEAN`; `None` when the rule does not
+/// apply.
 fn resolve_string_literal(
     expr: &PlanExpr,
     other: &DataType,
@@ -790,6 +792,16 @@ fn resolve_string_literal(
     else {
         return Ok(None);
     };
+    if *other == DataType::Boolean {
+        let value = parse_pg_bool(text).ok_or_else(|| PlanError::InvalidLiteral {
+            message: format!("invalid input syntax for type boolean: \"{text}\""),
+            location,
+        })?;
+        return Ok(Some(PlanExpr::Literal {
+            value: ScalarValue::Boolean(value),
+            span: *span,
+        }));
+    }
     if !matches!(
         other,
         DataType::Int8
@@ -809,6 +821,22 @@ fn resolve_string_literal(
         e => e,
     })?;
     Ok(Some(PlanExpr::Literal { value, span: *span }))
+}
+
+/// PostgreSQL's boolean input: `t`/`true`, `y`/`yes`, `on`, `1` and
+/// `f`/`false`, `n`/`no`, `off`, `0`, case-insensitive, with surrounding
+/// blanks, and any unique prefix of the words (`tr`, `of`).
+fn parse_pg_bool(lit: &str) -> Option<bool> {
+    let v = lit.trim().to_ascii_lowercase();
+    let prefix_of = |word: &str| !v.is_empty() && word.starts_with(v.as_str());
+    match v.as_str() {
+        "1" | "on" => Some(true),
+        "0" => Some(false),
+        _ if v.len() >= 2 && prefix_of("off") => Some(false),
+        _ if prefix_of("true") || prefix_of("yes") => Some(true),
+        _ if prefix_of("false") || prefix_of("no") => Some(false),
+        _ => None,
+    }
 }
 
 /// Parses the string literal `lit` as a value of the numeric type
@@ -2026,6 +2054,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn string_literal_coerces_to_boolean_operand() {
+        let schema = vec![ColumnInfo {
+            name: "b".into(),
+            data_type: DataType::Boolean,
+            nullable: true,
+        }];
+        for (text, expected) in [("f", false), ("TRUE", true), (" no ", false), ("1", true)] {
+            let pred = PlanExpr::BinaryOp {
+                left: Box::new(lit(ScalarValue::Utf8(text.into()))),
+                op: ast::BinaryOp::Eq,
+                right: Box::new(col(0, "b")),
+                span: None,
+            };
+            let out = run(filter(scan(schema.clone()), pred)).unwrap();
+            let LogicalPlan::Filter { predicate, .. } = out else {
+                panic!("expected Filter");
+            };
+            let PlanExpr::BinaryOp { left, .. } = predicate else {
+                panic!("expected BinaryOp");
+            };
+            assert!(
+                matches!(*left, PlanExpr::Literal { value: ScalarValue::Boolean(v), .. } if v == expected),
+                "{text}: {left:?}"
+            );
+        }
+        let bad = PlanExpr::BinaryOp {
+            left: Box::new(col(0, "b")),
+            op: ast::BinaryOp::Eq,
+            right: Box::new(lit(ScalarValue::Utf8("o".into()))),
+            span: None,
+        };
+        let err = run(filter(scan(schema), bad)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid input syntax for type boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_pg_bool_matches_postgresql() {
+        for t in ["t", "tr", "true", "y", "yes", "on", "1", " On "] {
+            assert_eq!(parse_pg_bool(t), Some(true), "{t}");
+        }
+        for f in ["f", "false", "n", "no", "of", "off", "0", "FALSE"] {
+            assert_eq!(parse_pg_bool(f), Some(false), "{f}");
+        }
+        for bad in ["", "o", "truex", "2", "yess", "onn"] {
+            assert_eq!(parse_pg_bool(bad), None, "{bad}");
+        }
     }
 
     #[test]

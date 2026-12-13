@@ -13,7 +13,7 @@ each one is the foundation of the next.
 |---|---|---|---|
 | [**Phase 1**](/story/phase-1) — one node | A correct SQL engine in one process | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | `psql` queries Parquet and CSV files |
 | [**Phase 2**](/story/phase-2) — many nodes | Distribute it, finish the SQL, beat Trino | Streaming execution, Flight RPC, coordinator and workers, a full SQL surface | TPC-H 22/22 cell-identical to Trino; 2.3× faster at a seventh of the memory |
-| [**Phase 3**](/story/phase-3) — a team, and beyond | Make it safe to share, federate it, put it everywhere | Limits, security, PostgreSQL federation, failure handling, Kubernetes, an agent API, the embedded engine, `arneb sql`, `arneb mcp` | TPC-H 22/22 across PostgreSQL + Hive; TPC-DS 103/103; agents query files with no server |
+| [**Phase 3**](/story/phase-3) — a team, and beyond | Make it safe to share, federate it, put it everywhere | Limits, security, PostgreSQL and MySQL federation, failure handling, Kubernetes, an agent API, the embedded engine, `arneb sql`, `arneb mcp` | TPC-H 22/22 across PostgreSQL or MySQL + Hive; TPC-DS 103/103; agents query files with no server |
 
 ## Timeline
 
@@ -29,6 +29,8 @@ each one is the foundation of the next.
 | November 2026 | **v0.2.1 – v0.2.4.** TPC-DS 103/103, arrays, BI clients, PostgreSQL aggregate and TopN pushdown, planner and spill performance. |
 | 2026-12-04 | **v0.3.0 — the engine everywhere.** `arneb-engine`, the embeddable `arneb` crate, `read_parquet` / `read_csv` / `FROM 'path'`. |
 | December 2026 | **v0.3.1.** `read_json`, `union_by_name`, `COPY ... TO`, `arneb sql`, `arneb mcp` over stdio, the Claude Code plugin. |
+| 2026-12-07 | **v0.3.2.** The Python package, the MySQL connector, PostgreSQL join pushdown. |
+| December 2026 | **v0.3.3.** Aggregate spill on several partitions, more memory counted against the pool, a loser-tree merge, PostgreSQL TopN on expressions, SQLAlchemy 2.0 reflection. |
 
 ## Three principles that never changed
 

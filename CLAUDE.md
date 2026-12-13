@@ -304,17 +304,19 @@ Adding a function: implement `ScalarFunction` in `crates/execution/src/functions
 
 ### Phase 3 (production readiness + federation) — in progress
 4 milestones, each work item its own OpenSpec change — full design in `docs/superpowers/specs/2026-10-16-phase3-roadmap-design.md`:
-- M1 safe to share: memory accounting + spill (validation left), admission control (done, #138), TLS/auth (done, #136)
+- M1 safe to share: memory accounting + spill (multi-partition aggregates spill under a per-query cap #519; untracked sites reserved: shared join build #511, exchange receive #515, aggregate output #516; left: joins/sorts under a cap #513, the rest of #247, SF30 validation), admission control (done, #138), TLS/auth (done, #136)
 - M2 federation MVP: RDBMS connector framework + PostgreSQL connector (done, #158), cross-source join (done, #167)
 - M3 survives failure: fault tolerance stage 1 fail-clean (done, #171) + stage 2 query retry (done, #184; off by default), Prometheus metrics + slow-query log (done, #172), query history + `system.runtime.queries` (done, #173), worker drain + version handshake (done, #178/#179), GHCR images + Helm (done, #182)
-- M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319; per-catalog switch #344, `BOOL_AND`/`BOOL_OR` #350, keys-only `GROUP BY` #352), TopN pushdown (done, #355) and same-catalog join pushdown (`join_pushdown_enabled`, `openspec/changes/pg-join-pushdown/`); MySQL connector (done; `openspec/changes/mysql-connector`) with aggregate + TopN pushdown (`mysql-agg-topn-pushdown`); left: MySQL join pushdown
+- M4 wider federation: PostgreSQL single-table aggregate pushdown (done, #319; per-catalog switch #344, `BOOL_AND`/`BOOL_OR` #350, keys-only `GROUP BY` #352), TopN pushdown (done, #355; sort expressions #483) and same-catalog join pushdown (`join_pushdown_enabled`, `openspec/changes/pg-join-pushdown/`); MySQL connector (done; `openspec/changes/mysql-connector`) with aggregate + TopN pushdown (`mysql-agg-topn-pushdown`); left: MySQL join pushdown
 - Path to production (v0.1.6 → v0.2.0): concurrency fix + soak test, worker drain + version handshake, Helm, authorization, query retry, client smoke + queryable pg_catalog (all done by v0.1.7); the headless agent interface (H1–H6, `docs/superpowers/specs/2026-10-30-headless-agent-interface-design.md`) shipped in v0.2.0 and its acceptance scenario runs on kind in CI (#255); G6 stage 2b is done (arrays in v0.2.2, SQLAlchemy reflection over pgwire in #276, Metabase over pgwire in #277); the production checklist is `docs/guide/production-checklist.md` (#315); left: P1 SF30 validation and walking the checklist on a real deployment — see "Path to production" in the roadmap doc
 
 ### v0.3.x (CLI, agent layer, embedded engine) — in progress
 Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking issue #365:
 - v0.3.0: E1 `arneb-engine` extracted (#397–#401), E2 the `arneb` embedding crate (#411), E3 `read_parquet` / `read_csv` / `FROM 'path'` (#402, #403), C1 subcommand layout (#409), DDL/DML executed in the engine (#415), aggregates spill by default (#407)
-- v0.3.1: the rest of E3 (`read_json` #410, `union_by_name` #412), C2 `arneb sql` local REPL (#417), then E4 `COPY ... TO`, A1/A2/A7 (MCP over stdio)
-- later: E5 Python, C3 remote REPL, C4/C5, A3–A6, E6
+- v0.3.1: the rest of E3 (`read_json` #410, `union_by_name` #412), C2 `arneb sql` local REPL (#417), E4 `COPY ... TO` (#427, #438), A1/A2/A7 (MCP over stdio #431, #429/#432, plugin #433)
+- v0.3.2: E5 the `arneb` Python package, embedded and remote (#468; not on PyPI yet), MySQL connector (#460) with aggregate + TopN pushdown (#462), PostgreSQL join pushdown (#461)
+- v0.3.3 (no v0.3 track items): PostgreSQL TopN on expressions (#483); aggregate spill under a per-query cap (#507, #519) and more memory reserved on the pool (#511, #514, #515, #516); loser-tree merge (#486, #494); planner (#475, #484, #520); SQLAlchemy 2.0 reflection (#508) and per-connection pg_catalog reuse (#506); Trino result types for ABS/CEIL/FLOOR/ROUND and SUBSTRING positions (#487, #505, #504, #517, #518); Flight ENOBUFS retry (#493), broadcast buffers freed when read (#498), reused cancel/release channels (#491), drain after a coordinator restart (#502)
+- later: C3 remote REPL, C4/C5, A3–A6, E6, publishing the Python package
 
 ### OpenSpec Structure
 

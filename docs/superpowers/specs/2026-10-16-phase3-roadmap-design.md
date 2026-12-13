@@ -414,3 +414,21 @@ crate embeds it in a Rust program; `read_parquet`, `read_csv` and
 `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` run on in-memory
 tables. Aggregates spill by default (#407). The Phase 3 items left above
 are unchanged.
+
+**Status (2026-12-14, v0.3.3):** v0.3.1 and v0.3.2 had no status
+paragraph here. v0.3.1 finished the v0.3 files and CLI items (`read_json`,
+`union_by_name`, `COPY ... TO`, `arneb sql`, `arneb mcp`). v0.3.2 finished
+M4's MySQL connector (#460) with aggregate and TopN pushdown (#462), added
+PostgreSQL join pushdown within one catalog (#461) and the Python package
+(#468). v0.3.3 is mostly M1 work. A hash aggregate over several input
+partitions now spills under a per-query memory cap instead of failing with
+`53200` (#519), and resident groups fold in memory and spill their state only
+when it can't grow (#507, closing #316 and #384). Three sites that held memory
+outside the pool are now reserved: a shared hash-join build through its probe
+(#511), an exchange's received batches (#515) and a hash aggregate's output
+(#516); grouped `SUM`/`AVG` state is smaller (#514). M4 gains PostgreSQL TopN
+on sort expressions (#483). M3 gains a Flight write retry on `ENOBUFS` (#493),
+which turned out to be the cause of #139, now closed. Left for M1: joins and
+sorts still fail under a per-query cap in some queries (#513), the rest of
+#247, and the SF30 memory validation (Tier 3). The other Phase 3 items left
+above are unchanged.

@@ -66,8 +66,8 @@ pub fn scan_backpressure_enabled() -> bool {
 #[derive(Debug, Default)]
 pub struct ScanAdmission {
     state: Mutex<AdmissionState>,
-    /// Batches yielded by admitted streams; a waiter that sees it move knows
-    /// the scan is not stuck.
+    /// Batches yielded by admitted streams while a stream waits; a waiter
+    /// that sees it move knows the scan is not stuck.
     progress: AtomicU64,
     /// Streams currently waiting (read without the lock on every batch).
     waiting: AtomicUsize,
@@ -222,8 +222,9 @@ impl ScanReservation {
     /// Record that the stream yielded a batch: waiting siblings re-check
     /// whether the pool has room.
     pub fn on_batch(&self) {
-        self.gate.progress.fetch_add(1, Ordering::Release);
+        // Only waiters read `progress`: without them this is one load.
         if self.gate.waiting.load(Ordering::Acquire) > 0 {
+            self.gate.progress.fetch_add(1, Ordering::Release);
             self.gate.wake_waiters();
         }
     }

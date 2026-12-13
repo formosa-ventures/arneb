@@ -187,7 +187,7 @@ async fn new_catalog_tables_are_empty_and_typed() {
     assert!(rows(
         &client,
         "SELECT indexrelid, indrelid, indisprimary, indisunique, indisvalid, indnkeyatts, \
-         indnullsnotdistinct, indpred, indkey, indclass, indoption FROM pg_index"
+         indnullsnotdistinct, indexprs, indpred, indkey, indclass, indoption FROM pg_index"
     )
     .await
     .is_empty());

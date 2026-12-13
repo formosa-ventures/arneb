@@ -70,6 +70,7 @@ async fn submit_task_carries_pending_dynamic_filters() {
         scan_task_count: 1,
         must_drain: false,
         catalog_version: None,
+        dynamic_filtering: Some(true),
     };
 
     tokio::time::timeout(
@@ -88,6 +89,15 @@ async fn submit_task_carries_pending_dynamic_filters() {
     assert_eq!(received.pending_dynamic_filters[0].0, DynamicFilterId(0));
     assert_eq!(received.pending_dynamic_filters[0].1, sample_domain());
     assert!(matches!(received.pending_dynamic_filters[1].1, Domain::All));
+    // #534: the coordinator's dynamic-filtering decision reaches the worker.
+    assert_eq!(received.dynamic_filtering, Some(true));
+
+    // A descriptor from a coordinator that does not send the field leaves
+    // the decision to the worker.
+    let mut json: serde_json::Value = serde_json::from_slice(&descriptor.encode()).unwrap();
+    json.as_object_mut().unwrap().remove("dynamic_filtering");
+    let old = TaskDescriptor::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(old.dynamic_filtering, None);
 }
 
 #[tokio::test]

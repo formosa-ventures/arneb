@@ -3616,21 +3616,25 @@ impl HashJoinExec {
     /// or zero-row → empty DistinctValues so the coord's per-
     /// partition counter still advances and the consumer doesn't
     /// time out on an empty-result query).
-    /// True when `emit_cross_fragment_dfs` will publish this join's filters.
+    /// True when this join's shared-build paths publish its cross-fragment
+    /// filters (`emit_cross_fragment_dfs`, `publish_broadcast_cross_fragment_dfs`).
+    ///
+    /// This must hold whenever the probe-side scans wait for the filters,
+    /// which they do whenever dynamic filtering is on (#534): a scan that
+    /// waits on a producer that never publishes sits out the whole wait
+    /// timeout. So it has no gate of its own beyond `df_publisher`.
     fn publishes_cross_fragment_dfs(&self) -> bool {
         matches!(self.join_type, ast::JoinType::Inner | ast::JoinType::Right)
-            && broadcast_df_enabled()
             && self.df_publisher().is_some()
     }
 
     /// The cross-fragment publisher, when this join has filters to publish:
-    /// dynamic filtering is on, `ARNEB_DISABLE_DF` is unset, the plan gave
-    /// it producers and the task wired a publisher.
+    /// dynamic filtering is on, the plan gave it producers and the task wired
+    /// a publisher. `ARNEB_DISABLE_DF` does not turn it off: the probe-side
+    /// scans wait all the same, so a disabled join publishes `Domain::All`
+    /// (#534).
     fn df_publisher(&self) -> Option<&crate::DynamicFilterPublisherRef> {
-        if !self.dynamic_filtering_enabled
-            || self.dynamic_filter_producers.is_empty()
-            || std::env::var_os("ARNEB_DISABLE_DF").is_some()
-        {
+        if !self.dynamic_filtering_enabled || self.dynamic_filter_producers.is_empty() {
             return None;
         }
         self.dynamic_filter_publisher.as_ref()
@@ -3638,6 +3642,10 @@ impl HashJoinExec {
 
     fn emit_cross_fragment_dfs(&self, right_combined: Option<&RecordBatch>) {
         if !self.publishes_cross_fragment_dfs() {
+            return;
+        }
+        if df_kill_switch() {
+            self.publish_all_cross_fragment_dfs();
             return;
         }
         let Some(publisher) = self.df_publisher() else {
@@ -3768,10 +3776,15 @@ impl HashJoinExec {
         // contract — INNER + no residual is the only join shape Grace
         // is gated on, so left_filterable is always true here).
         let left_filterable = matches!(self.join_type, ast::JoinType::Inner | ast::JoinType::Right);
-        let df_disabled = std::env::var_os("ARNEB_DISABLE_DF").is_some();
+        let df_disabled = df_kill_switch();
+        // A `Single` result publishes from `build_state_inner`.
+        let publish_cross_fragment = !matches!(build_result, BuildChunksResult::Single { .. });
         if left_filterable && !df_disabled && !df_collectors.is_empty() {
-            let publish_cross_fragment = !matches!(build_result, BuildChunksResult::Single { .. });
             self.inject_grace_dynamic_filters(df_collectors, publish_cross_fragment);
+        } else if left_filterable && publish_cross_fragment {
+            // No domain to publish, but the probe-side scans still wait for
+            // a report (#534).
+            self.publish_all_cross_fragment_dfs();
         }
 
         match build_result {
@@ -4218,7 +4231,7 @@ impl HashJoinExec {
         probe_partition: u32,
         right_combined: &RecordBatch,
     ) {
-        if !broadcast_df_enabled() {
+        if !self.publishes_cross_fragment_dfs() {
             return;
         }
         let Some(publisher) = self.df_publisher() else {
@@ -4233,6 +4246,10 @@ impl HashJoinExec {
         if !published {
             return;
         }
+        if df_kill_switch() {
+            self.publish_all_cross_fragment_dfs();
+            return;
+        }
         // The build batch (`right_combined`) carries the FULL right-child
         // schema (same as the grace path's `emit_cross_fragment_dfs`), so the
         // DF column is `right_combined.column(producer.build_index)` —
@@ -4240,6 +4257,18 @@ impl HashJoinExec {
         // position among `right_keys`. (Earlier this used the right_keys slot
         // index, which extracted the wrong column → empty/garbage domain.)
         if right_combined.num_rows() == 0 {
+            // An empty build still reports, or the rendezvous never completes
+            // and the probe-side scans wait out the timeout. No build key
+            // means no probe row can match.
+            for producer in &self.dynamic_filter_producers {
+                publisher
+                    .publish_partition(
+                        producer.id,
+                        task_idx,
+                        arneb_common::Domain::DistinctValues(Vec::new()),
+                    )
+                    .await;
+            }
             return;
         }
         for producer in &self.dynamic_filter_producers {
@@ -4353,12 +4382,16 @@ impl HashJoinExec {
         // always true here, but the check matches the non-grace path's
         // contract).
         let left_filterable = matches!(self.join_type, ast::JoinType::Inner | ast::JoinType::Right);
-        let df_disabled = std::env::var_os("ARNEB_DISABLE_DF").is_some();
+        let df_disabled = df_kill_switch();
         // A copartitioned build (`Skip`) holds one slice of the keys: it
         // injects nothing into the shared probe subtree and publishes nothing
         // cross-fragment (`execute_per_partition` already published `All`).
-        if left_filterable && !df_disabled && matches!(probe_df, ProbeDfInjection::Inject) {
-            if df_collectors.is_empty() {
+        if left_filterable && matches!(probe_df, ProbeDfInjection::Inject) {
+            if df_disabled {
+                // The kill switch drops the filter, not the report: the
+                // probe-side scans still wait for it (#534).
+                self.publish_all_cross_fragment_dfs();
+            } else if df_collectors.is_empty() {
                 self.publish_grace_cross_fragment_dfs(&[]);
             } else {
                 self.inject_grace_dynamic_filters(df_collectors, true);
@@ -5899,26 +5932,11 @@ fn stream_hash_probe_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Broadcast/single-build cross-fragment dynamic-filter publishing gate.
-/// Default off; enabled with `ARNEB_BROADCAST_DF`.
-#[cfg(not(test))]
-fn broadcast_df_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let enabled = std::env::var_os("ARNEB_BROADCAST_DF").is_some();
-        tracing::info!(
-            target: "arneb::config",
-            knob = "ARNEB_BROADCAST_DF",
-            enabled,
-            "runtime config"
-        );
-        enabled
-    })
-}
-
-#[cfg(test)]
-fn broadcast_df_enabled() -> bool {
-    std::env::var_os("ARNEB_BROADCAST_DF").is_some()
+/// `ARNEB_DISABLE_DF`: drop every dynamic filter this join would inject or
+/// publish. Cross-fragment producers still report `Domain::All`, so the
+/// scans waiting on them proceed at once instead of timing out.
+fn df_kill_switch() -> bool {
+    std::env::var_os("ARNEB_DISABLE_DF").is_some()
 }
 
 /// Total build bytes above which [`cache_fit_enabled`] keeps the build
@@ -6712,7 +6730,7 @@ mod tests {
         }
     }
 
-    static BROADCAST_DF_TEST_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static DF_TEST_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn joined_output_ranges_split_repeated_variable_width_values() {
@@ -8275,13 +8293,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broadcast_df_gate_on_publishes_single_build_domain() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+    async fn single_build_publishes_domain_with_dynamic_filtering_on() {
+        let _env = DF_TEST_ENV.lock().await;
         // These tests execute joins, so they also depend on ARNEB_GRACE_HJ;
         // take the same guard the grace tests use or the two lock families
         // race on that variable.
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         // ARNEB_GRACE_HJ now ships ON, so unsetting it no longer selects the
         // non-grace path this test needs — pin it off explicitly.
@@ -8318,7 +8335,6 @@ mod tests {
             other => panic!("expected DistinctValues, got {other:?}"),
         }
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
     }
 
@@ -8341,9 +8357,8 @@ mod tests {
 
     #[tokio::test]
     async fn grace_join_with_small_build_publishes_its_domain() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         std::env::set_var("ARNEB_GRACE_HJ", "1");
 
@@ -8353,7 +8368,6 @@ mod tests {
         });
         run_grace_join_and_capture(broadcast_df_join(publisher), &calls, 1).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -8383,9 +8397,8 @@ mod tests {
 
     #[tokio::test]
     async fn grace_join_with_empty_build_still_reports_once() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         std::env::set_var("ARNEB_GRACE_HJ", "1");
 
@@ -8397,7 +8410,6 @@ mod tests {
         join.right = right_source_multi_batch(Vec::new());
         run_grace_join_and_capture(join, &calls, 1).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -8406,9 +8418,8 @@ mod tests {
 
     #[tokio::test]
     async fn grace_join_with_small_build_reports_every_producer_once() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         std::env::set_var("ARNEB_GRACE_HJ", "1");
 
@@ -8426,7 +8437,6 @@ mod tests {
             });
         run_grace_join_and_capture(join, &calls, 2).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         let calls = calls.lock().unwrap();
         let mut ids: Vec<DynamicFilterId> = calls.iter().map(|(id, _)| *id).collect();
@@ -8443,9 +8453,8 @@ mod tests {
         // #192: every join partition of a task reports under the task's
         // partition index, and the coordinator resolves on the first report
         // per task, so a partition's key slice must never be published.
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
 
         let key = |name: &str| {
@@ -8529,18 +8538,16 @@ mod tests {
             }
         }
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
     }
 
     #[tokio::test]
     async fn broadcast_df_parallel_probe_publishes_once_per_task_with_task_partition_idx() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         // These tests execute joins, so they also depend on ARNEB_GRACE_HJ;
         // take the same guard the grace tests use or the two lock families
         // race on that variable.
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         // ARNEB_GRACE_HJ now ships ON, so unsetting it no longer selects the
         // non-grace path this test needs — pin it off explicitly.
@@ -8581,7 +8588,6 @@ mod tests {
             }
         }
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
     }
 
@@ -8662,12 +8668,11 @@ mod tests {
         // column 1, the slot is 0 → the pre-fix code published "value"
         // (200,300,500); the fix publishes "id" (2,3,5). This was the
         // SF30 "domain published empty/wrong" gap for the broadcast DF path.
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         // These tests execute joins, so they also depend on ARNEB_GRACE_HJ;
         // take the same guard the grace tests use or the two lock families
         // race on that variable.
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         // ARNEB_GRACE_HJ now ships ON, so unsetting it no longer selects the
         // non-grace path this test needs — pin it off explicitly.
@@ -8704,13 +8709,12 @@ mod tests {
             other => panic!("expected DistinctValues, got {other:?}"),
         }
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
     }
 
     #[tokio::test]
     async fn grace_df_collector_over_cap_with_bloom_yields_bloom_without_false_negatives() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         // These tests execute joins, so they also depend on ARNEB_GRACE_HJ;
         // take the same guard the grace tests use or the two lock families
         // race on that variable.
@@ -8741,7 +8745,7 @@ mod tests {
 
     #[tokio::test]
     async fn grace_df_publish_uses_non_first_right_key_slot_and_never_skips_producer() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         // These tests execute joins, so they also depend on ARNEB_GRACE_HJ;
         // take the same guard the grace tests use or the two lock families
         // race on that variable.
@@ -8799,13 +8803,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broadcast_df_gate_off_skips_single_build_publish() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+    async fn dynamic_filtering_off_skips_single_build_publish() {
+        let _env = DF_TEST_ENV.lock().await;
         // These tests execute joins, so they also depend on ARNEB_GRACE_HJ;
         // take the same guard the grace tests use or the two lock families
         // race on that variable.
         let _grace = env_test_guard().await;
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_DISABLE_DF");
         // ARNEB_GRACE_HJ now ships ON, so unsetting it no longer selects the
         // non-grace path this test needs — pin it off explicitly.
@@ -8815,15 +8818,196 @@ mod tests {
         let publisher = Arc::new(CapturingDynamicFilterPublisher {
             calls: Arc::clone(&calls),
         });
-        let join = broadcast_df_join(publisher);
+        let mut join = broadcast_df_join(publisher);
+        join.dynamic_filtering_enabled = false;
 
         let stream = join.execute(0).await.unwrap();
         let _ = collect_stream(stream).await.unwrap();
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         assert!(calls.lock().unwrap().is_empty());
 
         std::env::remove_var("ARNEB_GRACE_HJ");
+    }
+
+    // ---- #534: a scan waits only for filters some producer publishes ----
+    //
+    // With dynamic filtering on (`ARNEB_DISTRIBUTED_DF=1` on a worker), a scan
+    // that consumes a cross-fragment filter waits for it. A shared (`Single`)
+    // build used to publish only under `ARNEB_BROADCAST_DF` as well, so with
+    // `ARNEB_DISTRIBUTED_DF` alone the scan sat out the whole wait timeout
+    // (TPC-DS q02: 10.3 s instead of 0.3 s). These tests wire the join's
+    // publisher straight into the consumer scan's collector, the way the
+    // coordinator relays a single task's report, and bound the latency.
+
+    /// Relays every publish into the consumer's collector: one producer task,
+    /// so its first report resolves the filter.
+    #[derive(Debug)]
+    struct RelayToCollector {
+        collector: crate::dynamic_filter_collector::DynamicFilterCollector,
+    }
+
+    #[async_trait]
+    impl crate::DynamicFilterPublisher for RelayToCollector {
+        async fn publish(&self, df_id: DynamicFilterId, domain: Domain) {
+            self.collector.insert(df_id, domain).await;
+        }
+    }
+
+    /// The scan wait the tests use. Short enough that a regression fails
+    /// fast, long enough that `MAX_534_LATENCY` cannot pass by timing out.
+    const WAIT_534: std::time::Duration = std::time::Duration::from_secs(5);
+    const MAX_534_LATENCY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A probe scan with `n` partitions over ids 1..=8 that waits for df 7.
+    fn consumer_probe_scan(
+        n: usize,
+        collector: crate::dynamic_filter_collector::DynamicFilterCollector,
+    ) -> Arc<dyn ExecutionPlan> {
+        let ids: Vec<i32> = (1..=8).collect();
+        let per = ids.len().div_ceil(n);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let partitions = ids
+            .chunks(per)
+            .map(|c| {
+                vec![RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int32Array::from(c.to_vec()))],
+                )
+                .unwrap()]
+            })
+            .collect();
+        let source = PartitionedInMemoryDataSource {
+            schema: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }],
+            partitions,
+        };
+        Arc::new(ScanExec {
+            source: Arc::new(source),
+            _table_name: "probe".into(),
+            scan_context: ScanContext::default(),
+            dynamic_filters: Default::default(),
+            dynamic_filters_consumed: vec![arneb_planner::DynamicFilterConsumer {
+                id: DynamicFilterId(7),
+                column_index: 0,
+                column_name: "id".into(),
+                probe_side: false,
+            }],
+            dynamic_filter_collector: Some(collector),
+            dynamic_filtering_enabled: true,
+            dynamic_filtering_wait_timeout: WAIT_534,
+            scan_task_index: 0,
+            scan_task_count: 1,
+        })
+    }
+
+    /// Run every probe partition of a join whose probe scan waits for its
+    /// filter; return the joined ids and the wall time.
+    async fn run_consumer_join(
+        n_probe: usize,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> (Vec<i32>, std::time::Duration) {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        let publisher = Arc::new(RelayToCollector {
+            collector: collector.clone(),
+        });
+        let mut join = broadcast_df_join(publisher);
+        join.left = consumer_probe_scan(n_probe, collector);
+        join.right = right;
+        let join = Arc::new(join);
+        assert_eq!(join.left.output_partitioning().partition_count(), n_probe);
+        let partitions = if n_probe > 1 { n_probe } else { 1 };
+
+        let started = std::time::Instant::now();
+        let runs = (0..partitions).map(|p| {
+            let join = Arc::clone(&join);
+            async move {
+                let stream = join.execute(p).await.unwrap();
+                collect_stream(stream).await.unwrap()
+            }
+        });
+        let batches: Vec<RecordBatch> =
+            tokio::time::timeout(WAIT_534 * 3, futures::future::join_all(runs))
+                .await
+                .expect("join finished")
+                .into_iter()
+                .flatten()
+                .collect();
+        let elapsed = started.elapsed();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        (ids, elapsed)
+    }
+
+    async fn assert_single_build_resolves_its_consumer(grace: &str, kill_switch: bool) {
+        let _env = DF_TEST_ENV.lock().await;
+        let _grace = env_test_guard().await;
+        // `ARNEB_DISABLE_DF` drops the filter but must still report, or the
+        // scans that wait for it time out.
+        if kill_switch {
+            std::env::set_var("ARNEB_DISABLE_DF", "1");
+        } else {
+            std::env::remove_var("ARNEB_DISABLE_DF");
+        }
+        std::env::set_var("ARNEB_GRACE_HJ", grace);
+
+        // Parallel probe (q02's shape: n_left > 1, shared build), the
+        // single-partition probe, and an empty build on each.
+        let cases = [
+            (4, right_source(), vec![2, 3, 5]),
+            (1, right_source(), vec![2, 3, 5]),
+            (4, empty_right_source(), vec![]),
+            (1, empty_right_source(), vec![]),
+        ];
+        for (n_probe, right, expected) in cases {
+            let (ids, elapsed) = run_consumer_join(n_probe, right).await;
+            let case = format!("grace={grace} kill_switch={kill_switch} n_probe={n_probe}");
+            assert_eq!(ids, expected, "{case}");
+            assert!(
+                elapsed < MAX_534_LATENCY,
+                "{case}: the probe scan waited {elapsed:?} for a filter"
+            );
+        }
+
+        std::env::remove_var("ARNEB_GRACE_HJ");
+        std::env::remove_var("ARNEB_DISABLE_DF");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_build_resolves_its_consumer_scan_without_waiting() {
+        assert_single_build_resolves_its_consumer("0", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn grace_build_resolves_its_consumer_scan_without_waiting() {
+        assert_single_build_resolves_its_consumer("1", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disabled_single_build_still_resolves_its_consumer_scan() {
+        assert_single_build_resolves_its_consumer("0", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disabled_grace_build_still_resolves_its_consumer_scan() {
+        assert_single_build_resolves_its_consumer("1", true).await;
     }
 
     // dynamic-filter-provenance-targeting: a build-key filter must reach ONLY
@@ -11448,16 +11632,14 @@ mod tests {
 
     #[tokio::test]
     async fn residual_join_publishes_before_reading_its_probe() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
 
         let (join, calls) = gated_probe_join(Some(always_true_residual()));
         let rows = run_gated_join(join).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         assert_eq!(rows, Ok(2));
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -11466,9 +11648,8 @@ mod tests {
 
     #[tokio::test]
     async fn residual_join_with_empty_build_publishes_before_reading_its_probe() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
 
         let (mut join, calls) = gated_probe_join(Some(always_true_residual()));
@@ -11476,7 +11657,6 @@ mod tests {
         let rows = run_gated_join(join).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         assert_eq!(rows, Ok(0));
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -11485,9 +11665,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_grace_join_publishes_before_reading_its_probe() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         std::env::set_var("ARNEB_GRACE_HJ", "0");
 
@@ -11495,7 +11674,6 @@ mod tests {
         let rows = run_gated_join(join).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         assert_eq!(rows, Ok(2));
         let calls = calls.lock().unwrap();
@@ -11505,9 +11683,8 @@ mod tests {
 
     #[tokio::test]
     async fn grace_join_publishes_before_reading_its_probe() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         std::env::set_var("ARNEB_GRACE_HJ", "1");
 
@@ -11515,7 +11692,6 @@ mod tests {
         let rows = run_gated_join(join).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         assert_eq!(rows, Ok(2));
         let calls = calls.lock().unwrap();
@@ -11642,32 +11818,32 @@ mod tests {
 
     #[tokio::test]
     async fn residual_join_without_filters_reads_its_probe_first() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
 
         let (join, calls) = probe_first_residual_join(Vec::new());
         let rows = run_gated_join(join).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         assert_eq!(rows, Ok(2));
         assert!(calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn residual_join_with_filters_off_reads_its_probe_first() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_DISABLE_DF");
 
-        let (join, calls) = probe_first_residual_join(vec![arneb_planner::DynamicFilterProducer {
-            id: DynamicFilterId(7),
-            build_index: 0,
-            probe_index: 0,
-            column_name: "id".into(),
-        }]);
+        let (mut join, calls) =
+            probe_first_residual_join(vec![arneb_planner::DynamicFilterProducer {
+                id: DynamicFilterId(7),
+                build_index: 0,
+                probe_index: 0,
+                column_name: "id".into(),
+            }]);
+        // Dynamic filtering off: the producers are declared but never publish.
+        join.dynamic_filtering_enabled = false;
         let rows = run_gated_join(join).await;
 
         assert_eq!(rows, Ok(2));
@@ -11805,9 +11981,8 @@ mod tests {
         residual: Option<PlanExpr>,
         right: Option<Arc<dyn ExecutionPlan>>,
     ) -> (Result<usize, String>, Vec<(DynamicFilterId, Domain)>) {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         match grace {
             Some(v) => std::env::set_var("ARNEB_GRACE_HJ", v),
@@ -11823,7 +11998,6 @@ mod tests {
             .unwrap_or_else(|_| Err("join did not finish within 10 s".into()));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         let calls = calls.lock().unwrap().clone();
         (rows, calls)
@@ -11900,9 +12074,8 @@ mod tests {
             });
             join.residual = residual;
 
-            let _env = BROADCAST_DF_TEST_ENV.lock().await;
+            let _env = DF_TEST_ENV.lock().await;
             let _grace = env_test_guard().await;
-            std::env::set_var("ARNEB_BROADCAST_DF", "true");
             std::env::remove_var("ARNEB_DISABLE_DF");
             match grace {
                 Some(v) => std::env::set_var("ARNEB_GRACE_HJ", v),
@@ -11910,7 +12083,6 @@ mod tests {
             }
             let rows = run_gated_join(join).await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            std::env::remove_var("ARNEB_BROADCAST_DF");
             std::env::remove_var("ARNEB_GRACE_HJ");
 
             assert_eq!(rows, Ok(2), "grace={grace:?}");
@@ -11926,9 +12098,8 @@ mod tests {
     /// out the dynamic-filter timeout for a filter that never comes.
     #[tokio::test]
     async fn spilled_build_publishes_all_while_its_probe_execute_blocks() {
-        let _env = BROADCAST_DF_TEST_ENV.lock().await;
+        let _env = DF_TEST_ENV.lock().await;
         let _grace = env_test_guard().await;
-        std::env::set_var("ARNEB_BROADCAST_DF", "true");
         std::env::remove_var("ARNEB_DISABLE_DF");
         std::env::set_var("ARNEB_GRACE_HJ", "0");
 
@@ -11955,7 +12126,6 @@ mod tests {
             .unwrap_or_else(|_| Err("join did not finish within 10 s".into()));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        std::env::remove_var("ARNEB_BROADCAST_DF");
         std::env::remove_var("ARNEB_GRACE_HJ");
         assert_eq!(rows, Ok(2));
         let calls = calls.lock().unwrap();

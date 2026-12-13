@@ -82,6 +82,15 @@ pub struct TaskDescriptor {
     /// `None` (an untagged set) skips the check.
     #[serde(default)]
     pub catalog_version: Option<arneb_common::CatalogVersion>,
+    /// Whether this task runs cross-fragment dynamic filtering: its scans
+    /// wait for the filters they consume and its joins publish the filters
+    /// they produce. The coordinator sets it once per query from its own
+    /// `ARNEB_DISTRIBUTED_DF`, so every task of a query agrees: a worker whose
+    /// own setting differs can neither wait for a filter that no task
+    /// publishes nor leave another task's scans waiting (#534). `None` (a
+    /// descriptor without the field) falls back to the worker's own setting.
+    #[serde(default)]
+    pub dynamic_filtering: Option<bool>,
 }
 
 fn default_scan_task_count() -> usize {

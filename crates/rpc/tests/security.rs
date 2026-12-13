@@ -76,6 +76,7 @@ fn descriptor() -> TaskDescriptor {
         scan_task_count: 1,
         must_drain: false,
         catalog_version: None,
+        dynamic_filtering: None,
     }
 }
 

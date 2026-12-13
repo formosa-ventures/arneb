@@ -199,6 +199,9 @@ impl ScanReservation {
         if let Some(reason) = forced {
             self.reservation.grow(self.bytes);
             if reason != "forced minimum" {
+                // Count it as progress, so the other waiters restart their
+                // wait instead of all being let in by the same stall.
+                gate.progress.fetch_add(1, Ordering::Release);
                 tracing::warn!(
                     target: "arneb::mem",
                     bytes = self.bytes,
@@ -360,5 +363,32 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited >= STALL_TIMEOUT + STALL_TIMEOUT / 2, "{waited:?}");
         assert_eq!(pool.reserved(), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_lets_in_one_waiter_at_a_time() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let gate = Arc::new(ScanAdmission::new());
+        let mut a = ScanReservation::new(&pool, Arc::clone(&gate), 100, true);
+        let mut b = ScanReservation::new(&pool, Arc::clone(&gate), 100, true);
+        let mut c = ScanReservation::new(&pool, Arc::clone(&gate), 100, true);
+        assert!(admit_now(&mut a));
+        let started = tokio::time::Instant::now();
+        let fb = async {
+            poll_fn(|cx| b.poll_admit(cx)).await;
+            started.elapsed()
+        };
+        let fc = async {
+            poll_fn(|cx| c.poll_admit(cx)).await;
+            started.elapsed()
+        };
+        let (tb, tc) = tokio::join!(fb, fc);
+        let (first, second) = (tb.min(tc), tb.max(tc));
+        assert!(
+            first >= STALL_TIMEOUT && first < 2 * STALL_TIMEOUT,
+            "{first:?}"
+        );
+        assert!(second >= 2 * STALL_TIMEOUT, "{second:?}");
+        assert_eq!(gate.admitted(), 3);
     }
 }

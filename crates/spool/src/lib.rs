@@ -22,8 +22,8 @@
 //!   with a single `put` when a buffer reaches the segment size, and commits
 //!   with [`SpoolWriter::finish`].
 //! - [`SpoolReader`] opens a committed attempt by its manifest and streams one
-//!   output partition, one segment prefetched, checking every segment's rows
-//!   and bytes against the manifest.
+//!   output partition, one segment prefetched, checking every segment's
+//!   rows, bytes and CRC-32C against the manifest.
 //! - [`delete_prefix`] removes everything under a prefix (a query, a stage,
 //!   an attempt).
 
@@ -38,7 +38,8 @@ pub use cleanup::{delete_prefix, CleanupStats};
 pub use error::SpoolError;
 pub use location::{AttemptLocation, SpoolRoot, MANIFEST_FILE};
 pub use manifest::{
-    schema_fingerprint, Manifest, PartitionManifest, SegmentManifest, MANIFEST_FORMAT_VERSION,
+    schema_fingerprint, segment_checksum, Manifest, PartitionManifest, SegmentManifest,
+    MANIFEST_FORMAT_VERSION,
 };
 pub use reader::{SpoolBatchStream, SpoolReader};
 pub use writer::{SpoolWriter, SpoolWriterOptions, DEFAULT_SEGMENT_BYTES};

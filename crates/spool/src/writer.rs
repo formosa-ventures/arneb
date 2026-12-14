@@ -12,7 +12,8 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use crate::error::SpoolError;
 use crate::location::AttemptLocation;
 use crate::manifest::{
-    schema_fingerprint, Manifest, PartitionManifest, SegmentManifest, MANIFEST_FORMAT_VERSION,
+    schema_fingerprint, segment_checksum, Manifest, PartitionManifest, SegmentManifest,
+    MANIFEST_FORMAT_VERSION,
 };
 
 /// Default target size of a segment's buffered batches (8 MiB,
@@ -246,6 +247,7 @@ impl SpoolWriter {
         let rows: u64 = buffer.batches.iter().map(|b| b.num_rows() as u64).sum();
         let encoded = encode_segment(&self.schema, &buffer.batches, &self.ipc_options)?;
         let bytes = encoded.len() as u64;
+        let crc32c = Some(segment_checksum(&encoded));
         let attempted = self.bytes_written + bytes;
         if let Some(limit) = self.options.max_bytes {
             if attempted > limit {
@@ -265,10 +267,12 @@ impl SpoolWriter {
         buffer.buffered_bytes = 0;
         buffer.manifest.rows += rows;
         buffer.manifest.bytes += bytes;
-        buffer
-            .manifest
-            .segments
-            .push(SegmentManifest { seq, rows, bytes });
+        buffer.manifest.segments.push(SegmentManifest {
+            seq,
+            rows,
+            bytes,
+            crc32c,
+        });
         self.bytes_written = attempted;
         Ok(())
     }

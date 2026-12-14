@@ -580,6 +580,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "bytes",
+ "crc-fast",
  "futures",
  "object_store",
  "serde",

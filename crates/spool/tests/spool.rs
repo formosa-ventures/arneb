@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use arneb_common::identifiers::{QueryId, StageId};
 use arneb_spool::{
-    delete_prefix, AttemptLocation, Manifest, SpoolError, SpoolReader, SpoolRoot, SpoolWriter,
-    SpoolWriterOptions,
+    delete_prefix, segment_checksum, AttemptLocation, Manifest, SpoolError, SpoolReader, SpoolRoot,
+    SpoolWriter, SpoolWriterOptions,
 };
 use arrow::array::{
     ArrayRef, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
@@ -438,6 +438,110 @@ async fn missing_segment_is_a_retryable_mismatch() {
         let (location, _) = two_segment_attempt(&t.store).await;
         t.store.delete(&location.segment_path(0, 0)).await.unwrap();
         expect_mismatch(&t.store, &location, t.name).await;
+    }
+}
+
+#[tokio::test]
+async fn segment_checksums_are_recorded_and_verified() {
+    for t in stores() {
+        let (location, manifest) = two_segment_attempt(&t.store).await;
+        for segment in &manifest.partitions[0].segments {
+            let path = location.segment_path(0, segment.seq);
+            let bytes = t.store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(segment.crc32c, Some(segment_checksum(&bytes)), "{}", t.name);
+        }
+
+        // A valid segment with the same size and rows but other content (the
+        // second segment's names with one letter replaced): the byte and row
+        // checks pass, only the checksum catches it.
+        let second = simple_batch(10, 10);
+        let names = second
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .map(|name| name.map(|n| n.replace('a', "b")))
+            .collect::<StringArray>();
+        let altered = RecordBatch::try_new(
+            simple_schema(),
+            vec![second.column(0).clone(), Arc::new(names) as ArrayRef],
+        )
+        .unwrap();
+        let other = root().attempt(QueryId::new(), StageId(0), 0, 0);
+        write_attempt(
+            &t.store,
+            &other,
+            &simple_schema(),
+            &[vec![altered]],
+            SpoolWriterOptions::default(),
+        )
+        .await;
+        let swapped = t
+            .store
+            .get(&other.segment_path(0, 0))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let path = location.segment_path(0, 1);
+        let original = t.store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(swapped.len(), original.len(), "{}", t.name);
+        assert_ne!(swapped, original);
+        t.store.put(&path, PutPayload::from(swapped)).await.unwrap();
+        let reader = SpoolReader::open(Arc::clone(&t.store), location.clone(), simple_schema())
+            .await
+            .unwrap();
+        let err = read_all(&reader, 0).await.unwrap_err();
+        assert!(
+            matches!(&err, SpoolError::ReadMismatch { message, .. } if message.contains("CRC-32C")),
+            "{}: {err}",
+            t.name
+        );
+        assert!(err.is_retryable());
+
+        // A flipped byte in the body is caught before decoding.
+        let mut flipped = original.to_vec();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x01;
+        t.store.put(&path, PutPayload::from(flipped)).await.unwrap();
+        let err = read_all(&reader, 0).await.unwrap_err();
+        assert!(
+            matches!(&err, SpoolError::ReadMismatch { message, .. } if message.contains("CRC-32C")),
+            "{}: {err}",
+            t.name
+        );
+
+        // A manifest without checksums is read without verifying them.
+        t.store
+            .put(&path, PutPayload::from(original))
+            .await
+            .unwrap();
+        let mut unchecked = manifest.clone();
+        for segment in &mut unchecked.partitions[0].segments {
+            segment.crc32c = None;
+        }
+        t.store
+            .put(
+                &location.manifest_path(),
+                PutPayload::from(unchecked.to_json().unwrap()),
+            )
+            .await
+            .unwrap();
+        let reader = SpoolReader::open(Arc::clone(&t.store), location.clone(), simple_schema())
+            .await
+            .unwrap();
+        let got = read_all(&reader, 0).await.unwrap();
+        assert_eq!(
+            concat(&simple_schema(), &got),
+            concat(
+                &simple_schema(),
+                &[simple_batch(0, 10), simple_batch(10, 10)]
+            ),
+            "{}",
+            t.name
+        );
     }
 }
 

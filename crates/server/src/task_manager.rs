@@ -16,25 +16,11 @@ use futures::StreamExt;
 
 use crate::memory_probe::MemoryProbe;
 
-/// Master switch for distributed dynamic-filter PUBLISH (`ARNEB_DISTRIBUTED_DF`,
-/// default OFF). `ExecutionContext::dynamic_filtering_enabled` defaults false and
-/// was never wired in distributed mode, so DF producers (HashJoinExec) never
-/// published — every dynamic filter was dormant. Flipping this on activates the
-/// publish path so probe-side fact scans get pruned. `=0` disables.
-fn distributed_df_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let enabled = std::env::var("ARNEB_DISTRIBUTED_DF")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        tracing::info!(
-            target: "arneb::config",
-            distributed_df = enabled,
-            "ARNEB_DISTRIBUTED_DF effective value (default off; =1 to enable distributed dynamic-filter publish)"
-        );
-        enabled
-    })
+/// Whether a task runs distributed dynamic filtering: the coordinator's
+/// per-query value when the descriptor carries one, else `worker_default`
+/// (this worker's `ARNEB_DISTRIBUTED_DF`).
+fn task_dynamic_filtering(descriptor: &TaskDescriptor, worker_default: fn() -> bool) -> bool {
+    descriptor.dynamic_filtering.unwrap_or_else(worker_default)
 }
 
 /// Per-partition OutputBuffer channel capacity: batches buffered before
@@ -896,11 +882,14 @@ impl TaskManager {
             .with_inflight_budget(Arc::clone(&inflight_budget))
             .with_dynamic_filter_collector(df_collector)
             .with_dynamic_filter_publisher(df_publisher)
-            // Master switch for distributed dynamic-filter PUBLISH. Was never
-            // wired (planner.rs default false) — so DF producers (HashJoinExec)
-            // never published in distributed mode, leaving every DF dormant.
-            // Gated ARNEB_DISTRIBUTED_DF (default off) until validated.
-            .with_dynamic_filtering_enabled(distributed_df_enabled());
+            // Master switch for distributed dynamic filtering (scan waits and
+            // join publishes alike). The coordinator decides it per query, so
+            // every task agrees (#534); an older descriptor without the field
+            // falls back to this worker's ARNEB_DISTRIBUTED_DF.
+            .with_dynamic_filtering_enabled(task_dynamic_filtering(
+                &descriptor,
+                crate::dynamic_filter::distributed_df_enabled,
+            ));
         self.register_data_sources(&plan, &mut exec_ctx, descriptor.catalog_version)
             .await?;
 
@@ -2659,7 +2648,23 @@ mod tests {
             scan_task_count: 1,
             must_drain: false,
             catalog_version: None,
+            dynamic_filtering: None,
         }
+    }
+
+    /// #534: the coordinator's per-query value wins over the worker's own
+    /// setting either way, so workers with different environments cannot
+    /// disagree on whether a filter is waited for and published.
+    #[test]
+    fn task_dynamic_filtering_follows_the_coordinator() {
+        let mut d = descriptor(QueryId::new());
+        d.dynamic_filtering = Some(true);
+        assert!(task_dynamic_filtering(&d, || false));
+        d.dynamic_filtering = Some(false);
+        assert!(!task_dynamic_filtering(&d, || true));
+        d.dynamic_filtering = None;
+        assert!(task_dynamic_filtering(&d, || true));
+        assert!(!task_dynamic_filtering(&d, || false));
     }
 
     /// A worker serving Flight on a free port whose `memory.default.t`

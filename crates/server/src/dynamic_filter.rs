@@ -13,6 +13,29 @@ use arneb_execution::DynamicFilterPublisher;
 use async_trait::async_trait;
 use std::fmt;
 
+/// Master switch for distributed dynamic filtering (`ARNEB_DISTRIBUTED_DF`,
+/// default OFF; `=1` enables). With it on, probe-side scans wait for the
+/// cross-fragment filters they consume and the joins that produce them
+/// publish. The coordinator reads it and sends the value in every
+/// `TaskDescriptor`, so the tasks of one query agree on it even when the
+/// processes' environments differ (#534). A worker reads its own value only
+/// for a descriptor that does not carry one.
+pub fn distributed_df_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("ARNEB_DISTRIBUTED_DF")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        tracing::info!(
+            target: "arneb::config",
+            distributed_df = enabled,
+            "ARNEB_DISTRIBUTED_DF effective value (default off; =1 to enable distributed dynamic filtering)"
+        );
+        enabled
+    })
+}
+
 /// Concrete publisher used by the worker's `TaskManager`. Each task
 /// gets its own instance because `task_id` is task-scoped.
 pub struct FlightDynamicFilterPublisher {

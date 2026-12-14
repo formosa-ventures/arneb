@@ -1186,6 +1186,9 @@ async fn execute_child_on_worker(
             // scan by (task_id.partition_id, scan_task_count).
             scan_task_count,
             catalog_version: catalog_version.clone(),
+            // One value for every task of the query, whatever each worker's
+            // own environment says (#534).
+            dynamic_filtering: Some(crate::dynamic_filter::distributed_df_enabled()),
         };
 
         let flight_addr = flight_address(&worker.address);

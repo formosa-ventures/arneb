@@ -38,6 +38,8 @@ use crate::expression;
 use crate::fast_hash::{FastHashMap, FastHashSet, FastHasher};
 use crate::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use crate::operator::ExecutionPlan;
+
+mod compact_spill;
 use crate::repartition::HashPartitioner;
 use crate::spill::{PartitionedSpillFile, PartitionedSpillWriter, SpillFile, SpillWriter};
 use futures::StreamExt;
@@ -1018,30 +1020,34 @@ impl ExecutionPlan for SemiJoinExec {
                 Err(_) => {
                     // Budget-triggered spill: flush the current in-memory
                     // chunk and retry the rejected batch.
-                    if right_batches.is_empty() {
-                        return Err(ExecutionError::ResourceExhausted(format!(
-                            "single right batch ({} bytes) exceeds memory budget for {}.build",
-                            batch_bytes,
-                            if self.anti {
-                                "AntiJoinExec"
-                            } else {
-                                "SemiJoinExec"
-                            }
-                        )));
-                    }
                     let schema = right_schema.clone().expect("schema set above");
-                    spill_build_chunk(
-                        &mut right_batches,
-                        &schema,
-                        self.anti,
-                        &mut build_reservation,
-                        &mut spilled_chunks,
-                    )?;
-                    in_mem_bytes = 0;
+                    if !right_batches.is_empty() {
+                        spill_build_chunk(
+                            &mut right_batches,
+                            &schema,
+                            self.anti,
+                            &mut build_reservation,
+                            &mut spilled_chunks,
+                        )?;
+                        in_mem_bytes = 0;
+                    }
                     // Retry the rejected batch now that the budget is freed.
-                    build_reservation.try_grow(batch_bytes)?;
-                    right_batches.push(batch);
-                    in_mem_bytes += batch_bytes;
+                    if build_reservation.try_grow(batch_bytes).is_ok() {
+                        right_batches.push(batch);
+                        in_mem_bytes += batch_bytes;
+                    } else {
+                        // The rest of the query holds the pool: the batch
+                        // becomes a chunk of its own on disk (#513).
+                        build_reservation.grow(batch_bytes);
+                        right_batches.push(batch);
+                        spill_build_chunk(
+                            &mut right_batches,
+                            &schema,
+                            self.anti,
+                            &mut build_reservation,
+                            &mut spilled_chunks,
+                        )?;
+                    }
                 }
             }
 
@@ -1281,6 +1287,7 @@ impl ExecutionPlan for SemiJoinExec {
                     right_index,
                     build_reservation,
                     output_schema,
+                    None,
                 )
                 .await;
         }
@@ -1289,20 +1296,41 @@ impl ExecutionPlan for SemiJoinExec {
         let left_stream = self.left.execute(0).await?;
         // D3 (exec-memory-accounting, 2026-06-04): pool-track the probe-side
         // collect. SF30 q21 OOM-killed worker-2 HERE — the AntiJoin held a
-        // 113M-row / ~7 GB left side the pool never saw, so spill never fired
-        // (pool_reserved 3.9 GB < 5 GB budget) and the kernel killed the
-        // container at the 11 GB cap. Tracking it makes the pool honest: it now
-        // fails fast with a clean ResourceExhausted (TrackConsumersPool names
-        // the hog) instead of an OOM-kill. At SF1/single-node the pool is
-        // Unbounded → try_grow never fails → unchanged. `_left_reservation` is
-        // held to the end of `execute` so the bytes stay accounted while the
-        // batches are probed.
-        let (left_batches, _left_reservation) = crate::operator::collect_stream_pool_tracked(
+        // 113M-row / ~7 GB left side the pool never saw. A collect the pool
+        // refuses no longer fails the query (#513): the probe streams
+        // instead, batch by batch against the in-memory build. At SF1 /
+        // single-node the pool is Unbounded, so nothing changes there.
+        let (left_batches, _left_reservation) = match crate::operator::collect_probe_within_budget(
             left_stream,
             self.memory_pool.clone(),
             "SemiJoinExec.probe_left",
+            None,
         )
-        .await?;
+        .await?
+        {
+            crate::operator::ProbeCollect::Fits {
+                batches,
+                reservation,
+            } => (batches, reservation),
+            crate::operator::ProbeCollect::Overflow { prefix, rest } => {
+                tracing::info!(
+                    target: "arneb::mem",
+                    operator = if self.anti { "AntiJoinExec" } else { "SemiJoinExec" },
+                    "probe collect refused by the pool; streaming the probe",
+                );
+                let schema = rest.schema();
+                return self
+                    .execute_singlepass_streaming(
+                        right_batches,
+                        right_set,
+                        right_index,
+                        build_reservation,
+                        output_schema,
+                        Some(crate::operator::prepend_batches(schema, prefix, rest)),
+                    )
+                    .await;
+            }
+        };
 
         // Trino-style column pruning for the residual path: the
         // residual references only a small subset of the joined
@@ -1582,11 +1610,25 @@ impl SemiJoinExec {
                 // re-readable input the query fails here, cleanly, rather
                 // than on the second read (#325).
                 if !self.right.can_reexecute() {
-                    return Err(ExecutionError::ResourceExhausted(format!(
-                        "compact <> build for {operator} needs {estimated} bytes, more than \
-                         the memory budget allows, and its input can't be read again to \
-                         fall back to the spilling build"
-                    )));
+                    // An input read once: spill the compact state by
+                    // key-hash partition instead of failing (#513).
+                    tracing::info!(
+                        target: "arneb::mem",
+                        operator,
+                        estimated_bytes = estimated,
+                        "compact <> build exceeded its memory budget; spilling it",
+                    );
+                    return self
+                        .execute_compact_ne_spilled(
+                            spec,
+                            compact,
+                            reservation,
+                            right_stream,
+                            right_type,
+                            output_schema,
+                        )
+                        .await
+                        .map(Some);
                 }
                 tracing::info!(
                     target: "arneb::mem",
@@ -1784,6 +1826,7 @@ impl SemiJoinExec {
         right_index: Option<AccountedBuildIndex>,
         build_reservation: MemoryReservation,
         output_schema: Arc<Schema>,
+        left_stream: Option<SendableRecordBatchStream>,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let (pruned_residual, pruned_right_batches, joined_schema) = prepare_residual_probe(
             self.residual.as_ref(),
@@ -1799,7 +1842,10 @@ impl SemiJoinExec {
             "dropped unpruned right batches after build + residual projection",
         );
 
-        let left_stream = self.left.execute(0).await?;
+        let left_stream = match left_stream {
+            Some(stream) => stream,
+            None => self.left.execute(0).await?,
+        };
         let right_set = right_set.map(Arc::new);
         let right_index = right_index.map(Arc::new);
         let right_for_residual = pruned_right_batches.map(Arc::new);
@@ -2510,49 +2556,66 @@ impl SemiJoinExec {
         let mut load_reservation = load_consumer.register(self.memory_pool.clone());
 
         for (chunk_idx, spill) in spilled_chunks.iter().enumerate() {
-            let reader = spill.open_reader()?;
-            let mut chunk_batches: Vec<RecordBatch> = Vec::new();
-            let mut loaded_bytes: usize = 0;
-            for batch_res in reader {
-                let batch = batch_res?;
-                let bytes = crate::operator::record_batch_bytes(&batch);
-                load_reservation.try_grow(bytes)?;
-                loaded_bytes += bytes;
-                chunk_batches.push(batch);
+            // Load the chunk in the pieces the pool admits (at least one
+            // batch each) (#513). `matched` ORs across pieces exactly as
+            // it does across chunks, so any split gives the same rows.
+            let mut reader = spill.open_reader()?.peekable();
+            while reader.peek().is_some() {
+                let mut chunk_batches: Vec<RecordBatch> = Vec::new();
+                let mut loaded_bytes: usize = 0;
+                while let Some(next) = reader.peek() {
+                    let bytes = match next {
+                        Ok(batch) => crate::operator::record_batch_bytes(batch),
+                        Err(_) => {
+                            return Err(reader
+                                .next()
+                                .and_then(Result::err)
+                                .expect("peeked an error"))
+                        }
+                    };
+                    if load_reservation.try_grow(bytes).is_err() {
+                        if !chunk_batches.is_empty() {
+                            break;
+                        }
+                        load_reservation.grow(bytes);
+                    }
+                    loaded_bytes += bytes;
+                    chunk_batches.push(reader.next().expect("peeked a batch")?);
+                }
+                tracing::info!(
+                    target: "arneb::mem",
+                    operator = if self.anti { "AntiJoinExec" } else { "SemiJoinExec" },
+                    chunk_idx,
+                    n_batches = chunk_batches.len(),
+                    loaded_bytes,
+                    has_residual = residual_ctx.is_some(),
+                    "multi-pass: loaded spilled chunk for probe",
+                );
+                if let Some(ctx) = &residual_ctx {
+                    probe_chunk_residual(
+                        &self.right_key,
+                        &self.left_key,
+                        &chunk_batches,
+                        ctx,
+                        &left_spill,
+                        &mut matched,
+                        self.anti,
+                    )
+                    .await?;
+                } else {
+                    probe_chunk_no_residual(
+                        &self.right_key,
+                        &self.left_key,
+                        &chunk_batches,
+                        &left_spill,
+                        &mut matched,
+                        self.anti,
+                    )
+                    .await?;
+                }
+                drop(chunk_batches);
+                load_reservation.shrink(loaded_bytes);
             }
-            tracing::info!(
-                target: "arneb::mem",
-                operator = if self.anti { "AntiJoinExec" } else { "SemiJoinExec" },
-                chunk_idx,
-                n_batches = chunk_batches.len(),
-                loaded_bytes,
-                has_residual = residual_ctx.is_some(),
-                "multi-pass: loaded spilled chunk for probe",
-            );
-            if let Some(ctx) = &residual_ctx {
-                probe_chunk_residual(
-                    &self.right_key,
-                    &self.left_key,
-                    &chunk_batches,
-                    ctx,
-                    &left_spill,
-                    &mut matched,
-                    self.anti,
-                )
-                .await?;
-            } else {
-                probe_chunk_no_residual(
-                    &self.right_key,
-                    &self.left_key,
-                    &chunk_batches,
-                    &left_spill,
-                    &mut matched,
-                    self.anti,
-                )
-                .await?;
-            }
-            drop(chunk_batches);
-            load_reservation.shrink(loaded_bytes);
             if spill_fadvise_build_only_enabled() {
                 spill.evict_page_cache();
             }
@@ -4716,32 +4779,151 @@ mod tests {
         (left, right, budget)
     }
 
-    /// #325: when the compact build outgrows its budget over an input that
-    /// can't be read again, the join fails with `ResourceExhausted` instead
-    /// of reading the partition a second time.
+    /// #325 / #513: when the compact build outgrows its budget over an
+    /// input that can't be read again, it spills its state by key-hash
+    /// partition (it used to fail with `ResourceExhausted`) and returns
+    /// the rows of an uncapped run, without reading the input twice.
     #[tokio::test]
-    async fn compact_ne_over_budget_on_a_read_once_input_is_resource_exhausted() {
+    async fn compact_ne_over_budget_on_a_read_once_input_spills() {
         let _guard = ENV_TEST_LOCK.lock().await;
         std::env::set_var("ARNEB_COMPACT_SEMI_NE", "1");
         for anti in [false, true] {
             let (left, right_batches, budget) = compact_ne_overflow_inputs();
+            let (l, r) = compact_ne_scans(left.clone(), right_batches.clone());
+            let pool: Arc<dyn MemoryPool> =
+                Arc::new(crate::memory_pool::UnboundedMemoryPool::new());
+            let expected =
+                int64_rowids_from_batches(&run_compact_ne_join(l, r, anti, pool).await.unwrap());
             let (left, right) = compact_ne_scans(left, right_batches);
             let right: Arc<dyn ExecutionPlan> = Arc::new(ReadOnceExec {
                 input: right,
                 read: Default::default(),
             });
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
-            let err = run_compact_ne_join(left, right, anti, pool)
+            let out = run_compact_ne_join(left, right, anti, Arc::clone(&pool))
                 .await
-                .expect_err("over budget");
-            assert!(
-                matches!(
-                    &err,
-                    arneb_common::error::ArnebError::Execution(ExecutionError::ResourceExhausted(m))
-                        if m.contains("can't be read again")
-                ),
-                "{err}"
-            );
+                .unwrap_or_else(|e| panic!("anti={anti}: {e}"));
+            assert_eq!(int64_rowids_from_batches(&out), expected, "anti={anti}");
+            assert_eq!(pool.reserved(), 0, "anti={anti}");
+        }
+        std::env::remove_var("ARNEB_COMPACT_SEMI_NE");
+    }
+
+    /// `(orderkey, suppkey)` inputs with NULL keys, NULL values, keys that
+    /// repeat with equal and with different values, and keys on one side
+    /// only.
+    fn semi_spill_inputs() -> (Vec<RecordBatch>, Vec<RecordBatch>) {
+        let right = (0..30)
+            .map(|b| {
+                let ns: Vec<i64> = (0..200).map(|i| b * 200 + i).collect();
+                nullable_int64_batch(
+                    &["orderkey", "r_suppkey"],
+                    vec![
+                        ns.iter()
+                            .map(|n| (n % 17 != 0).then_some(n % 1_500))
+                            .collect(),
+                        ns.iter()
+                            .map(|n| (n % 23 != 0).then_some(n * 7 % 5))
+                            .collect(),
+                    ],
+                )
+            })
+            .collect();
+        let left = (0..10)
+            .map(|b| {
+                let ns: Vec<i64> = (0..300).map(|i| b * 300 + i).collect();
+                nullable_int64_batch(
+                    &["orderkey", "l_suppkey", "row_id"],
+                    vec![
+                        ns.iter()
+                            .map(|n| (n % 19 != 0).then_some(n % 2_000))
+                            .collect(),
+                        ns.iter().map(|n| (n % 29 != 0).then_some(n % 5)).collect(),
+                        ns.iter().map(|&n| Some(n)).collect(),
+                    ],
+                )
+            })
+            .collect();
+        (left, right)
+    }
+
+    /// A pool the rest of the query holds, with `headroom` bytes free.
+    fn held_pool(headroom: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
+        let limit = 64 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let mut rest = MemoryConsumer::new("rest_of_query").register(Arc::clone(&pool));
+        rest.try_grow(limit - headroom).unwrap();
+        (pool, rest)
+    }
+
+    /// #513: semi/anti joins under a held pool. The compact `<>` build over
+    /// a read-once input spills its state (it failed); the general build
+    /// spills a batch the pool refuses even with nothing else in memory
+    /// (it failed with "single right batch exceeds memory budget"), and
+    /// reloads a spilled chunk in pieces. Every run must return the
+    /// uncapped rows, NULL keys and NULL values included, and a run with
+    /// spill writes forbidden must fail (it took the spill path).
+    #[tokio::test]
+    async fn semi_and_anti_joins_spill_under_a_held_pool() {
+        let _guard = ENV_TEST_LOCK.lock().await;
+        std::env::remove_var("ARNEB_STREAM_SEMI_PROBE");
+        std::env::remove_var("ARNEB_PARTITIONED_SEMI_SPILL");
+        std::env::remove_var("ARNEB_SEMI_MARK_JOIN");
+        let (left, right) = semi_spill_inputs();
+        let run = |anti: bool, residual: bool, read_once: bool, pool: Arc<dyn MemoryPool>| {
+            let (l, r) = compact_ne_scans(left.clone(), right.clone());
+            let r: Arc<dyn ExecutionPlan> = if read_once {
+                Arc::new(ReadOnceExec {
+                    input: r,
+                    read: Default::default(),
+                })
+            } else {
+                r
+            };
+            async move {
+                let join = SemiJoinExec::new(
+                    l,
+                    r,
+                    orderkey_expr(),
+                    orderkey_expr(),
+                    residual.then(right_suppkey_not_equal_residual),
+                    anti,
+                    pool,
+                );
+                let out = collect_stream(join.execute(0).await?).await?;
+                Ok::<_, arneb_common::error::ArnebError>(int64_rowids_from_batches(&out))
+            }
+        };
+        // (compact gate, residual): the compact `<>` path, the general
+        // path with the same residual, and the general path without one.
+        for (compact, residual) in [(true, true), (false, true), (false, false)] {
+            if compact {
+                std::env::set_var("ARNEB_COMPACT_SEMI_NE", "1");
+            } else {
+                std::env::set_var("ARNEB_COMPACT_SEMI_NE", "0");
+            }
+            for anti in [false, true] {
+                let label = format!("compact={compact} residual={residual} anti={anti}");
+                let unbounded: Arc<dyn MemoryPool> =
+                    Arc::new(crate::memory_pool::UnboundedMemoryPool::new());
+                let expected = run(anti, residual, false, unbounded).await.unwrap();
+                assert!(!expected.is_empty(), "{label}");
+                for headroom in [0usize, 4 * 1024] {
+                    let (pool, rest) = held_pool(headroom);
+                    let actual = run(anti, residual, true, Arc::clone(&pool))
+                        .await
+                        .unwrap_or_else(|e| panic!("{label} headroom {headroom}: {e}"));
+                    assert_eq!(actual, expected, "{label} headroom {headroom}");
+                    assert_eq!(pool.reserved(), rest.size(), "{label} headroom {headroom}");
+
+                    let (pool, _rest) = held_pool(headroom);
+                    let _no_spill = crate::spill::forbid_spill_writes_for_test();
+                    assert!(
+                        run(anti, residual, true, pool).await.is_err(),
+                        "{label} headroom {headroom}: the capped join must spill"
+                    );
+                }
+            }
         }
         std::env::remove_var("ARNEB_COMPACT_SEMI_NE");
     }

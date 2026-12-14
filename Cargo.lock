@@ -573,6 +573,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb-spool"
+version = "0.3.2"
+dependencies = [
+ "arneb-common",
+ "arrow",
+ "async-trait",
+ "bytes",
+ "futures",
+ "object_store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "arneb-sql-parser"
 version = "0.3.3"
 dependencies = [

@@ -142,7 +142,11 @@ arneb> SELECT l_returnflag, count(*) FROM lineitem GROUP BY 1;
 Each statement is submitted to `POST /api/v2/statements`, polled until it
 ends, and its rows fetched page by page; it is then released on the server.
 **Ctrl-C** cancels it on the server (`DELETE /api/v2/statements/{id}`) and
-the REPL carries on. Rows arrive as JSON with the columns' SQL types and are
+the REPL carries on. The statement's id is only known once the submit
+returns, so a Ctrl-C during that one round trip sends no cancel: if the
+submit had reached the server, the statement runs on until the server's idle
+timeout (`ARNEB_AGENT_IDLE_TIMEOUT_SECS`) reaps it. Polls wait up to a
+second each, or the server's `max_wait_ms` when that is lower. Rows arrive as JSON with the columns' SQL types and are
 turned back into the same Arrow types, so a result prints exactly as it
 would in local mode. A value of a type `arneb sql` cannot rebuild (an
 interval, say), or a nested value the server cut short, is shown as text.

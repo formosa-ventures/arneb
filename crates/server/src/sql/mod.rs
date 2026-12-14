@@ -338,6 +338,9 @@ struct Session {
     format: OutputFormat,
     output: Output,
     timing: bool,
+    /// Whether statements come from the REPL. A result the server cut is
+    /// then a warning; in a script (`-c`, `-f`, stdin) it is an error.
+    interactive: bool,
     /// Set when a write to stdout found the reader gone (`| head`): the
     /// run then stops quietly, as other command-line tools do.
     stdout_closed: bool,
@@ -404,6 +407,7 @@ impl Session {
                 None => Output::Stdout,
             },
             timing: args.timing,
+            interactive: false,
             stdout_closed: false,
         })
     }
@@ -549,6 +553,14 @@ impl Session {
             }
         })?;
         let elapsed = started.elapsed();
+        if let Some(truncated) = &result.truncated {
+            // Rows a script writes must be all of them: a short CSV or
+            // Parquet file must not look like a success.
+            if !self.interactive {
+                return Err(format!("{truncated}; its rows were not written"));
+            }
+            eprintln!("Warning: {truncated}");
+        }
         for warning in &result.warnings {
             eprintln!("Warning: {warning}");
         }
@@ -824,6 +836,7 @@ impl Session {
 
     /// The interactive loop: reads statements until `.quit` or Ctrl-D.
     fn repl(&mut self) {
+        self.interactive = true;
         match &self.backend {
             Backend::Local(conn) => {
                 let tables = self.block_on(conn.tables());

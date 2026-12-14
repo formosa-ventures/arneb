@@ -409,7 +409,8 @@ fn a_result_is_read_across_many_pages() {
         assert_eq!(*line, format!("{i},{pad}"));
     }
 
-    // Past the server's default max_rows, the cut is reported.
+    // Past the server's default max_rows, a script fails rather than write
+    // a short result.
     let out = arneb(
         home.path(),
         &[
@@ -426,13 +427,108 @@ fn a_result_is_read_across_many_pages() {
         ALICE,
         None,
     );
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout).lines().count(), 1001);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let stderr = text(&out.stderr);
     assert!(
-        text(&out.stderr).contains("Warning: result truncated: the result has more than 1000 rows"),
-        "{}",
-        text(&out.stderr)
+        stderr.starts_with("Error: result truncated: the result has more than 1000 rows")
+            && stderr.contains("its rows were not written"),
+        "{stderr}"
     );
+    // So does a script from stdin, and a Parquet file is not written.
+    let parquet = home.path().join("out.parquet");
+    let out = arneb(
+        home.path(),
+        &[
+            "sql",
+            "--server",
+            &url,
+            "--user",
+            "alice",
+            "--format",
+            "parquet",
+            "-o",
+            path(&parquet),
+        ],
+        ALICE,
+        Some("SELECT n FROM file.default.big;\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(!parquet.exists());
+}
+
+#[test]
+fn polls_keep_to_a_small_max_wait() {
+    // Below the client's usual one-second poll: the server refuses longer
+    // waits, and the client must keep to its limit.
+    let server = Server::start_with(&[("ARNEB_AGENT_MAX_WAIT_MS", "50")]);
+    let home = tempfile::tempdir().unwrap();
+    // Long enough to be still running after the submit.
+    let sql = "SELECT count(*) AS c FROM file.default.big a JOIN file.default.big b \
+               ON a.pad = b.pad WHERE a.n < 300";
+    let out = arneb(
+        home.path(),
+        &[
+            "sql",
+            "--server",
+            &server.url(),
+            "--user",
+            "alice",
+            "--format",
+            "csv",
+            "-c",
+            sql,
+        ],
+        ALICE,
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "c\n3000000\n");
+}
+
+#[test]
+fn decimals_doubles_binary_and_zoned_timestamps_read_as_local_ones() {
+    let server = Server::start();
+    let home = tempfile::tempdir().unwrap();
+    // The doubles have 17 significant digits; parsed without care, some
+    // come back one digit off.
+    let sql = "SELECT CAST(12345.67 AS DECIMAL(12,2)) AS dec, \
+               CAST(-0.5 AS DECIMAL(38,10)) AS wide, \
+               212.91890726713459e0 AS d1, 479.60756426982596e0 AS d2, \
+               0.1e0 + 0.2e0 AS d3, 985.6906946328695e0 / 3 AS d4, \
+               CAST('abc' AS VARBINARY) AS bin, \
+               CAST(TIMESTAMP '2024-01-02 03:04:05.123' AS TIMESTAMP WITH TIME ZONE) AS tz";
+    for format in ["table", "csv", "json"] {
+        let local = arneb(
+            home.path(),
+            &["sql", "--format", format, "-c", sql],
+            &[],
+            None,
+        );
+        assert!(local.status.success(), "{}", text(&local.stderr));
+        let remote = arneb(
+            home.path(),
+            &[
+                "sql",
+                "--server",
+                &server.url(),
+                "--user",
+                "alice",
+                "--format",
+                format,
+                "-c",
+                sql,
+            ],
+            ALICE,
+            None,
+        );
+        assert!(
+            remote.status.success(),
+            "{format}: {}",
+            text(&remote.stderr)
+        );
+        assert_eq!(text(&remote.stdout), text(&local.stdout), "{format}");
+    }
 }
 
 #[cfg(unix)]

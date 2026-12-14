@@ -235,9 +235,13 @@ as does a server that cannot be reached or refuses the credentials.
 - The server keeps at most `max_rows` rows of a result (`--max-rows`, up to
   its configured ceiling, 10000 by default), and limits the bytes it keeps
   and the length of a value (see
-  [Limits and truncation](/guide/http-api#limits-and-truncation)). When a
-  result is cut, `arneb sql` prints the rows it got and a warning on
-  stderr. Add a `LIMIT`, a filter or an aggregate for large results.
+  [Limits and truncation](/guide/http-api#limits-and-truncation)). When the
+  server keeps only part of a result's rows, a script (`-c`, `-f` or stdin)
+  fails with exit status 1 and writes none of them, so a short CSV or
+  Parquet file never looks like a success; the REPL prints the rows it got
+  and a warning. A value cut to the server's `max_cell_bytes` is a warning
+  in both. Add a `LIMIT`, a filter or an aggregate for large results, or
+  raise `--max-rows`.
 - DDL and DML are not supported over the HTTP API yet: they fail with the
   server's error.
 - A result is held in memory until its last page arrives, then written.

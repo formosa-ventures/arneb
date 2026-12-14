@@ -77,7 +77,9 @@ pub(crate) struct Remote {
 pub(crate) struct RemoteResult {
     pub(crate) schema: SchemaRef,
     pub(crate) batch: Option<RecordBatch>,
-    /// Why some rows (or cells) are missing, to print as a warning.
+    /// Why the server kept only part of the rows, when it did.
+    pub(crate) truncated: Option<String>,
+    /// Values the server cut, to print as a warning.
     pub(crate) warnings: Vec<String>,
 }
 
@@ -325,9 +327,7 @@ impl Remote {
         }
         let columns = status.columns.clone().unwrap_or_default();
         let mut warnings = Vec::new();
-        if status.truncated {
-            warnings.push(truncation_warning(status));
-        }
+        let truncated = status.truncated.then(|| truncation_warning(status));
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut cut_cells = 0u64;
         let mut next = match status.first_page.take() {
@@ -362,6 +362,7 @@ impl Remote {
         Ok(RemoteResult {
             schema,
             batch,
+            truncated,
             warnings,
         })
     }

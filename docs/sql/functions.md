@@ -97,8 +97,8 @@ SUBSTRING(string, start [, length]) → VARCHAR
 ```sql
 SELECT SUBSTRING('Hello World' FROM 1 FOR 5);  -- 'Hello'
 SELECT SUBSTR('Hello World', 7);               -- 'World'
-SELECT SUBSTR('abcdef', -3, 2);               -- 'de'
-SELECT SUBSTR('abcdef', 0, 3);                -- ''
+SELECT SUBSTR('abcdef', -3, 2);                -- 'de'
+SELECT SUBSTR('abcdef', 0, 3);                 -- ''
 ```
 
 ### TRIM

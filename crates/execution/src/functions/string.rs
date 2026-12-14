@@ -1016,6 +1016,7 @@ mod tests {
             (Some("abcdef"), Some(-7), Some(2), Some("")),
             (Some("abcdef"), Some(-2), Some(0), Some("")),
             (Some("abcdef"), Some(-2), Some(-1), Some("")),
+            // We intentionally clamp to the suffix here. Trino 484 errors on integer overflow.
             (Some("abcdef"), Some(-2), Some(i64::MAX), Some("ef")),
             (Some("abcdef"), Some(i64::MIN), Some(1), Some("")),
             (Some("abcdef"), Some(i64::MAX), Some(1), Some("")),
@@ -1518,7 +1519,7 @@ mod tests {
         let mut lens = Vec::new();
         let mut expected = Vec::new();
         for w in words.iter() {
-            for start in -2i64..12 {
+            for start in -15i64..12 {
                 for len in -1i64..12 {
                     vals.push(Some(*w));
                     starts.push(Some(start));

@@ -202,8 +202,9 @@ pub(crate) fn run(args: SqlArgs) -> i32 {
 /// with its credentials and defaults; `None` for local mode.
 ///
 /// Credentials, first found: `--token-file`, `--user` (Basic), `ARNEB_TOKEN`,
-/// then the profile's token or user. A profile's token is only ever sent
-/// to that profile's server.
+/// then the profile's token or user. A profile's token, user, CA and
+/// defaults (catalog, schema, max rows) only apply to that profile's
+/// server: with `--server` naming another, they are left out.
 fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
     // `ARNEB_PROFILE` does not turn a local command line (data files, a
     // memory limit) into a remote one.
@@ -264,37 +265,29 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
             ))
         }
     };
-    // The profile's credentials belong to its server.
+    // The profile's settings belong to its server.
     let same_server = profile
         .server
         .as_deref()
-        .is_some_and(|s| profile::normalize_server(s) == profile::normalize_server(&server));
-    let file_token = match &args.token_file {
-        Some(path) => crate::http_client::token(Some(path))?,
-        None => None,
-    };
-    let auth = if let Some(token) = file_token {
-        remote::Auth::Token(token)
-    } else if let Some(user) = &args.user {
-        remote::Auth::Basic {
-            user: user.clone(),
-            password: login::password(user, &server)?,
-        }
-    } else if let Some(token) = crate::http_client::token(None)? {
-        remote::Auth::Token(token)
-    } else if let (true, Some(token)) = (same_server, &profile.token) {
-        remote::Auth::Token(token.clone())
-    } else if let (true, Some(user)) = (same_server, &profile.user) {
-        remote::Auth::Basic {
-            user: user.clone(),
-            password: login::password(user, &server)?,
-        }
+        .is_some_and(|s| profile::normalize_server(s) == server);
+    let profile = if same_server {
+        profile
     } else {
-        remote::Auth::None
+        profile::Profile::default()
     };
-    if !matches!(auth, remote::Auth::None) {
+    let credential = credential(args, &profile)?;
+    // Before any password prompt, so the user is told first.
+    if !matches!(credential, Credential::None) {
         login::warn_if_plain_http(&server);
     }
+    let auth = match credential {
+        Credential::Token(token) => remote::Auth::Token(token),
+        Credential::User(user) => remote::Auth::Basic {
+            password: login::password(&user, &server)?,
+            user,
+        },
+        Credential::None => remote::Auth::None,
+    };
     remote::Remote::new(
         &server,
         auth,
@@ -304,6 +297,40 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
         args.max_rows.map(|n| n as usize).or(profile.max_rows),
     )
     .map(Some)
+}
+
+/// The credential [`connect`] signs in with, before any password is asked
+/// for.
+#[derive(Debug, PartialEq, Eq)]
+enum Credential {
+    Token(String),
+    /// Basic, with a password still to get.
+    User(String),
+    None,
+}
+
+/// The first credential found: `--token-file`, `--user`, `ARNEB_TOKEN`, then
+/// `profile`'s token, then its user. `profile` is empty unless it belongs to
+/// the server being reached.
+fn credential(args: &SqlArgs, profile: &profile::Profile) -> Result<Credential, String> {
+    if let Some(path) = &args.token_file {
+        if let Some(token) = crate::http_client::token(Some(path))? {
+            return Ok(Credential::Token(token));
+        }
+    }
+    if let Some(user) = &args.user {
+        return Ok(Credential::User(user.clone()));
+    }
+    if let Some(token) = crate::http_client::token(None)? {
+        return Ok(Credential::Token(token));
+    }
+    if let Some(token) = &profile.token {
+        return Ok(Credential::Token(token.clone()));
+    }
+    if let Some(user) = &profile.user {
+        return Ok(Credential::User(user.clone()));
+    }
+    Ok(Credential::None)
 }
 
 /// Where text results go.

@@ -753,6 +753,102 @@ fn tokens_and_basic_auth_are_checked() {
         &[("ARNEB_TOKEN", "arneb_0123456789abcdef_c2VjcmV0c2VjcmV0")],
     );
     assert!(!text(&out.stderr).contains("c2VjcmV0c2VjcmV0"));
+
+    // The first credential found is the one sent: --token-file, --user,
+    // ARNEB_TOKEN, the profile's token, then its user. Each pair below
+    // passes only when the first is used, and fails only when it is.
+    let bad = "arneb_0123456789abcdef_bm90IGEgdG9rZW4";
+    let bad_file = home.path().join("bad-token");
+    std::fs::write(&bad_file, bad).unwrap();
+    let wrong_password = [("ARNEB_PASSWORD", "wrong")];
+    ok(run(
+        &["--token-file", path(&token_file), "--user", "alice"],
+        &wrong_password,
+    ));
+    refused(run(
+        &["--token-file", path(&bad_file), "--user", "alice"],
+        ALICE,
+    ));
+    ok(run(&["--user", "alice"], &[("ARNEB_TOKEN", bad), ALICE[0]]));
+    refused(run(
+        &["--user", "alice"],
+        &[("ARNEB_TOKEN", &token), wrong_password[0]],
+    ));
+    let profile = |token: &str| {
+        std::fs::create_dir_all(home.path().join(".config/arneb")).unwrap();
+        std::fs::write(
+            home.path().join(".config/arneb/config.toml"),
+            format!("[profiles.p]\nserver = \"{url}\"\nuser = \"alice\"\ntoken = \"{token}\"\n"),
+        )
+        .unwrap();
+    };
+    profile(bad);
+    ok(run(&[], &[("ARNEB_TOKEN", &token)]));
+    refused(run(&[], &[]));
+    profile(&token);
+    refused(run(&[], &[("ARNEB_TOKEN", bad)]));
+    // The profile's token before its user.
+    ok(run(&[], &wrong_password));
+    std::fs::write(
+        home.path().join(".config/arneb/config.toml"),
+        format!("[profiles.p]\nserver = \"{url}\"\nuser = \"alice\"\n"),
+    )
+    .unwrap();
+    ok(run(&[], ALICE));
+    refused(run(&[], &wrong_password));
+
+    // A profile's settings stay with its server: the same server under
+    // another name is another server, so the profile's token is not sent,
+    // and its default catalog and schema and its max_rows are not used.
+    let other = format!("http://localhost:{}", server.web_port);
+    std::fs::write(
+        home.path().join(".config/arneb/config.toml"),
+        format!(
+            "[profiles.p]\nserver = \"{url}\"\ntoken = \"{token}\"\ncatalog = \"nope\"\n\
+             schema = \"nope\"\nmax_rows = 1\n"
+        ),
+    )
+    .unwrap();
+    let sql_as = |extra: &[&str], sql: &str, env: &[(&str, &str)]| {
+        let mut args = vec!["sql", "--profile", "p", "--format", "csv"];
+        args.extend_from_slice(extra);
+        args.extend(["-c", sql]);
+        arneb(home.path(), &args, env, None)
+    };
+    let two_rows = "SELECT n FROM file.default.big ORDER BY n LIMIT 2";
+    // On the profile's own server, all of it applies.
+    let out = sql_as(&[], "SELECT count(*) AS c FROM t", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let out = sql_as(&[], two_rows, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("result truncated"));
+    // On another, none of it does.
+    refused(sql_as(&["--server", &other], two_rows, &[]));
+    let out = sql_as(&["--server", &other, "--user", "alice"], two_rows, ALICE);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "n\n0\n1\n");
+    let out = sql_as(
+        &["--server", &other, "--user", "alice"],
+        "SELECT count(*) AS c FROM t",
+        ALICE,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "c\n2\n");
+
+    // A server URL with a password in it is refused, and not echoed.
+    let with_password = format!("http://alice:hunter2@127.0.0.1:{}", server.web_port);
+    let out = arneb(
+        home.path(),
+        &["sql", "--server", &with_password, "-c", "SELECT 1"],
+        &[],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("hunter2"),
+        "{}",
+        text(&out.stderr)
+    );
 }
 
 /// A TLS-terminating proxy in front of the Web port, with a certificate

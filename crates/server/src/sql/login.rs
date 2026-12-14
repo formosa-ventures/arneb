@@ -104,6 +104,8 @@ fn login(args: LoginArgs) -> Result<(), String> {
         ),
         None => existing.ca_cert.clone().filter(|_| same_server),
     };
+    // Before the password is asked for, so the user is told first.
+    warn_if_plain_http(&server);
     let password = if args.password_stdin {
         let mut line = String::new();
         std::io::stdin()
@@ -117,7 +119,6 @@ fn login(args: LoginArgs) -> Result<(), String> {
     if password.is_empty() {
         return Err("the password is empty".to_string());
     }
-    warn_if_plain_http(&server);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

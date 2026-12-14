@@ -211,8 +211,10 @@ max_rows = 10000                         # like --max-rows
 
 `--profile NAME` (or `ARNEB_PROFILE`) picks one; `--server` and the other
 flags override its fields. With only `--server`, the first profile for that
-server is used. A profile's token and user are only ever sent to that
-profile's server.
+server is used. A profile's settings belong to its server: with `--server`
+naming another one, none of them apply (its token and user are not sent, its
+`ca_cert` is not trusted, and its catalog, schema and `max_rows` are not
+used).
 
 ### Remote options
 

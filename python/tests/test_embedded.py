@@ -305,8 +305,11 @@ def test_options(tmp_path):
 
     small = arneb.connect(memory_limit=1)
     small.register("big", pa.table({"x": list(range(100_000))}))
+    # A GROUP BY or ORDER BY spills to disk under the limit and finishes;
+    # an aggregate without GROUP BY keeps its state in memory, so it is
+    # the statement that still runs out of memory.
     with pytest.raises(arneb.OperationalError) as info:
-        small.sql("SELECT x, count(*) FROM big GROUP BY x ORDER BY x")
+        small.sql("SELECT array_agg(x) FROM big")
     assert info.value.sqlstate == "53200"
 
 

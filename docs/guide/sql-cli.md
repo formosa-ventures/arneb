@@ -184,7 +184,11 @@ Profiles live in `~/.config/arneb/config.toml` (`$XDG_CONFIG_HOME/arneb/config.t
 when that is set). `arneb login` writes the profile named by `--profile`
 (or `ARNEB_PROFILE`; `default` otherwise), creates the file with mode 0600
 (its directory 0700), and never prints the token. Logging in again replaces
-the profile's token and revokes the old one. `--token-name` names the token
+the profile's token and revokes the old one on the server that issued it,
+signing in with that token itself, also when the new login is to another
+server or as another user. When that fails (the old server cannot be
+reached, say), `arneb login` warns that the old token is still valid and
+names its id, so it can be revoked there by hand. `--token-name` names the token
 (`arneb-cli` by default) and `--expires-in-days N` gives it an expiry; the
 server says when it keeps tokens in memory only, so they are lost when it
 restarts. `arneb sql` warns when the file can be read by other users.

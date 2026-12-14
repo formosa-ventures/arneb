@@ -643,6 +643,38 @@ fn login_stores_a_token_that_sql_signs_in_with() {
     assert_ne!(renewed, token);
     let tokens = server.get("tokens")["tokens"].as_array().unwrap().len();
     assert_eq!(tokens, 1, "the old token is revoked");
+    assert!(
+        text(&out.stderr).contains("Revoked the previous token"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // So does a login to another server (here the same one under another
+    // name): the old token is revoked on its own server, with itself.
+    let other = format!("http://localhost:{}", server.web_port);
+    let out = login(home.path(), &["--profile", "dev", "--server", &other]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let third = profile_token(home.path(), "dev");
+    let tokens = server.get("tokens")["tokens"].as_array().unwrap().len();
+    assert_eq!(tokens, 1, "the token for the first server is revoked");
+
+    // When the old server cannot be reached, the user is told the old
+    // token is still valid, by its id, never by the token itself.
+    let id = third.split('_').nth(1).unwrap().to_string();
+    let config = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace(&other, "http://127.0.0.1:1");
+    std::fs::write(&file, config).unwrap();
+    let out = login(home.path(), &["--profile", "dev", "--server", &url]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains(&format!("could not revoke the previous token {id}"))
+            && stderr.contains("still valid"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&third), "{stderr}");
+    assert_eq!(server.get("tokens")["tokens"].as_array().unwrap().len(), 2);
 
     // A wrong password stores nothing.
     let out = arneb(

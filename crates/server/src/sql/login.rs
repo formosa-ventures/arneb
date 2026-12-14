@@ -126,10 +126,11 @@ fn login(args: LoginArgs) -> Result<(), String> {
     let client = crate::http_client::client(Duration::from_secs(60), ca_cert.as_deref())?;
     let minted = runtime.block_on(mint(&client, &server, &user, &password, &args))?;
 
-    let old_token = existing
-        .token
-        .clone()
-        .filter(|_| same_server && existing.user.as_deref() == Some(user.as_str()));
+    // The token this one replaces, wherever it was issued: the profile no
+    // longer keeps it, so it is revoked below.
+    let old_token = existing.token.clone().filter(|old| *old != minted.token);
+    let old_server = existing.server.as_deref().map(profile::normalize_server);
+    let old_ca_cert = existing.ca_cert.clone();
     let mut updated = Profile {
         server: Some(server.clone()),
         user: Some(user.clone()),
@@ -145,13 +146,15 @@ fn login(args: LoginArgs) -> Result<(), String> {
     file.profiles.insert(name.clone(), updated);
     file.save(&path)?;
 
-    // The token this one replaces is no longer kept anywhere: revoke it so
-    // it does not linger (best effort; it may already be gone).
-    if let Some(old) = old_token.filter(|old| *old != minted.token) {
-        if let Some(id) = token_id(&old) {
-            let url = format!("{server}/api/v2/tokens/{id}");
-            let revoke = client.delete(url).bearer_auth(&minted.token);
-            let _ = runtime.block_on(async move { revoke.send().await });
+    if let Some(old) = old_token {
+        let revoked = runtime.block_on(revoke_old_token(
+            &old,
+            old_server.as_deref(),
+            old_ca_cert.as_deref(),
+        ));
+        match revoked {
+            Ok(note) => eprintln!("{note}"),
+            Err(why) => eprintln!("Warning: {why}"),
         }
     }
 
@@ -173,6 +176,61 @@ fn login(args: LoginArgs) -> Result<(), String> {
     }
     eprintln!("Run SQL there with: arneb sql --profile {name}");
     Ok(())
+}
+
+/// Revokes `token`, the API token a profile kept before this login, on the
+/// server that issued it (`server`, reached with `ca_cert`), signing in
+/// with the token itself: it may belong to another server or user than
+/// the new one. Returns what to tell the user; an error says the token
+/// is still valid, by its id (never the token).
+async fn revoke_old_token(
+    token: &str,
+    server: Option<&str>,
+    ca_cert: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let Some(id) = token_id(token) else {
+        return Err(
+            "the profile's previous token is not an API token arneb login can revoke; if it \
+             is still valid, revoke it on its server"
+                .to_string(),
+        );
+    };
+    let still_valid = |server: &str, why: &str| {
+        format!(
+            "could not revoke the previous token {id} on {server} ({why}); it is still valid \
+             until it expires: revoke it there (DELETE /api/v2/tokens/{id}, or the Web UI)"
+        )
+    };
+    let Some(server) = server else {
+        return Err(format!(
+            "the profile's previous token {id} named no server, so it was not revoked; if it \
+             is still valid, revoke it on its server"
+        ));
+    };
+    let client = crate::http_client::client(Duration::from_secs(10), ca_cert)
+        .map_err(|e| still_valid(server, &e))?;
+    let response = client
+        .delete(format!("{server}/api/v2/tokens/{id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| still_valid(server, &error_chain(&e)))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(format!("Revoked the previous token {id} on {server}."));
+    }
+    // Refused or unknown: the token no longer signs in (it expired, was
+    // revoked, or the server forgot it), so there is nothing to revoke.
+    if matches!(status.as_u16(), 401 | 404) {
+        return Ok(format!(
+            "The previous token {id} is no longer valid on {server}; nothing to revoke."
+        ));
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(still_valid(
+        server,
+        &crate::http_client::error_message(status, &body),
+    ))
 }
 
 async fn mint(

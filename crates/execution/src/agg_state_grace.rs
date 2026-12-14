@@ -102,7 +102,9 @@ pub(crate) struct PartitionedState {
     parts: Vec<u8>,
     /// Slots `merge_from` reads from `accs` (at least the group count).
     slots: usize,
-    _reservation: MemoryReservation,
+    /// What the state holds. Shrunk as a reload merges groups out of it
+    /// and frees their payloads, so those bytes are counted once.
+    reservation: MemoryReservation,
 }
 
 /// What a state-grace aggregate wrote, for the `arneb::mem` log.
@@ -214,7 +216,7 @@ impl StateGrace {
                 accs,
                 parts,
                 slots,
-                _reservation: reservation,
+                reservation,
             });
         }
         Ok(grace)
@@ -414,6 +416,16 @@ pub(crate) fn take_splits_for_test() -> usize {
 /// among them by key, and the sub-partitions are built in its place, each
 /// under the same bound. Only a partition that cannot be split (one group,
 /// or the depth limit) fails.
+///
+/// The check before the merge sees the group table and the accumulators
+/// sized for every group, which for fixed-size state is the final size.
+/// Variable-size state (`min`/`max` of strings, `array_agg` and
+/// percentiles the rows could not rebuild exactly) is only known as it
+/// merges, and once one state has merged the partition can no longer be
+/// split: a partition that outgrows the bound then fails, however many
+/// groups it holds. The merge hands what it frees in the states over from
+/// their reservations, so only the growth beyond it counts against the
+/// bound.
 pub(crate) struct Reloader {
     shape: Arc<OutputShape>,
     /// `(name, is_count_star, distinct)` of each aggregate.
@@ -607,6 +619,20 @@ impl Reloader {
         if !fits(&mut reservation, bytes, bound)? {
             return too_large(&table, bytes);
         }
+        // Past this point the partition cannot be split, so a refusal
+        // fails the query. What the merge moves out of the states is
+        // handed over from their reservations; only what the partition
+        // holds beyond that is net new, and it is forced up to `bound` as
+        // everywhere else.
+        let mut handed_over = 0usize;
+        let cannot_split = |err: ExecutionError, limit: usize| match err {
+            ExecutionError::ResourceExhausted(msg) => ExecutionError::ResourceExhausted(format!(
+                "aggregate spill partition {} grew past {limit} bytes after its \
+                     partial states merged, so it cannot be split further: {msg}",
+                pending.label
+            )),
+            other => other,
+        };
         for (state, (groups, ids)) in states.iter_mut().zip(groups.iter().zip(&ids_of)) {
             if groups.is_empty() {
                 continue;
@@ -615,6 +641,7 @@ impl Reloader {
             for (&g, &id) in groups.iter().zip(ids) {
                 remap[g as usize] = id;
             }
+            let before: usize = state.accs.iter().map(|a| a.heap_bytes(0)).sum();
             for (acc, from) in accs.iter_mut().zip(&mut state.accs) {
                 acc.merge_from(from.as_ref(), &remap)?;
                 // These groups are done in the state; free what can be.
@@ -622,13 +649,13 @@ impl Reloader {
                     from.release_payloads(g as usize..g as usize + 1);
                 }
             }
-            // Forced: the merged state moved out of the states, whose
-            // reservations still count it, and once one has merged the
-            // partition can no longer be split.
-            let bytes = state_bytes(&table, &accs);
-            if bytes > reservation.size() {
-                reservation.grow(bytes - reservation.size());
-            }
+            let after: usize = state.accs.iter().map(|a| a.heap_bytes(0)).sum();
+            let freed = before.saturating_sub(after).min(state.reservation.size());
+            state.reservation.shrink(freed);
+            handed_over += freed;
+            let limit = bound.saturating_add(handed_over);
+            reserve_partition(&mut reservation, state_bytes(&table, &accs), limit)
+                .map_err(|err| cannot_split(err, limit))?;
         }
         drop(ids_of);
 
@@ -644,19 +671,9 @@ impl Reloader {
                         ExecutionError::InvalidOperation("unknown state grace key".into())
                     })?;
                 self.fold_rows(&mut accs, n, &ids, columns)?;
-                reserve_partition(&mut reservation, state_bytes(&table, &accs), bound).map_err(
-                    |err| match err {
-                        ExecutionError::ResourceExhausted(msg) => {
-                            ExecutionError::ResourceExhausted(format!(
-                                "aggregate spill partition {} grew past {bound} bytes \
-                                 after its partial states merged, so it cannot be \
-                                 split further: {msg}",
-                                pending.label
-                            ))
-                        }
-                        other => other,
-                    },
-                )?;
+                let limit = bound.saturating_add(handed_over);
+                reserve_partition(&mut reservation, state_bytes(&table, &accs), limit)
+                    .map_err(|err| cannot_split(err, limit))?;
             }
         }
         Ok(Built::Output(Box::new(GroupedOutput::new(
@@ -746,6 +763,10 @@ impl Reloader {
         #[cfg(test)]
         SPLITS.with(|s| s.set(s.get() + 1));
 
+        // The split's own memory is deliberately not reserved: the group
+        // ids divided among the parts, and up to `SPLIT_ROWS` gathered rows,
+        // their concatenation and each part's `take`. It is small next to
+        // the bound and freed before any part builds.
         let mut child_groups: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); states.len()]; fanout];
         for (s, (state, groups)) in states.iter().zip(&groups).enumerate() {
             for chunk in groups.chunks(CHUNK) {
@@ -852,6 +873,7 @@ fn write_partitioned(
 mod tests {
     use super::*;
     use crate::memory_pool::GreedyMemoryPool;
+    use arneb_common::types::ColumnInfo;
 
     /// A partition is forced past a full pool up to its bound, and
     /// refused beyond it.
@@ -877,6 +899,155 @@ mod tests {
         ));
         assert_eq!(partition.size(), bound);
         partition.free();
+        other.free();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    const GROUPS: usize = 256;
+    /// Bytes of each group's `max` string in the state.
+    const VALUE: usize = 4096;
+
+    /// A one-partition state grace of `max(v) GROUP BY k` whose state holds
+    /// `GROUPS` strings of `VALUE` bytes (1 MiB, four times the 256 KiB
+    /// bound), reserved against `pool`, then `rows` more input rows of
+    /// `row_value` bytes each for the same keys. The reload runs with a
+    /// zero share, so the bound is the 256 KiB floor.
+    fn max_state_reloader(
+        pool: &Arc<dyn MemoryPool>,
+        rows: usize,
+        row_value: usize,
+    ) -> (Reloader, Vec<PartitionedState>) {
+        use arrow::array::{Int64Array, StringArray};
+        let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(0..GROUPS as i64));
+        let mut gbh = GroupByHash::new();
+        let ids = gbh.get_group_ids(&[keys]).unwrap();
+        let mut acc = aggregate::create_grouped_accumulator("MAX", false, false).unwrap();
+        acc.ensure_capacity(GROUPS);
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..GROUPS).map(|g| format!("{g:0>VALUE$}")),
+        ));
+        acc.add_input(&ids, &values).unwrap();
+        let mut reservation = MemoryConsumer::new("state").register(pool.clone());
+        reservation
+            .try_grow(gbh.heap_bytes() + acc.heap_bytes(0))
+            .unwrap();
+        let columns = [
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, true),
+        ];
+        let mut grace = StateGrace::new(
+            &columns,
+            1,
+            &["MAX".to_string()],
+            1,
+            vec![StateTable {
+                gbh,
+                accs: vec![acc],
+                reservation,
+            }],
+        )
+        .unwrap();
+        if rows > 0 {
+            let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|r| (r % GROUPS) as i64),
+            ));
+            let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|r| format!("z{r:0>row_value$}")),
+            ));
+            grace.add_rows(&[keys, values]).unwrap();
+        }
+        let spill_file = grace.writer.finish().unwrap();
+        let shape = Arc::new(crate::agg_output::OutputShape::new(
+            &[
+                ColumnInfo {
+                    name: "k".into(),
+                    data_type: arneb_common::types::DataType::Int64,
+                    nullable: false,
+                },
+                ColumnInfo {
+                    name: "v".into(),
+                    data_type: arneb_common::types::DataType::Utf8,
+                    nullable: true,
+                },
+            ],
+            None,
+            1,
+            1,
+        ));
+        let reload = Reloader::new(
+            shape,
+            vec![("MAX".to_string(), false, false)],
+            1,
+            true,
+            pool.clone(),
+            0,
+            None,
+            spill_file,
+        );
+        (reload, grace.states)
+    }
+
+    /// The merge hands the string payloads over from the state's
+    /// reservation instead of counting them twice, so a partition whose
+    /// merged state is four times the bound reloads under a full pool, and
+    /// the rows folded after it are bounded by what is net new.
+    #[test]
+    fn merged_state_is_handed_over_not_double_counted() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let (mut reload, mut states) = max_state_reloader(&pool, 64, 64);
+        let held = states[0].reservation.size();
+        assert!(held > 4 * MIN_PARTITION_BOUND, "state holds {held}");
+        // The rest of the query fills the pool.
+        let mut other = MemoryConsumer::new("other").register(pool.clone());
+        other.try_grow((8 << 20) - pool.reserved()).unwrap();
+        let before = pool.reserved();
+
+        let mut out = reload
+            .next_partition(&mut states)
+            .unwrap()
+            .expect("the partition builds");
+        // The state gave its payloads back: what it still holds is its
+        // keys and slots, a small part of what it held.
+        let left = states[0].reservation.size();
+        assert!(left < held / 4, "state still holds {left} of {held}");
+        // Net growth past the full pool stays within the bound.
+        let grew = pool.reserved().saturating_sub(before);
+        assert!(
+            grew <= MIN_PARTITION_BOUND,
+            "the reload forced {grew} bytes past a full pool"
+        );
+        assert_eq!(take_splits_for_test(), 0);
+        let mut groups = 0;
+        while let Some(batch) = out.next_batch().unwrap() {
+            groups += batch.num_rows();
+        }
+        assert_eq!(groups, GROUPS);
+        drop(out);
+        assert!(reload.next_partition(&mut states).unwrap().is_none());
+        drop(states);
+        other.free();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Rows folded after the merge that grow the partition past the bound
+    /// (beyond what the states handed over) fail: the forced growth is
+    /// bounded even though the partition can no longer be split.
+    #[test]
+    fn growth_after_the_merge_is_bounded() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        // 512 rows of 2 KiB each replace the 4 KiB maxima... with larger
+        // ("z" sorts after digits) strings: 1 MiB of net growth.
+        let (mut reload, mut states) = max_state_reloader(&pool, 2 * GROUPS, 2 * VALUE);
+        let mut other = MemoryConsumer::new("other").register(pool.clone());
+        other.try_grow((8 << 20) - pool.reserved()).unwrap();
+        let err = reload.next_partition(&mut states).err().expect("refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ExecutionError::ResourceExhausted(_))
+                && msg.contains("after its partial states merged"),
+            "{msg}"
+        );
+        drop(states);
         other.free();
         assert_eq!(pool.reserved(), 0);
     }

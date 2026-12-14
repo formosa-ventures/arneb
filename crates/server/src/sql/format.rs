@@ -439,15 +439,6 @@ pub(crate) fn quote_ident(name: &str) -> String {
     }
 }
 
-/// Whether a column of this type can hold NULL, as `\d` shows it.
-pub(crate) fn nullable(field: &arrow::datatypes::Field) -> &'static str {
-    if field.is_nullable() {
-        "YES"
-    } else {
-        "NO"
-    }
-}
-
 /// Makes an all-`varchar` result from rows of text, for meta commands.
 pub(crate) fn text_result(columns: &[&str], rows: Vec<Vec<String>>) -> (SchemaRef, RecordBatch) {
     use std::sync::Arc;

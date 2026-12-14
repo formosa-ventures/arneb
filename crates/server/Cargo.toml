@@ -52,6 +52,8 @@ clap_complete = { workspace = true }
 # `arneb sql`: the embedded engine and the REPL's line editor
 arneb = { path = "../arneb" }
 rustyline = { version = "19", default-features = false, features = ["with-file-history", "derive"] }
+# `arneb login` / `arneb sql --user`: read a password without echo
+rpassword = "7"
 
 # Logging
 tracing = { workspace = true }
@@ -115,3 +117,5 @@ arneb-connectors = { path = "../connectors" }
 orc-rust = { workspace = true }
 # Cross-checks the connection_url redaction against the driver's parser.
 tokio-postgres.workspace = true
+# A test CA for `arneb sql --server https://... --ca-cert` (tests/sql_remote.rs).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }

@@ -68,6 +68,11 @@ pub(crate) struct McpArgs {
     /// `ARNEB_TOKEN`.
     #[arg(long, value_name = "PATH", requires = "url")]
     token_file: Option<PathBuf>,
+
+    /// Trust the CA certificates in this PEM file for --url's TLS
+    /// certificate, besides the system's.
+    #[arg(long, value_name = "PATH", requires = "url")]
+    ca_cert: Option<PathBuf>,
 }
 
 /// Runs `arneb mcp` until the client closes stdin; returns the exit status.
@@ -85,7 +90,7 @@ pub(crate) fn run(args: McpArgs) -> i32 {
     };
     let result = runtime.block_on(async {
         match args.url.clone() {
-            Some(url) => proxy(&url, token(&args)?, args.timeout).await,
+            Some(url) => proxy(&url, token(&args)?, args.timeout, args.ca_cert.as_deref()).await,
             None => local(&args).await,
         }
     });
@@ -103,17 +108,8 @@ pub(crate) fn run(args: McpArgs) -> i32 {
 
 /// The bearer token for proxy mode.
 fn token(args: &McpArgs) -> Result<String, String> {
-    let token = match &args.token_file {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read --token-file {}: {e}", path.display()))?,
-        None => std::env::var("ARNEB_TOKEN")
-            .map_err(|_| "--url needs a token: set ARNEB_TOKEN or pass --token-file".to_string())?,
-    };
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err("the token for --url is empty".to_string());
-    }
-    Ok(token)
+    crate::http_client::token(args.token_file.as_deref())?
+        .ok_or_else(|| "--url needs a token: set ARNEB_TOKEN or pass --token-file".to_string())
 }
 
 /// The data files `path` names: itself, or a directory's data files in
@@ -244,13 +240,19 @@ fn local_state(
 /// server's replies to stdout, one per line. `/mcp` is stateless, so each
 /// message is its own POST; requests are sent as they arrive and their
 /// replies written as they come back.
-async fn proxy(url: &str, token: String, timeout_secs: u64) -> Result<(), String> {
+async fn proxy(
+    url: &str,
+    token: String,
+    timeout_secs: u64,
+    ca_cert: Option<&Path>,
+) -> Result<(), String> {
     relay_lines(
         tokio::io::stdin(),
         tokio::io::stdout(),
         url,
         token,
         timeout_secs,
+        ca_cert,
     )
     .await
 }
@@ -263,15 +265,13 @@ pub(crate) async fn relay_lines<R, W>(
     url: &str,
     token: String,
     timeout_secs: u64,
+    ca_cert: Option<&Path>,
 ) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("cannot start an HTTP client: {e}"))?;
+    let client = crate::http_client::client(std::time::Duration::from_secs(timeout_secs), ca_cert)?;
     let out = Arc::new(tokio::sync::Mutex::new(output));
     let mut lines = BufReader::new(input).lines();
     let mut tasks = tokio::task::JoinSet::new();

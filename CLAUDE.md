@@ -32,6 +32,9 @@ cargo run --bin arneb -- serve --config path/to/config.toml
 # SQL on the embedded engine: no server, no config (docs/guide/sql-cli.md)
 cargo run --bin arneb -- sql data.parquet other.csv          # REPL with both files as tables
 cargo run --bin arneb -- sql -c "SELECT 1" --format json     # run and exit (also -f FILE or stdin)
+cargo run --bin arneb -- sql --server https://host:6432 --user alice   # same REPL on a server over /api/v2 (or ARNEB_TOKEN, --token-file, --ca-cert)
+cargo run --bin arneb -- login --server https://host:6432 --user alice # mint an API token into ~/.config/arneb/config.toml (0600)
+cargo run --bin arneb -- sql --profile default               # REPL on the profile's server with its stored token
 cargo run --bin arneb -- mcp ./data                          # MCP over stdio on the embedded engine (read-only; --allow-write)
 cargo run --bin arneb -- mcp --url https://host/mcp          # MCP over stdio relayed to a server (token in ARNEB_TOKEN)
 

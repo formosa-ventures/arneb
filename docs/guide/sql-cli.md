@@ -2,7 +2,9 @@
 
 `arneb sql` runs SQL on the embedded engine: no server, no configuration
 file. Name data files and they become tables. Use it as a REPL, or run
-statements from `-c`, `-f` or stdin in a script.
+statements from `-c`, `-f` or stdin in a script. With `--server` or
+`--profile`, the same REPL runs statements on a server instead (see
+[Remote mode](#remote-mode)).
 
 ```text
 $ arneb sql data/trips.parquet data/zones.csv
@@ -118,5 +120,128 @@ piped to a pager, it includes the time spent reading.
   `512MiB`, or bytes) caps what statements use, so joins, aggregations and
   sorts spill to disk. A statement that fails part-way has already written
   the rows before the failure.
-- Statements run on this machine. Remote mode (`arneb sql --server ...`) is
-  planned.
+- In local mode, statements run on this machine. See
+  [Remote mode](#remote-mode) for its own limits.
+
+## Remote mode
+
+`arneb sql --server URL` runs statements on a server, through its
+[HTTP API](/guide/http-api) on the Web port (pgwire port + 1000, for
+example `6432`). It is the same REPL, with the same meta commands, output
+formats, `-c` / `-f` / stdin and exit codes. Nothing needs to be enabled on
+the server.
+
+```text
+$ arneb sql --server https://db.example.com:6432 --user alice --catalog datalake --schema tpch
+Password for alice at https://db.example.com:6432:
+arneb 0.3.4 (remote: https://db.example.com:6432 as alice (basic)). Enter .help for help.
+Using datalake.tpch.
+arneb> SELECT l_returnflag, count(*) FROM lineitem GROUP BY 1;
+```
+
+Each statement is submitted to `POST /api/v2/statements`, polled until it
+ends, and its rows fetched page by page; it is then released on the server.
+**Ctrl-C** cancels it on the server (`DELETE /api/v2/statements/{id}`) and
+the REPL carries on. Rows arrive as JSON with the columns' SQL types and are
+turned back into the same Arrow types, so a result prints exactly as it
+would in local mode. A value of a type `arneb sql` cannot rebuild (an
+interval, say), or a nested value the server cut short, is shown as text.
+A failed statement prints the server's message, as local mode prints its
+own.
+
+### Signing in
+
+Credentials, the first one found:
+
+| Source | Sent as |
+|---|---|
+| `--token-file PATH` | `Authorization: Bearer` with the API token in the file |
+| `--user USER` | HTTP Basic; the password comes from `ARNEB_PASSWORD`, or is asked for without echo |
+| `ARNEB_TOKEN` | `Authorization: Bearer` |
+| the profile's `token`, then its `user` | as above |
+
+With none of them, no credentials are sent, which works against a server
+with `[auth] type = "none"`. Use `https://` beyond your own machine: the
+Web port serves plain HTTP, so put TLS in front of it (`arneb sql` warns when
+it sends credentials over plain HTTP to another host). `--ca-cert PATH`
+trusts the CA certificates in a PEM file, besides the system's roots, for a
+certificate from a private CA.
+
+### `arneb login` and profiles
+
+`arneb login` signs in with a user and password, has the server issue an
+[API token](/guide/http-api#api-tokens) (`POST /api/v2/tokens`), and saves
+it in a profile:
+
+```bash
+arneb login --server https://db.example.com:6432 --user alice     # asks for the password
+echo "$PASSWORD" | arneb login --server https://db.example.com:6432 --user alice --password-stdin
+arneb sql --profile default                     # signs in with the saved token
+arneb sql --server https://db.example.com:6432  # so does the profile for this server
+```
+
+Profiles live in `~/.config/arneb/config.toml` (`$XDG_CONFIG_HOME/arneb/config.toml`
+when that is set). `arneb login` writes the profile named by `--profile`
+(or `ARNEB_PROFILE`; `default` otherwise), creates the file with mode 0600
+(its directory 0700), and never prints the token. Logging in again replaces
+the profile's token and revokes the old one. `--token-name` names the token
+(`arneb-cli` by default) and `--expires-in-days N` gives it an expiry; the
+server says when it keeps tokens in memory only, so they are lost when it
+restarts. `arneb sql` warns when the file can be read by other users.
+
+A profile may also be written by hand:
+
+```toml
+[profiles.prod]
+server = "https://db.example.com:6432"   # the Web port
+user = "alice"                           # for Basic, or the next arneb login
+token = "arneb_…"                        # written by arneb login
+ca_cert = "/etc/arneb/ca.pem"            # like --ca-cert
+catalog = "datalake"                     # like --catalog
+schema = "tpch"                          # like --schema
+max_rows = 10000                         # like --max-rows
+```
+
+`--profile NAME` (or `ARNEB_PROFILE`) picks one; `--server` and the other
+flags override its fields. With only `--server`, the first profile for that
+server is used. A profile's token and user are only ever sent to that
+profile's server.
+
+### Remote options
+
+| Option | Does |
+|---|---|
+| `--server URL` | The server's Web port, e.g. `https://db.example.com:6432` |
+| `--profile NAME` | Use this profile (also `ARNEB_PROFILE`) |
+| `--user USER` | Sign in with Basic as `USER` |
+| `--token-file PATH` | Read the API token from a file |
+| `--ca-cert PATH` | Trust the CA certificates in this PEM file |
+| `--catalog NAME`, `--schema NAME` | The default catalog and schema for unqualified names |
+| `--max-rows N` | Rows a statement keeps (the server's `default_max_rows`, 1000, when unset) |
+
+Data file arguments and `--memory-limit` are for local mode, and the remote
+options need `--server` or `--profile`: either mistake exits with status 2,
+as does a server that cannot be reached or refuses the credentials.
+
+### What differs on a server
+
+- Each statement runs in its own session on the server, so session
+  statements (`SET SESSION`, `PREPARE`, ...) fail. `USE catalog.schema` (or
+  `USE schema`) is handled by `arneb sql` itself: it checks the schema
+  exists and makes it the default for the statements after it.
+- `.tables` lists the tables of the default schema, and `\d` / `.schema`
+  take `table`, `schema.table` or `catalog.schema.table`. Types are the
+  server's SQL types.
+- The server keeps at most `max_rows` rows of a result (`--max-rows`, up to
+  its configured ceiling, 10000 by default), and limits the bytes it keeps
+  and the length of a value (see
+  [Limits and truncation](/guide/http-api#limits-and-truncation)). When a
+  result is cut, `arneb sql` prints the rows it got and a warning on
+  stderr. Add a `LIMIT`, a filter or an aggregate for large results.
+- DDL and DML are not supported over the HTTP API yet: they fail with the
+  server's error.
+- A result is held in memory until its last page arrives, then written.
+- A statement in a long computation that does not yield (a large cross
+  join) may finish its current step before the server acts on the cancel;
+  `arneb sql` waits up to 5 seconds for the server to confirm, then warns
+  that it may still be running.

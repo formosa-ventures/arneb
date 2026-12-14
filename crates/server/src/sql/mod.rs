@@ -1,15 +1,22 @@
-//! `arneb sql`: SQL on the embedded engine, with no server and no config.
+//! `arneb sql`: SQL on the embedded engine, with no server and no config,
+//! or on a server through `/api/v2` (`--server` / `--profile`; see
+//! [`remote`]).
 //!
 //! Runs a REPL when stdin is a terminal, and otherwise the statements
 //! from `-c`, `-f` or stdin. Data files named on the command line become
 //! tables. Exits non-zero when a statement or command fails, so scripts
-//! can rely on it.
+//! can rely on it. Local and remote sessions share the REPL, the meta
+//! commands and the output formats.
 
 mod format;
+pub(crate) mod login;
+pub(crate) mod profile;
+mod remote;
 mod split;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
@@ -26,7 +33,9 @@ use split::{split, Item};
 pub(crate) struct SqlArgs {
     /// Data files to open as tables, each named after its file
     /// (`data/trips.parquet` is `trips`): Parquet, CSV with a header, or
-    /// NDJSON (`.json`, `.ndjson`, `.jsonl`; loaded into memory).
+    /// NDJSON (`.json`, `.ndjson`, `.jsonl`; loaded into memory). Local
+    /// mode only.
+    #[arg(conflicts_with_all = ["server", "profile"])]
     files: Vec<String>,
 
     /// Run these statements and exit (may be given more than once).
@@ -54,8 +63,49 @@ pub(crate) struct SqlArgs {
     /// Cap the memory statements use (e.g. 4GB, 512MiB, or bytes); joins,
     /// aggregations and sorts spill to disk to stay under it. Unlimited
     /// by default.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    #[arg(long, value_name = "SIZE", value_parser = parse_size,
+          conflicts_with_all = ["server", "profile"])]
     memory_limit: Option<usize>,
+
+    /// Run statements on this server instead (remote mode): the URL of its
+    /// Web port, e.g. https://db.example.com:6432. Credentials come from
+    /// --token-file, --user, ARNEB_TOKEN, or the profile for this server.
+    #[arg(long, value_name = "URL", help_heading = "Remote mode")]
+    server: Option<String>,
+
+    /// Use this profile from ~/.config/arneb/config.toml (remote mode;
+    /// also ARNEB_PROFILE). `arneb login` writes one.
+    #[arg(long, value_name = "NAME", help_heading = "Remote mode")]
+    profile: Option<String>,
+
+    /// Sign in as this user with HTTP Basic; the password comes from
+    /// ARNEB_PASSWORD, or is asked for.
+    #[arg(long, value_name = "USER", help_heading = "Remote mode")]
+    user: Option<String>,
+
+    /// Read the API token from this file instead of ARNEB_TOKEN or the
+    /// profile.
+    #[arg(long, value_name = "PATH", help_heading = "Remote mode")]
+    token_file: Option<PathBuf>,
+
+    /// Trust the CA certificates in this PEM file for the server's TLS
+    /// certificate, besides the system's.
+    #[arg(long, value_name = "PATH", help_heading = "Remote mode")]
+    ca_cert: Option<PathBuf>,
+
+    /// Default catalog for unqualified table names.
+    #[arg(long, value_name = "NAME", help_heading = "Remote mode")]
+    catalog: Option<String>,
+
+    /// Default schema for unqualified table names.
+    #[arg(long, value_name = "NAME", help_heading = "Remote mode")]
+    schema: Option<String>,
+
+    /// Rows a statement keeps for the client (the server's default when
+    /// unset; the server refuses more than its max_rows).
+    #[arg(long, value_name = "N", help_heading = "Remote mode",
+          value_parser = clap::value_parser!(u64).range(1..))]
+    max_rows: Option<u64>,
 }
 
 /// Exit status after a failed statement or command.
@@ -74,6 +124,7 @@ SQL statements end with ';' and may span lines. Meta commands:
   \\timing [on|off]      show or toggle statement run times (also .timer)
   .help, \\?             this help
   .quit, \\q             exit (or Ctrl-D)
+  USE CATALOG.SCHEMA    (remote mode) the default for unqualified names
 Ctrl-C cancels a running statement.";
 
 /// Runs `arneb sql` and returns the process exit status.
@@ -147,6 +198,114 @@ pub(crate) fn run(args: SqlArgs) -> i32 {
     0
 }
 
+/// The server `args` name (`--server`, `--profile` or `ARNEB_PROFILE`),
+/// with its credentials and defaults; `None` for local mode.
+///
+/// Credentials, first found: `--token-file`, `--user` (Basic), `ARNEB_TOKEN`,
+/// then the profile's token or user. A profile's token is only ever sent
+/// to that profile's server.
+fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
+    // `ARNEB_PROFILE` does not turn a local command line (data files, a
+    // memory limit) into a remote one.
+    let local_only = !args.files.is_empty() || args.memory_limit.is_some();
+    let profile_name = args.profile.clone().or_else(|| {
+        std::env::var("ARNEB_PROFILE")
+            .ok()
+            .filter(|p| !p.trim().is_empty() && !local_only)
+    });
+    if args.server.is_none() && profile_name.is_none() {
+        for (set, flag) in [
+            (args.user.is_some(), "--user"),
+            (args.token_file.is_some(), "--token-file"),
+            (args.ca_cert.is_some(), "--ca-cert"),
+            (args.catalog.is_some(), "--catalog"),
+            (args.schema.is_some(), "--schema"),
+            (args.max_rows.is_some(), "--max-rows"),
+        ] {
+            if set {
+                return Err(format!(
+                    "{flag} is for remote mode: name the server with --server or --profile"
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    let path = profile::path();
+    let file = match &path {
+        Ok(path) => profile::ProfileFile::load(path)?,
+        Err(e) if profile_name.is_some() => return Err(e.clone()),
+        Err(_) => profile::ProfileFile::default(),
+    };
+    let profile = match &profile_name {
+        Some(name) => file.get(name).cloned().ok_or_else(|| {
+            format!(
+                "no profile {name} in {}: create it with arneb login --profile {name} \
+                 --server URL",
+                path.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            )
+        })?,
+        None => args
+            .server
+            .as_deref()
+            .and_then(|server| file.for_server(server))
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let server = match (&args.server, &profile.server) {
+        (Some(server), _) => server.clone(),
+        (None, Some(server)) => server.clone(),
+        (None, None) => {
+            return Err(format!(
+                "profile {} names no server: add server = \"https://...\" to it, or pass \
+                 --server",
+                profile_name.unwrap_or_default()
+            ))
+        }
+    };
+    // The profile's credentials belong to its server.
+    let same_server = profile
+        .server
+        .as_deref()
+        .is_some_and(|s| profile::normalize_server(s) == profile::normalize_server(&server));
+    let file_token = match &args.token_file {
+        Some(path) => crate::http_client::token(Some(path))?,
+        None => None,
+    };
+    let auth = if let Some(token) = file_token {
+        remote::Auth::Token(token)
+    } else if let Some(user) = &args.user {
+        remote::Auth::Basic {
+            user: user.clone(),
+            password: login::password(user, &server)?,
+        }
+    } else if let Some(token) = crate::http_client::token(None)? {
+        remote::Auth::Token(token)
+    } else if let (true, Some(token)) = (same_server, &profile.token) {
+        remote::Auth::Token(token.clone())
+    } else if let (true, Some(user)) = (same_server, &profile.user) {
+        remote::Auth::Basic {
+            user: user.clone(),
+            password: login::password(user, &server)?,
+        }
+    } else {
+        remote::Auth::None
+    };
+    if !matches!(auth, remote::Auth::None) {
+        login::warn_if_plain_http(&server);
+    }
+    remote::Remote::new(
+        &server,
+        auth,
+        args.ca_cert.as_deref().or(profile.ca_cert.as_deref()),
+        args.catalog.clone().or(profile.catalog),
+        args.schema.clone().or(profile.schema),
+        args.max_rows.map(|n| n as usize).or(profile.max_rows),
+    )
+    .map(Some)
+}
+
 /// Where text results go.
 enum Output {
     Stdout,
@@ -164,8 +323,16 @@ enum Flow {
     Quit,
 }
 
+/// Where statements run.
+enum Backend {
+    /// The embedded engine, in this process.
+    Local(arneb::Connection),
+    /// A server, through `/api/v2`.
+    Remote(remote::Remote),
+}
+
 struct Session {
-    conn: arneb::Connection,
+    backend: Backend,
     /// Always `Some` until the session is dropped.
     runtime: Option<tokio::runtime::Runtime>,
     format: OutputFormat,
@@ -210,17 +377,23 @@ impl Session {
             .enable_all()
             .build()
             .map_err(|e| format!("cannot start a runtime: {e}"))?;
-        // The connection's statements run as tasks on this runtime.
-        let conn = {
-            let _guard = runtime.enter();
-            let mut options = arneb::OpenOptions::default();
-            if let Some(bytes) = args.memory_limit {
-                options = options.with_memory_limit(bytes);
+        let backend = match connect(args)? {
+            Some(remote) => {
+                runtime.block_on(remote.whoami())?;
+                Backend::Remote(remote)
             }
-            arneb::Connection::open_in_memory_with(options).map_err(|e| e.to_string())?
+            // The connection's statements run as tasks on this runtime.
+            None => Backend::Local({
+                let _guard = runtime.enter();
+                let mut options = arneb::OpenOptions::default();
+                if let Some(bytes) = args.memory_limit {
+                    options = options.with_memory_limit(bytes);
+                }
+                arneb::Connection::open_in_memory_with(options).map_err(|e| e.to_string())?
+            }),
         };
         Ok(Self {
-            conn,
+            backend,
             runtime: Some(runtime),
             format: args.format,
             output: match &args.output {
@@ -244,7 +417,10 @@ impl Session {
 
     /// Registers the data file `path` as a table named after the file.
     fn open_file(&mut self, path: &str) -> Result<(), String> {
-        let conn = self.conn.clone();
+        let Backend::Local(conn) = &self.backend else {
+            return Err(format!("cannot open {path} in remote mode"));
+        };
+        let conn = conn.clone();
         self.block_on(register_file(&conn, path))
     }
 
@@ -288,17 +464,24 @@ impl Session {
     }
 
     fn run_sql(&mut self, sql: &str) -> Result<(), String> {
+        match &self.backend {
+            Backend::Local(_) => self.run_local(sql),
+            Backend::Remote(_) => self.run_remote(sql),
+        }
+    }
+
+    fn run_local(&mut self, sql: &str) -> Result<(), String> {
+        let Backend::Local(conn) = &self.backend else {
+            unreachable!("called for a local session")
+        };
+        let conn = conn.clone();
         let started = Instant::now();
         // Started now; dropping the stream (an error below, Ctrl-C) stops it.
         let mut stream = {
             let _guard = self.runtime.as_ref().map(|r| r.enter());
-            self.conn.sql_stream(sql)
+            conn.sql_stream(sql)
         };
-        let parquet_path = match (&self.format, &self.output) {
-            (OutputFormat::Parquet, Output::File { path, .. }) => Some(path.clone()),
-            _ => None,
-        };
-        let mut writer = format::ResultWriter::new(self.format, parquet_path.as_deref());
+        let mut writer = self.result_writer();
         let mut first_batch_ms = None;
         let mut rows = 0usize;
         loop {
@@ -311,25 +494,11 @@ impl Session {
             let Some(batch) = next else { break };
             first_batch_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             rows += batch.num_rows();
-            self.check_parquet_output(&writer)?;
-            if writer.writes_file() {
-                writer.write(&batch, &mut std::io::sink())?;
-            } else {
-                self.with_output(|out| writer.write(&batch, out))?;
-            }
+            self.write_batch(&mut writer, &batch)?;
         }
         let elapsed = started.elapsed();
         let schema = stream.schema().expect("an ended stream knows its columns");
-        // A statement with no result columns (`CREATE TABLE`, `DROP TABLE`)
-        // has nothing to show.
-        if !schema.fields().is_empty() {
-            self.check_parquet_output(&writer)?;
-            if writer.writes_file() {
-                writer.finish(&schema, &mut std::io::sink())?;
-            } else {
-                self.with_output(|out| writer.finish(&schema, out))?;
-            }
-        }
+        self.finish_result(writer, &schema)?;
         if self.timing {
             eprintln!("Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
         }
@@ -339,10 +508,102 @@ impl Session {
             rows,
             first_batch_ms = first_batch_ms.unwrap_or(0),
             elapsed_ms = started.elapsed().as_millis() as u64,
-            engine_pool_peak_bytes = self.conn.engine().memory_pool().reserved_peak(),
+            engine_pool_peak_bytes = conn.engine().memory_pool().reserved_peak(),
             "statement output complete"
         );
         Ok(())
+    }
+
+    /// Runs `sql` on the server: submit, poll, fetch every page, and on
+    /// Ctrl-C cancel it there. `USE` sets the session's default schema,
+    /// since each statement over `/api/v2` runs in its own session.
+    fn run_remote(&mut self, sql: &str) -> Result<(), String> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .expect("the runtime lives as long as the session");
+        let Backend::Remote(remote) = &mut self.backend else {
+            unreachable!("called for a remote session")
+        };
+        if let Some(target) = remote::use_target(sql) {
+            return runtime.block_on(remote.use_schema(target));
+        }
+        let started = Instant::now();
+        let running = Mutex::new(None);
+        let remote = &*remote;
+        let result = runtime.block_on(async {
+            tokio::select! {
+                result = remote.query(sql, &running) => result,
+                _ = tokio::signal::ctrl_c() => {
+                    let id = running.lock().expect("not poisoned").take();
+                    if let Some(id) = id {
+                        if !remote.cancel(&id).await {
+                            eprintln!(
+                                "Warning: the server did not confirm the cancel; statement \
+                                 {id} may still be running"
+                            );
+                        }
+                    }
+                    Err("statement cancelled".to_string())
+                }
+            }
+        })?;
+        let elapsed = started.elapsed();
+        for warning in &result.warnings {
+            eprintln!("Warning: {warning}");
+        }
+        let mut writer = self.result_writer();
+        if let Some(batch) = &result.batch {
+            if batch.num_rows() > 0 {
+                self.write_batch(&mut writer, batch)?;
+            }
+        }
+        self.finish_result(writer, &result.schema)?;
+        if self.timing {
+            eprintln!("Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+        }
+        Ok(())
+    }
+
+    /// A writer for one result in the current format.
+    fn result_writer(&self) -> format::ResultWriter {
+        let parquet_path = match (&self.format, &self.output) {
+            (OutputFormat::Parquet, Output::File { path, .. }) => Some(path.clone()),
+            _ => None,
+        };
+        format::ResultWriter::new(self.format, parquet_path.as_deref())
+    }
+
+    /// Writes one batch of a result where results go.
+    fn write_batch(
+        &mut self,
+        writer: &mut format::ResultWriter,
+        batch: &RecordBatch,
+    ) -> Result<(), String> {
+        self.check_parquet_output(writer)?;
+        if writer.writes_file() {
+            writer.write(batch, &mut std::io::sink())
+        } else {
+            self.with_output(|out| writer.write(batch, out))
+        }
+    }
+
+    /// Ends a result. A statement with no result columns (`CREATE TABLE`,
+    /// `DROP TABLE`) has nothing to show.
+    fn finish_result(
+        &mut self,
+        writer: format::ResultWriter,
+        schema: &SchemaRef,
+    ) -> Result<(), String> {
+        if schema.fields().is_empty() {
+            return Ok(());
+        }
+        self.check_parquet_output(&writer)?;
+        if writer.writes_file() {
+            writer.finish(schema, &mut std::io::sink())
+        } else {
+            self.with_output(|out| writer.finish(schema, out))
+        }
     }
 
     /// Parquet output needs a file to write.
@@ -488,27 +749,47 @@ impl Session {
         Ok(Flow::Continue)
     }
 
+    fn tables(&self) -> Result<Vec<String>, String> {
+        match &self.backend {
+            Backend::Local(conn) => Ok(self.block_on(conn.tables())),
+            Backend::Remote(remote) => self.block_on(remote.tables()),
+        }
+    }
+
     fn list_tables(&mut self) -> Result<(), String> {
-        let tables = self.block_on(self.conn.tables());
+        let tables = self.tables()?;
         self.emit_rows(&["name"], tables.into_iter().map(|t| vec![t]).collect())
     }
 
-    fn table_schema(&self, table: &str) -> Result<SchemaRef, String> {
-        self.block_on(self.conn.table_schema(table))
-            .map_err(|e| e.to_string())
+    /// `table`'s full name as `.schema` writes it, and its columns.
+    fn columns(&self, table: &str) -> Result<(String, Vec<remote::DescribedColumn>), String> {
+        match &self.backend {
+            Backend::Local(conn) => {
+                let schema = self
+                    .block_on(conn.table_schema(table))
+                    .map_err(|e| e.to_string())?;
+                let columns = schema
+                    .fields()
+                    .iter()
+                    .map(|f| remote::DescribedColumn {
+                        name: f.name().clone(),
+                        type_name: format::sql_type(f.data_type()),
+                        nullable: f.is_nullable(),
+                    })
+                    .collect();
+                Ok((format::quote_ident(table), columns))
+            }
+            Backend::Remote(remote) => self.block_on(remote.describe(table)),
+        }
     }
 
     fn describe(&mut self, table: &str) -> Result<(), String> {
-        let schema = self.table_schema(table)?;
-        let rows = schema
-            .fields()
-            .iter()
-            .map(|f| {
-                vec![
-                    f.name().clone(),
-                    format::sql_type(f.data_type()),
-                    format::nullable(f).to_string(),
-                ]
+        let (_, columns) = self.columns(table)?;
+        let rows = columns
+            .into_iter()
+            .map(|c| {
+                let nullable = if c.nullable { "YES" } else { "NO" };
+                vec![c.name, c.type_name, nullable.to_string()]
             })
             .collect();
         self.emit_rows(&["column", "type", "nullable"], rows)
@@ -517,26 +798,24 @@ impl Session {
     fn show_schema(&mut self, table: Option<&str>) -> Result<(), String> {
         let tables = match table {
             Some(table) => vec![table.to_string()],
-            None => self.block_on(self.conn.tables()),
+            None => self.tables()?,
         };
         let mut text = String::new();
         for table in tables {
-            let schema = self.table_schema(&table)?;
-            let columns: Vec<String> = schema
-                .fields()
+            let (name, columns) = self.columns(&table)?;
+            let columns: Vec<String> = columns
                 .iter()
-                .map(|f| {
-                    let not_null = if f.is_nullable() { "" } else { " NOT NULL" };
+                .map(|c| {
+                    let not_null = if c.nullable { "" } else { " NOT NULL" };
                     format!(
                         "  {} {}{not_null}",
-                        format::quote_ident(f.name()),
-                        format::sql_type(f.data_type())
+                        format::quote_ident(&c.name),
+                        c.type_name
                     )
                 })
                 .collect();
             text.push_str(&format!(
-                "CREATE TABLE {} (\n{}\n);\n",
-                format::quote_ident(&table),
+                "CREATE TABLE {name} (\n{}\n);\n",
                 columns.join(",\n")
             ));
         }
@@ -545,13 +824,31 @@ impl Session {
 
     /// The interactive loop: reads statements until `.quit` or Ctrl-D.
     fn repl(&mut self) {
-        let tables = self.block_on(self.conn.tables());
-        println!(
-            "arneb {} (embedded, in memory). Enter .help for help.",
-            env!("CARGO_PKG_VERSION")
-        );
-        if !tables.is_empty() {
-            println!("Tables: {}", tables.join(", "));
+        match &self.backend {
+            Backend::Local(conn) => {
+                let tables = self.block_on(conn.tables());
+                println!(
+                    "arneb {} (embedded, in memory). Enter .help for help.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                if !tables.is_empty() {
+                    println!("Tables: {}", tables.join(", "));
+                }
+            }
+            Backend::Remote(remote) => {
+                let who = self
+                    .block_on(remote.whoami())
+                    .map(|(user, via)| format!(" as {user} ({via})"))
+                    .unwrap_or_default();
+                println!(
+                    "arneb {} (remote: {}{who}). Enter .help for help.",
+                    env!("CARGO_PKG_VERSION"),
+                    remote.server()
+                );
+                if let (Some(catalog), Some(schema)) = (&remote.catalog, &remote.schema) {
+                    println!("Using {catalog}.{schema}.");
+                }
+            }
         }
 
         let mut editor = match rustyline::Editor::<InputHelper, _>::new() {

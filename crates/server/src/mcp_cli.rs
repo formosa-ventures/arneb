@@ -245,12 +245,35 @@ fn local_state(
 /// message is its own POST; requests are sent as they arrive and their
 /// replies written as they come back.
 async fn proxy(url: &str, token: String, timeout_secs: u64) -> Result<(), String> {
+    relay_lines(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        url,
+        token,
+        timeout_secs,
+    )
+    .await
+}
+
+/// [`proxy`] over any line-oriented input and output (stdin and stdout in
+/// `arneb mcp`; in-memory pipes in tests).
+pub(crate) async fn relay_lines<R, W>(
+    input: R,
+    output: W,
+    url: &str,
+    token: String,
+    timeout_secs: u64,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("cannot start an HTTP client: {e}"))?;
-    let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let out = Arc::new(tokio::sync::Mutex::new(output));
+    let mut lines = BufReader::new(input).lines();
     let mut tasks = tokio::task::JoinSet::new();
     while let Some(line) = lines
         .next_line()

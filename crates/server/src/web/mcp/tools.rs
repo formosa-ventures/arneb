@@ -3623,4 +3623,424 @@ mod tests {
         .await;
         assert_eq!(audit["entries"][0]["target"], "erin", "{audit}");
     }
+
+    // ----- Resources and prompts (#379) -----
+
+    /// A JSON-RPC request as `user`; the whole response.
+    async fn rpc_as(f: &Fixture, user: &str, method: &str, params: Value) -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let (auth_header, auth_value) = authn(f, user);
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:6432")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18")
+            .header(auth_header, auth_value)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = f.router.clone().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn uris(list: &Value) -> Vec<String> {
+        list["result"]["resources"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no resources: {list}"))
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The JSON body of a `resources/read` result.
+    fn read_body(v: &Value) -> Value {
+        let c = &v["result"]["contents"][0];
+        assert_eq!(c["mimeType"], "application/json", "{v}");
+        serde_json::from_str(c["text"].as_str().unwrap()).unwrap()
+    }
+
+    /// Bob may not see `memory.default.big`.
+    const HIDE_BIG: &str = r#"{"tables":[{"user":"bob","table":"big","privileges":[]},
+                                         {"privileges":["SELECT","INSERT","DELETE","OWNERSHIP"]}]}"#;
+
+    fn ruled_fixture() -> Fixture {
+        fixture_ruled(
+            false,
+            32768,
+            Arc::new(arneb_scheduler::QueryTracker::new()),
+            AgentLimits::default(),
+            Some(Arc::new(
+                arneb_catalog::AccessRules::from_json(HIDE_BIG).unwrap(),
+            )),
+        )
+    }
+
+    #[tokio::test]
+    async fn resources_list_and_read_the_catalog() {
+        let f = fixture(false);
+        let init = rpc_as(
+            &f,
+            "alice",
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{},
+                   "clientInfo":{"name":"t","version":"1"}}),
+        )
+        .await;
+        let caps = &init["result"]["capabilities"];
+        assert!(
+            caps["resources"].is_object() && caps["prompts"].is_object(),
+            "{init}"
+        );
+
+        let list = rpc_as(&f, "alice", "resources/list", json!({})).await;
+        // Virtual schemas and the system catalog are left out.
+        assert_eq!(
+            uris(&list),
+            [
+                "arneb://memory",
+                "arneb://memory/default",
+                "arneb://memory/default/big",
+                "arneb://memory/default/small",
+            ]
+        );
+        assert!(list["result"]["nextCursor"].is_null(), "{list}");
+        let small = &list["result"]["resources"][3];
+        assert_eq!(small["name"], "memory.default.small");
+        assert_eq!(small["mimeType"], "application/json");
+
+        // A table reads as describe_table returns it: columns and statistics.
+        let v = rpc_as(
+            &f,
+            "alice",
+            "resources/read",
+            json!({"uri":"arneb://memory/default/small"}),
+        )
+        .await;
+        assert_eq!(
+            v["result"]["contents"][0]["uri"],
+            "arneb://memory/default/small"
+        );
+        let described = tool_ok(
+            &f,
+            "alice",
+            "describe_table",
+            json!({"catalog":"memory","schema":"default","table":"small"}),
+        )
+        .await;
+        assert_eq!(read_body(&v), described);
+        assert!(read_body(&v)["statistics"].is_object());
+
+        let v = rpc_as(
+            &f,
+            "alice",
+            "resources/read",
+            json!({"uri":"arneb://memory/default"}),
+        )
+        .await;
+        assert_eq!(
+            read_body(&v),
+            json!({"catalog":"memory","schema":"default","tables":["big","small"],
+                   "total":2,"truncated":false})
+        );
+        let v = rpc_as(
+            &f,
+            "alice",
+            "resources/read",
+            json!({"uri":"arneb://memory"}),
+        )
+        .await;
+        assert_eq!(read_body(&v)["schemas"][0], "default", "{v}");
+
+        // A missing table is resource-not-found with the API error as data.
+        let v = rpc_as(
+            &f,
+            "alice",
+            "resources/read",
+            json!({"uri":"arneb://memory/default/smal"}),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], -32002, "{v}");
+        assert_eq!(v["error"]["data"]["code"], "table_not_found");
+        assert_eq!(v["error"]["data"]["candidates"][0], "small");
+        let v = rpc_as(&f, "alice", "resources/read", json!({"uri":"file:///etc"})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+
+        let v = rpc_as(&f, "alice", "resources/templates/list", json!({})).await;
+        let templates: Vec<&str> = v["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["uriTemplate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            templates,
+            [
+                "arneb://{catalog}/{schema}/{table}",
+                "arneb://{catalog}/{schema}",
+                "arneb://{catalog}",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resources_follow_the_access_rules() {
+        let f = ruled_fixture();
+        let alice = uris(&rpc_as(&f, "alice", "resources/list", json!({})).await);
+        assert!(alice.contains(&"arneb://memory/default/big".to_string()));
+        let bob = uris(&rpc_as(&f, "bob", "resources/list", json!({})).await);
+        assert!(
+            !bob.contains(&"arneb://memory/default/big".to_string()),
+            "{bob:?}"
+        );
+        assert!(bob.contains(&"arneb://memory/default/small".to_string()));
+
+        let big = json!({"uri":"arneb://memory/default/big"});
+        let v = rpc_as(&f, "bob", "resources/read", big.clone()).await;
+        assert_eq!(v["error"]["code"], -32002, "{v}");
+        assert!(v["result"].is_null());
+        let v = rpc_as(
+            &f,
+            "bob",
+            "resources/read",
+            json!({"uri":"arneb://memory/default"}),
+        )
+        .await;
+        assert_eq!(read_body(&v)["tables"], json!(["small"]));
+        let v = rpc_as(&f, "alice", "resources/read", big).await;
+        assert_eq!(read_body(&v)["table"], "big", "{v}");
+    }
+
+    #[tokio::test]
+    async fn resources_list_pages_with_a_cursor() {
+        let (cm, registry) = engine_state();
+        let tracker = Arc::new(arneb_scheduler::QueryTracker::new());
+        let svc = AgentQueryService::new(cm, registry, tracker, AgentLimits::default());
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = super::super::resources::list(&svc, "alice", cursor.as_deref(), 1)
+                .await
+                .unwrap();
+            assert_eq!(page.resources.len(), 1);
+            seen.push(page.resources[0].uri.clone());
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                "arneb://memory",
+                "arneb://memory/default",
+                "arneb://memory/default/big",
+                "arneb://memory/default/small",
+            ]
+        );
+        // A page that ends on the last resource sends no cursor.
+        let page = super::super::resources::list(&svc, "alice", None, 4)
+            .await
+            .unwrap();
+        assert_eq!(page.resources.len(), 4);
+        assert!(page.next_cursor.is_none());
+
+        let f = fixture(false);
+        let v = rpc_as(&f, "alice", "resources/list", json!({"cursor":"bogus!"})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+    }
+
+    #[tokio::test]
+    async fn prompts_list_and_get() {
+        let f = fixture(false);
+        let v = rpc_as(&f, "alice", "prompts/list", json!({})).await;
+        let names: Vec<&str> = v["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["explore_dataset", "explain_slow_query"]);
+        assert_eq!(v["result"]["prompts"][1]["arguments"][0]["required"], true);
+
+        let v = rpc_as(
+            &f,
+            "alice",
+            "prompts/get",
+            json!({"name":"explore_dataset","arguments":{"table":"memory.default.small"}}),
+        )
+        .await;
+        let m = &v["result"]["messages"][0];
+        assert_eq!(m["role"], "user", "{v}");
+        let text = m["content"]["text"].as_str().unwrap();
+        assert!(text.contains("memory.default.small"), "{text}");
+        // Every tool the prompt names exists.
+        for tool in [
+            "describe_table",
+            "profile_table",
+            "sample_table",
+            "submit_query",
+        ] {
+            assert!(text.contains(tool) && TOOL_NAMES.contains(&tool), "{tool}");
+        }
+
+        let v = rpc_as(
+            &f,
+            "alice",
+            "prompts/get",
+            json!({"name":"explain_slow_query","arguments":{"sql":"SELECT n FROM memory.default.big"}}),
+        )
+        .await;
+        let text = v["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("SELECT n FROM memory.default.big"));
+        for tool in [
+            "explain_query",
+            "submit_query",
+            "get_query_status",
+            "cancel_query",
+        ] {
+            assert!(text.contains(tool) && TOOL_NAMES.contains(&tool), "{tool}");
+        }
+        let v = rpc_as(
+            &f,
+            "alice",
+            "prompts/get",
+            json!({"name":"explain_slow_query"}),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+    }
+
+    /// `arneb mcp --url` against a real `/mcp` with password auth and
+    /// access rules: resources and prompts arrive through the relay and
+    /// run as the token's user.
+    #[tokio::test]
+    async fn relay_serves_resources_as_the_token_user() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let mut state = crate::web::v2::tests::with_authz(
+            crate::web::v2::tests::web_state(true, None),
+            Some(HIDE_BIG),
+            &[],
+        );
+        let (cm, registry) = engine_state();
+        state.agent = Some(
+            AgentQueryService::new(
+                cm,
+                registry,
+                state.query_tracker.clone(),
+                AgentLimits::default(),
+            )
+            .with_access_rules(state.rules.clone()),
+        );
+        state.mcp = Some(McpSettings {
+            allowed_hosts: None,
+            allowed_origins: None,
+            default_page_bytes: 32768,
+        });
+        let store = state.state.clone().unwrap();
+        let bob = store.issue_token("bob", None, None).unwrap().token;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let router = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Sends `requests` through the relay with `token`; the replies by id.
+        let relay = |token: String, requests: Vec<Value>| {
+            let url = url.clone();
+            async move {
+                let (mut to_relay, relay_in) = tokio::io::duplex(1 << 16);
+                let (relay_out, from_relay) = tokio::io::duplex(1 << 20);
+                let task = tokio::spawn(async move {
+                    crate::mcp_cli::relay_lines(relay_in, relay_out, &url, token, 30).await
+                });
+                for r in &requests {
+                    to_relay
+                        .write_all(format!("{r}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                drop(to_relay);
+                task.await.unwrap().unwrap();
+                let mut lines = tokio::io::BufReader::new(from_relay).lines();
+                let mut replies = std::collections::BTreeMap::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let v: Value = serde_json::from_str(&line).unwrap();
+                    replies.insert(v["id"].as_u64().unwrap(), v);
+                }
+                replies
+            }
+        };
+        let req = |id: u64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let replies = relay(
+            bob.clone(),
+            vec![
+                req(1, "resources/list", json!({})),
+                req(
+                    2,
+                    "resources/read",
+                    json!({"uri":"arneb://memory/default/small"}),
+                ),
+                req(
+                    3,
+                    "resources/read",
+                    json!({"uri":"arneb://memory/default/big"}),
+                ),
+                req(4, "prompts/get", json!({"name":"explore_dataset"})),
+                req(5, "resources/templates/list", json!({})),
+            ],
+        )
+        .await;
+        let listed = uris(&replies[&1]);
+        assert!(
+            listed.contains(&"arneb://memory/default/small".to_string()),
+            "{listed:?}"
+        );
+        assert!(
+            !listed.contains(&"arneb://memory/default/big".to_string()),
+            "{listed:?}"
+        );
+        assert_eq!(read_body(&replies[&2])["table"], "small");
+        assert_eq!(replies[&3]["error"]["code"], -32002, "{}", replies[&3]);
+        assert!(replies[&4]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("list_catalogs"));
+        assert_eq!(
+            replies[&5]["result"]["resourceTemplates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // A bad token reads nothing.
+        let replies = relay(
+            "arneb_wrong".into(),
+            vec![req(
+                1,
+                "resources/read",
+                json!({"uri":"arneb://memory/default/small"}),
+            )],
+        )
+        .await;
+        let e = &replies[&1]["error"];
+        assert!(
+            e["message"].as_str().unwrap().contains("refused the token"),
+            "{e}"
+        );
+        assert!(replies[&1]["result"].is_null());
+    }
 }

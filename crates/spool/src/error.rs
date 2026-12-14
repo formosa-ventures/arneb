@@ -67,6 +67,22 @@ pub enum SpoolError {
         attempted: u64,
     },
 
+    /// A segment was committed to a writer that did not encode it, or was
+    /// committed twice.
+    #[error("spool segment {path} is not pending in this writer")]
+    UnknownSegment {
+        /// The segment's path.
+        path: String,
+    },
+
+    /// `finish` was called while segments returned by the writer were not
+    /// yet committed (their upload failed, or was never awaited).
+    #[error("spool attempt has {count} segments not committed; refusing to write the manifest")]
+    SegmentsPending {
+        /// The number of segments encoded and not committed.
+        count: usize,
+    },
+
     /// An output partition outside `0..partitions` was written or read.
     #[error("spool partition {partition} out of range (attempt has {partitions})")]
     PartitionOutOfRange {

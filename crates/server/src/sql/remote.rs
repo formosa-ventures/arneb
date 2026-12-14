@@ -613,14 +613,57 @@ fn finish_part(current: &mut String, was_quoted: &mut bool) -> String {
     part
 }
 
-/// `USE x` / `USE x.y`: the target, when `sql` is one.
-pub(crate) fn use_target(sql: &str) -> Option<&str> {
+/// `USE x` / `USE x.y`: the target, when `sql` is one. Comments are
+/// ignored.
+pub(crate) fn use_target(sql: &str) -> Option<String> {
+    let sql = strip_comments(sql);
     let sql = sql.trim().trim_end_matches(';').trim();
     let (keyword, rest) = sql.split_at(sql.find(char::is_whitespace)?);
     keyword
         .eq_ignore_ascii_case("use")
-        .then(|| rest.trim())
+        .then(|| rest.trim().to_string())
         .filter(|r| !r.is_empty())
+}
+
+/// `sql` with its `--` and `/* */` comments replaced by a space; quoted
+/// identifiers and strings are kept as they are.
+fn strip_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                out.push(c);
+                for next in chars.by_ref() {
+                    out.push(next);
+                    if next == c {
+                        break;
+                    }
+                }
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = '\0';
+                for next in chars.by_ref() {
+                    if last == '*' && next == '/' {
+                        break;
+                    }
+                    last = next;
+                }
+                out.push(' ');
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The Arrow type of a Trino type name (`bigint`, `decimal(12,2)`,
@@ -1161,11 +1204,30 @@ mod tests {
 
     #[test]
     fn use_statements_are_recognized() {
-        assert_eq!(use_target("USE file.default;"), Some("file.default"));
-        assert_eq!(use_target("  use\n  x "), Some("x"));
-        assert_eq!(use_target("user"), None);
-        assert_eq!(use_target("USE"), None);
-        assert_eq!(use_target("SELECT 1"), None);
+        let target = |sql: &str| use_target(sql);
+        assert_eq!(target("USE file.default;").as_deref(), Some("file.default"));
+        assert_eq!(target("  use\n  x ").as_deref(), Some("x"));
+        assert_eq!(target("user"), None);
+        assert_eq!(target("USE"), None);
+        assert_eq!(target("SELECT 1"), None);
+        // Comments are not part of the name.
+        assert_eq!(target("USE a.b -- note").as_deref(), Some("a.b"));
+        assert_eq!(target("USE a.b; -- note").as_deref(), Some("a.b"));
+        assert_eq!(target("-- pick one\nUSE a.b").as_deref(), Some("a.b"));
+        assert_eq!(target("USE /* x */ a.b /* y */").as_deref(), Some("a.b"));
+        assert_eq!(target("USE a.\"b -- c\"").as_deref(), Some("a.\"b -- c\""));
+        assert_eq!(target("USE -- nothing"), None);
+    }
+
+    #[test]
+    fn a_refused_wait_names_the_server_limit() {
+        let refused = r#"{"error":{"code":"invalid_argument","message":"wait_ms 1000 is above the maximum","hint":"wait_ms must be at most 200"}}"#;
+        assert_eq!(max_wait_hint(refused), Some(200));
+        assert_eq!(
+            max_wait_hint(r#"{"error":{"code":"invalid_argument","message":"m","hint":"other"}}"#),
+            None
+        );
+        assert_eq!(max_wait_hint("not json"), None);
     }
 
     #[test]

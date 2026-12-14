@@ -557,7 +557,7 @@ impl Session {
             unreachable!("called for a remote session")
         };
         if let Some(target) = remote::use_target(sql) {
-            return runtime.block_on(remote.use_schema(target));
+            return runtime.block_on(remote.use_schema(&target));
         }
         let started = Instant::now();
         let running = Mutex::new(None);

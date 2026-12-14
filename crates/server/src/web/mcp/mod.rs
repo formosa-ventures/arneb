@@ -6,6 +6,8 @@
 //! mount; a tool reads the resulting [`Identity`] from the request parts.
 
 mod format;
+mod prompts;
+mod resources;
 mod tools;
 
 use std::sync::Arc;
@@ -14,7 +16,12 @@ use arneb_protocol::agent::AgentLimits;
 use axum::http::{request::Parts, StatusCode};
 use rmcp::{
     handler::server::router::tool::ToolRouter,
-    model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolResult, GetPromptRequestParams, GetPromptResponse, Implementation,
+        ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ServerCapabilities, ServerConfig,
+    },
     service::{RequestContext, RoleServer},
     tool_handler,
     transport::streamable_http_server::{
@@ -24,6 +31,7 @@ use rmcp::{
 };
 use serde::Serialize;
 
+use super::agent;
 use super::auth::Identity;
 use super::error::{ApiError, Envelope};
 use super::WebState;
@@ -92,9 +100,59 @@ pub struct ArnebMcp {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ArnebMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_prompts()
+            .build();
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("arneb", env!("CARGO_PKG_VERSION")))
             .with_instructions(self.instructions.to_string())
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let who = self.identity(&ctx)?;
+        let svc = agent::service(&self.state).map_err(resources::to_error)?;
+        let cursor = request.as_ref().and_then(|r| r.cursor.as_deref());
+        resources::list(svc, &who.user, cursor, resources::PAGE_SIZE).await
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        Ok(resources::templates())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let who = self.identity(&ctx)?;
+        let svc = agent::service(&self.state).map_err(resources::to_error)?;
+        Ok(resources::read(svc, &who.user, &request.uri).await?.into())
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(prompts::list())
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        Ok(prompts::get(&request.name, request.arguments.as_ref())?.into())
     }
 }
 

@@ -4,7 +4,8 @@ The Web port (pgwire port + 1000, for example `6432`) serves a
 [Model Context Protocol](https://modelcontextprotocol.io) endpoint at
 `/mcp`. An MCP client such as Claude Code, Cursor or the MCP Inspector can
 explore the catalog, plan and run SQL, and read results as tools, without a
-driver and without a shell on the server.
+driver and without a shell on the server. It also serves the catalog as
+[resources and two prompts](#resources-and-prompts).
 
 Every tool is the MCP form of an [HTTP API](/guide/http-api) route. A tool
 runs as the authenticated user, with the same visibility, access rules,
@@ -49,8 +50,8 @@ Under `[auth] type = "none"` there is nothing to prove: the caller is the
 
 Clients that start their tools as processes can run `arneb mcp` instead of
 connecting to a Web port. It speaks MCP on its stdin and stdout and serves
-the same tools as `/mcp`, with the same names and schemas, in one of two
-modes.
+the same tools as `/mcp`, with the same names and schemas, and the same
+resources and prompts, in one of two modes.
 
 ### Local: an engine over your files
 
@@ -513,6 +514,58 @@ ceiling (`exceeded_time`).
 A statement that fails after it was submitted, including a SQL syntax error,
 is a normal result whose status has `state: "failed"` and an `error` object.
 Only a bad request is an error result.
+
+## Resources and prompts
+
+### Resources
+
+The catalog is browsable as MCP resources, for clients that attach them
+to a conversation (in Claude Code, type `@` and pick one). Each is a URI
+of one to three names:
+
+| URI | Reads as (JSON) | Same as |
+|---|---|---|
+| `arneb://{catalog}` | `{catalog, schemas, total, truncated}` | `list_schemas` |
+| `arneb://{catalog}/{schema}` | `{catalog, schema, tables, total, truncated}` | `list_tables` |
+| `arneb://{catalog}/{schema}/{table}` | columns with types and nullability, `truncated`, `statistics: {row_count, size_bytes}` | `describe_table` |
+
+A name with anything but letters, digits and `-._~` is percent-encoded in
+its segment (`arneb://memory/default/my%20table`). A read never touches a
+table's rows: statistics are what the connector already knows, `null`
+otherwise (a CSV file has none). The lists and columns stop at `[agent_api] default_max_rows`.
+
+`resources/list` returns catalogs, schemas and tables in name order, each
+catalog followed by its schemas and each schema by its tables, 100 to a
+page with a `nextCursor` for the next one. It leaves out the `system`
+catalog and the `information_schema` schemas, which stay readable by URI.
+A catalog whose schemas cannot be listed (its metastore is down, say) is
+listed without them. Each listing stops at `[agent_api] max_rows` names;
+the three URI templates from `resources/templates/list` reach anything
+past it.
+
+Resources run as the caller, like the tools: the same access rules decide
+what is listed and read, and over `--url` they are the server's resources,
+seen as the token's user. A table the caller may not see is missing from
+the list and reads as `-32002` (resource not found), the same as one that
+does not exist. A failed read is a JSON-RPC error whose `data` is the
+`/api/v2` [error body](#errors) (`code`, `hint`, `candidates`); a malformed
+URI or cursor is `-32602`.
+
+### Prompts
+
+Two prompts return a message that walks the agent through the tools. They
+read and run nothing themselves. Claude Code offers them as
+`/mcp__arneb__explore_dataset` and `/mcp__arneb__explain_slow_query`.
+
+| Prompt | Arguments | Steers the agent to |
+|---|---|---|
+| `explore_dataset` | `table?` (`catalog.schema.table` or a bare name; omit to survey everything) | find the tables, then `describe_table`, `profile_table`, `sample_table` and a few aggregate queries, and summarize each table's grain, keys, joins and data quality |
+| `explain_slow_query` | `sql` | `explain_query` for the plan and scan estimates, then `EXPLAIN ANALYZE` through `submit_query` (it runs the query; the first line is the actual rows, batches and `wall_ms`), timing the parts, and rewrites checked to return the same rows |
+
+`EXPLAIN ANALYZE` reports totals for the whole query. Per-operator times
+come only from a server started with `--profile`, which logs one
+`arneb::profile` event per operator; `explain_slow_query` tells the agent
+to ask whoever runs the server for those lines.
 
 ## Managing the cluster
 

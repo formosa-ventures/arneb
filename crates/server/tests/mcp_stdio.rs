@@ -323,3 +323,67 @@ fn proxy_mode_relays_to_a_server_with_the_token() {
     let message = reply["error"]["message"].as_str().unwrap();
     assert!(message.contains("refused the token"), "{message}");
 }
+
+#[test]
+fn local_mode_serves_resources_and_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    orders(dir.path());
+    let mut mcp = Mcp::start(&[dir.path().to_str().unwrap()], &[]);
+
+    let list = mcp.request("resources/list", json!({}));
+    let uris: Vec<&str> = list["result"]["resources"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"))
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "arneb://memory",
+            "arneb://memory/default",
+            "arneb://memory/default/orders"
+        ]
+    );
+
+    let read = mcp.request(
+        "resources/read",
+        json!({"uri": "arneb://memory/default/orders"}),
+    );
+    let text = read["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{read}"));
+    let table: Value = serde_json::from_str(text).unwrap();
+    let columns: Vec<(&str, &str)> = table["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            ("id", "bigint"),
+            ("customer", "varchar"),
+            ("amount", "double")
+        ]
+    );
+    assert!(table["statistics"].is_object(), "{table}");
+
+    let missing = mcp.request(
+        "resources/read",
+        json!({"uri": "arneb://memory/default/order"}),
+    );
+    assert_eq!(missing["error"]["code"], -32002, "{missing}");
+
+    let prompts = mcp.request("prompts/list", json!({}));
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 2);
+    let prompt = mcp.request(
+        "prompts/get",
+        json!({"name": "explain_slow_query", "arguments": {"sql": "SELECT * FROM orders"}}),
+    );
+    let text = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{prompt}"));
+    assert!(text.contains("SELECT * FROM orders") && text.contains("EXPLAIN ANALYZE"));
+}

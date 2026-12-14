@@ -535,6 +535,20 @@ impl ExecutionContext {
         self.dynamic_filter_publisher.as_ref()
     }
 
+    /// The publisher a hash join gets: the task's publisher, wrapped so the
+    /// join also resolves its filters in this task's collector (see
+    /// [`TaskLocalPublisher`](crate::dynamic_filter_publisher::TaskLocalPublisher)).
+    fn hash_join_df_publisher(&self) -> Option<DynamicFilterPublisherRef> {
+        let inner = self.dynamic_filter_publisher.clone()?;
+        Some(match &self.dynamic_filter_collector {
+            Some(collector) => Arc::new(crate::dynamic_filter_publisher::TaskLocalPublisher {
+                inner,
+                collector: collector.clone(),
+            }),
+            None => inner,
+        })
+    }
+
     /// `Filter(p1) → … → Filter(pn) → [Projection(columns)] → TableScan` over
     /// a source that wants every stacked predicate
     /// ([`DataSource::pushdown_stacked_filters`]): one scan carrying all
@@ -1308,7 +1322,7 @@ impl ExecutionContext {
                         // annotation. With flag OFF and/or no publisher
                         // installed, the build phase just ignores it.
                         dynamic_filter_producers: dynamic_filter_ids.clone(),
-                        dynamic_filter_publisher: self.dynamic_filter_publisher.clone(),
+                        dynamic_filter_publisher: self.hash_join_df_publisher(),
                         dynamic_filtering_enabled: self.dynamic_filtering_enabled,
                         df_targets,
                     }

@@ -678,7 +678,11 @@ pub(crate) struct ScanExec {
     /// constructed the tree but BEFORE the first `execute()` call.
     /// Merged with `scan_context.filters` at scan time so the
     /// connector sees a single combined filter list.
-    pub(crate) dynamic_filters: std::sync::Mutex<Vec<PlanExpr>>,
+    ///
+    /// Shared with the copies [`ScanExec::clone_for_stream`] makes, so a
+    /// lazily opened partition does not copy key lists that can hold a
+    /// million values.
+    pub(crate) dynamic_filters: Arc<std::sync::Mutex<Vec<PlanExpr>>>,
     /// A1.4 (2026-05-27): cross-fragment dynamic filters this scan
     /// should await before reading. Each entry is one DF id that an
     /// upstream join's build phase populates on the coordinator
@@ -759,6 +763,67 @@ fn strided_partition_count(n: usize, task_index: usize, task_count: usize) -> us
         return 0;
     }
     (n - task_index).div_ceil(task_count)
+}
+
+/// True when `local`, the in-process dynamic filters a join of this task
+/// injected, already holds `df` as `column IN (…)` with the same key set.
+///
+/// A hash join publishes the Domain of the same build it injects from, so a
+/// scan in the join's own task receives the same keys twice: once injected,
+/// once from its collector. Sets are compared by column, size and an
+/// order-independent fingerprint, because both sides list the keys in hash
+/// set order. Skipping a filter only ever reads more rows, so a fingerprint
+/// collision could cost pruning but never a wrong result.
+fn local_filter_matches(local: &[PlanExpr], df: &DynamicFilterDomain) -> bool {
+    let arneb_common::Domain::DistinctValues(values) = &df.domain else {
+        return false;
+    };
+    if values.is_empty() {
+        return false;
+    }
+    let Some(want) = key_set_fingerprint(values.iter()) else {
+        return false;
+    };
+    local.iter().any(|filter| match filter {
+        PlanExpr::InList {
+            expr,
+            list,
+            negated: false,
+            ..
+        } => {
+            matches!(expr.as_ref(), PlanExpr::Column { index, .. } if *index == df.column_index)
+                && list.len() == values.len()
+                && key_set_fingerprint(list.iter().map_while(|item| match item {
+                    PlanExpr::Literal { value, .. } => Some(value),
+                    _ => None,
+                }))
+                .is_some_and(|got| got == want)
+        }
+        _ => false,
+    })
+}
+
+/// Order-independent fingerprint of an integer or date key set: the count
+/// and the wrapping sum of a 64-bit mix of each key. `None` for any other
+/// value type.
+fn key_set_fingerprint<'a>(values: impl Iterator<Item = &'a ScalarValue>) -> Option<(usize, u64)> {
+    let mut count = 0usize;
+    let mut sum = 0u64;
+    for value in values {
+        let (tag, key) = match value {
+            ScalarValue::Int32(v) => (1u64, *v as i64),
+            ScalarValue::Int64(v) => (2, *v),
+            ScalarValue::Date32(v) => (3, *v as i64),
+            _ => return None,
+        };
+        // splitmix64 finaliser, so sums of different sets rarely collide.
+        let mut z = (key as u64) ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        sum = sum.wrapping_add(z ^ (z >> 31));
+        count += 1;
+    }
+    Some((count, sum))
 }
 
 /// Cross-fragment dynamic filters a scan collected before it started.
@@ -930,7 +995,7 @@ impl ScanExec {
             source: self.source.clone(),
             _table_name: self._table_name.clone(),
             scan_context: self.scan_context.clone(),
-            dynamic_filters: std::sync::Mutex::new(self.dynamic_filters.lock().unwrap().clone()),
+            dynamic_filters: Arc::clone(&self.dynamic_filters),
             dynamic_filters_consumed: self.dynamic_filters_consumed.clone(),
             dynamic_filter_collector: self.dynamic_filter_collector.clone(),
             dynamic_filtering_enabled: self.dynamic_filtering_enabled,
@@ -981,6 +1046,22 @@ impl ScanExec {
             let Some(column_name) = self.consumer_source_column(consumer) else {
                 continue;
             };
+            if !consumer.probe_side
+                && collector.is_local(consumer.id).await
+                && self.has_local_in_list(consumer.column_index)
+            {
+                // A join build in this task produced the filter and also
+                // injected its keys into this scan as `column IN (…)`, so the
+                // Domain adds nothing. Skipping it here also skips copying a
+                // key set that can hold a million values for every partition.
+                tracing::debug!(
+                    target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
+                    "scan skip_local subscribed_df_id={} column_index={}",
+                    consumer.id,
+                    consumer.column_index
+                );
+                continue;
+            }
             let mut recv = collector.take_receiver(consumer.id).await;
             match tokio::time::timeout_at(deadline, &mut recv).await {
                 Ok(Ok(domain)) => {
@@ -1042,6 +1123,20 @@ impl ScanExec {
             }
         }
         out
+    }
+
+    /// True when a join of this task injected a `column IN (…)` filter on
+    /// source column `column_index` into this scan.
+    fn has_local_in_list(&self, column_index: usize) -> bool {
+        self.dynamic_filters.lock().is_ok_and(|filters| {
+            filters.iter().any(|filter| {
+                matches!(
+                    filter,
+                    PlanExpr::InList { expr, negated: false, .. }
+                        if matches!(expr.as_ref(), PlanExpr::Column { index, .. } if *index == column_index)
+                )
+            })
+        })
     }
 
     /// Source-schema name of the column `consumer` filters on.
@@ -1109,14 +1204,29 @@ impl ScanExec {
         } = self.collect_cross_fragment_filters().await;
 
         let ctx = {
-            let dynamic = self.dynamic_filters.lock().unwrap();
+            // Copy the injected filters and let go of the lock (shared by
+            // every partition of the scan) before comparing key sets.
+            let dynamic = self.dynamic_filters.lock().unwrap().clone();
             if dynamic.is_empty() && cross_fragment.is_empty() {
                 self.scan_context.clone()
             } else {
                 let mut merged = self.scan_context.clone();
-                merged.dynamic_filters_start = Some(merged.filters.len());
-                merged.filters.extend(dynamic.iter().cloned());
+                let start = merged.filters.len();
+                merged.dynamic_filters_start = Some(start);
+                merged.filters.extend(dynamic);
                 for df in cross_fragment {
+                    if local_filter_matches(&merged.filters[start..], &df) {
+                        // The task's own join build injected this exact
+                        // key set already; a second copy only doubles the
+                        // per-row lookups.
+                        tracing::debug!(
+                            target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
+                            "scan skip_duplicate column_index={} domain={}",
+                            df.column_index,
+                            df.domain.summary()
+                        );
+                        continue;
+                    }
                     if let Some(expr) =
                         domain_to_filter_expr(&df.domain, df.column_index, &df.column_name)
                     {
@@ -9177,6 +9287,136 @@ mod tests {
         assert_eq!(seen.len(), 1, "the source is scanned exactly once");
         assert_eq!(seen[0].dynamic_filter_domains.len(), 1);
         assert_eq!(seen[0].dynamic_filter_domains[0].domain, domain);
+    }
+
+    // ---- #534 follow-up: a filter the scan's own task produced ----
+    //
+    // A hash join publishes the key set of the same build it injects into its
+    // probe scan as `id IN (…)`. In the join's own task the scan should take
+    // neither a second copy of that list nor a coordinator round trip.
+
+    fn in_list(index: usize, values: &[i32]) -> PlanExpr {
+        PlanExpr::InList {
+            expr: Box::new(PlanExpr::Column {
+                index,
+                name: "id".into(),
+                span: None,
+            }),
+            list: values
+                .iter()
+                .map(|v| PlanExpr::Literal {
+                    value: ScalarValue::Int32(*v),
+                    span: None,
+                })
+                .collect(),
+            negated: false,
+            span: None,
+        }
+    }
+
+    fn int32_domain(values: &[i32]) -> arneb_common::Domain {
+        arneb_common::Domain::DistinctValues(
+            values.iter().map(|v| ScalarValue::Int32(*v)).collect(),
+        )
+    }
+
+    fn df_domain(column_index: usize, values: &[i32]) -> DynamicFilterDomain {
+        DynamicFilterDomain {
+            column_index,
+            column_name: "id".into(),
+            domain: int32_domain(values),
+        }
+    }
+
+    #[test]
+    fn local_filter_matches_the_same_key_set_in_any_order() {
+        let local = [in_list(0, &[3, 1, 2])];
+        assert!(local_filter_matches(&local, &df_domain(0, &[1, 2, 3])));
+        // Another set of the same size, another column, a subset: kept.
+        assert!(!local_filter_matches(&local, &df_domain(0, &[1, 2, 4])));
+        assert!(!local_filter_matches(&local, &df_domain(1, &[1, 2, 3])));
+        assert!(!local_filter_matches(&local, &df_domain(0, &[1, 2])));
+        let range = DynamicFilterDomain {
+            column_index: 0,
+            column_name: "id".into(),
+            domain: arneb_common::Domain::Range {
+                min: ScalarValue::Int32(1),
+                max: ScalarValue::Int32(3),
+                nullable: false,
+            },
+        };
+        assert!(!local_filter_matches(&local, &range));
+    }
+
+    #[tokio::test]
+    async fn df_scan_drops_a_domain_its_local_in_list_already_holds() {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        collector
+            .insert(arneb_common::DynamicFilterId(0), int32_domain(&[2, 1]))
+            .await;
+        let (scan, source) = recording_scan_with_df(collector, std::time::Duration::from_secs(5));
+        scan.inject_dynamic_filter(in_list(0, &[1, 2]), 0);
+        collect_stream(scan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+
+        let seen = source.seen.lock().unwrap();
+        assert!(seen[0].dynamic_filter_domains.is_empty(), "{:?}", seen[0]);
+        assert_eq!(seen[0].filters, vec![in_list(0, &[1, 2])]);
+    }
+
+    #[tokio::test]
+    async fn df_scan_keeps_a_domain_its_local_in_list_does_not_hold() {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        collector
+            .insert(arneb_common::DynamicFilterId(0), int32_domain(&[2]))
+            .await;
+        let (scan, source) = recording_scan_with_df(collector, std::time::Duration::from_secs(5));
+        scan.inject_dynamic_filter(in_list(0, &[1, 2]), 0);
+        collect_stream(scan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+
+        let seen = source.seen.lock().unwrap();
+        assert_eq!(seen[0].dynamic_filter_domains.len(), 1);
+        assert_eq!(seen[0].filters.len(), 2, "{:?}", seen[0].filters);
+    }
+
+    #[tokio::test]
+    async fn df_scan_skips_a_filter_its_own_task_resolved_and_injected() {
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        collector
+            .resolve_local(arneb_common::DynamicFilterId(0), int32_domain(&[1, 2]))
+            .await;
+        let (scan, source) =
+            recording_scan_with_df(collector.clone(), std::time::Duration::from_secs(5));
+        scan.inject_dynamic_filter(in_list(0, &[1, 2]), 0);
+
+        let filters = scan.collect_cross_fragment_filters().await;
+        assert!(filters.resolved.is_empty(), "{:?}", filters.resolved);
+        collect_stream(scan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        let seen = source.seen.lock().unwrap();
+        assert!(seen[0].dynamic_filter_domains.is_empty());
+        assert_eq!(seen[0].filters, vec![in_list(0, &[1, 2])]);
+    }
+
+    #[tokio::test]
+    async fn df_scan_without_a_local_in_list_still_applies_a_local_filter() {
+        // A single-partition probe join injects nothing: the Domain from
+        // its own task is the scan's only filter on that column.
+        let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+        collector
+            .resolve_local(arneb_common::DynamicFilterId(0), int32_domain(&[2]))
+            .await;
+        let (scan, source) = recording_scan_with_df(collector, std::time::Duration::from_secs(5));
+        collect_stream(scan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        let seen = source.seen.lock().unwrap();
+        assert_eq!(seen[0].dynamic_filter_domains.len(), 1);
+        assert_eq!(seen[0].dynamic_filter_domains[0].domain, int32_domain(&[2]));
     }
 
     #[tokio::test]

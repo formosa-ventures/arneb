@@ -1040,6 +1040,27 @@ fn inject_inlist_dynamic_filters(
     }
 }
 
+/// Publish `domains` from a spawned task, after handing each to consumers in
+/// this task right away ([`DynamicFilterPublisher::resolve_in_task`]): the
+/// probe opens its scans as soon as the build returns, before the spawned
+/// task runs.
+///
+/// [`DynamicFilterPublisher::resolve_in_task`]: crate::DynamicFilterPublisher::resolve_in_task
+fn spawn_publish(
+    publisher: &crate::DynamicFilterPublisherRef,
+    domains: Vec<(arneb_common::DynamicFilterId, arneb_common::Domain)>,
+) {
+    for (id, domain) in &domains {
+        publisher.resolve_in_task(*id, domain);
+    }
+    let publisher = Arc::clone(publisher);
+    tokio::spawn(async move {
+        for (id, domain) in domains {
+            publisher.publish(id, domain).await;
+        }
+    });
+}
+
 /// Returns up to `max` distinct non-null scalar values from a single
 /// Arrow column. Returns `None` if the type is unsupported OR the
 /// distinct count would exceed `max`. The check is best-effort: it
@@ -2082,25 +2103,11 @@ impl ExecutionPlan for HashJoinExec {
                 self.dynamic_filter_producers.len()
             );
         }
-        // Broadcast DF publish for the PARALLEL-probe Single-build path
-        // (n_left>1): the build is a shared broadcast table and the probe
-        // (fact) is data-parallel. Publish the build-key domain BEFORE the
-        // probe's `left.execute(partition)` so the fact scan's
-        // DynamicFilterConsumer resolves and prunes during scan. The
-        // n_left<=1 path publishes inside `execute_single`; this covers the
-        // n_left>1 case (TPC-H q05's lineitem-probe / broadcast-dim joins).
-        // Publish once per worker task, not once per probe partition. The build
-        // is OnceCell-shared/replicated across this task's probe partitions, so
-        // partition 0 carries the full build-key domain and reports with the
-        // task partition index expected by the coordinator.
-        if let BuildSide::Single {
-            right_combined: Some(rb),
-            ..
-        } = &build.side
-        {
-            self.publish_broadcast_cross_fragment_dfs(partition as u32, rb)
-                .await;
-        }
+        // A shared `Single` build already published its cross-fragment
+        // filters from `build_state_inner` (`emit_cross_fragment_dfs`), before
+        // any probe partition got here. Publishing again from partition 0
+        // computed the same Domain a second time on the probe's critical path
+        // and sent it to the coordinator twice.
         let left_stream = self.left.execute(partition).await?;
 
         if let BuildSide::Partitioned {
@@ -3705,12 +3712,7 @@ impl HashJoinExec {
                     .map(|p| (p.id, arneb_common::Domain::DistinctValues(Vec::new())))
                     .collect(),
             };
-        let publisher = publisher.clone();
-        tokio::spawn(async move {
-            for (id, domain) in domains {
-                publisher.publish(id, domain).await;
-            }
-        });
+        spawn_publish(publisher, domains);
     }
 
     /// Reserve `bytes` for a shared build that stays in memory for the
@@ -4230,12 +4232,7 @@ impl HashJoinExec {
             domains.push((producer.id, domain));
         }
         if !domains.is_empty() {
-            let publisher = publisher.clone();
-            tokio::spawn(async move {
-                for (id, domain) in domains {
-                    publisher.publish(id, domain).await;
-                }
-            });
+            spawn_publish(publisher, domains);
         }
     }
 
@@ -4252,13 +4249,12 @@ impl HashJoinExec {
         let Some(publisher) = self.df_publisher() else {
             return;
         };
-        let publisher = publisher.clone();
-        let ids: Vec<_> = self.dynamic_filter_producers.iter().map(|p| p.id).collect();
-        tokio::spawn(async move {
-            for id in ids {
-                publisher.publish(id, arneb_common::Domain::All).await;
-            }
-        });
+        let domains = self
+            .dynamic_filter_producers
+            .iter()
+            .map(|p| (p.id, arneb_common::Domain::All))
+            .collect();
+        spawn_publish(publisher, domains);
     }
 
     async fn publish_broadcast_cross_fragment_dfs(
@@ -8949,11 +8945,23 @@ mod tests {
         n_probe: usize,
         right: Arc<dyn ExecutionPlan>,
     ) -> (Vec<i32>, std::time::Duration) {
+        run_consumer_join_with(n_probe, right, |collector| {
+            Arc::new(RelayToCollector { collector })
+        })
+        .await
+    }
+
+    /// [`run_consumer_join`] with the join's publisher built from the probe
+    /// scan's collector by `publisher`.
+    async fn run_consumer_join_with(
+        n_probe: usize,
+        right: Arc<dyn ExecutionPlan>,
+        publisher: impl FnOnce(
+            crate::dynamic_filter_collector::DynamicFilterCollector,
+        ) -> crate::DynamicFilterPublisherRef,
+    ) -> (Vec<i32>, std::time::Duration) {
         let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
-        let publisher = Arc::new(RelayToCollector {
-            collector: collector.clone(),
-        });
-        let mut join = broadcast_df_join(publisher);
+        let mut join = broadcast_df_join(publisher(collector.clone()));
         join.left = consumer_probe_scan(n_probe, collector);
         join.right = right;
         let join = Arc::new(join);
@@ -9043,6 +9051,65 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disabled_grace_build_still_resolves_its_consumer_scan() {
         assert_single_build_resolves_its_consumer("1", true).await;
+    }
+
+    // ---- #534 follow-up: a filter the scan's own task produced ----
+    //
+    // A probe scan in the producing join's own task used to wait for every
+    // task's report, the coordinator's merge and the push back. The join's
+    // `TaskLocalPublisher` now resolves the filter in the task's collector
+    // as it publishes. Here the coordinator never answers, which on the old
+    // path made every case wait out `WAIT_534`.
+
+    async fn assert_task_local_filter_needs_no_coordinator(grace: &str) {
+        let _env = DF_TEST_ENV.lock().await;
+        let _grace = env_test_guard().await;
+        std::env::remove_var("ARNEB_DISABLE_DF");
+        std::env::set_var("ARNEB_GRACE_HJ", grace);
+
+        let cases = [
+            (4, right_source(), vec![2, 3, 5]),
+            (1, right_source(), vec![2, 3, 5]),
+            (4, empty_right_source(), vec![]),
+            (1, empty_right_source(), vec![]),
+        ];
+        for (n_probe, right, expected) in cases {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let to_coordinator = Arc::clone(&sent);
+            let (ids, elapsed) = run_consumer_join_with(n_probe, right, move |collector| {
+                Arc::new(crate::dynamic_filter_publisher::TaskLocalPublisher {
+                    inner: Arc::new(CapturingDynamicFilterPublisher {
+                        calls: to_coordinator,
+                    }),
+                    collector,
+                })
+            })
+            .await;
+            let case = format!("grace={grace} n_probe={n_probe}");
+            assert_eq!(ids, expected, "{case}");
+            assert!(
+                elapsed < MAX_534_LATENCY,
+                "{case}: the probe scan waited {elapsed:?} for its own task's filter"
+            );
+            // Still sent on for consumers in other fragments, once per task:
+            // a shared build used to publish from `build_state_inner` and
+            // again from probe partition 0.
+            wait_for_publish_calls(&sent, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(sent.lock().unwrap().len(), 1, "{case}");
+        }
+
+        std::env::remove_var("ARNEB_GRACE_HJ");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_build_resolves_its_own_task_scan_without_the_coordinator() {
+        assert_task_local_filter_needs_no_coordinator("0").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn grace_build_resolves_its_own_task_scan_without_the_coordinator() {
+        assert_task_local_filter_needs_no_coordinator("1").await;
     }
 
     // dynamic-filter-provenance-targeting: a build-key filter must reach ONLY

@@ -134,6 +134,10 @@ enum Slot {
     /// The Domain has arrived. Cached so any future subscriber gets
     /// the value synchronously via a pre-fired receiver.
     Resolved(Domain),
+    /// Resolved from a join build in this same task
+    /// ([`DynamicFilterCollector::resolve_local`]). Served like
+    /// `Resolved`, but the coordinator's merged Domain does not replace it.
+    Local(Domain),
 }
 
 impl DynamicFilterCollector {
@@ -161,12 +165,14 @@ impl DynamicFilterCollector {
     ///
     /// Replacing an already-resolved Domain is treated as last-wins;
     /// the coord only sends one notify per resolution, so this should
-    /// not happen in normal flows.
+    /// not happen in normal flows. A Domain from
+    /// [`resolve_local`](Self::resolve_local) is kept instead.
     pub async fn insert(&self, df_id: DynamicFilterId, domain: Domain) {
         let mut inner = self.inner.lock().await;
         let prior_slot = match inner.get(&df_id) {
             Some(Slot::Pending(_)) => "pending",
             Some(Slot::Resolved(_)) => "resolved",
+            Some(Slot::Local(_)) => "local",
             None => "none",
         };
         tracing::debug!(
@@ -176,6 +182,61 @@ impl DynamicFilterCollector {
             domain.summary(),
             prior_slot
         );
+        if matches!(inner.get(&df_id), Some(Slot::Local(_))) {
+            // The task's own build already resolved it, with a Domain at
+            // least as tight as the coordinator's union of every task's.
+            return;
+        }
+        Self::fire(&mut inner, df_id, domain, Slot::Resolved);
+    }
+
+    /// Resolves `df_id` with a Domain from a join build that runs in this
+    /// same task, so the task's scans need not wait for the coordinator.
+    ///
+    /// Sound because a scan of this task that consumes `df_id` feeds the
+    /// producing join of this task and no other: a row whose key is not in
+    /// this task's build cannot join here. The producer must pass the Domain
+    /// of its whole build (a shared or single build), never a slice of it.
+    /// The coordinator's later [`insert`](Self::insert) leaves the slot as is.
+    pub async fn resolve_local(&self, df_id: DynamicFilterId, domain: Domain) {
+        let mut inner = self.inner.lock().await;
+        tracing::debug!(
+            target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
+            "worker collector resolve_local df_id={} domain={}",
+            df_id,
+            domain.summary()
+        );
+        Self::fire(&mut inner, df_id, domain, Slot::Local);
+    }
+
+    /// [`resolve_local`](Self::resolve_local) without waiting: does nothing
+    /// and returns `false` when the collector is locked or `df_id` is
+    /// already resolved locally.
+    pub fn try_resolve_local(&self, df_id: DynamicFilterId, domain: &Domain) -> bool {
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return false;
+        };
+        if matches!(inner.get(&df_id), Some(Slot::Local(_))) {
+            return false;
+        }
+        tracing::debug!(
+            target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
+            "worker collector resolve_local df_id={} domain={}",
+            df_id,
+            domain.summary()
+        );
+        Self::fire(&mut inner, df_id, domain.clone(), Slot::Local);
+        true
+    }
+
+    /// Stores `domain` for `df_id` in a slot made by `resolved`, firing
+    /// every pending receiver.
+    fn fire(
+        inner: &mut HashMap<DynamicFilterId, Slot>,
+        df_id: DynamicFilterId,
+        domain: Domain,
+        resolved: fn(Domain) -> Slot,
+    ) {
         match inner.remove(&df_id) {
             Some(Slot::Pending(txs)) => {
                 for tx in txs {
@@ -187,12 +248,18 @@ impl DynamicFilterCollector {
                     );
                     let _ = tx.send(domain.clone());
                 }
-                inner.insert(df_id, Slot::Resolved(domain));
+                inner.insert(df_id, resolved(domain));
             }
-            Some(Slot::Resolved(_)) | None => {
-                inner.insert(df_id, Slot::Resolved(domain));
+            Some(Slot::Resolved(_)) | Some(Slot::Local(_)) | None => {
+                inner.insert(df_id, resolved(domain));
             }
         }
+    }
+
+    /// True when [`resolve_local`](Self::resolve_local) resolved `df_id`:
+    /// a join build in this task produced it.
+    pub async fn is_local(&self, df_id: DynamicFilterId) -> bool {
+        matches!(self.inner.lock().await.get(&df_id), Some(Slot::Local(_)))
     }
 
     /// Returns a `oneshot::Receiver<Domain>` for `df_id`.
@@ -211,6 +278,7 @@ impl DynamicFilterCollector {
         let prior_slot = match inner.get(&df_id) {
             Some(Slot::Pending(_)) => "pending",
             Some(Slot::Resolved(_)) => "resolved",
+            Some(Slot::Local(_)) => "local",
             None => "none",
         };
         tracing::debug!(
@@ -219,7 +287,7 @@ impl DynamicFilterCollector {
             df_id, prior_slot
         );
         match inner.get_mut(&df_id) {
-            Some(Slot::Resolved(d)) => {
+            Some(Slot::Resolved(d)) | Some(Slot::Local(d)) => {
                 // Fast path: pre-fire the receiver with the cached value.
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(d.clone());
@@ -244,7 +312,7 @@ impl DynamicFilterCollector {
     pub async fn get(&self, df_id: DynamicFilterId) -> Option<Domain> {
         let inner = self.inner.lock().await;
         match inner.get(&df_id) {
-            Some(Slot::Resolved(d)) => Some(d.clone()),
+            Some(Slot::Resolved(d)) | Some(Slot::Local(d)) => Some(d.clone()),
             _ => None,
         }
     }
@@ -302,6 +370,48 @@ mod tests {
         c.insert(DynamicFilterId(0), distinct(&[2, 3])).await;
         assert_eq!(c.len().await, 1);
         assert_eq!(c.get(DynamicFilterId(0)).await, Some(distinct(&[2, 3])));
+    }
+
+    #[tokio::test]
+    async fn resolve_local_fires_pending_receivers() {
+        let c = DynamicFilterCollector::new();
+        let rx = c.take_receiver(DynamicFilterId(0)).await;
+        assert!(!c.is_local(DynamicFilterId(0)).await);
+        c.resolve_local(DynamicFilterId(0), distinct(&[1])).await;
+        assert!(c.is_local(DynamicFilterId(0)).await);
+        assert_eq!(rx.await.unwrap(), distinct(&[1]));
+    }
+
+    #[tokio::test]
+    async fn try_resolve_local_resolves_without_waiting_unless_locked() {
+        let c = DynamicFilterCollector::new();
+        let rx = c.take_receiver(DynamicFilterId(0)).await;
+        assert!(c.try_resolve_local(DynamicFilterId(0), &distinct(&[1])));
+        assert_eq!(rx.await.unwrap(), distinct(&[1]));
+        // Already local: a second call changes nothing.
+        assert!(!c.try_resolve_local(DynamicFilterId(0), &distinct(&[2])));
+        assert_eq!(c.get(DynamicFilterId(0)).await, Some(distinct(&[1])));
+        // Locked: gives up rather than block.
+        let guard = c.inner.lock().await;
+        assert!(!c.try_resolve_local(DynamicFilterId(1), &distinct(&[1])));
+        drop(guard);
+        assert!(!c.is_local(DynamicFilterId(1)).await);
+    }
+
+    #[tokio::test]
+    async fn coordinator_domain_does_not_replace_a_local_one() {
+        // The coordinator's union of every task's build is never tighter
+        // than this task's own build.
+        let c = DynamicFilterCollector::new();
+        c.resolve_local(DynamicFilterId(0), distinct(&[1])).await;
+        c.insert(DynamicFilterId(0), distinct(&[1, 2])).await;
+        assert_eq!(c.get(DynamicFilterId(0)).await, Some(distinct(&[1])));
+        let mut rx = c.take_receiver(DynamicFilterId(0)).await;
+        assert_eq!(rx.try_recv().unwrap(), distinct(&[1]));
+        // A local Domain replaces a coordinator one that came first.
+        c.insert(DynamicFilterId(1), distinct(&[1, 2])).await;
+        c.resolve_local(DynamicFilterId(1), distinct(&[2])).await;
+        assert_eq!(c.get(DynamicFilterId(1)).await, Some(distinct(&[2])));
     }
 
     #[tokio::test]

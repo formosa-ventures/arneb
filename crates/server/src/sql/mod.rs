@@ -254,8 +254,8 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
             .unwrap_or_default(),
     };
     let server = match (&args.server, &profile.server) {
-        (Some(server), _) => server.clone(),
-        (None, Some(server)) => server.clone(),
+        (Some(server), _) => profile::check_server(server)?,
+        (None, Some(server)) => profile::check_server(server)?,
         (None, None) => {
             return Err(format!(
                 "profile {} names no server: add server = \"https://...\" to it, or pass \

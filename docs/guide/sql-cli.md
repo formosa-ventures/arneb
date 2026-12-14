@@ -162,8 +162,11 @@ Credentials, the first one found:
 
 With none of them, no credentials are sent, which works against a server
 with `[auth] type = "none"`. Use `https://` beyond your own machine: the
-Web port serves plain HTTP, so put TLS in front of it (`arneb sql` warns when
-it sends credentials over plain HTTP to another host). `--ca-cert PATH`
+Web port serves plain HTTP, so put TLS in front of it (`arneb sql` and
+`arneb login` warn, before asking for a password, when credentials would go
+over plain HTTP to another host). A server URL with a user name or password
+in it (`https://alice:pw@host`) is refused, so the password is not echoed
+in banners and errors or kept in a profile. `--ca-cert PATH`
 trusts the CA certificates in a PEM file, besides the system's roots, for a
 certificate from a private CA.
 

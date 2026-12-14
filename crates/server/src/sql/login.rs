@@ -86,8 +86,8 @@ fn login(args: LoginArgs) -> Result<(), String> {
         .server
         .clone()
         .or_else(|| existing.server.clone())
-        .map(|s| profile::normalize_server(&s))
-        .ok_or_else(|| format!("name the server with --server (profile {name} has none)"))?;
+        .ok_or_else(|| format!("name the server with --server (profile {name} has none)"))
+        .and_then(|s| profile::check_server(&s))?;
     let same_server = existing
         .server
         .as_deref()

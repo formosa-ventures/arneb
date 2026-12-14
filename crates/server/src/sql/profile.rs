@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const DEFAULT_PROFILE: &str = "default";
 
 /// One `[profiles.NAME]` table.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
     /// The server's Web port, e.g. `https://db.example.com:6432`.
@@ -48,6 +48,21 @@ pub(crate) struct Profile {
     /// Rows a statement keeps for the client (the server caps it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_rows: Option<usize>,
+}
+
+impl std::fmt::Debug for Profile {
+    /// Never shows the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("server", &self.server)
+            .field("user", &self.user)
+            .field("token", &self.token.as_ref().map(|_| "…"))
+            .field("ca_cert", &self.ca_cert)
+            .field("catalog", &self.catalog)
+            .field("schema", &self.schema)
+            .field("max_rows", &self.max_rows)
+            .finish()
+    }
 }
 
 /// The whole file. Unknown top-level keys are kept as they are.
@@ -146,6 +161,34 @@ pub(crate) fn normalize_server(server: &str) -> String {
     s.trim_end_matches('/').to_string()
 }
 
+/// `server`, normalized, once it is known to be an http(s) URL with no
+/// user name or password in it: those would be echoed in banners and
+/// errors and kept in the profile, so they are refused (and not repeated
+/// in the error).
+pub(crate) fn check_server(server: &str) -> Result<String, String> {
+    let server = normalize_server(server);
+    let userinfo_error = || {
+        "the server URL carries a user name or password (user:password@host): leave it \
+         out, and sign in with --user and ARNEB_PASSWORD, a token, or arneb login"
+            .to_string()
+    };
+    match reqwest::Url::parse(&server) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(userinfo_error());
+            }
+            Ok(server)
+        }
+        // Anything else is refused; one that may hold a password is not
+        // echoed.
+        _ if server.contains('@') => Err(userinfo_error()),
+        Ok(_) => Err(format!(
+            "--server {server}: use an http:// or https:// URL of the server's Web port"
+        )),
+        Err(e) => Err(format!("--server {server} is not a URL: {e}")),
+    }
+}
+
 /// Warns when a file holding tokens can be read by other users.
 fn warn_if_shared(path: &Path) {
     #[cfg(unix)]
@@ -218,6 +261,32 @@ mod tests {
         std::fs::write(&path, "[profiles.a]\nservr = \"x\"\n").unwrap();
         let err = ProfileFile::load(&path).unwrap_err();
         assert!(err.contains("servr"), "{err}");
+    }
+
+    #[test]
+    fn a_profile_never_shows_its_token_in_debug_output() {
+        let profile = Profile {
+            server: Some("https://db".into()),
+            token: Some("arneb_0123456789abcdef_c2VjcmV0".into()),
+            ..Profile::default()
+        };
+        let shown = format!("{profile:?}");
+        assert!(!shown.contains("c2VjcmV0"), "{shown}");
+        assert!(shown.contains("https://db"), "{shown}");
+    }
+
+    #[test]
+    fn a_server_url_with_credentials_is_refused_without_echoing_them() {
+        for url in [
+            "https://alice:pw@db:6432",
+            "https://alice@db:6432",
+            "alice:pw@db:6432",
+        ] {
+            let err = check_server(url).unwrap_err();
+            assert!(!err.contains("pw") && !err.contains("alice"), "{err}");
+        }
+        assert_eq!(check_server("https://db:6432/").unwrap(), "https://db:6432");
+        assert!(check_server("ftp://db").is_err());
     }
 
     #[test]

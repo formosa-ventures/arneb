@@ -68,6 +68,8 @@ pub struct QueryPlanner<'a> {
     /// The parallelism the cost model assumes, seeded into the statistics
     /// snapshot. See [`Self::with_planning_parallelism`].
     planning_parallelism: u64,
+    /// The dialect the statement is analyzed in. See [`Self::with_dialect`].
+    dialect: crate::SqlDialect,
 }
 
 /// What qualifies a column in scope, outermost part first: an unaliased
@@ -313,7 +315,15 @@ impl<'a> QueryPlanner<'a> {
             limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
+            dialect: crate::SqlDialect::default(),
         }
+    }
+
+    /// Sets the dialect the statement is analyzed in: PostgreSQL (the
+    /// default) or Trino, for statements from the Trino client protocol.
+    pub fn with_dialect(mut self, dialect: crate::SqlDialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 
     /// Sets the parallelism the cost-based passes (join reordering) assume:
@@ -351,6 +361,7 @@ impl<'a> QueryPlanner<'a> {
     ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
         let plan = self.plan_statement_inner(stmt).await?;
         let mut ctx = AnalyzerContext::new();
+        ctx.dialect = self.dialect;
         if let Ok(limit_params) = self.limit_params.lock() {
             ctx.param_types.extend(limit_params.clone());
         }

@@ -237,6 +237,7 @@ async fn run(
                     // sits outside the plan tree the passes walk).
                     let mut ctx = AnalyzerContext::new();
                     ctx.catalog_stats = analyzer_ctx.catalog_stats.clone();
+                    ctx.dialect = analyzer_ctx.dialect;
                     let keep = Analyzer::default_pipeline().run(*keep, &mut ctx)?;
                     // Read the rows that stay, empty the table, put them back.
                     let (_, kept) = Box::pin(execute_logical_plan(

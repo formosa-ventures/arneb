@@ -171,6 +171,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "indisvalid?",
             "indnkeyatts#",
             "indnullsnotdistinct?",
+            "indexprs",
             "indpred",
             "indkey[]#",
             "indclass[]#",

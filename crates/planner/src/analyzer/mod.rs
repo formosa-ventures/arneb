@@ -749,7 +749,8 @@ pub fn variadic_supertype(types: &[DataType]) -> Option<DataType> {
 /// - inferred parameter types (`$1`, `$2`, …) populated by `TypeCoercion`,
 /// - per-query statistics snapshot consumed by cost-driven passes
 ///   (`JoinReorder` and the cost model),
-/// - parsed query-level hints (`NO_REORDER` etc.) so passes can opt out.
+/// - parsed query-level hints (`NO_REORDER` etc.) so passes can opt out,
+/// - the SQL dialect the statement came in (see [`SqlDialect`]).
 #[derive(Debug, Default)]
 pub struct AnalyzerContext {
     /// Inferred types for extended-query protocol placeholders (`$1`,
@@ -761,6 +762,23 @@ pub struct AnalyzerContext {
     pub catalog_stats: Arc<CatalogStats>,
     /// Parsed query-level hints — `JoinReorder` checks for `NoReorder`.
     pub hints: HintSet,
+    /// The dialect the statement is read in. Defaults to
+    /// [`SqlDialect::PostgreSql`].
+    pub dialect: SqlDialect,
+}
+
+/// The client dialect a statement is planned for, where Arneb follows
+/// PostgreSQL and Trino differently. Only literal coercion depends on it
+/// today: a quoted literal compared with a `BOOLEAN` operand
+/// (`bool_col = 'f'`) is read as a boolean in PostgreSQL and is a type
+/// mismatch in Trino.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDialect {
+    /// pgwire, the embedded engine and `arneb sql`.
+    #[default]
+    PostgreSql,
+    /// The Trino client protocol (and the agent API, which runs on it).
+    Trino,
 }
 
 impl AnalyzerContext {

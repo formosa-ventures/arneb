@@ -3027,6 +3027,7 @@ mod tests {
                 rows: 10,
                 sink: &mut sink,
             }),
+            arneb_engine::SqlDialect::PostgreSql,
         )
         .await
         .unwrap();

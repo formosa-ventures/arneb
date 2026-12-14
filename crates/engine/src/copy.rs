@@ -8,7 +8,7 @@ use arneb_catalog::{CatalogManager, FileSink, FileWriteRequest};
 use arneb_common::error::{ArnebError, CatalogError};
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::ExecutionPlan;
-use arneb_planner::QueryPlanner;
+use arneb_planner::{QueryPlanner, SqlDialect};
 use arneb_sql_parser::ast::{CopyOptions, Query, Statement};
 use arneb_sql_parser::Span;
 use arrow::record_batch::RecordBatch;
@@ -51,12 +51,14 @@ pub(crate) async fn execute(
     connectors: &ConnectorRegistry,
     distributed_executor: Option<&dyn DistributedExecutor>,
     memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+    dialect: SqlDialect,
 ) -> Result<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>), ArnebError> {
     let statement = Statement::Query {
         query: Box::new(query),
         span,
     };
     let (plan, analyzer_ctx) = QueryPlanner::new(catalogs)
+        .with_dialect(dialect)
         .plan_statement_with_context(&statement)
         .await?;
     let schema = arneb_execution::column_info_to_arrow_schema(&plan.schema());

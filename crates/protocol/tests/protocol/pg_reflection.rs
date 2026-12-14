@@ -9,6 +9,11 @@
 //! Python 3.9 venv installs) sends for `get_columns` where 2.1 differs: an
 //! older columns statement, and the domain and enum lookups 2.0 runs on
 //! every `get_columns` call.
+//!
+//! The `*_1_4` families are what SQLAlchemy 1.4 (1.4.54) sends with
+//! psycopg2 (1.4 has no psycopg 3 dialect) for the inspector's `get_*`
+//! calls. Its index statement reads `pg_index.indexprs` and compares
+//! `indisprimary` with the string literal `'f'`.
 
 use std::sync::Arc;
 
@@ -150,12 +155,17 @@ fn captured(file: &str) -> String {
 /// Runs both drivers' variants of `family`, with the captured oid replaced
 /// by the harness's `nation` oid, and returns their answers (psycopg2 first).
 async fn reflect(family: &str) -> Vec<Answer> {
+    reflect_with(family, &["psycopg2", "psycopg"]).await
+}
+
+/// [`reflect`] for the given drivers only.
+async fn reflect_with(family: &str, drivers: &[&str]) -> Vec<Answer> {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = fallbacks();
     let client = connect(pg_server().await).await;
     let oid = nation_oid(&client).await;
     let mut answers = Vec::new();
-    for driver in ["psycopg2", "psycopg"] {
+    for driver in drivers {
         let sql = captured(&format!("{family}_{driver}.sql")).replace(CAPTURED_OID, &oid);
         answers.push(run(&client, &sql).await);
     }
@@ -346,4 +356,111 @@ async fn reflect_table_options() {
         assert_eq!(row[1].as_deref(), Some("nation"));
         assert_eq!(row[2..], [None, None, None, None, None], "{row:?}");
     }
+}
+
+/// SQLAlchemy 1.4's statements, one per inspector call (psycopg2 only).
+async fn reflect_1_4(family: &str) -> Answer {
+    reflect_with(&format!("{family}_1_4"), &["psycopg2"])
+        .await
+        .pop()
+        .unwrap()
+}
+
+/// 1.4 looks the table up by name and schema, not by `regclass`.
+#[tokio::test]
+async fn reflect_oid_1_4() {
+    let a = reflect_1_4("oid").await;
+    assert_eq!(a.columns, ["oid"]);
+    let client = connect(pg_server().await).await;
+    assert_eq!(a.rows, [vec![Some(nation_oid(&client).await)]]);
+}
+
+#[tokio::test]
+async fn reflect_columns_1_4() {
+    let a = reflect_1_4("columns").await;
+    // 1.4 reads these rows by position; unnamed expressions keep Arneb's
+    // own column names, so only the aliased ones are checked.
+    assert_eq!(a.columns.len(), 8, "{:?}", a.columns);
+    assert_eq!(
+        a.columns[4..],
+        ["table_oid", "comment", "generated", "identity_options"]
+    );
+    let got: Vec<_> = a
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_deref(),
+                r[1].as_deref(),
+                r[2].as_deref(),
+                r[3].as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Some("n_nationkey"), Some("bigint"), None, Some("t")),
+            (Some("n_name"), Some("character varying"), None, Some("t")),
+            (Some("n_regionkey"), Some("bigint"), None, Some("t")),
+            (
+                Some("n_comment"),
+                Some("character varying"),
+                None,
+                Some("f")
+            ),
+        ]
+    );
+}
+
+/// The statements that find nothing: Arneb has no domains, enums,
+/// constraints or indexes.
+#[tokio::test]
+async fn reflect_empty_1_4() {
+    for (family, columns) in [
+        (
+            "domains",
+            &["name", "attype", "nullable", "default", "visible", "schema"][..],
+        ),
+        ("enums", &["name", "visible", "schema", "label"]),
+        ("pk", &["attname"]),
+        ("pk_name", &["conname"]),
+        ("fk", &["conname", "condef", "conschema"]),
+        ("unique", &["name", "key", "col_num", "col_name"]),
+        ("check", &["name", "src"]),
+    ] {
+        let a = reflect_1_4(family).await;
+        assert_eq!(a.columns, columns, "{family}");
+        assert!(a.rows.is_empty(), "{family}: {:?}", a.rows);
+    }
+}
+
+/// `get_indexes`: reads `ix.indexprs` and filters on `ix.indisprimary = 'f'`.
+#[tokio::test]
+async fn reflect_indexes_1_4() {
+    let a = reflect_1_4("indexes").await;
+    assert_eq!(a.columns.len(), 12, "{:?}", a.columns);
+    assert_eq!(a.columns[..3], ["relname", "indisunique", "indexprs"]);
+    assert!(a.rows.is_empty(), "{:?}", a.rows);
+}
+
+/// Over pgwire a quoted literal against a BOOLEAN operand is read with
+/// PostgreSQL's boolean input (the Trino protocol rejects it; see
+/// `trino::boolean_column_against_string_literal_is_a_type_mismatch`).
+#[tokio::test]
+async fn boolean_column_against_string_literal() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT x FROM (VALUES (1, true), (2, false)) AS t (x, b)";
+    for (filter, expected) in [("b = 'f'", "2"), ("'yes' = b", "1"), ("b <> 'off'", "1")] {
+        let a = run(&client, &format!("{sql} WHERE {filter}")).await;
+        assert_eq!(a.rows, vec![vec![Some(expected.to_owned())]], "{filter}");
+    }
+    let err = client
+        .simple_query(&format!("{sql} WHERE b = 'o'"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("invalid input syntax for type boolean"),
+        "{err:?}"
+    );
 }

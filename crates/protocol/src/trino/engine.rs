@@ -285,6 +285,9 @@ impl Engine {
                 rows: *rows,
                 sink: sink as &mut dyn BatchSink,
             }),
+            // Trino rules, not PostgreSQL's: `bool_col = 'f'` stays a type
+            // mismatch, as in Trino.
+            arneb_engine::SqlDialect::Trino,
         )
         .await
         .map_err(|e| TrinoError::from_arneb(&e, Some(&SourceFile::new("<query>", sql))))?;
@@ -525,6 +528,7 @@ async fn plan_text_and_scans(
     let fail = |e: arneb_common::error::ArnebError| TrinoError::from_arneb(&e, Some(&source));
     let statement = arneb_sql_parser::parse(sql).map_err(|e| fail(e.into()))?;
     let (plan, _) = arneb_planner::QueryPlanner::new(cm)
+        .with_dialect(arneb_planner::SqlDialect::Trino)
         .plan_statement_with_context(&statement)
         .await
         .map_err(|e| fail(e.into()))?;

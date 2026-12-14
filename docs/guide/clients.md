@@ -24,9 +24,11 @@ the newest release a Python 3.9 venv installs) was checked by hand with
 psycopg2 2.9 and psycopg 3.2: the same inspector calls and `Table(...,
 autoload_with=engine)`. The `pg_reflection` protocol test replays the
 statements where 2.0 differs from 2.1: its columns statement and the domain
-and enum lookups it runs on every `get_columns`. SQLAlchemy 1.4 does not
-work: its index reflection reads `pg_index.indexprs`, which Arneb does not
-have.
+and enum lookups it runs on every `get_columns`. SQLAlchemy 1.4 (1.4.54,
+psycopg2 2.9) was checked by hand with the same inspector calls and
+`Table(..., autoload_with=engine)`, with no `pg_catalog` fallback answer;
+the `pg_reflection` protocol test replays the statements its inspector
+sends.
 
 The same job checks the 22 TPC-H queries against DuckDB and runs 5 rounds of
 20 concurrent queries with the admission cap lifted, failing on any error.

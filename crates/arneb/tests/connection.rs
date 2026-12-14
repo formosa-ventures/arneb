@@ -205,6 +205,19 @@ async fn an_empty_result_still_has_its_columns() {
     assert_eq!(names, ["id", "name"]);
 }
 
+/// The embedded engine reads SQL with PostgreSQL's rules, like pgwire: a
+/// quoted literal against a BOOLEAN takes the boolean type, as one against
+/// a number takes the number's.
+#[tokio::test]
+async fn string_literals_take_the_other_operand_type() {
+    let conn = Connection::open_in_memory().unwrap();
+    let sql = "SELECT x FROM (VALUES (1, true), (2, false)) AS t (x, b)";
+    let result = conn.sql(&format!("{sql} WHERE b = 'f'")).await.unwrap();
+    assert_eq!(first_column(&result), ["2"]);
+    let result = conn.sql(&format!("{sql} WHERE x = '1'")).await.unwrap();
+    assert_eq!(first_column(&result), ["1"]);
+}
+
 /// Parameters become typed literals: a string with quotes stays one value,
 /// and numbers, NULL and dates bind as their types.
 #[tokio::test]

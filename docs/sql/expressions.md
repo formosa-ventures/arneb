@@ -63,6 +63,15 @@ SELECT COALESCE(x, '0') + 1 FROM t;
   column is still a type error.
 - A literal that is not a number of that type is an error:
   `x = 'abc'` gives `invalid input syntax for type bigint: "abc"`.
+- Over pgwire, in the embedded engine and in `arneb sql`, a quoted literal
+  compared with a `BOOLEAN` operand is read as a boolean, with PostgreSQL's
+  spellings: `t`/`true`, `y`/`yes`, `on`, `1` and `f`/`false`, `n`/`no`,
+  `off`, `0`, in any case, or a unique prefix of one of the words
+  (`WHERE indisprimary = 'f'`). Any other text is
+  `invalid input syntax for type boolean`. This applies to operators only,
+  not to `COALESCE` / `NULLIF` / `CASE` arms. The Trino client protocol
+  (and the HTTP agent API, which runs on it) follows Trino instead:
+  `bool_col = 'f'` is `TYPE_MISMATCH`; write `bool_col = false`.
 
 ## Dates, Timestamps and Intervals
 

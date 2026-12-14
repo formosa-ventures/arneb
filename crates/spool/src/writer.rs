@@ -63,6 +63,9 @@ pub struct SpoolWriter {
     ipc_options: IpcWriteOptions,
     options: SpoolWriterOptions,
     partitions: Vec<PartitionBuffer>,
+    /// The sum of every partition's `buffered_bytes`, kept as a running
+    /// total so [`SpoolWriter::buffered_bytes`] is O(1).
+    buffered_bytes: usize,
     bytes_written: u64,
 }
 
@@ -102,6 +105,7 @@ impl SpoolWriter {
             partitions: (0..output_partitions)
                 .map(|_| PartitionBuffer::default())
                 .collect(),
+            buffered_bytes: 0,
             bytes_written: 0,
         })
     }
@@ -112,9 +116,9 @@ impl SpoolWriter {
     }
 
     /// Bytes of batches buffered in memory and not yet written, over every
-    /// partition.
+    /// partition. O(1): the writer keeps a running total.
     pub fn buffered_bytes(&self) -> usize {
-        self.partitions.iter().map(|p| p.buffered_bytes).sum()
+        self.buffered_bytes
     }
 
     /// Segment bytes written to the store so far.
@@ -150,8 +154,10 @@ impl SpoolWriter {
                 found: schema_fingerprint(&batch.schema()),
             });
         }
-        buffer.buffered_bytes += buffer.sizer.add(&batch);
+        let added = buffer.sizer.add(&batch);
+        buffer.buffered_bytes += added;
         buffer.batches.push(batch);
+        self.buffered_bytes += added;
         if buffer.buffered_bytes >= self.options.segment_bytes {
             self.flush_partition(partition).await?;
         }
@@ -231,6 +237,7 @@ impl SpoolWriter {
         let buffer = &mut self.partitions[partition];
         buffer.batches.clear();
         buffer.sizer = BatchMemorySizer::default();
+        self.buffered_bytes -= buffer.buffered_bytes;
         buffer.buffered_bytes = 0;
         buffer.manifest.rows += rows;
         buffer.manifest.bytes += bytes;

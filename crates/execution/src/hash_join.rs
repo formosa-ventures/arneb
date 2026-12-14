@@ -1594,15 +1594,69 @@ pub(crate) struct PartitionedBuildOutcome {
     pub(crate) df_collectors: Vec<DfDistinctCollector>,
 }
 
+/// How long Grace pass 2 runs before it hands the runtime back.
+const GRACE_PASS2_SLICE: Duration = Duration::from_millis(10);
+
+/// Yields to the runtime once a time slice of synchronous Grace pass-2
+/// work (spill reads, hash builds, probes) has passed (#542). Pass 2
+/// emits a batch only when a chunk produces rows, and a consumer that
+/// gets `Ready` polls again at once, so without this a long pass 2
+/// held its runtime thread for minutes and the other tasks on it (S3
+/// reads among them) went unpolled. A time slice rather than a yield
+/// per probe batch, because each yield also polls the runtime's I/O
+/// and timer driver.
+pub(crate) struct Pass2Yield {
+    since: Instant,
+}
+
+impl Pass2Yield {
+    pub(crate) fn new() -> Self {
+        Self {
+            since: Instant::now(),
+        }
+    }
+
+    pub(crate) async fn tick(&mut self) {
+        if self.since.elapsed() >= GRACE_PASS2_SLICE {
+            tokio::task::yield_now().await;
+            self.since = Instant::now();
+        }
+    }
+}
+
+/// Default for [`grace_chunk_floor`]: the bytes a Grace pass-2 build
+/// chunk may be forced to past a refusal. Same size as the sort's
+/// `MIN_RUN_BYTES`.
+const GRACE_CHUNK_FLOOR_BYTES: usize = 1 << 20;
+
+/// The least a Grace pass-2 build chunk is grown to when the pool
+/// refuses. A spilled build batch is one partition's slice of an input
+/// batch (about 1 000 rows), and the probe partition file is read again
+/// for every chunk; without a floor a pool that the rest of the query
+/// holds full gives one chunk per spilled batch (#522's review: SF30
+/// q04 at 256 MiB loaded up to 31 chunks per partition). Each pass-2
+/// stream forces at most this much (or one batch, if a batch is
+/// larger), and only while it holds no other chunk. Override with
+/// `ARNEB_GRACE_CHUNK_FLOOR_BYTES`; `0` turns the floor off.
+fn grace_chunk_floor() -> usize {
+    std::env::var("ARNEB_GRACE_CHUNK_FLOOR_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(GRACE_CHUNK_FLOOR_BYTES)
+}
+
 /// Read the next chunk of a spilled Grace build partition: as many
 /// batches as `reservation` admits, concatenated, with the bytes
-/// reserved for them. At least one batch even past a refusal, so the
-/// join always makes progress (a spilled batch is one partition's
-/// slice of an input batch). `None` once the partition is exhausted.
+/// reserved for them. Past a refusal, batches are still taken (and
+/// their bytes forced) while the chunk stays within `floor` bytes, and
+/// at least one batch, so the join always makes progress (a spilled
+/// batch is one partition's slice of an input batch). `None` once the
+/// partition is exhausted.
 fn next_grace_build_chunk(
     reader: &mut std::iter::Peekable<crate::spill::SpillReader>,
     reservation: &mut MemoryReservation,
     schema: &Arc<Schema>,
+    floor: usize,
 ) -> Result<Option<(RecordBatch, usize)>, ExecutionError> {
     let mut batches: Vec<RecordBatch> = Vec::new();
     let mut bytes = 0usize;
@@ -1621,7 +1675,7 @@ fn next_grace_build_chunk(
             }
         };
         if reservation.try_grow(batch_bytes).is_err() {
-            if !batches.is_empty() {
+            if !batches.is_empty() && bytes + batch_bytes > floor {
                 break;
             }
             reservation.grow(batch_bytes);
@@ -3014,6 +3068,8 @@ impl HashJoinExec {
             let load_consumer = MemoryConsumer::new("HashJoinExec.grace_shared_load")
                 .with_can_spill(false);
             let mut load_reservation = load_consumer.register(memory_pool);
+            let chunk_floor = grace_chunk_floor();
+            let mut pass2_yield = Pass2Yield::new();
 
             for p in 0..n_partitions {
                 if !partitions.has_partition(p) {
@@ -3042,8 +3098,14 @@ impl HashJoinExec {
                     &mut build_reader,
                     &mut load_reservation,
                     &right_schema,
+                    chunk_floor,
                 )? {
                     let hash_map = JoinHashMap::build_single(&combined, &right_keys)?;
+                    // Pass 2 reads its spill files synchronously; hand
+                    // the runtime back between chunk loads and probe
+                    // batches once a slice has passed, so a long pass 2
+                    // does not starve the other tasks on it (#542).
+                    pass2_yield.tick().await;
 
                     tracing::info!(
                         target: "arneb::mem",
@@ -3059,6 +3121,7 @@ impl HashJoinExec {
                     // Stream the probe partition file through probe().
                     let probe_reader = probe_p_file.open_reader()?;
                     for probe_batch_res in probe_reader {
+                        pass2_yield.tick().await;
                         let probe_batch = probe_batch_res?;
                         if probe_batch.num_rows() == 0 {
                             continue;
@@ -3278,6 +3341,7 @@ impl HashJoinExec {
                 None => None,
             };
             let mut probe_partitions_taken = probe_partitions_sealed;
+            let mut pass2_yield = Pass2Yield::new();
             for p in 0..n_partitions {
                 if !partitions.has_partition(p) {
                     continue;
@@ -3315,6 +3379,9 @@ impl HashJoinExec {
                     continue;
                 }
                 let hash_map = JoinHashMap::build_single(&combined, &right_keys)?;
+                // Hand the runtime back after the synchronous load, once
+                // a slice has passed (#542).
+                pass2_yield.tick().await;
 
                 tracing::info!(
                     target: "arneb::mem",
@@ -3327,6 +3394,7 @@ impl HashJoinExec {
                 // Stream the probe partition file through probe().
                 let probe_reader = probe_p_file.open_reader()?;
                 for probe_batch_res in probe_reader {
+                    pass2_yield.tick().await;
                     let probe_batch = probe_batch_res?;
                     if probe_batch.num_rows() == 0 {
                         continue;
@@ -11162,6 +11230,201 @@ mod tests {
             assert_eq!(pool.reserved(), rest_of_query.size(), "headroom {headroom}");
         }
         std::env::remove_var("ARNEB_GRACE_HJ");
+    }
+
+    /// #522 review: with the pool held full, pass 2 took one spilled
+    /// batch per chunk and re-read the probe partition for each. The
+    /// floor packs refused batches into a chunk up to its size, and no
+    /// further: every chunk stays within the floor (or one batch).
+    #[test]
+    fn grace_chunk_floor_cuts_the_chunk_count() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let mut writer = crate::spill::SpillWriter::new(schema.clone(), "grace_floor_test")
+            .expect("spill writer");
+        let n_batches = 64usize;
+        for b in 0..n_batches {
+            let values: Vec<i64> = (0..1_000).map(|i| (b * 1_000 + i) as i64).collect();
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))])
+                    .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        let file = writer.finish().expect("spill finish");
+
+        let limit = 1 << 20;
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit));
+        let mut rest_of_query =
+            crate::memory_pool::MemoryConsumer::new("rest_of_query").register(Arc::clone(&pool));
+        rest_of_query.try_grow(limit).unwrap();
+
+        let chunks_with = |floor: usize| -> (usize, usize, usize) {
+            let mut reservation =
+                crate::memory_pool::MemoryConsumer::new("load").register(Arc::clone(&pool));
+            let mut reader = file.open_reader().unwrap().peekable();
+            let (mut chunks, mut rows, mut largest) = (0, 0, 0);
+            while let Some((batch, bytes)) =
+                next_grace_build_chunk(&mut reader, &mut reservation, &schema, floor).unwrap()
+            {
+                assert_eq!(reservation.size(), bytes, "the chunk's bytes are reserved");
+                chunks += 1;
+                rows += batch.num_rows();
+                largest = largest.max(bytes);
+                reservation.shrink(bytes);
+            }
+            assert_eq!(
+                rows,
+                n_batches * 1_000,
+                "floor {floor}: every row loads once"
+            );
+            (chunks, largest, reservation.size())
+        };
+
+        let (one_per_batch, batch_bytes, _) = chunks_with(0);
+        assert_eq!(
+            one_per_batch, n_batches,
+            "no floor: one chunk per spilled batch"
+        );
+
+        let floor = 8 * batch_bytes;
+        let (chunks, largest, _) = chunks_with(floor);
+        assert_eq!(
+            chunks,
+            n_batches / 8,
+            "a floor of 8 batches packs 8 per chunk"
+        );
+        assert!(largest <= floor, "a forced chunk stays within the floor");
+
+        let (chunks, _, _) = chunks_with(GRACE_CHUNK_FLOOR_BYTES);
+        assert!(
+            chunks < n_batches / 8,
+            "the default floor packs more than 8 of these batches per chunk: {chunks}"
+        );
+        assert_eq!(pool.reserved(), rest_of_query.size());
+    }
+
+    /// Joins `left` x `right` on the single key column with the grace
+    /// join, both probe partitions drained together, under `pool`.
+    async fn run_grace_shared_join(
+        left_chunks: Vec<Vec<i32>>,
+        right_chunks: Vec<Vec<i32>>,
+        pool: Arc<dyn crate::memory_pool::MemoryPool>,
+    ) -> Result<Vec<(i32, i32)>, arneb_common::error::ArnebError> {
+        let join = HashJoinExec {
+            left: Arc::new(crate::repartition::RepartitionExec::new(
+                left_source_multi_batch(left_chunks),
+                crate::partitioning::Partitioning::RoundRobinBatch(2),
+            )),
+            right: right_source_multi_batch(right_chunks),
+            join_type: ast::JoinType::Inner,
+            left_keys: vec![0],
+            right_keys: vec![0],
+            residual: None,
+            build_state: Default::default(),
+            peak_build_bytes: Default::default(),
+            memory_pool: pool,
+            dynamic_filter_producers: Vec::new(),
+            dynamic_filter_publisher: None,
+            dynamic_filtering_enabled: false,
+            df_targets: Vec::new(),
+        };
+        let (a, b) = futures::try_join!(
+            async { collect_stream(join.execute(0).await?).await },
+            async { collect_stream(join.execute(1).await?).await },
+        )?;
+        assert!(
+            matches!(
+                join.build_state.get().map(|s| &s.side),
+                Some(BuildSide::Partitioned { .. }) | Some(BuildSide::Single { .. })
+            ),
+            "the shared build ran"
+        );
+        let mut rows: Vec<(i32, i32)> = Vec::new();
+        for batch in a.into_iter().chain(b) {
+            let l = batch.column(0).as_primitive::<datatypes::Int32Type>();
+            let r = batch.column(1).as_primitive::<datatypes::Int32Type>();
+            rows.extend((0..batch.num_rows()).map(|i| (l.value(i), r.value(i))));
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    }
+
+    /// #542: grace pass 2 read its spill files, built each chunk's hash
+    /// table and probed in one synchronous run, so a long pass 2 held
+    /// the runtime and a concurrent 10 ms timer fired as late as the
+    /// whole pass. With yields between chunk loads and probe batches the
+    /// timer stays on time, here on a current-thread runtime with the
+    /// floor off (one chunk per spilled batch, the worst case), and the
+    /// rows equal an uncapped join's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn grace_pass2_yields_to_the_runtime() {
+        let _g = env_test_guard().await;
+        std::env::set_var("ARNEB_GRACE_HJ", "1");
+        std::env::set_var("ARNEB_GRACE_CHUNK_FLOOR_BYTES", "0");
+        let left_chunks: Vec<Vec<i32>> = (0..40)
+            .map(|b| (0..1_000).map(|i| (b * 1_000 + i) % 20_000).collect())
+            .collect();
+        let right_chunks: Vec<Vec<i32>> = (0..100)
+            .map(|b| (0..1_000).map(|i| (b * 1_000 + i) % 50_000).collect())
+            .collect();
+
+        let expected = run_grace_shared_join(
+            left_chunks.clone(),
+            right_chunks.clone(),
+            Arc::new(crate::memory_pool::UnboundedMemoryPool::new()),
+        )
+        .await;
+
+        let limit = 1 << 20;
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit));
+        let mut rest_of_query =
+            crate::memory_pool::MemoryConsumer::new("rest_of_query").register(Arc::clone(&pool));
+        rest_of_query.try_grow(limit).unwrap();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timer = tokio::spawn({
+            let done = Arc::clone(&done);
+            async move {
+                let tick = std::time::Duration::from_millis(10);
+                let (mut ticks, mut max_late) = (0u32, std::time::Duration::ZERO);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = Instant::now();
+                    tokio::time::sleep(tick).await;
+                    max_late = max_late.max(t.elapsed().saturating_sub(tick));
+                    ticks += 1;
+                }
+                (ticks, max_late)
+            }
+        });
+        // Let the timer start before the join takes the thread.
+        tokio::task::yield_now().await;
+        let t_join = Instant::now();
+        let actual = run_grace_shared_join(left_chunks, right_chunks, Arc::clone(&pool)).await;
+        let join_elapsed = t_join.elapsed();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ticks, max_late) = timer.await.unwrap();
+        std::env::remove_var("ARNEB_GRACE_CHUNK_FLOOR_BYTES");
+        std::env::remove_var("ARNEB_GRACE_HJ");
+
+        let expected = expected.expect("uncapped join");
+        // Left keys 0..20000 twice; right keys 0..50000 twice: 4 per key.
+        assert_eq!(expected.len(), 80_000);
+        assert_eq!(actual.expect("capped join"), expected);
+        assert_eq!(pool.reserved(), rest_of_query.size());
+        // Relative to the join, so the check holds in a slow debug
+        // build and stays meaningful in a fast one. Before the yields
+        // the timer fired once, about as late as the whole join (632 ms
+        // of a 687 ms join in a debug build).
+        let bound = (join_elapsed / 4).max(std::time::Duration::from_millis(50));
+        assert!(
+            max_late < bound,
+            "a 10 ms timer fired {max_late:?} late during a {join_elapsed:?} join ({ticks} ticks)"
+        );
     }
 
     #[tokio::test]

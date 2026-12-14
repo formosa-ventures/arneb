@@ -46,9 +46,9 @@ use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use futures::StreamExt;
 
 use super::{
-    build_unmatched_right_tail, emit_probe_output, flush_join_pending, next_grace_build_chunk,
-    probe_match_pairs, unmatched_left_rows, AsyncBatchStream, BuildChunksResult, HashJoinExec,
-    JoinHashMap, STREAMING_OUTPUT_TARGET_ROWS,
+    build_unmatched_right_tail, emit_probe_output, flush_join_pending, grace_chunk_floor,
+    next_grace_build_chunk, probe_match_pairs, unmatched_left_rows, AsyncBatchStream,
+    BuildChunksResult, HashJoinExec, JoinHashMap, Pass2Yield, STREAMING_OUTPUT_TARGET_ROWS,
 };
 use crate::datasource::column_info_to_arrow_schema;
 use crate::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -397,6 +397,8 @@ impl HashJoinExec {
                 .register(Arc::clone(&memory_pool));
             let mut bits_reservation = MemoryConsumer::new("HashJoinExec.grace_outer_matched")
                 .register(Arc::clone(&memory_pool));
+            let chunk_floor = grace_chunk_floor();
+            let mut pass2_yield = Pass2Yield::new();
             for p in 0..n_partitions {
                 let Some(build_file) = partitions.partition(p) else {
                     continue;
@@ -407,6 +409,7 @@ impl HashJoinExec {
                     // No probe rows: every build row is unmatched.
                     if tracks_right {
                         for batch in build_reader {
+                            pass2_yield.tick().await;
                             let batch = batch?;
                             let none = vec![false; batch.num_rows()];
                             for b in build_unmatched_right_tail(&batch, &none, &schema, &left_types)? {
@@ -421,7 +424,7 @@ impl HashJoinExec {
                 let mut left_matched: Option<Vec<Vec<bool>>> = None;
                 let mut chunk = 0usize;
                 while let Some((right_batch, loaded)) =
-                    next_grace_build_chunk(&mut build_reader, &mut load_reservation, &right_schema)?
+                    next_grace_build_chunk(&mut build_reader, &mut load_reservation, &right_schema, chunk_floor)?
                 {
                     let whole_partition = chunk == 0 && build_reader.peek().is_none();
                     tracing::info!(
@@ -435,8 +438,12 @@ impl HashJoinExec {
                     );
                     chunk += 1;
                     let map = JoinHashMap::build_single(&right_batch, &right_keys)?;
+                    // Hand the runtime back between synchronous spill
+                    // reads once a slice has passed (#542).
+                    pass2_yield.tick().await;
                     let mut matched = vec![false; right_batch.num_rows()];
                     for (i, probe_batch) in probe_file.open_reader()?.enumerate() {
+                        pass2_yield.tick().await;
                         let probe_batch = probe_batch?;
                         if probe_batch.num_rows() == 0 {
                             continue;
@@ -496,6 +503,7 @@ impl HashJoinExec {
                 }
                 if let Some(bits) = left_matched.take() {
                     for (i, probe_batch) in probe_file.open_reader()?.enumerate() {
+                        pass2_yield.tick().await;
                         let probe_batch = probe_batch?;
                         let unmatched: Vec<u32> = match bits.get(i) {
                             Some(row_bits) if !row_bits.is_empty() => row_bits

@@ -11,6 +11,7 @@
 //! do not decode as their type (a nested value the server cut to
 //! `max_cell_bytes`) is shown as text.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +22,13 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// How long a poll waits on the server for the statement to change.
+/// How long a poll asks the server to wait for the statement to change.
+/// A server whose `max_wait_ms` is lower says so, and later polls use its
+/// limit instead.
 const POLL_WAIT_MS: u64 = 1000;
+/// The pause between polls when the server allows no wait at all, so the
+/// client does not spin.
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long one request may take: a poll waits about [`POLL_WAIT_MS`], and a
 /// page is at most a few MiB.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -62,6 +68,9 @@ pub(crate) struct Remote {
     pub(crate) catalog: Option<String>,
     pub(crate) schema: Option<String>,
     max_rows: Option<usize>,
+    /// The `wait_ms` polls send: [`POLL_WAIT_MS`], or the server's
+    /// `max_wait_ms` once it has refused a longer wait.
+    poll_wait_ms: AtomicU64,
 }
 
 /// A finished statement's rows, ready for the formatter.
@@ -165,6 +174,7 @@ impl Remote {
             catalog,
             schema,
             max_rows,
+            poll_wait_ms: AtomicU64::new(POLL_WAIT_MS),
         })
     }
 
@@ -199,25 +209,44 @@ impl Remote {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, String> {
+        let (status, body) = self.send(request).await?;
+        self.parse(status, &body)
+    }
+
+    /// Sends `request` and reads the whole reply, whatever its status.
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let response = request.send().await.map_err(|e| self.unreachable(&e))?;
         let status = response.status();
         let body = response
             .text()
             .await
             .map_err(|e| format!("cannot read the reply from {}: {}", self.server, chain(&e)))?;
+        Ok((status, body))
+    }
+
+    /// A successful reply's body, parsed; an HTTP error becomes its
+    /// envelope's message.
+    fn parse<T: DeserializeOwned>(
+        &self,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) -> Result<T, String> {
         if !status.is_success() {
             return Err(match status.as_u16() {
                 401 => format!(
                     "{} refused the credentials ({}): pass a token (ARNEB_TOKEN, \
                      --token-file or arneb login) or --user",
                     self.server,
-                    crate::http_client::envelope_message(&body)
+                    crate::http_client::envelope_message(body)
                         .unwrap_or_else(|| "unauthenticated".to_string())
                 ),
-                _ => crate::http_client::error_message(status, &body),
+                _ => crate::http_client::error_message(status, body),
             });
         }
-        serde_json::from_str(&body).map_err(|e| {
+        serde_json::from_str(body).map_err(|e| {
             format!(
                 "{} sent a reply arneb sql cannot read ({e}); is it an arneb server's Web port?",
                 self.server
@@ -273,10 +302,7 @@ impl Remote {
     /// Polls `status` until the statement ends, then reads every page.
     async fn finish(&self, status: &mut Status) -> Result<RemoteResult, String> {
         while matches!(status.state.as_str(), "queued" | "running") {
-            let mut url = self.url(&["statements", &status.id]);
-            url.query_pairs_mut()
-                .append_pair("wait_ms", &POLL_WAIT_MS.to_string());
-            *status = self.call(self.request(reqwest::Method::GET, url)).await?;
+            *status = self.poll(&status.id).await?;
         }
         match status.state.as_str() {
             "finished" => {}
@@ -338,6 +364,29 @@ impl Remote {
             batch,
             warnings,
         })
+    }
+
+    /// One poll of statement `id`. A server whose `max_wait_ms` is below the
+    /// wait asked for refuses it and names its limit in the hint: the poll
+    /// is then retried with that limit, which later polls keep.
+    async fn poll(&self, id: &str) -> Result<Status, String> {
+        loop {
+            let wait_ms = self.poll_wait_ms.load(Ordering::Relaxed);
+            if wait_ms == 0 {
+                tokio::time::sleep(MIN_POLL_INTERVAL).await;
+            }
+            let mut url = self.url(&["statements", id]);
+            url.query_pairs_mut()
+                .append_pair("wait_ms", &wait_ms.to_string());
+            let (status, body) = self.send(self.request(reqwest::Method::GET, url)).await?;
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                if let Some(max) = max_wait_hint(&body).filter(|max| *max < wait_ms) {
+                    self.poll_wait_ms.store(max, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            return self.parse(status, &body);
+        }
     }
 
     /// Cancels a statement that is still running, or releases one that has
@@ -458,6 +507,23 @@ fn chain(error: &dyn std::error::Error) -> String {
         source = e.source();
     }
     text
+}
+
+/// The limit in a refused wait's hint (`wait_ms must be at most N`).
+fn max_wait_hint(body: &str) -> Option<u64> {
+    let envelope: Value = serde_json::from_str(body).ok()?;
+    let error = envelope.get("error")?;
+    if error.get("code")?.as_str()? != "invalid_argument" {
+        return None;
+    }
+    error
+        .get("hint")?
+        .as_str()?
+        .trim()
+        .strip_prefix("wait_ms must be at most ")?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// A statement error's message, as local mode prints the same error.

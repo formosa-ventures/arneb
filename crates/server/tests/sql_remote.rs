@@ -93,6 +93,11 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// [`Server::start`], with `env` set for the server.
+    fn start_with(env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         write_tables(dir.path());
         let (port, rpc_port) = free_ports();
@@ -133,6 +138,7 @@ format = "parquet"
             // About 18 rows of `big` per page, so a result spans hundreds.
             .env("ARNEB_AGENT_DEFAULT_PAGE_BYTES", "2048")
             .env("RUST_LOG", "warn")
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()

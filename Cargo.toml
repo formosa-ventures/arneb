@@ -80,7 +80,9 @@ axum = "0.8"
 # MCP server (streamable HTTP, served by the coordinator Web port at /mcp)
 rmcp = { version = "3.8.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server", "transport-io"] }
 schemars = "1"
-serde_json = "1"
+# float_roundtrip: parse doubles exactly (the default parser can be one ulp
+# off), so `arneb sql --server` prints them as local mode does.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 rust-embed = "8"
 mime_guess = "2"
 

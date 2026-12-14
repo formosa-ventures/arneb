@@ -1098,6 +1098,35 @@ mod tests {
     }
 
     #[test]
+    fn doubles_with_17_significant_digits_parse_exactly() {
+        // Each one parses one ulp off without serde_json's float_roundtrip.
+        let expected = [
+            985.6906946328695_f64,
+            212.91890726713459,
+            479.60756426982596,
+            92.42132512813595,
+            925.9338926496359,
+            0.30000000000000004,
+        ];
+        let body = serde_json::to_string(&json!({ "rows": [expected] })).unwrap();
+        let page: Page = serde_json::from_str(&body).unwrap();
+        let columns: Vec<Column> = (0..expected.len())
+            .map(|i| col(&format!("c{i}"), "double"))
+            .collect();
+        let (_, batch) = to_arrow(&columns, page.rows).unwrap();
+        let batch = batch.unwrap();
+        for (i, want) in expected.iter().enumerate() {
+            let got = batch
+                .column(i)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap()
+                .value(0);
+            assert_eq!(got.to_bits(), want.to_bits(), "{want}");
+        }
+    }
+
+    #[test]
     fn a_cell_that_does_not_decode_makes_its_column_text() {
         let columns = [col("a", "array(bigint)"), col("n", "bigint")];
         let rows = vec![vec![json!("[1,2,3…"), json!(1)], vec![json!([4]), json!(2)]];

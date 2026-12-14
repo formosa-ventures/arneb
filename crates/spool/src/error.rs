@@ -47,6 +47,15 @@ pub enum SpoolError {
         found: String,
     },
 
+    /// A batch holds nulls in a column the writer's schema declares
+    /// non-nullable. Arrow would refuse to decode the segment, so it is
+    /// refused at write time instead of failing every read.
+    #[error("spool batch has nulls in non-nullable column '{column}'")]
+    NullsInNonNullableColumn {
+        /// The column's name in the writer's schema.
+        column: String,
+    },
+
     /// Writing the next segment would pass the attempt's spool byte budget.
     #[error(
         "exchange spool limit: writing {attempted} bytes would pass the budget of {limit} bytes"
@@ -91,8 +100,9 @@ impl SpoolError {
     /// Whether a re-run of the task that hit this error can succeed.
     ///
     /// Object store failures and anything read that disagrees with a
-    /// manifest are retryable. A spool budget, a schema mismatch, an
-    /// encoding failure and caller errors are deterministic and are not.
+    /// manifest are retryable. A spool budget, a schema mismatch, nulls in a
+    /// non-nullable column, an encoding failure and caller errors are
+    /// deterministic and are not.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -133,5 +143,7 @@ mod tests {
             found: "b".into(),
         };
         assert!(!schema.is_retryable());
+        let nulls = SpoolError::NullsInNonNullableColumn { column: "c".into() };
+        assert!(!nulls.is_retryable());
     }
 }

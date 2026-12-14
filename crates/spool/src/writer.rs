@@ -129,6 +129,18 @@ impl SpoolWriter {
     /// Appends `batch` to output partition `partition`, and writes the
     /// partition's buffer as a segment if it reached the segment size.
     /// Batches with no rows are skipped.
+    ///
+    /// The batch must have the writer's column count and column data types
+    /// ([`SpoolError::SchemaMismatch`] otherwise). Field names, nullability
+    /// flags and metadata are deliberately not compared: operators below an
+    /// exchange often produce the same columns under other names (aliases,
+    /// projections), and segments are always encoded with the writer's
+    /// schema, so readers see the writer's names whatever the batch carried.
+    /// The one nullability rule that matters is enforced: a column the
+    /// writer's schema declares non-nullable must hold no nulls
+    /// ([`SpoolError::NullsInNonNullableColumn`]), because Arrow refuses to
+    /// decode such a segment and every read of it would fail. Only top-level
+    /// columns are checked.
     pub async fn write(&mut self, partition: usize, batch: RecordBatch) -> Result<(), SpoolError> {
         let partitions = self.partitions.len();
         let buffer = self
@@ -152,6 +164,18 @@ impl SpoolWriter {
             return Err(SpoolError::SchemaMismatch {
                 expected: schema_fingerprint(&self.schema),
                 found: schema_fingerprint(&batch.schema()),
+            });
+        }
+        if let Some(field) = self
+            .schema
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .find(|(field, column)| !field.is_nullable() && column.null_count() > 0)
+            .map(|(field, _)| field)
+        {
+            return Err(SpoolError::NullsInNonNullableColumn {
+                column: field.name().clone(),
             });
         }
         let added = buffer.sizer.add(&batch);

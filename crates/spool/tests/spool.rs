@@ -584,6 +584,62 @@ async fn schema_fingerprint_mismatch() {
     }
 }
 
+/// `write` compares column types only: other names and nullability flags
+/// are accepted and read back under the writer's schema, but nulls in a
+/// column the writer declares non-nullable are refused.
+#[tokio::test]
+async fn write_compares_types_not_names_and_refuses_nulls_in_non_nullable() {
+    for t in stores() {
+        let schema = simple_schema();
+        let location = root().attempt(QueryId::new(), StageId(0), 0, 0);
+        let mut writer = SpoolWriter::new(
+            Arc::clone(&t.store),
+            location.clone(),
+            schema.clone(),
+            1,
+            SpoolWriterOptions::default(),
+        )
+        .unwrap();
+        // Renamed, and `id` nullable in the batch's schema but with no nulls.
+        let renamed = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("y", DataType::Utf8, true),
+        ]));
+        let batch = simple_batch(0, 10);
+        let renamed_batch = RecordBatch::try_new(renamed, batch.columns().to_vec()).unwrap();
+        writer.write(0, renamed_batch).await.unwrap();
+
+        // A null in `id`, which the writer's schema declares non-nullable.
+        let nullable = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let with_null = RecordBatch::try_new(
+            nullable,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let err = writer.write(0, with_null).await.unwrap_err();
+        assert!(
+            matches!(&err, SpoolError::NullsInNonNullableColumn { column } if column == "id"),
+            "{}: {err}",
+            t.name
+        );
+        assert!(!err.is_retryable());
+
+        writer.finish(None).await.unwrap();
+        let reader = SpoolReader::open(Arc::clone(&t.store), location, schema.clone())
+            .await
+            .unwrap();
+        let got = read_all(&reader, 0).await.unwrap();
+        assert_eq!(got[0].schema(), schema, "{}", t.name);
+        assert_eq!(concat(&schema, &got), batch, "{}", t.name);
+    }
+}
+
 #[tokio::test]
 async fn concurrent_attempts_write_to_distinct_prefixes() {
     for t in stores() {

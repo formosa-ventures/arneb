@@ -3264,6 +3264,7 @@ impl HashAggregateExec {
         // against the pool (the parallel path's 45 M-group accumulator is the
         // q18 SF30 OOM site).
         self.merge_partials(partials, &aggr_info, spill, MergeReservation::Reserved)
+            .await
     }
 
     /// Hash-partitioned grouped input should colocate every equal group key in
@@ -3341,6 +3342,7 @@ impl HashAggregateExec {
             MergeReservation::None
         };
         self.merge_partials(partials, &aggr_info, spill, reservation)
+            .await
     }
 
     /// Merges the partial aggregates of a multi-partition grouped aggregate
@@ -3362,7 +3364,7 @@ impl HashAggregateExec {
     ///   groups are resident, as in `agg_resident_spill`) and every other
     ///   row goes to a grace partition; in the state-grace output, every
     ///   row goes to its partition.
-    fn merge_partials(
+    async fn merge_partials(
         &self,
         partials: Vec<PartialGroups>,
         aggr_info: &[AggrInfo],
@@ -3404,6 +3406,9 @@ impl HashAggregateExec {
         let mut overflow = Vec::new();
         let mut partials = partials.into_iter();
         while let Some(partial) = partials.next() {
+            if spill {
+                tokio::task::yield_now().await;
+            }
             // An input partition with zero rows never initialised its key
             // storage, so it yields zero key columns; feeding that to the
             // global hash errors (FlatRow expects one array per key).
@@ -3463,7 +3468,9 @@ impl HashAggregateExec {
                                 "aggregate state grace without input columns".into(),
                             )
                         })?;
-                        return self.state_grace(&columns, states, overflow, aggr_info);
+                        return self
+                            .state_grace(&columns, states, overflow, aggr_info)
+                            .await;
                     }
                     Err(err) => return Err(err),
                 }
@@ -3542,6 +3549,7 @@ impl HashAggregateExec {
                 let batch = batch?;
                 let (keys, inputs) = batch.columns().split_at(n_keys);
                 grace.route(keys.to_vec(), inputs.to_vec())?;
+                tokio::task::yield_now().await;
             }
         }
         grace.finish(self, aggr_info)
@@ -3550,7 +3558,7 @@ impl HashAggregateExec {
     /// The state-grace output of [`Self::merge_partials`]: `states` stay in
     /// memory and the output is built one grace partition at a time; the
     /// `overflow` rows go to their partitions.
-    fn state_grace(
+    async fn state_grace(
         &self,
         columns: &Schema,
         states: Vec<crate::agg_state_grace::StateTable>,
@@ -3573,6 +3581,7 @@ impl HashAggregateExec {
         for file in overflow {
             for batch in file.open_reader()? {
                 grace.add_rows(batch?.columns())?;
+                tokio::task::yield_now().await;
             }
         }
         grace.finish(
@@ -11384,3 +11393,7 @@ mod tests {
 #[cfg(test)]
 #[path = "operator_empty_agg_tests.rs"]
 mod empty_agg_tests;
+
+#[cfg(test)]
+#[path = "operator_agg_thread_hold_tests.rs"]
+mod agg_thread_hold_tests;

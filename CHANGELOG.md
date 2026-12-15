@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.3.4](https://github.com/formosa-ventures/arneb/compare/v0.3.3...v0.3.4) (2026-12-15)
+
+
+### Features
+
+* **cli:** arneb sql remote mode over /api/v2, and arneb login ([#544](https://github.com/formosa-ventures/arneb/issues/544)) ([a10d8fb](https://github.com/formosa-ventures/arneb/commit/a10d8fb561e72bd47f7c08b998fc0fcc48cb8e58))
+* **mcp:** catalog resources and explore/explain prompts (A3) ([#541](https://github.com/formosa-ventures/arneb/issues/541)) ([4cdc4ce](https://github.com/formosa-ventures/arneb/commit/4cdc4cee296525ab12099affc4f50d53376347d4)), refs [#379](https://github.com/formosa-ventures/arneb/issues/379)
+* **spool:** add the arneb-spool crate for exchange spooling ([#248](https://github.com/formosa-ventures/arneb/issues/248) step 1) ([#527](https://github.com/formosa-ventures/arneb/issues/527)) ([6e8457f](https://github.com/formosa-ventures/arneb/commit/6e8457f1a2bfc92e7e9c2135db810d891211b0c0))
+* **spool:** review follow-ups for [#527](https://github.com/formosa-ventures/arneb/issues/527) (separate upload, checksum, O(1) buffered bytes) ([#547](https://github.com/formosa-ventures/arneb/issues/547)) ([189768d](https://github.com/formosa-ventures/arneb/commit/189768dc4348c70f5afd900c7eaf78042e4a6437))
+
+
+### Bug Fixes
+
+* **connectors:** make Parquet scans wait for room under a memory cap ([#538](https://github.com/formosa-ventures/arneb/issues/538)) ([42b1c28](https://github.com/formosa-ventures/arneb/commit/42b1c28fe6bb23268c22da1a355fca51116f8bc6))
+* **execution:** publish every dynamic filter a scan waits for ([#534](https://github.com/formosa-ventures/arneb/issues/534)) ([#536](https://github.com/formosa-ventures/arneb/issues/536)) ([a76c77e](https://github.com/formosa-ventures/arneb/commit/a76c77e59655565319b3b9ab2689870cd4563d89))
+* **execution:** spill a window partition that does not fit under the query cap ([#528](https://github.com/formosa-ventures/arneb/issues/528)) ([1c70058](https://github.com/formosa-ventures/arneb/commit/1c700582d9ea7e7076efc158bd11fcd771c70899))
+* **execution:** spill outer, residual and semi-join builds under a query memory cap ([#524](https://github.com/formosa-ventures/arneb/issues/524)) ([33a9250](https://github.com/formosa-ventures/arneb/commit/33a92506168c12b5dd86818447bee1cdf8e49b3f))
+* **execution:** spill SortExec and the grace hash join under a query memory cap ([#522](https://github.com/formosa-ventures/arneb/issues/522)) ([c56ad66](https://github.com/formosa-ventures/arneb/commit/c56ad6651a181b2013d8ea974eecbd1f03293017))
+* **execution:** split aggregate spill partitions that do not fit on reload ([#525](https://github.com/formosa-ventures/arneb/issues/525)) ([169f8a5](https://github.com/formosa-ventures/arneb/commit/169f8a5952b94a8a6eba1bcdfe1bdfe13fc8f0df))
+* **execution:** stream nested-loop joins and yield so a cancel stops them ([#545](https://github.com/formosa-ventures/arneb/issues/545)) ([#553](https://github.com/formosa-ventures/arneb/issues/553)) ([ef6dde9](https://github.com/formosa-ventures/arneb/commit/ef6dde95f5fd6a0440f60fa391651570584cec40))
+* **execution:** stream WindowExec by partition and reserve what it holds ([#523](https://github.com/formosa-ventures/arneb/issues/523)) ([7d84a82](https://github.com/formosa-ventures/arneb/commit/7d84a82b69a77612d60ac14b8f0414728854891b))
+* **planner:** plan a UNION ALL chain as one flat union ([#533](https://github.com/formosa-ventures/arneb/issues/533)) ([#537](https://github.com/formosa-ventures/arneb/issues/537)) ([81c0161](https://github.com/formosa-ventures/arneb/commit/81c016168b770be4defa244cb18199e26ea8b305))
+* **protocol:** SQLAlchemy 1.4 reflection over pgwire (pg_index.indexprs, boolean string literals) ([#529](https://github.com/formosa-ventures/arneb/issues/529)) ([08008ca](https://github.com/formosa-ventures/arneb/commit/08008caacae002b424573905b0bde48a65387f56))
+* **rpc:** keep outbound Flight connections off the execution runtime ([#530](https://github.com/formosa-ventures/arneb/issues/530)) ([c42649e](https://github.com/formosa-ventures/arneb/commit/c42649e507e30f1579aab80b5de47508b2d37e23)), refs [#512](https://github.com/formosa-ventures/arneb/issues/512)
+
+
+### Performance Improvements
+
+* **planner:** trace dynamic filters through a PartialAggregate group key ([#531](https://github.com/formosa-ventures/arneb/issues/531)) ([c52c691](https://github.com/formosa-ventures/arneb/commit/c52c69168c6cf093cd88f8db0a05adc9690241e9)), refs [#526](https://github.com/formosa-ventures/arneb/issues/526)
+
 ## [0.3.3](https://github.com/formosa-ventures/arneb/compare/v0.3.2...v0.3.3) (2026-12-13)
 
 

@@ -37,20 +37,34 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 
 use crate::agg_output::{GroupedOutput, OutputShape, OutputSource};
 use crate::aggregate::{self, GroupedAccumulator, SKIP_GROUP};
-use crate::group_by_hash::{group_partition_assignments, GroupByHash};
+use crate::group_by_hash::{
+    group_partition_assignments, group_partition_assignments_at, GroupByHash,
+};
 use crate::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use crate::spill::{PartitionedSpillFile, PartitionedSpillWriter};
+use crate::spill::{PartitionedSpillFile, PartitionedSpillWriter, SpillFile};
 
 /// Groups whose keys or state are materialised at once.
 const CHUNK: usize = 8192;
 
+/// Rows of a partition being split that are divided among its parts at
+/// once.
+const SPLIT_ROWS: usize = 16 * 1024;
+
 /// How far a re-aggregated grace partition may be forced past a refusing
 /// pool: four times an even share of what the aggregate spilled and holds
-/// (`share`, the total over the partition count). A skewed partition, far
-/// larger than that (one huge group, say), still fails.
+/// (`share`, the total over the partition count), and at least
+/// [`MIN_PARTITION_BOUND`]. A partition larger than that is split again
+/// (see [`Reloader`]); one huge group still fails.
 pub(crate) fn partition_bound(share: usize) -> usize {
-    share.saturating_mul(4)
+    share.saturating_mul(4).max(MIN_PARTITION_BOUND)
 }
+
+/// The least a partition may be forced to. The share is measured on the
+/// spilled (compressed) rows, so an aggregate that spilled little has a
+/// share below what even a one-group table and its accumulators take: TPC-H
+/// q18 at 384 MiB spilled 20 KB (a 1.2 KB bound) and failed reloading a
+/// partition of a few rows.
+const MIN_PARTITION_BOUND: usize = 256 << 10;
 
 /// Reserves `bytes` for a grace partition being re-aggregated. A partition
 /// cannot spill any further, so when the pool refuses, the bytes are forced
@@ -81,14 +95,16 @@ pub(crate) struct StateTable {
     pub(crate) reservation: MemoryReservation,
 }
 
-struct PartitionedState {
+pub(crate) struct PartitionedState {
     gbh: GroupByHash,
     accs: Vec<Box<dyn GroupedAccumulator>>,
     /// Grace partition of each group.
     parts: Vec<u8>,
     /// Slots `merge_from` reads from `accs` (at least the group count).
     slots: usize,
-    _reservation: MemoryReservation,
+    /// What the state holds. Shrunk as a reload merges groups out of it
+    /// and frees their payloads, so those bytes are counted once.
+    reservation: MemoryReservation,
 }
 
 /// What a state-grace aggregate wrote, for the `arneb::mem` log.
@@ -200,7 +216,7 @@ impl StateGrace {
                 accs,
                 parts,
                 slots,
-                _reservation: reservation,
+                reservation,
             });
         }
         Ok(grace)
@@ -253,22 +269,7 @@ impl StateGrace {
         batch: &RecordBatch,
         partitions: &[u32],
     ) -> Result<(), ExecutionError> {
-        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); self.n_partitions];
-        for (row, &p) in partitions.iter().enumerate() {
-            buckets[p as usize].push(row as u32);
-        }
-        for (p, rows) in buckets.into_iter().enumerate() {
-            if rows.is_empty() {
-                continue;
-            }
-            let part = if rows.len() == batch.num_rows() {
-                batch.clone()
-            } else {
-                compute::take_record_batch(batch, &UInt32Array::from(rows))?
-            };
-            self.writer.write_partition(p, &part)?;
-        }
-        Ok(())
+        write_partitioned(&mut self.writer, batch, partitions)
     }
 
     /// Adds input rows (evaluated keys, then aggregate inputs).
@@ -312,151 +313,28 @@ impl StateGrace {
         );
         #[cfg(test)]
         LAST_STATS.with(|s| s.set(Some(self.stats)));
+        let share = (self.state_bytes + spill_file.total_bytes()) / self.n_partitions.max(1);
         Ok(Box::new(StateGraceOutput {
-            shape,
             states: self.states,
-            share: (self.state_bytes + spill_file.total_bytes()) / self.n_partitions.max(1),
-            spill_file,
-            n_keys: self.n_keys,
-            n_partitions: self.n_partitions,
-            next_partition: 0,
+            reload: Reloader::new(
+                shape,
+                accumulators,
+                self.n_keys,
+                true,
+                memory_pool,
+                share,
+                None,
+                spill_file,
+            ),
             current: None,
-            accumulators,
-            memory_pool,
         }))
     }
 }
 
 struct StateGraceOutput {
-    shape: Arc<OutputShape>,
     states: Vec<PartitionedState>,
-    /// A partition's even share of the states and rows: what
-    /// [`partition_bound`] scales.
-    share: usize,
-    spill_file: PartitionedSpillFile,
-    n_keys: usize,
-    n_partitions: usize,
-    next_partition: usize,
+    reload: Reloader,
     current: Option<GroupedOutput>,
-    /// `(name, is_count_star, distinct)` of each aggregate.
-    accumulators: Vec<(String, bool, bool)>,
-    memory_pool: Arc<dyn MemoryPool>,
-}
-
-impl StateGraceOutput {
-    fn state_bytes(table: &GroupByHash, accs: &[Box<dyn GroupedAccumulator>]) -> usize {
-        table.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>()
-    }
-
-    /// Builds partition `p` from every state's groups in it and its rows.
-    fn build_partition(&mut self, p: usize) -> Result<GroupedOutput, ExecutionError> {
-        let mut reservation = MemoryConsumer::new(format!("HashAggregateExec.spill.p{p}"))
-            .with_can_spill(false)
-            .register(self.memory_pool.clone());
-        let bound = partition_bound(self.share);
-        let mut table = GroupByHash::new();
-        // The keys first, so the group set is final before any state merges.
-        let mut selected: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(self.states.len());
-        for state in &self.states {
-            let groups: Vec<u32> = state
-                .parts
-                .iter()
-                .enumerate()
-                .filter(|(_, &q)| usize::from(q) == p)
-                .map(|(g, _)| g as u32)
-                .collect();
-            let mut ids = Vec::with_capacity(groups.len());
-            for chunk in groups.chunks(CHUNK) {
-                let keys = state.gbh.build_group_ids(chunk)?;
-                ids.extend(table.get_group_ids(&keys)?);
-                reserve_partition(&mut reservation, table.heap_bytes(), bound)?;
-            }
-            selected.push((groups, ids));
-        }
-        let file = self.spill_file.take_partition(p);
-        if let Some(file) = &file {
-            for batch in file.open_reader()? {
-                let batch = batch?;
-                table.get_group_ids(&batch.columns()[..self.n_keys])?;
-                reserve_partition(&mut reservation, table.heap_bytes(), bound)?;
-            }
-        }
-
-        let n = table.num_groups();
-        if n >= SKIP_GROUP as usize {
-            return Err(ExecutionError::InvalidOperation(format!(
-                "aggregate state grace: {n} groups in one partition"
-            )));
-        }
-        let mut accs: Vec<Box<dyn GroupedAccumulator>> = self
-            .accumulators
-            .iter()
-            .map(|(name, is_count_star, distinct)| {
-                aggregate::create_grouped_accumulator(name, *is_count_star, *distinct)
-            })
-            .collect::<Result<_, _>>()?;
-        for acc in &mut accs {
-            acc.ensure_capacity(n);
-        }
-        reserve_partition(&mut reservation, Self::state_bytes(&table, &accs), bound)?;
-        for (state, (groups, ids)) in self.states.iter_mut().zip(&selected) {
-            if groups.is_empty() {
-                continue;
-            }
-            let mut remap = vec![SKIP_GROUP; state.slots];
-            for (&g, &id) in groups.iter().zip(ids) {
-                remap[g as usize] = id;
-            }
-            for (acc, from) in accs.iter_mut().zip(&mut state.accs) {
-                acc.merge_from(from.as_ref(), &remap)?;
-                // These groups are done in the state; free what can be.
-                for &g in groups {
-                    from.release_payloads(g as usize..g as usize + 1);
-                }
-            }
-            reserve_partition(&mut reservation, Self::state_bytes(&table, &accs), bound)?;
-        }
-        drop(selected);
-
-        if let Some(file) = file {
-            for batch in file.open_reader()? {
-                let batch = batch?;
-                let columns = batch.columns();
-                let ids = table
-                    .lookup_group_ids(&columns[..self.n_keys])?
-                    .into_iter()
-                    .collect::<Option<Vec<u32>>>()
-                    .ok_or_else(|| {
-                        ExecutionError::InvalidOperation("unknown state grace key".into())
-                    })?;
-                let tags = columns[columns.len() - 1].as_primitive::<UInt32Type>();
-                for (i, acc) in accs.iter_mut().enumerate() {
-                    let values = &columns[self.n_keys + i];
-                    if tags.null_count() == tags.len() {
-                        acc.add_input(&ids, values)?;
-                        continue;
-                    }
-                    let take: Vec<u32> = (0..tags.len() as u32)
-                        .filter(|&r| tags.is_null(r as usize) || tags.value(r as usize) == i as u32)
-                        .collect();
-                    if take.is_empty() {
-                        continue;
-                    }
-                    let rows: Vec<u32> = take.iter().map(|&r| ids[r as usize]).collect();
-                    let values = compute::take(values, &UInt32Array::from(take), None)?;
-                    acc.add_input(&rows, &values)?;
-                }
-                reserve_partition(&mut reservation, Self::state_bytes(&table, &accs), bound)?;
-            }
-        }
-        Ok(GroupedOutput::new(
-            self.shape.clone(),
-            table,
-            accs,
-            Some(reservation),
-            None,
-        ))
-    }
 }
 
 impl OutputSource for StateGraceOutput {
@@ -469,22 +347,533 @@ impl OutputSource for StateGraceOutput {
                 // Frees the partition's state before the next one builds.
                 self.current = None;
             }
-            if self.next_partition >= self.n_partitions {
-                // Frees the partial states.
-                self.states.clear();
-                return Ok(None);
+            match self.reload.next_partition(&mut self.states)? {
+                Some(next) => self.current = Some(next),
+                None => {
+                    // Frees the partial states.
+                    self.states.clear();
+                    return Ok(None);
+                }
             }
-            let p = self.next_partition;
-            self.next_partition += 1;
-            self.current = Some(self.build_partition(p)?);
         }
     }
+}
+
+/// How many times a partition that does not fit is split again before the
+/// aggregate gives up: 64 partitions per level, so a fourth level puts
+/// 1/16.7M of the spilled keys in each.
+pub(crate) const MAX_REPARTITION_DEPTH: u32 = 3;
+
+/// A grace partition (or a part of one, after a split) still to be
+/// re-aggregated.
+struct Pending {
+    /// `p12` for top-level partition 12, `p12.5` for its part 5, ...
+    label: String,
+    /// The hash level its rows and groups were last split at (0: top).
+    level: u32,
+    /// Its rows on disk.
+    rows: Option<SpillFile>,
+    /// Per state, the ids of its groups in this partition; `None` at the
+    /// top level, where they are the groups whose `parts` entry is `top`.
+    groups: Option<Vec<Vec<u32>>>,
+    top: usize,
+}
+
+/// What building a partition came to.
+enum Built {
+    Output(Box<GroupedOutput>),
+    /// The pool refused it past the bound before any state merged into it,
+    /// while it held `groups` groups: it can be split and retried.
+    TooLarge {
+        groups: usize,
+        bytes: usize,
+    },
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many partitions were split on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_splits_for_test() -> usize {
+    SPLITS.with(|s| s.replace(0))
+}
+
+/// Re-aggregates the grace partitions of a spilling aggregate one at a
+/// time: from rows on disk ([`PartitionedSpillWriter`] output) and, in
+/// state grace, from the groups the in-memory states hold in the
+/// partition.
+///
+/// A partition is reserved as it is built, forced past a refusing pool up
+/// to `bound` (see [`reserve_partition`]). One that needs more than that
+/// (a partition holding more than its share, or the rest of the query
+/// holding the pool) is not failed: while no state has merged into it, it
+/// is dropped and split again into [`MAX_REPARTITION_DEPTH`]-bounded
+/// levels of sub-partitions, by a hash with other seeds. Its rows are
+/// re-read and written to the sub-partitions, its state groups divided
+/// among them by key, and the sub-partitions are built in its place, each
+/// under the same bound. Only a partition that cannot be split (one group,
+/// or the depth limit) fails.
+///
+/// The check before the merge sees the group table and the accumulators
+/// sized for every group, which for fixed-size state is the final size.
+/// Variable-size state (`min`/`max` of strings, `array_agg` and
+/// percentiles the rows could not rebuild exactly) is only known as it
+/// merges, and once one state has merged the partition can no longer be
+/// split: a partition that outgrows the bound then fails, however many
+/// groups it holds. The merge hands what it frees in the states over from
+/// their reservations, so only the growth beyond it counts against the
+/// bound.
+pub(crate) struct Reloader {
+    shape: Arc<OutputShape>,
+    /// `(name, is_count_star, distinct)` of each aggregate.
+    accumulators: Vec<(String, bool, bool)>,
+    n_keys: usize,
+    /// Whether rows end with the `acc` tag column of state grace (see
+    /// [`StateGrace`]); otherwise they are keys and aggregate inputs.
+    tagged: bool,
+    memory_pool: Arc<dyn MemoryPool>,
+    bound: usize,
+    /// Expected groups of a top-level partition built from rows alone.
+    estimated_groups: Option<usize>,
+    spill_file: PartitionedSpillFile,
+    n_partitions: usize,
+    next_top: usize,
+    /// Split partitions, last to build first.
+    pending: Vec<Pending>,
+}
+
+impl Reloader {
+    /// `share`: a partition's even share of what the aggregate spilled and
+    /// holds (see [`partition_bound`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        shape: Arc<OutputShape>,
+        accumulators: Vec<(String, bool, bool)>,
+        n_keys: usize,
+        tagged: bool,
+        memory_pool: Arc<dyn MemoryPool>,
+        share: usize,
+        estimated_groups: Option<usize>,
+        spill_file: PartitionedSpillFile,
+    ) -> Self {
+        Self {
+            shape,
+            accumulators,
+            n_keys,
+            tagged,
+            memory_pool,
+            bound: partition_bound(share),
+            estimated_groups,
+            n_partitions: spill_file.n_partitions(),
+            spill_file,
+            next_top: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Builds the next non-empty partition (`None` when all are done).
+    pub(crate) fn next_partition(
+        &mut self,
+        states: &mut [PartitionedState],
+    ) -> Result<Option<GroupedOutput>, ExecutionError> {
+        loop {
+            let mut pending = match self.pending.pop() {
+                Some(pending) => pending,
+                None if self.next_top < self.n_partitions => {
+                    let top = self.next_top;
+                    self.next_top += 1;
+                    let rows = self.spill_file.take_partition(top);
+                    if rows.is_none() && states.is_empty() {
+                        continue;
+                    }
+                    Pending {
+                        label: format!("p{top}"),
+                        level: 0,
+                        rows,
+                        groups: None,
+                        top,
+                    }
+                }
+                None => return Ok(None),
+            };
+            let groups = match pending.groups.take() {
+                Some(groups) => groups,
+                None => states
+                    .iter()
+                    .map(|state| {
+                        state
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, &q)| usize::from(q) == pending.top)
+                            .map(|(g, _)| g as u32)
+                            .collect()
+                    })
+                    .collect(),
+            };
+            match self.build(&pending, &groups, states)? {
+                Built::Output(output) => return Ok(Some(*output)),
+                Built::TooLarge { groups: n, bytes } => {
+                    self.split(pending, groups, states, n, bytes)?
+                }
+            }
+        }
+    }
+
+    fn new_accumulators(&self) -> Result<Vec<Box<dyn GroupedAccumulator>>, ExecutionError> {
+        self.accumulators
+            .iter()
+            .map(|(name, is_count_star, distinct)| {
+                aggregate::create_grouped_accumulator(name, *is_count_star, *distinct)
+            })
+            .collect()
+    }
+
+    /// Builds one partition from its state groups (`groups`, per state)
+    /// and its rows.
+    fn build(
+        &self,
+        pending: &Pending,
+        groups: &[Vec<u32>],
+        states: &mut [PartitionedState],
+    ) -> Result<Built, ExecutionError> {
+        let mut reservation =
+            MemoryConsumer::new(format!("HashAggregateExec.spill.{}", pending.label))
+                .with_can_spill(false)
+                .register(self.memory_pool.clone());
+        let bound = self.bound;
+        let too_large = |table: &GroupByHash, bytes: usize| {
+            Ok(Built::TooLarge {
+                groups: table.num_groups(),
+                bytes,
+            })
+        };
+
+        if groups.iter().all(Vec::is_empty) {
+            // Rows only: fold them as they are read. Nothing on disk is
+            // consumed, so a refusal can still split the partition.
+            let estimated = (pending.level == 0)
+                .then_some(self.estimated_groups)
+                .flatten();
+            let mut table = GroupByHash::with_estimated_groups(estimated);
+            let mut accs = self.new_accumulators()?;
+            if let Some(file) = &pending.rows {
+                for batch in file.open_reader()? {
+                    let batch = batch?;
+                    let columns = batch.columns();
+                    let ids = table.get_group_ids(&columns[..self.n_keys])?;
+                    self.fold_rows(&mut accs, table.num_groups(), &ids, columns)?;
+                    let bytes = state_bytes(&table, &accs);
+                    if !fits(&mut reservation, bytes, bound)? {
+                        return too_large(&table, bytes);
+                    }
+                }
+            }
+            return Ok(Built::Output(Box::new(GroupedOutput::new(
+                self.shape.clone(),
+                table,
+                accs,
+                Some(reservation),
+                None,
+            ))));
+        }
+
+        let mut table = GroupByHash::new();
+        // The keys first, so the group set is final before any state merges.
+        let mut ids_of: Vec<Vec<u32>> = Vec::with_capacity(states.len());
+        for (state, groups) in states.iter().zip(groups) {
+            let mut ids = Vec::with_capacity(groups.len());
+            for chunk in groups.chunks(CHUNK) {
+                let keys = state.gbh.build_group_ids(chunk)?;
+                ids.extend(table.get_group_ids(&keys)?);
+                if !fits(&mut reservation, table.heap_bytes(), bound)? {
+                    return too_large(&table, table.heap_bytes());
+                }
+            }
+            ids_of.push(ids);
+        }
+        if let Some(file) = &pending.rows {
+            for batch in file.open_reader()? {
+                let batch = batch?;
+                table.get_group_ids(&batch.columns()[..self.n_keys])?;
+                if !fits(&mut reservation, table.heap_bytes(), bound)? {
+                    return too_large(&table, table.heap_bytes());
+                }
+            }
+        }
+
+        let n = table.num_groups();
+        if n >= SKIP_GROUP as usize {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "aggregate state grace: {n} groups in one partition"
+            )));
+        }
+        let mut accs = self.new_accumulators()?;
+        for acc in &mut accs {
+            acc.ensure_capacity(n);
+        }
+        let bytes = state_bytes(&table, &accs);
+        if !fits(&mut reservation, bytes, bound)? {
+            return too_large(&table, bytes);
+        }
+        // Past this point the partition cannot be split, so a refusal
+        // fails the query. What the merge moves out of the states is
+        // handed over from their reservations; only what the partition
+        // holds beyond that is net new, and it is forced up to `bound` as
+        // everywhere else.
+        let mut handed_over = 0usize;
+        let cannot_split = |err: ExecutionError, limit: usize| match err {
+            ExecutionError::ResourceExhausted(msg) => ExecutionError::ResourceExhausted(format!(
+                "aggregate spill partition {} grew past {limit} bytes after its \
+                     partial states merged, so it cannot be split further: {msg}",
+                pending.label
+            )),
+            other => other,
+        };
+        for (state, (groups, ids)) in states.iter_mut().zip(groups.iter().zip(&ids_of)) {
+            if groups.is_empty() {
+                continue;
+            }
+            let mut remap = vec![SKIP_GROUP; state.slots];
+            for (&g, &id) in groups.iter().zip(ids) {
+                remap[g as usize] = id;
+            }
+            let before: usize = state.accs.iter().map(|a| a.heap_bytes(0)).sum();
+            for (acc, from) in accs.iter_mut().zip(&mut state.accs) {
+                acc.merge_from(from.as_ref(), &remap)?;
+                // These groups are done in the state; free what can be.
+                for &g in groups {
+                    from.release_payloads(g as usize..g as usize + 1);
+                }
+            }
+            let after: usize = state.accs.iter().map(|a| a.heap_bytes(0)).sum();
+            let freed = before.saturating_sub(after).min(state.reservation.size());
+            state.reservation.shrink(freed);
+            handed_over += freed;
+            let limit = bound.saturating_add(handed_over);
+            reserve_partition(&mut reservation, state_bytes(&table, &accs), limit)
+                .map_err(|err| cannot_split(err, limit))?;
+        }
+        drop(ids_of);
+
+        if let Some(file) = &pending.rows {
+            for batch in file.open_reader()? {
+                let batch = batch?;
+                let columns = batch.columns();
+                let ids = table
+                    .lookup_group_ids(&columns[..self.n_keys])?
+                    .into_iter()
+                    .collect::<Option<Vec<u32>>>()
+                    .ok_or_else(|| {
+                        ExecutionError::InvalidOperation("unknown state grace key".into())
+                    })?;
+                self.fold_rows(&mut accs, n, &ids, columns)?;
+                let limit = bound.saturating_add(handed_over);
+                reserve_partition(&mut reservation, state_bytes(&table, &accs), limit)
+                    .map_err(|err| cannot_split(err, limit))?;
+            }
+        }
+        Ok(Built::Output(Box::new(GroupedOutput::new(
+            self.shape.clone(),
+            table,
+            accs,
+            Some(reservation),
+            None,
+        ))))
+    }
+
+    /// Folds rows (keys, aggregate inputs and, when tagged, the `acc` tag)
+    /// into `accs` at `ids`.
+    fn fold_rows(
+        &self,
+        accs: &mut [Box<dyn GroupedAccumulator>],
+        n_groups: usize,
+        ids: &[u32],
+        columns: &[ArrayRef],
+    ) -> Result<(), ExecutionError> {
+        let tags = self
+            .tagged
+            .then(|| columns[columns.len() - 1].as_primitive::<UInt32Type>())
+            .filter(|tags| tags.null_count() < tags.len());
+        for (i, acc) in accs.iter_mut().enumerate() {
+            acc.ensure_capacity(n_groups);
+            let values = &columns[self.n_keys + i];
+            let Some(tags) = tags else {
+                acc.add_input(ids, values)?;
+                continue;
+            };
+            let take: Vec<u32> = (0..tags.len() as u32)
+                .filter(|&r| tags.is_null(r as usize) || tags.value(r as usize) == i as u32)
+                .collect();
+            if take.is_empty() {
+                continue;
+            }
+            let rows: Vec<u32> = take.iter().map(|&r| ids[r as usize]).collect();
+            let values = compute::take(values, &UInt32Array::from(take), None)?;
+            acc.add_input(&rows, &values)?;
+        }
+        Ok(())
+    }
+
+    /// Splits a partition that did not fit into sub-partitions at the next
+    /// hash level, to be built in its place.
+    fn split(
+        &mut self,
+        pending: Pending,
+        groups: Vec<Vec<u32>>,
+        states: &[PartitionedState],
+        groups_held: usize,
+        bytes: usize,
+    ) -> Result<(), ExecutionError> {
+        let Pending {
+            label, level, rows, ..
+        } = pending;
+        if groups_held <= 1 {
+            return Err(ExecutionError::ResourceExhausted(format!(
+                "aggregate spill partition {label}: a single group needs more than \
+                 {} bytes ({bytes} requested past a full pool), so it cannot be split \
+                 any further",
+                self.bound
+            )));
+        }
+        let level = level + 1;
+        if level > MAX_REPARTITION_DEPTH {
+            return Err(ExecutionError::ResourceExhausted(format!(
+                "aggregate spill partition {label} still needs more than {} bytes \
+                 ({bytes} requested past a full pool, {groups_held} groups) after \
+                 {MAX_REPARTITION_DEPTH} repartitions",
+                self.bound
+            )));
+        }
+        let fanout = self.n_partitions;
+        tracing::info!(
+            target: "arneb::mem",
+            operator = "HashAggregateExec",
+            partition = %label,
+            level,
+            groups = groups_held,
+            requested_bytes = bytes,
+            bound_bytes = self.bound,
+            rows_bytes = rows.as_ref().map_or(0, SpillFile::bytes_written),
+            "agg-spill: repartitioning a partition that does not fit"
+        );
+        #[cfg(test)]
+        SPLITS.with(|s| s.set(s.get() + 1));
+
+        // The split's own memory is deliberately not reserved: the group
+        // ids divided among the parts, and up to `SPLIT_ROWS` gathered rows,
+        // their concatenation and each part's `take`. It is small next to
+        // the bound and freed before any part builds.
+        let mut child_groups: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); states.len()]; fanout];
+        for (s, (state, groups)) in states.iter().zip(&groups).enumerate() {
+            for chunk in groups.chunks(CHUNK) {
+                let keys = state.gbh.build_group_ids(chunk)?;
+                let assigned = group_partition_assignments_at(&keys, fanout, level)?;
+                for (&g, &q) in chunk.iter().zip(&assigned) {
+                    child_groups[q as usize][s].push(g);
+                }
+            }
+        }
+        drop(groups);
+        let mut child_rows = match rows {
+            Some(file) => {
+                let mut writer =
+                    PartitionedSpillWriter::new(file.schema(), fanout, "agg_grace_split");
+                // The partition's batches are already small (a 64th of the
+                // input's): gather them so each part gets more than a few
+                // rows per write.
+                let mut gathered = Vec::new();
+                let mut gathered_rows = 0;
+                let mut reader = file.open_reader()?.peekable();
+                while let Some(batch) = reader.next() {
+                    let batch = batch?;
+                    gathered_rows += batch.num_rows();
+                    gathered.push(batch);
+                    if gathered_rows < SPLIT_ROWS && reader.peek().is_some() {
+                        continue;
+                    }
+                    let batch = compute::concat_batches(&file.schema(), &gathered)?;
+                    gathered.clear();
+                    gathered_rows = 0;
+                    let assigned = group_partition_assignments_at(
+                        &batch.columns()[..self.n_keys],
+                        fanout,
+                        level,
+                    )?;
+                    write_partitioned(&mut writer, &batch, &assigned)?;
+                }
+                // The partition's own file is removed once split.
+                drop(file);
+                Some(writer.finish()?)
+            }
+            None => None,
+        };
+        for (q, groups) in child_groups.into_iter().enumerate().rev() {
+            let rows = child_rows.as_mut().and_then(|f| f.take_partition(q));
+            if rows.is_none() && groups.iter().all(Vec::is_empty) {
+                continue;
+            }
+            self.pending.push(Pending {
+                label: format!("{label}.{q}"),
+                level,
+                rows,
+                groups: Some(groups),
+                top: 0,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn state_bytes(table: &GroupByHash, accs: &[Box<dyn GroupedAccumulator>]) -> usize {
+    table.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>()
+}
+
+/// [`reserve_partition`], with a refusal past the bound as `false`.
+fn fits(
+    reservation: &mut MemoryReservation,
+    bytes: usize,
+    bound: usize,
+) -> Result<bool, ExecutionError> {
+    match reserve_partition(reservation, bytes, bound) {
+        Ok(()) => Ok(true),
+        Err(ExecutionError::ResourceExhausted(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes the rows of `batch` to the partitions `partitions` gives.
+fn write_partitioned(
+    writer: &mut PartitionedSpillWriter,
+    batch: &RecordBatch,
+    partitions: &[u32],
+) -> Result<(), ExecutionError> {
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); writer.n_partitions()];
+    for (row, &p) in partitions.iter().enumerate() {
+        buckets[p as usize].push(row as u32);
+    }
+    for (p, rows) in buckets.into_iter().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let part = if rows.len() == batch.num_rows() {
+            batch.clone()
+        } else {
+            compute::take_record_batch(batch, &UInt32Array::from(rows))?
+        };
+        writer.write_partition(p, &part)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory_pool::GreedyMemoryPool;
+    use arneb_common::types::ColumnInfo;
 
     /// A partition is forced past a full pool up to its bound, and
     /// refused beyond it.
@@ -496,7 +885,10 @@ mod tests {
         let mut partition = MemoryConsumer::new("partition")
             .with_can_spill(false)
             .register(pool.clone());
-        let bound = partition_bound(100);
+        // A small share still lets a partition hold a one-group table.
+        assert_eq!(partition_bound(100), MIN_PARTITION_BOUND);
+        let bound = partition_bound(1 << 20);
+        assert_eq!(bound, 4 << 20);
         reserve_partition(&mut partition, 300, bound).unwrap();
         assert_eq!(partition.size(), 300);
         reserve_partition(&mut partition, bound, bound).unwrap();
@@ -507,6 +899,155 @@ mod tests {
         ));
         assert_eq!(partition.size(), bound);
         partition.free();
+        other.free();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    const GROUPS: usize = 256;
+    /// Bytes of each group's `max` string in the state.
+    const VALUE: usize = 4096;
+
+    /// A one-partition state grace of `max(v) GROUP BY k` whose state holds
+    /// `GROUPS` strings of `VALUE` bytes (1 MiB, four times the 256 KiB
+    /// bound), reserved against `pool`, then `rows` more input rows of
+    /// `row_value` bytes each for the same keys. The reload runs with a
+    /// zero share, so the bound is the 256 KiB floor.
+    fn max_state_reloader(
+        pool: &Arc<dyn MemoryPool>,
+        rows: usize,
+        row_value: usize,
+    ) -> (Reloader, Vec<PartitionedState>) {
+        use arrow::array::{Int64Array, StringArray};
+        let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(0..GROUPS as i64));
+        let mut gbh = GroupByHash::new();
+        let ids = gbh.get_group_ids(&[keys]).unwrap();
+        let mut acc = aggregate::create_grouped_accumulator("MAX", false, false).unwrap();
+        acc.ensure_capacity(GROUPS);
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..GROUPS).map(|g| format!("{g:0>VALUE$}")),
+        ));
+        acc.add_input(&ids, &values).unwrap();
+        let mut reservation = MemoryConsumer::new("state").register(pool.clone());
+        reservation
+            .try_grow(gbh.heap_bytes() + acc.heap_bytes(0))
+            .unwrap();
+        let columns = [
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, true),
+        ];
+        let mut grace = StateGrace::new(
+            &columns,
+            1,
+            &["MAX".to_string()],
+            1,
+            vec![StateTable {
+                gbh,
+                accs: vec![acc],
+                reservation,
+            }],
+        )
+        .unwrap();
+        if rows > 0 {
+            let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|r| (r % GROUPS) as i64),
+            ));
+            let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|r| format!("z{r:0>row_value$}")),
+            ));
+            grace.add_rows(&[keys, values]).unwrap();
+        }
+        let spill_file = grace.writer.finish().unwrap();
+        let shape = Arc::new(crate::agg_output::OutputShape::new(
+            &[
+                ColumnInfo {
+                    name: "k".into(),
+                    data_type: arneb_common::types::DataType::Int64,
+                    nullable: false,
+                },
+                ColumnInfo {
+                    name: "v".into(),
+                    data_type: arneb_common::types::DataType::Utf8,
+                    nullable: true,
+                },
+            ],
+            None,
+            1,
+            1,
+        ));
+        let reload = Reloader::new(
+            shape,
+            vec![("MAX".to_string(), false, false)],
+            1,
+            true,
+            pool.clone(),
+            0,
+            None,
+            spill_file,
+        );
+        (reload, grace.states)
+    }
+
+    /// The merge hands the string payloads over from the state's
+    /// reservation instead of counting them twice, so a partition whose
+    /// merged state is four times the bound reloads under a full pool, and
+    /// the rows folded after it are bounded by what is net new.
+    #[test]
+    fn merged_state_is_handed_over_not_double_counted() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let (mut reload, mut states) = max_state_reloader(&pool, 64, 64);
+        let held = states[0].reservation.size();
+        assert!(held > 4 * MIN_PARTITION_BOUND, "state holds {held}");
+        // The rest of the query fills the pool.
+        let mut other = MemoryConsumer::new("other").register(pool.clone());
+        other.try_grow((8 << 20) - pool.reserved()).unwrap();
+        let before = pool.reserved();
+
+        let mut out = reload
+            .next_partition(&mut states)
+            .unwrap()
+            .expect("the partition builds");
+        // The state gave its payloads back: what it still holds is its
+        // keys and slots, a small part of what it held.
+        let left = states[0].reservation.size();
+        assert!(left < held / 4, "state still holds {left} of {held}");
+        // Net growth past the full pool stays within the bound.
+        let grew = pool.reserved().saturating_sub(before);
+        assert!(
+            grew <= MIN_PARTITION_BOUND,
+            "the reload forced {grew} bytes past a full pool"
+        );
+        assert_eq!(take_splits_for_test(), 0);
+        let mut groups = 0;
+        while let Some(batch) = out.next_batch().unwrap() {
+            groups += batch.num_rows();
+        }
+        assert_eq!(groups, GROUPS);
+        drop(out);
+        assert!(reload.next_partition(&mut states).unwrap().is_none());
+        drop(states);
+        other.free();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Rows folded after the merge that grow the partition past the bound
+    /// (beyond what the states handed over) fail: the forced growth is
+    /// bounded even though the partition can no longer be split.
+    #[test]
+    fn growth_after_the_merge_is_bounded() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        // 512 rows of 2 KiB each replace the 4 KiB maxima... with larger
+        // ("z" sorts after digits) strings: 1 MiB of net growth.
+        let (mut reload, mut states) = max_state_reloader(&pool, 2 * GROUPS, 2 * VALUE);
+        let mut other = MemoryConsumer::new("other").register(pool.clone());
+        other.try_grow((8 << 20) - pool.reserved()).unwrap();
+        let err = reload.next_partition(&mut states).err().expect("refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ExecutionError::ResourceExhausted(_))
+                && msg.contains("after its partial states merged"),
+            "{msg}"
+        );
+        drop(states);
         other.free();
         assert_eq!(pool.reserved(), 0);
     }

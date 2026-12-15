@@ -290,6 +290,17 @@ workers can use up to twice the limit in total, and a skewed query hits it
 first on the node with the most data. Start around 0.5–0.8 × the node's
 spill budget.
 
+For operators that can spill, the limit is a target, not a hard cap: they
+spill instead of failing, and some parts that cannot spill go past a full
+budget by a bounded amount. A sort keeps going even at a tiny limit. A
+`GROUP BY` that spilled re-aggregates one partition at a time and may go
+past the limit by that partition's bound: at least 256 KiB per aggregate
+that is reloading a partition, more when it spilled a lot (four times an
+even partition's share). A partition that needs more is split again
+rather than failed. So a very small limit no longer fails a spilling
+`GROUP BY` or `ORDER BY`; a global aggregate such as `SELECT array_agg(x)`,
+which has no spill path, still does.
+
 **Aggregate state.** DISTINCT aggregates, and other aggregates that cannot
 take the batch-aware path, reserve their state (the groups and every
 distinct value) against the node's memory pool, and this state cannot spill.

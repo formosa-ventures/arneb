@@ -34,8 +34,11 @@ fn state() -> State {
     support::memory_state(vec![("memory", catalog, "default")])
 }
 
-const GROUP_BY: &str = "SELECT id, count(*) FROM t GROUP BY id";
-/// Far below what a 10 000-group hash aggregate reserves.
+/// A global aggregate buffering all 10 000 ids. It has no grouping, so it
+/// cannot spill and degrade: past the limit it has to fail. (A spilled
+/// `GROUP BY` now forces small partitions through and succeeds.)
+const OVER_LIMIT: &str = "SELECT array_agg(id) FROM t";
+/// Far below what buffering 10 000 ids reserves.
 const TINY_LIMIT: usize = 1024;
 
 fn node_pool() -> Arc<dyn MemoryPool> {
@@ -71,7 +74,7 @@ async fn pgwire_over_limit_is_53200_and_the_server_recovers() {
     .await;
     let client = pg_connect(port, "user=tester").await;
 
-    let err = client.simple_query(GROUP_BY).await.unwrap_err();
+    let err = client.simple_query(OVER_LIMIT).await.unwrap_err();
     let db = err.as_db_error().expect("server error");
     assert_eq!(db.code(), &SqlState::OUT_OF_MEMORY, "{}", db.message());
     assert!(db.message().contains("memory limit"), "{}", db.message());
@@ -90,7 +93,7 @@ async fn trino_over_limit_is_exceeded_local_memory_limit() {
             .with_query_memory_limit(Some(TINY_LIMIT))
     })
     .await;
-    let doc = trino_run(&base, GROUP_BY).await;
+    let doc = trino_run(&base, OVER_LIMIT).await;
     assert_eq!(doc["stats"]["state"], "FAILED", "{doc}");
     assert_eq!(
         doc["error"]["errorName"], "EXCEEDED_LOCAL_MEMORY_LIMIT",

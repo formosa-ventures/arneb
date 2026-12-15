@@ -3681,23 +3681,26 @@ impl GraceSpill {
             "partitioned-agg-spill: starting partition reload"
         );
 
+        let partition_share = spill_file.total_bytes() / N_PARTITIONS;
         Ok(Box::new(SpillOutput {
             shape: agg.output_shape(),
             resident: self.resident.map(|(r, l)| (r, Finish::new(l))),
             resident_range: 0..0,
-            partition_share: spill_file.total_bytes() / N_PARTITIONS,
-            spill_file,
-            next_partition: 0,
             current: None,
-            accumulators: aggr_info
-                .iter()
-                .map(|info| (info.name.clone(), info.is_count_star, info.distinct))
-                .collect(),
-            n_keys: agg.group_by.len(),
-            estimated_groups: agg
-                .estimated_groups
-                .map(|groups| groups.div_ceil(N_PARTITIONS)),
-            memory_pool: agg.memory_pool.clone(),
+            reload: crate::agg_state_grace::Reloader::new(
+                agg.output_shape(),
+                aggr_info
+                    .iter()
+                    .map(|info| (info.name.clone(), info.is_count_star, info.distinct))
+                    .collect(),
+                agg.group_by.len(),
+                false,
+                agg.memory_pool.clone(),
+                partition_share,
+                agg.estimated_groups
+                    .map(|groups| groups.div_ceil(N_PARTITIONS)),
+                spill_file,
+            ),
         }))
     }
 }
@@ -3756,17 +3759,9 @@ struct SpillOutput {
     resident: Option<(ResidentGroups, Finish)>,
     /// What is left to emit of the resident range being emitted.
     resident_range: std::ops::Range<usize>,
-    spill_file: crate::spill::PartitionedSpillFile,
-    next_partition: usize,
     current: Option<GroupedOutput>,
-    /// `(name, is_count_star, distinct)` of each aggregate.
-    accumulators: Vec<(String, bool, bool)>,
-    n_keys: usize,
-    /// Expected groups per grace partition.
-    estimated_groups: Option<usize>,
-    /// A partition's even share of the spilled bytes.
-    partition_share: usize,
-    memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
+    /// Re-aggregates the grace partitions, splitting those that do not fit.
+    reload: crate::agg_state_grace::Reloader,
 }
 
 impl SpillOutput {
@@ -3806,56 +3801,6 @@ impl SpillOutput {
         }
         Ok(None)
     }
-
-    /// Re-aggregates the next non-empty grace partition from disk.
-    fn load_next_partition(&mut self) -> Result<Option<GroupedOutput>, ExecutionError> {
-        while self.next_partition < N_PARTITIONS {
-            let partition = self.next_partition;
-            self.next_partition += 1;
-            let Some(partition_file) = self.spill_file.take_partition(partition) else {
-                continue;
-            };
-            let mut gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
-            let mut accs: Vec<Box<dyn GroupedAccumulator>> = self
-                .accumulators
-                .iter()
-                .map(|(name, is_count_star, distinct)| {
-                    aggregate::create_grouped_accumulator(name, *is_count_star, *distinct)
-                })
-                .collect::<Result<_, _>>()?;
-            let consumer = crate::memory_pool::MemoryConsumer::new(format!(
-                "HashAggregateExec.spill.p{partition}"
-            ))
-            .with_can_spill(false);
-            let mut reservation = consumer.register(self.memory_pool.clone());
-            let bound = crate::agg_state_grace::partition_bound(self.partition_share);
-
-            let reader = partition_file.open_reader()?;
-            for batch_res in reader {
-                let batch = batch_res?;
-                let (group_cols, aggr_input_cols) = batch.columns().split_at(self.n_keys);
-                let group_ids = gbh.get_group_ids(group_cols)?;
-                let n_groups = gbh.num_groups();
-                for (i, acc) in accs.iter_mut().enumerate() {
-                    acc.ensure_capacity(n_groups);
-                    acc.add_input(&group_ids, &aggr_input_cols[i])?;
-                }
-                let state_bytes =
-                    gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>();
-                // Forced up to a bound: the partition cannot spill further,
-                // while the rest of the query may hold the pool.
-                crate::agg_state_grace::reserve_partition(&mut reservation, state_bytes, bound)?;
-            }
-            return Ok(Some(GroupedOutput::new(
-                self.shape.clone(),
-                gbh,
-                accs,
-                Some(reservation),
-                None,
-            )));
-        }
-        Ok(None)
-    }
 }
 
 impl OutputSource for SpillOutput {
@@ -3871,7 +3816,7 @@ impl OutputSource for SpillOutput {
                 // Frees the partition's state before the next one loads.
                 self.current = None;
             }
-            match self.load_next_partition()? {
+            match self.reload.next_partition(&mut [])? {
                 Some(next) => self.current = Some(next),
                 None => return Ok(None),
             }
@@ -6983,12 +6928,32 @@ mod tests {
     }
 
     /// exec-memory-accounting D3: the batch-aware grouping path reserves its
-    /// growing group state against the pool and fails fast (ResourceExhausted)
-    /// under a tight pool — instead of growing untracked into the worker
-    /// OOM-kill observed on q18 SF30. (With the default Unbounded pool the
-    /// reservation never fails, so the existing aggregate tests are unaffected.)
+    /// growing group state against the pool and, without spill, fails fast
+    /// (ResourceExhausted) under a tight pool — instead of growing untracked
+    /// into the worker OOM-kill observed on q18 SF30. (With the default
+    /// Unbounded pool the reservation never fails, so the existing aggregate
+    /// tests are unaffected.) With spill the same aggregate degrades
+    /// instead: its grace partitions are split until each fits its bound
+    /// (#513), and every group comes back.
     #[tokio::test]
     async fn hash_aggregate_group_state_fails_fast_under_tight_pool() {
+        let _reset = AggSpillGuard;
+        set_agg_spill_for_test(Some(false));
+        match hash_aggregate_under_a_256_byte_pool().await {
+            Err(ExecutionError::ResourceExhausted(_)) => {}
+            Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
+            Ok(_) => panic!("expected ResourceExhausted under a tight pool, got Ok (no fail-fast)"),
+        }
+        set_agg_spill_for_test(Some(true));
+        let batches = hash_aggregate_under_a_256_byte_pool()
+            .await
+            .unwrap_or_else(|e| panic!("with spill: {e:?}"));
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 2000);
+    }
+
+    /// `SELECT k, COUNT(v) FROM t GROUP BY k` over 2000 keys with a 256 B pool.
+    async fn hash_aggregate_under_a_256_byte_pool() -> Result<Vec<RecordBatch>, ExecutionError> {
         use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
         let k: Vec<i32> = (0..2000).collect();
         let v: Vec<i64> = vec![1; 2000];
@@ -7067,19 +7032,12 @@ mod tests {
             estimated_groups: None,
             memory_pool: tiny_pool,
         };
-        // When the aggregate spills, the refusal comes from re-aggregating a
-        // partition, which happens as the output is pulled.
-        let result = match agg.execute(0).await {
+        match agg.execute(0).await {
             Ok(stream) => collect_stream(stream).await.map_err(|e| match e {
                 arneb_common::error::ArnebError::Execution(e) => e,
                 other => ExecutionError::InvalidOperation(other.to_string()),
             }),
             Err(e) => Err(e),
-        };
-        match result {
-            Err(ExecutionError::ResourceExhausted(_)) => {}
-            Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
-            Ok(_) => panic!("expected ResourceExhausted under a tight pool, got Ok (no fail-fast)"),
         }
     }
 
@@ -8190,6 +8148,9 @@ mod tests {
     #[tokio::test]
     async fn rollup_reports_a_failing_levels_own_error() {
         use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
+        // Without spill, so the level fails (with spill it degrades).
+        let _reset = AggSpillGuard;
+        set_agg_spill_for_test(Some(false));
         let schema = Arc::new(arrow::datatypes::Schema::new(vec![
             arrow::datatypes::Field::new("k", arrow::datatypes::DataType::Int32, false),
             arrow::datatypes::Field::new("v", arrow::datatypes::DataType::Int64, false),
@@ -10573,6 +10534,307 @@ mod tests {
                 }
             }
             assert!(reached, "state grace never ran");
+        }
+
+        /// An input that, once all its partitions are read, reserves what
+        /// the pool has left: the rest of the query holding the pool
+        /// while the aggregate re-aggregates what it spilled (#513).
+        #[derive(Debug)]
+        struct HoggingInput {
+            inner: PartitionedBatchInput,
+            pool: Arc<crate::memory_pool::GreedyMemoryPool>,
+            limit: usize,
+            hog: Arc<std::sync::Mutex<Vec<crate::memory_pool::MemoryReservation>>>,
+            /// Input partitions still being read.
+            open: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        struct HogStream {
+            inner: SendableRecordBatchStream,
+            pool: Arc<crate::memory_pool::GreedyMemoryPool>,
+            limit: usize,
+            hog: Arc<std::sync::Mutex<Vec<crate::memory_pool::MemoryReservation>>>,
+            open: Arc<std::sync::atomic::AtomicUsize>,
+            done: bool,
+        }
+
+        impl futures::Stream for HogStream {
+            type Item = Result<RecordBatch, arneb_common::error::ArnebError>;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                let polled = self.inner.as_mut().poll_next(cx);
+                if let (std::task::Poll::Ready(None), false) = (&polled, self.done) {
+                    self.done = true;
+                    // The last partition to end fills the pool.
+                    if self.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) != 1 {
+                        return polled;
+                    }
+                    use crate::memory_pool::MemoryPool;
+                    let pool: Arc<dyn crate::memory_pool::MemoryPool> = self.pool.clone();
+                    let mut hog = crate::memory_pool::MemoryConsumer::new("hog").register(pool);
+                    hog.grow(self.limit.saturating_sub(self.pool.reserved()));
+                    self.hog.lock().unwrap().push(hog);
+                }
+                polled
+            }
+        }
+
+        impl arneb_common::stream::RecordBatchStream for HogStream {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                self.inner.schema()
+            }
+        }
+
+        #[async_trait]
+        impl ExecutionPlan for HoggingInput {
+            fn schema(&self) -> Vec<ColumnInfo> {
+                self.inner.schema()
+            }
+
+            fn output_partitioning(&self) -> crate::partitioning::Partitioning {
+                self.inner.output_partitioning()
+            }
+
+            async fn execute(
+                &self,
+                partition: usize,
+            ) -> Result<SendableRecordBatchStream, ExecutionError> {
+                Ok(Box::pin(HogStream {
+                    inner: self.inner.execute(partition).await?,
+                    pool: self.pool.clone(),
+                    limit: self.limit,
+                    hog: self.hog.clone(),
+                    open: self.open.clone(),
+                    done: false,
+                }))
+            }
+
+            fn display_name(&self) -> &str {
+                "HoggingInput"
+            }
+        }
+
+        /// `n` distinct non-NULL keys, nearly all of them in top-level
+        /// grace partition 0 (one in 64 elsewhere): a partition far larger
+        /// than its share.
+        fn skewed_keys(n: usize) -> Vec<i32> {
+            let candidates: Vec<i32> = (0..(n as i32) * 80).collect();
+            let column: ArrayRef = Arc::new(Int32Array::from(candidates.clone()));
+            let parts = group_partition_assignments(&[column], N_PARTITIONS).unwrap();
+            let mut keys: Vec<i32> = candidates
+                .iter()
+                .zip(&parts)
+                .filter(|(k, &p)| p == 0 || **k % 64 == 1)
+                .map(|(k, _)| *k)
+                .take(n)
+                .collect();
+            keys.retain(|k| k % 997 != 0);
+            keys
+        }
+
+        /// `parts` partitions of (k, v, s) rows over `keys`, each key seen
+        /// twice (in different partitions when there are several).
+        fn skewed_input(keys: &[i32], parts: usize) -> Vec<Vec<RecordBatch>> {
+            let schema = crate::datasource::column_info_to_arrow_schema(&columns());
+            let mut out = vec![Vec::new(); parts];
+            for round in 0..2usize {
+                for (p, part) in out.iter_mut().enumerate() {
+                    let rows: Vec<i32> = keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| (i + round) % parts == p)
+                        .map(|(_, &k)| k)
+                        .collect();
+                    for chunk in rows.chunks(4096) {
+                        let v: Vec<Option<i64>> = chunk
+                            .iter()
+                            .map(|&k| (k % 13 != 0).then_some(i64::from(k) * 3))
+                            .collect();
+                        let s: Vec<String> =
+                            chunk.iter().map(|&k| format!("s{}", k % 11)).collect();
+                        part.push(
+                            RecordBatch::try_new(
+                                schema.clone(),
+                                vec![
+                                    Arc::new(Int32Array::from(chunk.to_vec())),
+                                    Arc::new(Int64Array::from(v)),
+                                    Arc::new(arrow::array::StringArray::from(s)),
+                                ],
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+            }
+            out
+        }
+
+        /// The aggregate of [`aggregate`] (`GROUP BY k`, SUM, COUNT, MAX
+        /// and, with `array_agg`, ARRAY_AGG) over `batches`, under a pool of `limit` bytes that
+        /// the rest of the query fills once the input ends. Returns
+        /// the rows (or the error) and how many partitions were split.
+        async fn hogged(
+            batches: Vec<Vec<RecordBatch>>,
+            partitioning: crate::partitioning::Partitioning,
+            limit: usize,
+            array_agg: bool,
+        ) -> (Result<Vec<String>, String>, usize) {
+            let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(limit));
+            let hog = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut agg = aggregate(Vec::new(), partitioning.clone(), true, false, pool.clone());
+            if !array_agg {
+                agg.aggr_exprs.truncate(3);
+                agg.output_schema.truncate(4);
+            }
+            let open = Arc::new(std::sync::atomic::AtomicUsize::new(batches.len()));
+            agg.input = Arc::new(HoggingInput {
+                open,
+                inner: PartitionedBatchInput {
+                    columns: columns(),
+                    batches,
+                    partitioning,
+                },
+                pool: pool.clone(),
+                limit,
+                hog: hog.clone(),
+            });
+            crate::agg_state_grace::take_splits_for_test();
+            let result = match agg.execute(0).await {
+                Ok(stream) => collect_stream(stream)
+                    .await
+                    .map(|b| render_rows(&b))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let splits = crate::agg_state_grace::take_splits_for_test();
+            hog.lock().unwrap().clear();
+            drop(agg);
+            use crate::memory_pool::MemoryPool;
+            assert_eq!(pool.reserved(), 0, "the aggregate releases its bytes");
+            (result, splits)
+        }
+
+        /// #513, `HashAggregateExec.spill.pN` (TPC-H q18, TPC-DS q49/q78
+        /// under a cap): a spilled grace partition is re-aggregated after
+        /// the input ends, while the rest of the query holds the pool. It
+        /// was forced past the pool only up to four times its share, so a
+        /// partition holding far more than its share failed. Now it is
+        /// split again by a hash with other seeds and built in parts, with
+        /// the rows of an uncapped run.
+        #[tokio::test]
+        async fn a_spilled_partition_too_large_to_reload_is_split() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let keys = skewed_keys(20_000);
+            let (expected, _) = rendered(&aggregate(
+                skewed_input(&keys, 1),
+                Partitioning::UnknownPartitioning(1),
+                true,
+                false,
+                unbounded(),
+            ))
+            .await;
+            assert_eq!(expected.len(), keys.len());
+            let (rows, splits) = hogged(
+                skewed_input(&keys, 1),
+                Partitioning::UnknownPartitioning(1),
+                512 << 10,
+                true,
+            )
+            .await;
+            let rows = rows.unwrap_or_else(|e| panic!("{e}"));
+            assert!(rows == expected, "rows differ");
+            assert!(splits > 0, "no partition was split");
+        }
+
+        /// The same in state grace (#519): the merged and partial states
+        /// stay in memory and each grace partition is built from their
+        /// groups in it (`HashAggregateExec.spill.pN` in TPC-DS q23a/q67
+        /// once the merge falls back to it). A partition of far more than
+        /// its share is split, its states' groups divided among the parts
+        /// by key, through both multi-partition paths.
+        #[tokio::test]
+        async fn a_state_grace_partition_too_large_to_build_is_split() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let keys = skewed_keys(20_000);
+            let mut single = aggregate(
+                skewed_input(&keys, 1),
+                Partitioning::UnknownPartitioning(1),
+                true,
+                false,
+                unbounded(),
+            );
+            single.aggr_exprs.truncate(3);
+            single.output_schema.truncate(4);
+            let (expected, _) = rendered(&single).await;
+            assert_eq!(expected.len(), keys.len());
+            for (name, partitioning) in [
+                ("parallel", Partitioning::UnknownPartitioning(3)),
+                ("hash", Partitioning::Hash(vec![arg(0, "k")], 3)),
+            ] {
+                let mut seen = Vec::new();
+                for limit in [8 << 20, 4 << 20, 2 << 20] {
+                    crate::agg_state_grace::take_stats_for_test();
+                    let (rows, splits) =
+                        hogged(skewed_input(&keys, 3), partitioning.clone(), limit, false).await;
+                    let stats = crate::agg_state_grace::take_stats_for_test();
+                    let rows = rows.unwrap_or_else(|e| panic!("{name} {limit} B: {e} ({stats:?})"));
+                    assert!(rows == expected, "{name} {limit} B: rows differ");
+                    seen.push((limit, splits, stats));
+                }
+                assert!(
+                    seen.iter().any(
+                        |(_, splits, stats)| *splits > 0 && stats.is_some_and(|s| s.states > 0)
+                    ),
+                    "{name}: no state grace partition was split: {seen:?}"
+                );
+            }
+        }
+
+        /// A partition that cannot be split, one group whose state alone
+        /// is past the bound, still fails, and says why.
+        #[tokio::test]
+        async fn a_single_group_past_the_bound_fails_clearly() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            // Many small groups fill the spill (and so the share), then one
+            // group takes ARRAY_AGG of far more than four shares.
+            let mut keys = skewed_keys(2_000);
+            keys.retain(|&k| k != 1);
+            let schema = crate::datasource::column_info_to_arrow_schema(&columns());
+            let mut batches = skewed_input(&keys, 1).remove(0);
+            for _ in 0..40 {
+                batches.push(
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(Int32Array::from(vec![1; 4096])),
+                            Arc::new(Int64Array::from(vec![1; 4096])),
+                            Arc::new(arrow::array::StringArray::from(vec!["x".repeat(40); 4096])),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+            let (rows, _) = hogged(
+                vec![batches],
+                Partitioning::UnknownPartitioning(1),
+                64 << 10,
+                true,
+            )
+            .await;
+            let err = rows.expect_err("one group past the bound cannot be built");
+            assert!(
+                err.contains("resource exhausted") && err.contains("cannot be split"),
+                "{err}"
+            );
         }
     }
 }

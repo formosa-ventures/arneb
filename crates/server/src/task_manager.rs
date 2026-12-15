@@ -2903,7 +2903,9 @@ mod tests {
             Arc::new(MemoryConnectorFactory::new(catalog, "default")),
         );
 
-        let statement = arneb_sql_parser::parse("SELECT id, count(*) FROM t GROUP BY id").unwrap();
+        // A global aggregate cannot spill, so it has to fail past the limit
+        // (a spilled GROUP BY forces small partitions through and succeeds).
+        let statement = arneb_sql_parser::parse("SELECT array_agg(id) FROM t").unwrap();
         let plan = arneb_planner::QueryPlanner::new(&cm)
             .plan_statement(&statement)
             .await
@@ -2981,7 +2983,9 @@ mod tests {
             "memory",
             Arc::new(MemoryConnectorFactory::new(catalog, "default")),
         );
-        let statement = arneb_sql_parser::parse("SELECT id, count(*) FROM t GROUP BY id").unwrap();
+        // A global aggregate cannot spill, so it has to fail past the limit
+        // (a spilled GROUP BY forces small partitions through and succeeds).
+        let statement = arneb_sql_parser::parse("SELECT array_agg(id) FROM t").unwrap();
         let plan = arneb_planner::QueryPlanner::new(&cm)
             .plan_statement(&statement)
             .await

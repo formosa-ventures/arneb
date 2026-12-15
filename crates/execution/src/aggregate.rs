@@ -1816,6 +1816,13 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
             if self.groups.len() <= dest {
                 self.groups.resize_with(dest + 1, ArrayAggBuffer::default);
             }
+            // Exactly what is merged, not a doubled capacity: a spilled
+            // aggregate hands the source's bytes over to this state, and
+            // the merged rows then take no more than the source held.
+            let rows = &mut self.groups[dest].rows;
+            let before = rows.capacity();
+            rows.reserve_exact(buf.rows.len());
+            self.payload_bytes += (rows.capacity() - before) * size_of::<ArrayAggRow>();
             for row in &buf.rows {
                 self.push_row(dest, row.clone());
             }
@@ -2191,6 +2198,11 @@ impl GroupedAccumulator for GroupedPercentileAccumulator {
             if self.groups.len() <= dest {
                 self.groups.resize_with(dest + 1, Vec::new);
             }
+            // Exactly what is merged (see the array_agg merge).
+            let dest_values = &mut self.groups[dest];
+            let before = dest_values.capacity();
+            dest_values.reserve_exact(values.len());
+            self.payload_bytes += (dest_values.capacity() - before) * size_of::<ScalarValue>();
             for value in values {
                 self.push_value(dest, value.clone());
             }
@@ -3749,7 +3761,10 @@ mod tests {
         let mut merged = GroupedArrayAggAccumulator::default();
         merged.ensure_capacity(1);
         merged.merge_from(&grouped, &[0, 0]).unwrap();
-        assert_eq!(GroupedAccumulator::heap_bytes(&merged, 0), after_input);
+        // The merged rows hold every value but no more than the source:
+        // the merge reserves exactly the rows it takes.
+        let merged_bytes = GroupedAccumulator::heap_bytes(&merged, 0);
+        assert!(merged_bytes >= 50 * 100 && merged_bytes <= after_input);
         single.reset();
         assert_eq!(Accumulator::heap_bytes(&single), 0);
     }

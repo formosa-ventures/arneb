@@ -31,6 +31,7 @@ each one is the foundation of the next.
 | December 2026 | **v0.3.1.** `read_json`, `union_by_name`, `COPY ... TO`, `arneb sql`, `arneb mcp` over stdio, the Claude Code plugin. |
 | 2026-12-07 | **v0.3.2.** The Python package, the MySQL connector, PostgreSQL join pushdown. |
 | December 2026 | **v0.3.3.** Aggregate spill on several partitions, more memory counted against the pool, a loser-tree merge, PostgreSQL TopN on expressions, SQLAlchemy 2.0 reflection. |
+| 2026-12-15 | **v0.3.4.** `arneb sql --server` and `arneb login`, MCP resources and prompts, and sorts, joins and window functions that spill under a per-query limit. |
 
 ## Three principles that never changed
 

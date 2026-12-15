@@ -173,7 +173,9 @@ database in one statement*.
   aggregations and sorts spill to disk to stay under it, and a query over its
   per-query limit fails cleanly (SQLSTATE `53200` /
   `EXCEEDED_LOCAL_MEMORY_LIMIT`) instead of taking the process down.
-  Aggregates spill by default, whether their input is one partition or many.
+  Aggregates spill by default, whether their input is one partition or many;
+  under a per-query limit, sorts, joins of every type and window functions
+  spill too, and Parquet scans read fewer splits at once instead of failing.
 - **Admission control.** A cap on running queries with a FIFO queue behind it,
   `statement_timeout`, and cancellation that reaches the workers.
 - **Security.** TLS on pgwire and the Trino listener, SCRAM-SHA-256 and HTTP
@@ -245,16 +247,20 @@ The last chapter of Phase 3 removes "first, run a server":
   and JSON.
 - **`arneb sql`** — a REPL and scripting tool on the embedded engine, with
   streaming output as a table, CSV, TSV, JSON, NDJSON, markdown or Parquet.
+  `arneb sql --server` runs the same REPL against a cluster over `/api/v2`,
+  and `arneb login` saves an API token in a profile.
 - **`arneb mcp`** — MCP over stdio: an embedded engine limited to the paths you
   give it, or a relay to a remote cluster. Results come as JSON, CSV or
   markdown, with a column summary when truncated, plus a `profile_table` tool.
-  A **Claude Code plugin** packages it with a skill.
+  Catalogs, schemas and tables are browsable MCP resources
+  (`arneb://catalog/schema/table`), with prompts to explore a dataset or
+  explain a slow query. A **Claude Code plugin** packages it with a skill.
 - **The `arneb` Python package** — the embedded engine in a Python process,
   and the same calls against a server over `/api/v2`: `.to_arrow()`, `.df()`,
   `.pl()` and DB-API 2.0.
 
-What is left — publishing the Python package to PyPI, a remote REPL,
-`arneb admin` and prebuilt binaries — is on the
+What is left — publishing the Python package to PyPI, `arneb admin`,
+prebuilt binaries and guardrails for agents — is on the
 [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server

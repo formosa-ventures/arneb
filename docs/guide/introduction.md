@@ -66,9 +66,9 @@ and an [MCP](/guide/mcp) tool, with API tokens or OAuth.
 | | |
 |---|---|
 | [Reading Files](/sql/files) | `read_parquet`, `read_csv`, `read_json`, `FROM 'path'` and `COPY ... TO` — on a server, the CLI or the embedded engine |
-| [SQL from the Command Line](/guide/sql-cli) | `arneb sql`: a REPL and script runner with streamed output in seven formats |
+| [SQL from the Command Line](/guide/sql-cli) | `arneb sql`: a REPL and script runner with streamed output in seven formats, locally or against a server with `--server` |
 | [Embedding in Rust](/guide/embedding) | The `arneb` crate: `Connection`, `sql()`, register Arrow, Parquet or CSV, prepared statements |
-| [MCP Server](/guide/mcp) | `arneb mcp`: MCP over stdio on local files, or relayed to a cluster; a Claude Code plugin |
+| [MCP Server](/guide/mcp) | `arneb mcp`: MCP over stdio on local files, or relayed to a cluster; catalogs as resources, two prompts; a Claude Code plugin |
 | [Python](/guide/python) | The `arneb` package: the embedded engine in Python, or the same calls against a server; `.to_arrow()`, `.df()`, `.pl()`, DB-API 2.0 |
 
 ## Supported data sources

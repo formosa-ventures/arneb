@@ -24,7 +24,7 @@ laptop, from an agent, from code.
 
 | Item | What it does |
 |---|---|
-| Memory accounting + spill | Every node has a memory pool. Hash joins, aggregations and sorts spill to disk to stay under it; aggregates spill by default since v0.3.0, and since v0.3.3 also when their input arrives on several partitions. A query over its per-query limit fails with SQLSTATE `53200` / `EXCEEDED_LOCAL_MEMORY_LIMIT`, and the node keeps serving. |
+| Memory accounting + spill | Every node has a memory pool. Hash joins, aggregations and sorts spill to disk to stay under it; aggregates spill by default since v0.3.0, and since v0.3.3 also when their input arrives on several partitions. Since v0.3.4, under a per-query limit, sorts, joins of every type and window functions spill instead of failing, and Parquet scans read fewer splits at once. A query that still can't fit in its per-query limit fails with SQLSTATE `53200` / `EXCEEDED_LOCAL_MEMORY_LIMIT`, and the node keeps serving. |
 | Admission control | A cap on running queries, a FIFO queue behind it, `statement_timeout`, and cancellation that reaches the workers. |
 | Security | TLS on pgwire and the Trino listener; SCRAM-SHA-256 on pgwire and HTTP Basic on the Trino listener against one user list; a shared secret plus TLS on Flight RPC. |
 
@@ -107,6 +107,7 @@ scenarios: a laptop analyst, an agent on a laptop, and code.
 | **v0.3.1** | `read_json` and `union_by_name`. **`COPY (query) TO`** for Parquet, CSV and JSON. **`arneb sql`**: a REPL and script runner with streamed output. **`arneb mcp`**: MCP over stdio, locally on files under the paths you give it or relayed to a cluster, with token-efficient results and `profile_table`. A **Claude Code plugin**. |
 | **v0.3.2** | The **`arneb` Python package**: the embedded engine in a Python process, and the same calls against a server over `/api/v2`, with `.to_arrow()`, `.df()`, `.pl()` and DB-API 2.0 (build it from a checkout until it is on PyPI). The MySQL connector and PostgreSQL join pushdown. |
 | **v0.3.3** | An engine release. An aggregate over several partitions spills instead of failing when memory runs short, and more of a query's memory is counted against the pool. Sorted streams merge through a loser tree. PostgreSQL TopN on expressions; SQLAlchemy 2.0 reflection over pgwire; `ABS`, `CEIL`, `FLOOR` and `ROUND` keep their argument's type, and `SUBSTRING` takes zero and negative positions, as in Trino. |
+| **v0.3.4** | **`arneb sql --server`**: the same REPL against a cluster over `/api/v2`, with Ctrl-C cancelling on the server, and **`arneb login`** to save an API token in a profile. **MCP resources and prompts**: catalogs, schemas and tables to browse as `arneb://` resources, and prompts to explore a dataset or explain a slow query. Under a per-query memory limit, sorts, joins of every type and window functions spill instead of failing, and Parquet scans wait for room. A deep `UNION ALL` no longer overflows the stack. SQLAlchemy 1.4 reflection over pgwire. |
 
 ```bash
 arneb sql 'data/*.parquet' zones.csv            # laptop analyst

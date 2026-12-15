@@ -3964,7 +3964,7 @@ mod tests {
                 let (mut to_relay, relay_in) = tokio::io::duplex(1 << 16);
                 let (relay_out, from_relay) = tokio::io::duplex(1 << 20);
                 let task = tokio::spawn(async move {
-                    crate::mcp_cli::relay_lines(relay_in, relay_out, &url, token, 30).await
+                    crate::mcp_cli::relay_lines(relay_in, relay_out, &url, token, 30, None).await
                 });
                 for r in &requests {
                     to_relay

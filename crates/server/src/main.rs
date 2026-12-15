@@ -90,6 +90,7 @@ pub mod coordinator;
 mod drain;
 pub mod dynamic_filter;
 mod fragment_pruning;
+mod http_client;
 mod liveness;
 mod mcp_cli;
 pub mod memory_probe;
@@ -234,8 +235,12 @@ enum Command {
     },
     /// Run SQL on the embedded engine, with no server: a REPL, or the
     /// statements from -c, -f or stdin. Data files given as arguments are
-    /// opened as tables.
+    /// opened as tables. With --server or --profile, run them on a server
+    /// instead, through its HTTP API.
     Sql(sql::SqlArgs),
+    /// Sign in to a server with a user and password, and save an API token
+    /// for `arneb sql` in a profile (~/.config/arneb/config.toml).
+    Login(sql::login::LoginArgs),
     /// Serve MCP over stdio, for agents that start their tools as
     /// processes: an embedded engine over the data files given (read-only
     /// unless --allow-write), or a relay to a server's /mcp with --url.
@@ -287,6 +292,7 @@ enum Invocation {
     },
     HashPassword(u32),
     Sql(sql::SqlArgs),
+    Login(sql::login::LoginArgs),
     Mcp(mcp_cli::McpArgs),
     ConfigCheck {
         config: Option<std::path::PathBuf>,
@@ -329,6 +335,7 @@ impl Cli {
             },
             Some(Command::HashPassword { iterations }) => Invocation::HashPassword(iterations),
             Some(Command::Sql(args)) => Invocation::Sql(args),
+            Some(Command::Login(args)) => Invocation::Login(args),
             Some(Command::Mcp(args)) => Invocation::Mcp(args),
             Some(Command::Completions { shell }) => Invocation::Completions(shell),
         }
@@ -562,6 +569,7 @@ fn main() -> Result<()> {
             init_sort_mode();
             std::process::exit(sql::run(args));
         }
+        Invocation::Login(args) => std::process::exit(sql::login::run(args)),
         Invocation::Mcp(args) => std::process::exit(mcp_cli::run(args)),
         Invocation::ConfigCheck { config, role } => return config_check(config.as_deref(), role),
         Invocation::Completions(shell) => {

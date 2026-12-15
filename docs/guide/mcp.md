@@ -107,6 +107,8 @@ PATH` (so it stays out of the client's configuration). The tools are the
 server's and run as the token's user. A request the server refuses (a bad
 token, an unreachable host) comes back as a JSON-RPC error on that request,
 as does one with no answer within `--timeout SECONDS` (300 by default).
+For a server whose certificate comes from a private CA, name the CA's PEM
+file with `--ca-cert PATH`; it is trusted besides the system's roots.
 
 ### Other clients
 

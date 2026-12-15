@@ -36,6 +36,10 @@ orc-rust = { git = "https://github.com/jackypan1989/orc-rust", rev = "7c53693b0a
 # Object store (S3, GCS, Azure, local filesystem)
 object_store = { version = "0.14", default-features = false, features = ["aws", "fs"] }
 
+# CRC-32C (SIMD) for exchange spool segment checksums. Already in the build
+# through object_store's S3 client.
+crc-fast = "1.10"
+
 # Numeric utilities
 num_cpus = "1"
 

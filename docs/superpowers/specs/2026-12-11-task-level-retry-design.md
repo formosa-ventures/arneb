@@ -258,15 +258,28 @@ Layout, under the root:
   `max_hash_partitions` partitions and 8 MiB each, a task's write buffers can
   get large. They are reserved against the query pool (D12), and under
   pressure the largest buffer is flushed early as a smaller segment.
+- **Encoding and upload are separate steps.** Several pumpers share one
+  writer, so the writer never awaits a `put` while the caller holds it.
+  `write` buffers a batch and, when the buffer is full, encodes it and hands
+  back a pending segment; the budget is checked at that point, so a segment
+  over budget is never uploaded. The pumper uploads the segment without the
+  writer, then records it with `commit_segment`. One partition's slow upload
+  therefore holds up no other partition. `finish` refuses to write the
+  manifest while a segment is pending, and uploads the last segments a few
+  at a time. Simple callers use `write_and_upload`, which does all three
+  inline.
 - Compression: LZ4 IPC body compression, as for spill. Not a knob in v1.
 - Empty partitions write no segment; the manifest lists them with zero rows.
 - Manifest: query, stage, partition, attempt, the output schema fingerprint,
-  and per output partition the ordered segment list with each segment's rows
-  and bytes. It also carries the source fingerprint (D2) and the totals.
+  and per output partition the ordered segment list with each segment's
+  rows, bytes and CRC-32C. It also carries the source fingerprint (D2) and
+  the totals. The checksum is optional in the JSON, so it needs no format
+  version bump; the writer always sets it.
 - Readers trust only the manifest. They never list prefixes, so stray
-  segments from a dead attempt are invisible. After reading a partition, a
-  reader checks the rows it got against the manifest. A mismatch (a truncated
-  or missing segment) is a retryable failure of the reading task.
+  segments from a dead attempt are invisible. Each segment's bytes,
+  checksum and rows are checked as it is read, and the partition's rows at
+  the end. A mismatch (a truncated, missing or corrupt segment) is a
+  retryable failure of the reading task.
 
 ### D5. Attempt IDs, commit and exactly-once
 
@@ -459,9 +472,11 @@ worker-local read cache is a later optimisation.
   against the task's `query_pool` (`TaskManager::query_pool`, which also
   enforces `query_max_memory_per_node`). They replace the `OutputBuffer`
   channel reservations (`OutputReservationGuard`) and the in-flight budget
-  for spooled edges. If a reservation is refused, the writer flushes its
-  largest buffer as a smaller segment. It fails with `ResourceExhausted` only
-  if a single batch can't be reserved.
+  for spooled edges. The writer keeps its buffered bytes as a running total,
+  so the pumper can check it after every `write` for free. An encoded
+  segment stays reserved until its upload is committed. If a reservation is
+  refused, the writer flushes its largest buffer as a smaller segment. It
+  fails with `ResourceExhausted` only if a single batch can't be reserved.
 - **Read side.** A `SpooledExchangeExec` holds at most the segment being
   decoded plus one prefetched segment. A consumer reading `M` producers
   through `UnionAllExec` shares a per-task fetch semaphore, so its read
@@ -640,13 +655,16 @@ Each step is one PR with its own tests. Steps 1–4 change no behaviour, and
 `task` stays refused by config until step 7.
 
 1. **`arneb-spool` crate.** `SpoolWriter` (per-partition buffers, segments,
-   LZ4 IPC, byte accounting, budget), `SpoolReader` (manifest-driven,
-   prefetch of one, row-count check) and `Manifest`.
+   LZ4 IPC, byte accounting, budget, encoding separate from upload),
+   `SpoolReader` (manifest-driven, prefetch of one, row-count and CRC-32C
+   checks) and `Manifest`.
    *Tests:* round-trip on `InMemory` and `LocalFileSystem`; many partitions,
    with some empty; segment rollover; a missing manifest reads as "not
    committed"; segments not in the manifest are ignored; a truncated segment
-   is a retryable mismatch; the budget is refused past the limit; schema
-   fingerprint mismatch.
+   is a retryable mismatch; a segment with other content fails its
+   checksum; the budget is refused past the limit; schema fingerprint
+   mismatch; uploads of several partitions sharing one writer run
+   concurrently.
 2. **Attempts on the wire.** `TaskDescriptor::attempt` and `spool`
    (serde defaults), `TaskFailureReport` attempt, the
    `report_task_committed` action, `FailureClass::Retryable`, and the buffer
@@ -655,7 +673,9 @@ Each step is one PR with its own tests. Steps 1–4 change no behaviour, and
    format; the class survives the Flight round trip (as the existing
    `task_error` tests do for memory limits).
 3. **Worker writes spooled output.** `execute_task` sends pumpers to a
-   `SpoolWriter` when `descriptor.spool` is set, writes the manifest, then
+   shared `SpoolWriter` when `descriptor.spool` is set (each pumper uploads
+   the segments its writes return, outside the writer's lock), writes the
+   manifest, then
    reports the commit; reservations go against `query_pool`; the local-root
    free-space floor applies.
    *Tests:* a `TaskManager` unit test with an `InMemory` store sees the

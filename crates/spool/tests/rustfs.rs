@@ -80,7 +80,10 @@ async fn spool_round_trip_mismatch_and_cleanup_on_rustfs() {
     let mut expected_rows = [0u64; 3];
     for i in 0..30 {
         let k = (i % 2) as usize * 2; // partitions 0 and 2; 1 stays empty
-        writer.write(k, batch(i * 1000, 1000)).await.unwrap();
+        writer
+            .write_and_upload(k, batch(i * 1000, 1000))
+            .await
+            .unwrap();
         expected_rows[k] += 1000;
     }
     let manifest = writer.finish(Some("source-digest".into())).await.unwrap();

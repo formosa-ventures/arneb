@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::SpoolError;
 use crate::location::AttemptLocation;
-use crate::manifest::{schema_fingerprint, Manifest, SegmentManifest};
+use crate::manifest::{schema_fingerprint, segment_checksum, Manifest, SegmentManifest};
 use crate::LOG_TARGET;
 
 /// A stream of one output partition's batches.
@@ -86,10 +86,10 @@ impl SpoolReader {
     }
 
     /// Streams output partition `partition`, one segment at a time with the
-    /// next one prefetched. Each segment's bytes and rows are checked
-    /// against the manifest; a difference (a missing, truncated or corrupt
-    /// segment) ends the stream with a retryable
-    /// [`SpoolError::ReadMismatch`].
+    /// next one prefetched. Each segment's bytes, CRC-32C (when the
+    /// manifest lists one) and rows are checked against the manifest; a
+    /// difference (a missing, truncated or corrupt segment) ends the stream
+    /// with a retryable [`SpoolError::ReadMismatch`].
     ///
     /// Must be polled inside a Tokio runtime (the prefetch is a task).
     pub fn read_partition(&self, partition: usize) -> Result<SpoolBatchStream, SpoolError> {
@@ -235,6 +235,14 @@ impl ReadState {
                     segment.bytes
                 );
                 return Err(self.mismatch(&path, message));
+            }
+            if let Some(expected) = segment.crc32c {
+                let found = segment_checksum(&bytes);
+                if found != expected {
+                    let message =
+                        format!("segment CRC-32C is {found:08x}, manifest lists {expected:08x}");
+                    return Err(self.mismatch(&path, message));
+                }
             }
             let reader = match StreamReader::try_new(Cursor::new(bytes), None) {
                 Ok(reader) => reader,

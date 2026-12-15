@@ -19,6 +19,18 @@ pub struct SegmentManifest {
     pub rows: u64,
     /// The segment object's size in bytes.
     pub bytes: u64,
+    /// CRC-32C ([`segment_checksum`]) of the segment object's bytes. The
+    /// writer always sets it; readers verify it when present. Optional so
+    /// that the field can be left out without a format version bump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32c: Option<u32>,
+}
+
+/// The checksum recorded in [`SegmentManifest::crc32c`]: CRC-32C
+/// (Castagnoli) of a segment object's bytes.
+pub fn segment_checksum(bytes: &[u8]) -> u32 {
+    // CRC-32 checksums fit in the low 32 bits of the u64 crc-fast returns.
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) as u32
 }
 
 /// One output partition of an attempt: its segments, in read order.
@@ -231,11 +243,13 @@ mod tests {
                             seq: 0,
                             rows: 2,
                             bytes: 10,
+                            crc32c: Some(7),
                         },
                         SegmentManifest {
                             seq: 1,
                             rows: 3,
                             bytes: 20,
+                            crc32c: None,
                         },
                     ],
                 },
@@ -284,6 +298,27 @@ mod tests {
         let err = Manifest::parse(&json[..json.len() / 2], "m", &location).unwrap_err();
         assert!(matches!(err, SpoolError::CorruptManifest { .. }));
         assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn segment_checksum_is_crc32c() {
+        // The CRC-32C check value (RFC 3720, B.4).
+        assert_eq!(segment_checksum(b"123456789"), 0xe306_9283);
+        assert_eq!(segment_checksum(b""), 0);
+    }
+
+    #[test]
+    fn segment_checksum_is_optional_in_json() {
+        let root = SpoolRoot::new(Path::from("r"));
+        let location = root.attempt(QueryId::new(), StageId(0), 0, 0);
+        let json = manifest_for(&location).to_json().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let segments = &value["partitions"][0]["segments"];
+        assert_eq!(segments[0]["crc32c"], 7);
+        // `None` is left out, and a missing field parses as `None`.
+        assert!(segments[1].get("crc32c").is_none());
+        let parsed = Manifest::parse(&json, "m", &location).unwrap();
+        assert_eq!(parsed.partitions[0].segments[1].crc32c, None);
     }
 
     #[test]

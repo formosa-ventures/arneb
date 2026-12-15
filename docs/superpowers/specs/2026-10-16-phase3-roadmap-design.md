@@ -432,3 +432,22 @@ which turned out to be the cause of #139, now closed. Left for M1: joins and
 sorts still fail under a per-query cap in some queries (#513), the rest of
 #247, and the SF30 memory validation (Tier 3). The other Phase 3 items left
 above are unchanged.
+
+**Status (2026-12-15, v0.3.4):** v0.3.4 is mostly M1 work on #513. Under a
+per-query memory cap, `SortExec` is an external sort and the shared Grace
+hash join spills its build and joins an oversized partition in chunks
+(#522); LEFT/RIGHT/FULL, residual and semi/anti-join builds spill too
+(#524); `WindowExec` streams by partition and reserves what it holds (#523),
+and spills a partition that does not fit (#528); an aggregate spill
+partition that does not fit on reload is split, with a 256 KiB floor on its
+bound (#525). Parquet scans wait for room instead of forcing their read
+buffers past the cap (#538, `ARNEB_SCAN_BACKPRESSURE`). These are validated
+at SF10 locally; #513 stays open for the SF30 caps. For M3, outbound Flight
+connections run on their own runtime, the likely cause of #512's
+`BrokenPipe` (#530); dynamic filters now publish whenever a scan waits for
+them, so `ARNEB_BROADCAST_DF` is gone and `ARNEB_DISTRIBUTED_DF` is read
+from the coordinator (#536); a deep `UNION ALL` no longer overflows the
+stack (#537). #248 step 1, the `arneb-spool` crate, landed but is not used
+yet (#527, #547). Left for M1: the SF30 validation under a cap (Tier 3),
+the rest of #247 (decoded batches in flight, item 4) and `DISTINCT` spill.
+The other Phase 3 items left above are unchanged.

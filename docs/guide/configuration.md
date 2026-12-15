@@ -98,7 +98,7 @@ runs the in-binary defaults.
 
 | Knob | Default | Disable with | What it does |
 |------|---------|--------------|--------------|
-| Grace hash join | on | `ARNEB_GRACE_HJ=0` | An inner join without a residual predicate that has to spill partitions both sides by hash instead of re-scanning the probe side once per build chunk. |
+| Grace hash join | on | `ARNEB_GRACE_HJ=0` | A hash join that has to spill partitions both sides by hash instead of re-scanning the probe side once per build chunk. Since v0.3.4 this covers every join type and joins with a residual predicate, not only inner joins without one; with it off, those joins collect their build side whole. |
 | Selective-dim-first join order | on | `ARNEB_SELECTIVE_DIM_FIRST=0` | Join-order scoring charges each left-deep intermediate at full cardinality, so filtered dimensions join before the fact table. |
 | Eager aggregation | on | `ARNEB_EAGER_AGG=0` | Pre-aggregates below a join when the group keys are the join keys (q13: orders 45M → 4.5M rows before the join). |
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
@@ -126,6 +126,14 @@ runs the in-binary defaults.
 
 `ARNEB_NARROW_KEYS` is deliberately **not** a default: its column allowlist is a
 TPC-H-specific stopgap for the Hive connector's missing plan-time min/max stats.
+
+Cross-fragment dynamic filters are also off by default and experimental.
+`ARNEB_DISTRIBUTED_DF=1` turns them on: a probe-side scan waits (up to 10 s)
+for the join-key filters that joins in other fragments publish. Since v0.3.4
+the coordinator's value decides for every task of a query, so set it on the
+coordinator; setting it on the workers only has no effect. A join publishes
+every filter a scan waits for, so `ARNEB_BROADCAST_DF`, which used to be
+needed as well, no longer has any effect.
 
 #### Merge mode memory requirements
 

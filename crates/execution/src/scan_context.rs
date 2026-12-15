@@ -6,6 +6,8 @@ use arneb_common::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use arneb_common::Domain;
 use arneb_planner::PlanExpr;
 
+use crate::scan_admission::ScanAdmission;
+
 /// Resolved dynamic-filter domain bound to one source column.
 #[derive(Debug, Clone)]
 pub struct DynamicFilterDomain {
@@ -53,6 +55,12 @@ pub struct ScanContext {
     /// Pool the scan accounts its read buffers against. Defaults to an
     /// [`UnboundedMemoryPool`]; the physical planner sets the query's pool.
     pub memory_pool: Arc<dyn MemoryPool>,
+
+    /// Admission gate shared by every partition of one scan operator: a
+    /// stream whose read buffer does not fit in `memory_pool` waits for a
+    /// sibling instead of going past the cap (see [`ScanAdmission`]).
+    /// Clones of a context share it.
+    pub scan_admission: Arc<ScanAdmission>,
 }
 
 impl Default for ScanContext {
@@ -65,6 +73,7 @@ impl Default for ScanContext {
             limit: None,
             batch_size: None,
             memory_pool: Arc::new(UnboundedMemoryPool::new()),
+            scan_admission: Arc::new(ScanAdmission::new()),
         }
     }
 }

@@ -31,8 +31,9 @@ use parquet::arrow::async_reader::{ParquetRecordBatchStream, ParquetRecordBatchS
 pub(crate) type ParquetObjectReader = parquet::arrow::async_reader::ParquetObjectReader;
 
 use arneb_common::error::{ArnebError, ExecutionError};
-use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use arneb_common::memory_pool::MemoryPool;
 use arneb_common::stream::RecordBatchStream;
+use arneb_execution::scan_admission::{scan_backpressure_enabled, ScanAdmission, ScanReservation};
 use arneb_planner::PlanExpr;
 use parquet::file::metadata::ParquetMetaData;
 
@@ -421,13 +422,7 @@ pub struct ParquetBatchStream {
     inner: Pin<Box<ParquetRecordBatchStream<ParquetObjectReader>>>,
     file_path: String,
     adapter: Option<BatchAdapter>,
-    memory: Option<ScanMemory>,
-}
-
-/// Decode-buffer accounting for one scan stream.
-struct ScanMemory {
-    reservation: MemoryReservation,
-    pending: Option<usize>,
+    memory: Option<ScanReservation>,
 }
 
 impl ParquetBatchStream {
@@ -450,24 +445,40 @@ impl ParquetBatchStream {
     /// [`row_group_buffer_bytes`]) against `pool` from the first poll until
     /// the stream ends, fails, or is dropped.
     ///
-    /// A scan cannot spill or shrink its buffer, so the bytes are recorded
-    /// with the infallible [`MemoryReservation::grow`] even when that takes
-    /// the pool past its limit: the scan never fails on the reservation, and
-    /// spillable operators see the pool as full rather than an untracked gap.
-    pub fn with_memory_pool(mut self, pool: &Arc<dyn MemoryPool>, bytes: usize) -> Self {
-        if bytes > 0 {
-            self.memory = Some(ScanMemory {
-                reservation: MemoryConsumer::new("ParquetScan").register(pool.clone()),
-                pending: Some(bytes),
-            });
-        }
-        self
+    /// The stream has a gate of its own, so it never waits: a scan cannot
+    /// spill or shrink its buffer, and the bytes are recorded even past the
+    /// pool's limit. Scans with several partitions use
+    /// [`Self::with_scan_memory`], which shares one gate across them.
+    pub fn with_memory_pool(self, pool: &Arc<dyn MemoryPool>, bytes: usize) -> Self {
+        self.with_admission(pool, Arc::new(ScanAdmission::new()), bytes)
     }
 
-    /// Account the decode buffer against the scan context's memory pool; see
-    /// [`Self::with_memory_pool`].
+    /// Account the decode buffer against the scan context's memory pool,
+    /// admitted through the context's [`ScanAdmission`]: when the pool has
+    /// no room, the first poll waits until a sibling partition of the same
+    /// scan yields a batch or finishes, unless no sibling is reading (the
+    /// scan always reads at least one partition). `ARNEB_SCAN_BACKPRESSURE=0`
+    /// turns the wait off.
     pub fn with_scan_memory(self, ctx: &arneb_execution::ScanContext, bytes: usize) -> Self {
-        self.with_memory_pool(&ctx.memory_pool, bytes)
+        self.with_admission(&ctx.memory_pool, Arc::clone(&ctx.scan_admission), bytes)
+    }
+
+    /// Account the decode buffer against `pool`, admitted through `gate`.
+    pub fn with_admission(
+        mut self,
+        pool: &Arc<dyn MemoryPool>,
+        gate: Arc<ScanAdmission>,
+        bytes: usize,
+    ) -> Self {
+        if bytes > 0 {
+            self.memory = Some(ScanReservation::new(
+                pool,
+                gate,
+                bytes,
+                scan_backpressure_enabled(),
+            ));
+        }
+        self
     }
 
     /// Transform every batch with `adapter` before yielding it.
@@ -482,14 +493,16 @@ impl Stream for ParquetBatchStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(mem) = self.memory.as_mut() {
-            if let Some(bytes) = mem.pending.take() {
-                mem.reservation.grow(bytes);
+            if mem.poll_admit(cx).is_pending() {
+                return Poll::Pending;
             }
         }
         let polled = self.inner.as_mut().poll_next(cx);
-        if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
-            if let Some(mem) = self.memory.as_mut() {
-                mem.reservation.free();
+        if let Some(mem) = self.memory.as_mut() {
+            match polled {
+                Poll::Ready(Some(Ok(_))) => mem.on_batch(),
+                Poll::Ready(None) | Poll::Ready(Some(Err(_))) => mem.release(),
+                Poll::Pending => {}
             }
         }
         match polled {
@@ -533,7 +546,7 @@ mod tests {
         props.insert(SCAN_PARALLELISM_PROPERTY.to_string(), "0".to_string());
         assert_eq!(scan_parallelism(&props), local_scan_parallelism());
     }
-    use arneb_common::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use arneb_common::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use futures::StreamExt;
@@ -792,6 +805,114 @@ mod tests {
         }
         assert_eq!(rows, 10_000);
         assert_eq!(pool.reserved(), limit, "scan bytes released at end");
+        drop(other);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Read every split of `path` concurrently, one task per split, with a
+    /// consumer that sleeps after each batch. `gate = None` gives each split
+    /// its own gate (no back-pressure). Returns column `a`'s values, sorted.
+    async fn read_splits_concurrently(
+        store: &Arc<dyn ObjectStore>,
+        path: &ObjectPath,
+        splits: usize,
+        pool: &Arc<dyn MemoryPool>,
+        gate: Option<Arc<ScanAdmission>>,
+    ) -> Vec<i64> {
+        let mut tasks = Vec::new();
+        for split in 0..splits {
+            let (store, path, pool, gate) =
+                (store.clone(), path.clone(), pool.clone(), gate.clone());
+            tasks.push(tokio::spawn(async move {
+                let builder = open_parquet_builder(&store, &path).await.unwrap();
+                let bytes = split_buffer_bytes(builder.metadata(), None, split, splits);
+                let schema = builder.schema().clone();
+                let inner =
+                    build_split_stream(builder, &path, &[], &[], None, Some(500), split, splits)
+                        .unwrap();
+                let gate = gate.unwrap_or_else(|| Arc::new(ScanAdmission::new()));
+                let mut stream = ParquetBatchStream::new(schema, inner, path.to_string())
+                    .with_admission(&pool, gate, bytes);
+                let mut values = Vec::new();
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.unwrap();
+                    let a = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    values.extend(a.values().iter().copied());
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                values
+            }));
+        }
+        let mut all = Vec::new();
+        for t in tasks {
+            all.extend(t.await.unwrap());
+        }
+        all.sort_unstable();
+        all
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_under_a_tiny_cap_waits_instead_of_growing_past_it() {
+        const SPLITS: usize = 8;
+        let (store, path) = store_with_parquet(16_000, 1_000).await;
+        let builder = open_parquet_builder(&store, &path).await.unwrap();
+        let buffer = (0..SPLITS)
+            .map(|s| split_buffer_bytes(builder.metadata(), None, s, SPLITS))
+            .max()
+            .unwrap();
+        let expected: Vec<i64> = (0..16_000).collect();
+
+        // Without a shared gate every split records its buffer at once.
+        let greedy = Arc::new(GreedyMemoryPool::new(buffer / 2));
+        let pool: Arc<dyn MemoryPool> = greedy.clone();
+        let values = read_splits_concurrently(&store, &path, SPLITS, &pool, None).await;
+        assert_eq!(values, expected);
+        assert!(
+            greedy.reserved_peak() > 4 * buffer,
+            "ungated peak {} should be several buffers",
+            greedy.reserved_peak()
+        );
+
+        // A cap below one buffer: the forced minimum, one split at a time.
+        let cap = buffer / 2;
+        let greedy = Arc::new(GreedyMemoryPool::new(cap));
+        let pool: Arc<dyn MemoryPool> = greedy.clone();
+        let gate = Arc::new(ScanAdmission::new());
+        let values =
+            read_splits_concurrently(&store, &path, SPLITS, &pool, Some(gate.clone())).await;
+        assert_eq!(values, expected, "same rows under the cap");
+        assert!(
+            greedy.reserved_peak() <= cap + buffer,
+            "peak {} > cap {cap} + one buffer {buffer}",
+            greedy.reserved_peak()
+        );
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(gate.admitted(), 0);
+
+        // Room for about two buffers, part of it held by another consumer.
+        let cap = 3 * buffer;
+        let greedy = Arc::new(GreedyMemoryPool::new(cap));
+        let pool: Arc<dyn MemoryPool> = greedy.clone();
+        let mut other = MemoryConsumer::new("Other").register(pool.clone());
+        other.try_grow(buffer).unwrap();
+        let values = read_splits_concurrently(
+            &store,
+            &path,
+            SPLITS,
+            &pool,
+            Some(Arc::new(ScanAdmission::new())),
+        )
+        .await;
+        assert_eq!(values, expected);
+        assert!(
+            greedy.reserved_peak() <= cap,
+            "peak {} > cap {cap}",
+            greedy.reserved_peak()
+        );
         drop(other);
         assert_eq!(pool.reserved(), 0);
     }

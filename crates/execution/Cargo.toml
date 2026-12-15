@@ -37,5 +37,5 @@ distributed = ["dep:arneb-rpc"]
 
 [dev-dependencies]
 arneb-catalog = { path = "../catalog" }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 tracing-subscriber = { workspace = true }

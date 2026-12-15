@@ -326,7 +326,7 @@ impl ExchangeClient {
             Some(Ok(batch)) => Some(batch),
             Some(Err(e)) => {
                 return Err(crate::task_error::remote_error(
-                    format!("Flight stream error from {}", self.address),
+                    stream_error_context(&self.address, &e),
                     &e,
                 ));
             }
@@ -414,10 +414,7 @@ impl Stream for FlightPassthroughStream {
                     );
                 }
                 Poll::Ready(Some(Err(ArnebError::Execution(
-                    crate::task_error::remote_error(
-                        format!("Flight stream error from {}", self.address),
-                        &e,
-                    ),
+                    crate::task_error::remote_error(stream_error_context(&self.address, &e), &e),
                 ))))
             }
             Poll::Ready(None) => {
@@ -505,6 +502,43 @@ fn classify(status: &tonic::Status) -> StatusClass {
         tonic::Code::Unknown | tonic::Code::ResourceExhausted => StatusClass::Transport,
         _ => StatusClass::Fatal,
     }
+}
+
+/// The context of an error from the stream read from `address`. h2 fails
+/// every stream on a connection that went away with an io `BrokenPipe`
+/// ("stream closed because of a broken pipe"), whether the peer closed it
+/// or the client dropped it after a keep-alive PING went unanswered, so
+/// the context says that, rather than leave a bare broken pipe that reads
+/// like a failed write.
+fn stream_error_context(address: &str, err: &FlightError) -> String {
+    if is_lost_connection(err) {
+        format!(
+            "Flight stream error from {address} (connection lost: the peer closed it, \
+             or it missed the h2 keep-alive)"
+        )
+    } else {
+        format!("Flight stream error from {address}")
+    }
+}
+
+/// Whether `err` failed its stream because the h2 connection under it went
+/// away (see [`stream_error_context`]).
+fn is_lost_connection(err: &FlightError) -> bool {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = match err {
+        FlightError::Tonic(status) => Some(status.as_ref()),
+        _ => None,
+    };
+    while let Some(e) = next {
+        let io = match e.downcast_ref::<h2::Error>() {
+            Some(h2) => h2.get_io(),
+            None => e.downcast_ref::<std::io::Error>(),
+        };
+        if io.is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe) {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 fn is_transport_error(err: &FlightError) -> bool {

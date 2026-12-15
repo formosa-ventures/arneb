@@ -1732,6 +1732,168 @@ mod tests {
         handle.abort();
     }
 
+    /// #512: a partitioned read whose peer stops answering (a host that
+    /// froze, a `kill -STOP`) fails once the keep-alive gives up, and the
+    /// error says the connection was lost, not just "broken pipe".
+    #[tokio::test]
+    async fn a_silent_peer_fails_a_partitioned_read_as_a_lost_connection() {
+        let schema = test_schema();
+        let mut buf = OutputBuffer::single(256, schema.clone());
+        let sender = buf.take_senders().into_iter().next().unwrap();
+        let state = FlightState::new();
+        state.register_partitioned_buffer("q.part".into(), buf);
+        let producer = tokio::spawn(async move {
+            for b in 0..200 {
+                if sender.send(numbered_batch(&schema, b, 1000)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (addr, handle) = start_server_at(state).await;
+        let client = cut_client(proxy(addr, Cut::StallAfterBytes(300_007)).await);
+
+        let err = read_all(&client, "q.part:0")
+            .await
+            .expect_err("a silent peer fails the read")
+            .to_string();
+        assert!(
+            err.contains("Flight stream error from")
+                && err.contains(
+                    "(connection lost: the peer closed it, or it missed the h2 keep-alive)"
+                )
+                && err.contains("broken pipe"),
+            "{err}"
+        );
+        producer.abort();
+        handle.abort();
+    }
+
+    /// A proxy that holds every server-to-client chunk for `delay` before
+    /// forwarding it, like a slower network. Client-to-server bytes pass
+    /// straight through.
+    async fn delaying_proxy(target: std::net::SocketAddr, delay: std::time::Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (inbound, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let (mut client_read, mut client_write) = inbound.into_split();
+                    let (mut server_read, mut server_write) = outbound.into_split();
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let upstream = tokio::io::copy(&mut client_read, &mut server_write);
+                    let read = async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        loop {
+                            let n = server_read.read(&mut buf).await.unwrap_or(0);
+                            if n == 0
+                                || tx
+                                    .send((tokio::time::Instant::now() + delay, buf[..n].to_vec()))
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    };
+                    let write = async move {
+                        while let Some((due, chunk)) = rx.recv().await {
+                            tokio::time::sleep_until(due).await;
+                            if client_write.write_all(&chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = upstream => {}
+                        _ = async { tokio::join!(read, write) } => {}
+                    }
+                });
+            }
+        });
+        format!("http://localhost:{}", addr.port())
+    }
+
+    /// #512: a consumer runtime too busy to poll a Flight connection must
+    /// not make its keep-alive fail a healthy exchange.
+    ///
+    /// hyper checks a sent PING for a timeout before it reads the
+    /// connection, so a PONG that arrived in time but sat unread while
+    /// every thread of the consumer's runtime was held counts as a missed
+    /// one: the connection is dropped and the open stream fails with
+    /// `stream closed because of a broken pipe`. Each round here leaves
+    /// the runtime free just long enough to send a PING, then holds both
+    /// threads for longer than the keep-alive timeout while the PONG is
+    /// in flight (the proxy adds 30 ms).
+    #[test]
+    fn a_stalled_consumer_runtime_does_not_time_out_a_healthy_exchange() {
+        use futures::TryStreamExt;
+        use std::time::Duration;
+        let producer_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // The producer sends 10 batches, then holds the stream open with
+        // nothing to send until the rounds are done, as a stage still
+        // computing its next batch does.
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let url = producer_rt.block_on(async {
+            let schema = test_schema();
+            let mut buf = OutputBuffer::single(256, schema.clone());
+            let sender = buf.take_senders().into_iter().next().unwrap();
+            let state = FlightState::new();
+            state.register_partitioned_buffer("q.part".into(), buf);
+            tokio::spawn(async move {
+                let mut released = Some(released);
+                for b in 0..50 {
+                    if b == 10 {
+                        let _ = released.take().unwrap().await;
+                    }
+                    if sender.send(numbered_batch(&schema, b, 1000)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let (addr, _server) = start_server_at(state).await;
+            delaying_proxy(addr, Duration::from_millis(150)).await
+        });
+
+        const THREADS: usize = 2;
+        let consumer_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(THREADS)
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = consumer_rt.block_on(async {
+            let client = crate::ExchangeClient::new(url)
+                .with_keep_alive(Duration::from_millis(100), Duration::from_millis(300));
+            let stream = client.fetch_partition("q.part", 0).await?;
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let all_held = Arc::new(std::sync::Barrier::new(THREADS));
+                let stalls: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        let all_held = all_held.clone();
+                        tokio::spawn(async move {
+                            all_held.wait();
+                            std::thread::sleep(Duration::from_millis(800));
+                        })
+                    })
+                    .collect();
+                for stall in stalls {
+                    stall.await.unwrap();
+                }
+            }
+            let _ = release.send(());
+            stream.try_collect::<Vec<_>>().await
+        });
+        let batches = outcome.unwrap_or_else(|e| panic!("exchange failed: {e}"));
+        assert_eq!(int_values(&batches), (0..50_000).collect::<Vec<_>>());
+    }
+
     /// #140 review: a break before the response headers fails the `do_get`
     /// call itself (no stream yet). A broadcast ticket is reconnected and
     /// read in full.

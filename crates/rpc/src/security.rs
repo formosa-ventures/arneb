@@ -147,6 +147,41 @@ pub(crate) const FLIGHT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// fails the call at once.
 pub(crate) const FLIGHT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Worker threads of [`connection_runtime`]. A connection's task only
+/// moves h2 frames (the response's batches are decoded by the reader, on
+/// its own runtime), so two are plenty.
+const CONNECTION_RUNTIME_THREADS: usize = 2;
+
+/// The runtime that owns every outbound Flight connection: its socket,
+/// its h2 connection task and its keep-alive timer (#512).
+///
+/// A tonic channel otherwise lives on the runtime that opened it, which
+/// for exchange reads is the execution runtime. hyper checks a sent
+/// keep-alive PING for a timeout before it reads the connection, so when
+/// query operators hold every execution thread for longer than
+/// [`FLIGHT_KEEP_ALIVE_TIMEOUT`] right after a PING, the PONG that came
+/// back in time sits unread, the PING counts as missed, and hyper drops
+/// the connection. Every stream on it then fails with
+/// `error reading a body from connection: stream closed because of a
+/// broken pipe`, against a producer that was healthy all along, and a
+/// partitioned stream cannot be resumed, so the query fails. On a runtime
+/// of its own the connection answers its keep-alive however busy the
+/// execution runtime is, as the Flight server already does on the control
+/// runtime (#294).
+fn connection_runtime() -> &'static tokio::runtime::Handle {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(CONNECTION_RUNTIME_THREADS)
+                .thread_name("arneb-flight-conn")
+                .enable_all()
+                .build()
+                .expect("build the Flight connection runtime")
+        })
+        .handle()
+}
+
 /// A Flight peer prepared once (address resolved for TLS, CA parsed,
 /// bearer built), for a caller that connects to it more than once.
 #[derive(Clone)]
@@ -195,19 +230,27 @@ impl FlightPeer {
     }
 
     /// A client whose channel connects on its first call and reconnects
-    /// after a lost connection, for a caller that keeps it.
+    /// after a lost connection, for a caller that keeps it. The channel's
+    /// connections live on [`connection_runtime`].
     pub(crate) fn connect_lazy(&self) -> FlightClient {
+        // The channel spawns its worker with `tokio::spawn`, and that
+        // worker opens (and reopens) every connection.
+        let _on_connection_runtime = connection_runtime().enter();
         FlightServiceClient::with_interceptor(
             self.endpoint.connect_lazy(),
             self.interceptor.clone(),
         )
     }
 
+    /// Connect now, on [`connection_runtime`]: the socket registers with
+    /// the runtime that opens it, and tonic spawns the connection task
+    /// with `tokio::spawn`, so both must happen there.
     pub(crate) async fn connect(&self) -> Result<FlightClient, String> {
-        let channel = self
-            .endpoint
-            .connect()
+        let endpoint = self.endpoint.clone();
+        let channel = connection_runtime()
+            .spawn(async move { endpoint.connect().await })
             .await
+            .map_err(|e| format!("failed to connect to {}: {e}", self.address))?
             .map_err(|e| format!("failed to connect to {}: {e}", self.address))?;
         Ok(FlightServiceClient::with_interceptor(
             channel,

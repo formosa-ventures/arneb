@@ -639,6 +639,36 @@ async fn serve_flight_on_control(
     }
 }
 
+/// Tick of [`spawn_execution_stall_probe`].
+const STALL_PROBE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How late a tick may wake before the probe warns.
+const STALL_PROBE_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Warn (target `arneb::runtime`) when a task on the execution runtime
+/// wakes [`STALL_PROBE_WARN_AFTER`] or more after its timer was due: every
+/// execution thread was held that long (an operator that did not yield,
+/// blocking IO, or the process being stopped). Any free thread runs the
+/// probe, so it sees a stall of the whole runtime, not one thread's.
+/// Before #512 a stall like that could fail an exchange through its
+/// connection's keep-alive; it no longer can, but such a stall still
+/// delays every query on the node.
+fn spawn_execution_stall_probe() {
+    tokio::spawn(async {
+        loop {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(STALL_PROBE_TICK).await;
+            let late = started.elapsed().saturating_sub(STALL_PROBE_TICK);
+            if late >= STALL_PROBE_WARN_AFTER {
+                tracing::warn!(
+                    target: "arneb::runtime",
+                    late_ms = late.as_millis() as u64,
+                    "execution runtime stalled: a 1 s timer fired late"
+                );
+            }
+        }
+    });
+}
+
 async fn run(
     control: tokio::runtime::Handle,
     role: String,
@@ -679,6 +709,7 @@ async fn run(
     ));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
     init_sort_mode();
+    spawn_execution_stall_probe();
     if legacy {
         tracing::warn!(
             target: "arneb::config",

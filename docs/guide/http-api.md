@@ -492,6 +492,9 @@ curl -s -H "$H" -X DELETE "$B/statements/0b9f…"
 
 ## Managing
 
+[`arneb admin`](/guide/admin-cli) wraps every route in this section as a
+command, with the dry run first.
+
 ### Dry runs and the response envelope
 
 Every manage route takes `?dry_run=true|false` (default `false`; any other

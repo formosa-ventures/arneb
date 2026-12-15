@@ -237,23 +237,57 @@ impl Remote {
         body: &str,
     ) -> Result<T, String> {
         if !status.is_success() {
-            return Err(match status.as_u16() {
-                401 => format!(
-                    "{} refused the credentials ({}): pass a token (ARNEB_TOKEN, \
-                     --token-file or arneb login) or --user",
-                    self.server,
-                    crate::http_client::envelope_message(body)
-                        .unwrap_or_else(|| "unauthenticated".to_string())
-                ),
-                _ => crate::http_client::error_message(status, body),
-            });
+            return Err(self.refusal(status, body));
         }
         serde_json::from_str(body).map_err(|e| {
             format!(
-                "{} sent a reply arneb sql cannot read ({e}); is it an arneb server's Web port?",
+                "{} sent a reply arneb cannot read ({e}); is it an arneb server's Web port?",
                 self.server
             )
         })
+    }
+
+    /// What to tell the user about an HTTP error reply: its envelope's
+    /// message, and for a `401` how to sign in.
+    pub(crate) fn refusal(&self, status: reqwest::StatusCode, body: &str) -> String {
+        match status.as_u16() {
+            401 => format!(
+                "{} refused the credentials ({}): pass a token (ARNEB_TOKEN, \
+                 --token-file or arneb login) or --user",
+                self.server,
+                crate::http_client::envelope_message(body)
+                    .unwrap_or_else(|| "unauthenticated".to_string())
+            ),
+            _ => crate::http_client::error_message(status, body),
+        }
+    }
+
+    /// `method` on `/api/v2/<segments...>` with `query` and, when given, a
+    /// JSON `body`; a successful reply's JSON (`null` when it has no body,
+    /// as a `204` does). An HTTP error becomes its envelope's message.
+    pub(crate) async fn api(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        let mut url = self.url(segments);
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        let mut request = self.request(method, url);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let (status, text) = self.send(request).await?;
+        if status.is_success() && text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        self.parse(status, &text)
     }
 
     fn unreachable(&self, e: &reqwest::Error) -> String {

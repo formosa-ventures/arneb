@@ -52,6 +52,7 @@ export default defineConfig({
             { text: 'Kubernetes', link: '/guide/kubernetes' },
             { text: 'Access Control', link: '/guide/access-control' },
             { text: 'Observability', link: '/guide/observability' },
+            { text: 'Admin from the Command Line', link: '/guide/admin-cli' },
             { text: 'Production Checklist', link: '/guide/production-checklist' }
           ]
         },

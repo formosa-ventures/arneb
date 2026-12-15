@@ -37,6 +37,8 @@ cargo run --bin arneb -- login --server https://host:6432 --user alice # mint an
 cargo run --bin arneb -- sql --profile default               # REPL on the profile's server with its stored token
 cargo run --bin arneb -- mcp ./data                          # MCP over stdio on the embedded engine (read-only; --allow-write)
 cargo run --bin arneb -- mcp --url https://host/mcp          # MCP over stdio relayed to a server (token in ARNEB_TOKEN)
+cargo run --bin arneb -- admin --server http://127.0.0.1:6432 --user root workers ls   # manage a running server over /api/v2 (docs/guide/admin-cli.md)
+cargo run --bin arneb -- admin admission set --max-running 4 --yes                    # writes dry-run first; --yes skips the prompt, --output json for scripts
 
 # Run as coordinator + worker (distributed mode)
 cargo run --bin arneb -- serve --config arneb.toml --port 5432 --role coordinator

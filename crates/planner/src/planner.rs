@@ -266,6 +266,94 @@ fn align_set_op_inputs(
     Ok((left, right))
 }
 
+/// [`align_set_op_inputs`] for the N branches of a flattened UNION ALL.
+fn align_set_op_branch_types(branches: Vec<LogicalPlan>) -> Result<Vec<LogicalPlan>, PlanError> {
+    let width = branches.first().map(|branch| branch.schema().len());
+    if branches
+        .iter()
+        .any(|branch| Some(branch.schema().len()) != width)
+    {
+        return Ok(branches);
+    }
+    crate::analyzer::type_coercion::align_typed_set_op_columns(branches)
+}
+
+/// The branches of a chain of `UNION ALL`, in query order. A branch is
+/// anything but another `UNION ALL`: a `SELECT`, a parenthesized query
+/// (which keeps its own ORDER BY / LIMIT) or a different set operation
+/// (`a UNION b UNION ALL c` keeps `a UNION b` as one branch). Walked with
+/// an explicit stack: the parser nests one level per branch.
+fn union_all_branches(body: &ast::QueryBody) -> Vec<&ast::QueryBody> {
+    let mut branches = Vec::new();
+    let mut pending = vec![body];
+    while let Some(body) = pending.pop() {
+        match body {
+            ast::QueryBody::SetOperation {
+                op: ast::SetOperator::UnionAll,
+                left,
+                right,
+            } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            branch => branches.push(branch),
+        }
+    }
+    branches
+}
+
+/// How deeply the set operations of a query body nest once planned, in
+/// plan levels: a chain of `UNION ALL` is one flat union and adds nothing,
+/// `UNION` adds two (a `Distinct` over a `UnionAll`), `INTERSECT`, `EXCEPT`
+/// and a parenthesized query add one. Walked with an explicit stack.
+fn set_operation_depth(body: &ast::QueryBody) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(body, 0)];
+    while let Some((body, depth)) = pending.pop() {
+        deepest = deepest.max(depth);
+        match body {
+            ast::QueryBody::Select(_) => {}
+            ast::QueryBody::Query(query) => pending.push((&query.body, depth + 1)),
+            ast::QueryBody::SetOperation { op, left, right } => {
+                let depth = depth
+                    + match op {
+                        ast::SetOperator::UnionAll => 0,
+                        ast::SetOperator::Union => 2,
+                        ast::SetOperator::Intersect | ast::SetOperator::Except => 1,
+                    };
+                pending.push((left, depth));
+                pending.push((right, depth));
+            }
+        }
+    }
+    deepest
+}
+
+/// The deepest a query's set operations may nest, in the plan levels of
+/// [`set_operation_depth`] (50 `UNION`s or 100 `INTERSECT`s in a chain).
+/// Planning, optimizing and running a plan recurse once per level; past this
+/// a query fails with a clean error instead of overflowing a 2 MiB thread
+/// stack and aborting the process. A chain of `UNION ALL` does not count: it
+/// plans as one flat union.
+const MAX_SET_OPERATION_DEPTH: usize = 100;
+
+/// Rejects a query body whose set operations nest more deeply than
+/// [`MAX_SET_OPERATION_DEPTH`].
+fn check_set_operation_depth(body: &ast::QueryBody) -> Result<(), PlanError> {
+    let depth = set_operation_depth(body);
+    if depth > MAX_SET_OPERATION_DEPTH {
+        return Err(PlanError::UnsupportedExpression {
+            message: format!(
+                "query is too deeply nested: its UNION, INTERSECT and EXCEPT operations \
+                 nest {depth} levels deep, the limit is {MAX_SET_OPERATION_DEPTH} \
+                 (UNION counts two levels, a chain of UNION ALL none)"
+            ),
+            location: None,
+        });
+    }
+    Ok(())
+}
+
 fn apply_table_column_aliases(
     plan: LogicalPlan,
     column_aliases: &[String],
@@ -694,6 +782,7 @@ impl<'a> QueryPlanner<'a> {
                 .insert(cte.name.clone(), cte_plan);
         }
 
+        check_set_operation_depth(&query.body)?;
         let mut plan = self.plan_query_body(&query.body, &query.order_by).await?;
 
         // ORDER BY
@@ -887,6 +976,20 @@ impl<'a> QueryPlanner<'a> {
         match body {
             ast::QueryBody::Select(select) => self.plan_select(select, order_by).await,
             ast::QueryBody::Query(query) => self.plan_query(query).await,
+            ast::QueryBody::SetOperation {
+                op: ast::SetOperator::UnionAll,
+                ..
+            } => {
+                // A chain of UNION ALL is one union of all its branches, so a
+                // long chain plans flat instead of one nested level per branch.
+                let mut inputs = Vec::new();
+                for branch in union_all_branches(body) {
+                    inputs.push(self.plan_query_body(branch, &[]).await?);
+                }
+                Ok(LogicalPlan::UnionAll {
+                    inputs: align_set_op_branch_types(inputs)?,
+                })
+            }
             ast::QueryBody::SetOperation { op, left, right } => {
                 let left_plan = self.plan_query_body(left, &[]).await?;
                 let right_plan = self.plan_query_body(right, &[]).await?;
@@ -8613,5 +8716,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(projected_indices(&plan), [0]);
+    }
+
+    fn union_inputs(plan: &LogicalPlan) -> &[LogicalPlan] {
+        match plan {
+            LogicalPlan::UnionAll { inputs } => inputs,
+            other => panic!("expected a UnionAll, got\n{other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn union_all_chain_plans_as_one_flat_union() {
+        let plan =
+            plan_sql("SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4")
+                .await
+                .unwrap();
+        assert_eq!(union_inputs(&plan).len(), 4, "{plan}");
+        assert_eq!(plan.to_string().matches("UnionAll").count(), 1, "{plan}");
+    }
+
+    #[tokio::test]
+    async fn union_all_branches_take_one_common_type() {
+        let plan =
+            plan_sql("SELECT 1 AS x UNION ALL SELECT 2.5 UNION ALL SELECT CAST(3 AS INTEGER)")
+                .await
+                .unwrap();
+        let inputs = union_inputs(&plan);
+        assert_eq!(inputs.len(), 3, "{plan}");
+        let types: Vec<DataType> = inputs
+            .iter()
+            .map(|i| i.schema()[0].data_type.clone())
+            .collect();
+        assert!(types.iter().all(|t| *t == types[0]), "{types:?}\n{plan}");
+        assert_eq!(plan.schema()[0].data_type, types[0]);
+    }
+
+    #[tokio::test]
+    async fn union_all_does_not_flatten_into_other_set_operations() {
+        // `(1 UNION 2) UNION ALL 3`: the UNION stays one deduplicated branch.
+        let plan = plan_sql("SELECT 1 AS x UNION SELECT 2 UNION ALL SELECT 3")
+            .await
+            .unwrap();
+        let inputs = union_inputs(&plan);
+        assert_eq!(inputs.len(), 2, "{plan}");
+        assert!(matches!(inputs[0], LogicalPlan::Distinct { .. }), "{plan}");
+
+        // `(1 UNION ALL 2) UNION 3`: the UNION ALL stays under the Distinct.
+        let plan = plan_sql("SELECT 1 AS x UNION ALL SELECT 2 UNION SELECT 3")
+            .await
+            .unwrap();
+        let LogicalPlan::Distinct { input } = &plan else {
+            panic!("expected a Distinct, got\n{plan}");
+        };
+        let inputs = union_inputs(input);
+        assert_eq!(inputs.len(), 2, "{plan}");
+        assert_eq!(union_inputs(&inputs[0]).len(), 2, "{plan}");
+
+        // INTERSECT binds tighter: `1 UNION ALL (2 INTERSECT 3) UNION ALL 4`.
+        let plan =
+            plan_sql("SELECT 1 AS x UNION ALL SELECT 2 INTERSECT SELECT 3 UNION ALL SELECT 4")
+                .await
+                .unwrap();
+        let inputs = union_inputs(&plan);
+        assert_eq!(inputs.len(), 3, "{plan}");
+        assert!(matches!(inputs[1], LogicalPlan::Intersect { .. }), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn parenthesized_union_all_with_a_limit_stays_one_branch() {
+        let plan = plan_sql(
+            "SELECT 1 AS x UNION ALL (SELECT 2 AS x UNION ALL SELECT 3 ORDER BY x LIMIT 1) \
+             UNION ALL SELECT 4",
+        )
+        .await
+        .unwrap();
+        let inputs = union_inputs(&plan);
+        assert_eq!(inputs.len(), 3, "{plan}");
+        assert!(inputs[1].to_string().starts_with("Limit"), "{plan}");
+    }
+
+    fn query_body(sql: &str) -> ast::QueryBody {
+        match arneb_sql_parser::parse(sql).expect("parse") {
+            ast::Statement::Query { query, .. } => query.body,
+            other => panic!("not a query: {other:?}"),
+        }
+    }
+
+    fn chain(op: &str, n: usize) -> String {
+        (0..n)
+            .map(|i| format!("SELECT {i} AS x"))
+            .collect::<Vec<_>>()
+            .join(&format!(" {op} "))
+    }
+
+    #[test]
+    fn set_operation_depth_counts_the_levels_a_plan_nests() {
+        assert_eq!(
+            set_operation_depth(&query_body(&chain("UNION ALL", 5000))),
+            0
+        );
+        assert_eq!(set_operation_depth(&query_body(&chain("UNION", 51))), 100);
+        assert_eq!(
+            set_operation_depth(&query_body(&chain("INTERSECT", 101))),
+            100
+        );
+        assert_eq!(set_operation_depth(&query_body(&chain("EXCEPT", 101))), 100);
+        assert_eq!(
+            set_operation_depth(&query_body(
+                "SELECT 1 AS x UNION ALL (SELECT 2 AS x EXCEPT SELECT 3) UNION SELECT 4"
+            )),
+            4
+        );
+        assert!(check_set_operation_depth(&query_body(&chain("UNION", 51))).is_ok());
+        assert!(check_set_operation_depth(&query_body(&chain("INTERSECT", 101))).is_ok());
+        for (op, n) in [("UNION", 52), ("INTERSECT", 102), ("EXCEPT", 5000)] {
+            let err = check_set_operation_depth(&query_body(&chain(op, n))).unwrap_err();
+            assert!(err.to_string().contains("too deeply nested"), "{op}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn too_deeply_nested_set_operations_fail_to_plan() {
+        let err = plan_sql(&chain("UNION", 3000)).await.unwrap_err();
+        assert!(err.to_string().contains("too deeply nested"), "{err}");
+        // The limit applies to a subquery too.
+        let err = plan_sql(&format!(
+            "SELECT count(*) FROM ({}) t",
+            chain("EXCEPT", 3000)
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("too deeply nested"), "{err}");
     }
 }

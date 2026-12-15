@@ -298,52 +298,75 @@ pub(crate) fn convert_query(query: sp::Query) -> Result<ast::Query, ParseError> 
 }
 
 /// Convert a set expression (SELECT, UNION, INTERSECT, EXCEPT).
+///
+/// sqlparser returns a chain of set operations as a left-deep tree, one
+/// level per operator, so the left spine is walked in a loop: a query with
+/// thousands of `UNION ALL` branches must not recurse once per branch.
 fn convert_set_expr(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
+    // The operators and right operands on the left spine, top first.
+    let mut spine = Vec::new();
+    let mut expr = expr;
+    while let sp::SetExpr::SetOperation {
+        op,
+        set_quantifier,
+        left,
+        right,
+    } = expr
+    {
+        spine.push((convert_set_operator(op, set_quantifier)?, right));
+        expr = *left;
+    }
+    let mut body = convert_set_operand(expr)?;
+    for (op, right) in spine.into_iter().rev() {
+        let right = convert_set_expr(*right)?;
+        body = ast::QueryBody::SetOperation {
+            op,
+            left: Box::new(body),
+            right: Box::new(right),
+        };
+    }
+    Ok(body)
+}
+
+/// A set operation's operator, or the error for one Arneb does not run.
+fn convert_set_operator(
+    op: sp::SetOperator,
+    set_quantifier: sp::SetQuantifier,
+) -> Result<ast::SetOperator, ParseError> {
+    Ok(match (op, set_quantifier) {
+        (
+            _,
+            sp::SetQuantifier::ByName
+            | sp::SetQuantifier::AllByName
+            | sp::SetQuantifier::DistinctByName,
+        ) => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "{op} {set_quantifier}"
+            )));
+        }
+        (sp::SetOperator::Union, sp::SetQuantifier::All) => ast::SetOperator::UnionAll,
+        (sp::SetOperator::Union, _) => ast::SetOperator::Union,
+        (
+            op @ (sp::SetOperator::Intersect | sp::SetOperator::Except | sp::SetOperator::Minus),
+            sp::SetQuantifier::All,
+        ) => {
+            return Err(ParseError::UnsupportedFeature(format!("{op} ALL")));
+        }
+        (sp::SetOperator::Intersect, _) => ast::SetOperator::Intersect,
+        (sp::SetOperator::Except, _) => ast::SetOperator::Except,
+        (sp::SetOperator::Minus, _) => ast::SetOperator::Except,
+    })
+}
+
+/// A set expression that is not itself a set operation.
+fn convert_set_operand(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
     match expr {
         sp::SetExpr::Select(select) => {
             let body = convert_select(*select)?;
             Ok(ast::QueryBody::Select(body))
         }
         sp::SetExpr::Query(query) => Ok(ast::QueryBody::Query(Box::new(convert_query(*query)?))),
-        sp::SetExpr::SetOperation {
-            op,
-            set_quantifier,
-            left,
-            right,
-        } => {
-            let ast_op = match (op, set_quantifier) {
-                (
-                    _,
-                    sp::SetQuantifier::ByName
-                    | sp::SetQuantifier::AllByName
-                    | sp::SetQuantifier::DistinctByName,
-                ) => {
-                    return Err(ParseError::UnsupportedFeature(format!(
-                        "{op} {set_quantifier}"
-                    )));
-                }
-                (sp::SetOperator::Union, sp::SetQuantifier::All) => ast::SetOperator::UnionAll,
-                (sp::SetOperator::Union, _) => ast::SetOperator::Union,
-                (
-                    op @ (sp::SetOperator::Intersect
-                    | sp::SetOperator::Except
-                    | sp::SetOperator::Minus),
-                    sp::SetQuantifier::All,
-                ) => {
-                    return Err(ParseError::UnsupportedFeature(format!("{op} ALL")));
-                }
-                (sp::SetOperator::Intersect, _) => ast::SetOperator::Intersect,
-                (sp::SetOperator::Except, _) => ast::SetOperator::Except,
-                (sp::SetOperator::Minus, _) => ast::SetOperator::Except,
-            };
-            let l = convert_set_expr(*left)?;
-            let r = convert_set_expr(*right)?;
-            Ok(ast::QueryBody::SetOperation {
-                op: ast_op,
-                left: Box::new(l),
-                right: Box::new(r),
-            })
-        }
+        sp::SetExpr::SetOperation { .. } => convert_set_expr(expr),
         sp::SetExpr::Values(values) => convert_values(values),
         other => Err(ParseError::UnsupportedFeature(format!(
             "query body: {other}"

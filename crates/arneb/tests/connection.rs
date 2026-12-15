@@ -1328,3 +1328,93 @@ async fn the_i64_min_literal_is_a_bigint() {
         assert!(err.contains("invalid integer literal"), "{sql}: {err}");
     }
 }
+
+/// `SELECT <branch 0> <op> SELECT <branch 1> ...`, `n` branches.
+fn set_operation_chain(op: &str, n: usize, branch: impl Fn(usize) -> String) -> String {
+    (0..n)
+        .map(branch)
+        .collect::<Vec<_>>()
+        .join(&format!(" {op} "))
+}
+
+/// A chain of thousands of `UNION ALL` branches plans as one flat union and
+/// returns every row (#533: 172 branches overflowed the stack and aborted
+/// the process).
+#[tokio::test]
+async fn thousands_of_union_all_branches_plan_flat_and_return_every_row() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("t", vec![numbers("x", vec![1, 2, 3])])
+        .await
+        .unwrap();
+    for n in [1000, 3000] {
+        let literals = set_operation_chain("UNION ALL", n, |i| format!("SELECT {i} AS x"));
+        let result = conn
+            .sql(&format!("SELECT count(*), sum(x) FROM ({literals}) u"))
+            .await
+            .unwrap();
+        let batch = &result.batches()[0];
+        let cell = |c: usize| arrow::util::display::array_value_to_string(batch.column(c), 0);
+        assert_eq!(cell(0).unwrap(), n.to_string(), "{n} branches");
+        assert_eq!(
+            cell(1).unwrap(),
+            (n * (n - 1) / 2).to_string(),
+            "{n} branches"
+        );
+
+        // Every branch scans the table: n * (1 + 2 + 3).
+        let scans = set_operation_chain("UNION ALL", n, |i| format!("SELECT x + {i} AS x FROM t"));
+        let result = conn
+            .sql(&format!("SELECT count(*), sum(x) FROM ({scans}) u"))
+            .await
+            .unwrap();
+        let batch = &result.batches()[0];
+        let cell = |c: usize| arrow::util::display::array_value_to_string(batch.column(c), 0);
+        assert_eq!(cell(0).unwrap(), (3 * n).to_string(), "{n} scans");
+        assert_eq!(
+            cell(1).unwrap(),
+            (6 * n + 3 * n * (n - 1) / 2).to_string(),
+            "{n} scans"
+        );
+    }
+
+    let explain = conn
+        .sql(&format!(
+            "EXPLAIN {}",
+            set_operation_chain("UNION ALL", 1000, |i| format!("SELECT {i} AS x"))
+        ))
+        .await
+        .unwrap();
+    let plan = first_column(&explain).join("\n");
+    assert_eq!(plan.matches("UnionAll").count(), 1, "{plan}");
+    assert_eq!(plan.matches("OneRow").count(), 1000, "{plan}");
+}
+
+/// Other set operations still nest one plan level each: a short chain runs,
+/// one past the depth limit fails with a clean error instead of overflowing
+/// the stack, and the connection keeps working.
+#[tokio::test]
+async fn deeply_nested_set_operations_fail_cleanly() {
+    let conn = Connection::open_in_memory().unwrap();
+    let literal = |i: usize| format!("SELECT {i} AS x");
+    let result = conn
+        .sql(&format!(
+            "SELECT count(*) FROM ({}) u",
+            set_operation_chain("UNION", 4, literal)
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first_column(&result), ["4"]);
+    for op in ["UNION", "INTERSECT", "EXCEPT"] {
+        let err = conn
+            .sql(&format!(
+                "SELECT count(*) FROM ({}) u",
+                set_operation_chain(op, 3000, literal)
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too deeply nested"), "{op}: {err}");
+    }
+    let result = conn.sql("SELECT 1").await.unwrap();
+    assert_eq!(first_column(&result), ["1"]);
+}

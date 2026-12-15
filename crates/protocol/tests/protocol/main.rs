@@ -38,6 +38,7 @@ mod cross_joined_subqueries_prune_columns;
 mod data_error_codes;
 mod ddl_dml;
 mod decimal_round;
+mod deep_set_operations;
 mod eager_aggregation_dimension_key;
 mod engine_entry_points;
 mod full_column_qualifier;

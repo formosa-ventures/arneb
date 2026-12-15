@@ -2385,4 +2385,40 @@ mod tests {
             assert_eq!(set_operator(sql), op, "{sql}");
         }
     }
+
+    /// A chain of thousands of set operations converts without recursing
+    /// once per branch (#533), keeping each operator and the branch order.
+    #[test]
+    fn long_set_operation_chains_convert() {
+        let n = 5000;
+        let sql = (0..n)
+            .map(|i| format!("SELECT {i}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let Statement::Query { query, .. } = parse(&sql).unwrap() else {
+            panic!("expected a query");
+        };
+        // Left-deep: walk the left spine, collecting right operands.
+        let mut branches = 1;
+        let mut body = &query.body;
+        while let ast::QueryBody::SetOperation { op, left, right } = body {
+            assert_eq!(*op, ast::SetOperator::UnionAll);
+            assert!(matches!(**right, ast::QueryBody::Select(_)));
+            branches += 1;
+            body = left;
+        }
+        assert_eq!(branches, n);
+        // The innermost branch is the first one.
+        let ast::QueryBody::Select(first) = body else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(first.projection.len(), 1);
+
+        // The first unsupported operator still fails the conversion.
+        let sql = format!("{sql} INTERSECT ALL SELECT 1");
+        assert!(parse(&sql)
+            .unwrap_err()
+            .to_string()
+            .contains("INTERSECT ALL"));
+    }
 }

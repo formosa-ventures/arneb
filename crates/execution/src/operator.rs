@@ -19,6 +19,7 @@ use arneb_common::stream::{stream_from_batches, RecordBatchStream, SendableRecor
 use arneb_common::types::{ColumnInfo, ScalarValue};
 use arneb_planner::{LogicalPlan, PlanExpr, SortExpr};
 use arneb_sql_parser::ast;
+use arrow::array::AsArray as _;
 use arrow::array::{
     self, Array, ArrayRef, BooleanArray, Date32Array, DictionaryArray, Float32Array, Float64Array,
     Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array,
@@ -1509,9 +1510,9 @@ pub(crate) struct NestedLoopJoinExec {
     pub(crate) right: Arc<dyn ExecutionPlan>,
     pub(crate) join_type: ast::JoinType,
     pub(crate) condition: arneb_planner::JoinCondition,
-    /// Pool charged for the collected inputs, the match-index vectors and
-    /// the output batches; exhaustion fails the query with
-    /// `ResourceExhausted` instead of growing without bound.
+    /// Pool charged for the collected right side and its match flags;
+    /// the output is streamed, never held whole. Exhaustion fails the
+    /// query with `ResourceExhausted` instead of growing without bound.
     pub(crate) memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
 }
 
@@ -1554,7 +1555,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
         &self,
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let mut reservation = crate::memory_pool::MemoryConsumer::new("NestedLoopJoinExec")
+        let reservation = crate::memory_pool::MemoryConsumer::new("NestedLoopJoinExec")
             .with_can_spill(false)
             .register(Arc::clone(&self.memory_pool));
         if self.join_type == ast::JoinType::Cross
@@ -1562,11 +1563,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
         {
             return self.stream_cross_join(reservation).await;
         }
-        let (schema, batches) = self.join_batches(&mut reservation).await?;
-        Ok(Box::pin(ReservedStream {
-            inner: stream_from_batches(schema, batches),
-            _reservation: reservation,
-        }))
+        self.stream_join(reservation).await
     }
 
     fn display_name(&self) -> &str {
@@ -1574,8 +1571,9 @@ impl ExecutionPlan for NestedLoopJoinExec {
     }
 }
 
-/// Rows per output batch of a streamed cross join, when the right side
-/// is smaller than this; otherwise one left row per batch.
+/// Rows per output batch of a nested-loop join. A plain cross join
+/// emits one left row per batch when the right side is larger than this;
+/// any other join evaluates its condition on windows of this many pairs.
 const CROSS_JOIN_BATCH_ROWS: usize = 8192;
 
 impl NestedLoopJoinExec {
@@ -1602,6 +1600,10 @@ impl NestedLoopJoinExec {
             let left_per_batch = (CROSS_JOIN_BATCH_ROWS / right_rows).max(1);
             let right_idx: Vec<u32> = (0..right_rows as u32).collect();
             let mut output_schema = None;
+            // Yields between output batches: a consumer that polls again
+            // at once (a count) would otherwise run the whole product in
+            // one poll, and a cancel could not drop the stream (#545).
+            let mut slice = crate::coop::TimeSlice::new();
             while let Some(left) = left_stream.next().await {
                 let left = left
                     .map_err(|e| ExecutionError::upstream("cross join left input", e))?;
@@ -1628,6 +1630,7 @@ impl NestedLoopJoinExec {
                     }
                     yield batch_with_row_count(output_schema.clone(), columns, rows)?;
                     start = end;
+                    slice.tick().await;
                 }
             }
         };
@@ -1637,57 +1640,10 @@ impl NestedLoopJoinExec {
         }))
     }
 
-    /// Collects both inputs and runs the join, charging `reservation` for
-    /// everything it holds. Returns the output schema and batches.
-    async fn join_batches(
-        &self,
-        reservation: &mut crate::memory_pool::MemoryReservation,
-    ) -> Result<(arrow::datatypes::SchemaRef, Vec<RecordBatch>), ExecutionError> {
-        let left_batches = self.collect_input(&self.left, reservation).await?;
-        let right_batches = self.collect_input(&self.right, reservation).await?;
-
-        let left_batch = match left_batches {
-            Some(b) => b,
-            None => {
-                let schema = crate::datasource::column_info_to_arrow_schema(&self.schema());
-                return Ok((schema, vec![]));
-            }
-        };
-        let right_batch = match right_batches {
-            Some(b) => b,
-            None => {
-                return match self.join_type {
-                    ast::JoinType::Left | ast::JoinType::Full => {
-                        // The output re-uses the left columns and adds nulls;
-                        // charge it at the left side's size before building.
-                        reservation.try_grow(record_batch_bytes(&left_batch))?;
-                        let result =
-                            self.left_unmatched_output(&left_batch, self.right.schema().len())?;
-                        let schema = result.first().map(|b| b.schema()).unwrap_or_else(|| {
-                            crate::datasource::column_info_to_arrow_schema(&self.schema())
-                        });
-                        Ok((schema, result))
-                    }
-                    _ => {
-                        let schema = crate::datasource::column_info_to_arrow_schema(&self.schema());
-                        Ok((schema, vec![]))
-                    }
-                };
-            }
-        };
-
-        let result = self.execute_join(&left_batch, &right_batch, reservation)?;
-        let schema = result
-            .first()
-            .map(|b| b.schema())
-            .unwrap_or_else(|| crate::datasource::column_info_to_arrow_schema(&self.schema()));
-        Ok((schema, result))
-    }
-
     /// Collect all input batches into a single concatenated batch,
     /// charging `reservation` for every batch pulled and for the
-    /// concatenated copy. Nested-loop join materializes both sides; v1
-    /// always reads partition 0 of each child. (Parallel nested-loop is
+    /// concatenated copy. Nested-loop join materializes its right side;
+    /// v1 always reads partition 0 of each child. (Parallel nested-loop is
     /// out of scope.)
     async fn collect_input(
         &self,
@@ -1729,266 +1685,286 @@ impl NestedLoopJoinExec {
         }
     }
 
-    fn execute_join(
+    /// Every nested-loop join other than a plain cross join: a condition,
+    /// an outer join, or both. Collects the right side once, then streams
+    /// the left side. Each left batch is paired with every right row in
+    /// windows of at most [`CROSS_JOIN_BATCH_ROWS`] pairs, in left-row
+    /// order; the condition is evaluated on each window as one batch, and
+    /// the pairs that pass are emitted in batches of about
+    /// [`CROSS_JOIN_BATCH_ROWS`] rows. Unmatched left rows of a LEFT or
+    /// FULL join follow their left batch; unmatched right rows of a RIGHT
+    /// or FULL join come last. The product is never held whole: memory is
+    /// the right side, one flag per right row and one output batch, and
+    /// the stream yields to the runtime between windows so that a cancel
+    /// (which drops it) takes effect at once (#545).
+    async fn stream_join(
         &self,
-        left_batch: &RecordBatch,
-        right_batch: &RecordBatch,
-        reservation: &mut crate::memory_pool::MemoryReservation,
-    ) -> Result<Vec<RecordBatch>, ExecutionError> {
-        let left_rows = left_batch.num_rows();
-        let right_rows = right_batch.num_rows();
-        let output_schema = self.build_output_schema(left_batch, right_batch);
-        // Average bytes per output row (left + right columns).
-        let row_bytes = record_batch_bytes(left_batch) / left_rows.max(1)
-            + record_batch_bytes(right_batch) / right_rows.max(1);
-
-        // The matched flags (1 byte per row).
-        reservation.try_grow(left_rows + right_rows)?;
-        let mut left_matched = vec![false; left_rows];
-        let mut right_matched = vec![false; right_rows];
-        let mut left_indices = Vec::new();
-        let mut right_indices = Vec::new();
-
-        // Two u32 indices per matching pair, charged per left row so a
-        // cartesian product fails before the vectors grow.
-        const PAIR_BYTES: usize = 2 * std::mem::size_of::<u32>();
-        let mut index_bytes = 0usize;
-        for (l, l_matched) in left_matched.iter_mut().enumerate() {
-            let pairs_before = left_indices.len();
-            for (r, r_matched) in right_matched.iter_mut().enumerate() {
-                let pass = self.eval_join_condition(l, r, left_batch, right_batch)?;
-                if pass {
-                    left_indices.push(l as u32);
-                    right_indices.push(r as u32);
-                    *l_matched = true;
-                    *r_matched = true;
-                }
-            }
-            let added = (left_indices.len() - pairs_before) * PAIR_BYTES;
-            if added > 0 {
-                reservation.try_grow(added)?;
-                index_bytes += added;
-            }
+        mut reservation: crate::memory_pool::MemoryReservation,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let schema = crate::datasource::column_info_to_arrow_schema(&self.schema());
+        let join_type = self.join_type;
+        let keeps_left = matches!(join_type, ast::JoinType::Left | ast::JoinType::Full);
+        let keeps_right = matches!(join_type, ast::JoinType::Right | ast::JoinType::Full);
+        let right = self.collect_input(&self.right, &mut reservation).await?;
+        if right.is_none() && !keeps_left {
+            return Ok(Box::pin(ReservedStream {
+                inner: stream_from_batches(schema, vec![]),
+                _reservation: reservation,
+            }));
         }
-
-        let pair_count = left_indices.len();
-        let has_pairs = pair_count > 0;
-        // Charge the output before `take` allocates it, then true it up
-        // to the real batch size.
-        let est_output = left_indices.len() * row_bytes;
-        reservation.try_grow(est_output)?;
-        let mut result_columns = Vec::new();
-        let left_idx_arr = UInt32Array::from(left_indices);
-        let right_idx_arr = UInt32Array::from(right_indices);
-
-        for col_i in 0..left_batch.num_columns() {
-            let col = compute::take(left_batch.column(col_i), &left_idx_arr, None)?;
-            result_columns.push(col);
+        let right_rows = right.as_ref().map_or(0, |r| r.num_rows());
+        // One flag per right row, for the null-extended rows at the end.
+        let mut right_matched = Vec::new();
+        if keeps_right {
+            reservation.try_grow(right_rows)?;
+            right_matched = vec![false; right_rows];
         }
-        for col_i in 0..right_batch.num_columns() {
-            let col = compute::take(right_batch.column(col_i), &right_idx_arr, None)?;
-            result_columns.push(col);
-        }
-
-        let mut all_batches = Vec::new();
-
-        drop((left_idx_arr, right_idx_arr));
-        reservation.shrink(index_bytes);
-        let mut output_charged = est_output;
-        if has_pairs {
-            let batch = batch_with_row_count(output_schema.clone(), result_columns, pair_count)?;
-            self.settle_output(reservation, &mut output_charged, record_batch_bytes(&batch))?;
-            all_batches.push(batch);
-        } else {
-            reservation.shrink(output_charged);
-        }
-
-        // Handle unmatched rows for outer joins.
-        match self.join_type {
-            ast::JoinType::Left | ast::JoinType::Full => {
-                let unmatched: Vec<u32> = left_matched
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| !**m)
-                    .map(|(i, _)| i as u32)
-                    .collect();
-                if !unmatched.is_empty() {
-                    let est = unmatched.len() * (row_bytes + std::mem::size_of::<u32>());
-                    reservation.try_grow(est)?;
-                    let idx = UInt32Array::from(unmatched);
-                    let mut cols: Vec<ArrayRef> = Vec::new();
-                    for col_i in 0..left_batch.num_columns() {
-                        cols.push(compute::take(left_batch.column(col_i), &idx, None)?);
-                    }
-                    let null_len = idx.len();
-                    for col_i in 0..right_batch.num_columns() {
-                        cols.push(arrow::array::new_null_array(
-                            right_batch.column(col_i).data_type(),
-                            null_len,
-                        ));
-                    }
-                    let batch = batch_with_row_count(output_schema.clone(), cols, null_len)?;
-                    let mut charged = est;
-                    drop(idx);
-                    self.settle_output(reservation, &mut charged, record_batch_bytes(&batch))?;
-                    all_batches.push(batch);
-                }
-            }
-            _ => {}
-        }
-
-        match self.join_type {
-            ast::JoinType::Right | ast::JoinType::Full => {
-                let unmatched: Vec<u32> = right_matched
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| !**m)
-                    .map(|(i, _)| i as u32)
-                    .collect();
-                if !unmatched.is_empty() {
-                    let est = unmatched.len() * (row_bytes + std::mem::size_of::<u32>());
-                    reservation.try_grow(est)?;
-                    let idx = UInt32Array::from(unmatched);
-                    let null_len = idx.len();
-                    let mut cols: Vec<ArrayRef> = Vec::new();
-                    for col_i in 0..left_batch.num_columns() {
-                        cols.push(arrow::array::new_null_array(
-                            left_batch.column(col_i).data_type(),
-                            null_len,
-                        ));
-                    }
-                    for col_i in 0..right_batch.num_columns() {
-                        cols.push(compute::take(right_batch.column(col_i), &idx, None)?);
-                    }
-                    let batch = batch_with_row_count(output_schema.clone(), cols, null_len)?;
-                    let mut charged = est;
-                    drop(idx);
-                    self.settle_output(reservation, &mut charged, record_batch_bytes(&batch))?;
-                    all_batches.push(batch);
-                }
-            }
-            _ => {}
-        }
-
-        Ok(all_batches)
-    }
-
-    /// Moves the reservation from the pre-allocation estimate `charged`
-    /// (index scratch included) to the output batch's real size `actual`.
-    fn settle_output(
-        &self,
-        reservation: &mut crate::memory_pool::MemoryReservation,
-        charged: &mut usize,
-        actual: usize,
-    ) -> Result<(), ExecutionError> {
-        if actual > *charged {
-            reservation.try_grow(actual - *charged)?;
-        } else {
-            reservation.shrink(*charged - actual);
-        }
-        *charged = actual;
-        Ok(())
-    }
-
-    fn build_output_schema(&self, left: &RecordBatch, right: &RecordBatch) -> Arc<Schema> {
-        let mut fields: Vec<Field> = left
+        let condition = match &self.condition {
+            arneb_planner::JoinCondition::On(expr) => Some(expr.clone()),
+            arneb_planner::JoinCondition::None => None,
+        };
+        let declared_left_types: Vec<ArrowDataType> = self
+            .left
             .schema()
-            .fields()
-            .iter()
-            .map(|f| {
-                if self.join_type.null_extends_left() {
-                    Field::new(f.name(), f.data_type().clone(), true)
-                } else {
-                    f.as_ref().clone()
-                }
-            })
+            .into_iter()
+            .map(|c| c.data_type.into())
             .collect();
-        fields.extend(right.schema().fields().iter().map(|f| {
-            if self.join_type.null_extends_right() {
-                Field::new(f.name(), f.data_type().clone(), true)
-            } else {
-                f.as_ref().clone()
+        let declared_right_types: Vec<ArrowDataType> = self
+            .right
+            .schema()
+            .into_iter()
+            .map(|c| c.data_type.into())
+            .collect();
+        let mut left_stream = self.left.execute(0).await?;
+        let declared_schema = schema.clone();
+        let inner = async_stream::try_stream! {
+            let _reservation = reservation;
+            let mut slice = crate::coop::TimeSlice::new();
+            let mut output_schema: Option<Arc<Schema>> = None;
+            let mut left_types: Option<Vec<ArrowDataType>> = None;
+            let mut pending = NljPending::default();
+            while let Some(left) = left_stream.next().await {
+                let left = left
+                    .map_err(|e| ExecutionError::upstream("nested loop join left input", e))?;
+                if left.num_rows() == 0 {
+                    continue;
+                }
+                left_types.get_or_insert_with(|| {
+                    left.columns().iter().map(|c| c.data_type().clone()).collect()
+                });
+                let output_schema = output_schema
+                    .get_or_insert_with(|| match &right {
+                        Some(right) => {
+                            nested_loop_output_schema(join_type, &left.schema(), &right.schema())
+                        }
+                        None => declared_schema.clone(),
+                    })
+                    .clone();
+                let mut left_matched = vec![false; if keeps_left { left.num_rows() } else { 0 }];
+                if let Some(right) = &right {
+                    let candidate_schema = cross_join_schema(&left, right);
+                    let pairs = left.num_rows() * right_rows;
+                    let mut start = 0;
+                    while start < pairs {
+                        let end = (start + CROSS_JOIN_BATCH_ROWS).min(pairs);
+                        let left_take = UInt32Array::from_iter_values(
+                            (start..end).map(|p| (p / right_rows) as u32),
+                        );
+                        let right_take = UInt32Array::from_iter_values(
+                            (start..end).map(|p| (p % right_rows) as u32),
+                        );
+                        let mut columns = Vec::with_capacity(left.num_columns() + right.num_columns());
+                        for column in left.columns() {
+                            columns.push(compute::take(column, &left_take, None)?);
+                        }
+                        for column in right.columns() {
+                            columns.push(compute::take(column, &right_take, None)?);
+                        }
+                        let (columns, left_take, right_take) = match &condition {
+                            None => (columns, left_take, right_take),
+                            Some(expr) => {
+                                let candidates = batch_with_row_count(
+                                    candidate_schema.clone(),
+                                    columns,
+                                    end - start,
+                                )?;
+                                let result = expression::evaluate(expr, &candidates, None)?;
+                                let mask = expression::as_boolean_operand(&result, "join condition")?;
+                                // A NULL (unknown) condition does not match.
+                                let mask = if mask.null_count() > 0 {
+                                    compute::prep_null_mask_filter(&mask)
+                                } else {
+                                    mask
+                                };
+                                let columns = candidates
+                                    .columns()
+                                    .iter()
+                                    .map(|c| compute::filter(c, &mask))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let left_take = compute::filter(&left_take, &mask)?;
+                                let right_take = compute::filter(&right_take, &mask)?;
+                                (
+                                    columns,
+                                    left_take.as_primitive::<UInt32Type>().clone(),
+                                    right_take.as_primitive::<UInt32Type>().clone(),
+                                )
+                            }
+                        };
+                        let rows = left_take.len();
+                        if rows > 0 {
+                            if keeps_left {
+                                for &l in left_take.values() {
+                                    left_matched[l as usize] = true;
+                                }
+                            }
+                            if keeps_right {
+                                for &r in right_take.values() {
+                                    right_matched[r as usize] = true;
+                                }
+                            }
+                            let batch = batch_with_row_count(output_schema.clone(), columns, rows)?;
+                            for ready in pending.push(batch)? {
+                                yield ready;
+                            }
+                        }
+                        start = end;
+                        slice.tick().await;
+                    }
+                }
+                if keeps_left {
+                    let unmatched = UInt32Array::from_iter_values(
+                        left_matched
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| !**m)
+                            .map(|(i, _)| i as u32),
+                    );
+                    if !unmatched.is_empty() {
+                        if let Some(rest) = pending.flush()? {
+                            yield rest;
+                        }
+                        let rows = unmatched.len();
+                        let mut columns = Vec::with_capacity(output_schema.fields().len());
+                        for column in left.columns() {
+                            columns.push(compute::take(column, &unmatched, None)?);
+                        }
+                        let right_types = match &right {
+                            Some(right) => {
+                                right.columns().iter().map(|c| c.data_type().clone()).collect()
+                            }
+                            None => declared_right_types.clone(),
+                        };
+                        for data_type in &right_types {
+                            columns.push(arrow::array::new_null_array(data_type, rows));
+                        }
+                        yield batch_with_row_count(output_schema.clone(), columns, rows)?;
+                    }
+                }
+                slice.tick().await;
             }
-        }));
-        Arc::new(Schema::new(fields))
+            if let Some(rest) = pending.flush()? {
+                yield rest;
+            }
+            if let Some(right) = right.as_ref().filter(|_| keeps_right) {
+                let unmatched = UInt32Array::from_iter_values(
+                    right_matched
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| !**m)
+                        .map(|(i, _)| i as u32),
+                );
+                if !unmatched.is_empty() {
+                    let rows = unmatched.len();
+                    let output_schema = output_schema.unwrap_or_else(|| declared_schema.clone());
+                    let left_types = left_types.unwrap_or_else(|| declared_left_types.clone());
+                    let mut columns = Vec::with_capacity(output_schema.fields().len());
+                    for data_type in &left_types {
+                        columns.push(arrow::array::new_null_array(data_type, rows));
+                    }
+                    for column in right.columns() {
+                        columns.push(compute::take(column, &unmatched, None)?);
+                    }
+                    yield batch_with_row_count(output_schema, columns, rows)?;
+                }
+            }
+        };
+        Ok(Box::pin(LimitOutputStream {
+            schema,
+            inner: Box::pin(inner),
+        }))
+    }
+}
+
+/// Output batches of a nested-loop join held back until they add up to
+/// about [`CROSS_JOIN_BATCH_ROWS`] rows, so that a selective condition
+/// (a few matches per window) does not emit thousands of tiny batches.
+#[derive(Default)]
+struct NljPending {
+    batches: Vec<RecordBatch>,
+    rows: usize,
+}
+
+impl NljPending {
+    /// Adds `batch`; returns the batches ready to emit. Held rows are
+    /// emitted once they reach half a window, or before a batch that
+    /// would take them past a whole one, so no batch exceeds
+    /// [`CROSS_JOIN_BATCH_ROWS`] rows.
+    fn push(&mut self, batch: RecordBatch) -> Result<Vec<RecordBatch>, ExecutionError> {
+        let mut ready = Vec::new();
+        if self.rows + batch.num_rows() > CROSS_JOIN_BATCH_ROWS {
+            ready.extend(self.flush()?);
+        }
+        self.rows += batch.num_rows();
+        self.batches.push(batch);
+        if self.rows >= CROSS_JOIN_BATCH_ROWS / 2 {
+            ready.extend(self.flush()?);
+        }
+        Ok(ready)
     }
 
-    fn eval_join_condition(
-        &self,
-        left_row: usize,
-        right_row: usize,
-        left_batch: &RecordBatch,
-        right_batch: &RecordBatch,
-    ) -> Result<bool, ExecutionError> {
-        match &self.condition {
-            arneb_planner::JoinCondition::None => Ok(true),
-            arneb_planner::JoinCondition::On(expr) => {
-                let combined =
-                    self.build_combined_row(left_row, right_row, left_batch, right_batch)?;
-                let result = expression::evaluate(expr, &combined, None)?;
-                let bool_arr = result
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .ok_or_else(|| {
-                        ExecutionError::InvalidOperation(
-                            "join condition must produce boolean".to_string(),
-                        )
-                    })?;
-                // A NULL (unknown) join condition does not match.
-                Ok(!bool_arr.is_null(0) && bool_arr.value(0))
+    fn flush(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
+        let rows = std::mem::take(&mut self.rows);
+        let mut batches = std::mem::take(&mut self.batches);
+        match batches.len() {
+            0 => Ok(None),
+            1 => Ok(batches.pop()),
+            _ => {
+                let schema = batches[0].schema();
+                if schema.fields().is_empty() {
+                    return Ok(Some(batch_with_row_count(schema, vec![], rows)?));
+                }
+                Ok(Some(arrow::compute::concat_batches(&schema, &batches)?))
             }
         }
     }
+}
 
-    fn build_combined_row(
-        &self,
-        left_row: usize,
-        right_row: usize,
-        left_batch: &RecordBatch,
-        right_batch: &RecordBatch,
-    ) -> Result<RecordBatch, ExecutionError> {
-        let mut fields = Vec::new();
-        let mut columns = Vec::new();
-
-        for (i, field) in left_batch.schema().fields().iter().enumerate() {
-            fields.push(field.as_ref().clone());
-            columns.push(left_batch.column(i).slice(left_row, 1));
+/// The output schema of a nested-loop join: the side an outer join fills
+/// with NULL becomes nullable.
+fn nested_loop_output_schema(
+    join_type: ast::JoinType,
+    left: &Schema,
+    right: &Schema,
+) -> Arc<Schema> {
+    let nullable = |f: &Arc<Field>, null_extended: bool| {
+        if null_extended {
+            Field::new(f.name(), f.data_type().clone(), true)
+        } else {
+            f.as_ref().clone()
         }
-        for (i, field) in right_batch.schema().fields().iter().enumerate() {
-            fields.push(field.as_ref().clone());
-            columns.push(right_batch.column(i).slice(right_row, 1));
-        }
-
-        Ok(RecordBatch::try_new(
-            Arc::new(Schema::new(fields)),
-            columns,
-        )?)
-    }
-
-    fn left_unmatched_output(
-        &self,
-        left_batch: &RecordBatch,
-        right_cols: usize,
-    ) -> Result<Vec<RecordBatch>, ExecutionError> {
-        let schema = self.schema();
-        let arrow_schema = crate::datasource::column_info_to_arrow_schema(&schema);
-        let mut cols: Vec<ArrayRef> = Vec::new();
-        for i in 0..left_batch.num_columns() {
-            cols.push(left_batch.column(i).clone());
-        }
-        for i in 0..right_cols {
-            let dt: ArrowDataType = schema[left_batch.num_columns() + i]
-                .data_type
-                .clone()
-                .into();
-            cols.push(arrow::array::new_null_array(&dt, left_batch.num_rows()));
-        }
-        Ok(vec![batch_with_row_count(
-            arrow_schema,
-            cols,
-            left_batch.num_rows(),
-        )?])
-    }
+    };
+    let fields: Vec<Field> = left
+        .fields()
+        .iter()
+        .map(|f| nullable(f, join_type.null_extends_left()))
+        .chain(
+            right
+                .fields()
+                .iter()
+                .map(|f| nullable(f, join_type.null_extends_right())),
+        )
+        .collect();
+    Arc::new(Schema::new(fields))
 }
 
 /// The output schema of a cross join of `left` and `right` batches: no
@@ -8321,25 +8297,351 @@ mod tests {
         Ok(batches.iter().map(|b| b.num_rows()).sum())
     }
 
+    /// An INNER join with no condition streams like a CROSS join: a
+    /// product far larger than the pool runs in bounded batches, and the
+    /// pool is empty once the stream is dropped. Before #545 it was built
+    /// whole and failed with `ResourceExhausted`.
     #[tokio::test]
-    async fn nested_loop_join_fails_fast_when_output_exceeds_the_pool() {
-        // 1000 x 1000 product of a join that materializes its output: two
-        // ~4 KB inputs, ~8 MB of output. A 256 KB pool holds the inputs but
-        // not the product. (An INNER join with no condition takes the
-        // materializing path; a CROSS join streams, below.)
+    async fn inner_nested_loop_join_streams_a_product_larger_than_the_pool() {
         let pool: Arc<dyn crate::memory_pool::MemoryPool> =
             Arc::new(crate::memory_pool::GreedyMemoryPool::new(256 * 1024));
-        let join = NestedLoopJoinExec {
-            left: nlj_int_scan("a", (0..1000).collect()),
-            right: nlj_int_scan("b", (0..1000).collect()),
-            join_type: ast::JoinType::Inner,
+        for condition in [
+            arneb_planner::JoinCondition::None,
+            nlj_cond(ast::BinaryOp::NotEq),
+        ] {
+            let join = NestedLoopJoinExec {
+                left: nlj_int_scan("a", (0..1000).collect()),
+                right: nlj_int_scan("b", (0..1000).collect()),
+                join_type: ast::JoinType::Inner,
+                condition: condition.clone(),
+                memory_pool: Arc::clone(&pool),
+            };
+            let batches = collect_stream(join.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert!(batches
+                .iter()
+                .all(|b| b.num_rows() <= CROSS_JOIN_BATCH_ROWS));
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            let expected = match condition {
+                arneb_planner::JoinCondition::None => 1_000_000,
+                _ => 1_000_000 - 1000,
+            };
+            assert_eq!(rows, expected);
+            drop(batches);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// `a <op> b` over columns 0 and 1.
+    fn nlj_cond(op: ast::BinaryOp) -> arneb_planner::JoinCondition {
+        arneb_planner::JoinCondition::On(PlanExpr::BinaryOp {
+            left: Box::new(PlanExpr::Column {
+                index: 0,
+                name: "a".to_string(),
+                span: None,
+            }),
+            op,
+            right: Box::new(PlanExpr::Column {
+                index: 1,
+                name: "b".to_string(),
+                span: None,
+            }),
+            span: None,
+        })
+    }
+
+    /// A nullable Int32 scan that yields `batches` as separate batches.
+    fn nlj_batched_scan(name: &str, batches: &[Vec<Option<i32>>]) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            name,
+            ArrowDataType::Int32,
+            true,
+        )]));
+        let batches = batches
+            .iter()
+            .map(|values| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int32Array::from(values.clone()))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let columns = vec![ColumnInfo {
+            name: name.to_string(),
+            data_type: DataType::Int32,
+            nullable: true,
+        }];
+        Arc::new(ScanExec {
+            source: Arc::new(InMemoryDataSource::new(columns, batches)),
+            _table_name: name.to_string(),
+            scan_context: ScanContext::default(),
+            dynamic_filters: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+            dynamic_filter_collector: None,
+            dynamic_filtering_enabled: false,
+            dynamic_filtering_wait_timeout: std::time::Duration::from_secs(10),
+            scan_task_index: 0,
+            scan_task_count: 1,
+        })
+    }
+
+    /// The rows of a two-column Int32 join output, sorted.
+    fn nlj_rows(batches: &[RecordBatch]) -> Vec<(Option<i32>, Option<i32>)> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let a = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int32Type>();
+            let b = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int32Type>();
+            for i in 0..batch.num_rows() {
+                rows.push((
+                    a.is_valid(i).then(|| a.value(i)),
+                    b.is_valid(i).then(|| b.value(i)),
+                ));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// The SQL result of `left <join> right ON a <op> b`, pair by pair.
+    fn nlj_reference(
+        join_type: ast::JoinType,
+        op: Option<ast::BinaryOp>,
+        left: &[Option<i32>],
+        right: &[Option<i32>],
+    ) -> Vec<(Option<i32>, Option<i32>)> {
+        let pass = |a: Option<i32>, b: Option<i32>| match (op, a, b) {
+            (None, _, _) => true,
+            (Some(_), None, _) | (Some(_), _, None) => false,
+            (Some(ast::BinaryOp::Lt), Some(a), Some(b)) => a < b,
+            (Some(ast::BinaryOp::Eq), Some(a), Some(b)) => a == b,
+            (Some(ast::BinaryOp::NotEq), Some(a), Some(b)) => a != b,
+            (Some(op), _, _) => unreachable!("{op:?}"),
+        };
+        let mut rows = Vec::new();
+        let mut right_matched = vec![false; right.len()];
+        for &a in left {
+            let mut matched = false;
+            for (r, &b) in right.iter().enumerate() {
+                if pass(a, b) {
+                    rows.push((a, b));
+                    matched = true;
+                    right_matched[r] = true;
+                }
+            }
+            if !matched && matches!(join_type, ast::JoinType::Left | ast::JoinType::Full) {
+                rows.push((a, None));
+            }
+        }
+        if matches!(join_type, ast::JoinType::Right | ast::JoinType::Full) {
+            for (r, &b) in right.iter().enumerate() {
+                if !right_matched[r] {
+                    rows.push((None, b));
+                }
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// Every join type, with and without a condition (NULLs included,
+    /// which never match), over inputs split into several batches and
+    /// empty sides, equals the pair-by-pair SQL result. Covers the RIGHT
+    /// and FULL joins over an empty left side, which returned no row
+    /// before #545 instead of every right row null-extended.
+    #[tokio::test]
+    async fn nested_loop_join_matches_the_pair_by_pair_result() {
+        let left: Vec<Option<i32>> = (0..300).map(|i| (i % 7 != 0).then_some(i % 50)).collect();
+        let right: Vec<Option<i32>> = (0..40).map(|i| (i % 9 != 0).then_some(i * 2)).collect();
+        let wide_right: Vec<Option<i32>> = (0..9000).map(|i| Some(i % 60)).collect();
+        type Batches = Vec<Vec<Option<i32>>>;
+        let sides: Vec<(Batches, Batches)> = vec![
+            (
+                left.chunks(64).map(|c| c.to_vec()).collect(),
+                right.chunks(15).map(|c| c.to_vec()).collect(),
+            ),
+            (vec![left[..30].to_vec()], vec![wide_right.clone()]),
+            (vec![], right.chunks(15).map(|c| c.to_vec()).collect()),
+            (vec![vec![]], vec![right.clone()]),
+            (left.chunks(64).map(|c| c.to_vec()).collect(), vec![]),
+        ];
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(64 * 1024 * 1024));
+        for (left_batches, right_batches) in &sides {
+            let left_rows: Vec<Option<i32>> = left_batches.concat();
+            let right_rows: Vec<Option<i32>> = right_batches.concat();
+            for join_type in [
+                ast::JoinType::Inner,
+                ast::JoinType::Left,
+                ast::JoinType::Right,
+                ast::JoinType::Full,
+                ast::JoinType::Cross,
+            ] {
+                for op in [
+                    None,
+                    Some(ast::BinaryOp::Lt),
+                    Some(ast::BinaryOp::Eq),
+                    Some(ast::BinaryOp::NotEq),
+                ] {
+                    let join = NestedLoopJoinExec {
+                        left: nlj_batched_scan("a", left_batches),
+                        right: nlj_batched_scan("b", right_batches),
+                        join_type,
+                        condition: op
+                            .map(nlj_cond)
+                            .unwrap_or(arneb_planner::JoinCondition::None),
+                        memory_pool: Arc::clone(&pool),
+                    };
+                    let batches = collect_stream(join.execute(0).await.unwrap())
+                        .await
+                        .unwrap();
+                    assert!(batches
+                        .iter()
+                        .all(|b| b.num_rows() <= CROSS_JOIN_BATCH_ROWS.max(right_rows.len())));
+                    assert_eq!(
+                        nlj_rows(&batches),
+                        nlj_reference(join_type, op, &left_rows, &right_rows),
+                        "{join_type:?} {op:?}, {} x {} rows",
+                        left_rows.len(),
+                        right_rows.len()
+                    );
+                    drop(batches);
+                    assert_eq!(pool.reserved(), 0, "{join_type:?} {op:?}");
+                }
+            }
+        }
+    }
+
+    /// `count(*)` of `a x b x c` (two nested-loop joins) with each side
+    /// in memory, the shape of #545's query; `condition` on the outer one.
+    fn nlj_three_way(n: i32, condition: arneb_planner::JoinCondition) -> NestedLoopJoinExec {
+        let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+            Arc::new(crate::memory_pool::UnboundedMemoryPool::new());
+        let inner = NestedLoopJoinExec {
+            left: nlj_int_scan("a", (0..n).collect()),
+            right: nlj_int_scan("b", (0..n).collect()),
+            join_type: ast::JoinType::Cross,
             condition: arneb_planner::JoinCondition::None,
             memory_pool: Arc::clone(&pool),
         };
-        match run_nlj(join).await {
-            Err(ExecutionError::ResourceExhausted(_)) => {}
-            Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
-            Ok(rows) => panic!("expected ResourceExhausted, got {rows} rows (no accounting)"),
+        let join_type = match condition {
+            arneb_planner::JoinCondition::None => ast::JoinType::Cross,
+            _ => ast::JoinType::Left,
+        };
+        NestedLoopJoinExec {
+            left: Arc::new(inner),
+            right: nlj_int_scan("c", (0..n).collect()),
+            join_type,
+            condition,
+            memory_pool: pool,
+        }
+    }
+
+    async fn nlj_count(join: NestedLoopJoinExec) -> usize {
+        let mut stream = join.execute(0).await.unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.unwrap().num_rows();
+        }
+        rows
+    }
+
+    /// #545: a nested-loop join over in-memory inputs never returned
+    /// `Pending`, so a query aborted mid-join on a current-thread runtime
+    /// (where a cancel lands only when the task yields) ran the whole
+    /// product first: here 8 billion rows. With yields between output
+    /// batches the abort ends it at once, for a plain cross join and for
+    /// one with a condition. The runtime runs on its own thread so that a
+    /// regression fails the test instead of hanging it.
+    #[test]
+    fn cancelling_a_nested_loop_join_stops_it_at_once() {
+        for condition in [
+            arneb_planner::JoinCondition::None,
+            nlj_cond(ast::BinaryOp::NotEq),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let runner = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let join = tokio::spawn(nlj_count(nlj_three_way(2000, condition)));
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let cancelled_at = Instant::now();
+                    join.abort();
+                    let result = join.await;
+                    tx.send((result.map_err(|e| e.is_cancelled()), cancelled_at.elapsed()))
+                        .unwrap();
+                });
+            });
+            let (result, took) = rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the join was not cancelled within 20 s");
+            runner.join().unwrap();
+            assert_eq!(
+                result,
+                Err(true),
+                "the join finished instead of being cancelled"
+            );
+            assert!(
+                took < std::time::Duration::from_secs(1),
+                "the cancel took {took:?}"
+            );
+        }
+    }
+
+    /// While a nested-loop join runs, a 10 ms timer on the same
+    /// current-thread runtime keeps firing on time (as in #548): the join
+    /// hands the thread back between output batches. Before #545 the timer
+    /// fired once, about as late as the whole join.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nested_loop_join_yields_to_the_runtime() {
+        for (n, condition, expected) in [
+            (300, arneb_planner::JoinCondition::None, 300 * 300 * 300),
+            // (a x b) LEFT JOIN c ON a < b: the pairs with a < b match
+            // every c, the others are null-extended once.
+            (
+                150,
+                nlj_cond(ast::BinaryOp::Lt),
+                (150 * 149 / 2) * 150 + 150 * 151 / 2,
+            ),
+        ] {
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let timer = tokio::spawn({
+                let done = Arc::clone(&done);
+                async move {
+                    let tick = std::time::Duration::from_millis(10);
+                    let (mut ticks, mut max_late) = (0u32, std::time::Duration::ZERO);
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let t = Instant::now();
+                        tokio::time::sleep(tick).await;
+                        max_late = max_late.max(t.elapsed().saturating_sub(tick));
+                        ticks += 1;
+                    }
+                    (ticks, max_late)
+                }
+            });
+            // Let the timer start before the join takes the thread.
+            tokio::task::yield_now().await;
+            let t_join = Instant::now();
+            let rows = nlj_count(nlj_three_way(n, condition)).await;
+            let join_elapsed = t_join.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (ticks, max_late) = timer.await.unwrap();
+            assert_eq!(rows, expected);
+            // Relative to the join, so the check holds in a slow debug
+            // build and stays meaningful in a fast one.
+            let bound = (join_elapsed / 4).max(std::time::Duration::from_millis(50));
+            assert!(
+                max_late < bound,
+                "a 10 ms timer fired {max_late:?} late during a {join_elapsed:?} join ({ticks} ticks)"
+            );
         }
     }
 

@@ -14,6 +14,7 @@ mod agg_resident_spill;
 mod agg_state_grace;
 mod aggregate;
 pub mod coalesce;
+mod coop;
 mod datasource;
 pub mod distributed;
 pub mod dynamic_filter_collector;

@@ -105,6 +105,23 @@ async fn error(sql: &str) -> String {
 }
 
 #[tokio::test]
+async fn q24a_join_keeps_both_country_and_zip_predicates() {
+    // Customer 2 fails the country predicate, customer 3 fails the zip predicate.
+    let result = rows(
+        "SELECT c_id, s_zip
+         FROM (VALUES (1, 'US'), (2, 'CA'), (3, 'US')) AS customer(c_id, c_birth_country)
+         JOIN (
+             (VALUES (1, 'ca', 10), (2, 'ca', 20), (3, 'ca', 30))
+                 AS addr(ca_id, ca_country, ca_zip)
+             JOIN (VALUES (1, 10), (2, 20), (3, 31)) AS store(s_id, s_zip)
+                 ON ca_id = s_id
+         ) ON c_id = ca_id AND c_birth_country <> upper(ca_country) AND s_zip = ca_zip",
+    )
+    .await;
+    assert_eq!(result, table(&[&["1", "10"]]));
+}
+
+#[tokio::test]
 async fn leading_nested_join_keeps_its_join() {
     assert_eq!(
         rows("SELECT count(*) FROM (a JOIN b ON a.x = b.x)").await,

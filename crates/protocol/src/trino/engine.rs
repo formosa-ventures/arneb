@@ -254,7 +254,8 @@ impl Engine {
     ) -> Result<(String, Vec<ScanEstimate>), TrinoError> {
         let sql = sql.trim().trim_end_matches(';').trim();
         let scope = self.statement_scope(session, sql).await?;
-        plan_text_and_scans(sql, &scope.catalogs).await
+        let executor = self.core.distributed_executor().map(|e| e.as_ref());
+        plan_text_and_scans(sql, &scope.catalogs, executor).await
     }
 
     async fn run_sql(
@@ -523,11 +524,12 @@ fn schema_not_found(catalog: &str, schema: &str) -> TrinoError {
 async fn plan_text_and_scans(
     sql: &str,
     cm: &CatalogManager,
+    executor: Option<&dyn DistributedExecutor>,
 ) -> Result<(String, Vec<ScanEstimate>), TrinoError> {
     let source = SourceFile::new("<query>", sql);
     let fail = |e: arneb_common::error::ArnebError| TrinoError::from_arneb(&e, Some(&source));
     let statement = arneb_sql_parser::parse(sql).map_err(|e| fail(e.into()))?;
-    let (plan, _) = arneb_planner::QueryPlanner::new(cm)
+    let (plan, _) = arneb_engine::query_planner(cm, executor)
         .with_dialect(arneb_planner::SqlDialect::Trino)
         .plan_statement_with_context(&statement)
         .await

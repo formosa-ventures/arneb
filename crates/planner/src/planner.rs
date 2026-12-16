@@ -70,6 +70,7 @@ pub struct QueryPlanner<'a> {
     planning_parallelism: u64,
     /// The dialect the statement is analyzed in. See [`Self::with_dialect`].
     dialect: crate::SqlDialect,
+    distributed: bool,
 }
 
 /// What qualifies a column in scope, outermost part first: an unaliased
@@ -404,6 +405,7 @@ impl<'a> QueryPlanner<'a> {
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
+            distributed: false,
         }
     }
 
@@ -421,6 +423,13 @@ impl<'a> QueryPlanner<'a> {
     /// coordinator's CPU count.
     pub fn with_planning_parallelism(mut self, parallelism: u64) -> Self {
         self.planning_parallelism = parallelism.max(1);
+        self
+    }
+
+    /// Plan for execution on workers. Local scan parallelism alone cannot
+    /// predict exchanges chosen during distributed fragmentation.
+    pub fn with_distributed_execution(mut self, distributed: bool) -> Self {
+        self.distributed = distributed;
         self
     }
 
@@ -472,7 +481,9 @@ impl<'a> QueryPlanner<'a> {
     async fn collect_catalog_statistics(&self, plan: &LogicalPlan) -> crate::CatalogStats {
         let mut refs: Vec<arneb_common::types::TableReference> = Vec::new();
         collect_table_scan_refs(plan, &mut refs);
-        let mut stats = crate::CatalogStats::new().with_parallelism(self.planning_parallelism);
+        let mut stats = crate::CatalogStats::new()
+            .with_parallelism(self.planning_parallelism)
+            .with_distributed_execution(self.distributed);
         let file_stats = self
             .file_stats
             .lock()

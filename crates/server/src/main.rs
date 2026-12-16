@@ -84,6 +84,7 @@ fn configure_jemalloc_decay() {
 #[cfg(target_env = "msvc")]
 fn configure_jemalloc_decay() {}
 
+mod admin;
 mod catalogs;
 mod config;
 pub mod coordinator;
@@ -245,6 +246,11 @@ enum Command {
     /// processes: an embedded engine over the data files given (read-only
     /// unless --allow-write), or a relay to a server's /mcp with --url.
     Mcp(mcp_cli::McpArgs),
+    /// Operate a running server through its HTTP API: queries, workers,
+    /// admission, access rules, users, tokens, catalogs, settings and the
+    /// audit log. Each change is previewed (a dry run) and applied once
+    /// confirmed, or with --yes.
+    Admin(admin::AdminArgs),
     /// Configuration commands.
     Config {
         #[command(subcommand)]
@@ -294,6 +300,7 @@ enum Invocation {
     Sql(sql::SqlArgs),
     Login(sql::login::LoginArgs),
     Mcp(mcp_cli::McpArgs),
+    Admin(admin::AdminArgs),
     ConfigCheck {
         config: Option<std::path::PathBuf>,
         role: ServerRole,
@@ -337,6 +344,7 @@ impl Cli {
             Some(Command::Sql(args)) => Invocation::Sql(args),
             Some(Command::Login(args)) => Invocation::Login(args),
             Some(Command::Mcp(args)) => Invocation::Mcp(args),
+            Some(Command::Admin(args)) => Invocation::Admin(args),
             Some(Command::Completions { shell }) => Invocation::Completions(shell),
         }
     }
@@ -571,6 +579,7 @@ fn main() -> Result<()> {
         }
         Invocation::Login(args) => std::process::exit(sql::login::run(args)),
         Invocation::Mcp(args) => std::process::exit(mcp_cli::run(args)),
+        Invocation::Admin(args) => std::process::exit(admin::run(args)),
         Invocation::ConfigCheck { config, role } => return config_check(config.as_deref(), role),
         Invocation::Completions(shell) => {
             clap_complete::generate(

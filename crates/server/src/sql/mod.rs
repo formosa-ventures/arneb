@@ -8,10 +8,10 @@
 //! can rely on it. Local and remote sessions share the REPL, the meta
 //! commands and the output formats.
 
-mod format;
+pub(crate) mod format;
 pub(crate) mod login;
 pub(crate) mod profile;
-mod remote;
+pub(crate) mod remote;
 mod split;
 
 use std::io::{IsTerminal, Read, Write};
@@ -231,6 +231,50 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
         }
         return Ok(None);
     }
+    let target = resolve_target(
+        args.server.as_deref(),
+        profile_name,
+        args.user.as_deref(),
+        args.token_file.as_deref(),
+        args.ca_cert.as_deref(),
+    )?;
+    let profile = target.profile;
+    remote::Remote::new(
+        &target.server,
+        target.auth,
+        target.ca_cert.as_deref(),
+        args.catalog.clone().or(profile.catalog),
+        args.schema.clone().or(profile.schema),
+        args.max_rows.map(|n| n as usize).or(profile.max_rows),
+    )
+    .map(Some)
+}
+
+/// A server to reach, with the credential and CA to reach it with.
+pub(crate) struct Target {
+    /// The Web port's base URL, normalized.
+    pub(crate) server: String,
+    pub(crate) auth: remote::Auth,
+    pub(crate) ca_cert: Option<PathBuf>,
+    /// The profile's settings when it belongs to `server`; empty otherwise.
+    pub(crate) profile: profile::Profile,
+}
+
+/// The server named by `server` or the profile `profile_name` (at least
+/// one is set), with its credential (asking for a password when it is
+/// Basic) and CA. Shared by `arneb sql --server` and `arneb admin`.
+///
+/// Credentials, first found: `token_file`, `user` (Basic), `ARNEB_TOKEN`,
+/// then the profile's token or user. A profile's token, user, CA and
+/// defaults only apply to that profile's server: with `server` naming
+/// another, they are left out.
+pub(crate) fn resolve_target(
+    server: Option<&str>,
+    profile_name: Option<String>,
+    user: Option<&str>,
+    token_file: Option<&Path>,
+    ca_cert: Option<&Path>,
+) -> Result<Target, String> {
     let path = profile::path();
     let file = match &path {
         Ok(path) => profile::ProfileFile::load(path)?,
@@ -247,14 +291,12 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
                     .unwrap_or_default()
             )
         })?,
-        None => args
-            .server
-            .as_deref()
+        None => server
             .and_then(|server| file.for_server(server))
             .cloned()
             .unwrap_or_default(),
     };
-    let server = match (&args.server, &profile.server) {
+    let server = match (server, &profile.server) {
         (Some(server), _) => profile::check_server(server)?,
         (None, Some(server)) => profile::check_server(server)?,
         (None, None) => {
@@ -275,7 +317,7 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
     } else {
         profile::Profile::default()
     };
-    let credential = credential(args, &profile)?;
+    let credential = credential(token_file, user, &profile)?;
     // Before any password prompt, so the user is told first.
     if !matches!(credential, Credential::None) {
         login::warn_if_plain_http(&server);
@@ -288,18 +330,15 @@ fn connect(args: &SqlArgs) -> Result<Option<remote::Remote>, String> {
         },
         Credential::None => remote::Auth::None,
     };
-    remote::Remote::new(
-        &server,
+    Ok(Target {
+        ca_cert: ca_cert.map(Path::to_path_buf).or(profile.ca_cert.clone()),
+        server,
         auth,
-        args.ca_cert.as_deref().or(profile.ca_cert.as_deref()),
-        args.catalog.clone().or(profile.catalog),
-        args.schema.clone().or(profile.schema),
-        args.max_rows.map(|n| n as usize).or(profile.max_rows),
-    )
-    .map(Some)
+        profile,
+    })
 }
 
-/// The credential [`connect`] signs in with, before any password is asked
+/// The credential [`resolve_target`] signs in with, before any password is asked
 /// for.
 #[derive(Debug, PartialEq, Eq)]
 enum Credential {
@@ -312,14 +351,18 @@ enum Credential {
 /// The first credential found: `--token-file`, `--user`, `ARNEB_TOKEN`, then
 /// `profile`'s token, then its user. `profile` is empty unless it belongs to
 /// the server being reached.
-fn credential(args: &SqlArgs, profile: &profile::Profile) -> Result<Credential, String> {
-    if let Some(path) = &args.token_file {
+fn credential(
+    token_file: Option<&Path>,
+    user: Option<&str>,
+    profile: &profile::Profile,
+) -> Result<Credential, String> {
+    if let Some(path) = token_file {
         if let Some(token) = crate::http_client::token(Some(path))? {
             return Ok(Credential::Token(token));
         }
     }
-    if let Some(user) = &args.user {
-        return Ok(Credential::User(user.clone()));
+    if let Some(user) = user {
+        return Ok(Credential::User(user.to_string()));
     }
     if let Some(token) = crate::http_client::token(None)? {
         return Ok(Credential::Token(token));

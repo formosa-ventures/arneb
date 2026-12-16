@@ -10,6 +10,49 @@ pub(super) struct Rendered {
     pub(super) notes: Vec<String>,
 }
 
+impl Rendered {
+    /// The table and notes with control characters escaped: cells carry
+    /// text other users chose (query text, user names, audit targets),
+    /// which must not drive the admin's terminal.
+    pub(super) fn escaped(self) -> Self {
+        Self {
+            columns: self.columns,
+            rows: self
+                .rows
+                .into_iter()
+                .map(|row| row.iter().map(|c| escape_controls(c)).collect())
+                .collect(),
+            notes: self.notes.iter().map(|n| escape_controls(n)).collect(),
+        }
+    }
+}
+
+/// `s` with control characters (C0, DEL, C1) and bidirectional overrides
+/// written as escapes (`\n`, `\t`, `\r`, `\u{1b}`), so printing it cannot
+/// move the cursor, recolour or retitle a terminal, or reorder the text
+/// around it.
+pub(super) fn escape_controls(s: &str) -> String {
+    if !s.chars().any(needs_escape) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if needs_escape(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn needs_escape(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// A cell: a string as it is, `null` as empty, anything else as JSON.
 fn cell(value: Option<&Value>) -> String {
     match value {
@@ -340,6 +383,31 @@ mod tests {
         ], "truncated": true, "next_cursor": 1}));
         assert_eq!(a.rows[0][6], "error: forbidden");
         assert!(a.notes[0].contains("--cursor 1"));
+    }
+
+    #[test]
+    fn control_characters_are_escaped() {
+        assert_eq!(escape_controls("plain ü"), "plain ü");
+        assert_eq!(
+            escape_controls("a\u{1b}]0;pwned\u{7}b\n\t\u{9b}\u{202e}"),
+            "a\\u{1b}]0;pwned\\u{7}b\\n\\t\\u{9b}\\u{202e}"
+        );
+        // Query text, user names and audit targets in the tables.
+        let q = queries(&json!({"queries": [
+            {"query_id": "q", "user": "e\u{1b}[2Jve", "sql": "SELECT '\u{1b}[31m'"}
+        ]}))
+        .escaped();
+        assert_eq!(q.rows[0][2], "e\\u{1b}[2Jve");
+        assert_eq!(q.rows[0][6], "SELECT '\\u{1b}[31m'");
+        let a = audit(&json!({"entries": [
+            {"seq": 1, "user": "u", "target": "t\u{1b}[1A", "outcome": "ok"}
+        ]}))
+        .escaped();
+        assert_eq!(a.rows[0][5], "t\\u{1b}[1A");
+        let f = fields(&json!({"sql": "SELECT\n\u{1b}c"})).escaped();
+        assert_eq!(f.rows[0][1], "SELECT\\n\\u{1b}c");
+        let t = tokens(&json!({"user": "b\u{1b}ob", "tokens": []})).escaped();
+        assert_eq!(t.notes[0], "(tokens of b\\u{1b}ob)");
     }
 
     #[test]

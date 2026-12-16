@@ -563,6 +563,73 @@ fn tokens_are_never_printed_unless_asked_for() {
         2,
         "exists",
     );
+    // So is a path that cannot be created, and nothing is left behind
+    // when the token is not issued: the same path works on a retry.
+    alice.fails(
+        &["tokens", "create", "--save-to", "", "--yes"],
+        2,
+        "--save-to",
+    );
+    #[cfg(unix)]
+    {
+        let dangling = home.path().join("dangling.token");
+        std::os::unix::fs::symlink(home.path().join("nowhere"), &dangling).unwrap();
+        alice.fails(
+            &["tokens", "create", "--save-to", path(&dangling), "--yes"],
+            2,
+            "exists",
+        );
+        assert!(!home.path().join("nowhere").exists());
+        use std::os::unix::fs::PermissionsExt;
+        let locked = home.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // root writes anywhere; only check where the mode holds.
+        if std::fs::write(locked.join("probe"), "").is_err() {
+            alice.fails(
+                &[
+                    "tokens",
+                    "create",
+                    "--save-to",
+                    path(&locked.join("t")),
+                    "--yes",
+                ],
+                2,
+                "cannot create",
+            );
+        }
+    }
+    let retry = home.path().join("retry.token");
+    // Not confirmed (stdin is not a terminal), and refused by the server
+    // (bob has no manage privilege): no file stays behind.
+    alice.fails(
+        &["tokens", "create", "--save-to", path(&retry)],
+        2,
+        "not applied",
+    );
+    assert!(!retry.exists());
+    admin(&server, home.path(), "bob").fails(
+        &[
+            "tokens",
+            "create",
+            "--for-user",
+            "alice",
+            "--save-to",
+            path(&retry),
+            "--yes",
+        ],
+        1,
+        "",
+    );
+    assert!(!retry.exists());
+    // None of these issued a token.
+    assert_eq!(
+        alice.json(&["tokens", "ls"])["tokens"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     // The token signs in.
     let out = arneb(
         home.path(),
@@ -620,6 +687,22 @@ fn tokens_are_never_printed_unless_asked_for() {
         1,
         "not one of your live tokens",
     );
+    // A whole token where its id belongs is refused without echoing it.
+    for args in [
+        vec!["tokens", "revoke", token.as_str(), "--yes"],
+        vec![
+            "tokens",
+            "revoke",
+            token.as_str(),
+            "--for-user",
+            "bob",
+            "--yes",
+        ],
+    ] {
+        let out = alice.fails(&args, 2, "16 lowercase hex");
+        assert!(!text(&out.stderr).contains(&token));
+        assert!(!text(&out.stdout).contains(&token));
+    }
 
     // Another user's tokens go through the manage routes, with their dry run.
     let out = alice.ok(&[
@@ -1014,4 +1097,54 @@ fn a_tls_profile_from_login_signs_admin_in() {
     let out = arneb(home.path(), &["admin", "tokens", "ls"], &[], None);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(!text(&out.stdout).contains(token) && !text(&out.stderr).contains(token));
+}
+
+#[test]
+fn dot_segments_and_a_closed_stdout_are_handled() {
+    let server = Server::start();
+    let home = tempfile::tempdir().unwrap();
+    let alice = admin(&server, home.path(), "alice");
+
+    // `.` and `..` would be dropped from the URL (`workers get ..` would
+    // read /api/v2/workers): refused, as is an empty name.
+    for args in [
+        &["workers", "get", ".."][..],
+        &["workers", "cordon", ".", "--yes"],
+        &["queries", "get", ""],
+        &["users", "rm", "..", "--yes"],
+        &["catalogs", "get", "."],
+        &["tokens", "ls", "--for-user", ".."],
+    ] {
+        alice.fails(args, 2, "is not a name or id");
+    }
+
+    // A closed stdout (`| head` that exited) is not a panic.
+    let closed = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut all = vec!["admin", "--server", &alice.url, "--user", "alice"];
+        all.extend_from_slice(args);
+        let out = command(home.path(), SECRET)
+            .args(&all)
+            .stdout(Stdio::from(writer))
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    };
+    closed(&[
+        "settings",
+        "set",
+        "--slow-query-threshold-ms",
+        "1234",
+        "--yes",
+    ]);
+    closed(&["tokens", "create", "--show-token", "--yes"]);
+    closed(&["audit"]);
 }

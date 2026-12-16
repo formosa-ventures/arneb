@@ -145,8 +145,10 @@ since the server returns it only once. `tokens create` therefore needs one
 of:
 
 - `--show-token`: print it on stdout, once, after a warning on stderr;
-- `--save-to PATH`: write it to a new file, mode `0600` (an existing file
-  is refused before the token is issued), and print nothing secret.
+- `--save-to PATH`: write it to a new file, mode `0600`, and print nothing
+  secret. The file is created before the token is issued, so an existing
+  path or one that cannot be created is refused first; if the token is
+  then not issued, the empty file is removed again.
 
 With `--output json` the token is in `result.token` only with
 `--show-token`.
@@ -156,6 +158,13 @@ arneb admin tokens create --name ci --expires-in-days 30 --save-to ci.token --ye
 arneb admin tokens create --for-user etl --name nightly --show-token
 arneb admin tokens revoke 0123456789abcdef
 ```
+
+`tokens revoke` takes the 16-hex id (the part after `arneb_`); anything
+else is refused without being echoed, in case it is a whole token.
+
+Tables and summaries escape control characters (`\u{1b}`, `\n`, ...),
+since query text, user names and audit targets are chosen by other users;
+`--output json` is unchanged.
 
 ## Passwords
 

@@ -404,11 +404,11 @@ pub(crate) fn run(args: AdminArgs) -> i32 {
     match result {
         Ok(()) => 0,
         Err(Failure::Error(message)) => {
-            eprintln!("Error: {message}");
+            eprintln!("Error: {}", render::escape_controls(&message));
             EXIT_ERROR
         }
         Err(Failure::Usage(message)) => {
-            eprintln!("Error: {message}");
+            eprintln!("Error: {}", render::escape_controls(&message));
             EXIT_USAGE
         }
     }
@@ -501,6 +501,9 @@ impl Admin<'_> {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, Failure> {
+        for segment in path {
+            check_segment(segment)?;
+        }
         Ok(self
             .runtime
             .block_on(self.remote.api(method, path, query, body))?)
@@ -732,9 +735,10 @@ impl Admin<'_> {
                 show_token,
                 save_to,
             } => {
-                if let Some(path) = save_to {
-                    check_new_file(path)?;
-                }
+                // Created before the token is issued, so a path that cannot
+                // be written fails first; removed again unless the token
+                // lands in it.
+                let mut save_to = save_to.as_deref().map(SecretFile::create).transpose()?;
                 let mut body = json!({});
                 if let Some(name) = name {
                     body["name"] = json!(name);
@@ -753,16 +757,37 @@ impl Admin<'_> {
                 let Some(mut envelope) = envelope else {
                     return Ok(());
                 };
-                self.keep_token(&mut envelope, *show_token, save_to.as_deref())
+                self.keep_token(
+                    &mut envelope,
+                    *show_token,
+                    save_to.as_mut(),
+                    for_user.as_deref(),
+                )
             }
-            TokensCommand::Revoke { id, for_user } => match for_user {
-                Some(user) => self.change(Change::new(
-                    Method::DELETE,
-                    &["users", user, "tokens", id],
-                    None,
-                )),
-                None => self.revoke_own_token(id),
-            },
+            TokensCommand::Revoke { id, for_user } => {
+                // Checked before it goes anywhere: a whole token pasted
+                // here must not be echoed in an error.
+                if !arneb_protocol::auth::is_token_id(id) {
+                    return Err(Failure::Usage(
+                        "a token id is 16 lowercase hex characters, the part after arneb_ \
+                         (arneb admin tokens ls lists them); the argument given is not one, \
+                         and is not shown in case it is a token"
+                            .to_string(),
+                    ));
+                }
+                self.revoke_token(id, for_user.as_deref())
+            }
+        }
+    }
+
+    fn revoke_token(&self, id: &str, for_user: Option<&str>) -> Result<(), Failure> {
+        match for_user {
+            Some(user) => self.change(Change::new(
+                Method::DELETE,
+                &["users", user, "tokens", id],
+                None,
+            )),
+            None => self.revoke_own_token(id),
         }
     }
 
@@ -772,7 +797,7 @@ impl Admin<'_> {
         if self.output == Output::Json {
             return print_json(value);
         }
-        let rendered = table(value);
+        let rendered = table(value).escaped();
         print_table(&rendered.columns, rendered.rows)?;
         for note in rendered.notes {
             eprintln!("{note}");
@@ -793,13 +818,21 @@ impl Admin<'_> {
         if self.output == Output::Json {
             return print_json(envelope);
         }
-        println!("{}", text(envelope, "summary"));
+        write_stdout(&format!(
+            "{}\n",
+            render::escape_controls(&text(envelope, "summary"))
+        ))?;
+        self.warn_unless_previewed(envelope);
+        Ok(())
+    }
+
+    /// Prints `envelope`'s warning, unless the dry run already printed it.
+    fn warn_unless_previewed(&self, envelope: &Value) {
         if let Some(warning) = envelope.get("warning").and_then(Value::as_str) {
             if self.previewed_warning.borrow().as_deref() != Some(warning) {
-                eprintln!("Warning: {warning}");
+                eprintln!("Warning: {}", render::escape_controls(warning));
             }
         }
-        Ok(())
     }
 
     /// Sends `change` as a dry run and prints its summary; then, unless
@@ -835,10 +868,13 @@ impl Admin<'_> {
     /// Prints a dry run's summary and warning on stderr; with --dry-run and
     /// --output json, its envelope on stdout.
     fn preview(&self, envelope: &Value) -> Result<(), Failure> {
-        eprintln!("Dry run: {}", text(envelope, "summary"));
+        eprintln!(
+            "Dry run: {}",
+            render::escape_controls(&text(envelope, "summary"))
+        );
         let warning = envelope.get("warning").and_then(Value::as_str);
         if let Some(warning) = warning {
-            eprintln!("Warning: {warning}");
+            eprintln!("Warning: {}", render::escape_controls(warning));
         }
         *self.previewed_warning.borrow_mut() = warning.map(str::to_string);
         if self.dry_run && self.output == Output::Json {
@@ -959,7 +995,8 @@ impl Admin<'_> {
         &self,
         envelope: &mut Value,
         show: bool,
-        save_to: Option<&Path>,
+        save_to: Option<&mut SecretFile>,
+        for_user: Option<&str>,
     ) -> Result<(), Failure> {
         let token = envelope["result"]
             .get("token")
@@ -967,16 +1004,17 @@ impl Admin<'_> {
             .map(str::to_string)
             .ok_or_else(|| Failure::Error("the server returned no token".to_string()))?;
         let id = text(&envelope["result"], "id");
-        if let Some(path) = save_to {
-            write_secret(path, &token).map_err(|e| {
+        if let Some(file) = save_to {
+            file.write(&token).map_err(|e| {
                 Failure::Error(format!(
-                    "{e}; the token was issued but not saved: revoke it with arneb admin \
-                     tokens revoke {id}"
+                    "{e}; the token was issued but not saved: revoke it with {}",
+                    revoke_command(&id, for_user)
                 ))
             })?;
-            envelope["result"]["token"] = json!(format!("<saved to {}>", path.display()));
+            let path = file.path.display().to_string();
+            envelope["result"]["token"] = json!(format!("<saved to {path}>"));
             self.report(envelope)?;
-            eprintln!("The token is in {} (mode 0600).", path.display());
+            eprintln!("The token is in {path} (mode 0600).");
             return Ok(());
         }
         debug_assert!(show);
@@ -987,16 +1025,9 @@ impl Admin<'_> {
         if self.output == Output::Json {
             return print_json(envelope);
         }
-        let mut shown = envelope.clone();
-        shown["result"]["token"] = Value::Null;
-        if let Some(warning) = shown.get("warning").and_then(Value::as_str) {
-            if self.previewed_warning.borrow().as_deref() != Some(warning) {
-                eprintln!("Warning: {warning}");
-            }
-        }
-        eprintln!("{}", text(&shown, "summary"));
-        println!("{token}");
-        Ok(())
+        self.warn_unless_previewed(envelope);
+        eprintln!("{}", render::escape_controls(&text(envelope, "summary")));
+        write_stdout(&format!("{token}\n"))
     }
 }
 
@@ -1097,43 +1128,74 @@ fn new_password(user: &str, from_stdin: bool) -> Result<String, Failure> {
     Ok(password)
 }
 
-/// Checks, before a token is issued, that `path` can be created.
-fn check_new_file(path: &Path) -> Result<(), Failure> {
-    if path.exists() {
+/// A path segment of a manage route: a name or id from the command line.
+/// The URL parser drops `.` and `..` segments (`workers get ..` would read
+/// `/api/v2/workers`), and an empty one names nothing.
+fn check_segment(segment: &str) -> Result<(), Failure> {
+    if matches!(segment, "" | "." | "..") {
         return Err(Failure::Usage(format!(
-            "--save-to {} exists; name a new file",
-            path.display()
-        )));
-    }
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if !dir.is_dir() {
-        return Err(Failure::Usage(format!(
-            "--save-to {}: no directory {}",
-            path.display(),
-            dir.display()
+            "{segment:?} is not a name or id (empty, `.` and `..` are refused)"
         )));
     }
     Ok(())
 }
 
-/// Writes `secret` to the new file `path`, readable by its owner only.
-fn write_secret(path: &Path, secret: &str) -> Result<(), String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+/// The command that revokes the token `id`: yours, or `for_user`'s.
+fn revoke_command(id: &str, for_user: Option<&str>) -> String {
+    match for_user {
+        Some(user) => format!("arneb admin tokens revoke {id} --for-user {user}"),
+        None => format!("arneb admin tokens revoke {id}"),
     }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    file.write_all(format!("{secret}\n").as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The new file `--save-to` names, created (mode 0600) before the token
+/// is issued. Removed when dropped, unless the token was written to it.
+struct SecretFile {
+    path: PathBuf,
+    file: std::fs::File,
+    kept: bool,
+}
+
+impl SecretFile {
+    fn create(path: &Path) -> Result<Self, Failure> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path).map_err(|e| {
+            Failure::Usage(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("--save-to {} exists; name a new file", path.display())
+            } else {
+                format!("--save-to {}: cannot create it: {e}", path.display())
+            })
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            kept: false,
+        })
+    }
+
+    /// Writes `secret` and keeps the file.
+    fn write(&mut self, secret: &str) -> Result<(), String> {
+        self.file
+            .write_all(format!("{secret}\n").as_bytes())
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
+        self.kept = true;
+        Ok(())
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1171,6 +1233,57 @@ mod tests {
         assert!(parse(&["tokens", "create", "--show-token", "--save-to", "t"]).is_err());
         assert!(parse(&["admission", "set"]).is_err());
         assert!(parse(&["admission", "set", "--max-queued", "3"]).is_ok());
+    }
+
+    #[test]
+    fn dot_segments_and_empty_names_are_refused() {
+        for bad in ["", ".", ".."] {
+            assert!(
+                matches!(check_segment(bad), Err(Failure::Usage(_))),
+                "{bad:?}"
+            );
+        }
+        for good in ["worker-1", "...", ".x", "a.b"] {
+            assert!(check_segment(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn the_revoke_hint_names_the_tokens_user() {
+        assert_eq!(
+            revoke_command("0123456789abcdef", None),
+            "arneb admin tokens revoke 0123456789abcdef"
+        );
+        assert_eq!(
+            revoke_command("0123456789abcdef", Some("bob")),
+            "arneb admin tokens revoke 0123456789abcdef --for-user bob"
+        );
+    }
+
+    #[test]
+    fn a_secret_file_is_removed_unless_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t");
+        drop(SecretFile::create(&path).ok().unwrap());
+        assert!(!path.exists(), "an unused file is removed");
+        let mut file = SecretFile::create(&path).ok().unwrap();
+        assert!(
+            matches!(SecretFile::create(&path), Err(Failure::Usage(m)) if m.contains("exists"))
+        );
+        file.write("s3cret").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let dangling = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+            assert!(SecretFile::create(&dangling).is_err());
+            assert!(!dir.path().join("nowhere").exists());
+        }
+        assert!(SecretFile::create(Path::new("")).is_err());
     }
 
     #[test]

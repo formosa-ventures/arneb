@@ -1638,11 +1638,33 @@ const GRACE_CHUNK_FLOOR_BYTES: usize = 1 << 20;
 /// stream forces at most this much (or one batch, if a batch is
 /// larger), and only while it holds no other chunk. Override with
 /// `ARNEB_GRACE_CHUNK_FLOOR_BYTES`; `0` turns the floor off.
+///
+/// Read on every pass 2 (tests change it between joins); the first read
+/// logs the effective value on `arneb::config`, and a value that does
+/// not parse is reported there instead of being dropped silently.
 fn grace_chunk_floor() -> usize {
-    std::env::var("ARNEB_GRACE_CHUNK_FLOOR_BYTES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(GRACE_CHUNK_FLOOR_BYTES)
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    let raw = std::env::var("ARNEB_GRACE_CHUNK_FLOOR_BYTES").ok();
+    let parsed = raw.as_deref().map(|s| s.trim().parse::<usize>());
+    let value = match parsed {
+        Some(Ok(n)) => n,
+        _ => GRACE_CHUNK_FLOOR_BYTES,
+    };
+    LOGGED.call_once(|| {
+        if let (Some(raw), Some(Err(_))) = (raw.as_deref(), &parsed) {
+            tracing::warn!(
+                target: "arneb::config",
+                value = raw,
+                "ARNEB_GRACE_CHUNK_FLOOR_BYTES is not a byte count; using the default"
+            );
+        }
+        tracing::info!(
+            target: "arneb::config",
+            grace_chunk_floor_bytes = value,
+            "ARNEB_GRACE_CHUNK_FLOOR_BYTES effective value (default 1048576; 0 turns the floor off)"
+        );
+    });
+    value
 }
 
 /// Read the next chunk of a spilled Grace build partition: as many

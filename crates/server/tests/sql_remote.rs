@@ -110,7 +110,8 @@ impl Server {
         panic!("no free ports after 5 attempts");
     }
 
-    /// `None` when the server lost one of its ports to another process.
+    /// `None` when the server lost one of its ports to another process
+    /// (dropping it stops the server).
     fn try_start(env: &[(&str, &str)]) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         write_tables(dir.path());
@@ -151,9 +152,11 @@ format = "parquet"
             .arg(&config_path)
             // About 18 rows of `big` per page, so a result spans hundreds.
             .env("ARNEB_AGENT_DEFAULT_PAGE_BYTES", "2048")
-            .env("RUST_LOG", "warn")
+            // `arneb=info` for the "web UI listening" line `wait_ready` waits for.
+            .env("RUST_LOG", "warn,arneb=info")
             .envs(env.iter().copied())
-            .stdout(Stdio::null())
+            // Tracing goes to stdout, a fatal error to stderr: both to the log.
+            .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
             .unwrap();
@@ -165,7 +168,10 @@ format = "parquet"
         server.wait_ready().then_some(server)
     }
 
-    /// `false` when the server exited because a port was taken.
+    /// `false` when the server lost a port: pgwire or Flight (the server
+    /// exits) or the Web port (it keeps running without the Web UI, and
+    /// whatever else holds that port may answer the health check, so its
+    /// own "web UI listening" line has to come first).
     fn wait_ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
@@ -175,6 +181,14 @@ format = "parquet"
                     return false;
                 }
                 panic!("the server exited ({status}): {log}");
+            }
+            let log = self.log();
+            if log.contains("web UI listener failed") {
+                return false;
+            }
+            if !log.contains("web UI listening") {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", self.web_port)) {
                 use std::io::Read;

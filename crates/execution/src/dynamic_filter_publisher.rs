@@ -51,11 +51,71 @@ pub trait DynamicFilterPublisher: Debug + Send + Sync {
     async fn publish_partition(&self, df_id: DynamicFilterId, _partition_idx: u32, domain: Domain) {
         self.publish(df_id, domain).await;
     }
+
+    /// Hands `domain` to consumers in the producer's own task right away,
+    /// without waiting. A producer calls it just before a [`publish`] it
+    /// spawns, so that scans its probe opens next find the filter resolved.
+    /// The default does nothing; see [`TaskLocalPublisher`].
+    ///
+    /// [`publish`]: DynamicFilterPublisher::publish
+    fn resolve_in_task(&self, _df_id: DynamicFilterId, _domain: &Domain) {}
 }
 
 /// Convenience type alias used in `ExecutionContext` and on
 /// `HashJoinExec` / `SemiJoinExec`.
 pub type DynamicFilterPublisherRef = Arc<dyn DynamicFilterPublisher>;
+
+/// A hash join's publisher that also resolves each filter in its own task.
+///
+/// A scan in the producing join's task that consumes one of its filters
+/// otherwise waits for every task's build, the coordinator's merge and the
+/// push back before it starts (#534 follow-up). That wait buys nothing: the
+/// task's own build already bounds which probe rows can join here, and the
+/// coordinator's union of every task's build is never tighter. So each
+/// Domain goes to the task's [`DynamicFilterCollector`] first and to the
+/// coordinator after, for consumers in other fragments.
+///
+/// Only for [`crate::hash_join::HashJoinExec`]: it publishes the Domain of
+/// its whole build (or `All`), never a slice of it, which
+/// [`DynamicFilterCollector::resolve_local`] requires. A semi join's
+/// probe-side filters are per hash partition and keep the plain publisher.
+///
+/// [`DynamicFilterCollector`]: crate::DynamicFilterCollector
+/// [`DynamicFilterCollector::resolve_local`]: crate::DynamicFilterCollector::resolve_local
+#[derive(Debug)]
+pub(crate) struct TaskLocalPublisher {
+    pub(crate) inner: DynamicFilterPublisherRef,
+    pub(crate) collector: crate::DynamicFilterCollector,
+}
+
+#[async_trait]
+impl DynamicFilterPublisher for TaskLocalPublisher {
+    fn task_partition_idx(&self) -> u32 {
+        self.inner.task_partition_idx()
+    }
+
+    async fn publish(&self, df_id: DynamicFilterId, domain: Domain) {
+        if !self.collector.is_local(df_id).await {
+            self.collector.resolve_local(df_id, domain.clone()).await;
+        }
+        self.inner.publish(df_id, domain).await;
+    }
+
+    async fn publish_partition(&self, df_id: DynamicFilterId, partition_idx: u32, domain: Domain) {
+        if !self.collector.is_local(df_id).await {
+            self.collector.resolve_local(df_id, domain.clone()).await;
+        }
+        self.inner
+            .publish_partition(df_id, partition_idx, domain)
+            .await;
+    }
+
+    fn resolve_in_task(&self, df_id: DynamicFilterId, domain: &Domain) {
+        // Usually uncontended: the probe has not opened its scans yet. If
+        // the lock is busy, the `publish` that follows resolves it instead.
+        self.collector.try_resolve_local(df_id, domain);
+    }
+}
 
 /// Build a [`Domain`] from one build-side key column for a single
 /// partition.

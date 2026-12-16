@@ -48,20 +48,17 @@ impl TableProvider for StatsTable {
 
 #[tokio::test]
 async fn q09_build_side_swap_would_fire() {
-    let _guard = selective_dim_env_lock().lock().await;
     diagnose("Q09", Q09_SQL).await;
 }
 
 #[tokio::test]
 async fn q21_build_side_swap_would_fire() {
-    let _guard = selective_dim_env_lock().lock().await;
     diagnose("Q21", Q21_SQL).await;
 }
 
 #[tokio::test]
 async fn q21_selective_dim_first_joins_nation_supplier_before_lineitem() {
-    let _guard = selective_dim_env_lock().lock().await;
-    let (logical_plan, stats) = optimized_plan(Q21_SQL).await;
+    let (logical_plan, stats) = optimized_plan(Q21_SQL, true).await;
 
     let first = deepest_left_join(&logical_plan).expect("q21 has an inner join chain");
     assert_eq!(tables(first), vec!["nation", "supplier"]);
@@ -86,14 +83,10 @@ async fn q21_selective_dim_first_joins_nation_supplier_before_lineitem() {
 
 #[tokio::test]
 async fn q09_selective_dim_first_keeps_first_intermediate_small() {
-    let _guard = selective_dim_env_lock().lock().await;
-
-    disable_selective_dim_first_for_test();
-    let (off_plan, off_stats) = optimized_plan_without_env_change(Q09_SQL).await;
+    let (off_plan, off_stats) = optimized_plan(Q09_SQL, false).await;
     let off = join_profile(&off_plan, &off_stats);
 
-    enable_selective_dim_first_for_test();
-    let (logical_plan, stats) = optimized_plan(Q09_SQL).await;
+    let (logical_plan, stats) = optimized_plan(Q09_SQL, true).await;
     let on = join_profile(&logical_plan, &stats);
 
     assert_eq!(
@@ -115,15 +108,11 @@ async fn q09_selective_dim_first_keeps_first_intermediate_small() {
 }
 
 #[tokio::test]
-async fn q08_selective_dim_first_places_region_nation_customer_before_facts() {
-    let _guard = selective_dim_env_lock().lock().await;
-
-    disable_selective_dim_first_for_test();
-    let (off_plan, off_stats) = optimized_plan_without_env_change(Q08_SQL).await;
+async fn q08_selective_dim_first_preserves_the_small_part_join() {
+    let (off_plan, off_stats) = optimized_plan(Q08_SQL, false).await;
     let off = join_profile(&off_plan, &off_stats);
 
-    enable_selective_dim_first_for_test();
-    let (on_plan, on_stats) = optimized_plan_without_env_change(Q08_SQL).await;
+    let (on_plan, on_stats) = optimized_plan(Q08_SQL, true).await;
     let on = join_profile(&on_plan, &on_stats);
 
     println!("\n========== Q08 selective-dim-first diagnosis ==========");
@@ -163,32 +152,56 @@ async fn q08_selective_dim_first_places_region_nation_customer_before_facts() {
     );
 }
 
+/// The local SF30 cost comparison can keep the baseline. Guard the probe side
+/// without pinning the build table or requiring a change of order.
+#[tokio::test]
+async fn q05_keeps_lineitem_on_the_first_join_probe_side() {
+    for enabled in [false, true] {
+        let (plan, _) = optimized_plan(Q05_SQL, enabled).await;
+        let Some(LogicalPlan::Join { left, .. }) = deepest_left_join(&plan) else {
+            panic!("q05 selective_dim_first={enabled} has no join");
+        };
+        assert_eq!(
+            tables(left),
+            ["lineitem"],
+            "q05 selective_dim_first={enabled} probe"
+        );
+    }
+}
+
 #[tokio::test]
 async fn q05_selective_dim_first_is_not_suppressed() {
-    let _guard = selective_dim_env_lock().lock().await;
-
-    disable_selective_dim_first_for_test();
-    let (off_plan, off_stats) = optimized_plan_without_env_change(Q05_SQL).await;
+    let (off_plan, off_stats) = optimized_plan_in_mode(Q05_SQL, false, true).await;
+    let (on_plan, on_stats) = optimized_plan_in_mode(Q05_SQL, true, true).await;
     let off = join_profile(&off_plan, &off_stats);
-
-    enable_selective_dim_first_for_test();
-    let (on_plan, on_stats) = optimized_plan_without_env_change(Q05_SQL).await;
     let on = join_profile(&on_plan, &on_stats);
-
-    println!("\n========== Q05 selective-dim-first diagnosis ==========");
-    print_profile("OFF", &off);
-    print_profile("ON ", &on);
 
     assert_ne!(
         on.order, off.order,
-        "q05 selective-dim-first should not be suppressed; OFF={:?}, ON={:?}",
-        off.order, on.order
+        "distributed Q05 ignored selective-dim-first"
     );
+    assert_eq!(&on.order[..3], &["region", "nation", "supplier"]);
+}
+
+#[tokio::test]
+async fn query_planner_propagates_execution_mode_to_catalog_stats() {
+    let _guard = selective_dim_env_lock().lock().await;
+    let catalog = tpch_sf30_catalog();
+    let stmt = arneb_sql_parser::parse(Q05_SQL).unwrap();
+    for (planner, expected) in [
+        (QueryPlanner::new(&catalog), false),
+        (
+            QueryPlanner::new(&catalog).with_distributed_execution(true),
+            true,
+        ),
+    ] {
+        let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+        assert_eq!(ctx.catalog_stats.is_distributed(), expected);
+    }
 }
 
 async fn diagnose(label: &str, sql: &str) {
-    enable_selective_dim_first_for_test();
-    let (logical_plan, stats) = optimized_plan(sql).await;
+    let (logical_plan, stats) = optimized_plan(sql, true).await;
 
     println!("\n========== {label} INNER-join build-side analysis (factor={FACTOR}) ==========");
     let mut any_fire = false;
@@ -196,15 +209,21 @@ async fn diagnose(label: &str, sql: &str) {
     println!("{label}: partitioned build-side swap WOULD FIRE on >=1 inner join: {any_fire}");
 }
 
-async fn optimized_plan(sql: &str) -> (LogicalPlan, Arc<CatalogStats>) {
-    enable_selective_dim_first_for_test();
-    optimized_plan_without_env_change(sql).await
+async fn optimized_plan(sql: &str, enabled: bool) -> (LogicalPlan, Arc<CatalogStats>) {
+    optimized_plan_in_mode(sql, enabled, false).await
 }
 
-async fn optimized_plan_without_env_change(sql: &str) -> (LogicalPlan, Arc<CatalogStats>) {
+async fn optimized_plan_in_mode(
+    sql: &str,
+    enabled: bool,
+    distributed: bool,
+) -> (LogicalPlan, Arc<CatalogStats>) {
+    let _guard = selective_dim_env_lock().lock().await;
+    let _restore = RestoreSelectiveDim(std::env::var_os(SELECTIVE_DIM_ENV));
+    std::env::set_var(SELECTIVE_DIM_ENV, if enabled { "1" } else { "0" });
     let catalog = tpch_sf30_catalog();
     let stmt = arneb_sql_parser::parse(sql).expect("parse");
-    let planner = QueryPlanner::new(&catalog);
+    let planner = QueryPlanner::new(&catalog).with_distributed_execution(distributed);
     let (logical_plan, ctx) = planner
         .plan_statement_with_context(&stmt)
         .await
@@ -222,13 +241,17 @@ fn selective_dim_env_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn enable_selective_dim_first_for_test() {
-    std::env::set_var("ARNEB_SELECTIVE_DIM_FIRST", "1");
-}
+const SELECTIVE_DIM_ENV: &str = "ARNEB_SELECTIVE_DIM_FIRST";
 
-fn disable_selective_dim_first_for_test() {
-    // The knob now ships ON, so unsetting it no longer disables anything.
-    std::env::set_var("ARNEB_SELECTIVE_DIM_FIRST", "0");
+struct RestoreSelectiveDim(Option<std::ffi::OsString>);
+
+impl Drop for RestoreSelectiveDim {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(value) => std::env::set_var(SELECTIVE_DIM_ENV, value),
+            None => std::env::remove_var(SELECTIVE_DIM_ENV),
+        }
+    }
 }
 
 #[derive(Debug)]

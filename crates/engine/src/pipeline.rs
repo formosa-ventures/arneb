@@ -138,6 +138,15 @@ pub fn admission_label(sql: &str) -> String {
     label
 }
 
+/// Configure the planner for the workers available when planning starts.
+pub fn query_planner<'a>(
+    catalogs: &'a CatalogManager,
+    executor: Option<&dyn DistributedExecutor>,
+) -> QueryPlanner<'a> {
+    QueryPlanner::new(catalogs)
+        .with_distributed_execution(executor.is_some_and(|e| e.has_workers()))
+}
+
 /// Execute the full query pipeline asynchronously, with no per-query memory
 /// limit beyond `memory_pool` itself.
 pub async fn execute_query(
@@ -401,7 +410,7 @@ pub async fn execute_query_capped(
     // decision reads it via `ExecutionContext::catalog_stats()`.
     // `plan_statement(&statement)` discards stats; keeping them
     // costs only an `Arc` clone.
-    let planner = QueryPlanner::new(catalog_manager).with_dialect(dialect);
+    let planner = query_planner(catalog_manager, distributed_executor).with_dialect(dialect);
     let (logical_plan, analyzer_ctx) = planner.plan_statement_with_context(&statement).await?;
     let logical_plan = match (&row_cap, &statement) {
         (Some(cap), arneb_sql_parser::ast::Statement::Query { .. }) => {
@@ -443,7 +452,7 @@ pub async fn execute_query_capped(
 }
 
 /// Optimize, plan physically and run a planned statement: locally, or on
-/// the workers when `distributed_executor` has any. `memory_pool` is the
+/// workers when available at both planning and dispatch. `memory_pool` is the
 /// statement's (already capped) pool, and the catalogs and connectors are
 /// the ones the statement was pinned to.
 pub(crate) async fn execute_logical_plan(
@@ -511,6 +520,11 @@ pub(crate) async fn execute_logical_plan(
         &mut exec_ctx,
     )
     .await?;
+
+    // Workers joining during planning cannot turn a local plan into a
+    // distributed one. Keep the live checks below for workers leaving.
+    let distributed_executor =
+        distributed_executor.filter(|_| analyzer_ctx.catalog_stats.is_distributed());
 
     // Plain EXPLAIN only renders the plan: it runs nothing. It must not
     // resolve the scalar subqueries (that runs them) nor go to the workers
@@ -1833,6 +1847,7 @@ mod tests {
     }
 
     struct MockDistributedExecutor {
+        has_workers: bool,
         batches: Vec<arrow::record_batch::RecordBatch>,
         calls: AtomicUsize,
     }
@@ -1849,7 +1864,72 @@ mod tests {
         }
 
         fn has_workers(&self) -> bool {
-            true
+            self.has_workers
+        }
+    }
+
+    #[tokio::test]
+    async fn planning_uses_worker_availability_for_costing() {
+        let catalogs = CatalogManager::new("memory", "default");
+        let statement = arneb_sql_parser::parse("SELECT 1").unwrap();
+        for workers in [None, Some(false), Some(true)] {
+            let executor = workers.map(|has_workers| MockDistributedExecutor {
+                has_workers,
+                batches: vec![],
+                calls: AtomicUsize::new(0),
+            });
+            let planner = query_planner(
+                &catalogs,
+                executor.as_ref().map(|e| e as &dyn DistributedExecutor),
+            );
+            let (_, ctx) = planner
+                .plan_statement_with_context(&statement)
+                .await
+                .unwrap();
+            assert_eq!(ctx.catalog_stats.is_distributed(), workers == Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_requires_workers_at_both_planning_and_execution() {
+        use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+
+        let catalogs = CatalogManager::new("memory", "default");
+        let registry = ConnectorRegistry::new();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+        let statement = arneb_sql_parser::parse("SELECT 1").unwrap();
+        for (planning, dispatch, expected_calls) in
+            [(false, true, 0), (true, false, 0), (true, true, 1)]
+        {
+            let mut executor = MockDistributedExecutor {
+                has_workers: planning,
+                batches: vec![],
+                calls: AtomicUsize::new(0),
+            };
+            let (plan, ctx) = query_planner(&catalogs, Some(&executor))
+                .plan_statement_with_context(&statement)
+                .await
+                .unwrap();
+            executor.has_workers = dispatch;
+            let (_, batches) = execute_logical_plan(
+                plan,
+                &ctx,
+                &catalogs,
+                &registry,
+                Some(&executor),
+                &pool,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                executor.calls.load(Ordering::SeqCst),
+                expected_calls,
+                "workers at planning={planning}, dispatch={dispatch}"
+            );
+            if expected_calls == 0 {
+                assert_eq!(batches[0].num_rows(), 1);
+            }
         }
     }
 
@@ -1918,6 +1998,7 @@ mod tests {
         )
         .unwrap();
         let executor = MockDistributedExecutor {
+            has_workers: true,
             batches: vec![batch],
             calls: AtomicUsize::new(0),
         };
@@ -1957,6 +2038,7 @@ mod tests {
     #[tokio::test]
     async fn correlated_scalar_subquery_is_left_for_local_resolution() {
         let executor = MockDistributedExecutor {
+            has_workers: true,
             batches: vec![],
             calls: AtomicUsize::new(0),
         };

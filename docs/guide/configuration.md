@@ -100,7 +100,7 @@ runs the in-binary defaults.
 |------|---------|--------------|--------------|
 | Grace hash join | on | `ARNEB_GRACE_HJ=0` | A hash join that has to spill partitions both sides by hash instead of re-scanning the probe side once per build chunk. Since v0.3.4 this covers every join type and joins with a residual predicate, not only inner joins without one; with it off, those joins collect their build side whole. |
 | Grace pass-2 chunk floor | 1 MiB | `ARNEB_GRACE_CHUNK_FLOOR_BYTES=0` | When the pool refuses a spilled build partition's reload, the join still loads up to this many bytes per chunk (past the query cap, at most this much per join stream), so a held pool does not read the probe partition again for every ~1 000-row spilled batch. Set a byte count to change it. |
-| Selective-dim-first join order | on | `ARNEB_SELECTIVE_DIM_FIRST=0` | Join-order scoring charges each left-deep intermediate at full cardinality, so filtered dimensions join before the fact table. |
+| Selective-dim-first join order | on | `ARNEB_SELECTIVE_DIM_FIRST=0` | Prefers an eligible selective-dimension chain. Local planning can keep a cheaper order that avoids building a hash table on the largest input. |
 | Eager aggregation | on | `ARNEB_EAGER_AGG=0` | Pre-aggregates below a join when the group keys are the join keys (q13: orders 45M → 4.5M rows before the join). |
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
 | Partial aggregate over a join | on | `ARNEB_PARTIAL_AGG_OVER_JOIN=0` | Runs the partial aggregate inside the join's fragment, so each join task sends its aggregated partials instead of every joined row through the exchange (`SELECT count(*)` over a lineitem self-join at SF1: 1.8 billion rows → 1 per task; worker memory 2.7 GB → 0.2 GB). |
@@ -124,6 +124,31 @@ runs the in-binary defaults.
 | Spill free-space floor | `1073741824` bytes (1 GiB) | `ARNEB_SPILL_MIN_FREE_BYTES=<bytes>` (`0` disables) | A spill write that would leave less than this free on the spill directory's filesystem (the OS temp dir, `TMPDIR`) fails the query instead of filling the disk under the rest of the host. The worker logs the failed task with a `spill disk full` error that names the limit; the client gets `53200` when that error reaches it directly (standalone), and on a cluster it can arrive wrapped in the downstream fragment's error. |
 | Spill byte limit | none | `ARNEB_SPILL_MAX_BYTES=<bytes>` | Most spill data one node holds at once, across all its queries; a write past it fails the query the same way, with a `spill limit exceeded` error. Spill files are removed, and their bytes released, as soon as the query that wrote them ends. |
 | CTE self-aggregate window | on | `ARNEB_CTE_SELF_AGG_WINDOW=0` | A CTE referenced both directly and in a `col >= (SELECT MAX(col) FROM cte)` subquery is computed once as a window (q15). |
+
+The TPC-H Q05 speedup applies to standalone and embedded execution only.
+Distributed planning keeps the existing selective-dimension rule. With the
+SF30 test statistics and selective-dim-first enabled, distributed Q05 still
+starts with `region`, `nation`, and `supplier`. The fragmenter can swap
+inputs or broadcast a filtered dimension.
+
+On a coordinator, a query planned without workers stays local even if a
+worker registers before dispatch. If all workers leave before dispatch,
+the coordinator can still run the plan locally.
+
+For local execution, the normal left-deep order can take precedence if all
+leaves have scan row counts, it moves the largest estimated input from a
+hash build to the first probe, and its estimated cost is at least 20% lower.
+
+The planner preserves an opportunity for a later build to filter a
+multi-partition fact scan. This applies when the first build in the normal
+order has a single column-to-literal equality filter, the fact has at least
+100 times as many estimated rows as that filtered build, and the inputs
+join directly on matching `Int32`, `Int64`, or `Date32` keys. Missing
+distinct counts do not rule out this opportunity.
+
+Setting `ARNEB_DISABLE_DF` to any value disables this scan-filter safeguard.
+Set or unset it consistently on the coordinator and workers, since each
+process reads its own environment.
 
 `ARNEB_NARROW_KEYS` is deliberately **not** a default: its column allowlist is a
 TPC-H-specific stopgap for the Hive connector's missing plan-time min/max stats.

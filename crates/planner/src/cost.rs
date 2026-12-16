@@ -42,6 +42,7 @@ pub const DEFAULT_TABLE_SIZE: u64 = 10_000;
 pub struct CatalogStats {
     tables: HashMap<TableReference, Arc<TableStatistics>>,
     parallelism: u64,
+    distributed: bool,
 }
 
 impl Default for CatalogStats {
@@ -49,6 +50,7 @@ impl Default for CatalogStats {
         Self {
             tables: HashMap::new(),
             parallelism: DEFAULT_PLANNING_PARALLELISM,
+            distributed: false,
         }
     }
 }
@@ -71,6 +73,16 @@ impl CatalogStats {
     /// [`DEFAULT_PLANNING_PARALLELISM`].
     pub fn parallelism(&self) -> u64 {
         self.parallelism
+    }
+
+    pub(crate) fn with_distributed_execution(mut self, distributed: bool) -> Self {
+        self.distributed = distributed;
+        self
+    }
+
+    /// Whether the cost model expects the query to run on workers.
+    pub fn is_distributed(&self) -> bool {
+        self.distributed
     }
 
     /// Returns the statistics for `reference`, or `None`.
@@ -468,9 +480,14 @@ pub fn selinger_cost(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
     selinger_cost_inner(plan, stats, outermost)
 }
 
-/// Enables a join-order scoring mode that charges each left-deep join's
-/// intermediate output at full cardinality. Default ON.
+/// Enables selective-dimension candidate selection and the scoring
+/// adjustment for qualifying joins. Default on.
 pub fn selective_dim_first_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = crate::analyzer::join_reorder::test_selective_dim_first_override() {
+        return enabled;
+    }
+
     // Read per call, not cached: the suite flips this variable between tests
     // and each call must observe the current value.
     std::env::var("ARNEB_SELECTIVE_DIM_FIRST")

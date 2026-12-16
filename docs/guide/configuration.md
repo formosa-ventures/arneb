@@ -99,6 +99,7 @@ runs the in-binary defaults.
 | Knob | Default | Disable with | What it does |
 |------|---------|--------------|--------------|
 | Grace hash join | on | `ARNEB_GRACE_HJ=0` | A hash join that has to spill partitions both sides by hash instead of re-scanning the probe side once per build chunk. Since v0.3.4 this covers every join type and joins with a residual predicate, not only inner joins without one; with it off, those joins collect their build side whole. |
+| Grace pass-2 chunk floor | 1 MiB | `ARNEB_GRACE_CHUNK_FLOOR_BYTES=0` | When the pool refuses a spilled build partition's reload, the join still loads up to this many bytes per chunk (past the query cap, at most this much per join stream), so a held pool does not read the probe partition again for every ~1 000-row spilled batch. Set a byte count to change it. |
 | Selective-dim-first join order | on | `ARNEB_SELECTIVE_DIM_FIRST=0` | Join-order scoring charges each left-deep intermediate at full cardinality, so filtered dimensions join before the fact table. |
 | Eager aggregation | on | `ARNEB_EAGER_AGG=0` | Pre-aggregates below a join when the group keys are the join keys (q13: orders 45M → 4.5M rows before the join). |
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |

@@ -340,6 +340,8 @@ pub(crate) struct ProfileInfo {
 pub(crate) struct AggregateOutputStream {
     schema: SchemaRef,
     source: Option<Box<dyn OutputSource>>,
+    slice: crate::coop::TimeSlice,
+    pending: Option<Result<RecordBatch, ArnebError>>,
     in_flight: MemoryReservation,
     profile: ProfileInfo,
     first_batch_ms: Option<u64>,
@@ -357,6 +359,8 @@ impl AggregateOutputStream {
         Box::pin(Self {
             schema,
             source: Some(source),
+            slice: crate::coop::TimeSlice::new(),
+            pending: None,
             in_flight: MemoryConsumer::new("HashAggregateExec.output").register(pool),
             profile,
             first_batch_ms: None,
@@ -390,13 +394,17 @@ impl AggregateOutputStream {
 impl Stream for AggregateOutputStream {
     type Item = Result<RecordBatch, ArnebError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(item) = self.pending.take() {
+            self.slice = crate::coop::TimeSlice::new();
+            return Poll::Ready(Some(item));
+        }
         // The consumer has taken the previous batch.
         self.in_flight.free();
         let Some(source) = self.source.as_mut() else {
             return Poll::Ready(None);
         };
-        match source.next_batch() {
+        let item = match source.next_batch() {
             Ok(Some(batch)) => {
                 // Forced: the batch exists either way, and recording it lets
                 // spilling consumers see it.
@@ -406,18 +414,27 @@ impl Stream for AggregateOutputStream {
                 if self.first_batch_ms.is_none() {
                     self.first_batch_ms = Some(self.profile.started.elapsed().as_millis() as u64);
                 }
-                Poll::Ready(Some(Ok(batch)))
+                Ok(batch)
             }
             Ok(None) => {
                 self.source = None;
                 self.report();
-                Poll::Ready(None)
+                return Poll::Ready(None);
             }
             Err(err) => {
                 self.source = None;
                 self.reported = true;
-                Poll::Ready(Some(Err(err.into())))
+                Err(err.into())
             }
+        };
+        // Reloading a partition can use up the slice. Keep the result
+        // (and its reservation) until the runtime polls us again.
+        if self.slice.expired() {
+            self.pending = Some(item);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Some(item))
         }
     }
 }

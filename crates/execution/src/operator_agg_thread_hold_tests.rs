@@ -17,6 +17,14 @@ impl Drop for AggSpillGuard {
     }
 }
 
+/// Clears the thread's time-slice override on drop.
+struct TimeSliceGuard;
+impl Drop for TimeSliceGuard {
+    fn drop(&mut self) {
+        crate::coop::set_time_slice_for_test(None);
+    }
+}
+
 /// A stream that returns `Pending` once before each batch, as a stream
 /// fed by an exchange or a scan does, so a consumer of it gives the
 /// thread back between input batches.
@@ -35,6 +43,7 @@ struct Ticks {
     count: std::sync::atomic::AtomicU64,
     partitions_left: std::sync::atomic::AtomicUsize,
     at_input_end: std::sync::atomic::AtomicU64,
+    input_ended_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl futures::Stream for YieldingBatches {
@@ -57,6 +66,7 @@ impl futures::Stream for YieldingBatches {
             if self.ticks.partitions_left.fetch_sub(1, Ordering::SeqCst) == 1 {
                 let now = self.ticks.count.load(Ordering::SeqCst);
                 self.ticks.at_input_end.store(now, Ordering::SeqCst);
+                *self.ticks.input_ended_at.lock().unwrap() = Some(std::time::Instant::now());
             }
         }
         std::task::Poll::Ready(next.map(Ok))
@@ -111,9 +121,11 @@ impl ExecutionPlan for YieldingInput {
 /// input partitions, declared hash-partitioned on `k` when `hashed` (the
 /// final aggregate after an exchange) or of unknown layout otherwise.
 /// Every key in `0..groups` appears twice, first ascending then
-/// descending, in batches of 8192 rows dealt to the partitions in turn.
+/// descending, in batches of `batch_rows` rows dealt to the partitions in
+/// turn.
 fn count_sum_over_yielding_input(
     groups: i32,
+    batch_rows: usize,
     partitions: usize,
     hashed: bool,
     pool: Arc<dyn crate::memory_pool::MemoryPool>,
@@ -128,7 +140,7 @@ fn count_sum_over_yielding_input(
     let schema = crate::datasource::column_info_to_arrow_schema(&columns);
     let keys: Vec<i32> = (0..groups).chain((0..groups).rev()).collect();
     let mut batches: Vec<Vec<RecordBatch>> = vec![Vec::new(); partitions];
-    for (i, chunk) in keys.chunks(8192).enumerate() {
+    for (i, chunk) in keys.chunks(batch_rows).enumerate() {
         let v: Vec<i64> = chunk.iter().map(|&k| i64::from(k)).collect();
         batches[i % partitions].push(
             RecordBatch::try_new(
@@ -188,11 +200,11 @@ fn count_sum_over_yielding_input(
 /// ran, with a consumer that gives the thread back after each batch (as
 /// one that sends to a full bounded channel does). Returns how often
 /// the yielding task ran between the end of the last input partition and
-/// the first output batch, and the output.
+/// the first output batch, how long that stretch took, and the output.
 async fn ticks_before_first_output(
     agg: &HashAggregateExec,
     ticks: Arc<Ticks>,
-) -> (u64, Vec<RecordBatch>) {
+) -> (u64, std::time::Duration, Vec<RecordBatch>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let done = Arc::new(AtomicBool::new(false));
     let ticker = tokio::spawn({
@@ -208,8 +220,10 @@ async fn ticks_before_first_output(
     let mut stream = agg.execute(0).await.unwrap();
     let mut batches = Vec::new();
     let mut at_first_output = None;
+    let mut first_output_at = None;
     while let Some(batch) = futures::StreamExt::next(&mut stream).await {
         at_first_output.get_or_insert(ticks.count.load(Ordering::SeqCst));
+        first_output_at.get_or_insert_with(std::time::Instant::now);
         batches.push(batch.unwrap());
         tokio::task::yield_now().await;
     }
@@ -221,8 +235,13 @@ async fn ticks_before_first_output(
         "every input partition was read to its end"
     );
     let at_input_end = ticks.at_input_end.load(Ordering::SeqCst);
+    let input_ended_at = ticks.input_ended_at.lock().unwrap().expect("input ended");
+    let took = first_output_at.map_or(std::time::Duration::ZERO, |t| {
+        t.saturating_duration_since(input_ended_at)
+    });
     (
         at_first_output.unwrap_or(at_input_end) - at_input_end,
+        took,
         batches,
     )
 }
@@ -257,6 +276,11 @@ fn count_sum_of(batches: &[RecordBatch]) -> Vec<(i32, i64, i64)> {
 async fn a_spilling_multi_partition_aggregate_does_not_hold_the_thread_while_it_merges() {
     set_agg_spill_for_test(Some(true));
     let _reset = AggSpillGuard;
+    // A zero time slice yields at every chance, so the count below
+    // measures where the merge gives the thread back, not how fast this
+    // machine is.
+    crate::coop::set_time_slice_for_test(Some(std::time::Duration::ZERO));
+    let _slice = TimeSliceGuard;
     for hashed in [false, true] {
         let mut ran_per_size = Vec::new();
         for groups in [100_000, 200_000] {
@@ -270,12 +294,13 @@ async fn a_spilling_multi_partition_aggregate_does_not_hold_the_thread_while_it_
             // overflow to disk (25 or 49 input batches).
             let agg = count_sum_over_yielding_input(
                 groups,
+                8192,
                 4,
                 hashed,
                 Arc::new(crate::memory_pool::GreedyMemoryPool::new(256 << 10)),
                 ticks.clone(),
             );
-            let (ran, batches) = ticks_before_first_output(&agg, ticks).await;
+            let (ran, _, batches) = ticks_before_first_output(&agg, ticks).await;
             assert_eq!(
                 count_sum_of(&batches),
                 expected,
@@ -295,4 +320,173 @@ async fn a_spilling_multi_partition_aggregate_does_not_hold_the_thread_while_it_
              the rows)"
         );
     }
+}
+
+/// The merge gives the thread back through the shared time slice
+/// (`crate::coop`), not after every partial and every replayed batch:
+/// each yield also polls the runtime's I/O and timer driver, and at
+/// SF30 the replay is thousands of batches per partition. With a slice
+/// longer than the whole merge, the merge does not yield at all, and
+/// the result stays exact.
+#[tokio::test(flavor = "current_thread")]
+async fn a_spilling_merge_yields_through_the_time_slice_not_per_batch() {
+    set_agg_spill_for_test(Some(true));
+    let _reset = AggSpillGuard;
+    crate::coop::set_time_slice_for_test(Some(std::time::Duration::from_secs(3600)));
+    let _slice = TimeSliceGuard;
+    for hashed in [false, true] {
+        let groups = 200_000;
+        let expected: Vec<(i32, i64, i64)> =
+            (0..groups).map(|k| (k, 2, 2 * i64::from(k))).collect();
+        let ticks = Arc::new(Ticks::default());
+        ticks
+            .partitions_left
+            .store(4, std::sync::atomic::Ordering::SeqCst);
+        let agg = count_sum_over_yielding_input(
+            groups,
+            8192,
+            4,
+            hashed,
+            Arc::new(crate::memory_pool::GreedyMemoryPool::new(256 << 10)),
+            ticks.clone(),
+        );
+        let (ran, took, batches) = ticks_before_first_output(&agg, ticks).await;
+        assert_eq!(count_sum_of(&batches), expected, "hashed={hashed}");
+        assert_eq!(
+            ran, 0,
+            "hashed={hashed}: with a one-hour time slice, other tasks still ran {ran} times \
+             in the {took:?} between the end of the input and the first output batch"
+        );
+    }
+}
+
+/// An aggregate's output source whose every batch costs `per_batch` of
+/// CPU, as the reload of one spilled grace partition does, and that
+/// fails instead of producing batch number `fail_at` (counted from 0).
+struct SlowOutput {
+    schema: arrow::datatypes::SchemaRef,
+    left: usize,
+    produced: usize,
+    fail_at: Option<usize>,
+    per_batch: std::time::Duration,
+}
+
+impl crate::agg_output::OutputSource for SlowOutput {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < self.per_batch {
+            std::hint::spin_loop();
+        }
+        if self.fail_at == Some(self.produced) {
+            self.left = 0;
+            return Err(ExecutionError::InvalidOperation(
+                "reload failed".to_string(),
+            ));
+        }
+        self.left -= 1;
+        self.produced += 1;
+        let k = arrow::array::Int32Array::from(vec![i32::try_from(self.produced).unwrap()]);
+        Ok(Some(
+            RecordBatch::try_new(self.schema.clone(), vec![Arc::new(k)]).unwrap(),
+        ))
+    }
+}
+
+/// Drives an `AggregateOutputStream` over a [`SlowOutput`] of `batches`
+/// batches of 3 ms each with a consumer that asks for the next batch as
+/// soon as it has one, next to a task that only yields. Returns how
+/// often that task ran before the stream ended, and the stream's items
+/// (`Ok(k)` or `Err(message)`).
+async fn ticks_while_output_runs(
+    batches: usize,
+    fail_at: Option<usize>,
+) -> (u64, Vec<Result<i32, String>>) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+        arrow::datatypes::Field::new("k", arrow::datatypes::DataType::Int32, false),
+    ]));
+    let source = SlowOutput {
+        schema: schema.clone(),
+        left: batches,
+        produced: 0,
+        fail_at,
+        per_batch: std::time::Duration::from_millis(3),
+    };
+    let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+        Arc::new(crate::memory_pool::GreedyMemoryPool::new(1 << 30));
+    let mut stream = crate::agg_output::AggregateOutputStream::boxed(
+        schema,
+        Box::new(source),
+        pool,
+        crate::agg_output::ProfileInfo {
+            started: std::time::Instant::now(),
+            partition: 0,
+            n_input_partitions: 1,
+        },
+    );
+    let done = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicU64::new(0));
+    let ticker = tokio::spawn({
+        let done = done.clone();
+        let count = count.clone();
+        async move {
+            while !done.load(Ordering::SeqCst) {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let mut items = Vec::new();
+    while let Some(item) = futures::StreamExt::next(&mut stream).await {
+        items.push(match item {
+            Ok(batch) => Ok(batch
+                .column(0)
+                .as_primitive::<datatypes::Int32Type>()
+                .value(0)),
+            Err(err) => Err(err.to_string()),
+        });
+    }
+    let ran = count.load(Ordering::SeqCst);
+    done.store(true, Ordering::SeqCst);
+    ticker.await.unwrap();
+    (ran, items)
+}
+
+/// A spilled aggregate builds each output batch by reloading a grace
+/// partition from disk inside the synchronous `next_batch`. With a
+/// consumer that polls again as soon as it gets a batch, every
+/// partition's reload would run inside one poll and hold the thread for
+/// the whole output (#542 lists the reload next to the replay as a
+/// source of 20-40 s stalls). The output stream must give the thread
+/// back once a time slice of such work has passed, and deliver every
+/// batch in order.
+#[tokio::test(flavor = "current_thread")]
+async fn aggregate_output_gives_the_thread_back_between_slow_batches() {
+    let (ran, items) = ticks_while_output_runs(20, None).await;
+    assert_eq!(items, (1..=20).map(Ok).collect::<Vec<_>>());
+    // 20 batches of 3 ms are 60 ms of work: six 10 ms slices.
+    assert!(
+        ran >= 2,
+        "another task ran {ran} times during 60 ms of output work (want at least 2)"
+    );
+}
+
+/// The failure path: a reload that fails after the slice is used up
+/// still reaches the consumer, after the batches before it, and the
+/// stream ends there.
+#[tokio::test(flavor = "current_thread")]
+async fn aggregate_output_delivers_a_failed_reload_after_giving_the_thread_back() {
+    let (ran, items) = ticks_while_output_runs(20, Some(8)).await;
+    let expected: Vec<Result<i32, String>> = (1..=8).map(Ok).collect();
+    assert_eq!(items[..8], expected[..], "the batches before the failure");
+    assert_eq!(items.len(), 9, "one error, then the end: {items:?}");
+    let err = items[8].clone().unwrap_err();
+    assert!(err.contains("reload failed"), "{err}");
+    assert!(
+        ran >= 1,
+        "another task ran {ran} times during 27 ms of output work (want at least 1)"
+    );
 }

@@ -3404,10 +3404,11 @@ impl HashAggregateExec {
         }
 
         let mut overflow = Vec::new();
+        let mut slice = crate::coop::TimeSlice::new();
         let mut partials = partials.into_iter();
         while let Some(partial) = partials.next() {
             if spill {
-                tokio::task::yield_now().await;
+                slice.tick().await;
             }
             // An input partition with zero rows never initialised its key
             // storage, so it yields zero key columns; feeding that to the
@@ -3469,7 +3470,7 @@ impl HashAggregateExec {
                             )
                         })?;
                         return self
-                            .state_grace(&columns, states, overflow, aggr_info)
+                            .state_grace(&columns, states, overflow, aggr_info, slice)
                             .await;
                     }
                     Err(err) => return Err(err),
@@ -3549,7 +3550,7 @@ impl HashAggregateExec {
                 let batch = batch?;
                 let (keys, inputs) = batch.columns().split_at(n_keys);
                 grace.route(keys.to_vec(), inputs.to_vec())?;
-                tokio::task::yield_now().await;
+                slice.tick().await;
             }
         }
         grace.finish(self, aggr_info)
@@ -3564,6 +3565,7 @@ impl HashAggregateExec {
         states: Vec<crate::agg_state_grace::StateTable>,
         overflow: Vec<crate::spill::SpillFile>,
         aggr_info: &[AggrInfo],
+        mut slice: crate::coop::TimeSlice,
     ) -> Result<Box<dyn OutputSource>, ExecutionError> {
         let fields = columns
             .fields()
@@ -3581,7 +3583,7 @@ impl HashAggregateExec {
         for file in overflow {
             for batch in file.open_reader()? {
                 grace.add_rows(batch?.columns())?;
-                tokio::task::yield_now().await;
+                slice.tick().await;
             }
         }
         grace.finish(

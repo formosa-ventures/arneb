@@ -372,8 +372,8 @@ fn try_rewrite_aggregate(
 ///   the join selective and lets its dynamic filter prune the fact scan.
 ///   The filter is tagged on the fact scan below the per-key sum too, but
 ///   it only reaches that scan when the join publishes it to the scan's
-///   task (`ARNEB_DISTRIBUTED_DF` and `ARNEB_BROADCAST_DF`, both off by
-///   default). Without them the sum reads the whole fact (#526).
+///   task (`ARNEB_DISTRIBUTED_DF`, off by default and read on the
+///   coordinator). Without it the sum reads the whole fact (#526).
 /// - Statistics do not show that the fold reduces the fact; see
 ///   [`fold_reduces_fact`].
 fn dimension_case_sum(

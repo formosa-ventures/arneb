@@ -12,6 +12,7 @@ mod manage;
 pub mod mcp;
 mod metrics;
 mod oauth_metadata;
+mod openapi;
 pub mod privilege;
 mod reseed;
 mod rules;

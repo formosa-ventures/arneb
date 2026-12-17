@@ -78,6 +78,7 @@ pub struct Identity {
 pub const PUBLIC_ROUTES: &[(Option<Method>, &str)] = &[
     (None, "/api/v1/info"),
     (None, "/api/v2/health"),
+    (Some(Method::GET), "/api/v2/openapi.json"),
     (Some(Method::POST), "/api/v2/sessions"),
 ];
 

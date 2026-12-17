@@ -1894,6 +1894,56 @@ mod tests {
         assert_eq!(int_values(&batches), (0..50_000).collect::<Vec<_>>());
     }
 
+    /// #557: with no connection runtime (`ARNEB_FLIGHT_IO_THREADS=0`) a
+    /// Flight connection is opened and driven on the caller's runtime, as
+    /// before #530; with one, nothing of it is left on the caller's
+    /// runtime. Counted by the tasks alive on each runtime, with the
+    /// server on a third.
+    #[test]
+    fn a_flight_connection_lives_on_the_runtime_it_is_given() {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (addr, _server) = server_rt.block_on(start_server_at(FlightState::new()));
+        let url = format!("http://127.0.0.1:{}", addr.port());
+        let conn_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let caller_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let peer =
+            crate::security::FlightPeer::new(&url, &crate::ClusterSecurity::default()).unwrap();
+        let alive = |rt: &tokio::runtime::Handle| rt.metrics().num_alive_tasks();
+
+        caller_rt.block_on(async {
+            let caller = tokio::runtime::Handle::current();
+            let (caller_before, conn_before) = (alive(&caller), alive(conn_rt.handle()));
+            let on_conn = peer.connect_on(Some(conn_rt.handle())).await.unwrap();
+            let lazy_on_conn = peer.connect_lazy_on(Some(conn_rt.handle()));
+            assert_eq!(alive(&caller), caller_before, "nothing on the caller");
+            assert!(alive(conn_rt.handle()) >= conn_before + 2);
+
+            let on_caller = peer.connect_on(None).await.unwrap();
+            assert!(
+                alive(&caller) > caller_before,
+                "the connect task is the caller's"
+            );
+            let after_connect = alive(&caller);
+            let lazy_on_caller = peer.connect_lazy_on(None);
+            assert!(
+                alive(&caller) > after_connect,
+                "so is the lazy channel's worker"
+            );
+            drop((on_conn, lazy_on_conn, on_caller, lazy_on_caller));
+        });
+    }
+
     /// #140 review: a break before the response headers fails the `do_get`
     /// call itself (no stream yet). A broadcast ticket is reconnected and
     /// read in full.

@@ -18,6 +18,36 @@ use arneb_common::error::ConnectorError;
 /// (Parquet decoding stays with the reader), so two are plenty.
 const STORAGE_IO_RUNTIME_THREADS: usize = 2;
 
+/// Worker threads of [`storage_io_runtime`]: `ARNEB_S3_IO_THREADS`, default
+/// [`STORAGE_IO_RUNTIME_THREADS`]. `0` turns the runtime off: S3 requests
+/// then run on the runtime that polls the read, as before #542. Read once
+/// and logged on `arneb::config`; a value that does not parse is reported
+/// and the default used.
+fn storage_io_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let raw = std::env::var("ARNEB_S3_IO_THREADS").ok();
+        let value = match raw.as_deref().map(|s| s.trim().parse::<usize>()) {
+            Some(Ok(n)) => n,
+            Some(Err(_)) => {
+                tracing::warn!(
+                    target: "arneb::config",
+                    value = raw.as_deref().unwrap_or_default(),
+                    "ARNEB_S3_IO_THREADS is not a thread count; using the default"
+                );
+                STORAGE_IO_RUNTIME_THREADS
+            }
+            None => STORAGE_IO_RUNTIME_THREADS,
+        };
+        tracing::info!(
+            target: "arneb::config",
+            s3_io_threads = value,
+            "ARNEB_S3_IO_THREADS effective value (default 2; 0 runs S3 requests on the caller's runtime)"
+        );
+        value
+    })
+}
+
 /// The runtime that drives every S3 request's connection and body (#542).
 ///
 /// The object_store client otherwise does its HTTP I/O on the runtime of
@@ -35,7 +65,7 @@ fn storage_io_runtime() -> &'static tokio::runtime::Handle {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(STORAGE_IO_RUNTIME_THREADS)
+                .worker_threads(storage_io_threads().max(1))
                 .thread_name("arneb-storage-io")
                 .enable_all()
                 .build()
@@ -323,14 +353,15 @@ impl StorageRegistry {
             }
         }
 
-        let store = builder
-            .with_http_connector(SpawnedReqwestConnector::new(storage_io_runtime().clone()))
-            .build()
-            .map_err(|e| {
-                ConnectorError::ConnectionFailed(format!(
-                    "Failed to create S3 client for '{bucket}': {e}"
-                ))
-            })?;
+        if storage_io_threads() > 0 {
+            builder = builder
+                .with_http_connector(SpawnedReqwestConnector::new(storage_io_runtime().clone()));
+        }
+        let store = builder.build().map_err(|e| {
+            ConnectorError::ConnectionFailed(format!(
+                "Failed to create S3 client for '{bucket}': {e}"
+            ))
+        })?;
 
         Ok(Arc::new(store))
     }

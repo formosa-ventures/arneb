@@ -327,8 +327,9 @@ spill budget. Parquet scans cannot spill: when the query is at its limit they
 read fewer splits at once instead of failing, down to one split per scan, so
 a query can go past the limit by about one row group per scan running at
 once (see `ARNEB_SCAN_BACKPRESSURE` above). S3 requests run on a small
-runtime of their own, so a response body keeps arriving while the query's
-execution is busy; a body the scan has not read yet is buffered there,
+runtime of their own (`ARNEB_S3_IO_THREADS` threads, default 2; `0` runs
+them on the query's runtime instead), so a response body keeps arriving
+while the query's execution is busy; a body the scan has not read yet is buffered there,
 outside the limit. At SF30 that is up to one Parquet split buffer (30–40
 MB) per open range read by a scan that has stalled.
 

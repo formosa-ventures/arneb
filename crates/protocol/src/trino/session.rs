@@ -70,6 +70,9 @@ pub(crate) struct ClientSession {
     pub(crate) properties: Vec<(String, String)>,
     /// `X-Trino-Prepared-Statement` name → SQL text.
     pub(crate) prepared: Vec<(String, String)>,
+    /// Refuse writes in this session (agent guardrail; the Trino protocol
+    /// never sets it).
+    pub(crate) read_only: bool,
 }
 
 fn header<'a>(headers: &'a HeaderMap, family: HeaderFamily, suffix: &str) -> Option<&'a str> {
@@ -151,6 +154,7 @@ impl ClientSession {
             client_info: header(headers, family, "Client-Info").map(str::to_string),
             properties: key_values(headers, family, "Session"),
             prepared: key_values(headers, family, "Prepared-Statement"),
+            read_only: false,
         }
     }
 
@@ -167,7 +171,14 @@ impl ClientSession {
             client_info: None,
             properties: Vec::new(),
             prepared: Vec::new(),
+            read_only: false,
         }
+    }
+
+    /// The same session, refusing writes when `on`.
+    pub(crate) fn with_read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
+        self
     }
 
     pub(crate) fn prepared_statement(&self, name: &str) -> Option<&str> {

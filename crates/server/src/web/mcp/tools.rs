@@ -132,6 +132,17 @@ struct SubmitArgs {
     schema: Option<String>,
     /// Rows to keep for fetching (default {default_max_rows}, at most {max_rows}).
     max_rows: Option<usize>,
+    /// Refuse the statement before it runs when its tables are estimated to
+    /// hold more than this many bytes (explain_query's
+    /// estimated_scan_bytes). Default: the server's budget, if any; never
+    /// above it.
+    max_scan_bytes: Option<u64>,
+    /// Refuse writes in this statement (default false).
+    read_only: Option<bool>,
+    /// Tags shown with the query to operators (system.runtime.queries, the
+    /// audit log): key to value, such as task = weekly-report. `agent`
+    /// defaults to your MCP client's name.
+    tags: Option<std::collections::BTreeMap<String, String>>,
     /// Milliseconds to wait for the statement to finish before answering
     /// (default 0, at most {max_wait_ms}).
     wait_ms: Option<u64>,
@@ -463,6 +474,24 @@ struct UpdateSettingsArgs {
 }
 
 /// A tool result for a service outcome: the body, or the error envelope.
+/// The MCP client's name, as a tag value: `clientInfo.name` from the
+/// session's `initialize` (stdio), else the `X-Arneb-Agent` header (the
+/// HTTP endpoint is stateless, so `arneb mcp --url` forwards the name its
+/// client gave in that header). `None` when neither is there (or blank).
+fn client_name(ctx: &RequestContext<RoleServer>) -> Option<String> {
+    // Over HTTP the session's peer info is a stand-in (each request is
+    // served without the client's `initialize`), so only the header counts.
+    if let Some(parts) = ctx.extensions.get::<axum::http::request::Parts>() {
+        let header = parts.headers.get(AGENT_HEADER)?.to_str().ok()?;
+        return arneb_protocol::agent::tag_value(header);
+    }
+    let info = ctx.peer.peer_info()?;
+    arneb_protocol::agent::tag_value(&info.client_info.name)
+}
+
+/// The header naming the MCP client on `/mcp` (see [`client_name`]).
+pub(crate) const AGENT_HEADER: &str = "x-arneb-agent";
+
 fn respond<T: Serialize>(outcome: Result<T, ApiError>) -> Result<CallToolResult, ErrorData> {
     match outcome {
         Ok(body) => ok(&body),
@@ -767,12 +796,22 @@ impl ArnebMcp {
             async {
                 let svc = service(&self.state)?;
                 let wait: Duration = wait(svc, a.wait_ms)?;
+                let mut tags = a.tags.unwrap_or_default();
+                if !tags.contains_key("agent") {
+                    if let Some(name) = client_name(&ctx) {
+                        tags.insert("agent".to_string(), name);
+                    }
+                }
                 let req = SubmitRequest {
                     sql: a.sql,
                     catalog: a.catalog,
                     schema: a.schema,
                     max_rows: a.max_rows,
+                    max_scan_bytes: a.max_scan_bytes,
+                    read_only: a.read_only.unwrap_or(false),
+                    tags,
                 };
+
                 let page_bytes = Some(self.page_bytes(svc));
                 Ok((svc.submit(&who.user, req, wait, page_bytes).await?, None))
             }
@@ -2169,6 +2208,100 @@ mod tests {
         .await;
         assert_eq!(s["state"], "failed", "{s}");
         assert_eq!(s["error"]["code"], "forbidden", "{s}");
+    }
+
+    /// `submit_query` passes the guardrail arguments through, and tags its
+    /// query `agent=<client>` from the `X-Arneb-Agent` header unless the
+    /// call names an agent itself.
+    #[tokio::test]
+    async fn submit_query_guardrails_and_agent_tag() {
+        let f = fixture(false);
+        let s = tool_ok(
+            &f,
+            "alice",
+            "submit_query",
+            json!({"sql":"CREATE TABLE memory.default.t AS SELECT 1 AS x","wait_ms":5000,
+                   "read_only":true}),
+        )
+        .await;
+        assert_eq!(s["state"], "failed", "{s}");
+        assert_eq!(s["error"]["code"], "forbidden", "{s}");
+        let e = tool_err(
+            &f,
+            "alice",
+            "submit_query",
+            json!({"sql":"SELECT 1","max_scan_bytes":0}),
+        )
+        .await;
+        assert_eq!(e["code"], "invalid_argument", "{e}");
+
+        let call = |args: Value| {
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                              "params":{"name":"submit_query","arguments":args}});
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:6432")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-06-18")
+                .header("x-arneb-user", "alice")
+                .header("x-arneb-agent", "claude-code")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let tags_of = |sql: &str| {
+            f.tracker
+                .list_queries(None)
+                .into_iter()
+                .find(|q| q.sql == sql)
+                .map(|q| q.tags)
+                .unwrap()
+        };
+        let resp = f
+            .router
+            .clone()
+            .oneshot(call(json!({"sql":"SELECT 1","wait_ms":5000})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            tags_of("SELECT 1"),
+            arneb_scheduler::QueryTags::from([("agent".into(), "claude-code".into())])
+        );
+        let resp = f
+            .router
+            .clone()
+            .oneshot(call(json!({"sql":"SELECT 2","wait_ms":5000,
+                                 "tags":{"agent":"mine","task":"report"}})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            tags_of("SELECT 2"),
+            arneb_scheduler::QueryTags::from([
+                ("agent".into(), "mine".into()),
+                ("task".into(), "report".into())
+            ])
+        );
+        // No header and no tags: untagged.
+        tool_ok(
+            &f,
+            "alice",
+            "submit_query",
+            json!({"sql":"SELECT 3","wait_ms":5000}),
+        )
+        .await;
+        assert!(tags_of("SELECT 3").is_empty());
+        // The query list shows them.
+        let listed = tool_ok(&f, "alice", "list_queries", json!({})).await;
+        let q = listed["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["sql"] == "SELECT 2")
+            .unwrap();
+        assert_eq!(q["tags"]["task"], "report", "{q}");
     }
 
     #[tokio::test]

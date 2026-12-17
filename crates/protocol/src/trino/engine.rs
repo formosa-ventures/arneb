@@ -79,6 +79,7 @@ fn engine_session(session: &ClientSession) -> arneb_engine::Session {
     arneb_engine::Session::new(session.user.clone())
         .with_catalog(session.catalog.clone())
         .with_schema(session.schema.clone())
+        .with_read_only(session.read_only)
 }
 
 fn filter_like(names: Vec<String>, like: &Option<String>) -> Vec<String> {

@@ -398,7 +398,7 @@ poll, fetch, cancel.
 | `sample_table` | `catalog`, `schema`, `table`, `rows?`, `format?` | a finished statement with a first page | `GET …/sample` |
 | `profile_table` | `catalog`, `schema`, `table`, `rows?`, `limit?` | per column: `nulls`, `distinct`, `min`, `max`; `rows`, `whole_table` | `GET …/profile` |
 | `explain_query` | `sql`, `catalog?`, `schema?` | plan text, `plan_truncated`, scan estimates | `POST /explain` |
-| `submit_query` | `sql`, `catalog?`, `schema?`, `max_rows?`, `wait_ms?`, `format?` | statement status | `POST /statements` |
+| `submit_query` | `sql`, `catalog?`, `schema?`, `max_rows?`, `max_scan_bytes?`, `read_only?`, `tags?`, `wait_ms?`, `format?` | statement status | `POST /statements` |
 | `get_query_status` | `id`, `wait_ms?`, `format?` | statement status | `GET /statements/{id}` |
 | `fetch_results` | `id`, `cursor?`, `max_bytes?`, `format?` | a page of rows and `next_cursor` | `GET /statements/{id}/results` |
 | `cancel_query` | `id`, `dry_run?` | your own statement: its status after cancelling (an ended one is released, no rows); any other id, or a dry run: the manage envelope | `DELETE /statements/{id}` or `DELETE /queries/{id}` |
@@ -629,9 +629,20 @@ never clamped. The ceilings come from `[agent_api]`.
 | `rows` of `sample_table` | 10 | 100 | fixed |
 | `rows` of `profile_table` | 50000 | 5000000 | fixed |
 | `max_rows` of `submit_query` | 1000 | 10000 | `[agent_api] default_max_rows`, `max_rows` |
+| `max_scan_bytes` of `submit_query` | the server's budget (none by default) | the server's budget | `[agent_api] max_scan_bytes` |
 | `wait_ms` | 0 | 10000 | ceiling is `[agent_api] max_wait_ms` |
 | `max_bytes` of `fetch_results` | 32768 | 4194304 | default is `[mcp] default_page_bytes`, ceiling is `[agent_api] max_page_bytes` |
 | `limit` of `list_queries` | 50 | 500 (0 is refused) | fixed |
+
+`submit_query` takes the [agent guardrails](/guide/configuration#agent-guardrails)
+of `POST /api/v2/statements`: `read_only`, `max_scan_bytes` (a statement
+over it fails with `exceeded_scan_budget` before it runs) and `tags`. It
+tags its query `agent=<client name>` unless `tags` names an `agent`: over
+stdio the name is the `clientInfo.name` of the client's `initialize`;
+`/mcp` over HTTP is stateless, so it reads the `X-Arneb-Agent` request
+header instead, which `arneb mcp --url` sets from its own client's
+`initialize`. A server with `[agent_api] read_only = true` runs every
+`submit_query` read-only.
 
 The tool descriptions, their argument descriptions and the server
 instructions quote the configured numbers: they are filled from

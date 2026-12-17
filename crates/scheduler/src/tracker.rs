@@ -1,7 +1,7 @@
 //! Query tracker: active queries plus a bounded history of finished ones.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -210,6 +210,7 @@ struct Entry {
     machine: QueryStateMachine,
     source: String,
     user: Option<String>,
+    tags: QueryTags,
     rows: Option<u64>,
     /// How to stop it; dropped when the query turns terminal.
     cancel: Option<Cancel>,
@@ -263,6 +264,18 @@ impl QueryTracker {
     /// Register a new query in `Queued`, recording which protocol (`source`)
     /// and user submitted it.
     pub fn create_query_from(&self, sql: String, source: &str, user: Option<String>) -> QueryId {
+        self.create_query_tagged(sql, source, user, QueryTags::new())
+    }
+
+    /// [`Self::create_query_from`] with the client's query tags (such as
+    /// `agent=claude-code`), shown with the query wherever it is listed.
+    pub fn create_query_tagged(
+        &self,
+        sql: String,
+        source: &str,
+        user: Option<String>,
+        tags: QueryTags,
+    ) -> QueryId {
         let id = QueryId::new();
         self.inner.write().unwrap().queries.insert(
             id,
@@ -270,6 +283,7 @@ impl QueryTracker {
                 machine: QueryStateMachine::new(id, sql),
                 source: source.to_string(),
                 user,
+                tags,
                 rows: None,
                 cancel: None,
                 killed_by: None,
@@ -593,6 +607,20 @@ impl Default for QueryTracker {
     }
 }
 
+/// A query's tags: key to value, sorted by key.
+pub type QueryTags = BTreeMap<String, String>;
+
+/// Renders `tags` as `key=value` pairs joined by commas, in key order
+/// (`agent=claude-code,team=growth`); `None` when there are none.
+pub fn format_query_tags(tags: &QueryTags) -> Option<String> {
+    (!tags.is_empty()).then(|| {
+        tags.iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
 /// A snapshot of one tracked query.
 #[derive(Debug, Clone)]
 pub struct QueryInfo {
@@ -604,6 +632,9 @@ pub struct QueryInfo {
     pub source: String,
     /// Authenticated (or client-declared) user, when known.
     pub user: Option<String>,
+    /// Client-supplied tags (`agent=claude-code`), sorted by key; empty
+    /// when the client sent none.
+    pub tags: QueryTags,
     pub created: SystemTime,
     pub started: Option<SystemTime>,
     pub ended: Option<SystemTime>,
@@ -621,6 +652,7 @@ impl From<&Entry> for QueryInfo {
             error: m.error.clone(),
             source: e.source.clone(),
             user: e.user.clone(),
+            tags: e.tags.clone(),
             created: m.created,
             started: m.started,
             ended: m.ended,
@@ -731,6 +763,26 @@ mod tests {
         assert_eq!(planning[0].query_id, id1);
 
         assert!(tracker.get_query(&id2).is_some());
+    }
+
+    #[test]
+    fn tags_are_kept_and_formatted_in_key_order() {
+        let tracker = QueryTracker::new();
+        let tags = QueryTags::from([
+            ("team".to_string(), "growth".to_string()),
+            ("agent".to_string(), "claude-code".to_string()),
+        ]);
+        let id = tracker.create_query_tagged("SELECT 1".into(), "api", None, tags.clone());
+        let info = tracker.get_query(&id).unwrap();
+        assert_eq!(info.tags, tags);
+        assert_eq!(
+            format_query_tags(&info.tags).as_deref(),
+            Some("agent=claude-code,team=growth")
+        );
+        let plain = tracker.create_query_from("SELECT 2".into(), "pgwire", None);
+        let info = tracker.get_query(&plain).unwrap();
+        assert!(info.tags.is_empty());
+        assert_eq!(format_query_tags(&info.tags), None);
     }
 
     #[test]

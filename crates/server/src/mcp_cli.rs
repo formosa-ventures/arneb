@@ -273,6 +273,9 @@ where
 {
     let client = crate::http_client::client(std::time::Duration::from_secs(timeout_secs), ca_cert)?;
     let out = Arc::new(tokio::sync::Mutex::new(output));
+    // The client's name from its `initialize`, sent with every later
+    // message so the stateless `/mcp` can tag its queries `agent=<name>`.
+    let agent: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     let mut lines = BufReader::new(input).lines();
     let mut tasks = tokio::task::JoinSet::new();
     while let Some(line) = lines
@@ -283,10 +286,14 @@ where
         if line.trim().is_empty() {
             continue;
         }
+        if let Some(name) = client_name(&line) {
+            *agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+        }
+        let name = agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (client, url, token, out) =
             (client.clone(), url.to_string(), token.clone(), out.clone());
         tasks.spawn(async move {
-            let replies = match relay(&client, &url, &token, &line).await {
+            let replies = match relay(&client, &url, &token, name.as_deref(), &line).await {
                 Ok(replies) => replies,
                 Err(message) => error_replies(&line, &message),
             };
@@ -303,17 +310,35 @@ where
     Ok(())
 }
 
+/// `clientInfo.name` of an `initialize` request, as a header value.
+fn client_name(message: &str) -> Option<String> {
+    let message: serde_json::Value = serde_json::from_str(message).ok()?;
+    if message.get("method")?.as_str()? != "initialize" {
+        return None;
+    }
+    let name = message
+        .pointer("/params/clientInfo/name")?
+        .as_str()?
+        .replace(|c: char| !c.is_ascii_graphic() && c != ' ', "_");
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// POSTs one message; returns the JSON-RPC messages the server answered
-/// with (none for a notification).
+/// with (none for a notification). `agent` is the client's name, sent as
+/// `X-Arneb-Agent`.
 async fn relay(
     client: &reqwest::Client,
     url: &str,
     token: &str,
+    agent: Option<&str>,
     message: &str,
 ) -> Result<Vec<String>, String> {
-    let response = client
-        .post(url)
-        .bearer_auth(token)
+    let mut request = client.post(url).bearer_auth(token);
+    if let Some(agent) = agent {
+        request = request.header(crate::web::mcp::AGENT_HEADER, agent);
+    }
+    let response = request
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(
             reqwest::header::ACCEPT,
@@ -409,6 +434,17 @@ fn error_replies(request: &str, message: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_name_comes_from_initialize() {
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code","version":"2"}}}"#;
+        assert_eq!(client_name(init).as_deref(), Some("claude-code"));
+        let odd = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"a\nb 測"}}}"#;
+        assert_eq!(client_name(odd).as_deref(), Some("a_b _"));
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"clientInfo":{"name":"x"}}}"#;
+        assert_eq!(client_name(call), None);
+        assert_eq!(client_name("not json"), None);
+    }
 
     #[test]
     fn a_failed_request_gets_an_error_reply_and_a_notification_none() {

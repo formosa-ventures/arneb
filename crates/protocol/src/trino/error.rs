@@ -75,6 +75,19 @@ impl TrinoError {
         }
     }
 
+    /// A statement's estimated scan is over its budget (Trino
+    /// `EXCEEDED_SCAN_LIMIT`); refused before it runs.
+    pub(crate) fn exceeded_scan_limit(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 131081,
+            name: "EXCEEDED_SCAN_LIMIT",
+            kind: INSUFFICIENT_RESOURCES,
+            location: None,
+            candidates: Vec::new(),
+        }
+    }
+
     pub(crate) fn not_supported(message: impl Into<String>) -> Self {
         Self::user(13, "NOT_SUPPORTED", message)
     }

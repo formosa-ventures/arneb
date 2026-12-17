@@ -1,6 +1,7 @@
 //! One agent-API statement: the request and status documents, and the
 //! per-statement state the service keeps between requests.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use super::limits::AgentLimits;
 use super::results::{page, ResultPage, Retained, TruncatedBy};
 
 /// Body of a statement submission.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SubmitRequest {
     /// The SQL statement.
     pub sql: String,
@@ -29,6 +30,74 @@ pub struct SubmitRequest {
     /// Rows to retain for the client.
     #[serde(default)]
     pub max_rows: Option<usize>,
+    /// Scan-byte budget for this statement: refused before it runs when
+    /// its planned scans are estimated to read more. At most the server's
+    /// `max_scan_bytes`; defaults to it.
+    #[serde(default)]
+    pub max_scan_bytes: Option<u64>,
+    /// Refuse writes in this statement, whatever the access rules allow
+    /// (a server with `read_only` set refuses them anyway).
+    #[serde(default)]
+    pub read_only: bool,
+    /// Tags shown with the query in `system.runtime.queries`, the queries
+    /// API and the audit log, such as `{"agent": "claude-code"}`. See
+    /// [`validate_tags`] for what is accepted.
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
+/// Most tags one statement may carry.
+pub const MAX_TAGS: usize = 16;
+/// Longest tag key, in bytes.
+pub const MAX_TAG_KEY_BYTES: usize = 64;
+/// Longest tag value, in bytes.
+pub const MAX_TAG_VALUE_BYTES: usize = 256;
+
+/// Checks a statement's tags: at most [`MAX_TAGS`]; keys of 1 to
+/// [`MAX_TAG_KEY_BYTES`] ASCII letters, digits, `_`, `-` or `.`; values of
+/// 1 to [`MAX_TAG_VALUE_BYTES`] bytes with no control character and no `,`
+/// (tags are listed as `key=value` pairs joined by commas).
+pub fn validate_tags(tags: &BTreeMap<String, String>) -> Result<(), AgentError> {
+    let invalid = |message: String| {
+        Err(
+            AgentError::new(AgentErrorCode::InvalidArgument, message).with_hint(format!(
+                "send at most {MAX_TAGS} tags; keys of 1 to {MAX_TAG_KEY_BYTES} letters, digits, \
+             '_', '-' or '.'; values of 1 to {MAX_TAG_VALUE_BYTES} bytes without ',' or \
+             control characters"
+            )),
+        )
+    };
+    if tags.len() > MAX_TAGS {
+        return invalid(format!("{} tags is more than {MAX_TAGS}", tags.len()));
+    }
+    for (key, value) in tags {
+        let key_ok = (1..=MAX_TAG_KEY_BYTES).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !key_ok {
+            return invalid(format!("tag key {key:?} is not valid"));
+        }
+        let value_ok = (1..=MAX_TAG_VALUE_BYTES).contains(&value.len())
+            && !value.chars().any(|c| c == ',' || c.is_control());
+        if !value_ok {
+            return invalid(format!("tag {key} has a value that is not valid"));
+        }
+    }
+    Ok(())
+}
+
+/// `raw` made into a valid tag value: control characters and `,` become
+/// `_`, and the text is cut to [`MAX_TAG_VALUE_BYTES`] on a character
+/// boundary. `None` when nothing is left (blank input).
+pub fn tag_value(raw: &str) -> Option<String> {
+    let mut value: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c == ',' || c.is_control() { '_' } else { c })
+        .collect();
+    super::truncate_on_char_boundary(&mut value, MAX_TAG_VALUE_BYTES);
+    (!value.is_empty()).then_some(value)
 }
 
 /// Lifecycle state of a statement.
@@ -150,6 +219,8 @@ pub(crate) struct Statement {
     pub(crate) sql: String,
     /// Rows kept after completion (validated against the ceiling).
     pub(crate) max_rows: usize,
+    /// Scan-byte budget checked before the statement runs; `None`: none.
+    pub(crate) scan_budget: Option<u64>,
     pub(crate) created: Instant,
     pub(crate) inner: Mutex<Inner>,
     /// Flipped to `true` once the statement is terminal.
@@ -172,6 +243,7 @@ impl Statement {
             user: user.to_string(),
             sql,
             max_rows,
+            scan_budget: None,
             created: now,
             inner: Mutex::new(Inner {
                 phase: Phase::Queued(None),
@@ -373,5 +445,56 @@ impl Statement {
             self.lock().read_to_end = true;
         }
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn tags_are_validated() {
+        validate_tags(&tags(&[])).unwrap();
+        validate_tags(&tags(&[
+            ("agent", "Claude Code 2.1"),
+            ("team.x_y-z", "a=b"),
+        ]))
+        .unwrap();
+        let long_key = "k".repeat(MAX_TAG_KEY_BYTES + 1);
+        let long_value = "v".repeat(MAX_TAG_VALUE_BYTES + 1);
+        for bad in [
+            tags(&[("", "v")]),
+            tags(&[("a b", "v")]),
+            tags(&[("k=", "v")]),
+            tags(&[(long_key.as_str(), "v")]),
+            tags(&[("k", "")]),
+            tags(&[("k", "a,b")]),
+            tags(&[("k", "a\nb")]),
+            tags(&[("k", long_value.as_str())]),
+        ] {
+            let err = validate_tags(&bad).unwrap_err();
+            assert_eq!(err.code, AgentErrorCode::InvalidArgument, "{bad:?}");
+        }
+        let many: BTreeMap<String, String> = (0..=MAX_TAGS)
+            .map(|i| (format!("k{i}"), "v".to_string()))
+            .collect();
+        assert!(validate_tags(&many).is_err());
+    }
+
+    #[test]
+    fn tag_value_cleans_free_text() {
+        assert_eq!(tag_value(" Claude Code ").as_deref(), Some("Claude Code"));
+        assert_eq!(tag_value("a,b\tc").as_deref(), Some("a_b_c"));
+        assert_eq!(tag_value("   "), None);
+        let long = tag_value(&"測".repeat(200)).unwrap();
+        assert!(long.len() <= MAX_TAG_VALUE_BYTES);
+        validate_tags(&tags(&[("agent", long.as_str())])).unwrap();
     }
 }

@@ -13,7 +13,7 @@ use arneb_catalog::CatalogManager;
 use arneb_common::types::{ColumnInfo, DataType, TimeUnit};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable};
 use arneb_connectors::ConnectorRegistry;
-use arneb_scheduler::{QueryInfo, QueryState, QueryTracker};
+use arneb_scheduler::{format_query_tags, QueryInfo, QueryState, QueryTracker};
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 
 const CATALOG: &str = "system";
@@ -77,6 +77,7 @@ fn columns() -> Vec<ColumnInfo> {
         ("started", ts.clone(), true),
         ("end", ts, true),
         ("error_message", DataType::Utf8, true),
+        ("tags", DataType::Utf8, true),
     ]
     .into_iter()
     .map(|(name, data_type, nullable)| ColumnInfo {
@@ -124,6 +125,7 @@ fn batch(queries: &[QueryInfo], now: SystemTime) -> RecordBatch {
             time(&|q| q.started),
             time(&|q| q.ended),
             text(&|q| error_message(q)),
+            text(&|q| format_query_tags(&q.tags)),
         ],
     )
     .expect("runtime.queries columns match their schema")
@@ -223,5 +225,48 @@ mod tests {
         let rows = b.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
         assert!(arrow::array::Array::is_null(rows, 0));
         assert_eq!(rows.value(2), 1);
+    }
+
+    #[tokio::test]
+    async fn tags_are_a_filterable_column() {
+        let tracker = QueryTracker::with_history_limit(10);
+        let tags = arneb_scheduler::QueryTags::from([
+            ("team".to_string(), "growth".to_string()),
+            ("agent".to_string(), "claude-code".to_string()),
+        ]);
+        tracker.create_query_tagged("SELECT 1".into(), "api", Some("ann".into()), tags);
+        tracker.create_query_from("SELECT 2".into(), "pgwire", None);
+        let (cm, registry) = runtime_catalog(&tracker, &CatalogManager::new("memory", "default"));
+        let pool: Arc<dyn arneb_execution::memory_pool::MemoryPool> =
+            Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
+        let (_, batches) = crate::execute_query(
+            "SELECT source, tags FROM system.runtime.queries ORDER BY source",
+            &cm,
+            &registry,
+            None,
+            &pool,
+        )
+        .await
+        .unwrap();
+        let b = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let tags = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(tags.value(0), "agent=claude-code,team=growth");
+        assert!(arrow::array::Array::is_null(tags, 1));
+        let (_, batches) = crate::execute_query(
+            "SELECT count(*) FROM system.runtime.queries WHERE tags LIKE '%agent=claude-code%'",
+            &cm,
+            &registry,
+            None,
+            &pool,
+        )
+        .await
+        .unwrap();
+        let n = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(n, 1);
     }
 }

@@ -566,6 +566,65 @@ mod tests {
         assert_eq!(body["error"]["code"], "not_found");
     }
 
+    /// The guardrail fields of a submission: tags reach the query list,
+    /// `read_only` refuses a write, a bad `max_scan_bytes` or tag is a 400.
+    #[tokio::test]
+    async fn submit_guardrail_fields_over_http() {
+        let state = web_state(false, true);
+        let me = user("alice");
+        let (status, _, body) = call(
+            &state,
+            Method::POST,
+            "/api/v2/statements?wait_ms=5000",
+            &me,
+            Some(json!({"sql": "SELECT 1", "tags": {"agent": "notebook"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+        let (status, _, body) = call(&state, Method::GET, "/api/v2/queries", &me, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let q = body["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["query_id"] == id.as_str())
+            .unwrap();
+        assert_eq!(q["tags"], json!({"agent": "notebook"}), "{q}");
+
+        let (status, _, body) = call(
+            &state,
+            Method::POST,
+            "/api/v2/statements?wait_ms=5000",
+            &me,
+            Some(
+                json!({"sql": "CREATE TABLE memory.default.t AS SELECT 1 AS x",
+                        "read_only": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["state"], "failed", "{body}");
+        assert_eq!(body["error"]["code"], "forbidden", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read-only"),
+            "{body}"
+        );
+
+        for bad in [
+            json!({"sql": "SELECT 1", "max_scan_bytes": 0}),
+            json!({"sql": "SELECT 1", "tags": {"a b": "c"}}),
+        ] {
+            let (status, _, body) =
+                call(&state, Method::POST, "/api/v2/statements", &me, Some(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["code"], "invalid_argument", "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn unknown_column_envelope_has_location_candidates_hint() {
         let state = web_state(false, true);

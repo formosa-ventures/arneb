@@ -10,6 +10,8 @@ mod prompts;
 mod resources;
 mod tools;
 
+pub(crate) use tools::AGENT_HEADER;
+
 use std::sync::Arc;
 
 use arneb_protocol::agent::AgentLimits;

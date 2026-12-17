@@ -11,12 +11,16 @@ use futures::FutureExt;
 use arneb_catalog::CatalogManager;
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::memory_pool::MemoryPool;
-use arneb_scheduler::{AdmissionController, AdmissionPermit, KillSwitch, QueryState, QueryTracker};
+use arneb_scheduler::{
+    AdmissionController, AdmissionPermit, KillSwitch, QueryState, QueryTags, QueryTracker,
+};
 
 use super::error::{AgentError, AgentErrorCode};
 use super::limits::AgentLimits;
 use super::results::{Collector, Evict, ResultPage, RetainedBudget, Shortfall};
-use super::statement::{Column, FinishedOutput, Phase, Statement, StatementStatus, SubmitRequest};
+use super::statement::{
+    validate_tags, Column, FinishedOutput, Phase, Statement, StatementStatus, SubmitRequest,
+};
 use crate::handler::DistributedExecutor;
 use crate::trino::{
     needs_admission, parse_control, with_deadline, ClientSession, ControlStatement, Engine,
@@ -164,12 +168,34 @@ impl AgentQueryService {
     /// Submit a statement for `user`, waiting up to `wait` (capped at
     /// `max_wait`) for it to finish. A finished status carries a first page
     /// of at most `page_bytes` (default `default_page_bytes`) of rows.
+    ///
+    /// Guardrails: the statement runs read-only when the server's
+    /// `read_only` or the request's is set; one whose planned scans are
+    /// estimated to read more than its scan-byte budget (the request's
+    /// `max_scan_bytes`, else the server's) fails with
+    /// `exceeded_scan_budget` before it is admitted; its `tags` are kept
+    /// with the query in the tracker.
     pub async fn submit(
         &self,
         user: &str,
         req: SubmitRequest,
         wait: Duration,
         page_bytes: Option<usize>,
+    ) -> Result<StatementStatus, AgentError> {
+        self.submit_with(user, req, wait, page_bytes, true).await
+    }
+
+    /// [`submit`](Self::submit); `scan_budget: false` skips the scan-byte
+    /// budget, for the service's own row-capped statements (sampling and
+    /// profiling a table read a bounded number of rows, whatever the
+    /// table's size).
+    pub(super) async fn submit_with(
+        &self,
+        user: &str,
+        req: SubmitRequest,
+        wait: Duration,
+        page_bytes: Option<usize>,
+        scan_budget: bool,
     ) -> Result<StatementStatus, AgentError> {
         let page_bytes = self.page_budget("page_bytes", page_bytes)?;
         let sql = req.sql.trim();
@@ -191,9 +217,25 @@ impl AgentQueryService {
                 .with_hint(format!("max_rows must be in 1..={}", self.limits.max_rows)))
             }
         };
-        let statement = self.register(user, sql.to_string(), max_rows)?;
-        let session = ClientSession::for_agent(user, req.catalog, req.schema);
-        tracing::debug!(statement_id = %statement.id, user, "agent statement submitted");
+        let budget = self.scan_budget(req.max_scan_bytes)?;
+        validate_tags(&req.tags)?;
+        let read_only = self.limits.read_only || req.read_only;
+        let statement = self.register(
+            user,
+            sql.to_string(),
+            max_rows,
+            budget.filter(|_| scan_budget),
+            req.tags,
+        )?;
+        let session =
+            ClientSession::for_agent(user, req.catalog, req.schema).with_read_only(read_only);
+        tracing::debug!(
+            statement_id = %statement.id,
+            user,
+            read_only,
+            scan_budget = ?statement.scan_budget,
+            "agent statement submitted"
+        );
         let switch = self.kill_switch(&statement);
         let handle = tokio::spawn(self.clone().run(Arc::clone(&statement), session, switch));
         *lock(&statement.abort) = Some(handle.abort_handle());
@@ -259,6 +301,25 @@ impl AgentQueryService {
         let statement = self.lookup(user, id)?;
         let max_bytes = self.page_budget("max_bytes", max_bytes)?;
         statement.page(cursor, max_bytes, self.limits.max_cell_bytes)
+    }
+
+    /// The scan-byte budget of a statement asking for `requested`: that, or
+    /// the server's `max_scan_bytes` when none; `None` when neither is set.
+    /// A request above the server's budget, or of 0, is `invalid_argument`.
+    fn scan_budget(&self, requested: Option<u64>) -> Result<Option<u64>, AgentError> {
+        let server = self.limits.max_scan_bytes;
+        match requested {
+            None => Ok(server),
+            Some(n) if n > 0 && server.is_none_or(|max| n <= max) => Ok(Some(n)),
+            Some(n) => Err(AgentError::new(
+                AgentErrorCode::InvalidArgument,
+                format!("max_scan_bytes {n} is out of range"),
+            )
+            .with_hint(match server {
+                Some(max) => format!("max_scan_bytes must be in 1..={max}"),
+                None => "max_scan_bytes must be greater than 0".to_string(),
+            })),
+        }
     }
 
     /// A page byte budget: `requested`, or `default_page_bytes` when none;
@@ -357,6 +418,8 @@ impl AgentQueryService {
         user: &str,
         sql: String,
         max_rows: usize,
+        scan_budget: Option<u64>,
+        tags: QueryTags,
     ) -> Result<Arc<Statement>, AgentError> {
         let mut statements = lock(&self.statements);
         let mine = statements.values().filter(|s| s.user == user).count();
@@ -386,12 +449,15 @@ impl AgentQueryService {
             }
             tracing::debug!(statement_id = %id, "agent statement evicted at the cap");
         }
-        let tracker_id = self.engine.core.query_tracker().create_query_from(
+        let tracker_id = self.engine.core.query_tracker().create_query_tagged(
             sql.clone(),
             "api",
             Some(user.to_string()),
+            tags,
         );
-        let statement = Arc::new(Statement::new(tracker_id, user, sql, max_rows));
+        let mut statement = Statement::new(tracker_id, user, sql, max_rows);
+        statement.scan_budget = scan_budget;
+        let statement = Arc::new(statement);
         statements.insert(statement.id.clone(), Arc::clone(&statement));
         Ok(statement)
     }
@@ -453,6 +519,10 @@ impl AgentQueryService {
         let limits = TimeLimits::from_session(session, self.engine.core.statement_timeout())?;
         // The run limit counts from submission and covers the queue wait.
         let run_deadline = limits.run.and_then(|d| statement.created.checked_add(d));
+        // Before admission, so a refused statement never takes a slot.
+        with_deadline(run_deadline, self.check_scan_budget(statement, session))
+            .await
+            .ok_or_else(|| limits.exceeded("query_max_run_time"))??;
         let _permit = with_deadline(run_deadline, self.admit(statement, session))
             .await
             .ok_or_else(|| limits.exceeded("query_max_run_time"))??;
@@ -514,6 +584,56 @@ impl AgentQueryService {
             &self.retained_budget,
             evict,
         )
+    }
+
+    /// Refuses `statement` when it has a scan-byte budget and its planned
+    /// scans, by the table statistics `explain` reports, add up to more.
+    /// Scans of unknown size count as 0 (so only a known overrun is
+    /// refused). Only statements that execute a plan are checked; one that
+    /// fails to plan here is left to fail as it runs, with its own error.
+    async fn check_scan_budget(
+        &self,
+        statement: &Statement,
+        session: &ClientSession,
+    ) -> Result<(), TrinoError> {
+        let Some(budget) = statement.scan_budget else {
+            return Ok(());
+        };
+        if !needs_admission(session, &statement.sql) {
+            return Ok(());
+        }
+        let Ok((_, scans)) = self.engine.plan_for_explain(session, &statement.sql).await else {
+            return Ok(());
+        };
+        let estimated = scans
+            .iter()
+            .filter_map(|s| s.size_bytes)
+            .fold(0u64, u64::saturating_add);
+        if estimated <= budget {
+            return Ok(());
+        }
+        let largest = scans
+            .iter()
+            .filter(|s| s.size_bytes.is_some())
+            .max_by_key(|s| s.size_bytes)
+            .map(|s| {
+                format!(
+                    " (largest: {}, {} bytes)",
+                    s.table,
+                    s.size_bytes.unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
+        tracing::debug!(
+            statement_id = %statement.id,
+            estimated,
+            budget,
+            "agent statement refused: over its scan budget"
+        );
+        Err(TrinoError::exceeded_scan_limit(format!(
+            "Query would scan an estimated {estimated} bytes, over its scan budget of \
+             {budget} bytes{largest}; it was not run"
+        )))
     }
 
     /// Takes an admission slot for a statement that executes a plan,
@@ -904,6 +1024,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow::array::{ArrayRef, Int64Array};
@@ -1554,7 +1675,9 @@ mod tests {
             .build()
             .unwrap();
         let (svc, tracker) = runtime.block_on(async { service() });
-        let statement = svc.register("alice", "SELECT 1".into(), 10).unwrap();
+        let statement = svc
+            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .unwrap();
         let _switch = svc.kill_switch(&statement);
         let handle = runtime.handle().clone();
         drop(runtime);
@@ -1826,6 +1949,93 @@ mod tests {
         assert!(error.message.contains("requires OWNERSHIP"), "{error:?}");
     }
 
+    /// A read-only server, or a read-only request, refuses writes with
+    /// `forbidden`; reads still run.
+    #[tokio::test]
+    async fn read_only_refuses_writes() {
+        let ctas = "CREATE TABLE memory.default.t AS SELECT 1 AS x";
+        for (server, request) in [(true, false), (false, true)] {
+            let (svc, _) = service_with(AgentLimits {
+                read_only: server,
+                ..AgentLimits::default()
+            });
+            let mut r = req(ctas);
+            r.read_only = request;
+            let s = svc
+                .submit("alice", r, Duration::from_secs(30), None)
+                .await
+                .unwrap();
+            assert_eq!(s.state, StatementState::Failed, "{server} {request}");
+            let error = s.error.expect("an error body");
+            assert_eq!(error.code, AgentErrorCode::Forbidden, "{error:?}");
+            assert!(error.message.contains("read-only"), "{error:?}");
+            for sql in ["DELETE FROM memory.default.lineitem", "DROP TABLE lineitem"] {
+                let mut r = req(sql);
+                r.read_only = request;
+                let s = svc
+                    .submit("alice", r, Duration::from_secs(30), None)
+                    .await
+                    .unwrap();
+                assert_eq!(s.state, StatementState::Failed, "{sql}");
+                assert_eq!(s.error.unwrap().code, AgentErrorCode::Forbidden, "{sql}");
+            }
+            let mut r = req("SELECT count(*) FROM lineitem");
+            r.read_only = request;
+            let s = svc
+                .submit("alice", r, Duration::from_secs(30), None)
+                .await
+                .unwrap();
+            assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+        }
+        // Without either, the same write runs: read-only is per statement.
+        let (svc, _) = service();
+        let s = run_to_end(&svc, ctas, None).await;
+        assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+    }
+
+    /// Tags reach the tracker (`system.runtime.queries`, the queries API);
+    /// invalid ones are refused before anything is registered.
+    #[tokio::test]
+    async fn tags_are_recorded_and_validated() {
+        let (svc, tracker) = service();
+        let mut r = req("SELECT 1");
+        r.tags = BTreeMap::from([("agent".to_string(), "claude-code".to_string())]);
+        let s = svc
+            .submit("alice", r, Duration::from_secs(30), None)
+            .await
+            .unwrap();
+        let info = tracker
+            .list_queries(None)
+            .into_iter()
+            .find(|q| q.query_id.to_string() == s.id)
+            .unwrap();
+        assert_eq!(info.tags["agent"], "claude-code");
+        let s = run_as(&svc, "alice", "SELECT tags FROM system.runtime.queries").await;
+        let rows = all_rows(&svc, s).await;
+        assert!(
+            rows.iter().any(|r| r[0] == json!("agent=claude-code")),
+            "{rows:?}"
+        );
+        let before = tracker.list_queries(None).len();
+        for bad in [
+            BTreeMap::from([("bad key".to_string(), "v".to_string())]),
+            BTreeMap::from([("k".to_string(), "a,b".to_string())]),
+            BTreeMap::from([("k".to_string(), String::new())]),
+            (0..=crate::agent::MAX_TAGS)
+                .map(|i| (format!("k{i}"), "v".to_string()))
+                .collect(),
+        ] {
+            let mut r = req("SELECT 1");
+            r.tags = bad;
+            let err = svc
+                .submit("alice", r, Duration::from_secs(30), None)
+                .await
+                .unwrap_err();
+            assert_invalid(err, "tags");
+        }
+        assert_eq!(tracker.list_queries(None).len(), before);
+    }
+
     /// A finished statement without a result set reports its update type and
     /// an empty first page.
     #[test]
@@ -1862,6 +2072,7 @@ mod tests {
             catalog: None,
             schema: None,
             max_rows: None,
+            ..Default::default()
         }
     }
 
@@ -2149,7 +2360,9 @@ mod tests {
     #[tokio::test]
     async fn a_kill_after_the_work_completed_keeps_the_result() {
         let (svc, tracker) = service();
-        let statement = svc.register("alice", "SELECT 1".into(), 10).unwrap();
+        let statement = svc
+            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .unwrap();
         let id = statement.tracker_id;
         let switch = svc.kill_switch(&statement);
         assert_eq!(switch.guard(async { "done" }).await, Some("done"));
@@ -2179,7 +2392,9 @@ mod tests {
     #[tokio::test]
     async fn a_client_cancel_after_the_work_returned_keeps_the_result() {
         let (svc, tracker) = service();
-        let statement = svc.register("alice", "SELECT 1".into(), 10).unwrap();
+        let statement = svc
+            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .unwrap();
         let switch = svc.kill_switch(&statement);
         assert_eq!(switch.guard(async { "done" }).await, Some("done"));
         let c = svc.cancel("alice", &statement.id).await.unwrap();
@@ -2211,7 +2426,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_cancel_during_the_completing_poll_keeps_the_result() {
         let (svc, tracker) = service();
-        let statement = svc.register("alice", "INSERT INTO t".into(), 10).unwrap();
+        let statement = svc
+            .register("alice", "INSERT INTO t".into(), 10, None, QueryTags::new())
+            .unwrap();
         let switch = svc.kill_switch(&statement);
         let (t, s) = (Arc::clone(&tracker), Arc::clone(&statement));
         let cancel = Arc::new(Mutex::new(None));
@@ -2254,7 +2471,9 @@ mod tests {
     #[tokio::test]
     async fn a_kill_before_the_task_starts_stops_the_work() {
         let (svc, tracker) = service();
-        let statement = svc.register("alice", "SELECT 1".into(), 10).unwrap();
+        let statement = svc
+            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .unwrap();
         let id = statement.tracker_id;
         let switch = svc.kill_switch(&statement);
         assert!(matches!(

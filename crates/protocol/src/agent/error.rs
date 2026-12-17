@@ -30,6 +30,9 @@ pub enum AgentErrorCode {
     ExceededMemory,
     /// The statement exceeded its time limit.
     ExceededTime,
+    /// The statement's estimated scan is over its scan-byte budget, so it
+    /// was refused before it ran.
+    ExceededScanBudget,
     /// The statement was cancelled.
     Cancelled,
     /// The user may not run the statement.
@@ -87,6 +90,9 @@ const TABLE_NOT_FOUND_HINT: &str =
 const SCHEMA_NOT_FOUND_HINT: &str = "list schemas with GET /api/v2/catalogs/<catalog>/schemas, \
      using the catalog name from your statement";
 const CATALOG_NOT_FOUND_HINT: &str = "list catalogs with GET /api/v2/catalogs";
+const SCAN_BUDGET_HINT: &str =
+    "read less: filter on partition columns, or query fewer or smaller tables; \
+     POST /api/v2/explain (explain_query) shows each scan's size_bytes";
 
 impl AgentError {
     /// An error with only a code and a message.
@@ -153,6 +159,7 @@ impl AgentError {
             "NOT_SUPPORTED" => C::NotSupported,
             "PERMISSION_DENIED" => C::Forbidden,
             "EXCEEDED_TIME_LIMIT" => C::ExceededTime,
+            "EXCEEDED_SCAN_LIMIT" => C::ExceededScanBudget,
             "USER_CANCELED" => C::Cancelled,
             "QUERY_QUEUE_FULL" => C::Overloaded,
             name if name.starts_with("EXCEEDED_") && name.ends_with("_MEMORY_LIMIT") => {
@@ -177,6 +184,7 @@ impl AgentError {
                 location.map(|l| format!("check the SQL near line {}, column {}", l.line, l.column))
             }
             C::Overloaded => Some(OVERLOADED_HINT.to_string()),
+            C::ExceededScanBudget => Some(SCAN_BUDGET_HINT.to_string()),
             _ => None,
         };
         Self {
@@ -226,6 +234,11 @@ mod tests {
             ),
             ("USER_CANCELED", "USER_ERROR", C::Cancelled),
             ("QUERY_QUEUE_FULL", "INSUFFICIENT_RESOURCES", C::Overloaded),
+            (
+                "EXCEEDED_SCAN_LIMIT",
+                "INSUFFICIENT_RESOURCES",
+                C::ExceededScanBudget,
+            ),
             ("GENERIC_USER_ERROR", "USER_ERROR", C::QueryFailed),
             ("CONNECTOR_ERROR", "EXTERNAL", C::QueryFailed),
             ("GENERIC_INTERNAL_ERROR", "INTERNAL_ERROR", C::Internal),

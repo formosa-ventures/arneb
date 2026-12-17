@@ -111,6 +111,10 @@ pub struct Session {
     /// The schema unqualified names resolve in; `None` is the default
     /// catalog's default schema, or `default` in any other catalog.
     pub schema: Option<String>,
+    /// Refuse every write (`CREATE`, `DROP`, `INSERT`, `DELETE`, `COPY ...
+    /// TO`) for this session, whatever the access rules allow. Off by
+    /// default; an engine that is read-only stays read-only either way.
+    pub read_only: bool,
 }
 
 impl Session {
@@ -120,7 +124,15 @@ impl Session {
             user: user.into(),
             catalog: None,
             schema: None,
+            read_only: false,
         }
+    }
+
+    /// Refuses writes for this session when `on` (see
+    /// [`Session::read_only`]).
+    pub fn with_read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
+        self
     }
 
     /// Resolves unqualified names in `catalog` (`None`: the default).
@@ -157,7 +169,8 @@ impl Engine {
     /// The catalogs a statement of `session` plans against: the engine's
     /// catalogs with `session`'s defaults and user, checked against the
     /// access rules current now (one snapshot per statement). Fails when
-    /// the rules do not let the user run statements.
+    /// the rules do not let the user run statements. A read-only session
+    /// gets a read-only view.
     pub fn session_catalogs(&self, session: &Session) -> Result<Arc<CatalogManager>, ArnebError> {
         let root = &self.catalog_manager;
         let (catalog, schema) = self.session_defaults(session);
@@ -167,6 +180,12 @@ impl Engine {
             root.with_session_defaults(catalog, schema)
                 .with_session_user(session.user.as_str())
         };
+        let scoped = if session.read_only {
+            scoped.with_read_only(true)
+        } else {
+            scoped
+        };
+
         let Some(rules) = self.access_rules.current() else {
             return Ok(Arc::new(scoped));
         };

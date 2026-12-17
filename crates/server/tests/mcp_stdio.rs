@@ -147,6 +147,11 @@ fn local_mode_serves_the_server_tools_over_the_given_files() {
         "{status}"
     );
 
+    // Its query is tagged with the MCP client's name.
+    let tags =
+        mcp.run("SELECT tags FROM system.runtime.queries WHERE query LIKE 'SELECT customer, sum%'");
+    assert_eq!(tags["first_page"]["text"], "tags\nagent=test\n", "{tags}");
+
     let (profile, is_error) = mcp.call(
         "profile_table",
         json!({"catalog": "memory", "schema": "default", "table": "orders"}),
@@ -264,8 +269,11 @@ async fn fake_server(
             "serverInfo": {"name": "arneb", "version": "remote"}
         }),
         // Pretty-printed, as a server may send it: the relay puts it on
-        // one line.
-        _ => json!({"structuredContent": {"remote": true}, "content": []}),
+        // one line. Echoes the client name the relay forwards.
+        _ => json!({"structuredContent": {
+            "remote": true,
+            "agent": headers.get("x-arneb-agent").and_then(|v| v.to_str().ok()),
+        }, "content": []}),
     };
     let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
     (
@@ -299,7 +307,7 @@ fn proxy_mode_relays_to_a_server_with_the_token() {
     );
     let (content, is_error) = mcp.call("whoami", json!({}));
     assert!(!is_error);
-    assert_eq!(content, json!({"remote": true}));
+    assert_eq!(content, json!({"remote": true, "agent": "test"}));
 
     // A refused token comes back as a JSON-RPC error on the request.
     let mut child = Command::new(env!("CARGO_BIN_EXE_arneb"))

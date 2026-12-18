@@ -4,14 +4,82 @@
 //! and [`StorageUri`] for parsing storage URIs.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use object_store::aws::AmazonS3Builder;
+use object_store::client::SpawnedReqwestConnector;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
 use object_store::ObjectStore;
 
 use arneb_common::error::ConnectorError;
+
+/// Default for [`storage_io_threads`]: off. On 2-CPU SF30 nodes a
+/// separate runtime made the execution runtime stall about five times as
+/// often, with 1, 2 or 4 threads alike (#549's review), so S3 requests run
+/// on the caller's runtime unless a host with cores to spare opts in.
+const STORAGE_IO_RUNTIME_THREADS: usize = 0;
+
+/// Worker threads of [`storage_io_runtime`]: `ARNEB_S3_IO_THREADS`, default
+/// [`STORAGE_IO_RUNTIME_THREADS`] (0). `0` keeps S3 requests on the
+/// runtime that polls the read; `n > 0` moves them to a runtime of `n`
+/// threads, which keeps a body arriving while that runtime is busy. Read once
+/// and logged on `arneb::config`; a value that does not parse is reported
+/// and the default used.
+fn storage_io_threads() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_IO_THREADS.get() {
+        return n;
+    }
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let raw = std::env::var("ARNEB_S3_IO_THREADS").ok();
+        let value = match raw.as_deref().map(|s| s.trim().parse::<usize>()) {
+            Some(Ok(n)) => n,
+            Some(Err(_)) => {
+                tracing::warn!(
+                    target: "arneb::config",
+                    value = raw.as_deref().unwrap_or_default(),
+                    "ARNEB_S3_IO_THREADS is not a thread count; using the default"
+                );
+                STORAGE_IO_RUNTIME_THREADS
+            }
+            None => STORAGE_IO_RUNTIME_THREADS,
+        };
+        tracing::info!(
+            target: "arneb::config",
+            s3_io_threads = value,
+            "ARNEB_S3_IO_THREADS effective value (default 0: S3 requests run on the caller's runtime)"
+        );
+        value
+    })
+}
+
+/// The runtime that drives every S3 request's connection and body (#542).
+///
+/// The object_store client otherwise does its HTTP I/O on the runtime of
+/// whoever polls the read, which for a scan is the execution runtime.
+/// When query operators hold every execution thread for a minute or more,
+/// nothing reads the response: the body read fails (`request or response
+/// body error`) or the request runs out of object_store's 180 s retry
+/// timeout, and the query fails although S3 answered in time. On a
+/// runtime of its own the request completes and its body is buffered for
+/// the reader, however busy the execution runtime is; the read then waits
+/// only for the operator that stalled it. #530 proposes the same for
+/// outbound Flight connections (#512).
+fn storage_io_runtime() -> &'static tokio::runtime::Handle {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(storage_io_threads().max(1))
+                .thread_name("arneb-storage-io")
+                .enable_all()
+                .build()
+                .expect("build the storage I/O runtime")
+        })
+        .handle()
+}
 
 /// AWS S3 storage configuration for lazy ObjectStore creation.
 ///
@@ -292,6 +360,10 @@ impl StorageRegistry {
             }
         }
 
+        if storage_io_threads() > 0 {
+            builder = builder
+                .with_http_connector(SpawnedReqwestConnector::new(storage_io_runtime().clone()));
+        }
         let store = builder.build().map_err(|e| {
             ConnectorError::ConnectionFailed(format!(
                 "Failed to create S3 client for '{bucket}': {e}"
@@ -303,8 +375,83 @@ impl StorageRegistry {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Overrides [`storage_io_threads`] on the current test thread.
+    static TEST_IO_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #542: a read whose caller's runtime stops polling must still be
+    /// served. A fake S3 endpoint sends a body several times larger than
+    /// the socket buffers, so it finishes writing only once the client has
+    /// read the whole body. The test takes the response headers, then
+    /// blocks its (current-thread) runtime: the body must still be read,
+    /// on the storage I/O runtime. With the default connector it was read
+    /// only when polled, and the endpoint's write stalled for as long as
+    /// the runtime did.
+    #[test]
+    fn an_s3_body_is_read_while_the_caller_runtime_is_blocked() {
+        // The S3 runtime is off by default; this checks what it does when on.
+        TEST_IO_THREADS.set(Some(2));
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+
+        use object_store::ObjectStoreExt;
+        use std::time::Duration;
+
+        const BODY: usize = 8 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (written_tx, written_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).unwrap();
+                assert!(n > 0, "request ended early");
+                req.extend_from_slice(&buf[..n]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\
+                 Last-Modified: Mon, 14 Dec 2026 00:00:00 GMT\r\nETag: \"e\"\r\n\r\n"
+            );
+            sock.write_all(head.as_bytes()).unwrap();
+            sock.write_all(&vec![7u8; BODY]).unwrap();
+            let _ = written_tx.send(());
+            // Keep the socket open until the client is done.
+            let _ = sock.read(&mut buf);
+        });
+
+        let registry = StorageRegistry::with_config(CloudStorageConfig {
+            s3: Some(S3StorageConfig {
+                region: Some("us-east-1".into()),
+                endpoint: Some(format!("http://127.0.0.1:{port}")),
+                allow_http: true,
+                access_key_id: Some("k".into()),
+                secret_access_key: Some("s".into()),
+            }),
+        });
+        let uri = StorageUri::parse("s3://bucket/object.bin").unwrap();
+        let store = registry.get_store(&uri).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async { store.get(&uri.object_path()).await.unwrap() });
+        // The caller's runtime is not polled from here on.
+        let written = written_rx.recv_timeout(Duration::from_secs(10));
+        assert!(
+            written.is_ok(),
+            "the body was not read while the caller's runtime was not polled"
+        );
+        let bytes = rt.block_on(result.bytes()).unwrap();
+        assert_eq!(bytes.len(), BODY);
+    }
 
     #[test]
     fn test_parse_s3_uri() {

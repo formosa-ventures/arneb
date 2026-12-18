@@ -104,7 +104,7 @@ runs the in-binary defaults.
 | Eager aggregation | on | `ARNEB_EAGER_AGG=0` | Pre-aggregates below a join when the group keys are the join keys (q13: orders 45M → 4.5M rows before the join). |
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
 | Partial aggregate over a join | on | `ARNEB_PARTIAL_AGG_OVER_JOIN=0` | Runs the partial aggregate inside the join's fragment, so each join task sends its aggregated partials instead of every joined row through the exchange (`SELECT count(*)` over a lineitem self-join at SF1: 1.8 billion rows → 1 per task; worker memory 2.7 GB → 0.2 GB). |
-| Flight connection runtime | `2` threads | `ARNEB_FLIGHT_IO_THREADS=0` (`<n>` for another thread count) | Outbound Flight connections (exchange reads, task submission, heartbeats) live on a small runtime of their own, so a busy execution runtime cannot make an h2 keep-alive fail a healthy exchange (#512, #530). `0` opens and drives them on the caller's (execution) runtime with no hand-off, as before #530, so both paths can be compared on one image (#557: TPC-H q18 at SF30). A value that is not a thread count keeps the default and logs a warning on `arneb::config`; the effective value is logged there when the first connection is made. |
+| Flight connection runtime | on | `ARNEB_FLIGHT_IO_THREADS=0` | Outbound Flight connections (exchange reads, task submission, heartbeats) live on a small runtime of their own, so a busy execution runtime cannot make an h2 keep-alive fail a healthy exchange (#512, #530). `0` opens and drives them on the caller's (execution) runtime with no hand-off, as before #530, so both paths can be compared on one image (#557: TPC-H q18 at SF30). It is a switch for A/B runs, not a tuning knob. A value that is not a number keeps the default and logs a warning on `arneb::config`, where the effective value is logged at startup. |
 | ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (DOUBLE)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
 | Aggregate pre-size | on | `ARNEB_AGG_PRESIZE=0` | Sizes hash-aggregate tables from the planner's group estimate (capped) to avoid rehash cascades. |
 | Adaptive aggregate pre-size | on | `ARNEB_AGG_PRESIZE_ADAPTIVE=0` | Exact final-from-partials sizing plus data-driven partial growth for high-cardinality `GROUP BY`. |
@@ -329,14 +329,13 @@ read fewer splits at once instead of failing, down to one split per scan, so
 a query can go past the limit by about one row group per scan running at
 once (see `ARNEB_SCAN_BACKPRESSURE` above).
 
-S3 requests run on the query's own runtime by default. With
-`ARNEB_S3_IO_THREADS=n` (n > 0) they run on a separate runtime of n threads
-instead, so a response body keeps arriving while the query's execution is
-busy. That helps when execution stalls long enough for S3 reads to fail
-(#542), but on small nodes the extra threads compete with execution: on
-2-CPU SF30 nodes they made execution stalls about five times as frequent
-and q23a about 7% slower, with 1, 2 or 4 threads alike. Consider it on
-hosts with cores to spare. With it on, a body the scan has not read yet is
+S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
+moves them to a separate runtime, so a response body keeps arriving while
+the query's execution is busy. It is a switch for one known problem (S3
+reads failing because execution stalled for a minute or more, #542) and
+for A/B runs, not a tuning knob: on 2-CPU SF30 nodes the separate runtime
+made execution stalls about five times as frequent and q23a about 7%
+slower, with 1, 2 or 4 threads alike. With it on, a body the scan has not read yet is
 buffered on that runtime, outside the limit: at SF30 up to one Parquet
 split buffer (30–40 MB) per open range read by a scan that has stalled.
 

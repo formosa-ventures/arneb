@@ -833,6 +833,10 @@ async fn run(
         "default catalog and schema (the first [[catalogs]] entry if served, else the \
          first served catalog by name, else file or memory)"
     );
+    // Read (and log on `arneb::config`) the I/O runtime switches now, next
+    // to the other effective values, rather than at the first connection.
+    let _ = arneb_rpc::flight_io_threads();
+    let _ = arneb_connectors::storage::storage_io_threads();
     // 5.1. Files read directly in SQL. Every node registers the connector
     // that reads them, so workers can scan what the coordinator planned;
     // only a coordinator or standalone node with `[files] enabled` lets

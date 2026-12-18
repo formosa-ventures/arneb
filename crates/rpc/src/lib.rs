@@ -50,8 +50,8 @@ pub use output_buffer::{
 };
 pub use query_channels::{query_channels, QueryChannels};
 pub use security::{
-    cluster_security, connect, install_cluster_security, ClusterSecret, ClusterSecurity,
-    ClusterTls, FlightClient, MIN_CLUSTER_SECRET_LEN,
+    cluster_security, connect, flight_io_threads, install_cluster_security, ClusterSecret,
+    ClusterSecurity, ClusterTls, FlightClient, MIN_CLUSTER_SECRET_LEN,
 };
 pub use task_descriptor::{SourceExchange, TaskDescriptor};
 pub use task_error::{TaskFailure, TaskFailureReport};

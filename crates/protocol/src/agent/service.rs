@@ -218,14 +218,15 @@ impl AgentQueryService {
             }
         };
         let budget = self.scan_budget(req.max_scan_bytes)?;
-        validate_tags(&req.tags)?;
+        let mut tags = req.tags;
+        validate_tags(&mut tags)?;
         let read_only = self.limits.read_only || req.read_only;
         let statement = self.register(
             user,
             sql.to_string(),
             max_rows,
             budget.filter(|_| scan_budget),
-            req.tags,
+            tags,
         )?;
         let session =
             ClientSession::for_agent(user, req.catalog, req.schema).with_read_only(read_only);
@@ -589,8 +590,12 @@ impl AgentQueryService {
     /// Refuses `statement` when it has a scan-byte budget and its planned
     /// scans, by the table statistics `explain` reports, add up to more.
     /// Scans of unknown size count as 0 (so only a known overrun is
-    /// refused). Only statements that execute a plan are checked; one that
-    /// fails to plan here is left to fail as it runs, with its own error.
+    /// refused). Only statements that execute a plan are checked
+    /// (`COPY ... TO` by its query); catalog-only DDL, plain `EXPLAIN` and
+    /// `SHOW` read no table and pass. One that cannot be planned for the
+    /// estimate is refused with its planning error rather than run
+    /// unchecked: the estimate plans what the run would, so it could not
+    /// have run either.
     async fn check_scan_budget(
         &self,
         statement: &Statement,
@@ -602,9 +607,17 @@ impl AgentQueryService {
         if !needs_admission(session, &statement.sql) {
             return Ok(());
         }
-        let Ok((_, scans)) = self.engine.plan_for_explain(session, &statement.sql).await else {
-            return Ok(());
-        };
+        let (_, scans) = self
+            .engine
+            .plan_for_explain(session, &statement.sql)
+            .await
+            .inspect_err(|e| {
+                tracing::debug!(
+                    statement_id = %statement.id,
+                    error = %e.message,
+                    "agent statement refused: not planned for its scan budget"
+                );
+            })?;
         let estimated = scans
             .iter()
             .filter_map(|s| s.size_bytes)
@@ -1986,6 +1999,22 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+        }
+        // SQL naming a virtual schema plans against virtual catalogs, which
+        // are read-only for a read-only statement too: the guard refuses.
+        let (svc, _) = service_with(AgentLimits {
+            read_only: true,
+            ..AgentLimits::default()
+        });
+        for sql in [
+            "DROP TABLE memory.default.mem /* system.runtime.queries */",
+            "DROP TABLE memory.default.mem /* information_schema */",
+        ] {
+            let s = run_to_end(&svc, sql, None).await;
+            assert_eq!(s.state, StatementState::Failed, "{sql}");
+            let error = s.error.expect("an error body");
+            assert_eq!(error.code, AgentErrorCode::Forbidden, "{sql}: {error:?}");
+            assert!(error.message.contains("read-only"), "{error:?}");
         }
         // Without either, the same write runs: read-only is per statement.
         let (svc, _) = service();

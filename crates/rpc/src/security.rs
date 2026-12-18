@@ -147,13 +147,52 @@ pub(crate) const FLIGHT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// fails the call at once.
 pub(crate) const FLIGHT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Worker threads of [`connection_runtime`]. A connection's task only
-/// moves h2 frames (the response's batches are decoded by the reader, on
-/// its own runtime), so two are plenty.
-const CONNECTION_RUNTIME_THREADS: usize = 2;
+/// Default worker threads of [`connection_runtime`]. A connection's task
+/// only moves h2 frames (the response's batches are decoded by the reader,
+/// on its own runtime), so two are plenty.
+const DEFAULT_FLIGHT_IO_THREADS: usize = 2;
+
+/// `ARNEB_FLIGHT_IO_THREADS` as given: `Some(n)` for a thread count
+/// (surrounding spaces ignored), `None` for a value that is not one.
+/// Unset means [`DEFAULT_FLIGHT_IO_THREADS`].
+fn parse_flight_io_threads(raw: Option<&str>) -> Option<usize> {
+    match raw {
+        Some(raw) => raw.trim().parse::<usize>().ok(),
+        None => Some(DEFAULT_FLIGHT_IO_THREADS),
+    }
+}
+
+/// Worker threads of [`connection_runtime`]: `ARNEB_FLIGHT_IO_THREADS`,
+/// default [`DEFAULT_FLIGHT_IO_THREADS`]. `0` turns the runtime off:
+/// outbound Flight connections are then opened and driven on the runtime
+/// that makes them, as before #530, so both paths can be compared on one
+/// image (#557). Read once and logged on `arneb::config`; a value that does
+/// not parse is reported and the default used.
+fn flight_io_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let raw = std::env::var("ARNEB_FLIGHT_IO_THREADS").ok();
+        let value = parse_flight_io_threads(raw.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(
+                target: "arneb::config",
+                value = raw.as_deref().unwrap_or_default(),
+                "ARNEB_FLIGHT_IO_THREADS is not a thread count; using the default"
+            );
+            DEFAULT_FLIGHT_IO_THREADS
+        });
+        tracing::info!(
+            target: "arneb::config",
+            flight_io_threads = value,
+            "ARNEB_FLIGHT_IO_THREADS effective value (default 2; 0 keeps outbound Flight \
+             connections on the caller's runtime)"
+        );
+        value
+    })
+}
 
 /// The runtime that owns every outbound Flight connection: its socket,
-/// its h2 connection task and its keep-alive timer (#512).
+/// its h2 connection task and its keep-alive timer (#512). `None` when
+/// `ARNEB_FLIGHT_IO_THREADS=0` (see [`flight_io_threads`]).
 ///
 /// A tonic channel otherwise lives on the runtime that opened it, which
 /// for exchange reads is the execution runtime. hyper checks a sent
@@ -168,18 +207,22 @@ const CONNECTION_RUNTIME_THREADS: usize = 2;
 /// of its own the connection answers its keep-alive however busy the
 /// execution runtime is, as the Flight server already does on the control
 /// runtime (#294).
-fn connection_runtime() -> &'static tokio::runtime::Handle {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+fn connection_runtime() -> Option<&'static tokio::runtime::Handle> {
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(CONNECTION_RUNTIME_THREADS)
-                .thread_name("arneb-flight-conn")
-                .enable_all()
-                .build()
-                .expect("build the Flight connection runtime")
+            let threads = flight_io_threads();
+            (threads > 0).then(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(threads)
+                    .thread_name("arneb-flight-conn")
+                    .enable_all()
+                    .build()
+                    .expect("build the Flight connection runtime")
+            })
         })
-        .handle()
+        .as_ref()
+        .map(tokio::runtime::Runtime::handle)
 }
 
 /// A Flight peer prepared once (address resolved for TLS, CA parsed,
@@ -233,25 +276,45 @@ impl FlightPeer {
     /// after a lost connection, for a caller that keeps it. The channel's
     /// connections live on [`connection_runtime`].
     pub(crate) fn connect_lazy(&self) -> FlightClient {
+        self.connect_lazy_on(connection_runtime())
+    }
+
+    /// [`Self::connect_lazy`] with the channel's connections on `runtime`,
+    /// or on the current runtime for `None`.
+    pub(crate) fn connect_lazy_on(&self, runtime: Option<&tokio::runtime::Handle>) -> FlightClient {
         // The channel spawns its worker with `tokio::spawn`, and that
         // worker opens (and reopens) every connection.
-        let _on_connection_runtime = connection_runtime().enter();
+        let _on_connection_runtime = runtime.map(tokio::runtime::Handle::enter);
         FlightServiceClient::with_interceptor(
             self.endpoint.connect_lazy(),
             self.interceptor.clone(),
         )
     }
 
-    /// Connect now, on [`connection_runtime`]: the socket registers with
-    /// the runtime that opens it, and tonic spawns the connection task
-    /// with `tokio::spawn`, so both must happen there.
+    /// Connect now, on [`connection_runtime`].
     pub(crate) async fn connect(&self) -> Result<FlightClient, String> {
-        let endpoint = self.endpoint.clone();
-        let channel = connection_runtime()
-            .spawn(async move { endpoint.connect().await })
-            .await
-            .map_err(|e| format!("failed to connect to {}: {e}", self.address))?
-            .map_err(|e| format!("failed to connect to {}: {e}", self.address))?;
+        self.connect_on(connection_runtime()).await
+    }
+
+    /// Connect now, on `runtime`: the socket registers with the runtime
+    /// that opens it, and tonic spawns the connection task with
+    /// `tokio::spawn`, so both must happen there. `None` connects on the
+    /// current runtime, with no hand-off.
+    pub(crate) async fn connect_on(
+        &self,
+        runtime: Option<&tokio::runtime::Handle>,
+    ) -> Result<FlightClient, String> {
+        let channel = match runtime {
+            Some(runtime) => {
+                let endpoint = self.endpoint.clone();
+                runtime
+                    .spawn(async move { endpoint.connect().await })
+                    .await
+                    .map_err(|e| format!("failed to connect to {}: {e}", self.address))?
+            }
+            None => self.endpoint.connect().await,
+        }
+        .map_err(|e| format!("failed to connect to {}: {e}", self.address))?;
         Ok(FlightServiceClient::with_interceptor(
             channel,
             self.interceptor.clone(),
@@ -323,6 +386,19 @@ impl Interceptor for SecretCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_io_threads_parses_a_count_and_defaults_otherwise() {
+        assert_eq!(
+            parse_flight_io_threads(None),
+            Some(DEFAULT_FLIGHT_IO_THREADS)
+        );
+        assert_eq!(parse_flight_io_threads(Some("0")), Some(0));
+        assert_eq!(parse_flight_io_threads(Some(" 8 ")), Some(8));
+        assert_eq!(parse_flight_io_threads(Some("")), None);
+        assert_eq!(parse_flight_io_threads(Some("-1")), None);
+        assert_eq!(parse_flight_io_threads(Some("two")), None);
+    }
 
     #[test]
     fn secret_length_and_redaction() {

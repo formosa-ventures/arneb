@@ -14,16 +14,23 @@ use object_store::ObjectStore;
 
 use arneb_common::error::ConnectorError;
 
-/// Worker threads of [`storage_io_runtime`]. They only move HTTP bytes
-/// (Parquet decoding stays with the reader), so two are plenty.
-const STORAGE_IO_RUNTIME_THREADS: usize = 2;
+/// Default for [`storage_io_threads`]: off. On 2-CPU SF30 nodes a
+/// separate runtime made the execution runtime stall about five times as
+/// often, with 1, 2 or 4 threads alike (#549's review), so S3 requests run
+/// on the caller's runtime unless a host with cores to spare opts in.
+const STORAGE_IO_RUNTIME_THREADS: usize = 0;
 
 /// Worker threads of [`storage_io_runtime`]: `ARNEB_S3_IO_THREADS`, default
-/// [`STORAGE_IO_RUNTIME_THREADS`]. `0` turns the runtime off: S3 requests
-/// then run on the runtime that polls the read, as before #542. Read once
+/// [`STORAGE_IO_RUNTIME_THREADS`] (0). `0` keeps S3 requests on the
+/// runtime that polls the read; `n > 0` moves them to a runtime of `n`
+/// threads, which keeps a body arriving while that runtime is busy. Read once
 /// and logged on `arneb::config`; a value that does not parse is reported
 /// and the default used.
 fn storage_io_threads() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_IO_THREADS.get() {
+        return n;
+    }
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let raw = std::env::var("ARNEB_S3_IO_THREADS").ok();
@@ -42,7 +49,7 @@ fn storage_io_threads() -> usize {
         tracing::info!(
             target: "arneb::config",
             s3_io_threads = value,
-            "ARNEB_S3_IO_THREADS effective value (default 2; 0 runs S3 requests on the caller's runtime)"
+            "ARNEB_S3_IO_THREADS effective value (default 0: S3 requests run on the caller's runtime)"
         );
         value
     })
@@ -368,6 +375,12 @@ impl StorageRegistry {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Overrides [`storage_io_threads`] on the current test thread.
+    static TEST_IO_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -381,6 +394,8 @@ mod tests {
     /// the runtime did.
     #[test]
     fn an_s3_body_is_read_while_the_caller_runtime_is_blocked() {
+        // The S3 runtime is off by default; this checks what it does when on.
+        TEST_IO_THREADS.set(Some(2));
         use std::io::{Read, Write};
         use std::sync::mpsc;
 

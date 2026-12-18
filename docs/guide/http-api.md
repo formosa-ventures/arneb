@@ -251,7 +251,10 @@ and published at <https://arneb.io/openapi.json>; its
 The server's tests fail when a route or a response field changes without
 the document. Every error response is the
 [error envelope](#errors) (`4XX` and `5XX` in the document); the codes each
-route can answer are described on this page.
+route can answer are described on this page. The response schemas are closed
+(`additionalProperties: false`, closed enums) so that the tests catch drift,
+not as a compatibility promise: a client should ignore fields and enum values
+(an `ErrorCode`, say) that it does not know, since later versions add them.
 
 ## Querying
 

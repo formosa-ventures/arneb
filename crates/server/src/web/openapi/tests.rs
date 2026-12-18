@@ -69,6 +69,28 @@ fn type_matches(t: &str, v: &Value) -> bool {
     }
 }
 
+/// A hand-written matcher for one `pattern`.
+type Matcher = fn(&str) -> bool;
+
+/// The `pattern`s the document uses, each matched by hand: the `regex`
+/// crate is not a dependency, and a general matcher for one pattern would
+/// be more code than the pattern. A pattern missing here fails
+/// [`document_is_well_formed`] (and panics in [`validate`]), so a new one
+/// cannot be silently skipped.
+const PATTERNS: [(&str, Matcher); 1] = [("^[A-Za-z0-9_.@-]{1,64}$", |s| {
+    (1..=64).contains(&s.chars().count())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'))
+})];
+
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    let (_, matches) = PATTERNS
+        .iter()
+        .find(|(p, _)| *p == pattern)
+        .unwrap_or_else(|| panic!("pattern {pattern} has no matcher in PATTERNS"));
+    matches(text)
+}
+
 /// Validates `v` against `schema` (the subset of JSON Schema 2020-12 in
 /// [`KEYWORDS`]), pushing one message per violation.
 fn validate(spec: &Value, schema: &Value, v: &Value, at: &str, errors: &mut Vec<String>) {
@@ -113,6 +135,24 @@ fn validate(spec: &Value, schema: &Value, v: &Value, at: &str, errors: &mut Vec<
             }
         }
     }
+    if let Value::String(text) = v {
+        let chars = text.chars().count() as u64;
+        if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+            if chars < min {
+                errors.push(format!("{at}: {v} is shorter than minLength {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
+            if chars > max {
+                errors.push(format!("{at}: {v} is longer than maxLength {max}"));
+            }
+        }
+        if let Some(Value::String(pattern)) = schema.get("pattern") {
+            if !pattern_matches(pattern, text) {
+                errors.push(format!("{at}: {v} does not match {pattern}"));
+            }
+        }
+    }
     if let Value::Array(items) = v {
         if let Some(item_schema) = schema.get("items") {
             for (i, item) in items.iter().enumerate() {
@@ -121,6 +161,11 @@ fn validate(spec: &Value, schema: &Value, v: &Value, at: &str, errors: &mut Vec<
         }
     }
     if let Value::Object(map) = v {
+        if let Some(min) = schema.get("minProperties").and_then(Value::as_u64) {
+            if (map.len() as u64) < min {
+                errors.push(format!("{at}: fewer than minProperties {min}"));
+            }
+        }
         let properties = schema.get("properties").and_then(Value::as_object);
         if let Some(Value::Array(required)) = schema.get("required") {
             for r in required {
@@ -164,6 +209,218 @@ fn validator_catches_drift() {
     ] {
         assert!(!check(drifted.clone()).is_empty(), "{drifted} validated");
     }
+}
+
+#[test]
+fn validator_checks_lengths_patterns_and_property_counts() {
+    let spec = spec();
+    let check = |schema: &str, v: Value| {
+        let mut errors = Vec::new();
+        validate(&spec, &schema_ref_to(schema), &v, "", &mut errors);
+        errors
+    };
+    let long = "x".repeat(1025);
+    let ok = [
+        (
+            "CreateUserRequest",
+            json!({"name": "a.b@c-d_1", "password": "12345678"}),
+        ),
+        ("PasswordRequest", json!({"password": "x".repeat(1024)})),
+        ("IssueTokenRequest", json!({"name": "x".repeat(128)})),
+        ("AdmissionUpdate", json!({"max_queued_queries": 1})),
+    ];
+    for (schema, v) in ok {
+        assert_eq!(
+            check(schema, v.clone()),
+            Vec::<String>::new(),
+            "{schema} {v}"
+        );
+    }
+    let bad = [
+        // minLength
+        ("PasswordRequest", json!({"password": "1234567"})),
+        // maxLength
+        ("PasswordRequest", json!({"password": long})),
+        ("IssueTokenRequest", json!({"name": "x".repeat(129)})),
+        // pattern
+        (
+            "CreateUserRequest",
+            json!({"name": "a b", "password": "12345678"}),
+        ),
+        (
+            "CreateUserRequest",
+            json!({"name": "", "password": "12345678"}),
+        ),
+        (
+            "CreateUserRequest",
+            json!({"name": "x".repeat(65), "password": "12345678"}),
+        ),
+        // minProperties
+        ("AdmissionUpdate", json!({})),
+    ];
+    for (schema, v) in bad {
+        assert!(
+            !check(schema, v.clone()).is_empty(),
+            "{schema} {v} validated"
+        );
+    }
+}
+
+/// The hand matcher for the user-name pattern agrees with the server's own
+/// check.
+#[test]
+fn user_name_pattern_matches_the_server() {
+    let (pattern, matches) = PATTERNS[0];
+    assert_eq!(pattern, "^[A-Za-z0-9_.@-]{1,64}$");
+    let samples = [
+        String::new(),
+        "a".into(),
+        "A.b@c-d_9".into(),
+        "x".repeat(64),
+        "x".repeat(65),
+        "a b".into(),
+        "a/b".into(),
+        "é".into(),
+        "a+b".into(),
+    ];
+    for name in samples {
+        assert_eq!(
+            matches(&name),
+            crate::web::users::is_valid_user_name(&name),
+            "{name:?}"
+        );
+    }
+}
+
+/// The `enum` of the named component schema, or of the schema at `pointer`
+/// inside it.
+fn documented_enum(spec: &Value, schema: &str, pointer: &str) -> BTreeSet<String> {
+    spec["components"]["schemas"][schema]
+        .pointer(pointer)
+        .and_then(|s| s["enum"].as_array())
+        .unwrap_or_else(|| panic!("{schema}{pointer} has no enum"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `ErrorCode` and `StatementError.code` list exactly the Rust enums'
+/// variants, both ways. Rust cannot iterate an enum, so the variants are
+/// listed here; the exhaustive matches stop a new variant from compiling
+/// until it is added to them, next to the list it also belongs in.
+#[test]
+fn error_codes_match_the_rust_enums() {
+    use crate::web::error::ErrorCode as E;
+    use arneb_protocol::agent::AgentErrorCode as A;
+
+    let api = [
+        E::Unauthenticated,
+        E::Forbidden,
+        E::NotFound,
+        E::InvalidArgument,
+        E::AuthDisabled,
+        E::Overloaded,
+        E::Internal,
+        E::SyntaxError,
+        E::CatalogNotFound,
+        E::SchemaNotFound,
+        E::TableNotFound,
+        E::ColumnNotFound,
+        E::FunctionNotFound,
+        E::TypeMismatch,
+        E::NotSupported,
+        E::QueryFailed,
+        E::ExceededMemory,
+        E::ExceededTime,
+        E::Cancelled,
+        E::ManageRequiresAuth,
+        E::AuditUnavailable,
+        E::AuthProviderUnavailable,
+        E::Conflict,
+    ];
+    // A new variant: add an arm here and the variant to `api` above.
+    let _exhaustive = |c: E| match c {
+        E::Unauthenticated
+        | E::Forbidden
+        | E::NotFound
+        | E::InvalidArgument
+        | E::AuthDisabled
+        | E::Overloaded
+        | E::Internal
+        | E::SyntaxError
+        | E::CatalogNotFound
+        | E::SchemaNotFound
+        | E::TableNotFound
+        | E::ColumnNotFound
+        | E::FunctionNotFound
+        | E::TypeMismatch
+        | E::NotSupported
+        | E::QueryFailed
+        | E::ExceededMemory
+        | E::ExceededTime
+        | E::Cancelled
+        | E::ManageRequiresAuth
+        | E::AuditUnavailable
+        | E::AuthProviderUnavailable
+        | E::Conflict => (),
+    };
+
+    let statement = [
+        A::SyntaxError,
+        A::CatalogNotFound,
+        A::SchemaNotFound,
+        A::TableNotFound,
+        A::ColumnNotFound,
+        A::FunctionNotFound,
+        A::TypeMismatch,
+        A::NotSupported,
+        A::QueryFailed,
+        A::ExceededMemory,
+        A::ExceededTime,
+        A::Cancelled,
+        A::Forbidden,
+        A::Overloaded,
+        A::InvalidArgument,
+        A::NotFound,
+        A::Internal,
+    ];
+    // A new variant: add an arm here and the variant to `statement` above.
+    let _exhaustive = |c: A| match c {
+        A::SyntaxError
+        | A::CatalogNotFound
+        | A::SchemaNotFound
+        | A::TableNotFound
+        | A::ColumnNotFound
+        | A::FunctionNotFound
+        | A::TypeMismatch
+        | A::NotSupported
+        | A::QueryFailed
+        | A::ExceededMemory
+        | A::ExceededTime
+        | A::Cancelled
+        | A::Forbidden
+        | A::Overloaded
+        | A::InvalidArgument
+        | A::NotFound
+        | A::Internal => (),
+    };
+
+    let spec = spec();
+    let names = |codes: Vec<Value>| -> BTreeSet<String> {
+        codes
+            .into_iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let api_names = names(api.iter().map(|c| json!(c)).collect());
+    assert_eq!(api_names.len(), api.len());
+    assert_eq!(documented_enum(&spec, "ErrorCode", ""), api_names);
+    let statement_names = names(statement.iter().map(|c| json!(c)).collect());
+    assert_eq!(statement_names.len(), statement.len());
+    assert_eq!(
+        documented_enum(&spec, "StatementError", "/properties/code"),
+        statement_names
+    );
 }
 
 /// Every schema in the document, with where it is.
@@ -260,6 +517,13 @@ fn document_is_well_formed() {
         if let Some(Value::String(r)) = schema.get("$ref") {
             resolve(&spec, r);
         }
+        if let Some(pattern) = schema.get("pattern") {
+            let pattern = pattern.as_str().unwrap();
+            assert!(
+                PATTERNS.iter().any(|(p, _)| *p == pattern),
+                "{at}: pattern {pattern} has no matcher in PATTERNS"
+            );
+        }
         if let Some(Value::Array(required)) = schema.get("required") {
             let props = schema["properties"].as_object().unwrap();
             for r in required {
@@ -335,16 +599,63 @@ const ROUTE_SOURCES: [(&str, &str); 10] = [
     ("reseed", include_str!("../reseed.rs")),
 ];
 
+/// The scanned module each `.merge(…)` in `body` merges. Fails on a merge
+/// that is not `super::<module>::routes()` (a `crate::` path, a helper
+/// function, a router in a variable) and on a nested router, since the scan
+/// could not follow those.
+fn merged_modules(body: &str) -> Vec<&str> {
+    for call in [".nest(", ".nest_service(", ".route_service("] {
+        assert!(
+            !body.contains(call),
+            "the route scan cannot follow `{call}…)`: extend it and ROUTE_SOURCES"
+        );
+    }
+    body.match_indices(".merge(")
+        .map(|(i, m)| {
+            let arg = &body[i + m.len()..];
+            let arg = &arg[..arg.find(')').map_or(arg.len(), |j| j + 1)];
+            let module = arg
+                .trim()
+                .strip_prefix("super::")
+                .and_then(|a| a.strip_suffix("::routes()"))
+                .filter(|m| ROUTE_SOURCES.iter().any(|(known, _)| known == m));
+            module.unwrap_or_else(|| {
+                panic!(
+                    "the route scan cannot follow `.merge({arg}`: merge \
+                     `super::<module>::routes()` with the module in ROUTE_SOURCES"
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn route_scan_rejects_merges_it_cannot_follow() {
+    assert_eq!(
+        merged_modules("Router::new()\n.merge(super::agent::routes())"),
+        ["agent"]
+    );
+    for body in [
+        ".merge(crate::web::agent::routes())",
+        ".merge(agent::routes())",
+        ".merge(helper())",
+        ".merge(super::unknown::routes())",
+        ".merge(router)",
+        ".nest(\"/x\", super::agent::routes())",
+    ] {
+        let caught = std::panic::catch_unwind(|| merged_modules(body)).is_err();
+        assert!(caught, "{body} passed the route scan");
+    }
+}
+
 #[test]
 fn every_router_route_is_documented_and_back() {
-    let v2 = routes_fn(ROUTE_SOURCES[0].1);
-    let merged: BTreeSet<&str> = v2
-        .match_indices(".merge(super::")
-        .map(|(i, m)| {
-            let name = &v2[i + m.len()..];
-            &name[..name.find("::").unwrap()]
-        })
-        .collect();
+    let mut merged = BTreeSet::new();
+    for (module, source) in ROUTE_SOURCES {
+        for m in merged_modules(routes_fn(source)) {
+            assert!(merged.insert(m), "{m} is merged twice ({module})");
+        }
+    }
     let known: BTreeSet<&str> = ROUTE_SOURCES[1..].iter().map(|(m, _)| *m).collect();
     assert_eq!(
         merged, known,

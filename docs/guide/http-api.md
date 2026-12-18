@@ -316,7 +316,10 @@ Three more optional fields are guardrails for agents:
   its table scans are added up; when that is more than the budget, the
   statement fails with `exceeded_scan_budget` without running (its error
   names the estimate and the largest scan). Scans of unknown size count as
-  0, so only a known overrun is refused. It defaults to `[agent_api]
+  0, so only a known overrun is refused. `COPY ... TO` is estimated by
+  the query it copies; a statement that reads tables but cannot be planned
+  for the estimate fails with its planning error without running. It
+  defaults to `[agent_api]
   max_scan_bytes` and may not exceed it (`invalid_argument`). Table samples
   and profiles read a bounded number of rows and are not held to it.
 - `tags`: up to 16 `"key": "value"` pairs, such as
@@ -324,8 +327,9 @@ Three more optional fields are guardrails for agents:
   the query in `GET /api/v2/queries` (`"tags"`, omitted when empty), the
   `tags` column of `system.runtime.queries` (`agent=claude-code,task=…`) and
   the `parameters` of a [`query.cancel`](#audit-log) audit entry. Keys are 1
-  to 64 ASCII letters, digits, `_`, `-` or `.`; values are 1 to 256 bytes
-  with no `,` or control character; anything else is `invalid_argument`.
+  to 64 ASCII letters, digits, `_`, `-` or `.`; values are trimmed, then
+  must be 1 to 256 bytes with no `,` or control character; anything else
+  (a blank value included) is `invalid_argument`.
 
 The reply is a status:
 

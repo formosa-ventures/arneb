@@ -154,26 +154,29 @@ fn some(s: &str) -> Option<String> {
 
 #[tokio::test]
 async fn intersect_does_not_match_null_with_an_empty_string() {
-    let plan = IntersectExec::new(texts(&[&[None]]), texts(&[&[Some("")]]));
+    let plan = IntersectExec::new(texts(&[&[None]]), texts(&[&[Some("")]]), unbounded_pool());
     assert_eq!(text_rows(&plan).await, Vec::<Option<String>>::new());
 
-    let plan = IntersectExec::new(texts(&[&[Some("")]]), texts(&[&[None]]));
+    let plan = IntersectExec::new(texts(&[&[Some("")]]), texts(&[&[None]]), unbounded_pool());
     assert_eq!(text_rows(&plan).await, Vec::<Option<String>>::new());
 }
 
 #[tokio::test]
 async fn except_keeps_null_when_the_other_side_has_an_empty_string() {
-    let plan = ExceptExec::new(texts(&[&[None]]), texts(&[&[Some("")]]));
+    let plan = ExceptExec::new(texts(&[&[None]]), texts(&[&[Some("")]]), unbounded_pool());
     assert_eq!(text_rows(&plan).await, vec![None]);
 
-    let plan = ExceptExec::new(texts(&[&[Some("")]]), texts(&[&[None]]));
+    let plan = ExceptExec::new(texts(&[&[Some("")]]), texts(&[&[None]]), unbounded_pool());
     assert_eq!(text_rows(&plan).await, vec![some("")]);
 }
 
 #[tokio::test]
 async fn distinct_keeps_null_and_the_empty_string_apart() {
     // UNION (without ALL) runs DistinctExec over the concatenated inputs.
-    let plan = DistinctExec::new(texts(&[&[None, Some("")], &[Some(""), None]]));
+    let plan = DistinctExec::new(
+        texts(&[&[None, Some("")], &[Some(""), None]]),
+        unbounded_pool(),
+    );
     assert_eq!(text_rows(&plan).await, vec![None, some("")]);
 }
 
@@ -181,27 +184,34 @@ async fn distinct_keeps_null_and_the_empty_string_apart() {
 async fn null_matches_null_and_duplicates_collapse_across_batches() {
     let left = texts(&[&[None, Some("a"), Some("b")], &[None, Some("a"), Some("c")]]);
     let right = texts(&[&[Some("a")], &[None, Some("a"), Some("z")]]);
-    let plan = IntersectExec::new(left, right);
+    let plan = IntersectExec::new(left, right, unbounded_pool());
     assert_eq!(text_rows(&plan).await, vec![None, some("a")]);
 
     let left = texts(&[&[None, Some("a"), Some("b")], &[None, Some("b"), Some("c")]]);
     let right = texts(&[&[Some("a")], &[None]]);
-    let plan = ExceptExec::new(left, right);
+    let plan = ExceptExec::new(left, right, unbounded_pool());
     assert_eq!(text_rows(&plan).await, vec![some("b"), some("c")]);
 
-    let plan = DistinctExec::new(texts(&[&[None, Some("a")], &[None, Some("a"), Some("b")]]));
+    let plan = DistinctExec::new(
+        texts(&[&[None, Some("a")], &[None, Some("a"), Some("b")]]),
+        unbounded_pool(),
+    );
     assert_eq!(text_rows(&plan).await, vec![None, some("a"), some("b")]);
 }
 
 #[tokio::test]
 async fn an_empty_side_gives_nothing_to_intersect_and_nothing_to_remove() {
-    let plan = IntersectExec::new(texts(&[&[Some("a"), None]]), texts(&[]));
+    let plan = IntersectExec::new(texts(&[&[Some("a"), None]]), texts(&[]), unbounded_pool());
     assert_eq!(text_rows(&plan).await, Vec::<Option<String>>::new());
 
-    let plan = IntersectExec::new(texts(&[]), texts(&[&[Some("a"), None]]));
+    let plan = IntersectExec::new(texts(&[]), texts(&[&[Some("a"), None]]), unbounded_pool());
     assert_eq!(text_rows(&plan).await, Vec::<Option<String>>::new());
 
-    let plan = ExceptExec::new(texts(&[&[Some("a"), None, Some("a")]]), texts(&[]));
+    let plan = ExceptExec::new(
+        texts(&[&[Some("a"), None, Some("a")]]),
+        texts(&[]),
+        unbounded_pool(),
+    );
     assert_eq!(text_rows(&plan).await, vec![None, some("a")]);
 }
 
@@ -216,7 +226,7 @@ async fn rows_compare_column_by_column() {
         (Some("a"), Some(2)),
     ]);
     let right = pairs(&[(Some(""), Some(1)), (Some("1"), None), (Some("a"), None)]);
-    let plan = IntersectExec::new(left, right);
+    let plan = IntersectExec::new(left, right, unbounded_pool());
     assert_eq!(
         pair_rows(&plan).await,
         vec![(some(""), Some(1)), (some("1"), None)]
@@ -229,7 +239,7 @@ async fn rows_compare_column_by_column() {
         (Some("a"), Some(2)),
     ]);
     let right = pairs(&[(Some(""), Some(1)), (Some("1"), None), (Some("a"), None)]);
-    let plan = ExceptExec::new(left, right);
+    let plan = ExceptExec::new(left, right, unbounded_pool());
     assert_eq!(
         pair_rows(&plan).await,
         vec![(None, Some(1)), (some("a"), Some(2))]
@@ -285,7 +295,11 @@ async fn intersect_of_millions_of_rows_with_few_distinct_values() {
             batches,
         })
     };
-    let plan = IntersectExec::new(side(8 * 1024 * 1024, 0), side(8 * 1024 * 1024, 500));
+    let plan = IntersectExec::new(
+        side(8 * 1024 * 1024, 0),
+        side(8 * 1024 * 1024, 500),
+        unbounded_pool(),
+    );
     let started = std::time::Instant::now();
     let rows: usize = run(&plan).await.iter().map(|b| b.num_rows()).sum();
     let elapsed = started.elapsed();
@@ -314,13 +328,16 @@ async fn float_rows_compare_bit_for_bit() {
         )
         .unwrap()
     };
-    let plan = DistinctExec::new(Arc::new(Rows {
-        schema: schema.clone(),
-        batches: vec![
-            batch(&[f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]),
-            batch(&[f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]),
-        ],
-    }));
+    let plan = DistinctExec::new(
+        Arc::new(Rows {
+            schema: schema.clone(),
+            batches: vec![
+                batch(&[f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]),
+                batch(&[f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]),
+            ],
+        }),
+        unbounded_pool(),
+    );
 
     let mut bits = Vec::new();
     for out in run(&plan).await {

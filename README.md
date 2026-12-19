@@ -37,6 +37,16 @@ The full story, phase by phase, is at **[arneb.io/story](https://arneb.io/story/
 
 ## Try it in one minute
 
+Install a prebuilt binary (macOS and Linux, x86_64 and arm64; [Install](https://arneb.io/guide/install)):
+
+```bash
+curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh | sh
+# or: brew install formosa-ventures/tap/arneb
+# or: cargo binstall --git https://github.com/formosa-ventures/arneb arneb-server
+```
+
+or build from source (`./target/release/arneb` below is then plain `arneb` with an installed binary):
+
 ```bash
 git clone https://github.com/formosa-ventures/arneb.git && cd arneb
 cargo build --release
@@ -386,8 +396,9 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 The latest release is **v0.3.5** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
-[`CHANGELOG.md`](CHANGELOG.md). Releases are source releases (no prebuilt
-binaries yet); build one from its tag:
+[`CHANGELOG.md`](CHANGELOG.md). Releases after v0.3.4 carry prebuilt `arneb`
+binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
+([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
 git clone --branch v0.3.5 https://github.com/formosa-ventures/arneb.git  # x-release-please-version

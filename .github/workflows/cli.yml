@@ -1,0 +1,160 @@
+name: CLI
+
+# Builds the `arneb` CLI for macOS and Linux on x86_64 and arm64, and attaches
+# the archives, their .sha256 files, SHA256SUMS, install.sh and the rendered
+# Homebrew formula to the GitHub release. Called by release.yml when
+# release-please creates a release (its tag uses GITHUB_TOKEN, so an
+# `on: push: tags` trigger would never fire); run it by hand to (re)publish
+# an existing tag.
+#
+# Homebrew: with a HOMEBREW_TAP_TOKEN secret (a token that can push to the tap
+# repository, formosa-ventures/homebrew-tap unless the HOMEBREW_TAP variable
+# names another), the formula is also pushed to the tap. Without it that step
+# is skipped and the formula is only a release asset.
+#
+# On pull requests that touch the packaging it runs a cheap dry run instead:
+# shellcheck, plus scripts/cli-packaging-smoke.sh with a stub binary. No
+# release build runs on pull requests.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.3.5
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish, e.g. v0.3.5
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/cli.yml
+      - packaging/**
+      - scripts/install.sh
+      - scripts/package-cli.sh
+      - scripts/homebrew-formula.sh
+      - scripts/cli-packaging-smoke.sh
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Packaging dry run
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck
+        run: shellcheck -s sh scripts/install.sh scripts/package-cli.sh scripts/homebrew-formula.sh scripts/cli-packaging-smoke.sh
+      - name: Package, render the formula and install from a local server
+        run: scripts/cli-packaging-smoke.sh
+
+  build:
+    name: Build (${{ matrix.target }})
+    if: ${{ inputs.tag != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds run on Ubuntu 22.04, so the binaries need glibc 2.35
+          # or newer (Debian 12, Ubuntu 22.04, RHEL 10).
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            # Cross-compiled on the arm64 runner, as python-wheels.yml does.
+            runner: macos-latest
+            cross: true
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      # The packaging scripts come from the workflow's own commit, the
+      # source from the tag, so a dispatch can also publish an older tag.
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          path: src
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        working-directory: src
+        run: cargo build --release --locked --bin arneb --target "${{ matrix.target }}"
+      - name: Smoke test
+        # The x86_64 macOS build cannot run on the arm64 runner.
+        if: ${{ !matrix.cross }}
+        run: |
+          bin="src/target/${{ matrix.target }}/release/arneb"
+          "$bin" --version
+          "$bin" sql -c "SELECT 40 + 2 AS answer" | grep 42
+      - name: Package
+        env:
+          TAG: ${{ inputs.tag }}
+        run: scripts/package-cli.sh "src/target/${{ matrix.target }}/release/arneb" "$TAG" "${{ matrix.target }}" dist
+      - name: Size
+        run: |
+          echo "${{ matrix.target }}: $(du -h dist/*.tar.gz | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish to the release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAP_REPO: ${{ vars.HOMEBREW_TAP || 'formosa-ventures/homebrew-tap' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums and Homebrew formula
+        run: |
+          (cd dist && cat ./*.sha256 > SHA256SUMS && sha256sum -c SHA256SUMS)
+          scripts/homebrew-formula.sh "$TAG" dist > dist/arneb.rb
+          cp scripts/install.sh dist/install.sh
+          ls -l dist
+      - name: Upload to the release
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Push the formula to the Homebrew tap
+        if: ${{ env.TAP_TOKEN != '' }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          cp dist/arneb.rb "$RUNNER_TEMP/tap/Formula/arneb.rb"
+          cd "$RUNNER_TEMP/tap"
+          if git diff --quiet -- Formula/arneb.rb && [ -z "$(git status --porcelain Formula/arneb.rb)" ]; then
+            echo "Formula already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/arneb.rb
+          git commit -m "arneb ${TAG#v}"
+          git push
+      - name: Homebrew tap skipped
+        if: ${{ env.TAP_TOKEN == '' }}
+        run: |
+          echo "No HOMEBREW_TAP_TOKEN secret: the formula is attached to the release as arneb.rb but not pushed to ${TAP_REPO}." >> "$GITHUB_STEP_SUMMARY"

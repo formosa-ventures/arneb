@@ -91,7 +91,9 @@ PRs are squash-merged, so the PR title becomes the commit message. Write it as a
 
 ## Releases
 
-Releases are managed by [release-please](https://github.com/googleapis/release-please). Every push to `main` updates an open release PR (`chore(main): release X.Y.Z`) with the next version, the `CHANGELOG.md` entries and the synced `Cargo.lock`. Merging that PR tags `vX.Y.Z` and publishes the GitHub Release.
+Releases are managed by [release-please](https://github.com/googleapis/release-please). Every push to `main` updates an open release PR (`chore(main): release X.Y.Z`) with the next version, the `CHANGELOG.md` entries and the synced `Cargo.lock`. Merging that PR tags `vX.Y.Z` and publishes the GitHub Release. The same run then publishes the multi-arch image to GHCR (`.github/workflows/image.yml`) and attaches the CLI archives for macOS and Linux on x86_64 and arm64, their checksums, `install.sh` and the Homebrew formula `arneb.rb` to the release (`.github/workflows/cli.yml`; run it by hand with a tag to publish an existing release).
+
+- **Homebrew tap:** `brew install formosa-ventures/tap/arneb` needs the tap repository `formosa-ventures/homebrew-tap` and a `HOMEBREW_TAP_TOKEN` Actions secret: a fine-grained token with Contents read and write on the tap only. With both, each release pushes `Formula/arneb.rb` to the tap (set the `HOMEBREW_TAP` Actions variable to use another repository). Without the secret, the release still carries `arneb.rb`; copy it to the tap by hand.
 
 - **Versioning:** before 1.0, every release is a patch bump (`always-bump-patch`), including `feat` and breaking changes.
 - **Changelog:** only `feat`, `fix`, `perf` and `revert` commits are listed; `docs`, `refactor`, `test`, `build`, `ci`, `chore` and `style` are hidden.

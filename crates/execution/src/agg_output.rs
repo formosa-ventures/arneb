@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
@@ -340,7 +340,7 @@ pub(crate) struct ProfileInfo {
 pub(crate) struct AggregateOutputStream {
     schema: SchemaRef,
     source: Option<Box<dyn OutputSource>>,
-    slice: crate::coop::TimeSlice,
+    reload_time: Duration,
     pending: Option<Result<RecordBatch, ArnebError>>,
     in_flight: MemoryReservation,
     profile: ProfileInfo,
@@ -359,7 +359,7 @@ impl AggregateOutputStream {
         Box::pin(Self {
             schema,
             source: Some(source),
-            slice: crate::coop::TimeSlice::new(),
+            reload_time: Duration::ZERO,
             pending: None,
             in_flight: MemoryConsumer::new("HashAggregateExec.output").register(pool),
             profile,
@@ -396,7 +396,7 @@ impl Stream for AggregateOutputStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(item) = self.pending.take() {
-            self.slice = crate::coop::TimeSlice::new();
+            self.reload_time = Duration::ZERO;
             return Poll::Ready(Some(item));
         }
         // The consumer has taken the previous batch.
@@ -404,7 +404,11 @@ impl Stream for AggregateOutputStream {
         let Some(source) = self.source.as_mut() else {
             return Poll::Ready(None);
         };
-        let item = match source.next_batch() {
+        // Accumulate reloads across polls, excluding the consumer's time between them.
+        let started = Instant::now();
+        let result = source.next_batch();
+        self.reload_time += started.elapsed();
+        let item = match result {
             Ok(Some(batch)) => {
                 // Forced: the batch exists either way, and recording it lets
                 // spilling consumers see it.
@@ -429,7 +433,7 @@ impl Stream for AggregateOutputStream {
         };
         // Reloading a partition can use up the slice. Keep the result
         // (and its reservation) until the runtime polls us again.
-        if self.slice.expired() {
+        if crate::coop::slice_expired(self.reload_time) {
             self.pending = Some(item);
             cx.waker().wake_by_ref();
             Poll::Pending

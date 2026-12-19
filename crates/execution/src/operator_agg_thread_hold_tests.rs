@@ -490,3 +490,126 @@ async fn aggregate_output_delivers_a_failed_reload_after_giving_the_thread_back(
         "another task ran {ran} times during 27 ms of output work (want at least 1)"
     );
 }
+
+/// Polls an `AggregateOutputStream` over `batches` instant reloads (the
+/// reload at `fail_at` fails) once per item, the way a slow consumer
+/// does: it sleeps longer than the time slice before each poll. Returns
+/// each poll's outcome: `Some(Ok(k))`, `Some(Err(message))`, `None` for
+/// the end, and stops at the first `Pending` (recorded as `Err("Pending")`).
+fn polls_with_a_slow_consumer(
+    batches: usize,
+    fail_at: Option<usize>,
+) -> Vec<Option<Result<i32, String>>> {
+    polls_of_output(
+        batches,
+        fail_at,
+        std::time::Duration::from_millis(5),
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(15),
+    )
+}
+
+/// Polls an `AggregateOutputStream` once per item under a time slice of
+/// `slice`, with reloads of `per_batch` each and a consumer that spends
+/// `consumer` before each poll. Outcomes as in [`polls_with_a_slow_consumer`].
+fn polls_of_output(
+    batches: usize,
+    fail_at: Option<usize>,
+    slice: std::time::Duration,
+    per_batch: std::time::Duration,
+    consumer: std::time::Duration,
+) -> Vec<Option<Result<i32, String>>> {
+    use std::task::{Context, Poll};
+    let _guard = TimeSliceGuard;
+    crate::coop::set_time_slice_for_test(Some(slice));
+    let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+        arrow::datatypes::Field::new("k", arrow::datatypes::DataType::Int32, false),
+    ]));
+    let source = SlowOutput {
+        schema: schema.clone(),
+        left: batches,
+        produced: 0,
+        fail_at,
+        per_batch,
+    };
+    let pool: Arc<dyn crate::memory_pool::MemoryPool> =
+        Arc::new(crate::memory_pool::GreedyMemoryPool::new(1 << 30));
+    let mut stream = crate::agg_output::AggregateOutputStream::boxed(
+        schema,
+        Box::new(source),
+        pool,
+        crate::agg_output::ProfileInfo {
+            started: std::time::Instant::now(),
+            partition: 0,
+            n_input_partitions: 1,
+        },
+    );
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut polls = Vec::new();
+    loop {
+        // The consumer's own work between batches.
+        std::thread::sleep(consumer);
+        match stream.as_mut().poll_next(&mut cx) {
+            Poll::Pending => {
+                polls.push(Some(Err("Pending".to_string())));
+                return polls;
+            }
+            Poll::Ready(None) => {
+                polls.push(None);
+                return polls;
+            }
+            Poll::Ready(Some(item)) => polls.push(Some(match item {
+                Ok(batch) => Ok(batch
+                    .column(0)
+                    .as_primitive::<datatypes::Int32Type>()
+                    .value(0)),
+                Err(err) => Err(err.to_string()),
+            })),
+        }
+    }
+}
+
+/// The slice measures the output stream's own work. A consumer that
+/// spends longer than the slice between polls (a join probe or a sort
+/// above the aggregate) must not make instant reloads give the thread
+/// back: that would cost a self-wake and an extra poll per batch.
+#[test]
+fn aggregate_output_does_not_yield_for_the_consumers_time() {
+    let polls = polls_with_a_slow_consumer(5, None);
+    let mut expected: Vec<Option<Result<i32, String>>> = (1..=5).map(|k| Some(Ok(k))).collect();
+    expected.push(None);
+    assert_eq!(polls, expected);
+}
+
+/// The failure path: with the same slow consumer, a failed instant
+/// reload reaches it on the poll that asked for it, and the stream ends.
+#[test]
+fn aggregate_output_delivers_a_failed_reload_to_a_slow_consumer_at_once() {
+    let polls = polls_with_a_slow_consumer(5, Some(2));
+    assert_eq!(
+        polls.len(),
+        4,
+        "two batches, one error, then the end: {polls:?}"
+    );
+    assert_eq!(polls[..2], [Some(Ok(1)), Some(Ok(2))]);
+    let err = polls[2].clone().unwrap().unwrap_err();
+    assert!(err.contains("reload failed"), "{err}");
+    assert_eq!(polls[3], None);
+}
+
+/// The stream's own reload work is measured against the same slice as
+/// every other operator's (`crate::coop`), not a copy of its length: one
+/// reload longer than the slice gives the thread back on that poll, and
+/// the batch follows on the next.
+#[test]
+fn aggregate_output_yields_once_its_reloads_use_up_the_slice() {
+    let polls = polls_of_output(
+        3,
+        None,
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_millis(3),
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(polls, vec![Some(Err("Pending".to_string()))]);
+}

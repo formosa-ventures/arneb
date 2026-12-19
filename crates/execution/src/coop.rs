@@ -24,6 +24,15 @@ pub(crate) fn set_time_slice_for_test(duration: Option<Duration>) {
     TEST_SLICE.set(duration.unwrap_or(TIME_SLICE));
 }
 
+/// Checks the shared time slice against the work an operator has measured.
+pub(crate) fn slice_expired(elapsed: Duration) -> bool {
+    #[cfg(test)]
+    let duration = TEST_SLICE.get();
+    #[cfg(not(test))]
+    let duration = TIME_SLICE;
+    elapsed >= duration
+}
+
 /// Yields to the runtime once [`TIME_SLICE`] of work has passed since the
 /// last yield. A time slice rather than a yield per batch, because each
 /// yield also polls the runtime's I/O and timer driver.
@@ -39,11 +48,7 @@ impl TimeSlice {
     }
 
     pub(crate) fn expired(&self) -> bool {
-        #[cfg(test)]
-        let duration = TEST_SLICE.get();
-        #[cfg(not(test))]
-        let duration = TIME_SLICE;
-        self.since.elapsed() >= duration
+        slice_expired(self.since.elapsed())
     }
 
     /// Yields if the current slice is used up. Call between units of work

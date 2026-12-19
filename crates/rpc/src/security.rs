@@ -168,7 +168,7 @@ fn parse_flight_io_threads(raw: Option<&str>) -> Option<usize> {
 /// that makes them, as before #530, so both paths can be compared on one
 /// image (#557). Read once and logged on `arneb::config`; a value that does
 /// not parse is reported and the default used.
-fn flight_io_threads() -> usize {
+pub fn flight_io_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let raw = std::env::var("ARNEB_FLIGHT_IO_THREADS").ok();

@@ -26,7 +26,7 @@ const STORAGE_IO_RUNTIME_THREADS: usize = 0;
 /// threads, which keeps a body arriving while that runtime is busy. Read once
 /// and logged on `arneb::config`; a value that does not parse is reported
 /// and the default used.
-fn storage_io_threads() -> usize {
+pub fn storage_io_threads() -> usize {
     #[cfg(test)]
     if let Some(n) = TEST_IO_THREADS.get() {
         return n;

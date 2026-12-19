@@ -83,6 +83,14 @@ and a random UUID in a `TicketStatementQuery`. The endpoint has no
 `expiration_time`. The listener checks both user and session before
 atomically taking the claim. Closing the session cancels its outstanding reads.
 
+The [statement module](../../../crates/protocol/src/statement.rs) registers
+pgwire and Flight SQL executions, installs their cancellation callbacks and
+records each terminal outcome once. The protocols use the same admission
+controller and query pool construction. pgwire holds its permit through
+buffered execution. Flight SQL holds its permit and any virtual catalog
+reservation until delivery ends. Queue labels and history use the original
+Flight SQL template so bound values stay out of both.
+
 | Library limit | Default | Scope |
 |---|---:|---|
 | `max_queries` | 128 | Outstanding queries across the service |

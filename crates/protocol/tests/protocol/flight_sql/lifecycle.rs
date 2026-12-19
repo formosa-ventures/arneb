@@ -112,6 +112,59 @@ async fn statement_metrics_follow_claim_finish_cancel_and_expiry() {
 }
 
 #[tokio::test]
+async fn flight_holds_the_shared_slot_until_the_reader_finishes() {
+    let admission = AdmissionController::new(1, 1);
+    let engine = engine()
+        .to_builder()
+        .admission(Some(admission.clone()))
+        .build();
+    let service = FlightQueries::new(&engine, Limits::default());
+
+    let port = crate::support::pg_server(crate::support::empty_state(), |server| {
+        server.with_admission(Some(admission.clone()))
+    })
+    .await;
+    let pg = crate::support::pg_connect(port, "user=t").await;
+
+    let info = submit(&service).await;
+    let mut frames = service.claim(&reader(), &ticket(&info)).unwrap();
+
+    frames.try_next().await.unwrap().unwrap();
+
+    let waiting = tokio::spawn(async move { pg.simple_query("SELECT 1").await });
+
+    timeout(Duration::from_secs(5), async {
+        while admission.snapshot().queued == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(admission.snapshot().running, 1);
+
+    let err = service
+        .submit(&reader(), SQL, FlightDescriptor::default())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert!(!waiting.is_finished());
+
+    while frames.try_next().await.unwrap().is_some() {}
+
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(admission.snapshot().running, 0);
+    assert_eq!(admission.snapshot().queued, 0);
+    assert_eq!(engine.memory_pool().reserved(), 0);
+}
+
+#[tokio::test]
 async fn tickets_are_opaque_owned_and_single_use() {
     let engine = engine();
     let service = FlightQueries::new(&engine, Limits::default());
@@ -288,6 +341,60 @@ async fn cancel_flight_info_on_the_wire() {
         state.engine.query_tracker().list_queries(None)[0].state,
         QueryState::Cancelled
     );
+}
+
+#[tokio::test]
+async fn queued_read_distinguishes_cancellation_from_failure() {
+    for terminal in [QueryState::Cancelled, QueryState::Failed] {
+        let admission = AdmissionController::new(1, 1);
+        let engine = engine()
+            .to_builder()
+            .admission(Some(admission.clone()))
+            .build();
+        let tracker = engine.query_tracker();
+        let service = FlightQueries::new(&engine, Limits::default());
+        let held = admission.admit("test").unwrap().wait().await;
+
+        let session = reader();
+        let request = service.submit(&session, SQL, FlightDescriptor::default());
+        tokio::pin!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        timeout(Duration::from_secs(5), async {
+            while admission.snapshot().queued == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let id = tracker.list_queries(Some(QueryState::Queued))[0].query_id;
+        let expected = if terminal == QueryState::Cancelled {
+            tracker.cancel_query(&id).unwrap();
+            Code::Cancelled
+        } else {
+            tracker.fail_query(&id, "original failure".into()).unwrap();
+            Code::Internal
+        };
+        let before = tracker.get_query(&id).unwrap();
+        drop(held);
+
+        let err = timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), expected);
+        if terminal == QueryState::Failed {
+            assert_eq!(err.metadata().get("x-arneb-sqlstate").unwrap(), "XX000");
+        }
+
+        let after = tracker.get_query(&id).unwrap();
+        assert_eq!(after.state, terminal);
+        assert_eq!(after.error, before.error);
+        assert_eq!(after.ended, before.ended);
+        assert_eq!(after.rows, None);
+        assert_eq!(admission.snapshot().running, 0);
+        assert_eq!(admission.snapshot().queued, 0);
+    }
 }
 
 #[tokio::test]

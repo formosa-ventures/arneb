@@ -31,9 +31,8 @@ or heartbeat ages it serves.
 | `arneb_query_retries_total` | counter | | Distributed queries re-run after one of their workers was lost ([query retry](/guide/distributed#query-retry)) |
 | `arneb_pg_catalog_fallbacks_total` | counter | | pgwire `pg_catalog` statements the engine could not run, answered with a fixed result that may not match the query; each one is also logged at `warn` on `arneb::protocol` with its SQL ([catalog introspection](/guide/clients#not-supported-yet)) |
 
-The query metrics count what the [query history](/guide/configuration#query-history)
-records: every pgwire statement that reaches the engine and every statement
-submitted over the Trino protocol, each once. pgwire metadata queries answered
+Query metrics count statements recorded in [query history](/guide/configuration#query-history)
+across pgwire, Trino and Flight SQL. pgwire metadata queries answered
 by the protocol layer (`pg_catalog`, `SET`, `SHOW`) do not count. A statement
 refused by admission or timed out in the queue counts as `failed`. Workers have no HTTP listener, so their memory
 pools are not exported. The coordinator reports their liveness.
@@ -44,6 +43,17 @@ even with `max_running_queries = 0`. The second counts admission slots in use
 (with `max_running_queries = 0` every query holds one). For "how busy is the
 coordinator", use `arneb_queries_running`; for "how close are we to the
 admission cap", use the admission pair.
+
+### Statement memory
+
+With `--profile`, `PgwireQuery` and `FlightSqlQuery` report the query ID,
+elapsed time and `query_peak_bytes`. This peak measures the statement's
+reservations on the local node, even without a per-query cap. It excludes
+other queries and unreserved allocations. A read of `system.runtime.queries`
+charges its snapshot of visible queries to the same budget as its operators.
+
+pgwire releases its admission slot once execution has produced the result.
+Flight SQL retains the slot through delivery, including the wait for a reader.
 
 ### Flight SQL
 

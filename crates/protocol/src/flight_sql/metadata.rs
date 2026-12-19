@@ -1,7 +1,7 @@
 //! Metadata is resolved against the caller's current access rules on every fetch.
 use super::{encode, execution_status};
 use arneb_common::error::CatalogError;
-use arneb_common::memory_pool::{batch_memory_size, MemoryConsumer, MemoryReservation};
+use arneb_common::memory_pool::{batch_memory_size, MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::types::TableReference;
 use arneb_engine::{Engine, Session};
 use arrow::array::StringArray;
@@ -13,7 +13,7 @@ use arrow_flight::sql::{
 };
 use arrow_flight::FlightData;
 use futures::stream::{self, BoxStream};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tonic::Status;
 
 // Estimates per copy. Row overhead covers Arrow offsets, validity and sort indices.
@@ -86,10 +86,10 @@ pub(super) async fn fetch(
     engine: &Engine,
     session: &Session,
     command: Command,
+    pool: Arc<dyn MemoryPool>,
     frame_bytes: usize,
 ) -> Result<BoxStream<'static, Result<FlightData, Status>>, Status> {
     let root = engine.session_catalogs(session).map_err(execution_status)?;
-    let pool = engine.statement_memory_pool();
     let mut memory = MemoryConsumer::new("flight-sql-metadata").register(pool.clone());
 
     // Account for the initial Arrow builders even for an empty result.

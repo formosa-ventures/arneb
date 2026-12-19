@@ -364,7 +364,10 @@ impl QueryTracker {
     /// query never turns `Finished`).
     pub fn finish_query(&self, id: &QueryId, rows: u64) -> Result<(), ExecutionError> {
         self.update(id, |e| {
-            advance_machine(&mut e.machine, QueryState::Finished)?;
+            // advance_machine is idempotent. Require the final transition to
+            // succeed before publishing a row count, even on a repeated finish.
+            advance_machine(&mut e.machine, QueryState::Finishing)?;
+            e.machine.transition(QueryState::Finished)?;
             e.rows = Some(rows);
             Ok(())
         })
@@ -829,6 +832,33 @@ mod tests {
 
     /// The tracker feeds `/metrics`. The registry is process-wide and tests
     /// run in parallel, so this checks lower bounds.
+    #[test]
+    fn late_outcomes_preserve_terminal_query_metadata() {
+        let tracker = QueryTracker::new();
+        let cancelled = tracker.create_query("SELECT 1".into());
+        let failed = tracker.create_query("SELECT 2".into());
+        let finished = tracker.create_query("SELECT 3".into());
+
+        tracker.cancel_query(&cancelled).unwrap();
+        tracker
+            .fail_query(&failed, "original error".into())
+            .unwrap();
+        tracker.finish_query(&finished, 3).unwrap();
+
+        for id in [cancelled, failed, finished] {
+            let before = tracker.get_query(&id).unwrap();
+            assert!(tracker.fail_query(&id, "late failure".into()).is_err());
+            assert!(tracker.finish_query(&id, 99).is_err());
+            assert!(tracker.cancel_query(&id).is_err());
+
+            let after = tracker.get_query(&id).unwrap();
+            assert_eq!(after.state, before.state);
+            assert_eq!(after.error, before.error);
+            assert_eq!(after.ended, before.ended);
+            assert_eq!(after.rows, before.rows);
+        }
+    }
+
     #[test]
     fn terminal_transitions_are_counted_by_outcome() {
         fn total(outcome: &str) -> f64 {

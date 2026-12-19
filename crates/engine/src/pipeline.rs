@@ -579,15 +579,22 @@ pub(crate) async fn execute_logical_plan(
     Ok((physical_plan, batches))
 }
 
+pub(crate) fn query_memory_pool(
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+    limit: usize,
+) -> Arc<arneb_execution::memory_pool::QueryMemoryPool> {
+    Arc::new(arneb_execution::memory_pool::QueryMemoryPool::new(
+        Arc::clone(memory_pool),
+        limit,
+    ))
+}
+
 pub(crate) fn statement_memory_pool(
     memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
     query_memory_limit: Option<usize>,
 ) -> Arc<dyn arneb_execution::memory_pool::MemoryPool> {
     match query_memory_limit {
-        Some(limit) => Arc::new(arneb_execution::memory_pool::QueryMemoryPool::new(
-            Arc::clone(memory_pool),
-            limit,
-        )),
+        Some(limit) => query_memory_pool(memory_pool, limit),
         None => Arc::clone(memory_pool),
     }
 }

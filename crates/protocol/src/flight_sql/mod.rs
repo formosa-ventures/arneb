@@ -13,12 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::statement::{AdvanceError, Outcome, TrackedStatement};
 use arneb_common::error::{ArnebError, ExecutionError};
-use arneb_common::identifiers::QueryId;
-use arneb_common::memory_pool::QueryMemoryPool;
 use arneb_common::metrics::{FlightPhase, FLIGHT_SQL};
 use arneb_engine::{Engine, ReadQuery, Session};
-use arneb_scheduler::{QueryState, QueryTracker};
+use arneb_scheduler::QueryState;
 use arrow_flight::sql::{Any, ProstMessageExt, TicketStatementQuery};
 use arrow_flight::{
     CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData, FlightDescriptor,
@@ -234,9 +233,10 @@ impl FlightQueries {
         let (claim, claimed) = oneshot::channel();
         let (stop, mut cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(None);
-        let tracker = self.engine.query_tracker().clone();
 
-        let id = {
+        let abort = stop.clone();
+
+        let statement = {
             let mut registry = self.registry.lock().unwrap();
             if registry.closed {
                 return Err(Status::unavailable("Flight SQL is shutting down"));
@@ -254,10 +254,22 @@ impl FlightQueries {
                 ));
             }
 
-            let id = tracker.create_query_from(
-                template.to_string(),
+            let claim_stop = stop.clone();
+            let claim_done = done.clone();
+
+            let statement = TrackedStatement::start(
+                &self.engine,
                 "flight_sql",
+                &template,
                 Some(owner.to_owned()),
+                Box::new(move |_| {
+                    stop.send_replace(true);
+                    Box::pin(async move {
+                        completion(done)
+                            .await
+                            .is_err_and(|s| s.code() == Code::Cancelled)
+                    })
+                }),
             );
 
             registry.entries.insert(
@@ -267,39 +279,21 @@ impl FlightQueries {
                     scope: self.scope,
                     expires: None,
                     claim: Some(claim),
-                    stop: stop.clone(),
-                    done: done.clone(),
+                    stop: claim_stop,
+                    done: claim_done,
                 },
             );
-            id
+
+            statement
         };
 
-        let abort = stop.clone();
-        tracker.set_canceller(
-            &id,
-            Box::new(move |_| {
-                stop.send_replace(true);
-                Box::pin(async move {
-                    completion(done)
-                        .await
-                        .is_err_and(|s| s.code() == Code::Cancelled)
-                })
-            }),
-        );
-
-        let task = Running {
+        let mut task = Running {
             submitted,
             key,
-            id,
-            tracker,
+            statement,
             registry: Arc::downgrade(&self.registry),
             finished,
-            label: arneb_engine::admission_label(&template),
-            bound: binding.is_some(),
-            pool: Arc::new(QueryMemoryPool::new(
-                self.engine.memory_pool().clone(),
-                self.engine.query_memory_limit().unwrap_or(usize::MAX),
-            )),
+            binding,
         };
 
         let (response, info) = oneshot::channel();
@@ -310,15 +304,13 @@ impl FlightQueries {
             .timeout
             .and_then(|duration| submitted.checked_add(duration));
         let session = session.clone();
-        let span = tracing::info_span!("flight_sql", query_id = %id);
+
+        let span = tracing::info_span!("flight_sql", query_id = %task.statement.id);
 
         let work = async move {
             let mut response = Some(response);
             let work = async {
-                let sql = binding
-                    .as_ref()
-                    .map_or(template.as_ref(), |b| b.sql.as_str());
-                let read = Self::plan(&engine, &session, sql, Some(&task)).await?;
+                let read = Self::plan(&engine, &session, &template, Some(&mut task)).await?;
 
                 let ticket = TicketStatementQuery {
                     statement_handle: key.as_bytes().to_vec().into(),
@@ -350,9 +342,8 @@ impl FlightQueries {
                     .send(Ok(info))
                     .map_err(|_| Status::cancelled("client disconnected"))?;
 
-                task.tracker
-                    .advance_to(&id, QueryState::Running)
-                    .map_err(|_| Status::cancelled("query cancelled"))?;
+                task.advance_to(QueryState::Running)?;
+
                 task.deliver(read.query, claimed, expires, limits).await
             };
 
@@ -526,18 +517,24 @@ impl Drop for Reader {
 }
 
 struct Running {
-    label: String,
-    bound: bool,
-    pool: Arc<QueryMemoryPool>,
+    binding: Option<Arc<sessions::BoundStatement>>,
     submitted: Instant,
     key: Uuid,
-    id: QueryId,
-    tracker: Arc<QueryTracker>,
+    statement: TrackedStatement,
     registry: Weak<Mutex<Registry>>,
     finished: watch::Sender<Option<Result<(), Status>>>,
 }
 
 impl Running {
+    fn advance_to(&mut self, state: QueryState) -> Result<(), Status> {
+        self.statement
+            .advance_to(state)
+            .map_err(|error| match error {
+                AdvanceError::Cancelled => Status::cancelled("query cancelled"),
+                AdvanceError::Execution(error) => execution_status(error.into()),
+            })
+    }
+
     async fn deliver(
         &self,
         query: ReadQuery,
@@ -603,7 +600,7 @@ impl Running {
         }
     }
 
-    fn finish(&self, result: Result<u64, Status>) {
+    fn finish(&mut self, result: Result<u64, Status>) {
         match &result {
             Ok(rows) => {
                 FLIGHT_SQL.rows.fetch_add(*rows, Ordering::Relaxed);
@@ -618,25 +615,17 @@ impl Running {
         }
 
         let outcome = result.as_ref().err().map_or(Code::Ok, Status::code);
-        tracing::info!(target: "arneb::profile", op = "FlightSqlQuery", query_id = %self.id,
+        tracing::info!(target: "arneb::profile", op = "FlightSqlQuery", query_id = %self.statement.id,
             elapsed_ms = self.submitted.elapsed().as_millis() as u64,
-            query_peak_bytes = self.pool.query_peak(), ?outcome, "Flight SQL query finished");
+            query_peak_bytes = self.statement.query_peak(), ?outcome, "Flight SQL query finished");
 
-        let transition = match &result {
-            Ok(rows) => self.tracker.finish_query(&self.id, *rows),
-            Err(s) if s.code() == Code::Cancelled => self.tracker.cancel_query(&self.id),
-            Err(s) => self.tracker.fail_query(
-                &self.id,
-                if self.bound {
-                    format!("bound query failed ({})", s.code())
-                } else {
-                    s.message().to_owned()
-                },
-            ),
-        };
-        if let Err(e) = transition {
-            tracing::debug!(error = %e, query_id = %self.id, "Flight SQL query already ended");
-        }
+        let bound = self.binding.take().is_some();
+        self.statement.complete(match &result {
+            Ok(rows) => Outcome::Finished(*rows),
+            Err(s) if s.code() == Code::Cancelled => Outcome::Cancelled,
+            Err(s) if bound => Outcome::Failed(format!("bound query failed ({})", s.code())),
+            Err(s) => Outcome::Failed(s.message().to_owned()),
+        });
 
         // Publish completion and free the quota together. Shutdown must see
         // the entry until the tracker has recorded its terminal state.

@@ -9,6 +9,9 @@ mod metadata;
 mod pg_catalog;
 mod server;
 mod session;
+mod statement;
+#[cfg(test)]
+mod test_support;
 mod timeout;
 pub mod tls;
 pub mod trino;

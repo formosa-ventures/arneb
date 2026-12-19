@@ -361,11 +361,18 @@ impl FlightService for FlightSqlServer {
         self.queries
             .scoped(&caller)
             .with_deadline(async {
-                let _permit =
-                    FlightQueries::admit(&self.engine, || "Flight SQL metadata".into()).await?;
-                metadata::fetch(&self.engine, &session, cmd, self.limits.frame_bytes)
-                    .await
-                    .map(Response::new)
+                let resources =
+                    FlightQueries::admit(&self.engine, "Flight SQL metadata", None).await?;
+
+                metadata::fetch(
+                    &self.engine,
+                    &session,
+                    cmd,
+                    resources.pool,
+                    self.limits.frame_bytes,
+                )
+                .await
+                .map(Response::new)
             })
             .await
     }

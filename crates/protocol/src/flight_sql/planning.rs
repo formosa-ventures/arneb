@@ -1,18 +1,17 @@
 //! Admission and schema discovery for Flight SQL reads.
 use super::{deadline_elapsed, execution_status, session_ended, FlightQueries, Running};
+use crate::statement::StatementResources;
 use crate::trino::metadata;
-use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::metrics::FlightPhase;
-use arneb_engine::{admission_label, runtime_queries, Engine, ReadQuery, Session};
-use arneb_scheduler::{AdmissionPermit, QueryState};
+use arneb_engine::{runtime_queries, Engine, ReadQuery, Session};
+use arneb_scheduler::QueryState;
 use arrow::datatypes::SchemaRef;
 use tokio::time::Instant;
 use tonic::Status;
 
 pub(super) struct PlannedRead {
     pub query: ReadQuery,
-    _permit: Option<AdmissionPermit>,
-    _snapshot: Option<MemoryReservation>,
+    _resources: StatementResources,
 }
 
 impl FlightQueries {
@@ -60,44 +59,43 @@ impl FlightQueries {
 
     pub(super) async fn admit(
         engine: &Engine,
-        label: impl FnOnce() -> String,
-    ) -> Result<Option<AdmissionPermit>, Status> {
+        sql: &str,
+        task: Option<&Running>,
+    ) -> Result<StatementResources, Status> {
         let _queue = FlightPhase::Queue.timer();
-        let Some(controller) = engine.admission() else {
-            return Ok(None);
+
+        let pool = match task {
+            Some(task) => task.statement.memory_pool(),
+            None => engine.statement_memory_pool(),
         };
 
-        let entry = controller
-            .admit_with(label)
-            .map_err(|e| Status::resource_exhausted(e.to_string()))?;
-        Ok(Some(entry.wait().await))
+        StatementResources::acquire(engine.admission(), sql, pool)
+            .await
+            .map_err(|e| Status::resource_exhausted(e.to_string()))
     }
 
     pub(super) async fn plan(
         engine: &Engine,
         session: &Session,
-        sql: &str,
-        task: Option<&Running>,
+        template: &str,
+        mut task: Option<&mut Running>,
     ) -> Result<PlannedRead, Status> {
-        let permit = Self::admit(engine, || {
-            task.map_or_else(|| admission_label(sql), |t| t.label.clone())
-        })
-        .await?;
+        let mut resources = Self::admit(engine, template, task.as_deref()).await?;
 
         let _planning = FlightPhase::Plan.timer();
         let start = Instant::now();
-        if let Some(task) = task {
-            task.tracker
-                .advance_to(&task.id, QueryState::Planning)
-                .map_err(|_| Status::cancelled("query cancelled"))?;
-            tracing::debug!(query_id = %task.id, queue_ms = task.submitted.elapsed().as_millis() as u64, "Flight SQL planning");
+
+        if let Some(task) = task.as_deref_mut() {
+            task.advance_to(QueryState::Planning)?;
+
+            tracing::debug!(query_id = %task.statement.id, queue_ms = task.submitted.elapsed().as_millis() as u64, "Flight SQL planning");
         }
 
-        let pool = match task {
-            Some(task) => task.pool.clone() as std::sync::Arc<dyn MemoryPool>,
-            None => engine.statement_memory_pool(),
-        };
-        let mut snapshot = None;
+        // Admission and history use the template. Only planning needs the values.
+        let sql = task
+            .as_deref()
+            .and_then(|task| task.binding.as_ref())
+            .map_or(template, |binding| binding.sql.as_str());
 
         // Build virtual catalogs only from the caller's authorized view. They
         // hold a local snapshot and are never dispatched to the workers.
@@ -120,20 +118,17 @@ impl FlightQueries {
         let virtual_catalog = if runtime || metadata {
             let root = engine.session_catalogs(session).map_err(execution_status)?;
             let (catalog, _) = engine.session_defaults(session);
-            let mut memory = MemoryConsumer::new("flight-sql-catalog").register(pool.clone());
+            let memory = resources.snapshot("flight-sql-catalog");
+
             let (cm, registry) = if runtime {
-                runtime_queries::reserved_runtime_catalog(
-                    engine.query_tracker(),
-                    &root,
-                    &mut memory,
-                )
-                .map_err(|e| execution_status(e.into()))?
+                runtime_queries::reserved_runtime_catalog(engine.query_tracker(), &root, memory)
+                    .map_err(|e| execution_status(e.into()))?
             } else {
-                metadata::readable_virtual_catalogs(&root, &catalog, &names, &mut memory)
+                metadata::readable_virtual_catalogs(&root, &catalog, &names, memory)
                     .await
                     .map_err(execution_status)?
             };
-            snapshot = Some(memory);
+
             Some(Engine::builder(cm.into(), registry.into()))
         } else {
             None
@@ -149,7 +144,7 @@ impl FlightQueries {
         // the read and encoder, without nesting a second cap.
         let engine = builder
             .admission(None)
-            .memory_pool(pool)
+            .memory_pool(resources.pool.clone())
             .query_memory_limit(None)
             .build();
 
@@ -159,18 +154,16 @@ impl FlightQueries {
             .map_err(execution_status)?;
 
         if let Some(task) = task {
-            task.tracker
-                .advance_to(&task.id, QueryState::Starting)
-                .map_err(|_| Status::cancelled("query cancelled"))?;
-            tracing::info!(target: "arneb::profile", op = "FlightSqlPlan", query_id = %task.id,
+            task.advance_to(QueryState::Starting)?;
+
+            tracing::info!(target: "arneb::profile", op = "FlightSqlPlan", query_id = %task.statement.id,
                 queue_ms = start.duration_since(task.submitted).as_millis() as u64,
                 planning_ms = start.elapsed().as_millis() as u64, "Flight SQL planning finished");
         }
 
         Ok(PlannedRead {
             query,
-            _permit: permit,
-            _snapshot: snapshot,
+            _resources: resources,
         })
     }
 }

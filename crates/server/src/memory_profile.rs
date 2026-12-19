@@ -254,6 +254,38 @@ mod tests {
     use super::*;
     use arneb_execution::memory_pool::UnboundedMemoryPool;
 
+    #[tokio::test]
+    async fn read_output_reservations_reach_the_node_profile() {
+        let node = Arc::new(MemoryProfilePool::new(Arc::new(UnboundedMemoryPool::new())));
+        let engine = arneb_engine::Engine::builder(
+            Arc::new(arneb_catalog::CatalogManager::new("memory", "default")),
+            Arc::new(arneb_connectors::ConnectorRegistry::new()),
+        )
+        .memory_pool(node.clone())
+        .query_memory_limit(Some(1 << 20))
+        .build();
+
+        let query = engine
+            .plan_read_query(&arneb_engine::Session::new("reader"), "SELECT 1")
+            .await
+            .unwrap();
+        let pool = query.memory_pool();
+
+        let mut output = MemoryConsumer::new("flight-sql-output").register(pool.clone());
+        output.try_resize(1 << 20).unwrap();
+        assert!(output.try_grow(1).is_err());
+        assert_eq!(pool.reserved(), node.reserved());
+
+        drop(output);
+        assert_eq!(node.reserved(), 0);
+
+        let snapshot = node.memory_profile_snapshot().unwrap();
+        assert_eq!(snapshot.pool_peak_bytes, 1 << 20);
+        assert!(snapshot
+            .top_consumers
+            .contains(&("flight-sql-output".to_string(), 1 << 20)));
+    }
+
     #[test]
     fn resident_peak_counts_buffers_allocated_after_the_reservation() {
         const BYTES: usize = 256 << 20;

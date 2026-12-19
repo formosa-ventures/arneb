@@ -139,14 +139,30 @@ pub fn runtime_catalog(
 ) -> (CatalogManager, ConnectorRegistry) {
     let mut queries = tracker.list_queries(None);
     queries.retain(|q| session.can_view_query(q.user.as_deref().unwrap_or_default()));
+    catalog_from_batch(batch(&queries, SystemTime::now()))
+}
+
+/// Materialize the authorized query history under a statement reservation.
+pub fn reserved_runtime_catalog(
+    tracker: &QueryTracker,
+    session: &CatalogManager,
+    memory: &mut arneb_common::memory_pool::MemoryReservation,
+) -> Result<(CatalogManager, ConnectorRegistry), arneb_common::error::ExecutionError> {
+    let queries = tracker.snapshot_queries(|user| session.can_view_query(user), memory)?;
+
+    // Text can coexist in the snapshot, one column builder and Arrow buffers.
+    memory.try_grow(memory.size().saturating_mul(2))?;
+
+    let rows = batch(&queries, SystemTime::now());
+    drop(queries);
+    memory.try_resize(arneb_common::memory_pool::batch_memory_size(&rows))?;
+
+    Ok(catalog_from_batch(rows))
+}
+
+fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) {
     let schema = Arc::new(MemorySchema::new());
-    schema.register_table(
-        TABLE,
-        Arc::new(MemoryTable::new(
-            columns(),
-            vec![batch(&queries, SystemTime::now())],
-        )),
-    );
+    schema.register_table(TABLE, Arc::new(MemoryTable::new(columns(), vec![rows])));
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema(SCHEMA, schema);
     let cm = CatalogManager::new(CATALOG, SCHEMA);

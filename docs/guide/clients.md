@@ -1,7 +1,7 @@
 # Client Compatibility
 
 Which BI and ELT clients are checked against Arneb, how, and what does not
-work yet. The checks run on every pull request in the **Cluster smoke** CI
+work yet. The checks in the table below run on every pull request in the **Cluster smoke** CI
 job (`scripts/client-smoke/run.sh`): a coordinator and two workers on TPC-H
 SF1 Parquet, with the client versions pinned in
 `scripts/client-smoke/requirements.txt`.
@@ -40,6 +40,132 @@ runs every statement Metabase sent during that check. Metabase's Trino
 driver uses the Trino JDBC driver; the `system.jdbc` tables its metadata
 queries read are covered by the protocol test suite, but that driver has
 not been run against Arneb.
+
+## Arrow Flight SQL
+
+Enable the [Flight SQL listener](/guide/configuration#arrow-flight-sql)
+on a standalone node or coordinator. These examples assume port `32010`.
+Port `9090` is reserved for internal cluster RPC.
+
+| Driver checked in Linux CI | Coverage |
+|---|---|
+| Python ADBC Flight SQL 1.8.0 with PyArrow 20.0.0 | Ordinary and prepared reads, parameter binding, reuse, catalog and column discovery |
+| Flight SQL JDBC 18.3.0 with JDK 21 | Ordinary and prepared reads, parameter binding, reuse, JDBC catalog and column metadata |
+
+Both drivers run against the listener on loopback, once anonymously and
+once with password authentication and a trusted test CA. Arneb uses Trino
+SQL semantics. Each statement must be a single read-only query. Transactions, writes and bulk ingestion
+are unsupported. Enable autocommit in clients that start transactions.
+
+Use `?` or numbered `$1` placeholders in a prepared read. Use one style per
+statement. Send one Arrow batch with one row through `DoPut` before execution.
+A new upload clears the previous binding. Bind again after a failed upload.
+Only one upload can run per handle. An overlapping upload returns `ABORTED`
+and leaves the first upload in progress.
+Each upload and the resulting SQL are limited to 2 MiB, with at most 1,024
+parameters.
+
+The parameter schema uses the types inferred during preparation. A parameter
+with no inferred type defaults to `Utf8`. Use an explicit SQL cast to request
+a different type. All supported parameter types accept nulls.
+
+| Parameter | Supported Arrow types |
+|---|---|
+| Boolean | `Boolean` |
+| Integer | `Int8`, `Int16`, `Int32`, `Int64` |
+| Floating point | `Float32`, `Float64` |
+| Text | `Utf8`, `LargeUtf8`, `Utf8View` |
+| Date | `Date32` |
+| Decimal | `Decimal128` with a nonnegative scale |
+
+For a decimal parameter, send non-null values as `Decimal128`, `Int32` or
+`Int64`. For other parameter types the server also accepts unsigned integer
+arrays and casts the values to the parameter type.
+
+Table names follow the catalog's visibility rules. For example, a user with
+only `INSERT` can see a table name. When the driver asks for column schemas,
+Flight SQL returns only matching tables the user can read. This also applies
+to column discovery through `information_schema.columns`. Query
+`system.runtime.queries` to inspect queries visible to the current user.
+
+### Python ADBC
+
+Install `adbc-driver-flightsql` and `pyarrow`. For an anonymous local server
+without TLS, read one Arrow batch at a time with the DB-API driver.
+
+```python
+import adbc_driver_flightsql.dbapi as db
+
+with db.connect("grpc://127.0.0.1:32010", autocommit=True) as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 AS n")
+        for batch in cur.fetch_record_batch():
+            print(batch)
+```
+
+For password authentication, pass the user, password and PEM contents
+through the driver options and use a host covered by the server certificate.
+
+```python
+import os
+from pathlib import Path
+import adbc_driver_flightsql.dbapi as db
+
+options = {
+    "username": os.environ["ARNEB_USER"],
+    "password": os.environ["ARNEB_PASSWORD"],
+    "adbc.flight.sql.client_option.tls_root_certs": Path("ca.crt").read_text(),
+}
+with db.connect("grpc+tls://localhost:32010", db_kwargs=options, autocommit=True) as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 AS n")
+        print(cur.fetch_arrow_table())
+```
+
+### Java JDBC
+
+Put the `org.apache.arrow:flight-sql-jdbc-driver:18.3.0` jar on the classpath.
+On JDK 21, start Java with `--add-opens=java.base/java.nio=ALL-UNNAMED`.
+The JDBC driver takes a CA file path.
+
+```java
+var options = new java.util.Properties();
+options.setProperty("useEncryption", "true");
+options.setProperty("tlsRootCerts", "/etc/arneb/ca.crt");
+options.setProperty("user", System.getenv("ARNEB_USER"));
+options.setProperty("password", System.getenv("ARNEB_PASSWORD"));
+try (var conn = java.sql.DriverManager.getConnection(
+         "jdbc:arrow-flight-sql://localhost:32010/", options);
+     var stmt = conn.prepareStatement("SELECT 1 AS n");
+     var rows = stmt.executeQuery()) {
+    while (rows.next()) System.out.println(rows.getLong("n"));
+}
+```
+
+For anonymous local use without TLS, connect to
+`jdbc:arrow-flight-sql://127.0.0.1:32010/?useEncryption=false` without credentials.
+
+### Sessions and results
+
+The driver exchanges a username and password for a bearer session over TLS.
+Sessions last one hour. A password change, user removal or `CloseSession`
+invalidates the session. Clients that set gRPC metadata directly can send
+`Authorization: Bearer <API token>` over TLS on each RPC. The server checks
+the token on every call. Keep the same connection for handles and tickets.
+Prepared handles expire after 15 minutes. Close them when finished.
+Anonymous handles belong to one connection and expire when it closes.
+
+To override the defaults for a request, set the gRPC metadata fields
+`x-arneb-catalog`, `x-arneb-schema` and `x-arneb-statement-timeout` (for
+example, `5s`). Send the same settings on preparation and execution. The
+server timeout still applies when the request specifies a longer duration.
+
+`GetFlightInfo` waits for admission and planning. The statement deadline
+includes that wait and result delivery. Each execution returns one ticket
+that only the submitting session can use. Fetch it within 30 seconds. A stream
+idle for 60 seconds expires. Each service accepts up to 128 outstanding
+queries, including at most 16 per user. If a worker fails midstream, discard
+partial results before resubmitting the query. See [metrics](/guide/observability#flight-sql).
 
 ## Metabase
 

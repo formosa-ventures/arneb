@@ -3,6 +3,7 @@ pub mod auth;
 mod cancel;
 mod encoding;
 mod error;
+pub mod flight_sql;
 mod handler;
 mod metadata;
 mod pg_catalog;

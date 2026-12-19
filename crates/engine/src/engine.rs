@@ -67,6 +67,11 @@ impl Engine {
         &self.memory_pool
     }
 
+    /// Create the pool for one statement or metadata request under the node budget.
+    pub fn statement_memory_pool(&self) -> Arc<dyn MemoryPool> {
+        crate::pipeline::statement_memory_pool(self.memory_pool(), self.query_memory_limit())
+    }
+
     /// The per-query memory limit on this node, if any.
     pub fn query_memory_limit(&self) -> Option<usize> {
         self.query_memory_limit

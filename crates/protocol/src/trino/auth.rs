@@ -38,7 +38,6 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use serde_json::json;
 use tokio::sync::{OnceCell, Semaphore};
 
@@ -150,6 +149,16 @@ impl Drop for FlightGuard<'_> {
 }
 
 impl BasicAuthenticator {
+    /// Validate a direct bearer token against the live credential source.
+    pub(crate) fn token_owner(&self, token: &str) -> Option<String> {
+        self.creds.verify_token(token)
+    }
+
+    /// Identify the current password without caching the password itself.
+    pub(crate) fn password_verifier(&self, user: &str) -> Option<crate::auth::ScramVerifier> {
+        self.creds.scram_verifiers(user).into_iter().next()
+    }
+
     /// Build an authenticator over `creds`.
     pub fn new(creds: Arc<dyn CredentialSource>) -> Result<Self, AuthConfigError> {
         Self::with_counter(creds, Arc::new(AtomicU64::new(0)))
@@ -402,11 +411,18 @@ pub(crate) fn forbidden(message: &str) -> Response {
 /// `user:password` from an `Authorization: Basic` header.
 fn basic_credentials(req: &Request) -> Option<(String, String)> {
     let value = req.headers().get("Authorization")?.to_str().ok()?;
+    decode_basic(value, &STANDARD)
+}
+
+pub(crate) fn decode_basic(
+    value: &str,
+    encoding: &impl base64::Engine,
+) -> Option<(String, String)> {
     let (scheme, encoded) = value.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    let decoded = STANDARD.decode(encoded.trim()).ok()?;
+    let decoded = encoding.decode(encoded.trim()).ok()?;
     let decoded = String::from_utf8(decoded).ok()?;
     let (user, password) = decoded.split_once(':')?;
     Some((user.to_owned(), password.to_owned()))

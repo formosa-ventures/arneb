@@ -31,7 +31,41 @@ cargo run --bin arneb -- serve --config /path/to/config.toml
 | pgwire (PostgreSQL protocol) | `port` | standalone, coordinator |
 | Trino client protocol (HTTP, or HTTPS with [`[tls]`](#tls)) | `[trino] port` (default `8080`) | standalone, coordinator |
 | Web UI (binds to loopback under password auth, see [Web UI](#web-ui)) | `port + 1000` | standalone, coordinator |
-| Flight RPC | `9090` | all roles |
+| Arrow Flight SQL | Off by default, set `[flight_sql] port` | standalone, coordinator |
+| Cluster Flight RPC | `9090` | all roles |
+
+## Arrow Flight SQL
+
+Enable a separate read-only listener on the server's `bind_address`.
+Standalone nodes and coordinators can serve Flight SQL even with Trino HTTP
+disabled. Workers parse the configuration and environment overrides, so
+invalid values can still prevent startup. They skip listener port checks
+and never open the Flight SQL port.
+
+```toml
+[flight_sql]
+enabled = true
+port = 32010
+```
+
+| Field | Default | Env var |
+|---|---|---|
+| `enabled` | `false` | `ARNEB_FLIGHT_SQL_ENABLED` |
+| `port` | Required when enabled | `ARNEB_FLIGHT_SQL_PORT` |
+
+Environment variables override the file. Choose a port distinct from pgwire,
+the Web UI, cluster RPC and any enabled Trino listener. Run `arneb config check`
+before restarting. A conflict or a missing port stops startup.
+
+With password authentication, configure [TLS](#tls) before enabling Flight SQL.
+Without authentication every caller runs as `anonymous`. Restrict that user
+in the [access rules](/guide/access-control) or keep the listener on loopback.
+Expose only the client port to drivers and keep cluster RPC private.
+See [Flight SQL clients](/guide/clients#arrow-flight-sql) for connection examples.
+
+To disable the listener, set `ARNEB_FLIGHT_SQL_ENABLED=false` or remove the
+environment override and set `enabled = false`. Restart the server and check
+that the port is closed. The other listeners keep their own settings.
 
 ## Trino Client Protocol
 
@@ -779,8 +813,7 @@ the fix.
 
 ## TLS
 
-`[tls]` turns on TLS for both client-facing listeners with one
-certificate:
+`[tls]` supplies one certificate for pgwire, Trino and Flight SQL.
 
 ```toml
 [tls]
@@ -803,6 +836,8 @@ Setting both path variables enables TLS without a `[tls]` section.
 - **Trino** serves **HTTPS only** on the same port (HTTP/1.1 or HTTP/2). A
   plain-HTTP request to it fails the handshake and only that connection is
   closed.
+- **Flight SQL** serves gRPC over TLS with HTTP/2. The pgwire optional
+  setting does not allow plaintext on the Flight SQL port.
 - The certificate is read once at startup; a missing file, an empty chain,
   or a key that does not match the certificate stops startup. Restart to
   pick up a new certificate.

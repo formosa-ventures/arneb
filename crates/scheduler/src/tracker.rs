@@ -292,6 +292,35 @@ impl QueryTracker {
         out
     }
 
+    /// Snapshot visible rows only, charging their owned data before cloning it.
+    /// The predicate runs under the tracker read lock.
+    pub fn snapshot_queries(
+        &self,
+        visible: impl Fn(&str) -> bool,
+        memory: &mut arneb_common::memory_pool::MemoryReservation,
+    ) -> Result<Vec<QueryInfo>, ExecutionError> {
+        let inner = self.inner.read().unwrap();
+        let mut rows = Vec::new();
+
+        for entry in inner.queries.values() {
+            let user = entry.user.as_deref().unwrap_or_default();
+            if !visible(user) {
+                continue;
+            }
+
+            let text = entry.machine.sql.len()
+                + entry.machine.error.as_deref().map_or(0, str::len)
+                + entry.source.len()
+                + user.len();
+            memory.try_grow(std::mem::size_of::<QueryInfo>() + text)?;
+            rows.push(QueryInfo::from(entry));
+        }
+
+        drop(inner);
+        rows.sort_unstable_by_key(|q| Reverse(q.created));
+        Ok(rows)
+    }
+
     pub fn get_query(&self, id: &QueryId) -> Option<QueryInfo> {
         self.inner
             .read()

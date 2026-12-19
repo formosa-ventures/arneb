@@ -18,7 +18,10 @@ the v0.3.x work.
 | Release | Planned |
 |---|---|
 | next | **Publishing the [Python](/guide/python) package** to PyPI (it shipped in 0.3.2; build it from a checkout until then). **`arneb admin`** over the manage API; **packaging**: Homebrew, an install script, prebuilt binaries; **guardrails for agents** (read-only tokens, scan-byte budgets, query tags). `arneb sql --server` ([remote mode](/guide/sql-cli#remote-mode)) and MCP [resources and prompts](/guide/mcp#resources-and-prompts) shipped in 0.3.4. |
-| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC; a **persistent local database** (`Connection::open("analytics.arneb")`). |
+| later | A **persistent local database** (`Connection::open("analytics.arneb")`). |
+
+The [Arrow Flight SQL endpoint](/guide/clients#arrow-flight-sql) is available
+in the source tree for read-only ADBC and JDBC clients. It is off by default.
 
 ## After Phase 3
 

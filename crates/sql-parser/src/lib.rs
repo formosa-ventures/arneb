@@ -77,6 +77,66 @@ pub struct DollarPlaceholder {
 /// Returns [`ParseError::InvalidSyntax`] when `sql` does not tokenize, for
 /// example an unterminated string literal.
 pub fn dollar_placeholders(sql: &str) -> Result<Vec<DollarPlaceholder>, ParseError> {
+    placeholders(sql, false)
+}
+
+/// Convert positional question marks to numbered parameters using the SQL
+/// tokenizer. Quoted strings, quoted names and comments keep their contents.
+/// Returned byte ranges refer to the rewritten SQL.
+pub fn number_question_marks(sql: &str) -> Result<(String, Vec<DollarPlaceholder>), ParseError> {
+    let mut positions = placeholders(sql, true)?;
+    if positions.iter().all(|p| &sql[p.range.clone()] != "?") {
+        return Ok((sql.to_owned(), positions));
+    }
+
+    let mut out = String::with_capacity(sql.len());
+    let mut offset = 0;
+    for p in &mut positions {
+        if &sql[p.range.clone()] != "?" {
+            return Err(ParseError::InvalidSyntax(
+                "cannot mix ? and $N parameters".into(),
+            ));
+        }
+
+        out.push_str(&sql[offset..p.range.start]);
+        let start = out.len();
+        out.push('$');
+        out.push_str(&p.number.to_string());
+        offset = p.range.end;
+        p.range = start..out.len();
+    }
+
+    out.push_str(&sql[offset..]);
+    Ok((out, positions))
+}
+
+/// Return only words and qualification dots for routing virtual catalog reads.
+/// Exclude literals and comments, including values supplied by a prepared client.
+pub fn qualified_names(sql: &str) -> Result<String, ParseError> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(|e| ParseError::InvalidSyntax(e.to_string()))?;
+
+    let mut names = String::new();
+    for token in tokens {
+        match token {
+            Token::Word(word) => {
+                if !names.ends_with('.') {
+                    names.push(' ');
+                }
+                names.push_str(&word.value);
+            }
+            Token::Period => names.push('.'),
+            Token::Whitespace(_) => {}
+            _ => names.push(' '),
+        }
+    }
+
+    Ok(names)
+}
+
+fn placeholders(sql: &str, questions: bool) -> Result<Vec<DollarPlaceholder>, ParseError> {
     use sqlparser::tokenizer::{Token, Tokenizer};
 
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
@@ -90,11 +150,16 @@ pub fn dollar_placeholders(sql: &str) -> Result<Vec<DollarPlaceholder>, ParseErr
         let Token::Placeholder(text) = &token.token else {
             continue;
         };
-        let Some(number) = text
+
+        let number = if questions && text == "?" {
+            placeholders.len() + 1
+        } else if let Some(number) = text
             .strip_prefix('$')
             .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|digits| digits.parse::<usize>().ok())
-        else {
+        {
+            number
+        } else {
             continue;
         };
         let start = byte_offset(sql, &line_starts, token.span.start).ok_or_else(|| {
@@ -2037,6 +2102,34 @@ mod tests {
             .into_iter()
             .map(|p| (sql[p.range].to_string(), p.number))
             .collect()
+    }
+
+    #[test]
+    fn question_marks_preserve_quoted_text_and_offsets() {
+        let (sql, positions) =
+            number_question_marks("SELECT 'é?', ?, \"?\", /* ? */ ? -- ?").unwrap();
+        assert_eq!(sql, "SELECT 'é?', $1, \"?\", /* ? */ $2 -- ?");
+        assert_eq!(positions, dollar_placeholders(&sql).unwrap());
+
+        let (sql, positions) = number_question_marks("SELECT $2, $1, $2").unwrap();
+        assert_eq!(positions, dollar_placeholders(&sql).unwrap());
+
+        assert!(number_question_marks("SELECT $1, ?").is_err());
+        assert!(number_question_marks("SELECT 'broken").is_err());
+    }
+
+    #[test]
+    fn qualified_names_exclude_comments_and_literals() {
+        let sql =
+            "SELECT 'information_schema.tables' FROM \"system\" . /* secret */ runtime.queries";
+        assert_eq!(
+            qualified_names(sql)
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["SELECT", "FROM", "system.runtime.queries"]
+        );
+        assert!(qualified_names("SELECT 'broken").is_err());
     }
 
     #[test]

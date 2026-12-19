@@ -27,7 +27,7 @@ const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 /// The keywords the validator below understands, plus annotations it may
 /// ignore. A schema using anything else fails [`document_is_well_formed`],
 /// so no constraint is silently skipped.
-const KEYWORDS: [&str; 17] = [
+const KEYWORDS: [&str; 19] = [
     "$ref",
     "type",
     "properties",
@@ -41,6 +41,8 @@ const KEYWORDS: [&str; 17] = [
     "minLength",
     "maxLength",
     "minProperties",
+    "maxProperties",
+    "propertyNames",
     "pattern",
     // Annotations.
     "description",
@@ -77,11 +79,24 @@ type Matcher = fn(&str) -> bool;
 /// be more code than the pattern. A pattern missing here fails
 /// [`document_is_well_formed`] (and panics in [`validate`]), so a new one
 /// cannot be silently skipped.
-const PATTERNS: [(&str, Matcher); 1] = [("^[A-Za-z0-9_.@-]{1,64}$", |s| {
-    (1..=64).contains(&s.chars().count())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'))
-})];
+const PATTERNS: [(&str, Matcher); 3] = [
+    ("^[A-Za-z0-9_.@-]{1,64}$", |s| {
+        (1..=64).contains(&s.chars().count())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'))
+    }),
+    // A query tag key.
+    ("^[A-Za-z0-9_.-]{1,64}$", |s| {
+        (1..=64).contains(&s.chars().count())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    }),
+    // A query tag value: not blank, no `,` or control character (`Cc`).
+    (
+        "^[^,\\u0000-\\u001f\\u007f-\\u009f]*[^\\s,\\u0000-\\u001f\\u007f-\\u009f][^,\\u0000-\\u001f\\u007f-\\u009f]*$",
+        |s| !s.chars().any(|c| c == ',' || c.is_control()) && !s.trim().is_empty(),
+    ),
+];
 
 fn pattern_matches(pattern: &str, text: &str) -> bool {
     let (_, matches) = PATTERNS
@@ -164,6 +179,16 @@ fn validate(spec: &Value, schema: &Value, v: &Value, at: &str, errors: &mut Vec<
         if let Some(min) = schema.get("minProperties").and_then(Value::as_u64) {
             if (map.len() as u64) < min {
                 errors.push(format!("{at}: fewer than minProperties {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maxProperties").and_then(Value::as_u64) {
+            if (map.len() as u64) > max {
+                errors.push(format!("{at}: more than maxProperties {max}"));
+            }
+        }
+        if let Some(names) = schema.get("propertyNames") {
+            for k in map.keys() {
+                validate(spec, names, &json!(k), &format!("{at} name {k:?}"), errors);
             }
         }
         let properties = schema.get("properties").and_then(Value::as_object);
@@ -268,6 +293,63 @@ fn validator_checks_lengths_patterns_and_property_counts() {
 
 /// The hand matcher for the user-name pattern agrees with the server's own
 /// check.
+/// `QueryTags` accepts a tag set exactly when the server's
+/// `validate_tags` does, except for a value over 256 bytes, which JSON
+/// Schema cannot measure (the description says so).
+#[test]
+fn query_tags_schema_matches_the_server() {
+    use arneb_protocol::agent::{validate_tags, MAX_TAGS, MAX_TAG_KEY_BYTES};
+
+    let spec = spec();
+    let schema = schema_ref_to("QueryTags");
+    assert_eq!(schema_max_properties(&spec), MAX_TAGS);
+    let fits = |tags: &BTreeMap<String, String>| {
+        let mut errors = Vec::new();
+        validate(&spec, &schema, &json!(tags), "", &mut errors);
+        errors.is_empty()
+    };
+    let one = |k: &str, v: &str| BTreeMap::from([(k.to_owned(), v.to_owned())]);
+    let long_key = "k".repeat(MAX_TAG_KEY_BYTES);
+    let longer_key = "k".repeat(MAX_TAG_KEY_BYTES + 1);
+    let mut samples = vec![
+        BTreeMap::new(),
+        one("agent", "claude-code"),
+        one("team.x_y-z", "a=b c"),
+        one(&long_key, "v"),
+        one(&longer_key, "v"),
+        one("", "v"),
+        one("a b", "v"),
+        one("k=", "v"),
+        one("é", "v"),
+        one("k", ""),
+        one("k", "   "),
+        one("k", " \t "),
+        one("k", " padded "),
+        one("k", "a,b"),
+        one("k", "a\nb"),
+        one("k", "a\u{7}b"),
+        one("k", "a\u{85}b"),
+        one("k", "\u{3000}"),
+        one("k", "測試"),
+    ];
+    for n in [MAX_TAGS, MAX_TAGS + 1] {
+        samples.push((0..n).map(|i| (format!("k{i}"), "v".to_owned())).collect());
+    }
+    for tags in samples {
+        assert_eq!(
+            fits(&tags),
+            validate_tags(&mut tags.clone()).is_ok(),
+            "{tags:?}"
+        );
+    }
+}
+
+fn schema_max_properties(spec: &Value) -> usize {
+    resolve(spec, "#/components/schemas/QueryTags")["maxProperties"]
+        .as_u64()
+        .unwrap() as usize
+}
+
 #[test]
 fn user_name_pattern_matches_the_server() {
     let (pattern, matches) = PATTERNS[0];
@@ -332,6 +414,7 @@ fn error_codes_match_the_rust_enums() {
         E::QueryFailed,
         E::ExceededMemory,
         E::ExceededTime,
+        E::ExceededScanBudget,
         E::Cancelled,
         E::ManageRequiresAuth,
         E::AuditUnavailable,
@@ -358,6 +441,7 @@ fn error_codes_match_the_rust_enums() {
         | E::QueryFailed
         | E::ExceededMemory
         | E::ExceededTime
+        | E::ExceededScanBudget
         | E::Cancelled
         | E::ManageRequiresAuth
         | E::AuditUnavailable
@@ -377,6 +461,7 @@ fn error_codes_match_the_rust_enums() {
         A::QueryFailed,
         A::ExceededMemory,
         A::ExceededTime,
+        A::ExceededScanBudget,
         A::Cancelled,
         A::Forbidden,
         A::Overloaded,
@@ -397,6 +482,7 @@ fn error_codes_match_the_rust_enums() {
         | A::QueryFailed
         | A::ExceededMemory
         | A::ExceededTime
+        | A::ExceededScanBudget
         | A::Cancelled
         | A::Forbidden
         | A::Overloaded
@@ -426,7 +512,7 @@ fn error_codes_match_the_rust_enums() {
 /// Every schema in the document, with where it is.
 fn walk_schemas<'a>(v: &'a Value, at: String, out: &mut Vec<(String, &'a Value)>) {
     out.push((at.clone(), v));
-    for key in ["items", "additionalProperties"] {
+    for key in ["items", "additionalProperties", "propertyNames"] {
         if let Some(s @ Value::Object(_)) = v.get(key) {
             walk_schemas(s, format!("{at}/{key}"), out);
         }
@@ -1060,7 +1146,12 @@ async fn responses_match_the_document() {
             &[],
             "?wait_ms=5000",
             root,
-            Some(json!({"sql": "SELECT l_orderkey, l_comment FROM memory.default.lineitem"})),
+            Some(json!({
+                "sql": "SELECT l_orderkey, l_comment FROM memory.default.lineitem",
+                "read_only": true,
+                "max_scan_bytes": 1u64 << 40,
+                "tags": {"agent": "openapi-test", "task": "coverage"},
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{submitted}");

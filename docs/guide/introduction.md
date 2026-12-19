@@ -59,7 +59,11 @@ with query retry on; workers drain for rolling upgrades;
 `system.runtime.queries`; [images and a Helm chart](/guide/kubernetes).
 
 **Driven by agents.** Every operation is a versioned [HTTP API](/guide/http-api)
-and an [MCP](/guide/mcp) tool, with API tokens or OAuth.
+and an [MCP](/guide/mcp) tool, with API tokens or OAuth, described by an
+[OpenAPI 3.1 document](/guide/http-api#openapi) and driven from a terminal
+with [`arneb admin`](/guide/admin-cli). Agent statements can run read-only,
+under a scan-byte budget and with query tags
+([agent guardrails](/guide/configuration#agent-guardrails)).
 
 **Everywhere.** The same engine without a server:
 

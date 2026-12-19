@@ -249,6 +249,10 @@ The last chapter of Phase 3 removes "first, run a server":
   streaming output as a table, CSV, TSV, JSON, NDJSON, markdown or Parquet.
   `arneb sql --server` runs the same REPL against a cluster over `/api/v2`,
   and `arneb login` saves an API token in a profile.
+- **`arneb admin`** — the manage routes of `/api/v2` from a terminal:
+  queries, workers, admission limits, access rules, users, tokens, catalogs,
+  settings and the audit log. Every write shows the server's dry-run summary
+  and asks first unless `--yes` is given; `--output json` for scripts.
 - **`arneb mcp`** — MCP over stdio: an embedded engine limited to the paths you
   give it, or a relay to a remote cluster. Results come as JSON, CSV or
   markdown, with a column summary when truncated, plus a `profile_table` tool.
@@ -258,10 +262,14 @@ The last chapter of Phase 3 removes "first, run a server":
 - **The `arneb` Python package** — the embedded engine in a Python process,
   and the same calls against a server over `/api/v2`: `.to_arrow()`, `.df()`,
   `.pl()` and DB-API 2.0.
+- **Guardrails for agents** — statements on `/api/v2` and `/mcp` can run
+  read-only, under a scan-byte budget checked before they are admitted, and
+  with tags (`agent=…`) shown in `system.runtime.queries`.
+  `/api/v2/openapi.json` describes every `/api/v2` route as OpenAPI 3.1.
 
-What is left — publishing the Python package to PyPI, `arneb admin`,
-prebuilt binaries and guardrails for agents — is on the
-[roadmap](https://arneb.io/story/roadmap).
+What is left — publishing the Python package to PyPI, prebuilt binaries,
+typed clients generated from the OpenAPI document and read-only API tokens —
+is on the [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server
 

@@ -108,6 +108,7 @@ scenarios: a laptop analyst, an agent on a laptop, and code.
 | **v0.3.2** | The **`arneb` Python package**: the embedded engine in a Python process, and the same calls against a server over `/api/v2`, with `.to_arrow()`, `.df()`, `.pl()` and DB-API 2.0 (build it from a checkout until it is on PyPI). The MySQL connector and PostgreSQL join pushdown. |
 | **v0.3.3** | An engine release. An aggregate over several partitions spills instead of failing when memory runs short, and more of a query's memory is counted against the pool. Sorted streams merge through a loser tree. PostgreSQL TopN on expressions; SQLAlchemy 2.0 reflection over pgwire; `ABS`, `CEIL`, `FLOOR` and `ROUND` keep their argument's type, and `SUBSTRING` takes zero and negative positions, as in Trino. |
 | **v0.3.4** | **`arneb sql --server`**: the same REPL against a cluster over `/api/v2`, with Ctrl-C cancelling on the server, and **`arneb login`** to save an API token in a profile. **MCP resources and prompts**: catalogs, schemas and tables to browse as `arneb://` resources, and prompts to explore a dataset or explain a slow query. Under a per-query memory limit, sorts, joins of every type and window functions spill instead of failing, and Parquet scans wait for room. A deep `UNION ALL` no longer overflows the stack. SQLAlchemy 1.4 reflection over pgwire. |
+| **v0.3.5** | **`arneb admin`**: the manage routes from a terminal, each write previewed by the server's dry run before it applies. An **OpenAPI 3.1 document** of every `/api/v2` route at `/api/v2/openapi.json`, kept in sync with the router by tests. **Guardrails for agents**: statements on `/api/v2` and `/mcp` can run read-only, are refused before they run when their tables are estimated to exceed a scan-byte budget, and carry tags (`agent=…`) shown in `system.runtime.queries`. `UNION`, `INTERSECT` and `EXCEPT` compare rows by value, so `NULL` no longer equals `''`, and stream instead of collecting both inputs (TPC-DS q14a, q14b and q75 about 25–30% faster at SF30). Grace join pass 2 and a spilling aggregate's merge give the thread back, and standalone and embedded plans avoid building a hash table on the fact table (TPC-H q05). |
 
 ```bash
 arneb sql 'data/*.parquet' zones.csv            # laptop analyst
@@ -121,6 +122,7 @@ let result = conn.sql("SELECT count(*) FROM 'data/*.parquet'").await?;
 
 [SQL from the Command Line](/guide/sql-cli) ·
 [Reading Files](/sql/files) · [Embedding in Rust](/guide/embedding) ·
-[MCP Server](/guide/mcp) · [Python](/guide/python)
+[MCP Server](/guide/mcp) · [Python](/guide/python) ·
+[Admin from the Command Line](/guide/admin-cli)
 
 Next: [what is left on the roadmap](/story/roadmap).

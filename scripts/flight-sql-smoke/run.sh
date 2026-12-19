@@ -24,9 +24,9 @@ if [[ -z ${ARNEB_FLIGHT_SQL_TEST_PYTHON:-} ]]; then
     export PYTHONPATH="$work/python${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-version=18.3.0
+version=20.0.0
 jar=flight-sql-jdbc-driver-$version.jar
-sha256=3f418b46c880e263558c5de669bdbede2c5d4375527ced116fb29f795b03704c
+sha256=dcab7a551324d02bda3ebf2e4e5e29ec62f40d12eb561b8991e144a6bcc7a2a9
 if [[ -z ${ARNEB_FLIGHT_SQL_TEST_JDBC_JAR:-} ]]; then
     export ARNEB_FLIGHT_SQL_TEST_JDBC_JAR="$work/$jar"
     curl -fsSL --retry 3 -o "$ARNEB_FLIGHT_SQL_TEST_JDBC_JAR" \

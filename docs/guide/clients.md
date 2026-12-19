@@ -50,7 +50,7 @@ Port `9090` is reserved for internal cluster RPC.
 | Driver checked in Linux CI | Coverage |
 |---|---|
 | Python ADBC Flight SQL 1.8.0 with PyArrow 20.0.0 | Ordinary and prepared reads, parameter binding, reuse, catalog and column discovery |
-| Flight SQL JDBC 18.3.0 with JDK 21 | Ordinary and prepared reads, parameter binding, reuse, JDBC catalog and column metadata |
+| Flight SQL JDBC 20.0.0 with JDK 21 | Ordinary and prepared reads, empty results, parameter binding, reuse, JDBC catalog and column metadata |
 
 Both drivers run against the listener on loopback, once anonymously and
 once with password authentication and a trusted test CA. Arneb uses Trino
@@ -124,7 +124,8 @@ with db.connect("grpc+tls://localhost:32010", db_kwargs=options, autocommit=True
 
 ### Java JDBC
 
-Put the `org.apache.arrow:flight-sql-jdbc-driver:18.3.0` jar on the classpath.
+Put the `org.apache.arrow:flight-sql-jdbc-driver:20.0.0` jar on the classpath.
+Version 18.3.0 can report each column twice when a query returns no rows.
 On JDK 21, start Java with `--add-opens=java.base/java.nio=ALL-UNNAMED`.
 The JDBC driver takes a CA file path.
 

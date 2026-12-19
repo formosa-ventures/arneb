@@ -1,6 +1,8 @@
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.Properties;
 
 class Jdbc {
@@ -10,6 +12,28 @@ class Jdbc {
                     !rows.next() || rows.getInt("n") != 1 || rows.next()) {
                 throw new AssertionError("expected exactly one row, n = 1");
             }
+        }
+    }
+
+    private static void checkColumns(ResultSetMetaData metadata, String... names) throws SQLException {
+        if (metadata.getColumnCount() != names.length) {
+            throw new AssertionError("expected " + names.length + " columns, got " + metadata.getColumnCount());
+        }
+
+        for (int i = 0; i < names.length; i++) {
+            if (!names[i].equals(metadata.getColumnLabel(i + 1)) || metadata.getColumnType(i + 1) != Types.BIGINT) {
+                throw new AssertionError("unexpected metadata for " + names[i]);
+            }
+        }
+    }
+
+    private static void checkEmpty(ResultSet rows, String... names) throws SQLException {
+        try (rows) {
+            checkColumns(rows.getMetaData(), names);
+            if (rows.next()) {
+                throw new AssertionError("expected an empty result");
+            }
+            checkColumns(rows.getMetaData(), names);
         }
     }
 
@@ -28,6 +52,11 @@ class Jdbc {
         try (var connection = DriverManager.getConnection(url, options)) {
             try (var stmt = connection.createStatement()) {
                 check(stmt.executeQuery(sql));
+                checkEmpty(stmt.executeQuery("SELECT 1 AS a, 2 AS b, 3 AS c WHERE false"), "a", "b", "c");
+            }
+
+            try (var stmt = connection.prepareStatement("SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d LIMIT 0")) {
+                checkEmpty(stmt.executeQuery(), "a", "b", "c", "d");
             }
 
             try (var stmt = connection.prepareStatement(sql)) {

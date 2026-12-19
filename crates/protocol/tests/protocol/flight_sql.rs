@@ -187,6 +187,78 @@ async fn schema_and_statement_over_grpc() {
 }
 
 #[tokio::test]
+async fn empty_reads_preserve_the_planned_schema() {
+    let engine = engine();
+    let mut client = FlightSqlServiceClient::new(connect().await);
+
+    for (sql, names) in [
+        (
+            "SELECT 1 AS a, 2 AS b, 3 AS c WHERE false",
+            &["a", "b", "c"][..],
+        ),
+        (
+            "SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d LIMIT 0",
+            &["a", "b", "c", "d"][..],
+        ),
+    ] {
+        let query = engine
+            .plan_read_query(&Session::new("anonymous"), sql)
+            .await
+            .unwrap();
+        let expected = query.schema().clone();
+        assert_eq!(expected.fields().len(), names.len());
+        for (field, name) in expected.fields().iter().zip(names) {
+            assert_eq!(field.name(), name);
+            assert_eq!(field.data_type(), &arrow::datatypes::DataType::Int64);
+        }
+
+        let mut batches = query.execute().await.unwrap();
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            assert_eq!(batch.schema_ref(), &expected);
+            assert_eq!(batch.num_rows(), 0);
+        }
+
+        let cmd = CommandStatementQuery {
+            query: sql.into(),
+            transaction_id: None,
+        };
+        let descriptor = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
+        let schema = Schema::try_from(
+            client
+                .inner_mut()
+                .get_schema(descriptor)
+                .await
+                .unwrap()
+                .into_inner(),
+        )
+        .unwrap();
+        assert_eq!(&schema, expected.as_ref());
+
+        let mut prepared = client.prepare(sql.into(), None).await.unwrap();
+        assert_eq!(prepared.dataset_schema().unwrap(), &schema);
+
+        for info in [
+            client.execute(sql.into(), None).await.unwrap(),
+            prepared.execute().await.unwrap(),
+        ] {
+            assert_eq!(info.clone().try_decode_schema().unwrap(), schema);
+            let ticket = info.endpoint[0].ticket.clone().unwrap();
+            let mut frames = client
+                .inner_mut()
+                .do_get(ticket)
+                .await
+                .unwrap()
+                .into_inner();
+            let frame = frames.message().await.unwrap().unwrap();
+            assert_eq!(Schema::try_from(&frame).unwrap(), schema);
+            assert!(frames.message().await.unwrap().is_none());
+        }
+
+        prepared.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn prepared_statement_can_be_reused_until_closed() {
     let mut client = FlightSqlServiceClient::new(connect().await);
     let mut stmt = client.prepare(SQL.into(), None).await.unwrap();
@@ -501,11 +573,13 @@ async fn run_driver(cmd: &mut tokio::process::Command) {
         assert!(status.success(), "driver exited with {status}");
 
         let history = state.engine.query_tracker().list_queries(None);
-        assert_eq!(history.len(), 4);
+        let mut counts: Vec<_> = history.iter().map(|q| q.rows.unwrap()).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [0, 0, 1, 1, 1, 1]);
+
         for query in history {
             assert_eq!(query.source, "flight_sql");
             assert_eq!(query.state, arneb_scheduler::QueryState::Finished);
-            assert_eq!(query.rows, Some(1));
             assert_eq!(
                 query.user.as_deref(),
                 Some(if secure { "reader" } else { "anonymous" })

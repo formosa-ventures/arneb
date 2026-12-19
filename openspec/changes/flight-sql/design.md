@@ -281,7 +281,12 @@ cargo test --locked -p arneb-server --bin arneb -- \
 
 Linux CI runs both external tests with Python 3.12 and JDK 21. Each driver
 checks result values and column discovery with anonymous and authenticated
-connections. The tracker records four completed one-row reads per connection.
+connections. The tracker records four one-row reads and two empty reads per
+connection. For `WHERE false` and `LIMIT 0`, the native client checks that
+the planned schema matches preparation, GetSchema, GetFlightInfo and the
+single schema frame returned by DoGet. Flight SQL JDBC 18.3.0 reported
+duplicate columns for these empty results. CI uses 20.0.0 and checks column
+counts, labels and types before and after advancing the cursor.
 Separate tests cover handle cleanup on close and disconnect.
 
 Run the same checks locally from the workspace root with Python, pip and

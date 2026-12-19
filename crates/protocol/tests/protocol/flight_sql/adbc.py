@@ -40,6 +40,15 @@ with dbapi.connect(
         if cursor.fetch_arrow_table().to_pydict() != {"n": [17]}:
             raise AssertionError("parameter binding failed")
 
+        for sql, names in [
+            ("SELECT 1 AS a, 2 AS b, 3 AS c WHERE false", ["a", "b", "c"]),
+            ("SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d LIMIT 0", ["a", "b", "c", "d"]),
+        ]:
+            cursor.execute(sql)
+            table = cursor.fetch_arrow_table()
+            if table.num_rows or table.column_names != names:
+                raise AssertionError(f"unexpected empty result: {table}")
+
     with conn.adbc_get_objects(depth="all") as catalogs:
         objects = catalogs.read_all().to_pylist()
 

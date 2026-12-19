@@ -33,6 +33,14 @@ pub struct AgentLimits {
     /// Idle time after which a statement is reaped; at least `max_wait`.
     /// A statement under a long-poll is never idle, whatever the values.
     pub idle_timeout: Duration,
+    /// Scan-byte budget of a statement: one whose planned scans are
+    /// estimated (from table statistics, as `explain` reports them) to read
+    /// more is refused before it runs. Also the ceiling for a request's own
+    /// `max_scan_bytes`. `None`: no server budget.
+    pub max_scan_bytes: Option<u64>,
+    /// Run every statement read-only: writes are refused whatever the
+    /// access rules allow. A request can ask for read-only on its own.
+    pub read_only: bool,
 }
 
 impl Default for AgentLimits {
@@ -48,6 +56,8 @@ impl Default for AgentLimits {
             max_total_retained_bytes: 1 << 30,
             max_wait: Duration::from_millis(10_000),
             idle_timeout: Duration::from_secs(600),
+            max_scan_bytes: None,
+            read_only: false,
         }
     }
 }
@@ -71,6 +81,11 @@ impl AgentLimits {
             ("max_wait_ms", self.max_wait.is_zero()),
             ("idle_timeout_secs", self.idle_timeout.is_zero()),
         ];
+        let positive = [
+            positive.as_slice(),
+            &[("max_scan_bytes", self.max_scan_bytes == Some(0))],
+        ]
+        .concat();
         if let Some((name, _)) = positive.iter().find(|(_, zero)| *zero) {
             return Err(format!("{name} must be greater than 0"));
         }

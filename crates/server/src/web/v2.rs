@@ -754,6 +754,7 @@ pub(super) async fn cancel_query_for(
     let action = CancelQuery {
         id: info.query_id,
         owner: info.user,
+        tags: info.tags,
         by: who.user.clone(),
         by_owner: kill.is_owner(),
     };
@@ -763,6 +764,8 @@ pub(super) async fn cancel_query_for(
 struct CancelQuery {
     id: arneb_common::identifiers::QueryId,
     owner: Option<String>,
+    /// The query's tags, recorded in the audit entry when it has any.
+    tags: arneb_scheduler::QueryTags,
     by: String,
     by_owner: bool,
 }
@@ -805,7 +808,11 @@ impl ManageAction for CancelQuery {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"owner": self.owner})
+        let mut parameters = serde_json::json!({"owner": self.owner});
+        if !self.tags.is_empty() {
+            parameters["tags"] = serde_json::json!(self.tags);
+        }
+        parameters
     }
 
     fn audited(&self) -> bool {
@@ -1908,6 +1915,64 @@ pub(super) mod tests {
             assert_eq!(e["outcome"], "ok");
             assert_eq!(e["parameters"]["effect"], "applied");
         }
+    }
+
+    /// A query's tags are listed with it and recorded with a kill in the
+    /// audit log.
+    #[tokio::test]
+    async fn query_tags_are_listed_and_audited_with_a_kill() {
+        let state = kill_state();
+        let t = &state.query_tracker;
+        let tags =
+            arneb_scheduler::QueryTags::from([("agent".to_string(), "claude-code".to_string())]);
+        let id = t.create_query_tagged("SELECT 1".into(), "api", Some("bob".into()), tags);
+        t.advance_to(&id, arneb_scheduler::QueryState::Running)
+            .unwrap();
+        t.set_canceller(&id, Box::new(|_| Box::pin(async { true })));
+        let (untagged, _) = running(&state, "bob");
+        let (status, body) = call(
+            &state,
+            Method::GET,
+            "/api/v2/queries",
+            Some(&creds("root")),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed = |qid: &str| {
+            body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|q| q["query_id"] == qid)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            listed(&id.to_string())["tags"],
+            json!({"agent": "claude-code"})
+        );
+        assert!(listed(&untagged.to_string()).get("tags").is_none());
+        let (status, body) = cancel_as(&state, "root", &format!("/api/v2/queries/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) =
+            cancel_as(&state, "root", &format!("/api/v2/queries/{untagged}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries = audit_entries(&state);
+        let entry = |qid: String| {
+            entries
+                .iter()
+                .find(|e| e["target"] == qid.as_str())
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            entry(id.to_string())["parameters"]["tags"],
+            json!({"agent": "claude-code"})
+        );
+        assert!(entry(untagged.to_string())["parameters"]
+            .get("tags")
+            .is_none());
     }
 
     #[tokio::test]

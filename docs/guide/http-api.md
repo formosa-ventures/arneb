@@ -305,6 +305,32 @@ statement, so session statements (`USE`, `SET SESSION`, `PREPARE`, ...) are
 refused with `invalid_argument`; pass `catalog` and `schema` in the body
 instead. `SHOW` works.
 
+Three more optional fields are guardrails for agents:
+
+- `read_only` (`true`): the statement may not write (`CREATE`, `DROP`,
+  `INSERT`, `DELETE`, `COPY ... TO`); a write fails with `forbidden`. A
+  server with [`[agent_api] read_only`](/guide/configuration#agent-query-api)
+  runs every statement this way.
+- `max_scan_bytes`: a scan-byte budget. Before the statement is admitted,
+  it is planned as [`POST /explain`](#explain) does and the `size_bytes` of
+  its table scans are added up; when that is more than the budget, the
+  statement fails with `exceeded_scan_budget` without running (its error
+  names the estimate and the largest scan). Scans of unknown size count as
+  0, so only a known overrun is refused. `COPY ... TO` is estimated by
+  the query it copies; a statement that reads tables but cannot be planned
+  for the estimate fails with its planning error without running. It
+  defaults to `[agent_api]
+  max_scan_bytes` and may not exceed it (`invalid_argument`). Table samples
+  and profiles read a bounded number of rows and are not held to it.
+- `tags`: up to 16 `"key": "value"` pairs, such as
+  `{"agent": "claude-code", "task": "weekly-report"}`. They are listed with
+  the query in `GET /api/v2/queries` (`"tags"`, omitted when empty), the
+  `tags` column of `system.runtime.queries` (`agent=claude-code,task=…`) and
+  the `parameters` of a [`query.cancel`](#audit-log) audit entry. Keys are 1
+  to 64 ASCII letters, digits, `_`, `-` or `.`; values are trimmed, then
+  must be 1 to 256 bytes with no `,` or control character; anything else
+  (a blank value included) is `invalid_argument`.
+
 The reply is a status:
 
 ```json
@@ -488,6 +514,7 @@ in the SQL) and `candidates` (the nearest existing names).
 | `query_failed` | 400 | Any other error while running the statement. |
 | `exceeded_memory` | 400 | The statement exceeded its memory limit. |
 | `exceeded_time` | 400 | The statement exceeded its time limit. |
+| `exceeded_scan_budget` | 400 | The statement's tables are estimated to hold more than its `max_scan_bytes`; it was not run. |
 | `cancelled` | 409 | The statement was cancelled. |
 
 `forbidden`, `overloaded`, `invalid_argument`, `not_found` and `internal`
@@ -971,7 +998,9 @@ response returns:
 - issuing and revoking API tokens (`token.issue`, `token.revoke`), whether
   they succeed or fail;
 - the manage actions, except dry runs;
-- cancelling another user's query (`query.cancel`).
+- cancelling another user's query (`query.cancel`); its `parameters` hold
+  the query's `owner` and, when it has any, its client `tags` (such as
+  `{"agent": "claude-code"}`).
 
 A refused request (no credentials, no privilege, a malformed body or token
 id) is not recorded. If the intent cannot be written, the action is refused

@@ -29,6 +29,10 @@ pub(super) struct QueryResponse {
     /// Milliseconds since creation, until now or the end.
     pub(super) elapsed_ms: u64,
     rows: Option<u64>,
+    /// The client's query tags (`{"agent": "claude-code"}`); omitted when
+    /// it sent none.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) tags: arneb_scheduler::QueryTags,
 }
 
 /// Milliseconds since the Unix epoch (0 before it).
@@ -60,6 +64,7 @@ impl From<arneb_scheduler::QueryInfo> for QueryResponse {
             created_ms: epoch_ms(q.created),
             elapsed_ms,
             rows: q.rows,
+            tags: q.tags,
         }
     }
 }

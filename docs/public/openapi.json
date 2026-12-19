@@ -646,6 +646,7 @@
           "query_failed",
           "exceeded_memory",
           "exceeded_time",
+          "exceeded_scan_budget",
           "cancelled",
           "manage_requires_auth",
           "audit_unavailable",
@@ -1115,6 +1116,10 @@
             ],
             "type": "string"
           },
+          "tags": {
+            "$ref": "#/components/schemas/QueryTags",
+            "description": "The client's query tags; absent when it sent none."
+          },
           "user": {
             "type": [
               "string",
@@ -1193,6 +1198,19 @@
         "required": [
           "queries"
         ],
+        "type": "object"
+      },
+      "QueryTags": {
+        "additionalProperties": {
+          "pattern": "^[^,\\u0000-\\u001f\\u007f-\\u009f]*[^\\s,\\u0000-\\u001f\\u007f-\\u009f][^,\\u0000-\\u001f\\u007f-\\u009f]*$",
+          "type": "string"
+        },
+        "description": "Client query tags such as `{\"agent\": \"claude-code\"}`: at most 16; keys of 1 to 64 ASCII letters, digits, `_`, `-` or `.`; values are trimmed, then must be 1 to 256 bytes (UTF-8) with no `,` or control character.",
+        "maxProperties": 16,
+        "propertyNames": {
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$",
+          "type": "string"
+        },
         "type": "object"
       },
       "ReseedOutcome": {
@@ -1635,6 +1653,7 @@
               "query_failed",
               "exceeded_memory",
               "exceeded_time",
+              "exceeded_scan_budget",
               "cancelled",
               "forbidden",
               "overloaded",
@@ -1799,6 +1818,18 @@
               "null"
             ]
           },
+          "max_scan_bytes": {
+            "description": "Scan-byte budget: the statement fails with `exceeded_scan_budget`, without running, when its planned table scans are estimated (as `POST /api/v2/explain` reports them; unknown sizes count as 0) to read more. Defaults to the server's `[agent_api] max_scan_bytes`; above it, or 0, is `invalid_argument`.",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "read_only": {
+            "description": "Refuse writes (`CREATE`, `DROP`, `INSERT`, `DELETE`, `COPY ... TO`) with `forbidden` (default false; a server with `[agent_api] read_only` always does).",
+            "type": "boolean"
+          },
           "schema": {
             "type": [
               "string",
@@ -1807,6 +1838,10 @@
           },
           "sql": {
             "type": "string"
+          },
+          "tags": {
+            "$ref": "#/components/schemas/QueryTags",
+            "description": "Tags listed with the query in `GET /api/v2/queries`, `system.runtime.queries` and the `query.cancel` audit entry; a tag that breaks the rules is `invalid_argument`."
           }
         },
         "required": [

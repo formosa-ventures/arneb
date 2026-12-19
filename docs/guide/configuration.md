@@ -184,6 +184,8 @@ clamped. The effective values are logged once on `arneb::config` at startup.
 [agent_api]
 default_max_rows   = 1000
 max_rows           = 10000
+max_scan_bytes     = 107374182400   # 100 GiB; 0 (the default) = no budget
+read_only          = true
 ```
 
 | `[agent_api]` field | Env var | Default | Meaning |
@@ -198,6 +200,8 @@ max_rows           = 10000
 | `max_total_retained_bytes` | `ARNEB_AGENT_MAX_TOTAL_RETAINED_BYTES` | 1073741824 | Arrow memory all statements (running and ended) keep together; when short, ended statements are evicted the same way (the user's own first) if that covers the shortfall, otherwise a statement keeps what fits (`truncated_by: "server_budget"`); it frees up as statements are deleted, evicted or reaped |
 | `max_wait_ms` | `ARNEB_AGENT_MAX_WAIT_MS` | 10000 | Longest any request waits before answering "still running" |
 | `idle_timeout_secs` | `ARNEB_AGENT_IDLE_TIMEOUT_SECS` | 600 | Idle time before a statement is reaped |
+| `max_scan_bytes` | `ARNEB_AGENT_MAX_SCAN_BYTES` | 0 (off) | Scan-byte budget of every statement: one whose table scans are estimated (from table statistics, as `explain` reports `estimated_scan_bytes`) to read more is refused with `exceeded_scan_budget` before it is admitted. Also the ceiling for a request's own `max_scan_bytes` |
+| `read_only` | `ARNEB_AGENT_READ_ONLY` | `false` | Run every agent statement (`/api/v2/statements` and `/mcp`) read-only: writes fail with `forbidden`, whatever the access rules allow. A request can also ask for `read_only` on its own |
 
 All values must be greater than 0, `default_max_rows <= max_rows`,
 `default_page_bytes <= max_page_bytes`,
@@ -206,6 +210,29 @@ below `max_retained_bytes` is raised to it, with a warning, so a user can
 always retain one full statement), and `idle_timeout_secs` must not
 be shorter than `max_wait_ms` (a statement being waited on never counts as
 idle, so a long-poll cannot outlast it); a bad combination stops startup.
+
+### Agent guardrails
+
+`default_max_rows` is the default row cap of every agent statement. Three
+more guardrails apply to agent statements only (pgwire and the Trino
+protocol are unchanged); see [Submit and poll](/guide/http-api#submit-and-poll)
+for the request fields:
+
+- **Read-only.** `read_only = true` refuses writes in every statement; a
+  request can set `read_only` for itself either way.
+- **Scan-byte budget.** With `max_scan_bytes` set, a statement is planned
+  before it is admitted and the known `size_bytes` of its table scans are
+  added up; over the budget, it fails with `exceeded_scan_budget` (and is
+  recorded as failed in `system.runtime.queries`) without taking an
+  admission slot. A request may lower the budget (`max_scan_bytes`, at most
+  the server's) or, when the server sets none, set one. Scans whose
+  connector reports no size count as 0, so only a known overrun is refused;
+  the estimate is of the tables' sizes, so a `LIMIT` or a selective filter
+  does not lower it. Table samples and profiles are not held to it.
+- **Query tags.** A statement's `tags` (MCP `submit_query` adds
+  `agent=<client name>` unless the call names an `agent`) are shown in
+  `system.runtime.queries`, the queries API and `query.cancel` audit
+  entries.
 
 A catalog, schema or table listing returns `default_max_rows` names unless
 the request passes `limit`, which must be in `1..=max_rows`.
@@ -437,6 +464,7 @@ ORDER BY created DESC;
 | `rows` | Rows returned, once finished |
 | `created`, `started`, `end` | Timestamps (UTC) |
 | `error_message` | Why it failed, including statement timeouts and admission refusals |
+| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. Agent API statements and MCP tool calls set them (see [Agent Query API](#agent-query-api)) |
 
 The Web UI's query list (`/api/v1/queries`) shows the same history.
 `system.runtime.queries` is a snapshot taken when the statement starts, and

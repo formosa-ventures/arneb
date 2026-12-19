@@ -134,7 +134,7 @@ mod tests {
     use arneb_scheduler::QueryTracker;
 
     use super::*;
-    use crate::agent::{AgentLimits, SubmitRequest};
+    use crate::agent::{AgentLimits, StatementState, StatementStatus, SubmitRequest};
 
     fn columns() -> Vec<ColumnInfo> {
         vec![ColumnInfo {
@@ -244,6 +244,7 @@ mod tests {
                     catalog: None,
                     schema: None,
                     max_rows: None,
+                    ..Default::default()
                 },
                 Duration::from_secs(30),
                 None,
@@ -297,6 +298,184 @@ mod tests {
             assert!(std::str::from_utf8(e.plan.as_bytes()).is_ok());
             assert_eq!(e.scans.len(), 1, "scan estimates are kept");
         }
+    }
+
+    async fn submit(
+        svc: &AgentQueryService,
+        sql: &str,
+        max_scan_bytes: Option<u64>,
+    ) -> StatementStatus {
+        let req = SubmitRequest {
+            sql: sql.into(),
+            max_scan_bytes,
+            ..Default::default()
+        };
+        svc.submit("alice", req, Duration::from_secs(30), None)
+            .await
+            .unwrap()
+    }
+
+    /// A statement whose scans add up to more than its budget is refused
+    /// before it runs, whether the budget is the server's or the
+    /// request's; one under it (or of unknown size) runs.
+    #[tokio::test]
+    async fn scan_budget_refuses_an_estimated_overrun_before_it_runs() {
+        let join = "SELECT a.id FROM sized.s.a a JOIN sized.s.b b ON a.id = b.id";
+        let (svc, tracker) = service_with(AgentLimits {
+            max_scan_bytes: Some(1200),
+            ..AgentLimits::default()
+        });
+        let s = submit(&svc, join, None).await;
+        assert_eq!(s.state, StatementState::Failed);
+        let error = s.error.expect("an error body");
+        assert_eq!(error.code, AgentErrorCode::ExceededScanBudget, "{error:?}");
+        assert!(
+            error.message.contains("1240") && error.message.contains("1200"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("sized.s.a"), "{error:?}");
+        assert!(error.hint.unwrap_or_default().contains("explain"));
+        // Recorded as failed, never admitted to run.
+        let info = tracker
+            .list_queries(None)
+            .into_iter()
+            .find(|q| q.query_id.to_string() == s.id)
+            .unwrap();
+        assert_eq!(info.state, arneb_scheduler::QueryState::Failed);
+        assert!(info.started.is_none() || info.error.is_some());
+        // Under the budget, it is not refused for its size (it then fails
+        // for want of a connector, which this fixture lacks).
+        let s = submit(&svc, "SELECT id FROM sized.s.a", None).await;
+        assert_ne!(
+            s.error.map(|e| e.code),
+            Some(AgentErrorCode::ExceededScanBudget)
+        );
+        // A request's own, lower budget applies.
+        let s = submit(&svc, "SELECT id FROM sized.s.a", Some(999)).await;
+        assert_eq!(s.error.unwrap().code, AgentErrorCode::ExceededScanBudget);
+        // Unknown sizes count as 0.
+        let s = submit(&svc, "SELECT id FROM mem", Some(1)).await;
+        assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+    }
+
+    /// `COPY ... TO` is held to the budget by the query it copies.
+    #[tokio::test]
+    async fn scan_budget_applies_to_copy() {
+        let (svc, tracker) = service_with(AgentLimits {
+            max_scan_bytes: Some(10),
+            ..AgentLimits::default()
+        });
+        for sql in [
+            "COPY (SELECT id FROM sized.s.a) TO '/tmp/arneb-agent-copy.csv'",
+            "COPY sized.s.a TO '/tmp/arneb-agent-copy.csv'",
+        ] {
+            let s = submit(&svc, sql, None).await;
+            assert_eq!(s.state, StatementState::Failed, "{sql}");
+            let error = s.error.expect("an error body");
+            assert_eq!(error.code, AgentErrorCode::ExceededScanBudget, "{error:?}");
+            assert!(error.message.contains("1000"), "{error:?}");
+            let info = tracker
+                .list_queries(None)
+                .into_iter()
+                .find(|q| q.query_id.to_string() == s.id)
+                .unwrap();
+            assert!(info.started.is_none(), "{sql}: refused before it ran");
+        }
+        // Under the budget, it is not refused for its size (it then fails
+        // as file writes are off in this fixture).
+        let (svc, _) = service();
+        let s = submit(
+            &svc,
+            "COPY (SELECT id FROM sized.s.a) TO '/tmp/arneb-agent-copy.csv'",
+            Some(1000),
+        )
+        .await;
+        let error = s.error.expect("file writes are off");
+        assert_ne!(error.code, AgentErrorCode::ExceededScanBudget, "{error:?}");
+        assert!(error.message.contains("writing files"), "{error:?}");
+    }
+
+    /// With a budget, a statement that reads tables but cannot be planned
+    /// for the estimate is refused before it runs, with its planning error;
+    /// statements that read no table are not held to the budget.
+    #[tokio::test]
+    async fn scan_budget_refuses_what_it_cannot_estimate() {
+        let (svc, tracker) = service_with(AgentLimits {
+            max_scan_bytes: Some(1),
+            ..AgentLimits::default()
+        });
+        for sql in [
+            "SELECT nope FROM sized.s.a",
+            "COPY (SELECT nope FROM sized.s.a) TO '/tmp/arneb-agent-copy.csv'",
+        ] {
+            let s = submit(&svc, sql, None).await;
+            assert_eq!(s.state, StatementState::Failed, "{sql}");
+            let error = s.error.expect("an error body");
+            assert!(error.message.contains("nope"), "{sql}: {error:?}");
+            let info = tracker
+                .list_queries(None)
+                .into_iter()
+                .find(|q| q.query_id.to_string() == s.id)
+                .unwrap();
+            assert!(info.started.is_none(), "{sql}: refused before it ran");
+        }
+        for sql in [
+            "CREATE TABLE memory.default.t (id BIGINT)",
+            "DROP TABLE memory.default.t",
+            "SHOW TABLES FROM sized.s",
+            "EXPLAIN SELECT id FROM sized.s.a",
+        ] {
+            let s = submit(&svc, sql, None).await;
+            assert_eq!(s.state, StatementState::Finished, "{sql}: {:?}", s.error);
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_budget_request_is_bounded_by_the_servers() {
+        let (svc, _) = service_with(AgentLimits {
+            max_scan_bytes: Some(1000),
+            ..AgentLimits::default()
+        });
+        for bad in [0, 1001] {
+            let req = SubmitRequest {
+                sql: "SELECT 1".into(),
+                max_scan_bytes: Some(bad),
+                ..Default::default()
+            };
+            let err = svc
+                .submit("alice", req, Duration::from_secs(30), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, AgentErrorCode::InvalidArgument);
+            assert!(err.hint.unwrap_or_default().contains("1..=1000"));
+        }
+        // No server budget: a request may set any positive one.
+        let (svc, _) = service();
+        let s = submit(&svc, "SELECT id FROM sized.s.a", Some(10)).await;
+        assert_eq!(s.error.unwrap().code, AgentErrorCode::ExceededScanBudget);
+        let s = submit(&svc, "SELECT id FROM sized.s.a", None).await;
+        assert_ne!(
+            s.error.map(|e| e.code),
+            Some(AgentErrorCode::ExceededScanBudget)
+        );
+    }
+
+    /// Sampling reads a bounded number of rows, so the budget does not
+    /// apply to it.
+    #[tokio::test]
+    async fn sampling_is_not_held_to_the_scan_budget() {
+        let (svc, _) = service_with(AgentLimits {
+            max_scan_bytes: Some(1),
+            ..AgentLimits::default()
+        });
+        let code = match svc.sample("alice", "sized", "s", "a", Some(1), None).await {
+            Ok(s) => s.error.map(|e| e.code),
+            Err(e) => Some(e.code),
+        };
+        assert_ne!(code, Some(AgentErrorCode::ExceededScanBudget));
+        // The same read as a statement is refused.
+        let s = submit(&svc, "SELECT * FROM sized.s.a LIMIT 1", None).await;
+        assert_eq!(s.error.unwrap().code, AgentErrorCode::ExceededScanBudget);
     }
 
     #[tokio::test]

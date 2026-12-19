@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
-use arneb_common::error::CatalogError;
+use arneb_common::error::{ArnebError, CatalogError};
+use arneb_common::memory_pool::MemoryReservation;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
 use arneb_connectors::ConnectorRegistry;
@@ -151,11 +152,17 @@ pub(crate) fn references_virtual_metadata(sql: &str) -> bool {
         || lower.contains("system.metadata")
 }
 
+enum Discovery<'a> {
+    BestEffort,
+    Readable(&'a mut MemoryReservation),
+}
+
 async fn collect_tables(
     cm: &CatalogManager,
     catalogs: &[String],
     with_columns: bool,
-) -> Vec<TableMeta> {
+    discovery: &mut Discovery<'_>,
+) -> Result<Vec<TableMeta>, ArnebError> {
     let mut out = Vec::new();
     for catalog in catalogs {
         if catalog == SYSTEM_CATALOG && cm.catalog(catalog).is_none() {
@@ -164,23 +171,53 @@ async fn collect_tables(
         let Some(provider) = cm.catalog(catalog) else {
             continue;
         };
-        let mut schemas = cm.visible_schema_names(catalog).await;
+
+        let mut schemas = if matches!(discovery, Discovery::Readable(_)) {
+            cm.try_visible_schema_names(catalog).await?
+        } else {
+            cm.visible_schema_names(catalog).await
+        };
         schemas.sort();
         for schema in schemas {
-            let Some(schema_provider) = provider.schema(&schema).await else {
-                continue;
+            let mut tables = if matches!(discovery, Discovery::Readable(_)) {
+                cm.try_visible_table_names(catalog, &schema).await?
+            } else {
+                cm.visible_table_names(catalog, &schema).await
             };
-            let mut tables = cm.visible_table_names(catalog, &schema).await;
+
+            let schema_provider = if matches!(discovery, Discovery::BestEffort) {
+                let Some(provider) = provider.schema(&schema).await else {
+                    continue;
+                };
+                Some(provider)
+            } else {
+                None
+            };
             tables.sort();
             for table in tables {
-                let columns = if with_columns {
-                    match schema_provider.table(&table).await {
-                        Some(t) => t.schema(),
-                        None => continue,
-                    }
-                } else {
+                let columns = if !with_columns {
                     Vec::new()
+                } else if let Some(provider) = &schema_provider {
+                    let Some(table) = provider.table(&table).await else {
+                        continue;
+                    };
+                    table.schema()
+                } else {
+                    table_columns(cm, catalog, &schema, &table)
+                        .await?
+                        .unwrap_or_default()
                 };
+
+                if let Discovery::Readable(reservation) = discovery {
+                    // The snapshot, builder strings and Arrow values overlap while building.
+                    let name_bytes = catalog.len() + schema.len() + table.len();
+                    let mut bytes = std::mem::size_of::<TableMeta>() + name_bytes;
+                    for column in &columns {
+                        bytes += std::mem::size_of::<ColumnInfo>() + name_bytes + column.name.len();
+                    }
+                    reservation.try_grow(bytes.saturating_mul(3))?;
+                }
+
                 out.push(TableMeta {
                     catalog: catalog.clone(),
                     schema: schema.clone(),
@@ -190,7 +227,8 @@ async fn collect_tables(
             }
         }
     }
-    out
+
+    Ok(out)
 }
 
 fn yes_no(nullable: bool) -> &'static str {
@@ -229,6 +267,27 @@ pub(crate) async fn build_virtual_catalogs(
     session_catalog: &str,
     sql: &str,
 ) -> (CatalogManager, ConnectorRegistry) {
+    virtual_catalogs(root, session_catalog, sql, Discovery::BestEffort)
+        .await
+        .expect("best-effort catalog discovery suppresses connector errors")
+}
+
+/// Flight SQL exposes column schemas only for tables the caller may read.
+pub(crate) async fn readable_virtual_catalogs(
+    root: &CatalogManager,
+    session_catalog: &str,
+    sql: &str,
+    memory: &mut MemoryReservation,
+) -> Result<(CatalogManager, ConnectorRegistry), ArnebError> {
+    virtual_catalogs(root, session_catalog, sql, Discovery::Readable(memory)).await
+}
+
+async fn virtual_catalogs(
+    root: &CatalogManager,
+    session_catalog: &str,
+    sql: &str,
+    mut discovery: Discovery<'_>,
+) -> Result<(CatalogManager, ConnectorRegistry), ArnebError> {
     let lower = sql.to_ascii_lowercase();
     let with_columns = lower.contains("columns");
     let wants_system = lower.contains("system.") || lower.contains("\"system\"");
@@ -256,7 +315,29 @@ pub(crate) async fn build_virtual_catalogs(
     } else {
         info_catalogs.clone()
     };
-    let tables = collect_tables(root, &scan_catalogs, with_columns).await;
+
+    let tables = collect_tables(root, &scan_catalogs, with_columns, &mut discovery).await?;
+
+    let mut schemas = std::collections::HashMap::new();
+    let names = if wants_system {
+        catalog_names(root)
+    } else {
+        info_catalogs.clone()
+    };
+
+    for catalog in names {
+        let list = if let Discovery::Readable(reservation) = &mut discovery {
+            let list = schema_names(root, &catalog).await?.unwrap_or_default();
+            for schema in &list {
+                reservation
+                    .try_grow(3 * (std::mem::size_of::<String>() + catalog.len() + schema.len()))?;
+            }
+            list
+        } else {
+            listed_schema_names(root, &catalog).await
+        };
+        schemas.insert(catalog, list);
+    }
 
     let meta_cm = CatalogManager::new(session_catalog, INFORMATION_SCHEMA);
     let registry = ConnectorRegistry::new();
@@ -276,8 +357,8 @@ pub(crate) async fn build_virtual_catalogs(
         let in_catalog: Vec<&TableMeta> = tables.iter().filter(|t| &t.catalog == catalog).collect();
 
         let mut schemata = TableBuilder::new(&["catalog_name", "schema_name"]);
-        for schema in listed_schema_names(root, catalog).await {
-            schemata.push(vec![s(catalog.clone()), s(schema)]);
+        for schema in schemas.get(catalog).into_iter().flatten() {
+            schemata.push(vec![s(catalog.clone()), s(schema.clone())]);
         }
         info.register_table("schemata", schemata.into_memory_table());
 
@@ -356,15 +437,19 @@ pub(crate) async fn build_virtual_catalogs(
 
     if wants_system && root.catalog(SYSTEM_CATALOG).is_none() {
         let mem = system_catalog.unwrap_or_else(|| Arc::new(MemoryCatalog::new()));
-        mem.register_schema("jdbc", Arc::new(jdbc_schema(root, &tables).await));
+        mem.register_schema("jdbc", Arc::new(jdbc_schema(root, &tables, &schemas)));
         mem.register_schema("metadata", Arc::new(metadata_schema(&tables)));
         register(SYSTEM_CATALOG, mem);
     }
 
-    (meta_cm, registry)
+    Ok((meta_cm, registry))
 }
 
-async fn jdbc_schema(root: &CatalogManager, tables: &[TableMeta]) -> MemorySchema {
+fn jdbc_schema(
+    root: &CatalogManager,
+    tables: &[TableMeta],
+    schema_names: &std::collections::HashMap<String, Vec<String>>,
+) -> MemorySchema {
     let schema = MemorySchema::new();
 
     let mut catalogs = TableBuilder::new(&["table_cat"]);
@@ -375,8 +460,8 @@ async fn jdbc_schema(root: &CatalogManager, tables: &[TableMeta]) -> MemorySchem
 
     let mut schemas = TableBuilder::new(&["table_schem", "table_catalog"]);
     for c in catalog_names(root) {
-        for sc in listed_schema_names(root, &c).await {
-            schemas.push(vec![s(sc), s(c.clone())]);
+        for sc in schema_names.get(&c).into_iter().flatten() {
+            schemas.push(vec![s(sc.clone()), s(c.clone())]);
         }
     }
     schema.register_table("schemas", schemas.into_memory_table());
@@ -653,6 +738,19 @@ mod tests {
         use arneb_catalog::conformance::Unreachable;
         let root = root();
         root.register_catalog("down", Arc::new(Unreachable::default()));
+
+        let pool = Arc::new(arneb_common::memory_pool::GreedyMemoryPool::new(1 << 20));
+        let mut memory = arneb_common::memory_pool::MemoryConsumer::new("test").register(pool);
+        assert!(matches!(
+            readable_virtual_catalogs(
+                &root,
+                "down",
+                "SELECT * FROM information_schema.columns",
+                &mut memory
+            )
+            .await,
+            Err(ArnebError::Catalog(CatalogError::Unavailable(_)))
+        ));
         root.register_catalog(
             "cached",
             Arc::new(Unreachable {

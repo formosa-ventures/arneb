@@ -112,6 +112,22 @@ jobs:
           echo "ARNEB_TEST_MYSQL_URL=mysql://arneb:arneb@127.0.0.1:3307" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
+      # Flight SQL driver compatibility tests require Python and Java.
+      - uses: actions/setup-python@v7
+        if: runner.os == 'Linux'
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: crates/protocol/tests/protocol/flight_sql/requirements.txt
+      - uses: actions/setup-java@v5
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Flight SQL driver compatibility
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: scripts/flight-sql-smoke/run.sh
 
   build:
     name: Build (release)

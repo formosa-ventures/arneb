@@ -31,7 +31,41 @@ cargo run --bin arneb -- serve --config /path/to/config.toml
 | pgwire (PostgreSQL protocol) | `port` | standalone, coordinator |
 | Trino client protocol (HTTP, or HTTPS with [`[tls]`](#tls)) | `[trino] port` (default `8080`) | standalone, coordinator |
 | Web UI (binds to loopback under password auth, see [Web UI](#web-ui)) | `port + 1000` | standalone, coordinator |
-| Flight RPC | `9090` | all roles |
+| Arrow Flight SQL | Off by default, set `[flight_sql] port` | standalone, coordinator |
+| Cluster Flight RPC | `9090` | all roles |
+
+## Arrow Flight SQL
+
+Enable a separate read-only listener on the server's `bind_address`.
+Standalone nodes and coordinators can serve Flight SQL even with Trino HTTP
+disabled. Workers parse the configuration and environment overrides, so
+invalid values can still prevent startup. They skip listener port checks
+and never open the Flight SQL port.
+
+```toml
+[flight_sql]
+enabled = true
+port = 32010
+```
+
+| Field | Default | Env var |
+|---|---|---|
+| `enabled` | `false` | `ARNEB_FLIGHT_SQL_ENABLED` |
+| `port` | Required when enabled | `ARNEB_FLIGHT_SQL_PORT` |
+
+Environment variables override the file. Choose a port distinct from pgwire,
+the Web UI, cluster RPC and any enabled Trino listener. Run `arneb config check`
+before restarting. A conflict or a missing port stops startup.
+
+With password authentication, configure [TLS](#tls) before enabling Flight SQL.
+Without authentication every caller runs as `anonymous`. Restrict that user
+in the [access rules](/guide/access-control) or keep the listener on loopback.
+Expose only the client port to drivers and keep cluster RPC private.
+See [Flight SQL clients](/guide/clients#arrow-flight-sql) for connection examples.
+
+To disable the listener, set `ARNEB_FLIGHT_SQL_ENABLED=false` or remove the
+environment override and set `enabled = false`. Restart the server and check
+that the port is closed. The other listeners keep their own settings.
 
 ## Trino Client Protocol
 
@@ -299,16 +333,17 @@ query_max_memory_per_node = 4294967296   # ARNEB_QUERY_MAX_MEMORY_BYTES; unset =
 
 | Setting | Default | Description |
 |---|---|---|
-| `max_running_queries` | `8` | Statements that execute a plan at the same time, across pgwire and the Trino listener. `0` disables the cap. |
-| `max_queued_queries` | `256` | Statements waiting for a slot. Beyond that a statement fails at once with SQLSTATE `53000` (pgwire) or `QUERY_QUEUE_FULL` (Trino). |
-| `statement_timeout` | `0` (off) | Server default for sessions that set no timeout of their own; it counts queue time. |
+| `max_running_queries` | `8` | Concurrent admission slots shared by pgwire, Trino and Flight SQL. `0` disables the cap. |
+| `max_queued_queries` | `256` | Requests waiting for a slot. A full queue returns SQLSTATE `53000` (pgwire), `QUERY_QUEUE_FULL` (Trino) or `RESOURCE_EXHAUSTED` (Flight SQL). |
+| `statement_timeout` | `0` (off) | Server default for pgwire and Trino and an upper bound for Flight SQL. Includes queue time. |
 | `query_max_memory_per_node` | unset | Each query's memory limit **on each node**. |
 
-**Queue.** A statement takes a slot after session and metadata handling and
-before planning, so a queued query holds no plan, memory or workers. Slots
-go to waiters in arrival order. Only statements that execute a plan queue
-(queries, `INSERT`, `DELETE`, `CREATE TABLE AS`, `EXPLAIN ANALYZE`); `SET`,
-`SHOW`, metadata queries, catalog DDL and plain `EXPLAIN` never wait. A Trino
+**Queue.** Slots go to waiters in arrival order. pgwire and Trino queue
+statements that execute a plan (queries, `INSERT`, `DELETE`, `CREATE TABLE AS`
+and `EXPLAIN ANALYZE`). Session commands, protocol-level metadata requests,
+catalog DDL and plain `EXPLAIN` bypass the queue on those listeners.
+Flight SQL acquires a slot before planning a read, describing or preparing
+a statement, or fetching metadata. A Trino
 query reports `QUEUED` while it waits. The counters are on
 `/api/v1/cluster` (`running_queries`, `queued_queries`,
 `max_running_queries`, `max_queued_queries`) and the Web UI dashboard, and
@@ -319,9 +354,9 @@ reaches them.
 **Memory limit.** With `query_max_memory_per_node` set, every query gets its
 own budget of that many bytes on each node it runs on (per statement on the
 coordinator, per query on each worker), on top of the node's spill budget.
-A query that exceeds it fails with SQLSTATE `53200` (pgwire) or
-`EXCEEDED_LOCAL_MEMORY_LIMIT` (Trino), and the other queries on that node
-keep running. The limit is per node, not cluster-wide: a query on two
+A query that exceeds it fails with SQLSTATE `53200` (pgwire),
+`EXCEEDED_LOCAL_MEMORY_LIMIT` (Trino) or `RESOURCE_EXHAUSTED` (Flight SQL).
+Other queries on that node keep running. A query on two
 workers can use up to twice the limit in total, and a skewed query hits it
 first on the node with the most data. Start around 0.5–0.8 × the node's
 spill budget. Parquet scans cannot spill: when the query is at its limit they
@@ -362,7 +397,15 @@ state outgrows the budget fails with SQLSTATE `53200`
 OOM-killed. Raise the budget (or the container limit) if such queries need
 more, or set `cgroup_ratio = 0.0` to go back to an unbounded pool.
 
-**Timeouts and cancellation.** pgwire sessions use `SET statement_timeout`,
+**Timeouts and cancellation.** Flight SQL starts the statement deadline at
+submission. It covers admission, planning and result delivery. A client can
+set `x-arneb-statement-timeout` for a request within the server limit.
+The listener holds the admission slot through delivery. An unclaimed ticket
+expires after 30 seconds. After a claim, the client has 60 seconds to request
+the first or next frame. Use `CancelFlightInfo` to cancel an issued ticket.
+See [Flight SQL sessions and results](/guide/clients#sessions-and-results).
+
+pgwire sessions use `SET statement_timeout`,
 and Trino sessions use the `query_max_execution_time` (excludes queue time)
 and `query_max_run_time` (includes it) session properties; see
 [SQL Overview](/sql/overview#session-settings) and
@@ -414,12 +457,15 @@ config values the server started with, at once. `statement_timeout` and
 ## Query History
 
 The coordinator, or a standalone server, keeps every running query and the
-most recent finished ones. That covers every statement from pgwire or the
-Trino protocol that reaches the engine. Session commands and metadata queries
-are not kept. `[observability] query_history_size` (`ARNEB_QUERY_HISTORY_SIZE`)
+most recent finished ones. The history includes pgwire, Trino and Flight SQL
+statements. Flight SQL registers each accepted execution before admission.
+Failed planning attempts appear in history. Successful preparation, schema
+checks and protocol-level metadata discovery do not count as executions.
+Prepared Flight SQL reads show the SQL template with placeholders.
+`[observability] query_history_size` (`ARNEB_QUERY_HISTORY_SIZE`)
 sets how many finished queries are kept (default `100`; must be positive).
 
-Query them as a table, over either protocol:
+All three protocols can query the history as a table.
 
 ```sql
 SELECT query_id, state, "user", source, elapsed_time_ms, rows, error_message
@@ -431,8 +477,8 @@ ORDER BY created DESC;
 | Column | Meaning |
 |---|---|
 | `query_id`, `query` | Id and SQL text |
-| `state` | `QUEUED`, `RUNNING`, `FINISHED` or `FAILED`. As in Trino, a cancelled query (the client went away) is `FAILED`, with `Query was canceled` as its error |
-| `user`, `source` | Who submitted it, and over `pgwire` or `trino` |
+| `state` | Current query state, including `QUEUED`, `PLANNING`, `STARTING`, `RUNNING`, `FINISHING`, `FINISHED` and `FAILED`. Cancelled queries appear as `FAILED` with the message `Query was canceled`. |
+| `user`, `source` | Who submitted the statement and its source, such as `pgwire`, `trino` or `flight_sql` |
 | `queued_time_ms`, `elapsed_time_ms` | Time waiting for admission, and total time (so far, if still running) |
 | `rows` | Rows returned, once finished |
 | `created`, `started`, `end` | Timestamps (UTC) |
@@ -733,10 +779,17 @@ time. A wrong password, an unknown user or a missing header gets `401` with
 `WWW-Authenticate: Basic realm="arneb"`. The authenticated user is the
 query's user: any non-blank `X-Trino-User` / `X-Presto-User` naming
 someone else gets `403`, and a query's paging, cancel and info URIs only
-work for its owner. Successful checks are cached for 5 minutes, so a
-changed password keeps working until the cache entry expires or the server
-restarts. Uncached checks run off the request threads, at most four at a
-time; further ones wait their turn.
+work for its owner.
+
+Web, Trino and Flight SQL share a cache of successful password checks
+for up to five minutes. Changing a password or deleting a user through the
+management API clears that user's cached checks on all three listeners.
+New requests cannot join a check started before the change. API tokens
+are checked on every request.
+
+The shared PBKDF2 limiter allows four concurrent operations. Each listener
+has its own bounded queue. When a queue fills, new distinct password checks
+on that listener receive HTTP `503` or Flight SQL `RESOURCE_EXHAUSTED`.
 
 **Fail closed.** Trino clients refuse to send a password over plain HTTP, so
 `type = "password"` with the Trino listener enabled and no [`[tls]`](#tls)
@@ -779,8 +832,7 @@ the fix.
 
 ## TLS
 
-`[tls]` turns on TLS for both client-facing listeners with one
-certificate:
+`[tls]` supplies one certificate for pgwire, Trino and Flight SQL.
 
 ```toml
 [tls]
@@ -803,6 +855,8 @@ Setting both path variables enables TLS without a `[tls]` section.
 - **Trino** serves **HTTPS only** on the same port (HTTP/1.1 or HTTP/2). A
   plain-HTTP request to it fails the handshake and only that connection is
   closed.
+- **Flight SQL** serves gRPC over TLS with HTTP/2. The pgwire optional
+  setting does not allow plaintext on the Flight SQL port.
 - The certificate is read once at startup; a missing file, an empty chain,
   or a key that does not match the certificate stops startup. Restart to
   pick up a new certificate.
@@ -1037,10 +1091,10 @@ the source of truth from the config file to the [state store](#state):
   seeded catalog keeps the password in `state.json` (mode `0600`). Rotating
   the variable alone no longer changes it: update the catalog through
   `PUT /api/v2/catalog-configs/{name}` or re-seed.
-- **Open pgwire sessions survive a user delete.** Deleting a user, or
-  changing their password, revokes their tokens, drops their cached Trino
-  logins and ends their Web sessions at once, but pgwire connections already
-  open stay open until they disconnect (as in Trino and PostgreSQL).
+- **Open pgwire sessions survive a user delete.** Deleting a user or changing
+  their password revokes their tokens, clears cached password checks and ends
+  their Web sessions. Flight SQL rejects the old session on the next RPC.
+  Open pgwire connections stay open until they disconnect.
 - **A catalog build has a 10 s limit**, at startup too. A PostgreSQL
   `connect_timeout_secs` above 10 is cut to 10 s while the catalog is built,
   and a catalog that cannot be reached is skipped with a WARN; workers retry

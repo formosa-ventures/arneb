@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use arneb_catalog::{CatalogManager, TablePrivilege};
 use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::memory_pool::BatchMemorySizer;
+use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
 use arneb_connectors::ConnectorRegistry;
@@ -209,7 +211,7 @@ pub async fn execute_query_with_limit(
 /// The cap goes below root projections (which keep the row count), so the
 /// physical planner can turn it into a Top-K over a sort or a limit hint over
 /// a bare scan.
-fn cap_plan_rows(plan: LogicalPlan, row_cap: usize) -> LogicalPlan {
+pub(crate) fn cap_plan_rows(plan: LogicalPlan, row_cap: usize) -> LogicalPlan {
     // Callers pass usize::MAX to stream without adding a LIMIT. Remove this
     // guard when callers stop using usize::MAX as the default row cap.
     if row_cap == usize::MAX {
@@ -270,6 +272,11 @@ pub fn check_write_privileges(
 /// Takes a query's batches one at a time as they are produced, so the caller
 /// keeps only what it needs instead of a fully collected result.
 pub trait BatchSink: Send {
+    /// Whether an attempt can discard every delivered row before a retry.
+    fn can_replay(&self) -> bool {
+        true
+    }
+
     /// Takes the next batch.
     fn push(&mut self, batch: arrow::record_batch::RecordBatch);
 
@@ -297,20 +304,20 @@ impl BatchSink for Vec<arrow::record_batch::RecordBatch> {
 }
 
 struct CharPaddingSink<'a> {
-    schema: Vec<ColumnInfo>,
+    columns: Vec<(usize, u32)>,
     sink: &'a mut dyn BatchSink,
     error: Option<ArnebError>,
 }
 
 impl BatchSink for CharPaddingSink<'_> {
+    fn can_replay(&self) -> bool {
+        self.sink.can_replay()
+    }
+
     fn push(&mut self, batch: RecordBatch) {
         if self.error.is_none() {
-            match pad_char_columns(&self.schema, vec![batch]) {
-                Ok(batches) => {
-                    for batch in batches {
-                        self.sink.push(batch);
-                    }
-                }
+            match pad_char_batch(&self.columns, batch) {
+                Ok(batch) => self.sink.push(batch),
                 Err(error) => self.error = Some(error),
             }
         }
@@ -363,13 +370,7 @@ pub async fn execute_query_capped(
     ),
     ArnebError,
 > {
-    let memory_pool: Arc<dyn arneb_execution::memory_pool::MemoryPool> = match query_memory_limit {
-        Some(limit) => Arc::new(arneb_execution::memory_pool::QueryMemoryPool::new(
-            Arc::clone(memory_pool),
-            limit,
-        )),
-        None => Arc::clone(memory_pool),
-    };
+    let memory_pool = statement_memory_pool(memory_pool, query_memory_limit);
     let memory_pool = &memory_pool;
     // Pin the catalogs and connectors now (never half-swapped), so a
     // runtime catalog change while this statement plans or runs does not
@@ -474,50 +475,12 @@ pub(crate) async fn execute_logical_plan(
     let optimizer = LogicalOptimizer::default_rules();
     let logical_plan = optimizer.optimize(logical_plan)?;
 
-    // Step 3: Create execution context with the active memory pool
-    // (Phase 2c: server-side budget wiring). The pool flows through to
-    // every spillable operator built off this context — currently the
-    // SemiJoinExec build phase. If the pool is `UnboundedMemoryPool`,
-    // operators see no budget; if it's `GreedyMemoryPool(N)`, builds
-    // will spill to disk when they would exceed N bytes.
-    //
-    // A2.2: attach the analyzer's `CatalogStats` snapshot so the
-    // distributed fragmenter has stats for broadcast eligibility.
-    // `broadcast_max_build_bytes` stays `None` (the A2.2-landed
-    // default); A2.4 measurement plumbs it through here.
-    let mut exec_ctx = ExecutionContext::new()
-        .with_memory_pool(memory_pool.clone())
-        .with_catalog_stats(Some(analyzer_ctx.catalog_stats.clone()))
-        // The catalog set this statement is pinned to: its distributed
-        // tasks carry it, so a worker never runs one on another set.
-        .with_catalog_version(connector_registry.version())
-        // A2.x broadcast threshold (2026-05-28). Default OFF.
-        //
-        // A2.1+A2.2+A2.3 v1 infra ships in this commit but is dormant
-        // until A2.3 v2 (parallel probe) lands. A2.4 SF10 17q bench at
-        // 100 MiB threshold delivered Q09 18% win vs OFF but regressed
-        // Q14/Q19 17-40% — A2.3 v1's `FragmentType::Fixed` collapse on
-        // every broadcast-eligible join trades probe-stage parallelism
-        // for RepartitionExec channel savings. A2.4b re-bench at 5 MiB
-        // (only tiny dims qualify) lost most of the Q09 win without
-        // recovering Q14/Q19 — confirming the trade-off is structural,
-        // not a threshold-tuning problem.
-        //
-        // Broadcast v2 (2026-06-03): the fragmenter no longer collapses a
-        // broadcast-eligible join to Fixed/Single — it keeps the probe
-        // N-way and only broadcasts the build, so enabling this is now
-        // correct + parallel. Runtime override `ARNEB_BROADCAST_MAX_BUILD_BYTES`
-        // (bytes) drives the A/B; defaults to the validated 1 GB cap, with
-        // an explicit zero disabling broadcast.
-        .with_broadcast_max_build_bytes(match std::env::var("ARNEB_BROADCAST_MAX_BUILD_BYTES") {
-            Ok(value) => value.parse::<usize>().ok().filter(|&bytes| bytes > 0),
-            Err(_) => Some(1_000_000_000),
-        });
-    register_data_sources(
+    let exec_ctx = execution_context(
         &logical_plan,
+        analyzer_ctx,
         catalog_manager,
         connector_registry,
-        &mut exec_ctx,
+        memory_pool,
     )
     .await?;
 
@@ -572,7 +535,7 @@ pub(crate) async fn execute_logical_plan(
             let batches = match row_cap {
                 Some(cap) => {
                     let mut sink = CharPaddingSink {
-                        schema: logical_plan.schema(),
+                        columns: char_columns(&logical_plan.schema()),
                         sink: cap.sink,
                         error: None,
                     };
@@ -594,21 +557,7 @@ pub(crate) async fn execute_logical_plan(
         }
     }
 
-    // Step 4: Create physical plan (local execution)
-    let physical_plan = exec_ctx.create_physical_plan(&logical_plan)?;
-
-    // Step 5: Wrap the root in CoalescePartitionsExec when it would
-    // otherwise expose multiple output partitions. Most operators
-    // already coalesce their inputs; raw `SELECT * FROM scan_table`
-    // does not because the planner leaves the ScanExec exposed for
-    // downstream Repartition. The pgwire path drains a single stream
-    // — without the coalesce we'd silently drop N-1 partitions.
-    let physical_plan: Arc<dyn arneb_execution::ExecutionPlan> =
-        if physical_plan.output_partitioning().partition_count() > 1 {
-            Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
-        } else {
-            physical_plan
-        };
+    let physical_plan = local_physical_plan(&exec_ctx, &logical_plan)?;
 
     // Step 6: Execute (async). After the wrap above, top-level output
     // is always single-partition.
@@ -616,10 +565,9 @@ pub(crate) async fn execute_logical_plan(
     let batches = match row_cap {
         Some(cap) => {
             use futures::StreamExt;
+            let columns = char_columns(&physical_plan.schema());
             while let Some(batch) = stream.next().await {
-                for batch in pad_char_columns(&physical_plan.schema(), vec![batch?])? {
-                    cap.sink.push(batch);
-                }
+                cap.sink.push(pad_char_batch(&columns, batch?)?);
                 cap.sink.ready().await;
             }
             Vec::new()
@@ -631,6 +579,76 @@ pub(crate) async fn execute_logical_plan(
     Ok((physical_plan, batches))
 }
 
+pub(crate) fn query_memory_pool(
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+    limit: usize,
+) -> Arc<arneb_execution::memory_pool::QueryMemoryPool> {
+    Arc::new(arneb_execution::memory_pool::QueryMemoryPool::new(
+        Arc::clone(memory_pool),
+        limit,
+    ))
+}
+
+pub(crate) fn statement_memory_pool(
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+    query_memory_limit: Option<usize>,
+) -> Arc<dyn arneb_execution::memory_pool::MemoryPool> {
+    match query_memory_limit {
+        Some(limit) => query_memory_pool(memory_pool, limit),
+        None => Arc::clone(memory_pool),
+    }
+}
+
+pub(crate) async fn execution_context(
+    logical_plan: &LogicalPlan,
+    analyzer_ctx: &arneb_planner::AnalyzerContext,
+    catalog_manager: &CatalogManager,
+    connector_registry: &ConnectorRegistry,
+    memory_pool: &Arc<dyn arneb_execution::memory_pool::MemoryPool>,
+) -> Result<ExecutionContext, ArnebError> {
+    // Operators share the statement pool. The fragmenter uses the analyzer's
+    // catalog statistics to decide which join builds it can broadcast.
+    let mut exec_ctx = ExecutionContext::new()
+        .with_memory_pool(memory_pool.clone())
+        .with_catalog_stats(Some(analyzer_ctx.catalog_stats.clone()))
+        // The catalog set this statement is pinned to: its distributed
+        // tasks carry it, so a worker never runs one on another set.
+        .with_catalog_version(connector_registry.version())
+        // The default build limit is 1 GB. Zero or an invalid byte count
+        // disables broadcast. The probe side stays partitioned.
+        .with_broadcast_max_build_bytes(match std::env::var("ARNEB_BROADCAST_MAX_BUILD_BYTES") {
+            Ok(value) => value.parse::<usize>().ok().filter(|&bytes| bytes > 0),
+            Err(_) => Some(1_000_000_000),
+        });
+    register_data_sources(
+        logical_plan,
+        catalog_manager,
+        connector_registry,
+        &mut exec_ctx,
+    )
+    .await?;
+    Ok(exec_ctx)
+}
+
+pub(crate) fn local_physical_plan(
+    exec_ctx: &ExecutionContext,
+    logical_plan: &LogicalPlan,
+) -> Result<Arc<dyn ExecutionPlan>, ArnebError> {
+    // Step 4: Create physical plan (local execution)
+    let physical_plan = exec_ctx.create_physical_plan(logical_plan)?;
+
+    Ok(single_output_partition(physical_plan))
+}
+
+// Local clients drain partition zero. A bare scan can expose multiple partitions.
+fn single_output_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.output_partitioning().partition_count() > 1 {
+        Arc::new(arneb_execution::CoalescePartitionsExec::new(plan))
+    } else {
+        plan
+    }
+}
+
 /// Blank-pad every CHAR(n) column of `batches` (per `schema`) to its
 /// length. CHAR values travel through execution without trailing blanks;
 /// clients see them padded, as in Trino.
@@ -638,49 +656,102 @@ fn pad_char_columns(
     schema: &[ColumnInfo],
     batches: Vec<RecordBatch>,
 ) -> Result<Vec<RecordBatch>, ArnebError> {
-    let char_columns: Vec<(usize, u32)> = schema
+    let columns = char_columns(schema);
+    if columns.is_empty() {
+        return Ok(batches);
+    }
+    batches
+        .into_iter()
+        .map(|batch| pad_char_batch(&columns, batch))
+        .collect()
+}
+
+pub(crate) fn char_columns(schema: &[ColumnInfo]) -> Vec<(usize, u32)> {
+    schema
         .iter()
         .enumerate()
         .filter_map(|(i, col)| match col.data_type {
             DataType::Char(length) => Some((i, length)),
             _ => None,
         })
-        .collect();
-    if char_columns.is_empty() {
-        return Ok(batches);
-    }
-    let arrow_error = |e| ArnebError::Execution(ExecutionError::ArrowError(e));
-    batches
-        .into_iter()
-        .map(|batch| {
-            let mut fields: Vec<Field> = batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.as_ref().clone())
-                .collect();
-            let mut columns = batch.columns().to_vec();
-            for &(i, length) in &char_columns {
-                if i >= columns.len() {
-                    continue;
-                }
-                let strings =
-                    arrow::compute::cast(&columns[i], &ArrowDataType::Utf8).map_err(arrow_error)?;
-                let padded: StringArray = strings
-                    .as_string::<i32>()
-                    .iter()
-                    .map(|v| v.map(|s| char_padded_value(s, length)))
-                    .collect();
-                columns[i] = Arc::new(padded);
-                fields[i] = fields[i].clone().with_data_type(ArrowDataType::Utf8);
-            }
-            let schema = Arc::new(Schema::new_with_metadata(
-                fields,
-                batch.schema().metadata().clone(),
-            ));
-            RecordBatch::try_new(schema, columns).map_err(arrow_error)
-        })
         .collect()
+}
+
+/// Track conversion scratch space until the batch is handed back to the caller.
+/// Source buffers and zero-copy views have already been counted.
+pub(crate) struct ConversionProfile {
+    seen: BatchMemorySizer,
+    guards: Vec<LiveBytesGuard>,
+    label: &'static str,
+}
+
+impl ConversionProfile {
+    pub(crate) fn start(label: &'static str, source: &RecordBatch) -> Option<Self> {
+        mem_profile_enabled().then(|| {
+            let mut seen = BatchMemorySizer::default();
+            seen.add(source);
+            Self {
+                seen,
+                guards: Vec::new(),
+                label,
+            }
+        })
+    }
+
+    pub(crate) fn track(&mut self, array: &dyn Array) {
+        let bytes = self.seen.add_array(array);
+        if bytes > 0 {
+            self.guards
+                .push(LiveBytesGuard::new(self.label, bytes as u64));
+        }
+    }
+}
+
+pub(crate) fn pad_char_batch(
+    char_columns: &[(usize, u32)],
+    batch: RecordBatch,
+) -> Result<RecordBatch, ArnebError> {
+    if char_columns.is_empty() {
+        return Ok(batch);
+    }
+
+    let mut profile = ConversionProfile::start("result-char-padding", &batch);
+    let arrow_error = |e| ArnebError::Execution(ExecutionError::ArrowError(e));
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+
+    let mut columns = batch.columns().to_vec();
+    for &(i, length) in char_columns {
+        if i >= columns.len() {
+            continue;
+        }
+        let strings =
+            arrow::compute::cast(&columns[i], &ArrowDataType::Utf8).map_err(arrow_error)?;
+        if let Some(profile) = &mut profile {
+            profile.track(strings.as_ref());
+        }
+
+        let padded: StringArray = strings
+            .as_string::<i32>()
+            .iter()
+            .map(|v| v.map(|s| char_padded_value(s, length)))
+            .collect();
+        if let Some(profile) = &mut profile {
+            profile.track(&padded);
+        }
+        columns[i] = Arc::new(padded);
+        fields[i] = fields[i].clone().with_data_type(ArrowDataType::Utf8);
+    }
+
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
+    RecordBatch::try_new(schema, columns).map_err(arrow_error)
 }
 
 /// `resolve_plan_subqueries` for a `ProjectSet`. Out of line so the
@@ -710,7 +781,7 @@ tokio::task_local! {
 }
 
 /// Walk a logical plan and resolve any scalar subqueries in expressions.
-async fn resolve_plan_subqueries(
+pub(crate) async fn resolve_plan_subqueries(
     ctx: &ExecutionContext,
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
@@ -1827,6 +1898,75 @@ async fn register_data_sources(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn local_output_includes_every_partition_once() {
+        use super::*;
+        use arneb_execution::Partitioning;
+
+        #[derive(Debug)]
+        struct TwoPartitions;
+
+        #[async_trait]
+        impl ExecutionPlan for TwoPartitions {
+            fn display_name(&self) -> &str {
+                "TwoPartitions"
+            }
+
+            fn schema(&self) -> Vec<ColumnInfo> {
+                vec![ColumnInfo {
+                    name: "n".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                }]
+            }
+
+            fn output_partitioning(&self) -> Partitioning {
+                Partitioning::UnknownPartitioning(2)
+            }
+
+            async fn execute(
+                &self,
+                partition: usize,
+            ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError>
+            {
+                let schema = arneb_execution::column_info_to_arrow_schema(&self.schema());
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int32Array::from(vec![partition as i32]))],
+                )?;
+
+                Ok(arneb_common::stream::stream_from_batches(
+                    schema,
+                    vec![batch],
+                ))
+            }
+        }
+
+        let root = single_output_partition(Arc::new(TwoPartitions));
+        assert_eq!(root.output_partitioning().partition_count(), 1);
+
+        let batches = collect_stream(root.execute(0).await.unwrap())
+            .await
+            .unwrap();
+
+        let mut values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+
+        values.sort_unstable();
+        assert_eq!(values, [0, 1]);
+    }
+
     use super::*;
     use arneb_sql_parser::ast;
     use std::sync::atomic::{AtomicUsize, Ordering};

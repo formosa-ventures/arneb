@@ -258,10 +258,13 @@ impl QueryCoordinator {
         exec_ctx: &ExecutionContext,
         sink: &mut dyn BatchSink,
     ) -> Result<(), ExecutionError> {
-        let retry = self.retry.filter(|_| !plan.writes_data());
-        // Shared by the attempts; `push` is synchronous, so the lock is
-        // never held across an await.
-        let sink = std::sync::Mutex::new(sink);
+        let retry = self
+            .retry
+            .filter(|_| sink.can_replay() && !plan.writes_data());
+
+        // Attempts run sequentially. The root may wait for downstream
+        // capacity while holding the exclusive borrow of its sink.
+        let sink = tokio::sync::Mutex::new(sink);
         with_query_retry(retry, &self.node_registry, || {
             self.execute_once(&plan, exec_ctx, Some(&sink))
         })
@@ -277,10 +280,10 @@ impl QueryCoordinator {
         &self,
         plan: &LogicalPlan,
         exec_ctx: &ExecutionContext,
-        sink: Option<&std::sync::Mutex<&mut dyn BatchSink>>,
+        sink: Option<&tokio::sync::Mutex<&mut dyn BatchSink>>,
     ) -> Result<Vec<RecordBatch>, ExecutionError> {
         if let Some(sink) = sink {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).reset();
+            sink.lock().await.reset();
         }
         // The protocol layer records the statement in the query tracker;
         // this id only keys the distributed tasks.
@@ -553,11 +556,14 @@ impl QueryCoordinator {
                 let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
                 return Ok::<_, ExecutionError>((batches, rows));
             };
+            let mut sink = sink.lock().await;
             let mut rows = 0;
             while let Some(batch) = futures::StreamExt::next(&mut stream).await {
                 let batch = batch.map_err(collected)?;
                 rows += batch.num_rows();
-                sink.lock().unwrap_or_else(|e| e.into_inner()).push(batch);
+
+                sink.push(batch);
+                sink.ready().await;
             }
             Ok((Vec::new(), rows))
         };
@@ -3123,9 +3129,9 @@ mod explain_on_a_cluster {
     use arrow::datatypes::{DataType as ArrowType, Field, Schema};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// `t(k, v)`: 1000 rows, `k = v % 10`, in a memory catalog every node
+    /// `t(k, v)`: `k = v % 10`, in a memory catalog every node
     /// shares.
-    fn catalogs() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
+    fn catalogs(rows: i64) -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", ArrowType::Int64, false),
             Field::new("v", ArrowType::Int64, false),
@@ -3134,9 +3140,9 @@ mod explain_on_a_cluster {
             schema,
             vec![
                 Arc::new(Int64Array::from(
-                    (0..1000).map(|i| i % 10).collect::<Vec<_>>(),
+                    (0..rows).map(|i| i % 10).collect::<Vec<_>>(),
                 )),
-                Arc::new(Int64Array::from((0..1000).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from((0..rows).collect::<Vec<_>>())),
             ],
         )
         .unwrap();
@@ -3147,7 +3153,10 @@ mod explain_on_a_cluster {
         };
         let table = Arc::new(MemoryTable::new(
             vec![column("k"), column("v")],
-            vec![batch],
+            (0..batch.num_rows())
+                .step_by(8192)
+                .map(|i| batch.slice(i, 8192.min(batch.num_rows() - i)))
+                .collect(),
         ));
         let mem_schema = Arc::new(MemorySchema::new());
         mem_schema.register_table("t", table);
@@ -3202,7 +3211,11 @@ mod explain_on_a_cluster {
 
     impl Cluster {
         async fn start() -> Self {
-            let (cm, registry) = catalogs();
+            Self::with_rows(1000).await
+        }
+
+        async fn with_rows(rows: i64) -> Self {
+            let (cm, registry) = catalogs(rows);
             let tasks = Arc::new(AtomicUsize::new(0));
             let nodes = NodeRegistry::new(30);
             for id in ["worker-1", "worker-2"] {
@@ -3256,6 +3269,177 @@ mod explain_on_a_cluster {
     /// below an aggregate, so it sits in a fragment the workers run.
     const QUERY: &str = "SELECT k, count(*) AS c FROM t \
                          WHERE v > (SELECT avg(v) FROM t) GROUP BY k ORDER BY k";
+
+    #[tokio::test]
+    async fn worker_loss_before_first_batch_only_retries_replayable_output() {
+        use futures::TryStreamExt;
+        for replayable in [false, true] {
+            let cluster = Cluster::start().await;
+            let nodes = cluster.coordinator.node_registry.clone();
+            let coordinator = Arc::new(cluster.coordinator.with_retry(Some(QueryRetry {
+                max_retries: 1,
+                initial_delay: std::time::Duration::ZERO,
+            })));
+
+            let engine = arneb_engine::Engine::builder(cluster.cm, cluster.registry)
+                .distributed_executor(Some(coordinator.clone()))
+                .build();
+            let sql = "SELECT v FROM t";
+
+            let read = async {
+                if replayable {
+                    let mut rows = Vec::new();
+                    arneb_engine::execute_query_capped(
+                        sql,
+                        engine.catalog_manager(),
+                        engine.connector_registry(),
+                        Some(coordinator.as_ref()),
+                        engine.memory_pool(),
+                        None,
+                        Some(arneb_engine::RowCap {
+                            rows: 1000,
+                            sink: &mut rows,
+                        }),
+                        arneb_engine::SqlDialect::Trino,
+                    )
+                    .await?;
+                    Ok(rows)
+                } else {
+                    let query = engine
+                        .plan_read_query(&arneb_engine::Session::new("reader"), sql)
+                        .await?;
+                    query.execute().await?.try_collect::<Vec<_>>().await
+                }
+            };
+
+            // The single-threaded runtime cannot service the worker RPC
+            // until the first poll yields. Both workers are scheduled by then.
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            assert_eq!(nodes.in_flight("worker-1"), 1);
+
+            nodes.mark_dead("worker-1", "lost before the first batch");
+            tokio::time::sleep(WORKER_WATCH_INTERVAL + std::time::Duration::from_millis(50)).await;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+                .await
+                .unwrap();
+
+            if replayable {
+                assert_eq!(
+                    result
+                        .unwrap()
+                        .iter()
+                        .map(RecordBatch::num_rows)
+                        .sum::<usize>(),
+                    1000
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ArnebError::Execution(ExecutionError::WorkerLost { .. }))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn streaming_worker_loss_after_first_batch_does_not_replay() {
+        use futures::TryStreamExt;
+        let cluster = Cluster::with_rows(131072).await;
+        let nodes = cluster.coordinator.node_registry.clone();
+        let engine = arneb_engine::Engine::builder(cluster.cm, cluster.registry)
+            .distributed_executor(Some(Arc::new(
+                cluster.coordinator.with_retry(Some(QueryRetry::new(2))),
+            )))
+            .build();
+
+        let query = engine
+            .plan_read_query(&arneb_engine::Session::new("reader"), "SELECT v FROM t")
+            .await
+            .unwrap();
+        let mut stream = query.execute().await.unwrap();
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert!((1..131072).contains(&first.num_rows()));
+
+        // The root is paused at the sink. Let its worker watch become due
+        // while another healthy worker remains available for a retry.
+        nodes.mark_dead("worker-1", "lost during result delivery");
+        tokio::time::sleep(WORKER_WATCH_INTERVAL + std::time::Duration::from_millis(50)).await;
+        let err = stream.try_next().await.unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ArnebError::Execution(ExecutionError::WorkerLost { .. })
+            ),
+            "{err}"
+        );
+        assert!(stream.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn streaming_scalar_subquery_preserves_cardinality_and_explicit_limit() {
+        use futures::TryStreamExt;
+        let cluster = Cluster::start().await;
+        let engine = arneb_engine::Engine::builder(cluster.cm, cluster.registry)
+            .distributed_executor(Some(Arc::new(cluster.coordinator)))
+            .build();
+        let session = arneb_engine::Session::new("reader");
+
+        let query = engine
+            .plan_read_query(&session, "SELECT (SELECT v FROM t) AS n")
+            .await
+            .unwrap();
+        let err = query.execute().await.err().unwrap();
+        assert!(err.to_string().contains("at most one row"), "{err}");
+        assert!(cluster.tasks.load(Ordering::SeqCst) > 0);
+
+        let query = engine
+            .plan_read_query(&session, "SELECT (SELECT v FROM t ORDER BY v LIMIT 1) AS n")
+            .await
+            .unwrap();
+        let mut rows = query.execute().await.unwrap();
+        let first = rows.try_next().await.unwrap().unwrap();
+        assert_eq!(first.column(0).as_ref(), &Int64Array::from(vec![0]));
+        assert!(rows.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_stream_resumes_after_a_slow_client_on_two_workers() {
+        use futures::TryStreamExt;
+        let cluster = Cluster::with_rows(131072).await;
+        let engine = arneb_engine::Engine::builder(cluster.cm, cluster.registry)
+            .distributed_executor(Some(Arc::new(
+                cluster.coordinator.with_retry(Some(QueryRetry::new(2))),
+            )))
+            .build();
+
+        let plan = engine
+            .plan_read_query(&arneb_engine::Session::new("reader"), "SELECT v FROM t")
+            .await
+            .unwrap();
+        let mut stream = plan.execute().await.unwrap();
+
+        let mut values = vec![];
+        let mut batches = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            batches += 1;
+            let v = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            values.extend_from_slice(v.values());
+            if batches == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        }
+
+        assert!(cluster.tasks.load(Ordering::SeqCst) > 0);
+        assert!(batches > 1);
+        values.sort_unstable();
+        assert!(values.into_iter().eq(0..131072));
+    }
 
     /// #446: plain EXPLAIN shows the plan without running any of it, on
     /// the workers or anywhere else.

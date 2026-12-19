@@ -8,7 +8,7 @@ use arneb_catalog::{CatalogManager, RulesHandle};
 use arneb_common::error::ArnebError;
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::memory_pool::{
-    GreedyMemoryPool, MemoryPool, TrackConsumersPool, UnboundedMemoryPool,
+    GreedyMemoryPool, MemoryPool, QueryMemoryPool, TrackConsumersPool, UnboundedMemoryPool,
 };
 use arneb_scheduler::{AdmissionController, QueryTracker};
 
@@ -65,6 +65,19 @@ impl Engine {
     /// The node memory pool spillable operators reserve from.
     pub fn memory_pool(&self) -> &Arc<dyn MemoryPool> {
         &self.memory_pool
+    }
+
+    /// Create the pool for one statement or metadata request under the node budget.
+    pub fn statement_memory_pool(&self) -> Arc<dyn MemoryPool> {
+        crate::pipeline::statement_memory_pool(self.memory_pool(), self.query_memory_limit())
+    }
+
+    /// Keep a statement-local peak even when only the node has a memory limit.
+    pub fn tracked_statement_memory_pool(&self) -> Arc<QueryMemoryPool> {
+        crate::pipeline::query_memory_pool(
+            self.memory_pool(),
+            self.query_memory_limit().unwrap_or(usize::MAX),
+        )
     }
 
     /// The per-query memory limit on this node, if any.

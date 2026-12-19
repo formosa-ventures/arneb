@@ -66,9 +66,18 @@ impl BatchMemorySizer {
 
     /// Counts `batch`'s allocations and returns the bytes it added.
     pub fn add(&mut self, batch: &arrow::record_batch::RecordBatch) -> usize {
+        batch
+            .columns()
+            .iter()
+            .map(|array| self.add_array(array.as_ref()))
+            .sum()
+    }
+
+    /// Count only the buffers of this array not already seen in other arrays or batches.
+    pub fn add_array(&mut self, array: &dyn arrow::array::Array) -> usize {
         let mut total = 0;
         let seen = &mut self.seen;
-        for_each_allocation(batch, |key, bytes| {
+        visit_allocation(&array.to_data(), &mut |key, bytes| {
             if seen.insert(key) {
                 total += bytes;
             }
@@ -80,25 +89,24 @@ impl BatchMemorySizer {
 /// Calls `f(key, capacity)` for every buffer, null buffer and child buffer
 /// of `batch`, where `key` identifies the allocation.
 fn for_each_allocation(batch: &arrow::record_batch::RecordBatch, mut f: impl FnMut(usize, usize)) {
-    use arrow::array::{Array, ArrayData};
-
-    fn visit(data: &ArrayData, f: &mut impl FnMut(usize, usize)) {
-        let mut add = |buffer: &arrow::buffer::Buffer| {
-            // `data_ptr` is the start of the allocation, not of this slice, and
-            // `capacity` is the whole allocation, so slices share one key.
-            f(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
-        };
-        data.buffers().iter().for_each(&mut add);
-        if let Some(nulls) = data.nulls() {
-            add(nulls.buffer());
-        }
-        for child in data.child_data() {
-            visit(child, f);
-        }
-    }
-
+    use arrow::array::Array;
     for column in batch.columns() {
-        visit(&column.to_data(), &mut f);
+        visit_allocation(&column.to_data(), &mut f);
+    }
+}
+
+fn visit_allocation(data: &arrow::array::ArrayData, f: &mut impl FnMut(usize, usize)) {
+    let mut add = |buffer: &arrow::buffer::Buffer| {
+        // `data_ptr` is the start of the allocation, not of this slice, and
+        // `capacity` is the whole allocation, so slices share one key.
+        f(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+    };
+    data.buffers().iter().for_each(&mut add);
+    if let Some(nulls) = data.nulls() {
+        add(nulls.buffer());
+    }
+    for child in data.child_data() {
+        visit_allocation(child, f);
     }
 }
 
@@ -465,7 +473,13 @@ impl MemoryPool for UnboundedMemoryPool {
 pub struct QueryMemoryPool {
     global: Arc<dyn MemoryPool>,
     query_limit: usize,
-    used: Mutex<usize>,
+    usage: Mutex<QueryUsage>,
+}
+
+#[derive(Debug, Default)]
+struct QueryUsage {
+    used: usize,
+    peak: usize,
 }
 
 impl QueryMemoryPool {
@@ -475,13 +489,19 @@ impl QueryMemoryPool {
         Self {
             global,
             query_limit,
-            used: Mutex::new(0),
+            usage: Mutex::new(QueryUsage::default()),
         }
     }
 
     /// The per-query byte cap.
     pub fn query_limit(&self) -> usize {
         self.query_limit
+    }
+
+    /// The high-water mark for this query alone on this node. The trait's
+    /// `reserved_peak` continues to report the node-wide peak.
+    pub fn query_peak(&self) -> usize {
+        self.usage.lock().expect("memory pool mutex poisoned").peak
     }
 }
 
@@ -495,43 +515,46 @@ impl MemoryPool for QueryMemoryPool {
     }
 
     fn try_grow(&self, consumer: &MemoryConsumer, additional: usize) -> Result<(), ExecutionError> {
-        let mut used = self.used.lock().expect("memory pool mutex poisoned");
-        let new_total = used.saturating_add(additional);
+        let mut usage = self.usage.lock().expect("memory pool mutex poisoned");
+        let new_total = usage.used.saturating_add(additional);
         if new_total > self.query_limit {
             return Err(ExecutionError::ResourceExhausted(format!(
                 "query memory limit exceeded: consumer '{}' requested {} bytes; \
                  query used {}/{} bytes (per-query cap)",
                 consumer.name(),
                 additional,
-                *used,
+                usage.used,
                 self.query_limit
             )));
         }
+
         // Cascade to the global pool. If it fails, the query bucket
         // is unchanged (atomicity).
         self.global.try_grow(consumer, additional)?;
-        *used = new_total;
+        usage.used = new_total;
+        usage.peak = usage.peak.max(new_total);
         Ok(())
     }
 
     fn grow(&self, consumer: &MemoryConsumer, additional: usize) {
-        let mut used = self.used.lock().expect("memory pool mutex poisoned");
-        *used = used.saturating_add(additional);
+        let mut usage = self.usage.lock().expect("memory pool mutex poisoned");
+        usage.used = usage.used.saturating_add(additional);
+        usage.peak = usage.peak.max(usage.used);
         self.global.grow(consumer, additional);
     }
 
     fn shrink(&self, consumer: &MemoryConsumer, bytes: usize) {
         // Shrink both layers in lockstep.
-        let mut used = self.used.lock().expect("memory pool mutex poisoned");
-        let to_shrink = bytes.min(*used);
+        let mut usage = self.usage.lock().expect("memory pool mutex poisoned");
+        let to_shrink = bytes.min(usage.used);
         if to_shrink > 0 {
-            *used -= to_shrink;
+            usage.used -= to_shrink;
         }
         self.global.shrink(consumer, bytes);
     }
 
     fn reserved(&self) -> usize {
-        *self.used.lock().expect("memory pool mutex poisoned")
+        self.usage.lock().expect("memory pool mutex poisoned").used
     }
 
     /// Worker-level peak: delegate to the underlying global pool (the
@@ -830,6 +853,25 @@ mod tests {
             pool.reserved_peak(),
             1000,
             "peak is the high-water mark, not the current reservation"
+        );
+    }
+
+    #[test]
+    fn query_peak_ignores_other_queries_and_failed_reservations() {
+        let node = Arc::new(GreedyMemoryPool::new(100));
+        let a = Arc::new(QueryMemoryPool::new(node.clone(), 80));
+        let b = Arc::new(QueryMemoryPool::new(node, 80));
+        let mut first = MemoryConsumer::new("first").register(a.clone());
+        let mut second = MemoryConsumer::new("second").register(b.clone());
+
+        first.try_grow(40).unwrap();
+        second.grow(50);
+        assert!(first.try_grow(11).is_err());
+        first.free();
+
+        assert_eq!(
+            (a.query_peak(), b.query_peak(), a.reserved_peak()),
+            (40, 50, 90)
         );
     }
 

@@ -1,6 +1,6 @@
-//! Client authentication for the PostgreSQL wire protocol.
+//! Shared credential verification and PostgreSQL wire authentication.
 //!
-//! Two modes are supported:
+//! pgwire supports two modes:
 //!
 //! - [`AuthMethod::None`] (default): every connection is accepted without a
 //!   password challenge, matching the historical behavior.
@@ -11,9 +11,14 @@
 //!   (`SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`), never the
 //!   plaintext password, and the password itself never crosses the wire.
 //!
-//! Every failure during the authentication phase is reported with severity
+//! pgwire reports authentication failures with severity
 //! `FATAL` so the connection is closed; a wrong password or unknown user maps
 //! to SQLSTATE `28P01` (`invalid_password`).
+
+mod basic;
+
+pub(crate) use basic::decode_basic;
+pub use basic::{BasicAuthenticator, BasicVerdict, SlotError};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -240,6 +245,13 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     /// Verifiers for `user` — the password first, then each live token — all
     /// sharing one salt and iteration count. Empty when the user is unknown.
     fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier>;
+
+    /// Current password verifier for session validation, excluding API tokens.
+    /// Sources with separate password storage can skip loading token verifiers.
+    fn password_verifier(&self, user: &str) -> Option<ScramVerifier> {
+        self.scram_verifiers(user).into_iter().next()
+    }
+
     /// HTTP Basic: the user's password, or one of the user's live API tokens.
     ///
     /// A [token-shaped](is_token_shaped) password is checked only as a token
@@ -319,8 +331,12 @@ impl UserCredentials {
 }
 
 impl CredentialSource for UserCredentials {
+    fn password_verifier(&self, user: &str) -> Option<ScramVerifier> {
+        self.users.get(user).cloned()
+    }
+
     fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier> {
-        self.users.get(user).cloned().into_iter().collect()
+        self.password_verifier(user).into_iter().collect()
     }
 
     /// Config users have no API tokens, so a token-shaped password is

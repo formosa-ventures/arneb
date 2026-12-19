@@ -431,6 +431,7 @@ dependencies = [
  "arneb-scheduler",
  "arneb-sql-parser",
  "arrow",
+ "arrow-flight",
  "async-recursion",
  "async-trait",
  "aws-lc-rs",
@@ -448,6 +449,7 @@ dependencies = [
  "pgwire",
  "postgres-protocol",
  "postgres-types",
+ "prost 0.14.6",
  "rcgen",
  "reqwest",
  "rust_decimal",
@@ -462,7 +464,10 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-rustls",
+ "tokio-stream",
+ "tonic",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -765,12 +770,17 @@ version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b91c84f077937c5f6dc351995091365e652afae67987253e25d013e3d08b758"
 dependencies = [
+ "arrow-arith",
  "arrow-array",
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
  "arrow-ipc",
+ "arrow-ord",
+ "arrow-row",
  "arrow-schema",
+ "arrow-select",
+ "arrow-string",
  "base64 0.23.1",
  "bytes",
  "futures",

@@ -14,7 +14,66 @@ pub fn bind_parameters(sql: &str, params: &[String]) -> String {
     let Ok(placeholders) = arneb_sql_parser::dollar_placeholders(sql) else {
         return sql.to_string();
     };
-    let mut bound = String::with_capacity(sql.len());
+    render(sql, &placeholders, params, sql.len())
+}
+
+/// A prepared read's numbered SQL and the byte ranges to replace on each bind.
+pub struct ParameterTemplate {
+    sql: std::sync::Arc<str>,
+    positions: Vec<arneb_sql_parser::DollarPlaceholder>,
+}
+
+impl ParameterTemplate {
+    /// Normalize positional parameters once, preserving quoted text and comments.
+    pub fn parse(sql: &str) -> Result<Self, arneb_common::error::ParseError> {
+        let (sql, positions) = arneb_sql_parser::number_question_marks(sql)?;
+        if positions.iter().any(|p| p.number == 0) {
+            return Err(arneb_common::error::ParseError::InvalidSyntax(
+                "parameter indices start at 1".into(),
+            ));
+        }
+
+        Ok(Self {
+            sql: sql.into(),
+            positions,
+        })
+    }
+
+    /// The normalized statement, without parameter values.
+    pub fn sql(&self) -> &std::sync::Arc<str> {
+        &self.sql
+    }
+
+    /// The highest parameter number, or zero for a read with no parameters.
+    pub fn count(&self) -> usize {
+        self.positions.iter().map(|p| p.number).max().unwrap_or(0)
+    }
+
+    /// Reserve the exact output size before allocating or substituting literals.
+    pub fn bind<E>(
+        &self,
+        values: &[String],
+        reserve: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<String, E> {
+        let mut size = self.sql.len();
+        for p in &self.positions {
+            if let Some(value) = p.number.checked_sub(1).and_then(|i| values.get(i)) {
+                size = (size - p.range.len()).saturating_add(value.len());
+            }
+        }
+        reserve(size)?;
+
+        Ok(render(&self.sql, &self.positions, values, size))
+    }
+}
+
+fn render(
+    sql: &str,
+    placeholders: &[arneb_sql_parser::DollarPlaceholder],
+    params: &[String],
+    capacity: usize,
+) -> String {
+    let mut bound = String::with_capacity(capacity);
     let mut copied = 0;
     for placeholder in placeholders {
         let Some(literal) = placeholder
@@ -43,6 +102,26 @@ pub fn parameter_count(sql: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_bindings_reserve_the_exact_rendered_size() {
+        let template = ParameterTemplate::parse("SELECT $2, $1, $2, '$2'").unwrap();
+        assert_eq!(template.count(), 2);
+
+        for value in ["0", "'é'", "'$1'"] {
+            let args = vec![value.to_string(), "42".into()];
+            let expected = bind_parameters(template.sql(), &args);
+            let sql = template
+                .bind(&args, |size| {
+                    assert_eq!(size, expected.len());
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(sql, expected);
+        }
+
+        assert!(ParameterTemplate::parse("SELECT $0").is_err());
+    }
 
     #[test]
     fn parameter_count_is_the_highest_placeholder() {

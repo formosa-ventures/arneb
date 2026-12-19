@@ -83,6 +83,172 @@ static QUERY_METRICS: QueryMetrics = QueryMetrics {
     durations: [const { Histogram::new() }; 3],
 };
 
+/// Flight SQL statement delivery, aggregated across client connections on this node.
+#[derive(Default)]
+pub struct FlightSqlMetrics {
+    /// Statements waiting for DoGet.
+    pub pending: AtomicU64,
+    /// Claimed streams still being delivered.
+    pub active: AtomicU64,
+    /// Rows delivered in successfully finished reads.
+    pub rows: AtomicU64,
+    /// Encoded statement frames handed to readers, including the schema.
+    pub bytes: AtomicU64,
+    /// Reads cancelled by the client or server.
+    pub cancelled: AtomicU64,
+    /// Expired tickets and reads that reached their deadlines.
+    pub timeouts: AtomicU64,
+    first_batch: Histogram,
+    phases: [Histogram; 6],
+}
+
+/// Fixed phases observed by the Flight SQL listener. Frame and poll phases
+/// can be observed multiple times during a single read.
+#[derive(Clone, Copy)]
+pub enum FlightPhase {
+    /// Time spent waiting for admission.
+    Queue,
+    /// Authorization, catalog lookup and planning.
+    Plan,
+    /// Execution startup, including scalar subqueries.
+    Start,
+    /// Time waiting for a batch from the engine.
+    Fetch,
+    /// Time encoding a schema or data frame.
+    Encode,
+    /// Time waiting for the consumer to request a frame.
+    Demand,
+}
+
+/// Records a duration even if the operation fails or is cancelled.
+#[must_use]
+pub struct FlightTimer(FlightPhase, std::time::Instant);
+
+impl FlightPhase {
+    /// Start measuring this operation.
+    pub fn timer(self) -> FlightTimer {
+        FlightTimer(self, std::time::Instant::now())
+    }
+}
+
+impl Drop for FlightTimer {
+    fn drop(&mut self) {
+        FLIGHT_SQL.phases[self.0 as usize].observe(self.1.elapsed());
+    }
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Process-wide Flight SQL counters.
+pub static FLIGHT_SQL: std::sync::LazyLock<FlightSqlMetrics> =
+    std::sync::LazyLock::new(FlightSqlMetrics::default);
+
+impl FlightSqlMetrics {
+    /// Observe the time from statement submission to the first data frame,
+    /// including admission, planning and the wait for the reader.
+    pub fn first_batch(&self, elapsed: Duration) {
+        self.first_batch.observe(elapsed);
+    }
+
+    fn render(&self, out: &mut String) {
+        for (name, help, kind, value) in [
+            (
+                "arneb_flight_sql_pending_tickets",
+                "Unclaimed statement tickets.",
+                "gauge",
+                &self.pending,
+            ),
+            (
+                "arneb_flight_sql_active_streams",
+                "Claimed statement streams.",
+                "gauge",
+                &self.active,
+            ),
+            (
+                "arneb_flight_sql_rows_total",
+                "Rows in completed reads.",
+                "counter",
+                &self.rows,
+            ),
+            (
+                "arneb_flight_sql_bytes_total",
+                "Encoded statement bytes sent to readers.",
+                "counter",
+                &self.bytes,
+            ),
+            (
+                "arneb_flight_sql_cancellations_total",
+                "Cancelled reads.",
+                "counter",
+                &self.cancelled,
+            ),
+            (
+                "arneb_flight_sql_timeouts_total",
+                "Ticket, idle and statement timeouts.",
+                "counter",
+                &self.timeouts,
+            ),
+        ] {
+            header(out, name, help, kind);
+            let _ = writeln!(out, "{name} {}", value.load(Ordering::Relaxed));
+        }
+
+        let h = &self.first_batch;
+        let name = "arneb_flight_sql_first_batch_seconds";
+        header(out, name, "Time to the first data frame.", "histogram");
+        let mut cumulative = 0;
+        for (bound, bucket) in DURATION_BUCKETS_SECS.iter().zip(&h.buckets) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+        }
+        let count = h.count.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
+        let _ = writeln!(
+            out,
+            "{name}_sum {}",
+            h.sum_micros.load(Ordering::Relaxed) as f64 / 1e6
+        );
+        let _ = writeln!(out, "{name}_count {count}");
+
+        let name = "arneb_flight_sql_phase_seconds";
+        header(
+            out,
+            name,
+            "Duration of individual Flight SQL operations.",
+            "histogram",
+        );
+        for (phase, h) in ["queue", "plan", "start", "fetch", "encode", "demand"]
+            .into_iter()
+            .zip(&self.phases)
+        {
+            let mut cumulative = 0;
+            for (bound, bucket) in DURATION_BUCKETS_SECS.iter().zip(&h.buckets) {
+                cumulative += bucket.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "{name}_bucket{{phase=\"{phase}\",le=\"{bound}\"}} {cumulative}"
+                );
+            }
+
+            let count = h.count.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{phase=\"{phase}\",le=\"+Inf\"}} {count}"
+            );
+            let _ = writeln!(
+                out,
+                "{name}_sum{{phase=\"{phase}\"}} {}",
+                h.sum_micros.load(Ordering::Relaxed) as f64 / 1e6
+            );
+            let _ = writeln!(out, "{name}_count{{phase=\"{phase}\"}} {count}");
+        }
+    }
+}
+
 /// Default slow-query threshold, in milliseconds.
 pub const DEFAULT_SLOW_QUERY_THRESHOLD_MS: u64 = 10_000;
 
@@ -358,6 +524,7 @@ pub fn render(gauges: &[Gauge]) -> String {
         "arneb_exchange_streams_dropped_total {}",
         x.dropped_early.load(Ordering::Relaxed)
     );
+    FLIGHT_SQL.render(&mut out);
     for g in gauges {
         header(&mut out, g.name, g.help, "gauge");
         for (labels, value) in &g.samples {

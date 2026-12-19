@@ -31,9 +31,8 @@ or heartbeat ages it serves.
 | `arneb_query_retries_total` | counter | | Distributed queries re-run after one of their workers was lost ([query retry](/guide/distributed#query-retry)) |
 | `arneb_pg_catalog_fallbacks_total` | counter | | pgwire `pg_catalog` statements the engine could not run, answered with a fixed result that may not match the query; each one is also logged at `warn` on `arneb::protocol` with its SQL ([catalog introspection](/guide/clients#not-supported-yet)) |
 
-The query metrics count what the [query history](/guide/configuration#query-history)
-records: every pgwire statement that reaches the engine and every statement
-submitted over the Trino protocol, each once. pgwire metadata queries answered
+Query metrics count statements recorded in [query history](/guide/configuration#query-history)
+across pgwire, Trino and Flight SQL. pgwire metadata queries answered
 by the protocol layer (`pg_catalog`, `SET`, `SHOW`) do not count. A statement
 refused by admission or timed out in the queue counts as `failed`. Workers have no HTTP listener, so their memory
 pools are not exported. The coordinator reports their liveness.
@@ -44,6 +43,44 @@ even with `max_running_queries = 0`. The second counts admission slots in use
 (with `max_running_queries = 0` every query holds one). For "how busy is the
 coordinator", use `arneb_queries_running`; for "how close are we to the
 admission cap", use the admission pair.
+
+### Statement memory
+
+With `--profile`, `PgwireQuery` and `FlightSqlQuery` report the query ID,
+elapsed time and `query_peak_bytes`. This peak measures the statement's
+reservations on the local node, even without a per-query cap. It excludes
+other queries and unreserved allocations. A read of `system.runtime.queries`
+charges its snapshot of visible queries to the same budget as its operators.
+
+pgwire releases its admission slot once execution has produced the result.
+Flight SQL retains the slot through delivery, including the wait for a reader.
+
+### Flight SQL
+
+Queries appear in the shared query history with source `flight_sql`.
+Admission and planning failures appear in history. Successful schema checks
+and preparation do not count as executions. History shows placeholders for
+bound reads. Engine errors include SQLSTATE in the gRPC message and
+`x-arneb-sqlstate` metadata.
+
+| Metric | Meaning |
+|---|---|
+| `arneb_flight_sql_pending_tickets` | Unclaimed result tickets |
+| `arneb_flight_sql_active_streams` | Claimed streams still being delivered |
+| `arneb_flight_sql_rows_total` | Rows in successfully completed reads |
+| `arneb_flight_sql_bytes_total` | Encoded bytes delivered to readers, including schema frames |
+| `arneb_flight_sql_first_batch_seconds` | Histogram from submission to the first data frame, including the wait for the reader |
+| `arneb_flight_sql_phase_seconds` | Histogram by `phase` for admission (`queue`), planning (`plan`), execution startup (`start`), reading a batch (`fetch`), IPC encoding (`encode`) and waiting for the client (`demand`) |
+| `arneb_flight_sql_cancellations_total` | Cancelled reads, including disconnects |
+| `arneb_flight_sql_timeouts_total` | Expired claims, idle streams and statement deadlines |
+
+Use `--profile` to match `FlightSqlPlan` and `FlightSqlQuery` events to
+the `query_id` in history. After successful planning, `FlightSqlPlan`
+reports the time from submission through admission in `queue_ms` and the
+time spent planning in `planning_ms`. At completion, `FlightSqlQuery`
+reports the outcome, total `elapsed_ms` and peak statement pool reservations
+in `query_peak_bytes`. `FlightSqlOutput` reports the encoder's own peak and
+frame counts. Enable `ARNEB_MEM_PROFILE=1` for additional buffer diagnostics.
 
 ### Exchange events
 

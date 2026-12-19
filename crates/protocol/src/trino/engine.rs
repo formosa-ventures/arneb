@@ -103,6 +103,10 @@ struct FirstSchema<'a> {
 }
 
 impl BatchSink for FirstSchema<'_> {
+    fn can_replay(&self) -> bool {
+        self.sink.can_replay()
+    }
+
     fn push(&mut self, batch: RecordBatch) {
         if self.schema.is_none() {
             self.schema = Some(batch.schema());

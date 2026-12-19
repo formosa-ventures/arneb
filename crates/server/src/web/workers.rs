@@ -398,7 +398,7 @@ impl ManageAction for WorkerAction {
 /// `GET /api/v2/workers` query parameters.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+pub(super) struct ListParams {
     limit: Option<usize>,
 }
 

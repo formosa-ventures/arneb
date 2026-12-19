@@ -22,6 +22,8 @@ use crate::web::auth::requires_auth;
 use crate::web::v2::tests::{basic, call, web_state, with_authz};
 use crate::web::WebState;
 
+mod query_params;
+
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 /// The keywords the validator below understands, plus annotations it may
@@ -631,6 +633,15 @@ fn routes_fn(source: &str) -> &str {
 
 /// `(method, path)` of every `.route("path", get(…).post(…))` in `body`.
 fn routes_in(body: &str) -> Vec<(String, String)> {
+    handlers_in(body)
+        .into_iter()
+        .map(|(method, path, _)| (method, path))
+        .collect()
+}
+
+/// `(method, path, handler)` of every `.route("path", get(handler)…)` in
+/// `body`; the handler as written (`list`, `super::openapi::openapi_json`).
+fn handlers_in(body: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut rest = body;
     while let Some(i) = rest.find(".route(") {
@@ -655,21 +666,30 @@ fn routes_in(body: &str) -> Vec<(String, String)> {
         let args = &rest[close..end];
         for method in METHODS {
             let call = format!("{method}(");
-            let found = args.match_indices(&call).any(|(k, _)| {
-                k == 0
-                    || !args[..k]
+            let found = args.match_indices(&call).find(|(k, _)| {
+                *k == 0
+                    || !args[..*k]
                         .chars()
                         .next_back()
                         .is_some_and(|c| c.is_alphanumeric() || c == '_')
             });
-            if found {
-                out.push((method.to_owned(), format!("/api/v2{path}")));
+            if let Some((k, _)) = found {
+                let handler = &args[k + call.len()..];
+                let handler = handler[..handler.find(')').unwrap()].trim();
+                out.push((
+                    method.to_owned(),
+                    format!("/api/v2{path}"),
+                    handler.to_owned(),
+                ));
             }
         }
         rest = &rest[end..];
     }
     out
 }
+
+/// Modules that hold a routed handler but no `routes()` of their own.
+const HANDLER_SOURCES: [(&str, &str); 1] = [("openapi", include_str!("../openapi.rs"))];
 
 /// The route functions merged into `/api/v2`, by module.
 const ROUTE_SOURCES: [(&str, &str); 10] = [

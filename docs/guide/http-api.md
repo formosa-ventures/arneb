@@ -241,7 +241,7 @@ writing HTTP by hand:
 
 ```bash
 curl -s http://127.0.0.1:6432/api/v2/openapi.json > arneb-openapi.json
-npx @hey-api/openapi-ts -i arneb-openapi.json -o src/arneb   # a TypeScript client, say
+npx openapi-typescript arneb-openapi.json -o src/arneb-api.d.ts   # TypeScript types, say
 ```
 
 The same document is checked in at
@@ -255,6 +255,49 @@ route can answer are described on this page. The response schemas are closed
 (`additionalProperties: false`, closed enums) so that the tests catch drift,
 not as a compatibility promise: a client should ignore fields and enum values
 (an `ErrorCode`, say) that it does not know, since later versions add them.
+
+The server's tests also check each route's documented query parameters
+against the struct its handler reads them into: the same names, types
+(an `integer` parameter refuses text and, with a `minimum` of 0 or more,
+negative numbers) and required-ness.
+
+#### Typed clients
+
+Two clients are held to the document:
+
+- **TypeScript**:
+  [`clients/typescript`](https://github.com/formosa-ventures/arneb/tree/main/clients/typescript)
+  (not published to npm yet) has types generated from the document by
+  [openapi-typescript](https://openapi-ts.dev) (`src/schema.d.ts`) and calls
+  the API through [openapi-fetch](https://openapi-ts.dev/openapi-fetch/),
+  so paths, parameters, bodies and responses are checked by the compiler.
+  `runStatement` submits a statement, polls it, fetches every page and
+  releases it:
+
+  ```ts
+  import { createArnebClient, runStatement, unwrap } from "@arneb/client";
+
+  const arneb = createArnebClient({ baseUrl: "http://127.0.0.1:6432", token: "arneb_…" });
+  const tables = unwrap(await arneb.GET("/api/v2/catalogs/{catalog}/schemas/{schema}/tables", {
+    params: { path: { catalog: "datalake", schema: "tpch" }, query: { prefix: "line" } },
+  }));
+  const { columns, rows } = await runStatement(arneb, {
+    sql: "SELECT l_returnflag, count(*) FROM lineitem GROUP BY 1",
+    catalog: "datalake", schema: "tpch",
+  });
+  ```
+
+  An error envelope or a failed statement throws `ArnebError` (`code`,
+  `hint`, `status`). Its CI job fails when the generated types differ from
+  the document (`pnpm generate` rewrites them), and runs the
+  [worked session](#worked-session) against a server
+  (`ARNEB_BIN=target/debug/arneb pnpm test`).
+- **Python**: the remote client of the [`arneb` package](/guide/python#remote-servers)
+  is written by hand on the standard library. Its tests run it against a
+  scripted server and against a real one, and fail when it sends a request
+  the document does not describe (path, method, query parameter, body), when
+  an answer does not validate against the document, when it reads a field
+  the document does not list, or when an error code has no exception class.
 
 ## Querying
 

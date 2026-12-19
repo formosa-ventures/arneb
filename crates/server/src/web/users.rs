@@ -697,7 +697,7 @@ impl ManageAction for DeleteUser {
 /// `?limit=` of the listings.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+pub(super) struct ListParams {
     limit: Option<usize>,
 }
 

@@ -78,7 +78,8 @@ def _class_for_sqlstate(sqlstate: str | None) -> type:
     return DatabaseError
 
 
-# `/api/v2` error codes (docs/guide/http-api.md) by exception class.
+# `/api/v2` error codes (docs/guide/http-api.md) by exception class. Every
+# code in the OpenAPI document has an entry (tests/test_openapi.py).
 _REMOTE_CODES = {
     "syntax_error": ProgrammingError,
     "catalog_not_found": ProgrammingError,
@@ -94,8 +95,10 @@ _REMOTE_CODES = {
     "query_failed": DatabaseError,
     "exceeded_memory": OperationalError,
     "exceeded_time": OperationalError,
+    "exceeded_scan_budget": OperationalError,
     "cancelled": OperationalError,
     "overloaded": OperationalError,
+    "conflict": OperationalError,
     "unauthenticated": OperationalError,
     "manage_requires_auth": OperationalError,
     "auth_disabled": OperationalError,

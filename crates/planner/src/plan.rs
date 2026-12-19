@@ -1063,7 +1063,7 @@ impl LogicalPlan {
     /// just "is it a `Limit` node" (2026-06-12 hardening): the planner rewrites
     /// `Limit(Sort)` (finite k, no offset) into a `TopKExec` that COLLECTS its
     /// whole input (`operator.rs`), and a `Limit` over any blocking operator
-    /// (Sort, aggregate, join, distinct, window) drains the producer to EOF
+    /// (Sort, aggregate, join, window) drains the producer to EOF
     /// before the limit ever sees a row. An offset-only / unbounded `Limit`
     /// also reads to EOF. In all those cases the producer must_drain. (A
     /// physical `ExecutionPlan::may_drop_input_early()` would be the ideal home
@@ -1101,17 +1101,16 @@ impl LogicalPlan {
             | LogicalPlan::Join { .. }
             | LogicalPlan::SemiJoin { .. }
             | LogicalPlan::AntiJoin { .. }
-            | LogicalPlan::Distinct { .. }
-            | LogicalPlan::Intersect { .. }
-            | LogicalPlan::Except { .. }
             | LogicalPlan::Window { .. } => true,
-            // Pass-through: forward batches lazily — recurse to the real input
-            // so a non-blocking chain (Projection / Filter / nested Limit /
-            // AssignUniqueId / Explain) stays short-circuitable by an outer
-            // LIMIT.
+            // INTERSECT and EXCEPT build the right set first, but a LIMIT
+            // can stop them while they stream the left input.
+            LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => false,
+            // Pass-through operators such as DISTINCT stream batches lazily.
+            // Recurse to check for a blocking operator below them.
             LogicalPlan::Projection { input, .. }
             | LogicalPlan::ProjectSet { input, .. }
             | LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Distinct { input }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::AssignUniqueId { input, .. }
             | LogicalPlan::Explain { input, .. } => input.drains_input_to_eof(),
@@ -1710,8 +1709,8 @@ mod tests {
         // q21/q02 SF30 hardening (2026-06-12): a `Limit` only legitimately
         // stops its producer early when NO blocking operator below it drains
         // the input first. `Limit(Sort)` is rewritten into a draining TopKExec,
-        // and `Limit` over any blocking op (aggregate / join / distinct /
-        // window) likewise reads the producer to EOF — so those producers
+        // and `Limit` over any blocking op (aggregate / join / window)
+        // likewise reads the producer to EOF — so those producers
         // must_drain (a mid-stream drop = silent truncation, not early-stop).
         use arneb_common::identifiers::StageId;
 
@@ -1759,10 +1758,6 @@ mod tests {
             schema: vec![],
         };
         assert!(!finite_limit(aggregate).may_stop_input_early());
-        let distinct = LogicalPlan::Distinct {
-            input: Box::new(exchange()),
-        };
-        assert!(!finite_limit(distinct).may_stop_input_early());
 
         // A blocking operator below a pass-through chain still drains.
         let proj_over_sort = LogicalPlan::Projection {
@@ -1778,6 +1773,78 @@ mod tests {
         // Offset-only / unbounded LIMIT reads to EOF — not an early-stopper.
         let offset_only = LogicalPlan::Limit {
             input: Box::new(exchange()),
+            limit: None,
+            offset: Some(5),
+        };
+        assert!(!offset_only.may_stop_input_early());
+    }
+
+    #[test]
+    fn limit_over_streaming_set_operations_stops_early() {
+        // DISTINCT, INTERSECT and EXCEPT stream their output: a LIMIT above
+        // them stops pulling once it has its rows, so their producers stop
+        // early on purpose and must not be told to drain.
+        use arneb_common::identifiers::StageId;
+
+        let exchange = || LogicalPlan::ExchangeNode {
+            stage_id: StageId(7),
+            schema: vec![],
+        };
+        let finite_limit = |input: LogicalPlan| LogicalPlan::Limit {
+            input: Box::new(input),
+            limit: Some(10),
+            offset: None,
+        };
+
+        let distinct = LogicalPlan::Distinct {
+            input: Box::new(exchange()),
+        };
+        assert!(finite_limit(distinct).may_stop_input_early());
+        let intersect = LogicalPlan::Intersect {
+            left: Box::new(exchange()),
+            right: Box::new(exchange()),
+        };
+        assert!(finite_limit(intersect).may_stop_input_early());
+        let except = LogicalPlan::Except {
+            left: Box::new(exchange()),
+            right: Box::new(exchange()),
+        };
+        assert!(finite_limit(except).may_stop_input_early());
+
+        // Through a pass-through operator it still stops early.
+        let proj_over_distinct = LogicalPlan::Projection {
+            input: Box::new(LogicalPlan::Distinct {
+                input: Box::new(exchange()),
+            }),
+            exprs: vec![],
+            schema: vec![],
+        };
+        assert!(finite_limit(proj_over_distinct).may_stop_input_early());
+
+        // DISTINCT passes through: over a blocking input the producer is
+        // still read to EOF, so it must drain.
+        let distinct_over_sort = LogicalPlan::Distinct {
+            input: Box::new(LogicalPlan::Sort {
+                input: Box::new(exchange()),
+                order_by: vec![],
+            }),
+        };
+        assert!(!finite_limit(distinct_over_sort).may_stop_input_early());
+        let distinct_over_aggregate = LogicalPlan::Distinct {
+            input: Box::new(LogicalPlan::Aggregate {
+                input: Box::new(exchange()),
+                group_by: vec![],
+                aggr_exprs: vec![],
+                schema: vec![],
+            }),
+        };
+        assert!(!finite_limit(distinct_over_aggregate).may_stop_input_early());
+
+        // An offset-only LIMIT over a set operation still reads to EOF.
+        let offset_only = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Distinct {
+                input: Box::new(exchange()),
+            }),
             limit: None,
             offset: Some(5),
         };

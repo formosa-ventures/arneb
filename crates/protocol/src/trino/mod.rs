@@ -50,10 +50,9 @@ use arneb_execution::memory_pool::MemoryPool;
 use arneb_scheduler::{QueryState as TrackerState, QueryTracker};
 
 use crate::auth::{AuthConfigError, CredentialSource};
+pub use crate::auth::{BasicAuthenticator, BasicVerdict, SlotError};
 use crate::handler::DistributedExecutor;
-pub(crate) use auth::decode_basic;
 use auth::AuthUser;
-pub use auth::{BasicAuthenticator, BasicVerdict, SlotError};
 pub(crate) use engine::{Engine, QueryOutput};
 pub(crate) use error::TrinoError;
 pub(crate) use metadata::{

@@ -27,41 +27,58 @@ pub use users::{PasswordChange, SeedReport, UserDeletion, UserInfo};
 
 use arneb_protocol::{decoy_verifier, is_token_shaped, CredentialSource, ScramVerifier};
 
-/// Users and live API tokens for pgwire SCRAM, Trino Basic and bearer auth.
+impl file::StateData {
+    fn password_verifier(&self, user: &str) -> Option<ScramVerifier> {
+        let record = self.users.iter().find(|u| u.name == user)?;
+        record
+            .scram
+            .parse()
+            .inspect_err(|_| {
+                tracing::warn!(user = %user, "stored SCRAM verifier is invalid; refusing the user");
+            })
+            .ok()
+    }
+}
+
+/// Users and live API tokens for pgwire, Trino, Web and Flight SQL.
 /// Plaintext passwords and tokens are never logged or stored.
 impl CredentialSource for StateStore {
+    fn password_verifier(&self, user: &str) -> Option<ScramVerifier> {
+        self.snapshot().password_verifier(user)
+    }
+
     fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier> {
         let now = tokens::now_ms();
         let guard = self.snapshot();
-        let Some(record) = guard.users.iter().find(|u| u.name == user) else {
+        let Some(password) = guard.password_verifier(user) else {
             return Vec::new();
         };
-        let Ok(password) = record.scram.parse::<ScramVerifier>() else {
-            tracing::warn!(user = %user, "stored SCRAM verifier is invalid; refusing the user");
-            return Vec::new();
-        };
+
         // Token verifiers were derived with the user's salt and iterations;
         // a mismatch (e.g. a corrupt record) could never verify, so skip it.
+        let mut verifiers = vec![password];
         let live_tokens = guard
             .tokens
             .iter()
             .filter(|t| t.user == user && tokens::is_live(t, now))
-            .filter_map(|t| t.scram.parse::<ScramVerifier>().ok())
-            .filter(|v| v.salt() == password.salt() && v.iterations() == password.iterations())
-            .collect::<Vec<_>>();
-        std::iter::once(password).chain(live_tokens).collect()
+            .filter_map(|t| t.scram.parse::<ScramVerifier>().ok());
+
+        for token in live_tokens {
+            let password = &verifiers[0];
+            if token.salt() == password.salt() && token.iterations() == password.iterations() {
+                verifiers.push(token);
+            }
+        }
+
+        verifiers
     }
 
     fn verify_password(&self, user: &str, password: &str) -> bool {
         if is_token_shaped(password) {
             return self.verify_token(password).as_deref() == Some(user);
         }
-        let stored = self
-            .snapshot()
-            .users
-            .iter()
-            .find(|u| u.name == user)
-            .and_then(|u| u.scram.parse::<ScramVerifier>().ok());
+
+        let stored = self.password_verifier(user);
         let known = stored.is_some();
         let verifier = stored.unwrap_or_else(|| decoy_verifier(user));
         let ok = verifier.verify_password(password);
@@ -131,6 +148,29 @@ mod tests {
         let v = ScramVerifier::from_password("pw", b"0123456789abcdef", 4096);
         store.seed_users(&[("alice".into(), v)], false).unwrap();
         store
+    }
+
+    #[test]
+    fn password_lookup_ignores_tokens_and_tracks_account_changes() {
+        let store = store_with_alice();
+        assert!(store.password_verifier("unknown").is_none());
+
+        let original = store.password_verifier("alice").unwrap();
+        assert!(original.verify_password("pw"));
+
+        for _ in 0..2 {
+            store.issue_token("alice", None, None).unwrap();
+        }
+
+        assert_eq!(store.scram_verifiers("alice").len(), 3);
+        assert_eq!(store.password_verifier("alice"), Some(original));
+
+        let next = ScramVerifier::generate("new-password").unwrap();
+        store.set_user_password("alice", next.clone()).unwrap();
+        assert_eq!(store.password_verifier("alice"), Some(next));
+
+        store.delete_user("alice").unwrap();
+        assert!(store.password_verifier("alice").is_none());
     }
 
     #[test]

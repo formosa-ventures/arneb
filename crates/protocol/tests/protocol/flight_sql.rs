@@ -527,11 +527,18 @@ fn test_auth() -> arneb_protocol::BasicAuthenticator {
 }
 
 async fn serve_tls(pki: &crate::support::TestPki) -> (u16, FlightSqlFixture) {
+    serve_tls_with_auth(pki, test_auth()).await
+}
+
+async fn serve_tls_with_auth(
+    pki: &crate::support::TestPki,
+    auth: arneb_protocol::BasicAuthenticator,
+) -> (u16, FlightSqlFixture) {
     let tls = arneb_protocol::ServerTls::load(&pki.cert_path, &pki.key_path).unwrap();
     let engine = engine();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let service = FlightSqlServer::from_engine(&engine, Some(test_auth()));
+    let service = FlightSqlServer::from_engine(&engine, Some(auth));
     let state = FlightSqlFixture { engine };
 
     tokio::spawn(async move {

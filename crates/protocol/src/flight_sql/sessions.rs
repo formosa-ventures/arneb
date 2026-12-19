@@ -7,9 +7,7 @@ use tokio::time::Instant;
 use tonic::{Request, Status};
 use uuid::Uuid;
 
-use crate::auth::{is_token_shaped, ScramVerifier};
-use crate::trino::decode_basic;
-use crate::{BasicAuthenticator, BasicVerdict};
+use crate::auth::{decode_basic, is_token_shaped, BasicAuthenticator, BasicVerdict, ScramVerifier};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 
 const MAX_LOGINS: usize = 1024;
@@ -433,14 +431,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn login_accepts_padded_and_unpadded_basic_credentials() {
+        let credentials = Arc::new(Credentials(Mutex::new(Some(
+            ScramVerifier::generate("p:w").unwrap(),
+        ))));
+        let auth = BasicAuthenticator::new(credentials).unwrap();
+        let sessions = Sessions::default();
+
+        for encoding in [STANDARD, STANDARD_NO_PAD] {
+            let basic = request(format!("Basic {}", encoding.encode("reader:p:w")));
+            let login = sessions.login(&auth, &basic).await.unwrap();
+
+            let bearer = request(format!("Bearer {login}"));
+            let caller = sessions.caller(Some(&auth), &bearer).unwrap();
+            assert_eq!(caller.user, "reader");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn login_is_revoked_on_password_change_removal_logout_and_expiry() {
         let credentials = Arc::new(Credentials(Mutex::new(None)));
-        let auth = BasicAuthenticator::new(credentials.clone()).unwrap();
+        let web = BasicAuthenticator::new(credentials.clone()).unwrap();
+        let auth = web.sibling();
         let sessions = Sessions::default();
 
         for reason in ["changed", "removed", "logout", "expired"] {
             *credentials.0.lock().unwrap() = Some(ScramVerifier::generate("password").unwrap());
-            auth.forget_user("reader");
+            web.forget_user("reader");
             let basic = request(format!("Basic {}", STANDARD.encode("reader:password")));
             let login = sessions.login(&auth, &basic).await.unwrap();
             let bearer = request(format!("Bearer {login}"));
@@ -460,6 +477,12 @@ mod tests {
                 "removed" => *credentials.0.lock().unwrap() = None,
                 "logout" => sessions.logout(&caller),
                 _ => tokio::time::advance(LIFETIME).await,
+            }
+
+            if matches!(reason, "changed" | "removed") {
+                web.forget_user("reader");
+                let rejected = sessions.login(&auth, &basic).await.unwrap_err();
+                assert_eq!(rejected.code(), Code::Unauthenticated, "{reason}");
             }
 
             let error = sessions.caller(Some(&auth), &bearer).err().unwrap();

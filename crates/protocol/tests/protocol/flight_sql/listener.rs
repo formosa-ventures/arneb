@@ -4,6 +4,23 @@ use arrow_flight::Action;
 use tokio::time::{timeout, Duration};
 use tonic::transport::{Certificate, ClientTlsConfig};
 
+// The high-level client wraps handshake statuses in an Arrow error string.
+async fn assert_login_refused(client: &mut FlightSqlServiceClient<Channel>, password: &str) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let credentials = STANDARD.encode(format!("reader:{password}"));
+    let mut request = tonic::Request::new(futures::stream::iter([
+        arrow_flight::HandshakeRequest::default(),
+    ]));
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Basic {credentials}").parse().unwrap(),
+    );
+
+    let err = client.inner_mut().handshake(request).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+}
+
 #[tokio::test]
 async fn password_auth_requires_tls_and_a_live_session() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -33,7 +50,7 @@ async fn password_auth_requires_tls_and_a_live_session() {
 
     let denied = client.get_catalogs().await.unwrap_err();
     assert_eq!(Status::from(denied).code(), Code::Unauthenticated);
-    assert!(client.handshake("reader", "wrong-password").await.is_err());
+    assert_login_refused(&mut client, "wrong-password").await;
 
     client.handshake("reader", "test-password").await.unwrap();
     let info = client.execute(SQL.into(), None).await.unwrap();
@@ -80,6 +97,54 @@ async fn password_auth_requires_tls_and_a_live_session() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn pgwire_and_flight_share_credentials_but_authenticate_at_different_times() {
+    use crate::{auth as pg, token_source::TokenSource};
+    use arneb_protocol::{AuthMethod, BasicAuthenticator};
+
+    let source = Arc::new(TokenSource::new(&[("reader", "password")]));
+    let token = source.issue("reader");
+    let pg_port = pg::start_server(AuthMethod::ScramSha256(source.clone())).await;
+
+    let pki = crate::support::TestPki::new();
+    let auth = BasicAuthenticator::new(source.clone()).unwrap();
+    let (port, _) = serve_tls_with_auth(&pki, auth).await;
+    let channel = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&pki.ca_pem)))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    pg::assert_invalid_password(pg::connect(pg_port, "reader", Some("wrong")).await);
+
+    let mut login = FlightSqlServiceClient::new(channel.clone());
+    assert_login_refused(&mut login, "wrong").await;
+    assert_login_refused(&mut login, &token).await;
+
+    let pg_login = pg::connect(pg_port, "reader", Some("password"))
+        .await
+        .unwrap();
+    login.handshake("reader", "password").await.unwrap();
+
+    let pg_token = pg::connect(pg_port, "reader", Some(&token)).await.unwrap();
+    let mut bearer = FlightSqlServiceClient::new(channel);
+    bearer.set_token(token.clone());
+    bearer.get_catalogs().await.unwrap();
+
+    // SCRAM authenticates on connect. A direct Flight bearer is checked on each RPC.
+    source.revoke(&token);
+    pg::assert_invalid_password(pg::connect(pg_port, "reader", Some(&token)).await);
+    pg_token.simple_query("SELECT 1").await.unwrap();
+
+    let err = bearer.get_catalogs().await.unwrap_err();
+    assert_eq!(Status::from(err).code(), Code::Unauthenticated);
+
+    pg_login.simple_query("SELECT 1").await.unwrap();
+    login.get_catalogs().await.unwrap();
 }
 
 #[tokio::test]

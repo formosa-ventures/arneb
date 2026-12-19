@@ -139,7 +139,15 @@ Flight SQL builds local snapshots of `information_schema` and
 
 **D9. Separate client and cluster authentication.** The
 [listener](../../../crates/protocol/src/flight_sql/service.rs) shares client
-TLS and the password verifier with Trino. Login exchanges HTTP Basic
+TLS with Trino and pgwire. Web, Trino and Flight SQL use the same
+[password checker](../../../crates/protocol/src/auth/basic.rs) with a shared
+success cache and PBKDF2 limiter. Each listener queues distinct credentials
+independently. Requests for the same credentials share a pending check
+until it finishes or its last participant cancels. Account changes detach
+the user's pending checks across all listeners and prevent stale results
+from repopulating the cache.
+
+Login exchanges HTTP Basic
 credentials for a bearer session valid for one hour. The next RPC checks
 the verifier against the current account. Logout, removal, password changes
 and expiry invalidate the session. Anonymous clients run as `anonymous`.

@@ -767,10 +767,17 @@ time. A wrong password, an unknown user or a missing header gets `401` with
 `WWW-Authenticate: Basic realm="arneb"`. The authenticated user is the
 query's user: any non-blank `X-Trino-User` / `X-Presto-User` naming
 someone else gets `403`, and a query's paging, cancel and info URIs only
-work for its owner. Successful checks are cached for 5 minutes, so a
-changed password keeps working until the cache entry expires or the server
-restarts. Uncached checks run off the request threads, at most four at a
-time; further ones wait their turn.
+work for its owner.
+
+Web, Trino and Flight SQL share a cache of successful password checks
+for up to five minutes. Changing a password or deleting a user through the
+management API clears that user's cached checks on all three listeners.
+New requests cannot join a check started before the change. API tokens
+are checked on every request.
+
+The shared PBKDF2 limiter allows four concurrent operations. Each listener
+has its own bounded queue. When a queue fills, new distinct password checks
+on that listener receive HTTP `503` or Flight SQL `RESOURCE_EXHAUSTED`.
 
 **Fail closed.** Trino clients refuse to send a password over plain HTTP, so
 `type = "password"` with the Trino listener enabled and no [`[tls]`](#tls)
@@ -1072,10 +1079,10 @@ the source of truth from the config file to the [state store](#state):
   seeded catalog keeps the password in `state.json` (mode `0600`). Rotating
   the variable alone no longer changes it: update the catalog through
   `PUT /api/v2/catalog-configs/{name}` or re-seed.
-- **Open pgwire sessions survive a user delete.** Deleting a user, or
-  changing their password, revokes their tokens, drops their cached Trino
-  logins and ends their Web sessions at once, but pgwire connections already
-  open stay open until they disconnect (as in Trino and PostgreSQL).
+- **Open pgwire sessions survive a user delete.** Deleting a user or changing
+  their password revokes their tokens, clears cached password checks and ends
+  their Web sessions. Flight SQL rejects the old session on the next RPC.
+  Open pgwire connections stay open until they disconnect.
 - **A catalog build has a 10 s limit**, at startup too. A PostgreSQL
   `connect_timeout_secs` above 10 is cut to 10 s while the catalog is built,
   and a catalog that cannot be reached is skipped with a WARN; workers retry

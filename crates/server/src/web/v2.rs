@@ -74,6 +74,7 @@ pub(super) async fn pbkdf2_slot(
 pub fn routes() -> Router<WebState> {
     Router::new()
         .route("/health", get(health))
+        .route("/openapi.json", get(super::openapi::openapi_json))
         .route("/sessions", post(create_session))
         .route("/sessions/current", delete(end_session))
         .route("/whoami", get(whoami))

@@ -1,0 +1,4616 @@
+{
+  "components": {
+    "parameters": {
+      "dry_run": {
+        "description": "Authorize and validate without changing anything.",
+        "in": "query",
+        "name": "dry_run",
+        "required": false,
+        "schema": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "responses": {
+      "Error": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        },
+        "description": "The error envelope. `401` carries `WWW-Authenticate: Bearer realm=\"arneb\"`; `503` carries `Retry-After`."
+      }
+    },
+    "schemas": {
+      "AccessRules": {
+        "additionalProperties": false,
+        "properties": {
+          "from_config": {
+            "type": "boolean"
+          },
+          "rules": {
+            "description": "The rules file as JSON, or null when there are none.",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "from_config",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "AccessRulesFile": {
+        "description": "A whole access rules file as JSON.",
+        "type": "object"
+      },
+      "AccessRulesOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `AccessRules`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/AccessRules",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "Admission": {
+        "additionalProperties": false,
+        "properties": {
+          "max_queued_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_running_queries": {
+            "description": "0 means unlimited.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queued_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "config",
+              "state"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "max_queued_queries",
+          "max_running_queries",
+          "queued_queries",
+          "running_queries",
+          "source"
+        ],
+        "type": "object"
+      },
+      "AdmissionOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `Admission`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/Admission",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "AdmissionUpdate": {
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "max_queued_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_running_queries": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "AuditEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "intent_seq": {
+            "description": "On a completion entry: the seq of its intent.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditOutcome"
+          },
+          "parameters": {},
+          "seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "type": "string"
+          },
+          "time_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "type": "string"
+          },
+          "via": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "outcome",
+          "parameters",
+          "seq",
+          "target",
+          "time_ms",
+          "user",
+          "via"
+        ],
+        "type": "object"
+      },
+      "AuditOutcome": {
+        "anyOf": [
+          {
+            "enum": [
+              "ok",
+              "pending",
+              "interrupted"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "error": {
+                "description": "The error code the call returned.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "error"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AuditPage": {
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "persistent": {
+            "type": "boolean"
+          },
+          "scope": {
+            "enum": [
+              "all",
+              "own"
+            ],
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "next_cursor",
+          "persistent",
+          "scope",
+          "truncated",
+          "writable"
+        ],
+        "type": "object"
+      },
+      "CatalogChange": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "workers": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerSync"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "name",
+          "workers"
+        ],
+        "type": "object"
+      },
+      "CatalogChangeOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `CatalogChange`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/CatalogChange",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "CatalogConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "default": {
+            "description": "Whether this is the default catalog.",
+            "type": "boolean"
+          },
+          "from_config": {
+            "type": "boolean"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "spec": {
+            "description": "The `[[catalogs]]` fields, secrets redacted.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "default",
+          "from_config",
+          "generation",
+          "name",
+          "spec"
+        ],
+        "type": "object"
+      },
+      "CatalogConfigList": {
+        "additionalProperties": false,
+        "properties": {
+          "catalogs": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogConfig"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "catalogs",
+          "generation",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "CatalogSpec": {
+        "description": "A `[[catalogs]]` entry as JSON. A field that is not a `[[catalogs]]` field, at any depth, is `invalid_argument`. Secrets read `\"<redacted>\"` in every answer; in a `PUT`, a field left as `\"<redacted>\"` keeps the stored secret.",
+        "properties": {
+          "aggregation_pushdown_enabled": {
+            "type": "boolean"
+          },
+          "connection_url": {
+            "type": "string"
+          },
+          "default_schema": {
+            "type": "string"
+          },
+          "max_connections": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_splits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "metastore_uri": {
+            "type": "string"
+          },
+          "name": {
+            "description": "1-63 characters of `a-z 0-9 _`, starting with a letter (create).",
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "split_min_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage": {
+            "type": "object"
+          },
+          "topn_pushdown_enabled": {
+            "type": "boolean"
+          },
+          "type": {
+            "description": "`hive` (needs `metastore_uri`) or `postgresql` (needs `connection_url`).",
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
+      "Cluster": {
+        "additionalProperties": false,
+        "properties": {
+          "max_queued_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_running_queries": {
+            "description": "0 means unlimited.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queued_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "role": {
+            "type": "string"
+          },
+          "running_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worker_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_queued_queries",
+          "max_running_queries",
+          "queued_queries",
+          "role",
+          "running_queries",
+          "worker_count"
+        ],
+        "type": "object"
+      },
+      "ClusterWorker": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "alive": {
+            "type": "boolean"
+          },
+          "last_heartbeat_secs_ago": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_splits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheduling": {
+            "enum": [
+              "schedulable",
+              "cordoned",
+              "draining",
+              "drained"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "active",
+              "draining"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "alive",
+          "last_heartbeat_secs_ago",
+          "max_splits",
+          "scheduling",
+          "state",
+          "version",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "CreateUserRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "pattern": "^[A-Za-z0-9_.@-]{1,64}$",
+            "type": "string"
+          },
+          "password": {
+            "maxLength": 1024,
+            "minLength": 8,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "password"
+        ],
+        "type": "object"
+      },
+      "Error": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "description": "The nearest existing names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          "hint": {
+            "description": "What to do next; null when there is nothing to add.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/SqlLocation"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "hint",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ErrorCode": {
+        "description": "unauthenticated 401; forbidden and manage_requires_auth 403; not_found and catalog/schema/table_not_found 404; invalid_argument 400 (405 for a wrong method); auth_disabled, conflict and cancelled 409; overloaded (Retry-After: 1), audit_unavailable and auth_provider_unavailable (Retry-After: 5) 503; internal 500; the other querying codes 400.",
+        "enum": [
+          "unauthenticated",
+          "forbidden",
+          "not_found",
+          "invalid_argument",
+          "auth_disabled",
+          "overloaded",
+          "internal",
+          "syntax_error",
+          "catalog_not_found",
+          "schema_not_found",
+          "table_not_found",
+          "column_not_found",
+          "function_not_found",
+          "type_mismatch",
+          "not_supported",
+          "query_failed",
+          "exceeded_memory",
+          "exceeded_time",
+          "cancelled",
+          "manage_requires_auth",
+          "audit_unavailable",
+          "auth_provider_unavailable",
+          "conflict"
+        ],
+        "type": "string"
+      },
+      "ErrorEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ExplainRequest": {
+        "properties": {
+          "catalog": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sql": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql"
+        ],
+        "type": "object"
+      },
+      "Explanation": {
+        "additionalProperties": false,
+        "properties": {
+          "estimated_scan_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "plan": {
+            "type": "string"
+          },
+          "plan_truncated": {
+            "type": "boolean"
+          },
+          "scans": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "row_count": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "size_bytes": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "table": {
+                  "description": "`catalog.schema.table`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "row_count",
+                "size_bytes",
+                "table"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "estimated_scan_bytes",
+          "plan",
+          "plan_truncated",
+          "scans"
+        ],
+        "type": "object"
+      },
+      "Health": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "enum": [
+              "none",
+              "password"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "auth",
+          "status",
+          "version"
+        ],
+        "type": "object"
+      },
+      "Info": {
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "uptime_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "uptime_secs",
+          "version"
+        ],
+        "type": "object"
+      },
+      "IssueTokenRequest": {
+        "properties": {
+          "expires_in_days": {
+            "maximum": 3650,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "At most 128 characters.",
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "IssuedToken": {
+        "additionalProperties": false,
+        "properties": {
+          "created_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hint": {
+            "type": "string"
+          },
+          "id": {
+            "description": "16 lowercase hex characters.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "persistent": {
+            "description": "Present (false) only when the state is in memory.",
+            "type": "boolean"
+          },
+          "token": {
+            "description": "The plaintext token, shown once.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_ms",
+          "expires_ms",
+          "id",
+          "name",
+          "token"
+        ],
+        "type": "object"
+      },
+      "IssuedTokenOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `IssuedToken`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/IssuedToken",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "KillResult": {
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "state": {
+            "description": "Lowercase query state, or `ended` when it left the history.",
+            "type": "string"
+          },
+          "state_before": {
+            "description": "Lowercase query state.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "query_id",
+          "state",
+          "state_before"
+        ],
+        "type": "object"
+      },
+      "Listing": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "LoginRequest": {
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "password"
+        ],
+        "type": "object"
+      },
+      "PasswordChanged": {
+        "additionalProperties": false,
+        "properties": {
+          "detached": {
+            "type": "boolean"
+          },
+          "revoked_tokens": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions_ended": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "$ref": "#/components/schemas/User"
+          }
+        },
+        "required": [
+          "detached",
+          "revoked_tokens",
+          "sessions_ended",
+          "user"
+        ],
+        "type": "object"
+      },
+      "PasswordChangedOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `PasswordChanged`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/PasswordChanged",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "PasswordRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "maxLength": 1024,
+            "minLength": 8,
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
+      },
+      "Query": {
+        "additionalProperties": false,
+        "properties": {
+          "created_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query_id": {
+            "type": "string"
+          },
+          "rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "The protocol that submitted it: `pgwire`, `trino`, `api`, ...",
+            "type": "string"
+          },
+          "sql": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "Queued",
+              "Planning",
+              "Starting",
+              "Running",
+              "Finishing",
+              "Finished",
+              "Failed",
+              "Cancelled"
+            ],
+            "type": "string"
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "created_ms",
+          "elapsed_ms",
+          "error",
+          "query_id",
+          "rows",
+          "source",
+          "sql",
+          "state",
+          "user"
+        ],
+        "type": "object"
+      },
+      "QueryCancelOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `KillResult`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/KillResult",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "QueryList": {
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/Query"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "queries"
+        ],
+        "type": "object"
+      },
+      "ReseedOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `ReseedReport`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/ReseedReport",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "ReseedReport": {
+        "additionalProperties": false,
+        "properties": {
+          "catalogs": {
+            "additionalProperties": false,
+            "properties": {
+              "added": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "changed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "removed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "added",
+              "changed",
+              "removed"
+            ],
+            "type": "object"
+          },
+          "generation": {
+            "description": "The catalog generation after the re-seed; absent on a no-op.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules_changed": {
+            "type": "boolean"
+          },
+          "settings_reset": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "users": {
+            "additionalProperties": false,
+            "properties": {
+              "added": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "removed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "tombstones_cleared": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "added",
+              "removed",
+              "tombstones_cleared",
+              "updated"
+            ],
+            "type": "object"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "workers": {
+            "description": "Every live worker the new catalog set was pushed to.",
+            "items": {
+              "$ref": "#/components/schemas/WorkerSync"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "catalogs",
+          "rules_changed",
+          "settings_reset",
+          "users",
+          "warnings",
+          "workers"
+        ],
+        "type": "object"
+      },
+      "ResultColumn": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
+      "ResultPage": {
+        "additionalProperties": false,
+        "properties": {
+          "next_cursor": {
+            "description": "The `cursor` of the next page; null at the end.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rows": {
+            "description": "Rows as Trino-encoded JSON values.",
+            "items": {
+              "items": {},
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "truncated_cells": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "next_cursor",
+          "rows",
+          "truncated_cells"
+        ],
+        "type": "object"
+      },
+      "ResultSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "max": {},
+                "min": {},
+                "name": {
+                  "type": "string"
+                },
+                "nulls": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "max",
+                "min",
+                "name",
+                "nulls"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "rows": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "columns",
+          "complete",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "RevokedToken": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "user"
+        ],
+        "type": "object"
+      },
+      "RevokedTokenOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `RevokedToken`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/RevokedToken",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "Session": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_ms": {
+            "description": "Milliseconds since the Unix epoch.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "token": {
+            "description": "A session token, `arneb_s_…`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expires_ms",
+          "token"
+        ],
+        "type": "object"
+      },
+      "Settings": {
+        "additionalProperties": false,
+        "properties": {
+          "slow_query_threshold_ms": {
+            "description": "0 turns the slow-query log off.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "config",
+              "state"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "slow_query_threshold_ms",
+          "source"
+        ],
+        "type": "object"
+      },
+      "SettingsOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `Settings`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/Settings",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "SettingsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "slow_query_threshold_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slow_query_threshold_ms"
+        ],
+        "type": "object"
+      },
+      "SqlLocation": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "column",
+          "line"
+        ],
+        "type": "object"
+      },
+      "StatementError": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code": {
+            "enum": [
+              "syntax_error",
+              "catalog_not_found",
+              "schema_not_found",
+              "table_not_found",
+              "column_not_found",
+              "function_not_found",
+              "type_mismatch",
+              "not_supported",
+              "query_failed",
+              "exceeded_memory",
+              "exceeded_time",
+              "cancelled",
+              "forbidden",
+              "overloaded",
+              "invalid_argument",
+              "not_found",
+              "internal"
+            ],
+            "type": "string"
+          },
+          "hint": {
+            "type": "string"
+          },
+          "location": {
+            "$ref": "#/components/schemas/SqlLocation"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "StatementState": {
+        "enum": [
+          "queued",
+          "running",
+          "finished",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "StatementStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ResultColumn"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StatementError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "first_page": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultPage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "max_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queue_position": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/StatementState"
+          },
+          "total_rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TruncatedBy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "truncated_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "update_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "columns",
+          "elapsed_ms",
+          "error",
+          "first_page",
+          "id",
+          "max_rows",
+          "queue_position",
+          "state",
+          "total_rows",
+          "truncated",
+          "truncated_by",
+          "truncated_hint",
+          "truncated_summary",
+          "update_type"
+        ],
+        "type": "object"
+      },
+      "SubmitRequest": {
+        "properties": {
+          "catalog": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sql": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql"
+        ],
+        "type": "object"
+      },
+      "TableDescription": {
+        "additionalProperties": false,
+        "properties": {
+          "catalog": {
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "nullable": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "description": "The SQL type, as Trino spells it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "nullable",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "statistics": {
+            "additionalProperties": false,
+            "properties": {
+              "row_count": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "size_bytes": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "row_count",
+              "size_bytes"
+            ],
+            "type": "object"
+          },
+          "table": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "catalog",
+          "columns",
+          "schema",
+          "statistics",
+          "table",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "TableProfile": {
+        "additionalProperties": false,
+        "properties": {
+          "catalog": {
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "distinct": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "max": {},
+                "min": {},
+                "name": {
+                  "type": "string"
+                },
+                "nulls": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "distinct",
+                "max",
+                "min",
+                "name",
+                "nulls",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "Rows profiled.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "whole_table": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "catalog",
+          "columns",
+          "rows",
+          "schema",
+          "table",
+          "truncated",
+          "whole_table"
+        ],
+        "type": "object"
+      },
+      "Token": {
+        "additionalProperties": false,
+        "properties": {
+          "created_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "created_ms",
+          "expires_ms",
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "TokenList": {
+        "additionalProperties": false,
+        "properties": {
+          "tokens": {
+            "items": {
+              "$ref": "#/components/schemas/Token"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tokens"
+        ],
+        "type": "object"
+      },
+      "TruncatedBy": {
+        "enum": [
+          "max_rows",
+          "max_retained_bytes",
+          "user_budget",
+          "server_budget"
+        ],
+        "type": "string"
+      },
+      "User": {
+        "additionalProperties": false,
+        "properties": {
+          "from_config": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tokens": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from_config",
+          "name",
+          "tokens"
+        ],
+        "type": "object"
+      },
+      "UserDeleted": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "revoked_tokens": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions_ended": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tombstoned": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "revoked_tokens",
+          "sessions_ended",
+          "tombstoned"
+        ],
+        "type": "object"
+      },
+      "UserDeletedOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `UserDeleted`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/UserDeleted",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "UserList": {
+        "additionalProperties": false,
+        "properties": {
+          "truncated": {
+            "type": "boolean"
+          },
+          "users": {
+            "items": {
+              "$ref": "#/components/schemas/User"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "truncated",
+          "users"
+        ],
+        "type": "object"
+      },
+      "UserOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `User`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/User",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "UserTokens": {
+        "additionalProperties": false,
+        "properties": {
+          "tokens": {
+            "items": {
+              "$ref": "#/components/schemas/Token"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tokens",
+          "truncated",
+          "user"
+        ],
+        "type": "object"
+      },
+      "WhoAmI": {
+        "additionalProperties": false,
+        "properties": {
+          "privileges": {
+            "additionalProperties": false,
+            "properties": {
+              "manage": {
+                "type": "boolean"
+              },
+              "observe": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "manage",
+              "observe"
+            ],
+            "type": "object"
+          },
+          "user": {
+            "type": "string"
+          },
+          "via": {
+            "enum": [
+              "token",
+              "session",
+              "basic",
+              "oauth",
+              "unauthenticated"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "privileges",
+          "user",
+          "via"
+        ],
+        "type": "object"
+      },
+      "Worker": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "alive": {
+            "type": "boolean"
+          },
+          "cordoned_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cordoned_since_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_heartbeat_secs_ago": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "registered": {
+            "type": "boolean"
+          },
+          "running_queries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheduling": {
+            "enum": [
+              "schedulable",
+              "cordoned",
+              "draining",
+              "drained"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "active",
+              "draining",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "suspect": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "alive",
+          "cordoned_by",
+          "cordoned_since_ms",
+          "last_heartbeat_secs_ago",
+          "registered",
+          "running_queries",
+          "scheduling",
+          "state",
+          "suspect",
+          "version",
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "WorkerList": {
+        "additionalProperties": false,
+        "properties": {
+          "truncated": {
+            "type": "boolean"
+          },
+          "workers": {
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "truncated",
+          "workers"
+        ],
+        "type": "object"
+      },
+      "WorkerOutcome": {
+        "additionalProperties": false,
+        "description": "The manage envelope (`200` on dry and real runs); `result` is a `Worker`.",
+        "properties": {
+          "action": {
+            "description": "The action name, such as `query.cancel`.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "False for a no-op.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "result": {
+            "$ref": "#/components/schemas/Worker",
+            "description": "The action's result; absent on a dry run."
+          },
+          "summary": {
+            "description": "What the call does (dry run) or did, in one sentence.",
+            "type": "string"
+          },
+          "target": {
+            "description": "What the action acts on.",
+            "type": "string"
+          },
+          "warning": {
+            "description": "A side effect worth knowing, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "changed",
+          "dry_run",
+          "summary",
+          "target",
+          "warning"
+        ],
+        "type": "object"
+      },
+      "WorkerSync": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "failed_catalogs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "synced": {
+            "type": "boolean"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "synced",
+          "worker_id"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "basicAuth": {
+        "description": "A user and password; the password may be an API token.",
+        "scheme": "basic",
+        "type": "http"
+      },
+      "bearerAuth": {
+        "description": "An API token (`arneb_…`) or a session token (`arneb_s_…`).",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "claimedUser": {
+        "description": "Only under `[auth] type = \"none\"`: the user to run as (default `anonymous`). Ignored under password auth.",
+        "in": "header",
+        "name": "X-Arneb-User",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "The headless `/api/v2` API on the Web port (pgwire port + 1000). Every error uses the `ErrorEnvelope`. A statement that fails after submission is still a 200/201 status with `state: \"failed\"`. See https://arneb.io/guide/http-api for the full reference.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "Arneb HTTP API",
+    "version": "2"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v2/access-rules": {
+      "delete": {
+        "operationId": "clearAccessRules",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRulesOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove every rule (action `access_rules.clear`)",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "get": {
+        "operationId": "getAccessRules",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRules"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The access rules in force",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "put": {
+        "operationId": "setAccessRules",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccessRulesFile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRulesOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Replace the access rules (action `access_rules.set`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/admission": {
+      "delete": {
+        "operationId": "resetAdmission",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdmissionOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Clear the stored limits (action `admission.reset`)",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "get": {
+        "operationId": "getAdmission",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Admission"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The admission limits and counters",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "put": {
+        "operationId": "setAdmission",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdmissionUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdmissionOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the admission limits (action `admission.set`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/audit": {
+      "get": {
+        "operationId": "audit",
+        "parameters": [
+          {
+            "description": "Most items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only this user's entries.",
+            "in": "query",
+            "name": "user",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only this action's entries.",
+            "in": "query",
+            "name": "action",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The audit log, newest first",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/catalog-configs": {
+      "get": {
+        "operationId": "listCatalogConfigs",
+        "parameters": [
+          {
+            "description": "Most items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogConfigList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The catalog definitions, secrets redacted",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "post": {
+        "operationId": "createCatalog",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogChangeOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Add a catalog (action `catalog.create`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/catalog-configs/{name}": {
+      "delete": {
+        "operationId": "dropCatalog",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogChangeOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Drop a catalog (action `catalog.drop`)",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "get": {
+        "operationId": "getCatalogConfig",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "One catalog definition",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "put": {
+        "operationId": "updateCatalog",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogChangeOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Replace a catalog's definition (action `catalog.update`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/catalogs": {
+      "get": {
+        "operationId": "listCatalogs",
+        "parameters": [
+          {
+            "description": "Keep names starting with this (case-insensitive).",
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items to return (default `default_max_rows`, at most `max_rows`).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Listing"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List catalogs",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/catalogs/{catalog}/schemas": {
+      "get": {
+        "operationId": "listSchemas",
+        "parameters": [
+          {
+            "description": "Catalog name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "catalog",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep names starting with this (case-insensitive).",
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items to return (default `default_max_rows`, at most `max_rows`).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Listing"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List schemas",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/catalogs/{catalog}/schemas/{schema}/tables": {
+      "get": {
+        "operationId": "listTables",
+        "parameters": [
+          {
+            "description": "Catalog name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "catalog",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Schema name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep names starting with this (case-insensitive).",
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items to return (default `default_max_rows`, at most `max_rows`).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Listing"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List tables",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/catalogs/{catalog}/schemas/{schema}/tables/{table}": {
+      "get": {
+        "operationId": "describeTable",
+        "parameters": [
+          {
+            "description": "Catalog name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "catalog",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Schema name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Table name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most columns to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TableDescription"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Columns (with Trino types) and statistics",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/catalogs/{catalog}/schemas/{schema}/tables/{table}/profile": {
+      "get": {
+        "operationId": "profileTable",
+        "parameters": [
+          {
+            "description": "Catalog name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "catalog",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Schema name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Table name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to profile.",
+            "in": "query",
+            "name": "rows",
+            "required": false,
+            "schema": {
+              "default": 50000,
+              "maximum": 5000000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Most columns to profile.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TableProfile"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Per column: NULLs, distinct values, min and max",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/catalogs/{catalog}/schemas/{schema}/tables/{table}/sample": {
+      "get": {
+        "operationId": "sampleTable",
+        "parameters": [
+          {
+            "description": "Catalog name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "catalog",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Schema name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Table name, used literally (percent-decoded).",
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to sample (lowered to the server's `max_rows`).",
+            "in": "query",
+            "name": "rows",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Sample rows, as a statement status",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/cluster": {
+      "get": {
+        "operationId": "cluster",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Cluster"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cluster overview",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/cluster/workers": {
+      "get": {
+        "operationId": "clusterWorkers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ClusterWorker"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The alive workers",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/explain": {
+      "post": {
+        "operationId": "explain",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExplainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Explanation"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Plan a query without running it",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [],
+        "summary": "Health, version and auth mode",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/info": {
+      "get": {
+        "operationId": "info",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Server version and role",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [],
+        "summary": "This OpenAPI document",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/queries": {
+      "get": {
+        "operationId": "listQueries",
+        "parameters": [
+          {
+            "description": "Keep the queries in exactly this state (any case).",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Queries the caller may view",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/queries/{id}": {
+      "delete": {
+        "operationId": "cancelQuery",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryCancelOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel any query (action `query.cancel`)",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "get": {
+        "operationId": "getQuery",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Query"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "One query",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v2/sessions": {
+      "post": {
+        "operationId": "createSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [],
+        "summary": "Exchange a user and password for a session token",
+        "tags": [
+          "Sessions and tokens"
+        ]
+      }
+    },
+    "/api/v2/sessions/current": {
+      "delete": {
+        "operationId": "endSession",
+        "responses": {
+          "204": {
+            "description": "No content"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "End the session whose token made the request",
+        "tags": [
+          "Sessions and tokens"
+        ]
+      }
+    },
+    "/api/v2/settings": {
+      "get": {
+        "operationId": "getSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settings"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The runtime settings",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "patch": {
+        "operationId": "updateSettings",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the runtime settings (action `settings.update`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/state/reseed": {
+      "post": {
+        "operationId": "reseedState",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReseedOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Re-seed the state from the config file (action `state.reseed`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/statements": {
+      "post": {
+        "operationId": "submitStatement",
+        "parameters": [
+          {
+            "description": "Wait up to this long for the first page (at most `max_wait_ms`).",
+            "in": "query",
+            "name": "wait_ms",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementStatus"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "description": "`/api/v2/statements/{id}`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Submit a statement (201 with a `Location` header)",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/statements/{id}": {
+      "delete": {
+        "operationId": "cancelStatement",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cancel a queued or running statement, or release one that has ended",
+        "tags": [
+          "Querying"
+        ]
+      },
+      "get": {
+        "operationId": "getStatement",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Long-poll up to this long (at most `max_wait_ms`).",
+            "in": "query",
+            "name": "wait_ms",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Poll a statement",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/statements/{id}/results": {
+      "get": {
+        "operationId": "getStatementResults",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Row offset.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page size in bytes (at most `max_page_bytes`).",
+            "in": "query",
+            "name": "max_bytes",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultPage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Fetch a page of rows",
+        "tags": [
+          "Querying"
+        ]
+      }
+    },
+    "/api/v2/tokens": {
+      "get": {
+        "operationId": "listTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The caller's live tokens",
+        "tags": [
+          "Sessions and tokens"
+        ]
+      },
+      "post": {
+        "operationId": "issueToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedToken"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Mint an API token for the caller",
+        "tags": [
+          "Sessions and tokens"
+        ]
+      }
+    },
+    "/api/v2/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeToken",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No content"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Revoke one of the caller's tokens",
+        "tags": [
+          "Sessions and tokens"
+        ]
+      }
+    },
+    "/api/v2/users": {
+      "get": {
+        "operationId": "listUsers",
+        "parameters": [
+          {
+            "description": "Most items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The users, with their live token counts",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "post": {
+        "operationId": "createUser",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Create a user (action `user.create`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/users/{name}": {
+      "delete": {
+        "operationId": "deleteUser",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserDeletedOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete a user (action `user.delete`)",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "patch": {
+        "operationId": "setUserPassword",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordChangedOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change a user's password (action `user.set_password`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/users/{name}/tokens": {
+      "get": {
+        "operationId": "listUserTokens",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserTokens"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Another user's tokens",
+        "tags": [
+          "Managing"
+        ]
+      },
+      "post": {
+        "operationId": "issueUserToken",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedTokenOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Issue a token for another user (action `token.issue`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/users/{name}/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeUserToken",
+        "parameters": [
+          {
+            "description": "The user or catalog name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokedTokenOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Revoke another user's token (action `token.revoke`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/whoami": {
+      "get": {
+        "operationId": "whoami",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhoAmI"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The caller and its privileges",
+        "tags": [
+          "Sessions and tokens"
+        ]
+      }
+    },
+    "/api/v2/workers": {
+      "get": {
+        "operationId": "listWorkers",
+        "parameters": [
+          {
+            "description": "Most items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Every registered or cordoned worker, by id",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/workers/{id}": {
+      "get": {
+        "operationId": "getWorker",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Worker"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "One worker",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/workers/{id}/cordon": {
+      "post": {
+        "operationId": "cordonWorker",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cordon a worker (action `worker.cordon`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/workers/{id}/drain": {
+      "post": {
+        "operationId": "drainWorker",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Drain a worker (action `worker.drain`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    },
+    "/api/v2/workers/{id}/uncordon": {
+      "post": {
+        "operationId": "uncordonWorker",
+        "parameters": [
+          {
+            "description": "The query, statement, token or worker id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Uncordon a worker (action `worker.uncordon`)",
+        "tags": [
+          "Managing"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {
+      "basicAuth": []
+    },
+    {
+      "claimedUser": []
+    }
+  ],
+  "tags": [
+    {
+      "description": "Health, server info, queries and cluster state.",
+      "name": "Server"
+    },
+    {
+      "description": "Sign in and manage your own API tokens.",
+      "name": "Sessions and tokens"
+    },
+    {
+      "description": "Discovery, explain and asynchronous statements.",
+      "name": "Querying"
+    },
+    {
+      "description": "Manage actions: `?dry_run=` and the manage envelope.",
+      "name": "Managing"
+    }
+  ]
+}

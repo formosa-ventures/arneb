@@ -78,6 +78,7 @@ pub struct Identity {
 pub const PUBLIC_ROUTES: &[(Option<Method>, &str)] = &[
     (None, "/api/v1/info"),
     (None, "/api/v2/health"),
+    (None, "/api/v2/openapi.json"),
     (Some(Method::POST), "/api/v2/sessions"),
 ];
 
@@ -480,6 +481,15 @@ mod tests {
 
         // `/api/v2`'s public routes are decided here.
         assert!(!requires_auth(&Method::GET, "/api/v2/health", false, true));
+        for method in [Method::GET, Method::HEAD] {
+            assert!(!requires_auth(&method, "/api/v2/openapi.json", false, true));
+            let reply = send(&state, method.clone(), "/api/v2/openapi.json", &[]).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "{method} /api/v2/openapi.json"
+            );
+        }
         assert!(!requires_auth(
             &Method::POST,
             "/api/v2/sessions",

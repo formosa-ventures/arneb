@@ -26,6 +26,7 @@ Under `type = "password"`, every route needs credentials except:
 
 - `GET /api/v1/info`
 - `GET /api/v2/health`
+- `GET /api/v2/openapi.json`
 - `POST /api/v2/sessions`
 - the static Web UI files (the page itself asks you to sign in)
 
@@ -170,11 +171,13 @@ The [querying](#querying) routes add the codes in
 
 ## Routes
 
-All `/api/v2` routes need credentials, except `health` and `POST /sessions`.
+All `/api/v2` routes need credentials, except `health`, `openapi.json` and
+`POST /sessions`.
 
 | Method and path | Description |
 |---|---|
 | `GET /api/v2/health` | `{"status","version","auth"}`; `auth` is `none` or `password`. Open. |
+| `GET /api/v2/openapi.json` | The [OpenAPI 3.1 document](#openapi) of `/api/v2`. Open. |
 | `POST /api/v2/sessions` | Body `{"user","password"}`. Returns `201 {"token","expires_ms"}`. Open. |
 | `DELETE /api/v2/sessions/current` | Ends the session whose token made the request (`204`). |
 | `GET /api/v2/whoami` | `{"user","via"}`; `via` is `token`, `session`, `basic`, `oauth` or `unauthenticated`. |
@@ -226,6 +229,32 @@ Both versions apply the [`queries` access rules](/guide/access-control)
 to the list and detail: a query the caller may not `view` is hidden
 (`404`). Cancelling follows the kill rule in
 [Cancel any query](#cancel-any-query).
+
+### OpenAPI
+
+`GET /api/v2/openapi.json` serves an [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0)
+document of every `/api/v2` route: parameters, request and response bodies,
+the security schemes (`bearerAuth`, `basicAuth`, and `claimedUser` for
+`X-Arneb-User` under `[auth] type = "none"`) and the error envelope. Use it to
+generate a client, or to give an agent framework typed tools, without
+writing HTTP by hand:
+
+```bash
+curl -s http://127.0.0.1:6432/api/v2/openapi.json > arneb-openapi.json
+npx @hey-api/openapi-ts -i arneb-openapi.json -o src/arneb   # a TypeScript client, say
+```
+
+The same document is checked in at
+[`docs/public/openapi.json`](https://github.com/formosa-ventures/arneb/blob/main/docs/public/openapi.json)
+and published at <https://arneb.io/openapi.json>; its
+`info.version` is `2`, while the served copy carries the server's version.
+The server's tests fail when a route or a response field changes without
+the document. Every error response is the
+[error envelope](#errors) (`4XX` and `5XX` in the document); the codes each
+route can answer are described on this page. The response schemas are closed
+(`additionalProperties: false`, closed enums) so that the tests catch drift,
+not as a compatibility promise: a client should ignore fields and enum values
+(an `ErrorCode`, say) that it does not know, since later versions add them.
 
 ## Querying
 

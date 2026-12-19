@@ -10,7 +10,7 @@ use arneb_common::error::ExecutionError;
 #[cfg(test)]
 use arneb_common::stream::{collect_stream, stream_from_batches};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
-use arneb_common::types::{ColumnInfo, ScalarValue};
+use arneb_common::types::ColumnInfo;
 use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::compute::CastOptions;
 use arrow::datatypes::Schema;
@@ -19,8 +19,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 
 use crate::coop::TimeSlice;
-use crate::group_key::GroupKey;
-use crate::operator::{extract_scalar, ExecutionPlan};
+use crate::operator::ExecutionPlan;
 
 fn build_schema(cols: &[ColumnInfo]) -> Arc<Schema> {
     let fields: Vec<arrow::datatypes::Field> = cols
@@ -65,6 +64,8 @@ struct RowSet {
     storage: RowSetStorage,
 }
 
+// Each operator builds one set. Keeping Flat inline avoids an extra allocation.
+#[allow(clippy::large_enum_variant)]
 enum RowSetStorage {
     /// Zero-column schema: all rows are equal, so at most one distinct row exists.
     ZeroCol { present: bool },
@@ -81,21 +82,14 @@ enum RowSetStorage {
         table: hashbrown::HashTable<u32>,
         state: RandomState,
     },
-    /// Fallback for Arrow types unsupported by [`RowConverter`].
-    Generic {
-        keys: Vec<GroupKey>,
-        hashes: Vec<u64>,
-        table: hashbrown::HashTable<u32>,
-        state: RandomState,
-    },
 }
 
 impl RowSet {
-    fn new(schema: &Schema) -> Self {
+    fn new(schema: &Schema) -> Result<Self, ExecutionError> {
         if schema.fields().is_empty() {
-            return Self {
+            return Ok(Self {
                 storage: RowSetStorage::ZeroCol { present: false },
-            };
+            });
         }
         let state = RandomState::with_seeds(
             ROW_SET_SEEDS.0,
@@ -108,37 +102,25 @@ impl RowSet {
             .iter()
             .map(|f| SortField::new(f.data_type().clone()))
             .collect();
-        if RowConverter::supports_fields(&fields) {
-            if let Ok(converter) = RowConverter::new(fields) {
-                let scratch = converter.empty_rows(0, 0);
-                return Self {
-                    storage: RowSetStorage::Flat {
-                        converter,
-                        scratch,
-                        buffer: Vec::new(),
-                        offsets: vec![0],
-                        hashes: Vec::new(),
-                        table: hashbrown::HashTable::new(),
-                        state,
-                    },
-                };
-            }
-        }
-        Self {
-            storage: RowSetStorage::Generic {
-                keys: Vec::new(),
+        let converter = RowConverter::new(fields)?;
+        let scratch = converter.empty_rows(0, 0);
+        Ok(Self {
+            storage: RowSetStorage::Flat {
+                converter,
+                scratch,
+                buffer: Vec::new(),
+                offsets: vec![0],
                 hashes: Vec::new(),
                 table: hashbrown::HashTable::new(),
                 state,
             },
-        }
+        })
     }
 
     fn len(&self) -> usize {
         match &self.storage {
             RowSetStorage::ZeroCol { present } => usize::from(*present),
             RowSetStorage::Flat { hashes, .. } => hashes.len(),
-            RowSetStorage::Generic { keys, .. } => keys.len(),
         }
     }
 
@@ -221,35 +203,6 @@ impl RowSet {
                 }
                 Ok(())
             }
-            RowSetStorage::Generic {
-                keys,
-                hashes,
-                table,
-                state,
-            } => {
-                for row in 0..num_rows {
-                    let key = extract_group_key(cols, row)?;
-                    let hash = state.hash_one(&key);
-                    let keys_ref = &*keys;
-                    let hashes_ref = &*hashes;
-                    if let hashbrown::hash_table::Entry::Vacant(v) = table.entry(
-                        hash,
-                        |&id| keys_ref[id as usize] == key,
-                        |&id| hashes_ref[id as usize],
-                    ) {
-                        let id = u32::try_from(keys.len()).map_err(|_| {
-                            ExecutionError::InvalidOperation(
-                                "set operation distinct row count exceeded u32::MAX".to_string(),
-                            )
-                        })?;
-                        keys.push(key);
-                        hashes.push(hash);
-                        v.insert(id);
-                        on_new(row as u32);
-                    }
-                }
-                Ok(())
-            }
         }
     }
 
@@ -308,34 +261,8 @@ impl RowSet {
                 }
                 Ok(())
             }
-            RowSetStorage::Generic {
-                keys, table, state, ..
-            } => {
-                for row in 0..num_rows {
-                    let key = extract_group_key(cols, row)?;
-                    let hash = state.hash_one(&key);
-                    if let Some(&id) = table.find(hash, |&id| keys[id as usize] == key) {
-                        if emitted.test_and_set(id as usize) {
-                            out_indices.push(row as u32);
-                            *remaining -= 1;
-                            if *remaining == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
         }
     }
-}
-
-fn extract_group_key(cols: &[ArrayRef], row: usize) -> Result<GroupKey, ExecutionError> {
-    let mut values: Vec<ScalarValue> = Vec::with_capacity(cols.len());
-    for col in cols {
-        values.push(extract_scalar(col, row)?);
-    }
-    Ok(GroupKey(values))
 }
 
 /// Ensures `batch`'s columns match `target_schema`'s data types (materializing
@@ -580,7 +507,7 @@ impl ExecutionPlan for DistinctExec {
         let output_schema = build_schema(&self.child.schema());
         let stream_schema = output_schema.clone();
         let stream = async_stream::try_stream! {
-            let mut seen = RowSet::new(&stream_schema);
+            let mut seen = RowSet::new(&stream_schema)?;
             let mut indices = Vec::new();
             let mut slice = TimeSlice::new();
             while let Some(batch_res) = input.next().await {
@@ -646,7 +573,7 @@ impl ExecutionPlan for IntersectExec {
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let output_schema = build_schema(&self.left.schema());
         let mut right_stream = self.right.execute(0).await?;
-        let mut right_set = RowSet::new(&output_schema);
+        let mut right_set = RowSet::new(&output_schema)?;
         let mut slice = TimeSlice::new();
 
         while let Some(batch_res) = right_stream.next().await {
@@ -742,7 +669,7 @@ impl ExecutionPlan for ExceptExec {
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let output_schema = build_schema(&self.left.schema());
         let mut right_stream = self.right.execute(0).await?;
-        let mut seen = RowSet::new(&output_schema);
+        let mut seen = RowSet::new(&output_schema)?;
         let mut slice = TimeSlice::new();
 
         while let Some(batch_res) = right_stream.next().await {

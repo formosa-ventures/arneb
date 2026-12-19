@@ -292,3 +292,50 @@ async fn intersect_of_millions_of_rows_with_few_distinct_values() {
     println!("intersect of 2 x 8M rows: {rows} rows in {elapsed:?}");
     assert_eq!(rows, 500);
 }
+
+/// Float rows compare bit for bit, as `GROUP BY` and `DISTINCT` keys do
+/// elsewhere in arneb: NaNs with different bits stay two rows, and so do
+/// `0.0` and `-0.0`. Equal bits still collapse. This pins the current
+/// behaviour; canonicalizing NaN would belong in a shared normalization.
+#[tokio::test]
+async fn float_rows_compare_bit_for_bit() {
+    use arrow::array::Float64Array;
+
+    let schema = vec![ColumnInfo {
+        name: "f".to_string(),
+        data_type: DataType::Float64,
+        nullable: true,
+    }];
+    let arrow_schema = build_schema(&schema);
+    let batch = |vals: &[f64]| {
+        RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(Float64Array::from(vals.to_vec()))],
+        )
+        .unwrap()
+    };
+    let plan = DistinctExec::new(Arc::new(Rows {
+        schema: schema.clone(),
+        batches: vec![
+            batch(&[f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]),
+            batch(&[f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]),
+        ],
+    }));
+
+    let mut bits = Vec::new();
+    for out in run(&plan).await {
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        bits.extend(col.values().iter().map(|v| v.to_bits()));
+    }
+    bits.sort();
+    let mut expected: Vec<u64> = [f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    expected.sort();
+    assert_eq!(bits, expected);
+}

@@ -379,7 +379,7 @@ def test_the_gil_is_released_while_a_query_runs(conn):
     assert len(during) > 10, (len(during), elapsed)
 
 
-def test_interrupt_stops_a_running_statement(conn):
+def slow_query_for_interrupt(conn):
     # A query that takes at least 1 s uninterrupted on this machine and
     # build, so the interrupt surely lands while it runs.
     n = 1000
@@ -392,6 +392,11 @@ def test_interrupt_stops_a_running_statement(conn):
             break
         n *= 2
     assert full >= 1.0, f"the query was too fast to tell ({full:.3f}s)"
+    return sql, full
+
+
+def test_interrupt_stops_a_running_statement(conn):
+    sql, full = slow_query_for_interrupt(conn)
     errors = []
 
     def run():
@@ -433,14 +438,18 @@ def test_threads_share_a_connection(conn):
 def test_ctrl_c_stops_the_statement(conn):
     import _thread
 
-    sql = slow(conn, 6000)
+    sql, full = slow_query_for_interrupt(conn)
     timer = threading.Timer(0.1, _thread.interrupt_main)
-    timer.start()
     start = time.perf_counter()
-    with pytest.raises(KeyboardInterrupt):
-        conn.sql(sql)
-    assert time.perf_counter() - start < 5
-    timer.join()
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            conn.sql(sql)
+    finally:
+        timer.cancel()
+        timer.join()
+    stopped = time.perf_counter() - start
+    assert stopped < min(full, 5), (stopped, full)
     # The connection keeps working.
     assert conn.sql("SELECT 1").fetchone() == (1,)
 

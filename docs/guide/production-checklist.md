@@ -207,6 +207,7 @@ Skip this section if nobody uses the HTTP API or MCP.
   - There is no automatic rotation, so reissue and revoke on a schedule.
   - Revoking a token does not close pgwire connections already open with it.
   - See [API tokens](/guide/http-api#api-tokens).
+- [ ] **Agents run with guardrails.** Since v0.3.5 `[agent_api] read_only` refuses writes in every agent statement, and `max_scan_bytes` refuses a statement whose tables are estimated to be larger, before it runs. Read-only is per server or per request, not per API token yet, and pgwire and the Trino protocol are not covered. See [Agent guardrails](/guide/configuration#agent-guardrails).
 - [ ] **Agent API limits fit the memory budget.** `[agent_api]` caps rows, page bytes and retained result bytes (64 MiB per statement, 256 MiB per user, 1 GiB total by default).
 - [ ] **OAuth for MCP goes through a TLS ingress.** `[oauth] issuer` turns it on. It needs password auth and MCP, and works on `/mcp` only. See [OAuth for MCP](/guide/kubernetes#oauth-for-mcp).
 
@@ -228,6 +229,7 @@ before relying on the cluster.
 - **Memory outside the pool (#247).** Some memory is still not reserved against the pool.
   - At SF30, TPC-DS q04, q11 and q78 got 12 GiB workers OOM-killed while the pool counted 2-3 GB.
   - v0.3.3 reserves three of the untracked sites: a shared hash-join build through its probe (#511), the batches an exchange receives (#515) and a hash aggregate's output (#516). Grouped `SUM`/`AVG` state is also smaller (#514). v0.3.4 adds a window function's input and workspace (#523) and bounds Parquet read buffers under a per-query limit (#538). Whether this prevents those OOMs at SF30 has not been measured yet.
+  - `UNION` (without `ALL`), `INTERSECT` and `EXCEPT` keep every distinct row they have seen, and that state is not reserved either (#564). Since v0.3.5 they hold those rows instead of both whole inputs (#562), but a large set operation can still grow past a per-query limit instead of failing with `53200`.
   - The growth in #258 most likely came from the same place, on the Hive + S3 scan path.
   - Size container limits with headroom well above the pool.
 - **Aggregate spill is partial.** Aggregate spill is on by default; `ARNEB_AGG_SPILL=0` (or `false`, `off`, `no`, in any case, or an empty value) turns it off. An aggregate whose state fits in the pool never spills. Its limits:
@@ -240,9 +242,10 @@ before relying on the cluster.
   - A hash join of any type, with or without a residual condition, partitions its build to disk, and a partition that does not fit back is joined in chunks (#522, #524). Semi and anti joins spill too, including the compact `<>` build (TPC-H q21) that used to fail on a cluster with a message that its input can't be read again (#524).
   - A window function computes one partition at a time, and a partition that does not fit is spilled and computed by streaming over it (#523, #528).
   - Parquet scans read fewer splits at once instead of counting their buffers past the limit (#538, `ARNEB_SCAN_BACKPRESSURE`).
-  - The limit is a target, not a hard cap. Some reservations have a floor or are forced, so a query can go past it by a bounded amount: about one row group per scan running at once, a spilled aggregate partition's bound (above), and a sort's first 1 MiB of buffered input and its merge buffers. A query whose single batch, or single aggregate group, does not fit still fails.
+  - The limit is a target, not a hard cap. Some reservations have a floor or are forced, so a query can go past it by a bounded amount: about one row group per scan running at once, a spilled aggregate partition's bound (above), a sort's first 1 MiB of buffered input and its merge buffers, and since v0.3.5 a grace join's pass-2 build chunk, up to 1 MiB per join stream, or one batch if a batch is larger (#548, `ARNEB_GRACE_CHUNK_FLOOR_BYTES`). A query whose single batch, or single aggregate group, does not fit still fails.
   - Decoded Arrow batches in flight between operators are not reserved yet (#247, item 4), so a process can hold more than the pool counts.
   - These paths are checked at SF10 on a local cluster. Validation at SF30 under a cap is still open, which is why #513 stays open.
+  - Under a cap at SF30, grace join pass 2 and a spilling aggregate's merge held an execution thread for up to minutes, long enough for an S3 read on that thread to fail the query (#542). Since v0.3.5 both give the thread back (#548, #554). `ARNEB_S3_IO_THREADS` is a switch for that case, off by default (see [Configuration](/guide/configuration)). #542 stays open until an SF30 run confirms the fix.
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`. v0.3.4 adds the crate that will spool exchange output for it (#527), but nothing uses it yet.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
 - **Large-scale validation.** TPC-H is cell-identical to Trino at SF10 and SF30, but the memory validation at SF30 is still open, and q18 at SF30 can still run out of memory.

@@ -451,3 +451,20 @@ stack (#537). #248 step 1, the `arneb-spool` crate, landed but is not used
 yet (#527, #547). Left for M1: the SF30 validation under a cap (Tier 3),
 the rest of #247 (decoded batches in flight, item 4) and `DISTINCT` spill.
 The other Phase 3 items left above are unchanged.
+
+**Status (2026-12-20, v0.3.5):** v0.3.5 is mostly v0.3.x work (C4, A5's
+OpenAPI document, A4's first slice; see `2026-12-01-v0.3-milestone-design.md`).
+For M1, two sources of minute-long runtime stalls under a per-query cap at
+SF30 (#542) now yield: grace pass 2, which also loads build chunks of at
+least 1 MiB instead of one ~1 000-row spilled batch (#548), and a spilling
+multi-partition aggregate's merge (#554). `ARNEB_S3_IO_THREADS` moves S3 I/O
+to a runtime of its own, off by default, as a switch for that case (#549,
+#563); #542 stays open until SF30 confirms. `UNION`, `INTERSECT` and
+`EXCEPT` compare rows by value instead of by a hash of their text and
+stream (#562); their state is not reserved on the pool yet (#564), which
+joins the rest of #247 in what is left. For M3, `ARNEB_FLIGHT_IO_THREADS=0`
+turns off #530's Flight connection runtime for the q18 A/B in #557 (#558).
+A join's dynamic filter resolves in its own task (#546), and local plans no
+longer build on the fact table (#521, standalone and embedded only). Left
+for M1: the SF30 validation under a cap (Tier 3), the rest of #247 and
+`DISTINCT` spill. The other Phase 3 items left above are unchanged.

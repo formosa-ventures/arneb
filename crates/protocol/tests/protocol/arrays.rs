@@ -14,6 +14,8 @@ use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySche
 use arneb_connectors::ConnectorRegistry;
 use arneb_protocol::{ProtocolConfig, ProtocolServer};
 
+use crate::support::TextParam;
+
 /// `file.default.t(x BIGINT)` holding the rows 1, 2, 3.
 fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -430,28 +432,6 @@ async fn any_array_param_binary() {
         .await
         .unwrap();
     assert!(rows.is_empty());
-}
-
-/// A parameter sent in text format.
-#[derive(Debug)]
-struct TextParam(&'static str);
-
-impl tokio_postgres::types::ToSql for TextParam {
-    fn to_sql(
-        &self,
-        _ty: &tokio_postgres::types::Type,
-        out: &mut tokio_postgres::types::private::BytesMut,
-    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.as_bytes());
-        Ok(tokio_postgres::types::IsNull::No)
-    }
-    fn accepts(_ty: &tokio_postgres::types::Type) -> bool {
-        true
-    }
-    fn encode_format(&self, _ty: &tokio_postgres::types::Type) -> tokio_postgres::types::Format {
-        tokio_postgres::types::Format::Text
-    }
-    tokio_postgres::types::to_sql_checked!();
 }
 
 #[tokio::test]

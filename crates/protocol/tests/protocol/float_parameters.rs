@@ -1,187 +1,245 @@
-//! Client-declared FLOAT4/FLOAT8 parameters over the Extended Query protocol:
-//! the declared width survives Describe and Execute, binary and text values
-//! match PostgreSQL's numeric range rules, and negative zero keeps its sign.
+//! FLOAT4 and FLOAT8 parameters over the Extended Query protocol.
 
-use tokio_postgres::types::{Format, IsNull, ToSql, Type};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::Client;
 
-use crate::support::{empty_state, pg_connect, pg_server};
+use crate::support::{empty_state, pg_connect, pg_server, TextParam};
 
 async fn client() -> Client {
     let port = pg_server(empty_state(), std::convert::identity).await;
+
     pg_connect(port, "user=test dbname=memory").await
 }
 
-/// A parameter sent in text format while the statement declares its type.
-#[derive(Debug)]
-struct TextParam(&'static str);
-
-impl ToSql for TextParam {
-    fn to_sql(
-        &self,
-        _ty: &Type,
-        out: &mut tokio_postgres::types::private::BytesMut,
-    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.as_bytes());
-        Ok(IsNull::No)
-    }
-
-    fn accepts(_ty: &Type) -> bool {
-        true
-    }
-
-    fn encode_format(&self, _ty: &Type) -> Format {
-        Format::Text
-    }
-
-    tokio_postgres::types::to_sql_checked!();
-}
-
-fn db_code(err: &tokio_postgres::Error) -> &str {
-    err.as_db_error()
-        .unwrap_or_else(|| panic!("expected a server error, got {err:?}"))
-        .code()
-        .code()
+// Parse uses OID 0 to request inference. Type::UNKNOWN has OID 705.
+fn unspecified() -> Type {
+    Type::new("unspecified".into(), 0, Kind::Simple, String::new())
 }
 
 #[tokio::test]
-async fn declared_float8_keeps_its_type_and_binary_result() {
+async fn declared_float_widths_survive_describe_and_bind() {
     let client = client().await;
+    let types = [Type::FLOAT4, Type::FLOAT8];
 
     let stmt = client
-        .prepare_typed("SELECT $1 AS v", &[Type::FLOAT8])
+        .prepare_typed("SELECT $1 AS x, $2 AS y", &types)
         .await
         .unwrap();
-    assert_eq!(stmt.params(), &[Type::FLOAT8]);
-    assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT8);
-    let row = client.query_one(&stmt, &[&1.25f64]).await.unwrap();
-    assert_eq!(row.get::<_, f64>(0).to_bits(), 1.25f64.to_bits());
 
-    let stmt = client
-        .prepare_typed("SELECT CAST($1 AS DOUBLE PRECISION)", &[Type::FLOAT8])
-        .await
-        .unwrap();
-    assert_eq!(stmt.params(), &[Type::FLOAT8]);
-    assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT8);
-    let row = client.query_one(&stmt, &[&1e30f64]).await.unwrap();
-    assert_eq!(row.get::<_, f64>(0).to_bits(), 1e30f64.to_bits());
-}
-
-#[tokio::test]
-async fn declared_float4_keeps_its_type_and_binary_result() {
-    let client = client().await;
-
-    let stmt = client
-        .prepare_typed("SELECT $1 AS v", &[Type::FLOAT4])
-        .await
-        .unwrap();
-    assert_eq!(stmt.params(), &[Type::FLOAT4]);
+    assert_eq!(stmt.params(), &types);
     assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT4);
-    let row = client.query_one(&stmt, &[&1.25f32]).await.unwrap();
-    assert_eq!(row.get::<_, f32>(0).to_bits(), 1.25f32.to_bits());
+    assert_eq!(stmt.columns()[1].type_(), &Type::FLOAT8);
 
-    let stmt = client
-        .prepare_typed("SELECT CAST($1 AS REAL)", &[Type::FLOAT4])
+    let row = client
+        .query_one(&stmt, &[&1.25f32, &1.25f64])
         .await
         .unwrap();
-    assert_eq!(stmt.params(), &[Type::FLOAT4]);
-    assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT4);
-    let row = client.query_one(&stmt, &[&1e34f32]).await.unwrap();
-    assert_eq!(row.get::<_, f32>(0).to_bits(), 1e34f32.to_bits());
+
+    assert_eq!(row.get::<_, f32>(0), 1.25);
+    assert_eq!(row.get::<_, f64>(1), 1.25);
+
+    let row = client
+        .query_one(&stmt, &[&None::<f32>, &None::<f64>])
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, Option<f32>>(0), None);
+    assert_eq!(row.get::<_, Option<f64>>(1), None);
 }
 
 #[tokio::test]
-async fn binary_negative_zero_keeps_its_sign() {
+async fn float_limits_round_trip_in_both_formats() {
     let client = client().await;
+    let types = [Type::FLOAT4, Type::FLOAT8];
 
-    for sql in ["SELECT $1 AS v", "SELECT CAST($1 AS DOUBLE PRECISION)"] {
-        let stmt = client.prepare_typed(sql, &[Type::FLOAT8]).await.unwrap();
-        let row = client.query_one(&stmt, &[&-0.0f64]).await.unwrap();
-        let value = row.get::<_, f64>(0);
-        assert!(value == 0.0 && value.is_sign_negative(), "{sql}: {value:?}");
-    }
-
-    for sql in ["SELECT $1 AS v", "SELECT CAST($1 AS REAL)"] {
-        let stmt = client.prepare_typed(sql, &[Type::FLOAT4]).await.unwrap();
-        let row = client.query_one(&stmt, &[&-0.0f32]).await.unwrap();
-        let value = row.get::<_, f32>(0);
-        assert!(value == 0.0 && value.is_sign_negative(), "{sql}: {value:?}");
-    }
-}
-
-#[tokio::test]
-async fn text_float_out_of_range_is_22003() {
-    let client = client().await;
-
-    for (sql, ty, text) in [
-        ("SELECT CAST($1 AS REAL)", Type::FLOAT4, "1e-60"),
-        (
-            "SELECT CAST($1 AS DOUBLE PRECISION)",
-            Type::FLOAT8,
-            "1e-500",
-        ),
-        ("SELECT CAST($1 AS REAL)", Type::FLOAT4, "1e40"),
-        ("SELECT CAST($1 AS DOUBLE PRECISION)", Type::FLOAT8, "1e500"),
+    for sql in [
+        "SELECT $1 AS x, $2 AS y",
+        "SELECT CAST($1 AS REAL), CAST($2 AS DOUBLE PRECISION)",
     ] {
+        let stmt = client.prepare_typed(sql, &types).await.unwrap();
+
+        for (x, y, text_x, text_y) in [
+            (1e34f32, 1e30f64, "1e34", "1e30"),
+            (f32::MAX, f64::MAX, "3.4028235e38", "1.7976931348623157e308"),
+            (
+                -f32::MAX,
+                -f64::MAX,
+                "-3.4028235e38",
+                "-1.7976931348623157e308",
+            ),
+            (1e-40, 1e-310, "1e-40", "1e-310"),
+            (f32::from_bits(1), f64::from_bits(1), "1e-45", "5e-324"),
+            (-0.0, -0.0, "-0.0", "-0.0"),
+            (-0.0, -0.0, "-0e-60", "-0.0e500"),
+        ] {
+            let binary = client.query_one(&stmt, &[&x, &y]).await.unwrap();
+            let text = client
+                .query_one(&stmt, &[&TextParam(text_x), &TextParam(text_y)])
+                .await
+                .unwrap();
+
+            for row in [binary, text] {
+                assert_eq!(
+                    row.get::<_, f32>(0).to_bits(),
+                    x.to_bits(),
+                    "{sql}: {text_x}"
+                );
+                assert_eq!(
+                    row.get::<_, f64>(1).to_bits(),
+                    y.to_bits(),
+                    "{sql}: {text_y}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_cast_changes_only_the_result_type() {
+    let client = client().await;
+
+    let stmt = client
+        .prepare_typed(
+            "SELECT $1::double precision, $2::real",
+            &[Type::FLOAT4, Type::FLOAT8],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::FLOAT4, Type::FLOAT8]);
+    assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT8);
+    assert_eq!(stmt.columns()[1].type_(), &Type::FLOAT4);
+
+    let row = client.query_one(&stmt, &[&0.1f32, &0.2f64]).await.unwrap();
+
+    assert_eq!(row.get::<_, f64>(0), f64::from(0.1f32));
+    assert_eq!(row.get::<_, f32>(1), 0.2f32);
+}
+
+#[tokio::test]
+async fn declared_float_guides_binary_parameter_inference() {
+    let client = client().await;
+
+    let stmt = client
+        .prepare_typed("SELECT $1 = $2", &[Type::FLOAT4])
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::FLOAT4, Type::FLOAT4]);
+
+    let row = client.query_one(&stmt, &[&0.1f32, &0.1f32]).await.unwrap();
+
+    assert!(row.get::<_, bool>(0));
+}
+
+#[tokio::test]
+async fn float_sum_infers_the_unspecified_operand_and_result() {
+    let client = client().await;
+
+    for types in [[Type::FLOAT8, unspecified()], [unspecified(), Type::FLOAT8]] {
         let stmt = client
-            .prepare_typed(sql, std::slice::from_ref(&ty))
+            .prepare_typed("SELECT $1 + $2", &types)
             .await
             .unwrap();
-        let err = client
-            .query_one(&stmt, &[&TextParam(text)])
-            .await
-            .expect_err(&format!("{sql} with {text}"));
-        assert_eq!(db_code(&err), "22003", "{sql} with {text}: {err:?}");
-    }
 
-    let stmt = client
-        .prepare_typed("SELECT CAST($1 AS DOUBLE PRECISION)", &[Type::FLOAT8])
-        .await
-        .unwrap();
-    let err = client
-        .query_one(&stmt, &[&TextParam("not a float")])
-        .await
-        .expect_err("invalid float text");
-    assert_eq!(db_code(&err), "22P02", "{err:?}");
+        assert_eq!(stmt.params(), &[Type::FLOAT8, Type::FLOAT8]);
+        assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT8);
+
+        let row = client.query_one(&stmt, &[&1.25f64, &2.5f64]).await.unwrap();
+
+        assert_eq!(row.get::<_, f64>(0), 3.75);
+    }
 }
 
 #[tokio::test]
-async fn text_float_parameters_match_binary_values() {
+async fn text_float_and_inferred_binary_operand_share_the_declared_width() {
     let client = client().await;
 
     let stmt = client
-        .prepare_typed("SELECT CAST($1 AS REAL)", &[Type::FLOAT4])
+        .prepare_typed("SELECT $1 + $2", &[Type::FLOAT4, Type::UNKNOWN])
         .await
         .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::FLOAT4, Type::FLOAT4]);
+    assert_eq!(stmt.columns()[0].type_(), &Type::FLOAT4);
+
     let row = client
-        .query_one(&stmt, &[&TextParam("1e34")])
+        .query_one(&stmt, &[&TextParam("1.25"), &2.5f32])
         .await
         .unwrap();
-    assert_eq!(row.get::<_, f32>(0).to_bits(), 1e34f32.to_bits());
+
+    assert_eq!(row.get::<_, f32>(0), 3.75);
+}
+
+#[tokio::test]
+async fn unspecified_and_integer_parameters_keep_their_inferred_types() {
+    let client = client().await;
+
+    for ty in [unspecified(), Type::INT4] {
+        let stmt = client
+            .prepare_typed("SELECT $1 = CAST(42 AS INTEGER)", &[ty])
+            .await
+            .unwrap();
+
+        assert_eq!(stmt.params(), &[Type::INT4]);
+        assert_eq!(stmt.columns()[0].type_(), &Type::BOOL);
+
+        let row = client.query_one(&stmt, &[&42i32]).await.unwrap();
+
+        assert!(row.get::<_, bool>(0));
+    }
+}
+
+#[tokio::test]
+async fn invalid_float_text_and_range_errors_have_distinct_sqlstates() {
+    let client = client().await;
+
+    for (ty, underflow, overflow) in [
+        (Type::FLOAT4, "1e-60", "1e40"),
+        (Type::FLOAT8, "1e-500", "1e500"),
+    ] {
+        let stmt = client.prepare_typed("SELECT $1", &[ty]).await.unwrap();
+
+        for (text, code) in [
+            (underflow, SqlState::NUMERIC_VALUE_OUT_OF_RANGE),
+            (overflow, SqlState::NUMERIC_VALUE_OUT_OF_RANGE),
+            ("not a float", SqlState::INVALID_TEXT_REPRESENTATION),
+        ] {
+            let err = client
+                .query_one(&stmt, &[&TextParam(text)])
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.code(), Some(&code), "{text}: {err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_infinity_and_nan_are_valid_float_inputs() {
+    let client = client().await;
 
     let stmt = client
-        .prepare_typed("SELECT CAST($1 AS DOUBLE PRECISION)", &[Type::FLOAT8])
+        .prepare_typed("SELECT $1, $2", &[Type::FLOAT4, Type::FLOAT8])
         .await
         .unwrap();
-    let row = client
-        .query_one(&stmt, &[&TextParam("1e30")])
-        .await
-        .unwrap();
-    assert_eq!(row.get::<_, f64>(0).to_bits(), 1e30f64.to_bits());
 
-    let row = client
-        .query_one(&stmt, &[&TextParam("-0.0")])
-        .await
-        .unwrap();
-    let value = row.get::<_, f64>(0);
-    assert!(value == 0.0 && value.is_sign_negative(), "{value:?}");
+    for (text, value) in [("Infinity", f32::INFINITY), ("-inf", f32::NEG_INFINITY)] {
+        let row = client
+            .query_one(&stmt, &[&TextParam(text), &TextParam(text)])
+            .await
+            .unwrap();
 
-    let row = client.query_one(&stmt, &[&TextParam("NaN")]).await.unwrap();
-    assert!(row.get::<_, f64>(0).is_nan());
-
-    for (text, negative) in [("Infinity", false), ("-Infinity", true)] {
-        let row = client.query_one(&stmt, &[&TextParam(text)]).await.unwrap();
-        let value = row.get::<_, f64>(0);
-        assert!(value.is_infinite() && (value < 0.0) == negative);
+        assert_eq!(row.get::<_, f32>(0), value);
+        assert_eq!(row.get::<_, f64>(1), f64::from(value));
     }
+
+    let row = client
+        .query_one(&stmt, &[&TextParam("NaN"), &TextParam("NaN")])
+        .await
+        .unwrap();
+
+    assert!(row.get::<_, f32>(0).is_nan());
+    assert!(row.get::<_, f64>(1).is_nan());
 }

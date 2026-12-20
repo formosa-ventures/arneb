@@ -158,8 +158,19 @@ fn plan_node_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
             if is_boolean_result_op(op) {
                 Some(DataType::Boolean)
             } else {
-                let lt = plan_expr_type(left, schema)?;
-                let rt = plan_expr_type(right, schema)?;
+                // Projection types are computed before infer_parameter_pair.
+                // In $1 + $2 a declared float supplies the missing operand type.
+                let (lt, rt) = match (plan_expr_type(left, schema), plan_expr_type(right, schema)) {
+                    (Some(lt), Some(rt)) => (lt, rt),
+                    (Some(ty @ (DataType::Float32 | DataType::Float64)), None)
+                    | (None, Some(ty @ (DataType::Float32 | DataType::Float64)))
+                        if matches!(left.as_ref(), PlanExpr::Parameter { .. })
+                            && matches!(right.as_ref(), PlanExpr::Parameter { .. }) =>
+                    {
+                        (ty.clone(), ty)
+                    }
+                    _ => return None,
+                };
                 arithmetic_type(op, left, lt, right, rt)
             }
         }
@@ -783,9 +794,8 @@ pub fn variadic_supertype(types: &[DataType]) -> Option<DataType> {
 /// - the SQL dialect the statement came in (see [`SqlDialect`]).
 #[derive(Debug, Default)]
 pub struct AnalyzerContext {
-    /// Inferred types for extended-query protocol placeholders (`$1`,
-    /// `$2`, …), keyed by their 1-based index as they appeared in the
-    /// source SQL.
+    /// Declared and inferred parameter types, keyed by the 1-based
+    /// placeholder index (`$1`, `$2`, …).
     pub param_types: HashMap<usize, DataType>,
     /// Statistics snapshot threaded through the analyzer for cost-based
     /// passes (notably `JoinReorder`). Defaults to empty.

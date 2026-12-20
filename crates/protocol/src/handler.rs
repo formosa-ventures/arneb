@@ -960,8 +960,8 @@ fn param_literal(
 
             signed_literal(number.to_string())
         }
-        Type::FLOAT4 => float4_text_literal(&value)?,
-        Type::FLOAT8 => float8_text_literal(&value)?,
+        Type::FLOAT4 => float4_literal(parse_float(&value, "real")?),
+        Type::FLOAT8 => float_literal(parse_float(&value, "double precision")?),
         Type::NUMERIC => decimal_literal(arneb_common::pg_numeric::parse_parameter(text), "22P02")?,
         Type::DATE => format!("CAST({} AS DATE)", quoted(value)),
         Type::TIMESTAMP => format!("CAST({} AS TIMESTAMP)", quoted(value)),
@@ -1219,10 +1219,48 @@ fn signed_literal(text: String) -> String {
     }
 }
 
-/// A FLOAT8 parameter as SQL: finite values use exponent notation so the
-/// parser types the literal DOUBLE PRECISION rather than reading a large
-/// integer (which overflows BIGINT) or a decimal, and negative zero keeps
-/// its sign through the literal's unary minus.
+/// Parse at the declared precision so rounding happens once, including
+/// near the smallest subnormal and the largest finite value.
+fn parse_float<T: std::str::FromStr + Copy + Into<f64>>(raw: &str, name: &str) -> PgWireResult<T> {
+    let text = raw.trim_ascii();
+    let value = text.parse::<T>().map_err(|_: T::Err| {
+        parameter_error(
+            "22P02",
+            format!("invalid input syntax for type {name}: \"{raw}\""),
+        )
+    })?;
+
+    // Rust rounds out-of-range numbers to infinity or signed zero.
+    // Explicit infinities and zeros with nonzero exponents are valid.
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let number = value.into();
+    let overflow = number.is_infinite()
+        && !unsigned.eq_ignore_ascii_case("inf")
+        && !unsigned.eq_ignore_ascii_case("infinity");
+    let underflow = number == 0.0
+        && unsigned
+            .bytes()
+            .take_while(|b: &u8| !matches!(b, b'e' | b'E'))
+            .any(|b: u8| matches!(b, b'1'..=b'9'));
+
+    if overflow || underflow {
+        return Err(parameter_error(
+            "22003",
+            format!("value \"{raw}\" is out of range for type {name}"),
+        ));
+    }
+
+    Ok(value)
+}
+
+/// SQL exponent literals are doubles. Widen exactly before printing, then
+/// restore the parameter's width in the bound expression.
+fn float4_literal(value: f32) -> String {
+    format!("CAST({} AS REAL)", float_literal(f64::from(value)))
+}
+
+/// Exponent notation forces a DOUBLE literal even for whole numbers,
+/// avoiding integer overflow and preserving the sign of negative zero.
 fn float_literal(value: f64) -> String {
     if value.is_nan() {
         "nan()".to_string()
@@ -1236,139 +1274,6 @@ fn float_literal(value: f64) -> String {
     } else {
         signed_literal(format!("{value:e}"))
     }
-}
-
-/// A FLOAT4 parameter as SQL: the double literal is cast to REAL so the
-/// expression and result column keep the declared FLOAT4 type. The number
-/// is printed from the exact `f64` value of the `f32`, so the cast recovers
-/// the same bits (including negative zero).
-fn float4_literal(value: f32) -> String {
-    if value.is_nan() {
-        "CAST(nan() AS REAL)".to_string()
-    } else if value.is_infinite() {
-        if value > 0.0 {
-            "CAST(infinity() AS REAL)"
-        } else {
-            "CAST((-infinity()) AS REAL)"
-        }
-        .to_string()
-    } else {
-        format!(
-            "CAST({} AS REAL)",
-            signed_literal(format!("{:e}", f64::from(value)))
-        )
-    }
-}
-
-/// PostgreSQL float text specials (`NaN`, `Infinity`, `-Infinity`, `inf`).
-fn special_float_literal(text: &str, sql_type: &str, real: bool) -> Option<String> {
-    let (negative, rest) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let call = if rest.eq_ignore_ascii_case("nan") {
-        "nan()".to_string()
-    } else if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") {
-        if negative {
-            "(-infinity())".to_string()
-        } else {
-            "infinity()".to_string()
-        }
-    } else {
-        return None;
-    };
-    Some(if real {
-        format!("CAST({call} AS {sql_type})")
-    } else {
-        call
-    })
-}
-
-fn float_input_error(raw: &str, sql_type: &str) -> PgWireError {
-    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-        "ERROR".to_owned(),
-        "22P02".to_owned(),
-        format!("invalid input syntax for type {sql_type}: \"{raw}\""),
-    )))
-}
-
-fn float_range_error(raw: &str, sql_type: &str, kind: &str) -> PgWireError {
-    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-        "ERROR".to_owned(),
-        "22003".to_owned(),
-        format!("value \"{raw}\" is out of range for type {sql_type}: {kind}"),
-    )))
-}
-
-/// True when `text`'s significand is all zeros (`0`, `-0.0`, `0e5`), so a
-/// zero parse result is the literal, not an underflow.
-fn float_significand_is_zero(text: &str) -> bool {
-    let unsigned = text
-        .strip_prefix('-')
-        .or_else(|| text.strip_prefix('+'))
-        .unwrap_or(text);
-    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
-    let mut saw_digit = false;
-    for byte in mantissa.bytes() {
-        if byte == b'.' {
-            continue;
-        }
-        if !byte.is_ascii_digit() {
-            return false;
-        }
-        saw_digit = true;
-        if byte != b'0' {
-            return false;
-        }
-    }
-    saw_digit
-}
-
-/// A text FLOAT8 parameter as SQL, rejecting values PostgreSQL rejects with
-/// `22003` (double overflow/underflow) instead of mapping them to ±Infinity
-/// or zero.
-fn float8_text_literal(raw: &str) -> PgWireResult<String> {
-    let text = raw.trim();
-    if let Some(literal) = special_float_literal(text, "DOUBLE PRECISION", false) {
-        return Ok(literal);
-    }
-    let value = text
-        .parse::<f64>()
-        .map_err(|_| float_input_error(raw, "double precision"))?;
-    if value.is_infinite() {
-        return Err(float_range_error(raw, "double precision", "overflow"));
-    }
-    if value == 0.0 && !float_significand_is_zero(text) {
-        return Err(float_range_error(raw, "double precision", "underflow"));
-    }
-    Ok(float_literal(value))
-}
-
-/// A text FLOAT4 parameter as SQL. PostgreSQL reads the text as a double
-/// and then narrows it, so overflow past `f32::MAX` and narrowing to zero
-/// from a nonzero double are `22003` rather than ±Infinity or zero.
-fn float4_text_literal(raw: &str) -> PgWireResult<String> {
-    let text = raw.trim();
-    if let Some(literal) = special_float_literal(text, "REAL", true) {
-        return Ok(literal);
-    }
-    let value = text
-        .parse::<f64>()
-        .map_err(|_| float_input_error(raw, "real"))?;
-    if value.is_infinite() || value.abs() > f32::MAX as f64 {
-        return Err(float_range_error(raw, "real", "overflow"));
-    }
-    if value == 0.0 && !float_significand_is_zero(text) {
-        return Err(float_range_error(raw, "real", "underflow"));
-    }
-    let narrow = value as f32;
-    if narrow.is_infinite() {
-        return Err(float_range_error(raw, "real", "overflow"));
-    }
-    if narrow == 0.0 && value != 0.0 {
-        return Err(float_range_error(raw, "real", "underflow"));
-    }
-    Ok(float4_literal(narrow))
 }
 
 fn bool_literal(value: bool) -> String {
@@ -1402,8 +1307,11 @@ async fn plan_for_describe(
     statement: &StoredStatement<Arc<ParameterTemplate>>,
     catalog_manager: &CatalogManager,
 ) -> Result<(Vec<pgwire::api::results::FieldInfo>, InferredTypes), ArnebError> {
-    let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
     use arneb_common::types::DataType;
+
+    let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
+    // Float widths affect expressions and the types of other parameters,
+    // so the planner needs them before computing the projection schema.
     let mut declared = InferredTypes::new();
     for (i, ty) in statement.parameter_types.iter().enumerate() {
         let ty = match ty {

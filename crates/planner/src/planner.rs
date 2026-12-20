@@ -7906,6 +7906,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn declared_parameter_types_guide_inference_for_other_parameters() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog)
+            .for_describe()
+            .with_parameter_types([(1, DataType::Float32)].into());
+        let stmt = arneb_sql_parser::parse("SELECT $1 AS x, $1 = $2 AS same LIMIT $3").unwrap();
+
+        let (plan, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+
+        assert_eq!(plan.schema()[0].data_type, DataType::Float32);
+        assert_eq!(ctx.param_types[&1], DataType::Float32);
+        assert_eq!(ctx.param_types[&2], DataType::Float32);
+        assert_eq!(ctx.param_types[&3], DataType::Int64);
+    }
+
     /// File scans are not tables of a registered catalog, so their
     /// statistics come from the provider the resolver returned.
     #[tokio::test]

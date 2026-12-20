@@ -316,11 +316,7 @@ async fn expired_and_idle_results_release_capacity() {
 #[tokio::test]
 async fn cancel_flight_info_on_the_wire() {
     let (port, state) = serve().await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
     let mut sql = FlightSqlServiceClient::new(channel.clone());
     let mut client = FlightClient::new(channel);
 
@@ -693,11 +689,7 @@ async fn worker_failure_reaches_the_wire_before_and_after_data() {
             .distributed_executor(Some(Arc::new(LostWorker { send_batch })))
             .build();
         let (port, state) = serve_engine(engine).await;
-        let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let channel = connect_to(port).await;
         let mut client = FlightSqlServiceClient::new(channel);
 
         let info = client.execute(SQL.into(), None).await.unwrap();
@@ -728,9 +720,8 @@ async fn worker_failure_reaches_the_wire_before_and_after_data() {
 #[tokio::test]
 async fn same_user_on_another_connection_cannot_claim_or_cancel() {
     let (port, state) = serve().await;
-    let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
-    let mut owner = FlightSqlServiceClient::new(endpoint.connect().await.unwrap());
-    let mut other = FlightClient::new(endpoint.connect().await.unwrap());
+    let mut owner = FlightSqlServiceClient::new(connect_to(port).await);
+    let mut other = FlightClient::new(connect_to(port).await);
 
     let info = owner.execute(SQL.into(), None).await.unwrap();
     let ticket = info.endpoint[0].ticket.clone().unwrap();
@@ -760,8 +751,7 @@ async fn same_user_on_another_connection_cannot_claim_or_cancel() {
 #[tokio::test]
 async fn planning_errors_and_data_errors_retain_sqlstate() {
     let (port, state) = serve().await;
-    let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
-    let mut client = FlightSqlServiceClient::new(endpoint.connect().await.unwrap());
+    let mut client = FlightSqlServiceClient::new(connect_to(port).await);
 
     let denied = client
         .execute("SELECT * FROM secret".into(), None)
@@ -812,13 +802,7 @@ async fn runtime_and_information_schema_use_the_callers_access_view() {
     let other = tracker.create_query_from("SELECT 17".into(), "flight_sql", Some("other".into()));
     tracker.finish_query(&other, 1).unwrap();
 
-    let mut client = FlightSqlServiceClient::new(
-        Channel::from_shared(format!("http://127.0.0.1:{port}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = FlightSqlServiceClient::new(connect_to(port).await);
 
     for (sql, expected) in [
         ("SELECT count(*) AS information_schema FROM numbers", 12000),
@@ -860,11 +844,7 @@ async fn server_deadline_caps_session_timeout_for_queries_and_metadata() {
         .build();
 
     let (port, state) = serve_engine(engine).await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
     let mut client = FlightSqlServiceClient::new(channel);
     client.set_header("x-arneb-statement-timeout", "30s");
 

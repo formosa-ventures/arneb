@@ -72,11 +72,7 @@ fn profile_event<'a>(logs: &'a str, name: &str, id: QueryId) -> &'a str {
 
 async fn flight_client(engine: Engine) -> (Channel, Arc<QueryTracker>) {
     let (port, state) = serve_engine(engine).await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
 
     (channel, state.engine.query_tracker().clone())
 }

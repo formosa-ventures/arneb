@@ -320,6 +320,13 @@ handle schema discovery, authenticate each call and advertise supported actions.
 The native tests use Cargo and cover schema discovery, execution, prepared
 statement reuse, catalog discovery and gRPC error codes. Run from the workspace root.
 
+The [cross-protocol tests](../../../crates/protocol/tests/protocol/flight_sql/cross_protocol.rs)
+connect pgwire and Flight SQL clients to the same engine. They compare ordered
+rows, nulls and empty result schemas, then check how live sessions handle
+permission changes, SQL errors and memory limits. The memory test checks
+query history and verifies that both protocols release their shared resources.
+Run this subset with `cargo test --locked -p arneb-protocol --test protocol flight_sql::cross_protocol`.
+
 ```sh
 cargo test --locked -p arneb-protocol --test protocol flight_sql::
 cargo test --locked -p arneb-engine --lib local_query::

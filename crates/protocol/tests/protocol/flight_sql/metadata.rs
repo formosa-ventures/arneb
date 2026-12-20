@@ -126,11 +126,7 @@ async fn schema_discovery_skips_insert_only_tables_without_hiding_visible_names(
     engine.access_rules().replace(Some(Arc::new(rules)));
 
     let (port, _) = serve_engine(engine).await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
     let mut client = FlightSqlServiceClient::new(channel);
 
     for (pattern, include, expected) in [
@@ -170,11 +166,7 @@ async fn schema_discovery_skips_insert_only_tables_without_hiding_visible_names(
 async fn metadata_construction_respects_query_budget_and_releases_node_memory() {
     let engine = engine().to_builder().query_memory_limit(Some(1200)).build();
     let (port, state) = serve_engine(engine).await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
     let mut client = FlightSqlServiceClient::new(channel);
 
     let info = client.get_tables(tables(true)).await.unwrap();
@@ -192,11 +184,7 @@ async fn metadata_construction_respects_query_budget_and_releases_node_memory() 
 #[tokio::test]
 async fn rules_reload_applies_to_existing_metadata_tickets_and_prepared_reads() {
     let (port, state) = serve().await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
     let mut client = FlightSqlServiceClient::new(channel);
 
     let mut prepared = client
@@ -205,15 +193,7 @@ async fn rules_reload_applies_to_existing_metadata_tickets_and_prepared_reads() 
         .unwrap();
     let info = client.get_tables(tables(true)).await.unwrap();
 
-    let rules = arneb_catalog::AccessRules::from_json(
-        r#"{
-        "catalogs":[{"allow":"read-only"}],
-        "tables":[{"table":"secret","privileges":["SELECT"]}],
-        "queries":[{"allow":["execute"]}]
-    }"#,
-    )
-    .unwrap();
-    state.engine.access_rules().replace(Some(Arc::new(rules)));
+    allow_only_secret(&state.engine);
 
     assert!(read_batches(&mut client, info).await.is_empty());
     assert_eq!(

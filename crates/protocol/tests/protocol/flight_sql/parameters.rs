@@ -105,11 +105,7 @@ async fn both_drivers_can_reuse_a_prepared_read_after_a_data_error() {
 #[tokio::test]
 async fn bind_and_rebind_without_recording_values() {
     let (port, fixture) = serve().await;
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_to(port).await;
     let mut client = FlightSqlServiceClient::new(channel);
 
     let mut stmt = client

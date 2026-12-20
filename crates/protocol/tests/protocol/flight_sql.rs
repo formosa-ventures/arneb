@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
+mod cross_protocol;
 mod lifecycle;
 mod listener;
 mod metadata;
@@ -119,11 +120,28 @@ async fn serve_engine(engine: Engine) -> (u16, FlightSqlFixture) {
 
 async fn connect() -> Channel {
     let (port, _) = serve().await;
+    connect_to(port).await
+}
+
+async fn connect_to(port: u16) -> Channel {
     Channel::from_shared(format!("http://127.0.0.1:{port}"))
         .unwrap()
         .connect()
         .await
         .unwrap()
+}
+
+fn allow_only_secret(engine: &Engine) {
+    let rules = arneb_catalog::AccessRules::from_json(
+        r#"{
+        "catalogs":[{"allow":"read-only"}],
+        "tables":[{"table":"secret","privileges":["SELECT"]}],
+        "queries":[{"allow":["execute"]}]
+    }"#,
+    )
+    .unwrap();
+
+    engine.access_rules().replace(Some(Arc::new(rules)));
 }
 
 async fn read_stream_error(

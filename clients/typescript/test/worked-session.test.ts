@@ -270,7 +270,7 @@ test("errors are typed", { skip }, async () => {
   const c = client();
   await assert.rejects(
     runStatement(c, "SELECT * FROM file.default.missing_table"),
-    (e: unknown) => e instanceof ArnebError && e.code === "table_not_found",
+    (e: unknown) => e instanceof ArnebError && e.code === "table_not_found" && e.status === null,
   );
   const unauthenticated = createArnebClient({
     baseUrl: webUrl,

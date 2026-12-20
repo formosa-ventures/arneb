@@ -287,8 +287,11 @@ Two clients are held to the document:
   });
   ```
 
-  An error envelope or a failed statement throws `ArnebError` (`code`,
-  `hint`, `status`). Its CI job fails when the generated types differ from
+  An error response or a failed statement throws `ArnebError` (`code`,
+  `hint`, `status`). `status` is the HTTP status of an error response, and
+  `null` for a statement that failed or was cancelled after it was accepted;
+  a response without the error envelope (a proxy's HTML 502, an empty 5xx)
+  has code `http_error`. Its CI job fails when the generated types differ from
   the document (`pnpm generate` rewrites them), and runs the
   [worked session](#worked-session) against a server
   (`ARNEB_BIN=target/debug/arneb pnpm test`).

@@ -28,16 +28,28 @@ export interface ClientOptions {
   fetch?: typeof globalThis.fetch;
 }
 
-/** An `/api/v2` error: an HTTP error envelope, or a statement that failed. */
+/**
+ * An `/api/v2` error: an HTTP error response, or a statement that failed or
+ * was cancelled after it was accepted.
+ */
 export class ArnebError extends Error {
-  /** The API's error code, such as `table_not_found`. */
+  /**
+   * The API's error code, such as `table_not_found`; `http_error` when the
+   * response had no error envelope (e.g. a proxy's HTML 502 or an empty 5xx).
+   */
   readonly code: string;
   /** What to do next, when the server says. */
   readonly hint: string | null;
-  /** The HTTP status; 200 or 201 for a statement that failed after submission. */
-  readonly status: number;
+  /**
+   * The HTTP status of an error response. `null` for a statement that failed
+   * or was cancelled: its requests succeeded, the statement did not.
+   */
+  readonly status: number | null;
 
-  constructor(status: number, error: { code: string; message: string; hint?: string | null }) {
+  constructor(
+    status: number | null,
+    error: { code: string; message: string; hint?: string | null },
+  ) {
     super(error.message);
     this.name = "ArnebError";
     this.code = error.code;
@@ -67,10 +79,29 @@ type Outcome<T> =
   | { data: T; error?: never; response: Response }
   | { data?: never; error: { error: Schemas["Error"] }; response: Response };
 
-/** The response body, or an `ArnebError` for an error envelope. */
+/**
+ * The response body, or an `ArnebError` for an error response. A response
+ * without the error envelope (openapi-fetch then gives its text, or `""`
+ * when empty) becomes code `http_error` with the HTTP status.
+ */
 export function unwrap<T>(outcome: Outcome<T>): T {
   if (outcome.error !== undefined) {
-    throw new ArnebError(outcome.response.status, outcome.error.error);
+    const { status, statusText } = outcome.response;
+    const envelope: unknown = outcome.error;
+    const error =
+      typeof envelope === "object" && envelope !== null && "error" in envelope
+        ? (envelope as { error: unknown }).error
+        : undefined;
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      typeof (error as { code?: unknown }).code === "string" &&
+      typeof (error as { message?: unknown }).message === "string"
+    ) {
+      throw new ArnebError(status, error as Schemas["Error"]);
+    }
+    const message = `HTTP ${status}${statusText ? ` ${statusText}` : ""}`;
+    throw new ArnebError(status, { code: "http_error", message });
   }
   return outcome.data;
 }
@@ -124,7 +155,7 @@ export async function runStatement(
     }
     if (status.state !== "finished") {
       throw new ArnebError(
-        200,
+        null,
         status.error ?? { code: "cancelled", message: `the statement ${status.state}` },
       );
     }

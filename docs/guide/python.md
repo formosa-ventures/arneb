@@ -41,9 +41,16 @@ pip install ./python            # builds the wheel with maturin, then installs i
 
 ## Querying
 
-- **`arneb.connect(memory_limit=None, file_roots=None, read_only=False)`**
-  opens an engine with no tables. Its tables live as long as the
-  connection.
+- **`arneb.connect(database=None, memory_limit=None, file_roots=None, read_only=False)`**
+  opens an engine. Without `database` it has no tables, and the tables it
+  makes live as long as the connection.
+  - `database` is a directory: the tables `CREATE TABLE`, CTAS, `INSERT`,
+    `DELETE` and `DROP TABLE` change are kept there as Parquet files plus a
+    manifest, and are there the next time (`arneb.connect("analytics.arneb")`).
+    It is created when nothing is there. One connection may write it at a
+    time; with `read_only=True` any number may read it while none writes.
+    Opening fails at once while it is taken. See
+    [Databases on disk](/guide/embedding#databases-on-disk).
   - `memory_limit` caps the bytes its statements may hold at once. Joins,
     aggregations and sorts spill to disk to stay under it.
   - `file_roots` limits the files queries may read or write directly to
@@ -52,8 +59,8 @@ pip install ./python            # builds the wheel with maturin, then installs i
 - **`conn.sql(query, params=None)`** runs one statement and returns a
   `Result`. Queries can read files directly with `read_parquet`, `read_csv`,
   `read_json` or `FROM 'path'` (see [Reading files](/sql/files)). DDL and
-  DML (`CREATE TABLE`, `INSERT`, `COPY ... TO`) work on the connection's
-  in-memory tables.
+  DML (`CREATE TABLE`, `INSERT`, `COPY ... TO`) work on the database's
+  tables, or the connection's in-memory tables without one.
 - **`params`** is a list or tuple bound to the `?` placeholders (`$1`,
   `$2`, ... also work). Each value becomes a typed SQL literal, so a string
   stays one value whatever it contains. `None`, `bool`, `int`, `float`,

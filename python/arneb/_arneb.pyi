@@ -1,5 +1,6 @@
 """Type stubs for the native extension ``arneb._arneb``."""
 
+import os
 from collections.abc import Iterator, Sequence
 from typing import Any
 
@@ -47,6 +48,7 @@ class NativeConnection:
         memory_limit: int | None = None,
         file_roots: Sequence[str] | None = None,
         read_only: bool = False,
+        database: str | os.PathLike[str] | None = None,
     ) -> None: ...
     def sql(self, sql: str, params: Sequence[Any] | None = None) -> Result: ...
     def register_arrow(self, name: str, data: Any) -> None: ...

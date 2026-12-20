@@ -18,6 +18,7 @@ Both connections are also DB-API 2.0 (PEP 249) connections:
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 
 from ._arneb import Result, __version__
@@ -61,11 +62,21 @@ paramstyle = "qmark"
 
 
 def connect(
+    database: str | os.PathLike[str] | None = None,
     memory_limit: int | None = None,
     file_roots: Sequence[str] | None = None,
     read_only: bool = False,
 ) -> Connection:
-    """Opens an in-process engine with no tables.
+    """Opens an in-process engine: with no tables, or on the database in
+    the directory ``database``.
+
+    With ``database``, the tables ``CREATE TABLE``, ``CREATE TABLE ... AS
+    SELECT``, ``INSERT``, ``DELETE`` and ``DROP TABLE`` change are kept in
+    that directory (Parquet files plus a manifest), created when nothing is
+    there, and are there again the next time it is opened. One connection
+    may write a database at a time, or any number may read it with
+    ``read_only``; opening fails at once while it is taken. Without it,
+    tables live in memory until the connection is closed.
 
     ``memory_limit`` caps the bytes its statements may hold at once (joins,
     aggregations and sorts spill to disk to stay under it). ``file_roots``
@@ -74,7 +85,12 @@ def connect(
     under these local directories or ``s3://`` prefixes. ``read_only``
     refuses every statement that writes.
     """
-    return Connection(memory_limit=memory_limit, file_roots=file_roots, read_only=read_only)
+    return Connection(
+        memory_limit=memory_limit,
+        file_roots=file_roots,
+        read_only=read_only,
+        database=database,
+    )
 
 
 def remote(

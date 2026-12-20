@@ -38,6 +38,14 @@ pub(crate) struct SqlArgs {
     #[arg(conflicts_with_all = ["server", "profile"])]
     files: Vec<String>,
 
+    /// Open the database in this directory, creating it when nothing is
+    /// there: the tables CREATE TABLE, CTAS, INSERT, DELETE and DROP TABLE
+    /// change are kept there (Parquet files plus a manifest) and are there
+    /// the next time. One `arneb sql` may write a database at a time.
+    /// Local mode only; without it, tables live in memory.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["server", "profile"])]
+    db: Option<PathBuf>,
+
     /// Run these statements and exit (may be given more than once).
     #[arg(short = 'c', long = "command", value_name = "SQL")]
     commands: Vec<String>,
@@ -462,7 +470,11 @@ impl Session {
                 if let Some(bytes) = args.memory_limit {
                     options = options.with_memory_limit(bytes);
                 }
-                arneb::Connection::open_in_memory_with(options).map_err(|e| e.to_string())?
+                match &args.db {
+                    Some(dir) => arneb::Connection::open_with(dir, options),
+                    None => arneb::Connection::open_in_memory_with(options),
+                }
+                .map_err(|e| e.to_string())?
             }),
         };
         Ok(Self {
@@ -910,8 +922,12 @@ impl Session {
         match &self.backend {
             Backend::Local(conn) => {
                 let tables = self.block_on(conn.tables());
+                let storage = match conn.database_path() {
+                    Some(dir) => format!("database {}", dir.display()),
+                    None => "in memory".to_string(),
+                };
                 println!(
-                    "arneb {} (embedded, in memory). Enter .help for help.",
+                    "arneb {} (embedded, {storage}). Enter .help for help.",
                     env!("CARGO_PKG_VERSION")
                 );
                 if !tables.is_empty() {

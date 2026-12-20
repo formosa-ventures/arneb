@@ -519,3 +519,16 @@ def test_queries_run_in_a_forked_child(conn, inherited):
     assert child.exitcode == 0
     # The parent's runtime still works.
     assert conn.sql("SELECT 1").fetchone() == (1,)
+
+
+def test_database_keeps_tables_across_connections(tmp_path):
+    path = tmp_path / "analytics.arneb"
+    with arneb.connect(path) as c:
+        c.sql("CREATE TABLE t (id BIGINT, name VARCHAR)")
+        c.sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+        # One writer at a time.
+        with pytest.raises(arneb.Error, match="is locked"):
+            arneb.connect(path)
+    with arneb.connect(str(path), read_only=True) as c:
+        assert c.tables() == ["t"]
+        assert c.sql("SELECT name FROM t ORDER BY id").fetchall() == [("a",), ("b",)]

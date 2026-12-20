@@ -42,6 +42,22 @@ const FORMAT_PROPERTY: &str = "files.format";
 /// (`union_by_name => true`).
 const UNION_PROPERTY: &str = "files.union_by_name";
 
+/// The table properties under which [`FilesConnectorFactory`] reads the
+/// Parquet files `uris` (local paths or object-store URIs) as one table
+/// whose columns every file has, in order. For a connector that keeps its
+/// own list of Parquet files and hands the scan to this factory.
+pub fn parquet_files_properties(uris: &[String]) -> HashMap<String, String> {
+    let mut properties = HashMap::from([
+        (PATHS_PROPERTY.to_string(), uris.join("\n")),
+        (
+            parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
+            parquet_scan::local_scan_parallelism().to_string(),
+        ),
+    ]);
+    properties.extend(FilesFormat::Parquet.properties());
+    properties
+}
+
 /// How many file footers are read at once while resolving a glob.
 const FOOTER_CONCURRENCY: usize = 16;
 

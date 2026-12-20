@@ -509,6 +509,11 @@ pub enum ConnectorError {
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
 
+    /// An error occurred while writing data to the source (a table's files,
+    /// a database's manifest). The previous contents stay as they were.
+    #[error("write error: {0}")]
+    WriteError(String),
+
     /// The table can be read but not written (a registered file, say). The
     /// message names the table and what to do instead.
     #[error("{0}")]

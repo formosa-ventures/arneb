@@ -1,6 +1,7 @@
 //! The catalog an embedded connection reads: one schema in which in-memory
-//! tables (registered batches and `CREATE TABLE`) and registered files sit
-//! side by side, so SQL names either kind without a catalog prefix.
+//! tables (registered batches, and `CREATE TABLE` without a database),
+//! the tables of an open database (`CREATE TABLE` with one) and registered
+//! files sit side by side, so SQL names any kind without a catalog prefix.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,25 +11,38 @@ use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::file::{FileConnectorFactory, FileSchema};
+use arneb_connectors::files::FilesConnectorFactory;
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
-use arneb_connectors::{ConnectorFactory, DDLProvider};
+use arneb_connectors::{ConnectorFactory, DDLProvider, StorageRegistry};
 use arneb_execution::DataSource;
 use async_trait::async_trait;
+
+use crate::database::Database;
 
 /// The catalog every embedded connection resolves unqualified names in.
 pub(crate) const CATALOG: &str = "memory";
 /// Its only schema.
 pub(crate) const SCHEMA: &str = "default";
 
-/// In-memory tables and registered files of one connection.
+/// In-memory tables, database tables and registered files of one
+/// connection.
 pub(crate) struct LocalTables {
     pub(crate) memory: Arc<MemorySchema>,
     memory_catalog: Arc<MemoryCatalog>,
     pub(crate) files: Arc<FileConnectorFactory>,
+    /// The open database, whose tables `CREATE TABLE` and the other writes
+    /// go to; `None` for an in-memory connection.
+    pub(crate) db: Option<Arc<Database>>,
+    /// Scans the database's Parquet files.
+    db_reader: FilesConnectorFactory,
 }
 
 impl LocalTables {
-    pub(crate) fn new(files: Arc<FileConnectorFactory>) -> Self {
+    pub(crate) fn new(
+        storage: &Arc<StorageRegistry>,
+        files: Arc<FileConnectorFactory>,
+        db: Option<Arc<Database>>,
+    ) -> Self {
         let memory = Arc::new(MemorySchema::new());
         let memory_catalog = Arc::new(MemoryCatalog::new());
         memory_catalog.register_schema(SCHEMA, Arc::clone(&memory));
@@ -36,6 +50,8 @@ impl LocalTables {
             memory,
             memory_catalog,
             files,
+            db,
+            db_reader: FilesConnectorFactory::new(Arc::clone(storage)),
         }
     }
 
@@ -59,6 +75,10 @@ impl LocalTables {
 
     pub(crate) fn has_memory_table(&self, name: &str) -> bool {
         self.memory.get_memory_table(name).is_some()
+    }
+
+    pub(crate) fn has_db_table(&self, name: &str) -> bool {
+        self.db.as_ref().is_some_and(|db| db.has_table(name))
     }
 
     pub(crate) async fn has_file_table(&self, name: &str) -> bool {
@@ -100,6 +120,9 @@ impl fmt::Debug for LocalSchema {
 impl SchemaProvider for LocalSchema {
     async fn table_names(&self) -> Vec<String> {
         let mut names = self.0.memory.table_names().await;
+        if let Some(db) = &self.0.db {
+            names.extend(db.table_names());
+        }
         names.extend(
             FileSchema::new(Arc::clone(&self.0.files))
                 .table_names()
@@ -111,10 +134,13 @@ impl SchemaProvider for LocalSchema {
     }
 
     async fn table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
-        match self.0.memory.table(name).await {
-            Some(table) => Some(table),
-            None => FileSchema::new(Arc::clone(&self.0.files)).table(name).await,
+        if let Some(table) = self.0.memory.table(name).await {
+            return Some(table);
         }
+        if let Some(table) = self.0.db.as_ref().and_then(|db| db.table(name)) {
+            return Some(table);
+        }
+        FileSchema::new(Arc::clone(&self.0.files)).table(name).await
     }
 
     fn canonical_name(&self) -> Option<String> {
@@ -122,8 +148,8 @@ impl SchemaProvider for LocalSchema {
     }
 }
 
-/// Reads a scanned table through the memory or the file connector, by
-/// which one holds its name.
+/// Reads a scanned table through the memory connector, the database's
+/// Parquet files or the file connector, by which one holds its name.
 struct LocalConnector {
     tables: Arc<LocalTables>,
     memory: MemoryConnectorFactory,
@@ -151,6 +177,22 @@ impl ConnectorFactory for LocalConnector {
             self.memory
                 .create_data_source(table, schema, properties)
                 .await
+        } else if let Some(db_table) = self
+            .tables
+            .db
+            .as_ref()
+            .and_then(|db| db.table(&table.table))
+        {
+            // The files the table had when the statement was planned (its
+            // properties), or else its files now.
+            let mut properties = properties.clone();
+            for (key, value) in db_table.properties() {
+                properties.entry(key).or_insert(value);
+            }
+            self.tables
+                .db_reader
+                .create_data_source(table, schema, &properties)
+                .await
         } else {
             self.tables
                 .files
@@ -159,21 +201,23 @@ impl ConnectorFactory for LocalConnector {
         }
     }
 
-    /// `CREATE TABLE`, `INSERT INTO` and friends write in-memory tables;
-    /// a registered file's name is refused, not looked up as a missing
-    /// in-memory table.
+    /// `CREATE TABLE`, `INSERT INTO` and friends write the open
+    /// database's tables, or in-memory tables without one (and in-memory
+    /// tables by name with one); a registered file's name is refused, not
+    /// looked up as a missing table.
     fn ddl_provider(&self) -> Option<Arc<dyn DDLProvider>> {
         let memory = self.memory.ddl_provider()?;
         Some(Arc::new(LocalDdl {
-            files: Arc::clone(&self.tables.files),
+            tables: Arc::clone(&self.tables),
             memory,
         }))
     }
 }
 
-/// The in-memory tables' writes, refusing the names of registered files.
+/// The writes of a connection: to the open database's tables, or to
+/// in-memory tables, refusing the names of registered files.
 struct LocalDdl {
-    files: Arc<FileConnectorFactory>,
+    tables: Arc<LocalTables>,
     memory: Arc<dyn DDLProvider>,
 }
 
@@ -183,11 +227,17 @@ impl fmt::Debug for LocalDdl {
     }
 }
 
+/// Where a write to an existing table goes.
+enum Target<'a> {
+    Memory(&'a dyn DDLProvider),
+    Db(&'a Database),
+}
+
 impl LocalDdl {
     /// Fails when `table` is a registered file: it can be read, not
     /// written, dropped or replaced.
     fn writable(&self, table: &TableReference) -> Result<(), ConnectorError> {
-        let Some(path) = self.files.table_path(&table.table) else {
+        let Some(path) = self.tables.files.table_path(&table.table) else {
             return Ok(());
         };
         let file = path.rsplit('/').next().unwrap_or(&path);
@@ -199,16 +249,41 @@ impl LocalDdl {
     }
 
     /// Fails when `table` names a registered file, which a new table would
-    /// hide.
+    /// hide, or (with a database open) an in-memory table.
     fn free(&self, table: &TableReference) -> Result<(), ConnectorError> {
-        match self.files.table_path(&table.table) {
-            Some(path) => Err(ConnectorError::TableAlreadyExists(format!(
+        if let Some(path) = self.tables.files.table_path(&table.table) {
+            return Err(ConnectorError::TableAlreadyExists(format!(
                 "{} (a file table, {})",
                 table.table,
                 path.rsplit('/').next().unwrap_or(&path)
-            ))),
-            None => Ok(()),
+            )));
         }
+        if self.tables.db.is_some() && self.tables.has_memory_table(&table.table) {
+            return Err(ConnectorError::TableAlreadyExists(format!(
+                "{} (an in-memory table)",
+                table.table
+            )));
+        }
+        Ok(())
+    }
+
+    /// The table a write to the existing `table` goes to: an in-memory one
+    /// by that name, else the database's.
+    fn target(&self, table: &TableReference) -> Result<Target<'_>, ConnectorError> {
+        self.writable(table)?;
+        Ok(match &self.tables.db {
+            Some(db) if !self.tables.has_memory_table(&table.table) => Target::Db(db),
+            _ => Target::Memory(self.memory.as_ref()),
+        })
+    }
+
+    /// Where a new table goes.
+    fn new_table(&self, table: &TableReference) -> Result<Target<'_>, ConnectorError> {
+        self.free(table)?;
+        Ok(match &self.tables.db {
+            Some(db) => Target::Db(db),
+            None => Target::Memory(self.memory.as_ref()),
+        })
     }
 }
 
@@ -218,13 +293,17 @@ impl DDLProvider for LocalDdl {
         table: &TableReference,
         schema: &[ColumnInfo],
     ) -> Result<(), ConnectorError> {
-        self.free(table)?;
-        self.memory.create_table(table, schema)
+        match self.new_table(table)? {
+            Target::Memory(memory) => memory.create_table(table, schema),
+            Target::Db(db) => db.create_table(table, schema),
+        }
     }
 
     fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
-        self.writable(table)?;
-        self.memory.drop_table(table)
+        match self.target(table)? {
+            Target::Memory(memory) => memory.drop_table(table),
+            Target::Db(db) => db.drop_table(table),
+        }
     }
 
     fn insert_into(
@@ -232,8 +311,10 @@ impl DDLProvider for LocalDdl {
         table: &TableReference,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<u64, ConnectorError> {
-        self.writable(table)?;
-        self.memory.insert_into(table, batches)
+        match self.target(table)? {
+            Target::Memory(memory) => memory.insert_into(table, batches),
+            Target::Db(db) => db.insert_into(table, batches),
+        }
     }
 
     fn delete_from(
@@ -241,8 +322,10 @@ impl DDLProvider for LocalDdl {
         table: &TableReference,
         predicate: Option<&str>,
     ) -> Result<u64, ConnectorError> {
-        self.writable(table)?;
-        self.memory.delete_from(table, predicate)
+        match self.target(table)? {
+            Target::Memory(memory) => memory.delete_from(table, predicate),
+            Target::Db(db) => db.delete_all(table),
+        }
     }
 
     fn create_table_as_select(
@@ -250,7 +333,41 @@ impl DDLProvider for LocalDdl {
         table: &TableReference,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<(), ConnectorError> {
-        self.free(table)?;
-        self.memory.create_table_as_select(table, batches)
+        match self.new_table(table)? {
+            Target::Memory(memory) => memory.create_table_as_select(table, batches),
+            Target::Db(db) => {
+                let schema = batches
+                    .first()
+                    .map(|batch| crate::columns_of(&batch.schema()))
+                    .transpose()
+                    .map_err(ConnectorError::UnsupportedOperation)?
+                    .unwrap_or_default();
+                db.create_table_with_rows(table, &schema, batches)
+                    .map(|_| ())
+            }
+        }
+    }
+
+    fn create_table_with_rows(
+        &self,
+        table: &TableReference,
+        schema: &[ColumnInfo],
+        batches: Vec<arrow::record_batch::RecordBatch>,
+    ) -> Result<u64, ConnectorError> {
+        match self.new_table(table)? {
+            Target::Memory(memory) => memory.create_table_with_rows(table, schema, batches),
+            Target::Db(db) => db.create_table_with_rows(table, schema, batches),
+        }
+    }
+
+    fn replace_rows(
+        &self,
+        table: &TableReference,
+        batches: Vec<arrow::record_batch::RecordBatch>,
+    ) -> Result<u64, ConnectorError> {
+        match self.target(table)? {
+            Target::Memory(memory) => memory.replace_rows(table, batches),
+            Target::Db(db) => db.replace_rows(table, batches),
+        }
     }
 }

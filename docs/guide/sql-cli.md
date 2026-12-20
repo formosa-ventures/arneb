@@ -42,6 +42,42 @@ environment variables. Queries can also read files without opening them first:
 `read_parquet('x/*.parquet')`, `read_csv(...)`, `read_json(...)` and
 `FROM 'path'` all work (see [Reading files](/sql/files)).
 
+## A database on disk
+
+`--db DIR` opens a database in the directory `DIR`, creating it when nothing
+is there. Tables made with `CREATE TABLE` and `CREATE TABLE ... AS SELECT`,
+and what `INSERT`, `DELETE` and `DROP TABLE` do to them, are kept there and
+are there again the next time:
+
+```text
+$ arneb sql --db analytics.arneb -c "CREATE TABLE trips AS SELECT * FROM 'data/trips/*.parquet'"
+$ arneb sql --db analytics.arneb -c "SELECT count(*) FROM trips"
+```
+
+Data files named on the command line still open as tables for the run, but
+are not kept in the database. Without `--db`, tables live in memory and are
+gone when `arneb sql` exits.
+
+A database is a directory of Parquet files, one directory per table under
+`data/`, plus `manifest.json`, which lists each table's columns and files.
+It is not a format of its own: any Parquet reader can read the files the
+manifest lists.
+
+- **Each statement is on disk when it returns.** A write adds a new Parquet
+  file, then replaces the manifest with a rename. A crash, a `kill -9` or a
+  full disk leaves the database as it was before the statement or after
+  it: never a table without its rows, nor half of an `INSERT`.
+- **One writer.** One `arneb sql --db` (or other connection) may have a
+  database open at a time; another fails at once with `database ... is
+  locked`. Embedded programs can open it read-only alongside each other
+  (`OpenOptions::with_read_only` in Rust, `read_only=True` in Python), but
+  not while it is open for writing.
+- **Space.** Files that a `DELETE` or `DROP TABLE` replaced, or that a
+  failed statement wrote, are deleted when the database is next opened or
+  closed. `DELETE` rewrites the rows it keeps as a new file.
+- **Not kept yet.** Views (`CREATE VIEW` is not supported yet), registered
+  files, and settings.
+
 ## Running statements
 
 | How | Runs |

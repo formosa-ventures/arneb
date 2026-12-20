@@ -1,6 +1,107 @@
 use super::*;
 use arrow::array::{Int64Array, StringArray};
 
+async fn clients() -> (tokio_postgres::Client, FlightSqlServiceClient<Channel>) {
+    let port = crate::support::pg_server(crate::support::empty_state(), |s| s).await;
+    let pg = crate::support::pg_connect(port, "user=reader").await;
+    let flight = FlightSqlServiceClient::new(connect().await);
+
+    (pg, flight)
+}
+
+#[tokio::test]
+async fn rebind_nullable_filters_and_preserve_empty_result_schemas() {
+    use arrow::array::BooleanArray;
+    use tokio_postgres::types::Type;
+
+    let (pg, mut flight) = clients().await;
+
+    let sql = "SELECT CAST($1 AS VARCHAR) AS v WHERE CAST($2 AS BOOLEAN)";
+    let pg_stmt = pg.prepare(sql).await.unwrap();
+    let mut stmt = flight.prepare(sql.into(), None).await.unwrap();
+
+    assert_eq!(pg_stmt.params(), &[Type::VARCHAR, Type::BOOL]);
+    assert_eq!(pg_stmt.columns()[0].name(), "v");
+    assert_eq!(stmt.dataset_schema().unwrap().field(0).name(), "v");
+
+    for (text, keep) in [
+        (Some("O'Brien $2  "), Some(true)),
+        (Some("hidden"), Some(false)),
+        (Some("unknown"), None),
+        (None, Some(true)),
+        (Some(""), Some(true)),
+    ] {
+        let rows = pg.query(&pg_stmt, &[&text, &keep]).await.unwrap();
+
+        stmt.set_parameters(
+            RecordBatch::try_from_iter([
+                ("text", Arc::new(StringArray::from(vec![text])) as _),
+                ("keep", Arc::new(BooleanArray::from(vec![keep])) as _),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let info = stmt.execute().await.unwrap();
+        assert_eq!(
+            &info.clone().try_decode_schema().unwrap(),
+            stmt.dataset_schema().unwrap()
+        );
+
+        let batches = read_batches(&mut flight, info).await;
+
+        let expected = usize::from(keep == Some(true));
+        assert_eq!(rows.len(), expected);
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            expected
+        );
+
+        if expected == 1 {
+            assert_eq!(rows[0].get::<_, Option<&str>>(0), text);
+            assert_eq!(
+                batches[0].column(0).as_ref(),
+                &StringArray::from(vec![text])
+            );
+        }
+    }
+
+    stmt.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn both_drivers_can_reuse_a_prepared_read_after_a_data_error() {
+    let (pg, mut flight) = clients().await;
+
+    let sql = "SELECT 42 / CAST($1 AS BIGINT) AS n";
+    let pg_stmt = pg.prepare(sql).await.unwrap();
+    let mut stmt = flight.prepare(sql.into(), None).await.unwrap();
+
+    let params =
+        |n| RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![n])) as _)]).unwrap();
+
+    let err = pg.query_one(&pg_stmt, &[&0i64]).await.unwrap_err();
+    assert_eq!(err.code().unwrap().code(), "22012");
+
+    stmt.set_parameters(params(0)).unwrap();
+    let info = stmt.execute().await.unwrap();
+    let err = read_stream_error(&mut flight, info).await;
+
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.metadata().get("x-arneb-sqlstate").unwrap(), "22012");
+
+    let row = pg.query_one(&pg_stmt, &[&6i64]).await.unwrap();
+
+    stmt.set_parameters(params(6)).unwrap();
+    let info = stmt.execute().await.unwrap();
+    let batches = read_batches(&mut flight, info).await;
+
+    assert_eq!(row.get::<_, i64>("n"), 7);
+    assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![7]));
+
+    stmt.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn bind_and_rebind_without_recording_values() {
     let (port, fixture) = serve().await;
@@ -99,6 +200,75 @@ async fn text_null_and_wrong_parameter_counts() {
         Code::InvalidArgument
     );
     stmt.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pgwire_and_flight_agree_on_parameter_positions_and_types() {
+    use arrow::datatypes::DataType;
+    use tokio_postgres::types::Type;
+
+    let (pg, mut flight) = clients().await;
+
+    let sql = "SELECT CAST($2 AS BIGINT) AS n, CAST($1 AS VARCHAR) AS v, \
+               CAST($2 AS BIGINT) AS again, '$7' AS \"$8\" /* $9 */";
+
+    let statement = pg.prepare(sql).await.unwrap();
+    assert_eq!(statement.params(), &[Type::VARCHAR, Type::INT8]);
+
+    let mut prepared = flight.prepare(sql.into(), None).await.unwrap();
+    let schema = prepared.parameter_schema().unwrap();
+
+    assert_eq!(schema.fields().len(), 2);
+    assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+    assert_eq!(schema.field(1).data_type(), &DataType::Int64);
+
+    let text = "it's $2";
+    let row = pg.query_one(&statement, &[&text, &42i64]).await.unwrap();
+
+    prepared
+        .set_parameters(
+            RecordBatch::try_from_iter([
+                ("s", Arc::new(StringArray::from(vec![text])) as _),
+                ("i", Arc::new(Int64Array::from(vec![42])) as _),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+    let info = prepared.execute().await.unwrap();
+    let batches = read_batches(&mut flight, info).await;
+    assert_eq!(batches.len(), 1);
+
+    let batch = &batches[0];
+
+    for i in [0, 2] {
+        assert_eq!(row.get::<_, i64>(i), 42);
+        assert_eq!(batch.column(i).as_ref(), &Int64Array::from(vec![42]));
+    }
+
+    for (i, expected) in [(1, text), (3, "$7")] {
+        assert_eq!(row.get::<_, String>(i), expected);
+        assert_eq!(batch.column(i).as_ref(), &StringArray::from(vec![expected]));
+    }
+
+    prepared.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn conflicting_parameter_types_report_a_type_error() {
+    let mut client = FlightSqlServiceClient::new(connect().await);
+
+    let error = client
+        .prepare(
+            "SELECT n FROM numbers WHERE n = $1 AND $1 = DATE '2020-01-01'".into(),
+            None,
+        )
+        .await
+        .expect_err("a parameter cannot be both an integer and a date");
+
+    let status = Status::from(error);
+    assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+    assert_eq!(status.metadata().get("x-arneb-sqlstate").unwrap(), "42804");
 }
 
 #[tokio::test]

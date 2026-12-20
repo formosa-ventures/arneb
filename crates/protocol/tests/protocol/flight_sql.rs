@@ -125,6 +125,27 @@ async fn connect() -> Channel {
         .unwrap()
 }
 
+async fn read_stream_error(
+    client: &mut FlightSqlServiceClient<Channel>,
+    info: FlightInfo,
+) -> Status {
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let mut stream = client
+        .inner_mut()
+        .do_get(ticket)
+        .await
+        .unwrap()
+        .into_inner();
+
+    loop {
+        match stream.message().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("error stream ended successfully"),
+            Err(status) => return status,
+        }
+    }
+}
+
 async fn read_batches(
     client: &mut FlightSqlServiceClient<Channel>,
     mut info: FlightInfo,
@@ -550,7 +571,7 @@ async fn serve_tls_with_auth(
     (port, state)
 }
 
-async fn run_driver(cmd: &mut tokio::process::Command) {
+async fn run_driver(cmd: &mut tokio::process::Command, one_row_reads: usize) {
     let pki = crate::support::TestPki::new();
     let ca = pki.dir.join("ca.pem");
     std::fs::write(&ca, &pki.ca_pem).unwrap();
@@ -580,9 +601,13 @@ async fn run_driver(cmd: &mut tokio::process::Command) {
         assert!(status.success(), "driver exited with {status}");
 
         let history = state.engine.query_tracker().list_queries(None);
-        let mut counts: Vec<_> = history.iter().map(|q| q.rows.unwrap()).collect();
-        counts.sort_unstable();
-        assert_eq!(counts, [0, 0, 1, 1, 1, 1]);
+
+        assert_eq!(history.len(), one_row_reads + 2);
+        assert_eq!(history.iter().filter(|q| q.rows == Some(0)).count(), 2);
+        assert_eq!(
+            history.iter().filter(|q| q.rows == Some(1)).count(),
+            one_row_reads
+        );
 
         for query in history {
             assert_eq!(query.source, "flight_sql");
@@ -600,7 +625,11 @@ async fn run_driver(cmd: &mut tokio::process::Command) {
 async fn python_adbc() {
     let python =
         std::env::var_os("ARNEB_FLIGHT_SQL_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    run_driver(tokio::process::Command::new(python).arg("tests/protocol/flight_sql/adbc.py")).await;
+    run_driver(
+        tokio::process::Command::new(python).arg("tests/protocol/flight_sql/adbc.py"),
+        9,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -613,6 +642,7 @@ async fn java_jdbc() {
             .args(["--add-opens=java.base/java.nio=ALL-UNNAMED", "-cp"])
             .arg(jar)
             .arg("tests/protocol/flight_sql/Jdbc.java"),
+        4,
     )
     .await;
 }

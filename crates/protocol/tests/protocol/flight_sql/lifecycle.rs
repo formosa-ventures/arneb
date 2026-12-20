@@ -791,19 +791,7 @@ async fn planning_errors_and_data_errors_retain_sqlstate() {
     }
 
     let info = client.execute("SELECT 42 / 0".into(), None).await.unwrap();
-    let mut stream = client
-        .inner_mut()
-        .do_get(info.endpoint[0].ticket.clone().unwrap())
-        .await
-        .unwrap()
-        .into_inner();
-    let err = loop {
-        match stream.message().await {
-            Ok(Some(_)) => continue,
-            Ok(None) => panic!("error stream ended successfully"),
-            Err(e) => break e,
-        }
-    };
+    let err = read_stream_error(&mut client, info).await;
 
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(err.message().contains("22012"));

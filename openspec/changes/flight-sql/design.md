@@ -142,6 +142,32 @@ Each submitted execution holds a reference to its binding. Rebinding, closing
 or expiring the handle drops the handle's reference. The reservation remains
 until the last execution using that binding also releases its reference.
 
+Flight SQL and pgwire share numbered placeholder detection and the planner's
+one-based parameter type hints. Both cache placeholder positions and the
+highest index at preparation time. Only Flight SQL normalizes `?` placeholders.
+The highest index determines the slot count. Flight SQL limits it to 1,024.
+pgwire rejects counts above 65,535 with SQLSTATE `54000` before building a
+ParameterDescription. PG portal description and execution decode values
+through the same path. Both Describe and Bind prefer explicit client OIDs.
+The expected count includes slots declared by Parse, even unused ones.
+Bind rejects a count mismatch with `08P01` before creating a portal.
+When pgwire infers binary input types, it reuses the unbound
+description for result columns within that request. Direct parameter
+projections keep their declared OIDs through sorting, grouping and limits.
+
+The [shared NUMERIC decoder](../../../crates/common/src/pg_numeric.rs)
+converts PostgreSQL base-10,000 digits to an unscaled integer. pgwire Bind
+keeps the wire scale. The PostgreSQL COPY reader supplies the mapped column's
+precision and scale and rejects conversions that require rounding. Text
+NUMERIC parameters use the same integer and scale representation. The pgwire
+handler maps conversion failures to SQLSTATEs. Flight SQL receives Arrow
+`Decimal128` arrays directly and has its own parameter conversion path.
+
+The planner collects direct cast hints separately. After resolving arithmetic
+and comparison constraints it fills any missing parameter types with those
+hints, then defaults unresolved positions to text. Conflicting constraints
+return SQLSTATE `42804` and Flight SQL `INVALID_ARGUMENT`.
+
 Flight SQL builds local snapshots of `information_schema` and
 `system.runtime.queries` from the session's filtered catalogs and tracker.
 
@@ -297,8 +323,10 @@ cargo test --locked -p arneb-server --bin arneb -- \
 
 Linux CI runs both external tests with Python 3.12 and JDK 21. Each driver
 checks result values and column discovery with anonymous and authenticated
-connections. The tracker records four one-row reads and two empty reads per
-connection. For `WHERE false` and `LIMIT 0`, the native client checks that
+connections. Per connection the tracker records two empty reads and four
+one-row reads for JDBC or nine for ADBC. The additional ADBC cases cover
+timestamp and decimal text, untyped nulls and repeated parameters in both
+projection orders. For `WHERE false` and `LIMIT 0`, the native client checks that
 the planned schema matches preparation, GetSchema, GetFlightInfo and the
 single schema frame returned by DoGet. Flight SQL JDBC 18.3.0 reported
 duplicate columns for these empty results. CI uses 20.0.0 and checks column

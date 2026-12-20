@@ -2,6 +2,8 @@
 
 import os
 import sys
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 import adbc_driver_flightsql.dbapi as dbapi
@@ -39,6 +41,18 @@ with dbapi.connect(
         cursor.execute("SELECT n FROM numbers WHERE n = ?", (17,))
         if cursor.fetch_arrow_table().to_pydict() != {"n": [17]}:
             raise AssertionError("parameter binding failed")
+
+        for expr, value, expected in [
+            ("CAST($1 AS TIMESTAMP)", "2020-01-01 01:02:03", (datetime(2020, 1, 1, 1, 2, 3),)),
+            ("CAST($1 AS DECIMAL(8,2))", "12.34", (Decimal("12.34"),)),
+            ("CAST($1 AS SMALLINT)", None, (None,)),
+            ("CAST($1 AS VARCHAR), $1 + 1", 42, ("42", 43)),
+            ("$1 + 1, CAST($1 AS VARCHAR)", 42, (43, "42")),
+        ]:
+            cursor.execute(f"SELECT {expr}", (value,))
+            rows = cursor.fetchall()
+            if rows != [expected]:
+                raise AssertionError(f"{expr} returned {rows!r}")
 
         for sql, names in [
             ("SELECT 1 AS a, 2 AS b, 3 AS c WHERE false", ["a", "b", "c"]),

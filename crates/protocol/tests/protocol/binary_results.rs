@@ -357,6 +357,141 @@ async fn raw_connect(port: u16) -> TcpStream {
     stream
 }
 
+fn parse_and_bind(sql: &str, oids: &[u32], formats: &[i16], params: &[&[u8]]) -> BytesMut {
+    let mut out = BytesMut::new();
+    frontend::parse("", sql, oids.iter().copied(), &mut out).unwrap();
+    frontend::bind(
+        "",
+        "",
+        formats.iter().copied(),
+        params.iter(),
+        |value, buf| {
+            buf.extend_from_slice(value);
+            Ok(postgres_protocol::IsNull::No)
+        },
+        std::iter::empty(),
+        &mut out,
+    )
+    .map_err(|_| "bind")
+    .unwrap();
+    out
+}
+
+// Send Bind without Execute to check that the server rejects invalid portals.
+async fn bind_only(
+    stream: &mut TcpStream,
+    sql: &str,
+    formats: &[i16],
+    params: &[&[u8]],
+) -> Vec<backend::Message> {
+    let mut out = parse_and_bind(sql, &[], formats, params);
+    frontend::sync(&mut out);
+
+    exchange(stream, out).await
+}
+
+#[tokio::test]
+async fn declared_text_inputs_are_checked_before_sql_coercion() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (ty, input, expected) in [
+        (Type::INT4, "1.5", Err("22P02")),
+        (Type::INT2, "32768", Err("22003")),
+        (Type::INT8, "9223372036854775808", Err("22003")),
+        (Type::BOOL, "foo", Err("22P02")),
+        (Type::FLOAT8, "foo", Err("22P02")),
+        (Type::NUMERIC, "foo", Err("22P02")),
+        (Type::NUMERIC, "1.2.3", Err("22P02")),
+        (Type::NUMERIC, "1e38", Err("22003")),
+        (
+            Type::NUMERIC,
+            "12345678901234567890123456789012345678",
+            Ok("12345678901234567890123456789012345678"),
+        ),
+        (Type::NUMERIC, "-001.2300", Ok("-1.2300")),
+        (Type::NUMERIC, "1e-20", Ok("0.00000000000000000001")),
+        (Type::NUMERIC, "1.2e+3", Ok("1200")),
+        (Type::INT4, " +42 ", Ok("42")),
+    ] {
+        let mut out = parse_and_bind("SELECT $1 AS v", &[ty.oid()], &[0], &[input.as_bytes()]);
+        frontend::execute("", 0, &mut out).unwrap();
+        frontend::sync(&mut out);
+
+        let messages = exchange(&mut stream, out).await;
+
+        let actual = messages.iter().find_map(|m| match m {
+            backend::Message::ErrorResponse(body) => {
+                let code = body
+                    .fields()
+                    .find(|f| Ok(f.type_() == b'C'))
+                    .unwrap()
+                    .unwrap();
+                Some(Err(std::str::from_utf8(code.value_bytes())
+                    .unwrap()
+                    .to_owned()))
+            }
+            backend::Message::DataRow(row) => {
+                let range = row.ranges().next().unwrap().unwrap().unwrap();
+                Some(Ok(std::str::from_utf8(&row.buffer()[range]).unwrap()))
+            }
+            _ => None,
+        });
+
+        assert_eq!(
+            actual,
+            Some(expected.map_err(str::to_owned)),
+            "{ty} input {input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bind_rejects_missing_and_extra_parameters_before_execution() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, formats, values) in [
+        ("SELECT $1", &[][..], &[][..]),
+        ("SELECT 1", &[], &[b"1".as_slice()][..]),
+        ("SELECT $1", &[], &[b"1".as_slice(), b"2".as_slice()]),
+        ("SELECT $1, $1, $2", &[0], &[b"1".as_slice()]),
+        ("SELECT $1", &[0, 1], &[b"1".as_slice()]),
+        ("", &[], &[b"1".as_slice()]),
+    ] {
+        let messages = bind_only(&mut stream, sql, formats, values).await;
+
+        assert!(!messages
+            .iter()
+            .any(|m| matches!(m, backend::Message::BindComplete)));
+
+        let error = messages
+            .iter()
+            .find_map(|m| match m {
+                backend::Message::ErrorResponse(body) => Some(body),
+                _ => None,
+            })
+            .expect("Bind must reject the request before Execute");
+
+        let code = error
+            .fields()
+            .find(|field| Ok(field.type_() == b'C'))
+            .unwrap()
+            .unwrap();
+        assert_eq!(code.value_bytes(), b"08P01", "{sql}");
+    }
+
+    let messages = bind_only(&mut stream, "SELECT $1, $1, '$2'", &[0], &[b"ok"]).await;
+    assert!(messages
+        .iter()
+        .any(|m| matches!(m, backend::Message::BindComplete)));
+
+    let (_, row) = bound_query(&mut stream, "SELECT 1", &[0]).await.unwrap();
+    assert_eq!(row, [Some(b"1".to_vec())]);
+}
+
 /// Parse + Bind (`result_formats`) + Describe portal + Execute + Sync of
 /// `sql`: the RowDescription format codes and the first DataRow's cells.
 async fn bound_query(

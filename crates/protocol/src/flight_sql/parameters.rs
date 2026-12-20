@@ -34,6 +34,10 @@ pub(super) fn schema(query: &ReadQuery, count: usize) -> Result<SchemaRef, Statu
     Ok(Schema::new(fields).into())
 }
 
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
     use DataType::*;
     let sql_type = match expected {
@@ -46,41 +50,43 @@ fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
         Float64 => "DOUBLE",
         Utf8 | LargeUtf8 | Utf8View => "VARCHAR",
         Date32 => "DATE",
+        Timestamp(_, None) => "TIMESTAMP",
         Decimal128(p, s) if *s >= 0 => return typed_decimal(column, *p, *s),
         _ => return Err(Status::unimplemented("unsupported parameter type")),
     };
 
-    let value = if column.is_null(0) {
+    // Arrow NullArray has no physical null bitmap.
+    let value = if column.logical_null_count() != 0 {
         "NULL".into()
     } else {
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let text = || {
             arrow::util::display::array_value_to_string(column, 0)
                 .map_err(|_| Status::invalid_argument("invalid parameter"))
         };
 
         match column.data_type() {
-            Utf8 => quote(
+            Utf8 => quoted(
                 column
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .unwrap()
                     .value(0),
             ),
-            LargeUtf8 => quote(
+            LargeUtf8 => quoted(
                 column
                     .as_any()
                     .downcast_ref::<LargeStringArray>()
                     .unwrap()
                     .value(0),
             ),
-            Utf8View => quote(
+            Utf8View => quoted(
                 column
                     .as_any()
                     .downcast_ref::<StringViewArray>()
                     .unwrap()
                     .value(0),
             ),
+            Timestamp(_, None) => quoted(&text()?.replace('T', " ")),
             Date32
             | Boolean
             | Int8
@@ -93,7 +99,7 @@ fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
             | UInt64
             | Float32
             | Float64
-            | Decimal128(_, _) => quote(&text()?),
+            | Decimal128(_, _) => quoted(&text()?),
             _ => return Err(Status::unimplemented("unsupported parameter array")),
         }
     };
@@ -102,19 +108,19 @@ fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
 }
 
 fn typed_decimal(column: &dyn Array, p: u8, s: i8) -> Result<String, Status> {
-    let value = if column.is_null(0) {
+    let value = if column.logical_null_count() != 0 {
         "NULL".to_string()
     } else {
-        if !matches!(
-            column.data_type(),
-            DataType::Decimal128(_, _) | DataType::Int32 | DataType::Int64
-        ) {
-            return Err(Status::invalid_argument("expected a decimal parameter"));
-        }
-
         let text = arrow::util::display::array_value_to_string(column, 0)
             .map_err(|_| Status::invalid_argument("invalid decimal"))?;
-        format!("DECIMAL '{text}'")
+
+        match column.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => quoted(&text),
+            DataType::Decimal128(_, _) | DataType::Int32 | DataType::Int64 => {
+                format!("DECIMAL '{text}'")
+            }
+            _ => return Err(Status::invalid_argument("expected a decimal parameter")),
+        }
     };
 
     Ok(format!("CAST({value} AS DECIMAL({p},{s}))"))

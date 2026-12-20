@@ -1,5 +1,11 @@
 //! `$N` parameter binding.
 
+use arneb_sql_parser::DollarPlaceholder;
+
+fn highest_index(positions: &[DollarPlaceholder]) -> usize {
+    positions.iter().map(|p| p.number).max().unwrap_or(0)
+}
+
 /// Substitute `$1`, `$2`, ... placeholders with parameter values, each
 /// already a SQL literal. Shared by pgwire's extended protocol and the
 /// embedding API's prepared statements.
@@ -17,16 +23,30 @@ pub fn bind_parameters(sql: &str, params: &[String]) -> String {
     render(sql, &placeholders, params, sql.len())
 }
 
-/// A prepared read's numbered SQL and the byte ranges to replace on each bind.
+/// A prepared statement's numbered SQL and the byte ranges to replace on each bind.
 pub struct ParameterTemplate {
     sql: std::sync::Arc<str>,
-    positions: Vec<arneb_sql_parser::DollarPlaceholder>,
+    positions: Vec<DollarPlaceholder>,
+    count: usize,
 }
 
 impl ParameterTemplate {
     /// Normalize positional parameters once, preserving quoted text and comments.
     pub fn parse(sql: &str) -> Result<Self, arneb_common::error::ParseError> {
         let (sql, positions) = arneb_sql_parser::number_question_marks(sql)?;
+        Self::new(sql.into(), positions)
+    }
+
+    /// Cache only numbered placeholders for pgwire, leaving question marks intact.
+    pub fn numbered(sql: &str) -> Result<Self, arneb_common::error::ParseError> {
+        let positions = arneb_sql_parser::dollar_placeholders(sql)?;
+        Self::new(sql.into(), positions)
+    }
+
+    fn new(
+        sql: std::sync::Arc<str>,
+        positions: Vec<DollarPlaceholder>,
+    ) -> Result<Self, arneb_common::error::ParseError> {
         if positions.iter().any(|p| p.number == 0) {
             return Err(arneb_common::error::ParseError::InvalidSyntax(
                 "parameter indices start at 1".into(),
@@ -34,7 +54,8 @@ impl ParameterTemplate {
         }
 
         Ok(Self {
-            sql: sql.into(),
+            sql,
+            count: highest_index(&positions),
             positions,
         })
     }
@@ -46,7 +67,12 @@ impl ParameterTemplate {
 
     /// The highest parameter number, or zero for a read with no parameters.
     pub fn count(&self) -> usize {
-        self.positions.iter().map(|p| p.number).max().unwrap_or(0)
+        self.count
+    }
+
+    /// Substitute preformatted literals using the cached byte ranges.
+    pub fn bind_literals(&self, values: &[String]) -> String {
+        render(&self.sql, &self.positions, values, self.sql.len())
     }
 
     /// Reserve the exact output size before allocating or substituting literals.
@@ -69,7 +95,7 @@ impl ParameterTemplate {
 
 fn render(
     sql: &str,
-    placeholders: &[arneb_sql_parser::DollarPlaceholder],
+    placeholders: &[DollarPlaceholder],
     params: &[String],
     capacity: usize,
 ) -> String {
@@ -96,12 +122,29 @@ fn render(
 /// three, as in PostgreSQL). `None` when the SQL does not tokenize.
 pub fn parameter_count(sql: &str) -> Option<usize> {
     let placeholders = arneb_sql_parser::dollar_placeholders(sql).ok()?;
-    Some(placeholders.iter().map(|p| p.number).max().unwrap_or(0))
+    Some(highest_index(&placeholders))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_template_reuses_positions_without_normalizing_question_marks() {
+        let query = ParameterTemplate::numbered("SELECT $2, ?, $1, $2, '$8' /* $5 */").unwrap();
+        assert_eq!(query.count(), 2);
+
+        for value in ["1", "'$2'", "NULL"] {
+            let args = [value.to_owned(), "42".to_owned()];
+
+            assert_eq!(
+                query.bind_literals(&args),
+                format!("SELECT 42, ?, {value}, 42, '$8' /* $5 */")
+            );
+        }
+
+        assert!(ParameterTemplate::numbered("SELECT $0").is_err());
+    }
 
     #[test]
     fn cached_bindings_reserve_the_exact_rendered_size() {

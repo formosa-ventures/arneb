@@ -65,9 +65,18 @@ and leaves the first upload in progress.
 Each upload and the resulting SQL are limited to 2 MiB, with at most 1,024
 parameters.
 
-The parameter schema uses the types inferred during preparation. A parameter
-with no inferred type defaults to `Utf8`. Use an explicit SQL cast to request
-a different type. All supported parameter types accept nulls.
+Flight SQL and pgwire use the same SQL tokenizer for numbered parameters.
+The highest index determines the number of slots. Repeated references to
+`$1` share one value. Quoted text, quoted identifiers and comments do not
+add slots.
+
+Comparisons and arithmetic determine the input type before the planner
+considers direct casts such as `CAST($1 AS BIGINT)`. For example,
+`SELECT CAST($1 AS VARCHAR), $1 + 1` takes a numeric input in either
+column order. When only direct casts supply a type, the first one sets the
+input type. Incompatible requirements return SQLSTATE `42804` and Flight SQL
+reports `INVALID_ARGUMENT`. Without a type hint, Flight SQL uses `Utf8`.
+All supported parameter types accept nulls, including Arrow `Null` values.
 
 | Parameter | Supported Arrow types |
 |---|---|
@@ -76,10 +85,12 @@ a different type. All supported parameter types accept nulls.
 | Floating point | `Float32`, `Float64` |
 | Text | `Utf8`, `LargeUtf8`, `Utf8View` |
 | Date | `Date32` |
+| Timestamp | `Timestamp` without a time zone |
 | Decimal | `Decimal128` with a nonnegative scale |
 
-For a decimal parameter, send non-null values as `Decimal128`, `Int32` or
-`Int64`. For other parameter types the server also accepts unsigned integer
+Timestamp and decimal parameters also accept text values such as
+`2020-01-01 01:02:03` and `12.34`. Decimal parameters accept `Int32` and
+`Int64` inputs. For other parameter types the server also accepts unsigned integer
 arrays and casts the values to the parameter type.
 
 Table names follow the catalog's visibility rules. For example, a user with
@@ -306,9 +317,29 @@ subscripts, field access, untyped literals) and
   COMMIT`) are refused; drivers send them one at a time.
 - **`JOIN … USING`** works with `INNER` and `LEFT` joins. `RIGHT` / `FULL`
   joins with `USING`, and `NATURAL JOIN`, are refused.
-- **Binary parameters** other than integers, floats, booleans, text, dates
-  and timestamps (for example `bytea`, `uuid`, `numeric`) are refused with
-  SQLSTATE `0A000`; send them in text format.
+- **Prepared statements.** Describe and Bind honor explicit parameter types
+  from Parse. The planner infers types for unspecified slots. A directly
+  selected parameter keeps its declared type through `ORDER BY`, `LIMIT`
+  and `DISTINCT`. An explicit SQL cast sets the result column's type.
+  Bind checks the number of values before creating a portal. Missing or
+  extra values return SQLSTATE `08P01`.
+- **Text parameters.** A declared integer requires an integer value.
+  For example, sending `1.5` as `int4` returns `22P02`.
+- **Exact decimals.** For a parameter declared as PostgreSQL `numeric`
+  (OID 1700), pgwire accepts decimal text, exponent notation and binary
+  values. It preserves the input scale before applying any SQL cast.
+  For example, `12.3400` has scale 4 and `1.20e-2` has scale 4 as well
+  (`0.0120`). The [PostgreSQL connector's scale setting](/connectors/postgresql)
+  applies only when reading tables.
+
+  Precision and scale must each fit within 38 digits. Malformed text returns
+  `22P02`, malformed binary data returns `22P03` and values outside the
+  supported range return `22003`. A `numeric` NaN or infinity returns `0A000`.
+  These rules apply to exact decimals. PostgreSQL `float4` and `float8`
+  use separate floating-point conversions.
+- **Binary parameters** support integers, floats, booleans, text, dates,
+  timestamps and finite `numeric` values. Send unsupported binary types
+  such as `bytea` and `uuid` as text.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
   format per column. pgJDBC switches a statement to binary results from its

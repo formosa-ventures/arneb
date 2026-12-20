@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 
 use crate::coop::TimeSlice;
+use crate::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use crate::operator::ExecutionPlan;
 
 fn build_schema(cols: &[ColumnInfo]) -> Arc<Schema> {
@@ -38,6 +39,11 @@ struct BitSet {
 }
 
 impl BitSet {
+    /// Heap bytes a `BitSet::new(bits)` allocates.
+    fn bytes_for(bits: usize) -> usize {
+        bits.div_ceil(64) * std::mem::size_of::<u64>()
+    }
+
     fn new(bits: usize) -> Self {
         Self {
             words: vec![0u64; bits.div_ceil(64)],
@@ -60,8 +66,80 @@ impl BitSet {
 
 /// Set of distinct rows under SQL `IS NOT DISTINCT FROM` equality
 /// (column-by-column equality with `NULL = NULL` and `NULL != non-NULL`).
+///
+/// Everything the set keeps is reserved against the query's memory pool
+/// (#564): the row bytes, `offsets`, `hashes` and the hash table are
+/// counted by allocated capacity, not length, and each growth is reserved
+/// before it is made. While a `Vec` or the table reallocates, the old and
+/// the new allocation are both live, so the reservation briefly holds both.
+/// A refused growth fails with the pool's `ResourceExhausted` error
+/// (SQLSTATE `53200`); the set does not spill. The reservation is released
+/// when the set is dropped, i.e. when the operator's stream ends or is
+/// dropped.
 struct RowSet {
     storage: RowSetStorage,
+    reservation: MemoryReservation,
+}
+
+/// Smallest allocation, in bytes, a reserved `Vec` growth asks for, so a
+/// small set does not call the pool once per doubling from one element.
+const MIN_RESERVED_GROWTH_BYTES: usize = 1024;
+
+/// Grows `v` to hold `additional` more elements, reserving the new
+/// allocation in `reservation` before making it.
+///
+/// Doubles like `Vec` does, but explicitly, so the reserved bytes equal the
+/// capacity. During the reallocation the old and the new buffer coexist, so
+/// both are reserved until the old one is gone.
+fn grow_vec_reserved<T>(
+    v: &mut Vec<T>,
+    additional: usize,
+    reservation: &mut MemoryReservation,
+) -> Result<(), ExecutionError> {
+    if v.capacity() - v.len() >= additional {
+        return Ok(());
+    }
+    let elem = std::mem::size_of::<T>().max(1);
+    let old_cap = v.capacity();
+    let new_cap = (v.len() + additional)
+        .max(old_cap.saturating_mul(2))
+        .max(MIN_RESERVED_GROWTH_BYTES / elem);
+    reservation.try_grow(new_cap * elem)?;
+    v.reserve_exact(new_cap - v.len());
+    reservation.shrink(old_cap * elem);
+    // `reserve_exact` may round up; the memory already exists, so count it.
+    if v.capacity() > new_cap {
+        reservation.grow((v.capacity() - new_cap) * elem);
+    }
+    Ok(())
+}
+
+/// Makes room for one more entry in `table`, reserving its growth first.
+///
+/// `HashTable::entry` reserves one slot before it looks the key up, so the
+/// table only ever grows here. The new size is estimated as twice the old
+/// one, reserved alongside the old table while it rehashes, then corrected
+/// to the real allocation.
+fn grow_table_reserved(
+    table: &mut hashbrown::HashTable<u32>,
+    hashes: &[u64],
+    reservation: &mut MemoryReservation,
+) -> Result<(), ExecutionError> {
+    if table.len() < table.capacity() {
+        return Ok(());
+    }
+    let old = table.allocation_size();
+    let estimate = old.saturating_mul(2).max(MIN_RESERVED_GROWTH_BYTES);
+    reservation.try_grow(estimate)?;
+    table.reserve(1, |&id| hashes[id as usize]);
+    let new = table.allocation_size();
+    reservation.shrink(old);
+    if new > estimate {
+        reservation.grow(new - estimate);
+    } else {
+        reservation.shrink(estimate - new);
+    }
+    Ok(())
 }
 
 // Each operator builds one set. Keeping Flat inline avoids an extra allocation.
@@ -81,14 +159,39 @@ enum RowSetStorage {
         hashes: Vec<u64>,
         table: hashbrown::HashTable<u32>,
         state: RandomState,
+        /// Bytes of `converter` and `scratch` last counted in the reservation.
+        /// `scratch` is reused across batches and keeps the capacity of the
+        /// largest one, so it is part of the set's footprint.
+        encoder_bytes: usize,
     },
 }
 
+/// Re-counts the encoder (`converter` + `scratch`) after `scratch` was
+/// filled. The encoding is already done by then: its size is only known
+/// afterwards, and it is bounded by one input batch.
+fn sync_encoder_bytes(
+    converter: &RowConverter,
+    scratch: &Rows,
+    encoder_bytes: &mut usize,
+    reservation: &mut MemoryReservation,
+) -> Result<(), ExecutionError> {
+    let now = converter.size() + scratch.size();
+    if now > *encoder_bytes {
+        reservation.try_grow(now - *encoder_bytes)?;
+    } else {
+        reservation.shrink(*encoder_bytes - now);
+    }
+    *encoder_bytes = now;
+    Ok(())
+}
+
 impl RowSet {
-    fn new(schema: &Schema) -> Result<Self, ExecutionError> {
+    /// Creates an empty set whose memory is reserved in `reservation`.
+    fn new(schema: &Schema, reservation: MemoryReservation) -> Result<Self, ExecutionError> {
         if schema.fields().is_empty() {
             return Ok(Self {
                 storage: RowSetStorage::ZeroCol { present: false },
+                reservation,
             });
         }
         let state = RandomState::with_seeds(
@@ -104,17 +207,36 @@ impl RowSet {
             .collect();
         let converter = RowConverter::new(fields)?;
         let scratch = converter.empty_rows(0, 0);
+        let mut reservation = reservation;
+        let mut encoder_bytes = 0;
+        sync_encoder_bytes(&converter, &scratch, &mut encoder_bytes, &mut reservation)?;
+        let mut offsets = Vec::new();
+        grow_vec_reserved(&mut offsets, 1, &mut reservation)?;
+        offsets.push(0);
         Ok(Self {
             storage: RowSetStorage::Flat {
                 converter,
                 scratch,
                 buffer: Vec::new(),
-                offsets: vec![0],
+                offsets,
                 hashes: Vec::new(),
                 table: hashbrown::HashTable::new(),
                 state,
+                encoder_bytes,
             },
+            reservation,
         })
+    }
+
+    /// Reserves `bytes` the caller is about to allocate for state that lives
+    /// as long as the set (INTERSECT's emitted bitset).
+    fn try_reserve_extra(&mut self, bytes: usize) -> Result<(), ExecutionError> {
+        self.reservation.try_grow(bytes)
+    }
+
+    #[cfg(test)]
+    fn reserved_bytes(&self) -> usize {
+        self.reservation.size()
     }
 
     fn len(&self) -> usize {
@@ -153,6 +275,7 @@ impl RowSet {
         if num_rows == 0 {
             return Ok(());
         }
+        let reservation = &mut self.reservation;
         match &mut self.storage {
             RowSetStorage::ZeroCol { present } => {
                 if !*present {
@@ -169,15 +292,18 @@ impl RowSet {
                 hashes,
                 table,
                 state,
+                encoder_bytes,
             } => {
                 scratch.clear();
                 converter.append(scratch, cols).map_err(|e| {
                     ExecutionError::InvalidOperation(format!("RowConverter encode: {e}"))
                 })?;
+                sync_encoder_bytes(converter, scratch, encoder_bytes, reservation)?;
                 for i in 0..num_rows {
                     let row = scratch.row(i);
                     let row_bytes: &[u8] = row.as_ref();
                     let hash = state.hash_one(row_bytes);
+                    grow_table_reserved(table, hashes, reservation)?;
                     let offsets_ref = &*offsets;
                     let buffer_ref = &*buffer;
                     let hashes_ref = &*hashes;
@@ -194,6 +320,9 @@ impl RowSet {
                                 "set operation distinct row count exceeded u32::MAX".to_string(),
                             )
                         })?;
+                        grow_vec_reserved(buffer, row_bytes.len(), reservation)?;
+                        grow_vec_reserved(offsets, 1, reservation)?;
+                        grow_vec_reserved(hashes, 1, reservation)?;
                         buffer.extend_from_slice(row_bytes);
                         offsets.push(buffer.len());
                         hashes.push(hash);
@@ -221,6 +350,7 @@ impl RowSet {
         if num_rows == 0 || *remaining == 0 {
             return Ok(());
         }
+        let reservation = &mut self.reservation;
         match &mut self.storage {
             RowSetStorage::ZeroCol { present } => {
                 if *present && emitted.test_and_set(0) {
@@ -236,12 +366,14 @@ impl RowSet {
                 offsets,
                 table,
                 state,
+                encoder_bytes,
                 ..
             } => {
                 scratch.clear();
                 converter.append(scratch, cols).map_err(|e| {
                     ExecutionError::InvalidOperation(format!("RowConverter encode: {e}"))
                 })?;
+                sync_encoder_bytes(converter, scratch, encoder_bytes, reservation)?;
                 for i in 0..num_rows {
                     let row = scratch.row(i);
                     let row_bytes: &[u8] = row.as_ref();
@@ -475,11 +607,14 @@ impl RecordBatchStream for UnionAllStream {
 #[derive(Debug)]
 pub(crate) struct DistinctExec {
     child: Arc<dyn ExecutionPlan>,
+    /// Pool the set of distinct rows is reserved against (consumer
+    /// `DistinctExec`).
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 impl DistinctExec {
-    pub(crate) fn new(child: Arc<dyn ExecutionPlan>) -> Self {
-        Self { child }
+    pub(crate) fn new(child: Arc<dyn ExecutionPlan>, memory_pool: Arc<dyn MemoryPool>) -> Self {
+        Self { child, memory_pool }
     }
 }
 
@@ -506,8 +641,9 @@ impl ExecutionPlan for DistinctExec {
         let mut input = self.child.execute(0).await?;
         let output_schema = build_schema(&self.child.schema());
         let stream_schema = output_schema.clone();
+        let reservation = MemoryConsumer::new("DistinctExec").register(self.memory_pool.clone());
         let stream = async_stream::try_stream! {
-            let mut seen = RowSet::new(&stream_schema)?;
+            let mut seen = RowSet::new(&stream_schema, reservation)?;
             let mut indices = Vec::new();
             let mut slice = TimeSlice::new();
             while let Some(batch_res) = input.next().await {
@@ -543,11 +679,21 @@ impl ExecutionPlan for DistinctExec {
 pub(crate) struct IntersectExec {
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
+    /// Pool the row set is reserved against (consumer `IntersectExec.right`).
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 impl IntersectExec {
-    pub(crate) fn new(left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>) -> Self {
-        Self { left, right }
+    pub(crate) fn new(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            memory_pool,
+        }
     }
 }
 
@@ -573,7 +719,9 @@ impl ExecutionPlan for IntersectExec {
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let output_schema = build_schema(&self.left.schema());
         let mut right_stream = self.right.execute(0).await?;
-        let mut right_set = RowSet::new(&output_schema)?;
+        let reservation =
+            MemoryConsumer::new("IntersectExec.right").register(self.memory_pool.clone());
+        let mut right_set = RowSet::new(&output_schema, reservation)?;
         let mut slice = TimeSlice::new();
 
         while let Some(batch_res) = right_stream.next().await {
@@ -594,6 +742,7 @@ impl ExecutionPlan for IntersectExec {
         // `ExchangeExec` triggers upstream `consumer_gone` truncation.
         let stream = async_stream::try_stream! {
             let mut remaining = right_set.len();
+            right_set.try_reserve_extra(BitSet::bytes_for(remaining))?;
             let mut emitted = BitSet::new(remaining);
             let mut indices = Vec::new();
             while let Some(batch_res) = left_stream.next().await {
@@ -639,11 +788,21 @@ impl ExecutionPlan for IntersectExec {
 pub(crate) struct ExceptExec {
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
+    /// Pool the row set is reserved against (consumer `ExceptExec`).
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 impl ExceptExec {
-    pub(crate) fn new(left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>) -> Self {
-        Self { left, right }
+    pub(crate) fn new(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            memory_pool,
+        }
     }
 }
 
@@ -669,7 +828,9 @@ impl ExecutionPlan for ExceptExec {
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let output_schema = build_schema(&self.left.schema());
         let mut right_stream = self.right.execute(0).await?;
-        let mut seen = RowSet::new(&output_schema)?;
+        // One set for both sides: the right rows, then each left row emitted.
+        let reservation = MemoryConsumer::new("ExceptExec").register(self.memory_pool.clone());
+        let mut seen = RowSet::new(&output_schema, reservation)?;
         let mut slice = TimeSlice::new();
 
         while let Some(batch_res) = right_stream.next().await {
@@ -938,7 +1099,7 @@ mod tests {
             (None, Some("")),
             (Some("a"), Some("bc")),
         ];
-        let plan = DistinctExec::new(mk(&all_combos));
+        let plan = DistinctExec::new(mk(&all_combos), unbounded_pool());
         let got = collect_pairs(
             collect_stream(plan.execute(0).await.unwrap())
                 .await
@@ -995,7 +1156,7 @@ mod tests {
             batches: vec![plain_batch],
         }) as Arc<dyn ExecutionPlan>;
 
-        let plan = IntersectExec::new(left.clone(), right.clone());
+        let plan = IntersectExec::new(left.clone(), right.clone(), unbounded_pool());
         let batches = collect_stream(plan.execute(0).await.unwrap())
             .await
             .unwrap();
@@ -1009,7 +1170,7 @@ mod tests {
         got.sort();
         assert_eq!(got, vec![None, Some(String::new())]);
 
-        let plan = ExceptExec::new(left, right);
+        let plan = ExceptExec::new(left, right, unbounded_pool());
         let batches = collect_stream(plan.execute(0).await.unwrap())
             .await
             .unwrap();
@@ -1049,10 +1210,13 @@ mod tests {
         let empty = RecordBatch::new_empty(arrow_schema.clone());
         let sliced = full.slice(1, 4); // [None, Some(""), Some("keep"), None]
 
-        let plan = DistinctExec::new(Arc::new(StaticPlan {
-            schema: schema.clone(),
-            batches: vec![empty.clone(), sliced.clone(), empty.clone()],
-        }));
+        let plan = DistinctExec::new(
+            Arc::new(StaticPlan {
+                schema: schema.clone(),
+                batches: vec![empty.clone(), sliced.clone(), empty.clone()],
+            }),
+            unbounded_pool(),
+        );
         let batches = collect_stream(plan.execute(0).await.unwrap())
             .await
             .unwrap();
@@ -1095,41 +1259,66 @@ mod tests {
 
         assert_eq!(
             count_rows(
-                collect_stream(DistinctExec::new(mk(5)).execute(0).await.unwrap())
-                    .await
-                    .unwrap()
+                collect_stream(
+                    DistinctExec::new(mk(5), unbounded_pool())
+                        .execute(0)
+                        .await
+                        .unwrap()
+                )
+                .await
+                .unwrap()
             ),
             1
         );
         assert_eq!(
             count_rows(
-                collect_stream(IntersectExec::new(mk(3), mk(2)).execute(0).await.unwrap())
-                    .await
-                    .unwrap()
+                collect_stream(
+                    IntersectExec::new(mk(3), mk(2), unbounded_pool())
+                        .execute(0)
+                        .await
+                        .unwrap()
+                )
+                .await
+                .unwrap()
             ),
             1
         );
         assert_eq!(
             count_rows(
-                collect_stream(IntersectExec::new(mk(3), mk(0)).execute(0).await.unwrap())
-                    .await
-                    .unwrap()
+                collect_stream(
+                    IntersectExec::new(mk(3), mk(0), unbounded_pool())
+                        .execute(0)
+                        .await
+                        .unwrap()
+                )
+                .await
+                .unwrap()
             ),
             0
         );
         assert_eq!(
             count_rows(
-                collect_stream(ExceptExec::new(mk(3), mk(0)).execute(0).await.unwrap())
-                    .await
-                    .unwrap()
+                collect_stream(
+                    ExceptExec::new(mk(3), mk(0), unbounded_pool())
+                        .execute(0)
+                        .await
+                        .unwrap()
+                )
+                .await
+                .unwrap()
             ),
             1
         );
         assert_eq!(
             count_rows(
-                collect_stream(ExceptExec::new(mk(3), mk(1)).execute(0).await.unwrap())
-                    .await
-                    .unwrap()
+                collect_stream(
+                    ExceptExec::new(mk(3), mk(1), unbounded_pool())
+                        .execute(0)
+                        .await
+                        .unwrap()
+                )
+                .await
+                .unwrap()
             ),
             0
         );
@@ -1157,10 +1346,13 @@ mod tests {
         let arr = Arc::new(builder.finish()) as ArrayRef;
         let batch = RecordBatch::try_new(build_schema(&schema), vec![arr]).unwrap();
 
-        let plan = DistinctExec::new(Arc::new(StaticPlan {
-            schema,
-            batches: vec![batch],
-        }));
+        let plan = DistinctExec::new(
+            Arc::new(StaticPlan {
+                schema,
+                batches: vec![batch],
+            }),
+            unbounded_pool(),
+        );
         let batches = collect_stream(plan.execute(0).await.unwrap())
             .await
             .unwrap();
@@ -1178,10 +1370,13 @@ mod tests {
             vec![Arc::new(NullArray::new(3)) as ArrayRef],
         )
         .unwrap();
-        let plan = DistinctExec::new(Arc::new(StaticPlan {
-            schema: null_schema,
-            batches: vec![null_batch],
-        }));
+        let plan = DistinctExec::new(
+            Arc::new(StaticPlan {
+                schema: null_schema,
+                batches: vec![null_batch],
+            }),
+            unbounded_pool(),
+        );
         let batches = collect_stream(plan.execute(0).await.unwrap())
             .await
             .unwrap();
@@ -1242,7 +1437,7 @@ mod tests {
             pulled: Arc::new(AtomicUsize::new(0)),
         }) as Arc<dyn ExecutionPlan>;
         let out = collect_stream(
-            IntersectExec::new(left, empty_right)
+            IntersectExec::new(left, empty_right, unbounded_pool())
                 .execute(0)
                 .await
                 .unwrap(),
@@ -1262,15 +1457,30 @@ mod tests {
             batches: vec![int_batch(&[1])],
             pulled: Arc::new(AtomicUsize::new(0)),
         }) as Arc<dyn ExecutionPlan>;
-        let out = collect_stream(IntersectExec::new(left, right).execute(0).await.unwrap())
-            .await
-            .unwrap();
+        let out = collect_stream(
+            IntersectExec::new(left, right, unbounded_pool())
+                .execute(0)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         let all: Vec<i32> = out.iter().flat_map(col_values).collect();
         assert_eq!(all, vec![1]);
         assert_eq!(pulled.load(Ordering::SeqCst), 3);
     }
 }
 
+/// A pool with no limit, for tests that do not exercise memory accounting.
+#[cfg(test)]
+fn unbounded_pool() -> Arc<dyn MemoryPool> {
+    Arc::new(crate::memory_pool::UnboundedMemoryPool::new())
+}
+
 #[cfg(test)]
 #[path = "set_ops_row_equality_tests.rs"]
 mod row_equality_tests;
+
+#[cfg(test)]
+#[path = "set_ops_memory_tests.rs"]
+mod memory_tests;

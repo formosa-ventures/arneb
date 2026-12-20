@@ -1736,19 +1736,30 @@ impl ExecutionContext {
 
             LogicalPlan::Distinct { input } => {
                 let child = coalesce_if_multi(self.create_physical_plan(input)?);
-                Ok(Arc::new(crate::set_ops::DistinctExec::new(child)))
+                Ok(Arc::new(crate::set_ops::DistinctExec::new(
+                    child,
+                    self.memory_pool.clone(),
+                )))
             }
 
             LogicalPlan::Intersect { left, right } => {
                 let l = coalesce_if_multi(self.create_physical_plan(left)?);
                 let r = coalesce_if_multi(self.create_physical_plan(right)?);
-                Ok(Arc::new(crate::set_ops::IntersectExec::new(l, r)))
+                Ok(Arc::new(crate::set_ops::IntersectExec::new(
+                    l,
+                    r,
+                    self.memory_pool.clone(),
+                )))
             }
 
             LogicalPlan::Except { left, right } => {
                 let l = coalesce_if_multi(self.create_physical_plan(left)?);
                 let r = coalesce_if_multi(self.create_physical_plan(right)?);
-                Ok(Arc::new(crate::set_ops::ExceptExec::new(l, r)))
+                Ok(Arc::new(crate::set_ops::ExceptExec::new(
+                    l,
+                    r,
+                    self.memory_pool.clone(),
+                )))
             }
 
             // DDL/DML plans are handled at the protocol/server level, not here

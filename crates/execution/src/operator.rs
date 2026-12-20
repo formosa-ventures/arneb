@@ -2344,6 +2344,55 @@ impl ExecutionPlan for HashAggregateExec {
     }
 }
 
+/// Only the distributed partial can emit a key more than once. The final
+/// aggregate merges its rows across flushes as well as across workers.
+#[derive(Debug)]
+struct PartialAggregateExec(Arc<HashAggregateExec>);
+
+#[async_trait]
+impl ExecutionPlan for PartialAggregateExec {
+    fn can_reexecute(&self) -> bool {
+        self.0.can_reexecute()
+    }
+
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.0.schema()
+    }
+
+    async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let aggregate = self.0.clone();
+        let aggr_info = aggregate.batch_aggr_info()?;
+        let schema = crate::datasource::column_info_to_arrow_schema(&aggregate.output_schema);
+        // Read all partitions concurrently but keep only one group table per task.
+        let input = crate::CoalescePartitionsExec::new(aggregate.input.clone())
+            .execute(partition)
+            .await?;
+        let inner = async_stream::try_stream! {
+            let mut in_flight = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.output")
+                .register(aggregate.memory_pool.clone());
+            let mut remaining = Some(input);
+            while let Some(stream) = remaining {
+                let (mut output, rest) = aggregate.build_grouped(stream, &aggr_info, true).await?;
+                while let Some(batch) = output.next_batch()? {
+                    in_flight.grow(record_batch_bytes(&batch));
+                    yield batch;
+                    in_flight.free();
+                }
+                remaining = rest;
+            }
+        };
+        let stream = Box::pin(LimitOutputStream {
+            schema,
+            inner: Box::pin(inner),
+        });
+        Ok(profile_stream("PartialAggregateExec", partition, stream))
+    }
+
+    fn display_name(&self) -> &str {
+        "PartialAggregateExec"
+    }
+}
+
 #[derive(Debug)]
 struct AggrInfo {
     name: String,
@@ -2935,16 +2984,17 @@ impl HashAggregateExec {
             .any(|e| matches!(e, PlanExpr::Function { distinct: true, .. }))
     }
 
-    /// Batch-aware single-partition aggregate. Counterpart to
-    /// [`Self::execute_streaming`], but does one
-    /// `GroupByHash::get_group_ids` + one `add_input` per aggregate per
-    /// batch instead of per-row dispatch. Streams the input.
-    async fn execute_streaming_batch_aware(
-        &self,
-        mut stream: SendableRecordBatchStream,
-    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
-        let aggr_info: Vec<AggrInfo> = self
-            .aggr_exprs
+    pub(crate) fn into_partial(mut self) -> Arc<dyn ExecutionPlan> {
+        if self.group_by.is_empty() || self.has_distinct() {
+            return Arc::new(self);
+        }
+        // A whole-input estimate would preallocate every fresh table at scan size.
+        self.estimated_groups = None;
+        Arc::new(PartialAggregateExec(Arc::new(self)))
+    }
+
+    fn batch_aggr_info(&self) -> Result<Vec<AggrInfo>, ExecutionError> {
+        self.aggr_exprs
             .iter()
             .map(|e| match e {
                 PlanExpr::Function {
@@ -2968,13 +3018,37 @@ impl HashAggregateExec {
                     "expected aggregate function, got {other:?}"
                 ))),
             })
-            .collect::<Result<_, _>>()?;
+            .collect()
+    }
 
+    /// Batch-aware single-partition aggregate. Counterpart to
+    /// [`Self::execute_streaming`], but does one
+    /// `GroupByHash::get_group_ids` + one `add_input` per aggregate per
+    /// batch instead of per-row dispatch. Streams the input.
+    async fn execute_streaming_batch_aware(
+        &self,
+        stream: SendableRecordBatchStream,
+    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
+        let aggr_info = self.batch_aggr_info()?;
         if self.group_by.is_empty() {
             return self
                 .execute_no_grouping_batch_aware_streaming(stream, &aggr_info)
                 .await;
         }
+
+        let (output, _) = self.build_grouped(stream, &aggr_info, false).await?;
+        Ok(output)
+    }
+
+    /// Build one table, returning the unread input only on a partial flush.
+    async fn build_grouped(
+        &self,
+        mut stream: SendableRecordBatchStream,
+        aggr_info: &[AggrInfo],
+        partial: bool,
+    ) -> Result<(Box<dyn OutputSource>, Option<SendableRecordBatchStream>), ExecutionError> {
+        // A soft limit checked after each batch, including keys and accumulators.
+        const PARTIAL_STATE_BYTES: usize = 16 * 1024 * 1024;
 
         let spill_enabled = agg_spill_enabled();
         let mut gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
@@ -2989,11 +3063,12 @@ impl HashAggregateExec {
             .with_can_spill(spill_enabled);
         let mut reservation = consumer.register(self.memory_pool.clone());
 
+        let mut remaining = None;
         let mut rows_seen = 0usize;
         while let Some(batch_res) = stream.next().await {
             let batch =
                 batch_res.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
-            let (group_cols, aggr_input_cols) = self.grouped_input_columns(&batch, &aggr_info)?;
+            let (group_cols, aggr_input_cols) = self.grouped_input_columns(&batch, aggr_info)?;
             let admitted_groups = gbh.num_groups();
             rows_seen = rows_seen.saturating_add(batch.num_rows());
             let group_ids = if spill_enabled {
@@ -3008,16 +3083,17 @@ impl HashAggregateExec {
                     Ok(ids) => ids,
                     Err(ExecutionError::ResourceExhausted(_)) => {
                         let resident = retain_admitted(gbh, admitted_groups)?;
-                        return self
+                        let output = self
                             .execute_partitioned_spill_batch_aware(
                                 stream,
-                                &aggr_info,
+                                aggr_info,
                                 resident,
                                 accs,
                                 reservation,
                                 (group_cols, aggr_input_cols),
                             )
-                            .await;
+                            .await?;
+                        return Ok((output, None));
                     }
                     Err(err) => return Err(err),
                 }
@@ -3036,15 +3112,20 @@ impl HashAggregateExec {
                 gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>(),
                 spill_enabled,
             )?;
+            if partial && reservation.size() >= PARTIAL_STATE_BYTES {
+                remaining = Some(stream);
+                break;
+            }
         }
 
-        Ok(Box::new(GroupedOutput::new(
+        let output = GroupedOutput::new(
             self.output_shape(),
             gbh,
             accs,
             Some(reservation),
             Some(self.memory_pool.clone()),
-        )))
+        );
+        Ok((Box::new(output), remaining))
     }
 
     fn grouped_input_columns(

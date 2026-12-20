@@ -368,12 +368,16 @@ fn try_rewrite_aggregate(
 ///   [`DIMENSION_CASE_MAX_DECIMAL_PRECISION`] digits (summed as DECIMAL(38)).
 ///   Within one output group the fold also adds the rows in a different
 ///   order, per key first.
-/// - The dimension side is anything but a plain scan. A filter there makes
-///   the join selective and lets its dynamic filter prune the fact scan.
-///   The filter is tagged on the fact scan below the per-key sum too, but
-///   it only reaches that scan when the join publishes it to the scan's
-///   task (`ARNEB_DISTRIBUTED_DF`, off by default and read on the
-///   coordinator). Without it the sum reads the whole fact (#526).
+/// - The dimension side is anything but a plain scan, and the join's
+///   dynamic filter does not reach the fact scan. A filter on the dimension
+///   makes the join selective and lets its dynamic filter prune the fact
+///   scan. The filter is tagged on the fact scan below the per-key sum too
+///   (when the fact key traces to a scan), but it only reaches that scan
+///   when the query runs on workers with `ARNEB_DISTRIBUTED_DF` on (off by
+///   default and read on the coordinator; see
+///   [`CatalogStats::dynamic_filters_reach_scans`]). Without it the sum
+///   reads the whole fact, which can cost more than the fold saves, so the
+///   fold then needs an unfiltered dimension (#526).
 /// - Statistics do not show that the fold reduces the fact; see
 ///   [`fold_reduces_fact`].
 fn dimension_case_sum(
@@ -431,7 +435,15 @@ fn dimension_case_sum(
             Some(column(keys.len() + 1 + j, dim.get(j)?))
         }
     };
-    if !is_unfiltered_scan(right) || !fold_reduces_fact(left, &keys, &fact, stats) {
+    // Over a filtered dimension, fold only when the join's dynamic filter
+    // reaches the fact scan below the per-key sum.
+    let filter_reaches_fact = || {
+        stats.dynamic_filters_reach_scans()
+            && super::assign_dynamic_filter_ids::column_traces_to_scan(left, fk)
+    };
+    if !(is_unfiltered_scan(right) || filter_reaches_fact())
+        || !fold_reduces_fact(left, &keys, &fact, stats)
+    {
         return None;
     }
     let (_, _, measure) = dimension_case_args(sums.first()?)?;
@@ -3068,6 +3080,159 @@ mod tests {
         };
         let plan = dimension_case_shape_with(col(4, "d_name"), DataType::Int32, projected);
         let after = dimension_case_after(plan.clone(), None);
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    /// `d` filtered on `d_k > 90`.
+    fn filtered_dimension() -> LogicalPlan {
+        LogicalPlan::Filter {
+            input: Box::new(scan("d", &["d_k", "d_name"])),
+            predicate: gt_expr(
+                col(0, "d_k"),
+                PlanExpr::Literal {
+                    value: ScalarValue::Int64(90),
+                    span: None,
+                },
+            ),
+        }
+    }
+
+    /// No statistics but the cluster settings: on workers or not, with
+    /// distributed dynamic filtering or not.
+    fn cluster_stats(distributed: bool, dynamic_filters: bool) -> Arc<CatalogStats> {
+        Arc::new(
+            CatalogStats::new()
+                .with_distributed_execution(distributed)
+                .with_dynamic_filters(dynamic_filters),
+        )
+    }
+
+    /// The consumers on the scans of `f`, and the join's producers, after
+    /// `AssignDynamicFilterIds`.
+    fn fact_consumers_and_join_producers(
+        plan: LogicalPlan,
+    ) -> (
+        Vec<crate::plan::DynamicFilterConsumer>,
+        Vec<DynamicFilterProducer>,
+    ) {
+        fn walk(
+            plan: &LogicalPlan,
+            consumers: &mut Vec<crate::plan::DynamicFilterConsumer>,
+            producers: &mut Vec<DynamicFilterProducer>,
+        ) {
+            match plan {
+                LogicalPlan::TableScan {
+                    table,
+                    dynamic_filters_consumed,
+                    ..
+                } => {
+                    if table.table == "f" {
+                        consumers.extend(dynamic_filters_consumed.iter().cloned());
+                    }
+                }
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    dynamic_filter_ids,
+                    ..
+                } => {
+                    producers.extend(dynamic_filter_ids.iter().cloned());
+                    walk(left, consumers, producers);
+                    walk(right, consumers, producers);
+                }
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Projection { input, .. }
+                | LogicalPlan::Aggregate { input, .. }
+                | LogicalPlan::PartialAggregate { input, .. } => walk(input, consumers, producers),
+                other => panic!("unexpected node: {other}"),
+            }
+        }
+        let plan = crate::analyzer::AssignDynamicFilterIds::new()
+            .analyze(plan, &mut AnalyzerContext::new())
+            .unwrap();
+        let (mut consumers, mut producers) = (Vec::new(), Vec::new());
+        walk(&plan, &mut consumers, &mut producers);
+        (consumers, producers)
+    }
+
+    /// On workers with distributed dynamic filtering, the join's filter
+    /// reaches the fact scan below the per-key sum (#526), so a filtered
+    /// dimension no longer keeps the plan: the scan of `f` consumes the
+    /// join's filter on `f_k`, the key of the sum.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_sums_the_fact_first_when_its_filter_reaches_the_fact(
+    ) {
+        let plan =
+            dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered_dimension());
+        let after = dimension_case_after(plan, Some(cluster_stats(true, true)));
+        assert!(fact_summed_before_join(&after), "{after}");
+        let (consumers, producers) = fact_consumers_and_join_producers(after);
+        assert_eq!(producers.len(), 1, "{producers:?}");
+        assert_eq!(consumers.len(), 1, "{consumers:?}");
+        assert_eq!(consumers[0].id, producers[0].id);
+        // Column 0 of `f`, `f_k`.
+        assert_eq!(consumers[0].column_index, 0);
+    }
+
+    /// Standalone, or on workers with distributed dynamic filtering off, the
+    /// filter does not reach a scan below the sum: the plan is kept, and the
+    /// join's filter still lands on the fact scan right below it.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_keeps_its_plan_when_its_filter_stops_at_the_sum(
+    ) {
+        for (distributed, dynamic_filters) in [(false, false), (false, true), (true, false)] {
+            let plan =
+                dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered_dimension());
+            let after = dimension_case_after(
+                plan.clone(),
+                Some(cluster_stats(distributed, dynamic_filters)),
+            );
+            assert_eq!(
+                format!("{after}"),
+                format!("{plan}"),
+                "distributed={distributed} dynamic_filters={dynamic_filters}"
+            );
+        }
+    }
+
+    /// A fact key that is computed does not trace to the scan, so no filter
+    /// reaches it and a filtered dimension keeps the plan.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_keeps_its_plan_when_the_fact_key_is_computed() {
+        let fact = LogicalPlan::TableScan {
+            table: TableReference::table("f"),
+            schema: vec![ci("f_k"), ci("f_s"), ci("f_x")],
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        let computed = LogicalPlan::Projection {
+            input: Box::new(fact),
+            exprs: vec![
+                PlanExpr::BinaryOp {
+                    left: Box::new(col(0, "f_k")),
+                    op: BinaryOp::Plus,
+                    right: Box::new(PlanExpr::Literal {
+                        value: ScalarValue::Int32(0),
+                        span: None,
+                    }),
+                    span: None,
+                },
+                col(1, "f_s"),
+                col(2, "f_x"),
+            ],
+            schema: vec![ci("f_k"), ci("f_s"), ci("f_x")],
+        };
+        let mut plan =
+            dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered_dimension());
+        let LogicalPlan::Aggregate { input, .. } = &mut plan else {
+            unreachable!()
+        };
+        let LogicalPlan::Join { left, .. } = input.as_mut() else {
+            unreachable!()
+        };
+        **left = computed;
+        let after = dimension_case_after(plan.clone(), Some(cluster_stats(true, true)));
         assert_eq!(format!("{after}"), format!("{plan}"));
     }
 

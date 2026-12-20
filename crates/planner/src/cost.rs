@@ -43,6 +43,7 @@ pub struct CatalogStats {
     tables: HashMap<TableReference, Arc<TableStatistics>>,
     parallelism: u64,
     distributed: bool,
+    dynamic_filters: bool,
 }
 
 impl Default for CatalogStats {
@@ -51,6 +52,7 @@ impl Default for CatalogStats {
             tables: HashMap::new(),
             parallelism: DEFAULT_PLANNING_PARALLELISM,
             distributed: false,
+            dynamic_filters: false,
         }
     }
 }
@@ -83,6 +85,21 @@ impl CatalogStats {
     /// Whether the cost model expects the query to run on workers.
     pub fn is_distributed(&self) -> bool {
         self.distributed
+    }
+
+    pub(crate) fn with_dynamic_filters(mut self, enabled: bool) -> Self {
+        self.dynamic_filters = enabled;
+        self
+    }
+
+    /// Whether a join's dynamic filter reaches the scans it is tagged on,
+    /// also scans below another operator (a `PartialAggregate`): the query
+    /// runs on workers with distributed dynamic filtering on
+    /// (`ARNEB_DISTRIBUTED_DF`, read on the coordinator). Standalone and
+    /// with the flag off, only a scan directly in the join's probe input
+    /// gets the join's keys.
+    pub fn dynamic_filters_reach_scans(&self) -> bool {
+        self.distributed && self.dynamic_filters
     }
 
     /// Returns the statistics for `reference`, or `None`.

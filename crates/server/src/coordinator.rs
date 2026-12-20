@@ -1805,6 +1805,10 @@ impl DistributedExecutor for QueryCoordinator {
         self.has_workers()
     }
 
+    fn dynamic_filtering(&self) -> bool {
+        crate::dynamic_filter::distributed_df_enabled()
+    }
+
     fn explain(
         &self,
         plan: LogicalPlan,

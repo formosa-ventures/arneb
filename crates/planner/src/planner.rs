@@ -71,6 +71,8 @@ pub struct QueryPlanner<'a> {
     /// The dialect the statement is analyzed in. See [`Self::with_dialect`].
     dialect: crate::SqlDialect,
     distributed: bool,
+    /// See [`Self::with_distributed_dynamic_filters`].
+    dynamic_filters: bool,
 }
 
 /// What qualifies a column in scope, outermost part first: an unaliased
@@ -406,6 +408,7 @@ impl<'a> QueryPlanner<'a> {
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
             distributed: false,
+            dynamic_filters: false,
         }
     }
 
@@ -430,6 +433,15 @@ impl<'a> QueryPlanner<'a> {
     /// predict exchanges chosen during distributed fragmentation.
     pub fn with_distributed_execution(mut self, distributed: bool) -> Self {
         self.distributed = distributed;
+        self
+    }
+
+    /// Plan for distributed dynamic filtering (`ARNEB_DISTRIBUTED_DF` on the
+    /// coordinator): with distributed execution, a join's dynamic filter
+    /// then reaches every scan it is tagged on. See
+    /// [`crate::CatalogStats::dynamic_filters_reach_scans`].
+    pub fn with_distributed_dynamic_filters(mut self, enabled: bool) -> Self {
+        self.dynamic_filters = enabled;
         self
     }
 
@@ -483,7 +495,8 @@ impl<'a> QueryPlanner<'a> {
         collect_table_scan_refs(plan, &mut refs);
         let mut stats = crate::CatalogStats::new()
             .with_parallelism(self.planning_parallelism)
-            .with_distributed_execution(self.distributed);
+            .with_distributed_execution(self.distributed)
+            .with_dynamic_filters(self.dynamic_filters);
         let file_stats = self
             .file_stats
             .lock()

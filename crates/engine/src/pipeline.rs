@@ -56,6 +56,13 @@ pub trait DistributedExecutor: Send + Sync {
     /// Check if workers are available for distributed execution.
     fn has_workers(&self) -> bool;
 
+    /// Whether this cluster's tasks run with distributed dynamic filtering
+    /// (`ARNEB_DISTRIBUTED_DF` on the coordinator), so a join's dynamic
+    /// filter reaches every scan the planner tags. Defaults to `false`.
+    fn dynamic_filtering(&self) -> bool {
+        false
+    }
+
     /// The text plain `EXPLAIN` shows for `plan` on this cluster: the plan
     /// as it would be split into stages, without running any of them.
     /// `None` (the default) prints the local plan instead.
@@ -143,8 +150,12 @@ pub fn query_planner<'a>(
     catalogs: &'a CatalogManager,
     executor: Option<&dyn DistributedExecutor>,
 ) -> QueryPlanner<'a> {
+    let distributed = executor.is_some_and(|e| e.has_workers());
     QueryPlanner::new(catalogs)
-        .with_distributed_execution(executor.is_some_and(|e| e.has_workers()))
+        .with_distributed_execution(distributed)
+        .with_distributed_dynamic_filters(
+            distributed && executor.is_some_and(|e| e.dynamic_filtering()),
+        )
 }
 
 /// Execute the full query pipeline asynchronously, with no per-query memory

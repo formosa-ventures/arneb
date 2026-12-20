@@ -1,0 +1,56 @@
+name: TypeScript client
+
+# The typed client in clients/typescript: its generated types must match
+# docs/public/openapi.json (which the server's tests keep in step with the
+# routes), it must typecheck, and it runs the worked session of
+# docs/guide/http-api.md against a debug server. Only runs when the client,
+# the document or this workflow changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/typescript/**"
+      - "docs/public/openapi.json"
+      - ".github/workflows/typescript-client.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "clients/typescript/**"
+      - "docs/public/openapi.json"
+      - ".github/workflows/typescript-client.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    name: TypeScript client
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: clients/typescript
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: clients/typescript/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Generated types are current
+        run: pnpm check:generated
+      - run: pnpm typecheck
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the server (debug)
+        working-directory: .
+        run: cargo build --bin arneb
+      - name: Worked session
+        run: pnpm test
+        env:
+          ARNEB_BIN: ${{ github.workspace }}/target/debug/arneb
+          ARNEB_REQUIRE_REMOTE_TESTS: "1"

@@ -783,7 +783,7 @@ pub(super) fn push_to_workers(state: &WebState, set: &arneb_rpc::CatalogSet) -> 
 /// `?limit=` of the listing.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+pub(super) struct ListParams {
     limit: Option<usize>,
 }
 

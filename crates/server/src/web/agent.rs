@@ -95,29 +95,29 @@ pub(super) fn wait(
 }
 
 #[derive(Deserialize, Default)]
-struct WaitParams {
+pub(super) struct WaitParams {
     wait_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
-struct ResultsParams {
+pub(super) struct ResultsParams {
     #[serde(default)]
     cursor: u64,
     max_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
-struct DescribeParams {
+pub(super) struct DescribeParams {
     limit: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
-struct SampleParams {
+pub(super) struct SampleParams {
     rows: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
-struct ProfileParams {
+pub(super) struct ProfileParams {
     rows: Option<usize>,
     limit: Option<usize>,
 }

@@ -78,7 +78,7 @@ fn scan_decode_concurrency() -> usize {
 ///
 /// `memory` counts the batch on the operator's pool (the query pool under
 /// the planner, see [`crate::channel_memory`]); a producer waits for it when
-/// the pool is full and the target channel already holds a counted batch.
+/// the pool is full and the target channel already holds a batch.
 struct ChannelReservationGuard {
     _memory: ChannelReservation,
     inflight_budget: Arc<InflightBudget>,
@@ -309,7 +309,7 @@ async fn route_one_input_partition(
     // Account each routed batch against the operator's pool while it sits
     // in the bounded channel; the guard releases when the consumer pulls it
     // (or the channel drops). When the pool is full and the target channel
-    // already holds a counted batch, routing waits (`channel_memory`).
+    // already holds a batch, routing waits (`channel_memory`).
     let t_route = std::time::Instant::now();
     let mut total_rows: u64 = 0;
     let mut total_bytes: u64 = 0;
@@ -941,17 +941,18 @@ mod tests {
         );
         assert_eq!(roomy.reserved(), 0);
 
-        // Capped below one batch: one forced batch per channel at most.
+        // Capped below one batch: every batch is a forced one (one per
+        // channel at a time), and none is counted past the limit.
         let capped = Arc::new(crate::memory_pool::GreedyMemoryPool::new(bytes / 2));
         let rep = Arc::new(
             RepartitionExec::new(scan_of(BATCHES), Partitioning::RoundRobinBatch(2))
                 .with_memory_pool(capped.clone()),
         );
         assert_eq!(drain_slowly(rep, 2).await, expected, "same rows");
-        assert!(
-            capped.reserved_peak() <= 2 * bytes,
-            "peak {} > one batch per channel ({bytes} each)",
-            capped.reserved_peak()
+        assert_eq!(
+            capped.reserved_peak(),
+            0,
+            "forced batches are not counted on the pool"
         );
         assert_eq!(capped.reserved(), 0);
     }

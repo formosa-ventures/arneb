@@ -12,8 +12,8 @@
 //!
 //! Batches waiting in the channel are counted on the operator's memory pool
 //! (the query pool under the planner) until the consumer receives them, and
-//! a producer waits for room in the pool once the channel holds a counted
-//! batch; see [`crate::channel_memory`].
+//! a producer waits for room in the pool once the channel holds a batch; see
+//! [`crate::channel_memory`]. Nothing is counted when that pool is unbounded.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -127,8 +127,12 @@ impl ExecutionPlan for CoalescePartitionsExec {
                         while let Some(item) = stream.next().await {
                             let item = match item {
                                 Ok(batch) => {
-                                    let bytes = crate::operator::record_batch_bytes(&batch);
-                                    Ok((batch, memory.reserve(&channel, bytes).await))
+                                    let reservation = memory
+                                        .reserve_with(&channel, || {
+                                            crate::operator::record_batch_bytes(&batch)
+                                        })
+                                        .await;
+                                    Ok((batch, reservation))
                                 }
                                 Err(e) => Err(e),
                             };
@@ -366,8 +370,9 @@ mod tests {
             roomy.reserved_peak()
         );
 
-        // Capped at 3 batches, another consumer holding one: the channel
-        // stays within the cap (or one forced batch past it), same rows.
+        // Capped at 3 batches, another consumer holding one: the pool's
+        // count stays within the cap (a forced batch is not counted on it),
+        // same rows.
         let cap = 3 * bytes;
         let capped = Arc::new(GreedyMemoryPool::new(cap));
         let pool: Arc<dyn MemoryPool> = capped.clone();
@@ -380,8 +385,8 @@ mod tests {
             "only the other consumer's bytes remain"
         );
         assert!(
-            capped.reserved_peak() <= cap + bytes,
-            "peak {} > cap {cap} + one batch {bytes}",
+            capped.reserved_peak() <= cap,
+            "peak {} > cap {cap}",
             capped.reserved_peak()
         );
         drop(other);

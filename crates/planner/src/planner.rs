@@ -55,6 +55,11 @@ pub struct QueryPlanner<'a> {
     /// plan, so the analyzer never sees them; they are seeded into the
     /// analyzer context as int8, which is what PostgreSQL reports.
     limit_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
+    /// Client-declared parameter types for the statement currently being
+    /// planned (see [`Self::plan_statement_with_context_and_param_types`]).
+    /// Seeded onto [`PlanExpr::Parameter`] nodes as they are planned so the
+    /// projection schema already has the declared type.
+    declared_param_types: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
     /// Statistics of the file scans planned so far. Files are not tables of
     /// a registered catalog, so [`Self::collect_catalog_statistics`] cannot
     /// look them up by reference; the provider the resolver returned is
@@ -402,6 +407,7 @@ impl<'a> QueryPlanner<'a> {
             catalog,
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
             limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
+            declared_param_types: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
@@ -456,11 +462,37 @@ impl<'a> QueryPlanner<'a> {
         &self,
         stmt: &ast::Statement,
     ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
-        let plan = self.plan_statement_inner(stmt).await?;
+        self.plan_statement_with_context_and_param_types(stmt, &std::collections::HashMap::new())
+            .await
+    }
+
+    /// Like [`Self::plan_statement_with_context`], with parameter types
+    /// the client declared when it parsed the statement (`$1`, `$2`, ...
+    /// keyed by their 1-based index). A declared type is used for the
+    /// placeholder in place of type inference, so Describe reports the
+    /// declared parameter and result types and plans the same expression
+    /// shape Execute will run once the parameter is bound.
+    pub async fn plan_statement_with_context_and_param_types(
+        &self,
+        stmt: &ast::Statement,
+        declared_param_types: &std::collections::HashMap<usize, DataType>,
+    ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
+        if let Ok(mut declared) = self.declared_param_types.lock() {
+            *declared = declared_param_types.clone();
+        }
+        let planned = self.plan_statement_inner(stmt).await;
+        if let Ok(mut declared) = self.declared_param_types.lock() {
+            declared.clear();
+        }
+        let plan = planned?;
         let mut ctx = AnalyzerContext::new();
         ctx.dialect = self.dialect;
+        ctx.param_types
+            .extend(declared_param_types.iter().map(|(i, t)| (*i, t.clone())));
         if let Ok(limit_params) = self.limit_params.lock() {
-            ctx.param_types.extend(limit_params.clone());
+            for (index, ty) in limit_params.clone() {
+                ctx.param_types.entry(index).or_insert(ty);
+            }
         }
         // Populate per-query statistics for cost-based passes. Walks
         // every `TableScan` in the plan, asks each `TableProvider` for
@@ -3305,11 +3337,18 @@ impl<'a> QueryPlanner<'a> {
             ast::Expr::AnyAll {
                 expr, op, array, ..
             } => Box::pin(self.plan_any_all(expr, *op, array, node_span, ctx)).await,
-            ast::Expr::Parameter { index, .. } => Ok(PlanExpr::Parameter {
-                index: *index,
-                type_hint: None,
-                span: node_span,
-            }),
+            ast::Expr::Parameter { index, .. } => {
+                let type_hint = self
+                    .declared_param_types
+                    .lock()
+                    .ok()
+                    .and_then(|declared| declared.get(index).cloned());
+                Ok(PlanExpr::Parameter {
+                    index: *index,
+                    type_hint,
+                    span: node_span,
+                })
+            }
             ast::Expr::Interval { .. } => Err(interval_outside_arithmetic(node_span)),
             ast::Expr::Subscript { expr, index, .. } => {
                 Box::pin(self.plan_subscript(expr, index, ctx)).await

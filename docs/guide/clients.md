@@ -182,6 +182,10 @@ subscripts, field access, untyped literals) and
 - **Binary parameters** other than integers, floats, booleans, text, dates
   and timestamps (for example `bytea`, `uuid`, `numeric`) are refused with
   SQLSTATE `0A000`; send them in text format.
+- **Float parameters.** A parameter explicitly declared as `float4` or
+  `float8` keeps its declared type and binary encoding. Text values outside
+  the type's range return SQLSTATE `22003` (overflow/underflow) instead of
+  zero or infinity; negative zero keeps its sign.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
   format per column. pgJDBC switches a statement to binary results from its

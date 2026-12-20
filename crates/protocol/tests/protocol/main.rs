@@ -41,6 +41,7 @@ mod decimal_round;
 mod deep_set_operations;
 mod eager_aggregation_dimension_key;
 mod engine_entry_points;
+mod float_parameters;
 mod full_column_qualifier;
 mod group_by_rollup;
 mod in_subquery_not_false;

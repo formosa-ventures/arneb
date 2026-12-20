@@ -65,6 +65,11 @@ impl AnalysisPass for TypeCoercion {
         plan: LogicalPlan,
         ctx: &mut AnalyzerContext,
     ) -> Result<LogicalPlan, PlanError> {
+        // A parameter type the client declared at Parse time (or a LIMIT
+        // parameter seeded by the planner) is authoritative: annotate the
+        // placeholder with it before inference so the rest of the pipeline
+        // sees the declared type instead of the unknown→varchar default.
+        let plan = annotate_parameters_from_context(plan, ctx);
         let plan = analyze_plan(plan, ctx)?;
         // Second walk: promote any remaining `Parameter { type_hint:
         // None }` nodes to `Utf8`. This matches Trino/Postgres'
@@ -72,6 +77,33 @@ impl AnalysisPass for TypeCoercion {
         let plan = default_unresolved_parameters(plan, ctx);
         Ok(plan)
     }
+}
+
+/// Give every unannotated [`PlanExpr::Parameter`] the type already recorded
+/// for its index in `ctx.param_types` (declared parameter types).
+fn annotate_parameters_from_context(plan: LogicalPlan, ctx: &AnalyzerContext) -> LogicalPlan {
+    if ctx.param_types.is_empty() {
+        return plan;
+    }
+    walk_plan_exprs(plan, &mut |expr| match expr {
+        PlanExpr::Parameter {
+            index,
+            type_hint: None,
+            span,
+        } => match ctx.param_types.get(&index) {
+            Some(t) => PlanExpr::Parameter {
+                index,
+                type_hint: Some(t.clone()),
+                span,
+            },
+            None => PlanExpr::Parameter {
+                index,
+                type_hint: None,
+                span,
+            },
+        },
+        other => other,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 use arneb_engine::bind_parameters;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -457,23 +458,28 @@ impl ConnectionHandler {
     }
 
     /// The parameter and result types Describe Statement reports for `sql`
-    /// (placeholders unbound).
+    /// (placeholders unbound). A client-declared parameter type takes
+    /// precedence over inference for the types we carry through planning.
     async fn describe_statement<C: ClientInfo + Sync>(
         &self,
         client: &C,
         sql: &str,
+        declared: &[Option<Type>],
     ) -> PgWireResult<DescribeStatementResponse> {
         if sql.trim().is_empty() {
             return Ok(DescribeStatementResponse::no_data());
         }
         let catalog_manager = self.session_catalog(client)?;
         let param_count = count_placeholders(sql);
-        let describe = |fields, param_type_map: std::collections::HashMap<_, _>| {
+        let declared_types = declared_param_data_types(declared);
+        let declared_pg_types = declared_float_pg_types(declared);
+        let describe = |fields, param_type_map: HashMap<usize, arneb_common::types::DataType>| {
             let param_types: Vec<Type> = (1..=param_count)
                 .map(|i| {
-                    param_type_map
+                    declared_pg_types
                         .get(&i)
-                        .map(arneb_type_to_pg_param_type)
+                        .cloned()
+                        .or_else(|| param_type_map.get(&i).map(arneb_type_to_pg_param_type))
                         .unwrap_or(Type::TEXT)
                 })
                 .collect();
@@ -490,7 +496,9 @@ impl ConnectionHandler {
                 Some(&catalog_cache(client)),
             )
             .await;
-            if let Ok((fields, param_type_map)) = plan_for_describe(sql, &built.0).await {
+            if let Ok((fields, param_type_map)) =
+                plan_for_describe(sql, &built.0, &declared_types).await
+            {
                 return Ok(describe(fields, param_type_map));
             }
         }
@@ -522,9 +530,9 @@ impl ConnectionHandler {
         // analyzer didn't see (e.g., because planning failed)
         // fall back to `Type::TEXT` to preserve the legacy behavior
         // for clients that don't care about precise types.
-        let (fields, param_type_map) = plan_for_describe(sql, &catalog_manager)
+        let (fields, param_type_map) = plan_for_describe(sql, &catalog_manager, &declared_types)
             .await
-            .unwrap_or_else(|_| (Vec::new(), std::collections::HashMap::new()));
+            .unwrap_or_else(|_| (Vec::new(), HashMap::new()));
         Ok(describe(fields, param_type_map))
     }
 
@@ -536,12 +544,13 @@ impl ConnectionHandler {
         client: &C,
         sql: &str,
         fields: Vec<FieldInfo>,
+        declared: &[Option<Type>],
     ) -> PgWireResult<Vec<FieldInfo>> {
         if count_placeholders(sql) == 0 || fields.iter().all(|f| f.format() != FieldFormat::Binary)
         {
             return Ok(fields);
         }
-        let described = self.describe_statement(client, sql).await?;
+        let described = self.describe_statement(client, sql, declared).await?;
         Ok(with_described_types(fields, &described.fields))
     }
 
@@ -718,11 +727,12 @@ async fn infer_binary_param_types(
     // catalog tables, exactly as Describe does, so its parameters infer the
     // same types.
     let sql = &portal.statement.statement;
+    let no_declared = HashMap::new();
     let planned = if crate::pg_catalog::references_catalog_tables(sql) {
         let built = crate::pg_catalog::catalog_for(sql, catalog_manager, rules, Some(cache)).await;
-        Box::pin(plan_for_describe(sql, &built.0)).await
+        Box::pin(plan_for_describe(sql, &built.0, &no_declared)).await
     } else {
-        Box::pin(plan_for_describe(sql, catalog_manager)).await
+        Box::pin(plan_for_describe(sql, catalog_manager, &no_declared)).await
     };
     match planned {
         Ok((_, types)) => types
@@ -762,7 +772,7 @@ fn param_literal(
             Type::INT2 => get!(i16, declared).map(|v| signed_literal(v.to_string())),
             Type::INT4 => get!(i32, declared).map(|v| signed_literal(v.to_string())),
             Type::INT8 => get!(i64, declared).map(|v| signed_literal(v.to_string())),
-            Type::FLOAT4 => get!(f32, declared).map(|v| float_literal(v as f64)),
+            Type::FLOAT4 => get!(f32, declared).map(float4_literal),
             Type::FLOAT8 => get!(f64, declared).map(float_literal),
             Type::BOOL => get!(bool, declared).map(bool_literal),
             Type::DATE => get!(chrono::NaiveDate, declared).map(|d| format!("DATE '{d}'")),
@@ -798,11 +808,8 @@ fn param_literal(
             _ => quoted(value),
         },
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => quoted(value),
-        // A declared float may be NaN or ±Infinity, which have no literal.
-        Type::FLOAT4 | Type::FLOAT8 => match value.parse::<f64>() {
-            Ok(v) if !v.is_finite() => float_literal(v),
-            _ => numeric_literal(&value).unwrap_or_else(|| quoted(value)),
-        },
+        Type::FLOAT4 => float4_text_literal(&value)?,
+        Type::FLOAT8 => float8_text_literal(&value)?,
         // Declared numeric, or untyped: a number stays a number.
         _ => numeric_literal(&value).unwrap_or_else(|| quoted(value)),
     }))
@@ -871,7 +878,7 @@ fn array_param_literal(
         )));
     };
     let text = if portal.parameter_format.is_binary(i) {
-        let elements = decode_binary_array(raw, element).map_err(&unsupported)?;
+        let elements = decode_binary_array(raw, element).map_err(unsupported)?;
         let mut text = String::from("{");
         for (n, item) in elements.iter().enumerate() {
             if n > 0 {
@@ -1021,7 +1028,10 @@ fn signed_literal(text: String) -> String {
     }
 }
 
-/// A float as SQL: NaN and ±Infinity become `nan()` / `infinity()` calls.
+/// A FLOAT8 parameter as SQL: finite values use exponent notation so the
+/// parser types the literal DOUBLE PRECISION rather than reading a large
+/// integer (which overflows BIGINT) or a decimal, and negative zero keeps
+/// its sign through the literal's unary minus.
 fn float_literal(value: f64) -> String {
     if value.is_nan() {
         "nan()".to_string()
@@ -1033,8 +1043,141 @@ fn float_literal(value: f64) -> String {
         }
         .to_string()
     } else {
-        signed_literal(value.to_string())
+        signed_literal(format!("{value:e}"))
     }
+}
+
+/// A FLOAT4 parameter as SQL: the double literal is cast to REAL so the
+/// expression and result column keep the declared FLOAT4 type. The number
+/// is printed from the exact `f64` value of the `f32`, so the cast recovers
+/// the same bits (including negative zero).
+fn float4_literal(value: f32) -> String {
+    if value.is_nan() {
+        "CAST(nan() AS REAL)".to_string()
+    } else if value.is_infinite() {
+        if value > 0.0 {
+            "CAST(infinity() AS REAL)"
+        } else {
+            "CAST((-infinity()) AS REAL)"
+        }
+        .to_string()
+    } else {
+        format!(
+            "CAST({} AS REAL)",
+            signed_literal(format!("{:e}", f64::from(value)))
+        )
+    }
+}
+
+/// PostgreSQL float text specials (`NaN`, `Infinity`, `-Infinity`, `inf`).
+fn special_float_literal(text: &str, sql_type: &str, real: bool) -> Option<String> {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let call = if rest.eq_ignore_ascii_case("nan") {
+        "nan()".to_string()
+    } else if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") {
+        if negative {
+            "(-infinity())".to_string()
+        } else {
+            "infinity()".to_string()
+        }
+    } else {
+        return None;
+    };
+    Some(if real {
+        format!("CAST({call} AS {sql_type})")
+    } else {
+        call
+    })
+}
+
+fn float_input_error(raw: &str, sql_type: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+        "ERROR".to_owned(),
+        "22P02".to_owned(),
+        format!("invalid input syntax for type {sql_type}: \"{raw}\""),
+    )))
+}
+
+fn float_range_error(raw: &str, sql_type: &str, kind: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+        "ERROR".to_owned(),
+        "22003".to_owned(),
+        format!("value \"{raw}\" is out of range for type {sql_type}: {kind}"),
+    )))
+}
+
+/// True when `text`'s significand is all zeros (`0`, `-0.0`, `0e5`), so a
+/// zero parse result is the literal, not an underflow.
+fn float_significand_is_zero(text: &str) -> bool {
+    let unsigned = text
+        .strip_prefix('-')
+        .or_else(|| text.strip_prefix('+'))
+        .unwrap_or(text);
+    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
+    let mut saw_digit = false;
+    for byte in mantissa.bytes() {
+        if byte == b'.' {
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        saw_digit = true;
+        if byte != b'0' {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+/// A text FLOAT8 parameter as SQL, rejecting values PostgreSQL rejects with
+/// `22003` (double overflow/underflow) instead of mapping them to ±Infinity
+/// or zero.
+fn float8_text_literal(raw: &str) -> PgWireResult<String> {
+    let text = raw.trim();
+    if let Some(literal) = special_float_literal(text, "DOUBLE PRECISION", false) {
+        return Ok(literal);
+    }
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| float_input_error(raw, "double precision"))?;
+    if value.is_infinite() {
+        return Err(float_range_error(raw, "double precision", "overflow"));
+    }
+    if value == 0.0 && !float_significand_is_zero(text) {
+        return Err(float_range_error(raw, "double precision", "underflow"));
+    }
+    Ok(float_literal(value))
+}
+
+/// A text FLOAT4 parameter as SQL. PostgreSQL reads the text as a double
+/// and then narrows it, so overflow past `f32::MAX` and narrowing to zero
+/// from a nonzero double are `22003` rather than ±Infinity or zero.
+fn float4_text_literal(raw: &str) -> PgWireResult<String> {
+    let text = raw.trim();
+    if let Some(literal) = special_float_literal(text, "REAL", true) {
+        return Ok(literal);
+    }
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| float_input_error(raw, "real"))?;
+    if value.is_infinite() || value.abs() > f32::MAX as f64 {
+        return Err(float_range_error(raw, "real", "overflow"));
+    }
+    if value == 0.0 && !float_significand_is_zero(text) {
+        return Err(float_range_error(raw, "real", "underflow"));
+    }
+    let narrow = value as f32;
+    if narrow.is_infinite() {
+        return Err(float_range_error(raw, "real", "overflow"));
+    }
+    if narrow == 0.0 && value != 0.0 {
+        return Err(float_range_error(raw, "real", "underflow"));
+    }
+    Ok(float4_literal(narrow))
 }
 
 fn bool_literal(value: bool) -> String {
@@ -1061,26 +1204,59 @@ async fn plan_for_schema(
 
 /// Plan a placeholder-bearing SQL string for the describe path and
 /// return both the output schema and the parameter-type map inferred
-/// by the analyzer. Called by `do_describe_statement` to report
-/// concrete `ParameterDescription` OIDs instead of the legacy TEXT
-/// fallback.
+/// by the analyzer (plus the client-declared types, which take
+/// precedence). Called by `do_describe_statement` to report concrete
+/// `ParameterDescription` OIDs instead of the legacy TEXT fallback.
 async fn plan_for_describe(
     sql: &str,
     catalog_manager: &CatalogManager,
+    declared: &HashMap<usize, arneb_common::types::DataType>,
 ) -> Result<
     (
         Vec<pgwire::api::results::FieldInfo>,
-        std::collections::HashMap<usize, arneb_common::types::DataType>,
+        HashMap<usize, arneb_common::types::DataType>,
     ),
     PgWireError,
 > {
     let statement = arneb_sql_parser::parse(sql).map_err(|e| arneb_error_to_pg_error(&e.into()))?;
     let planner = QueryPlanner::new(catalog_manager);
     let (plan, ctx) = planner
-        .plan_statement_with_context(&statement)
+        .plan_statement_with_context_and_param_types(&statement, declared)
         .await
         .map_err(|e| arneb_error_to_pg_error(&e.into()))?;
     Ok((column_info_to_field_info(&plan.schema()), ctx.param_types))
+}
+
+/// Arneb types for the client-declared parameter OIDs that are carried
+/// through planning. Floats are the types whose declared width changes
+/// both the expression's result type and its binary encoding.
+fn declared_param_data_types(
+    declared: &[Option<Type>],
+) -> HashMap<usize, arneb_common::types::DataType> {
+    use arneb_common::types::DataType as DT;
+    declared
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ty)| match ty {
+            Some(Type::FLOAT4) => Some((i + 1, DT::Float32)),
+            Some(Type::FLOAT8) => Some((i + 1, DT::Float64)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The declared float PG types, reported verbatim by Describe even if
+/// inference would default an unconstrained placeholder to text.
+fn declared_float_pg_types(declared: &[Option<Type>]) -> HashMap<usize, Type> {
+    declared
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ty)| match ty {
+            Some(Type::FLOAT4) => Some((i + 1, Type::FLOAT4)),
+            Some(Type::FLOAT8) => Some((i + 1, Type::FLOAT8)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Map an Arneb `DataType` to a PostgreSQL [`Type`] OID for
@@ -1178,7 +1354,14 @@ impl ExtendedQueryHandler for ConnectionHandler {
             Ok((plan, batches)) => {
                 let columns = plan.schema();
                 let field_info = with_result_formats(column_info_to_field_info(&columns), format)?;
-                let field_info = self.binary_as_described(&*client, sql, field_info).await?;
+                let field_info = self
+                    .binary_as_described(
+                        &*client,
+                        sql,
+                        field_info,
+                        &portal.statement.parameter_types,
+                    )
+                    .await?;
                 let schema = Arc::new(field_info);
                 let (rows, _row_count) = encode_record_batches(&schema, &batches)?;
                 let data_row_stream = stream::iter(rows);
@@ -1199,7 +1382,8 @@ impl ExtendedQueryHandler for ConnectionHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        self.describe_statement(client, &target.statement).await
+        self.describe_statement(client, &target.statement, &target.parameter_types)
+            .await
     }
 
     async fn do_describe_portal<C>(
@@ -1258,7 +1442,9 @@ impl ExtendedQueryHandler for ConnectionHandler {
             .await
             .unwrap_or_default();
         let fields = describe_formats(fields, &target.result_column_format);
-        let fields = self.binary_as_described(&*client, sql, fields).await?;
+        let fields = self
+            .binary_as_described(&*client, sql, fields, &target.statement.parameter_types)
+            .await?;
         Ok(DescribePortalResponse::new(fields))
     }
 }
@@ -1491,7 +1677,10 @@ mod tests {
             assert_eq!(numeric_literal(text), None, "{text}");
         }
         assert_eq!(signed_literal("-7".to_string()), "(-7)");
-        assert_eq!(float_literal(-2.5), "(-2.5)");
+        assert_eq!(float_literal(-2.5), "(-2.5e0)");
+        assert_eq!(float_literal(-0.0), "(-0e0)");
+        assert_eq!(float4_literal(-0.0), "CAST((-0e0) AS REAL)");
+        assert_eq!(float4_literal(1.25), "CAST(1.25e0 AS REAL)");
         assert_eq!(float_literal(f64::NAN), "nan()");
         assert_eq!(float_literal(f64::INFINITY), "infinity()");
         assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");

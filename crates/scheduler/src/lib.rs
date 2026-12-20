@@ -21,5 +21,6 @@ pub use state::{
     QueryState, QueryStateMachine, StageState, StageStateMachine, TaskState, TaskStateMachine,
 };
 pub use tracker::{
-    CancelFuture, Canceller, KillOutcome, QueryInfo, QueryTracker, DEFAULT_QUERY_HISTORY_SIZE,
+    format_query_tags, CancelFuture, Canceller, KillOutcome, QueryInfo, QueryTags, QueryTracker,
+    DEFAULT_QUERY_HISTORY_SIZE,
 };

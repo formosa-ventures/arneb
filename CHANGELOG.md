@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.5](https://github.com/formosa-ventures/arneb/compare/v0.3.4...v0.3.5) (2026-12-19)
+
+
+### Features
+
+* **agent:** guardrails for agent statements (read-only, scan budget, tags) ([#561](https://github.com/formosa-ventures/arneb/issues/561)) ([73ffe92](https://github.com/formosa-ventures/arneb/commit/73ffe924e666d1d54054b501eeb4a51f89e645f1))
+* **api:** OpenAPI 3.1 spec for /api/v2 with a router sync test ([#560](https://github.com/formosa-ventures/arneb/issues/560)) ([0ed3f46](https://github.com/formosa-ventures/arneb/commit/0ed3f467c219734d536651312fdc4225c7e1a173))
+* **cli:** arneb admin over the manage routes ([#552](https://github.com/formosa-ventures/arneb/issues/552)) ([9c66807](https://github.com/formosa-ventures/arneb/commit/9c6680718af339d802a0746102ec382dba620c6c))
+
+
+### Bug Fixes
+
+* **connectors:** opt-in S3 runtime of its own (ARNEB_S3_IO_THREADS, off by default) ([#549](https://github.com/formosa-ventures/arneb/issues/549)) ([d6ef00a](https://github.com/formosa-ventures/arneb/commit/d6ef00aa06122c81e1a2231b5c70cce0ce4d17ba))
+* **execution:** compare set-operation rows by value, not by text hash ([#562](https://github.com/formosa-ventures/arneb/issues/562)) ([a5501a7](https://github.com/formosa-ventures/arneb/commit/a5501a730520d7ac7da1cf0e5cd753b51d102140))
+* **execution:** floor the grace pass-2 build chunk and yield during pass 2 ([#548](https://github.com/formosa-ventures/arneb/issues/548)) ([337cb67](https://github.com/formosa-ventures/arneb/commit/337cb674aaca89995d793017dffef0e4a7fbd228))
+* **execution:** yield while a spilling aggregate merges ([#554](https://github.com/formosa-ventures/arneb/issues/554)) ([bfc25ef](https://github.com/formosa-ventures/arneb/commit/bfc25ef8a48155313a06c4cbfdfcbfbf290ad7e2))
+
+
+### Performance Improvements
+
+* **execution:** resolve a join's dynamic filter in its own task ([#534](https://github.com/formosa-ventures/arneb/issues/534)) ([#546](https://github.com/formosa-ventures/arneb/issues/546)) ([efa31e4](https://github.com/formosa-ventures/arneb/commit/efa31e4dc36e757ed3c91836a7d5f510a9f61dcc)), refs [#526](https://github.com/formosa-ventures/arneb/issues/526)
+* **planner:** avoid building on the fact table in local joins ([#521](https://github.com/formosa-ventures/arneb/issues/521)) ([4429134](https://github.com/formosa-ventures/arneb/commit/4429134c76a0e4bafab7a01a3992d61668945415))
+* **rpc:** ARNEB_FLIGHT_IO_THREADS sizes the Flight connection runtime, 0 turns it off ([#558](https://github.com/formosa-ventures/arneb/issues/558)) ([16e472c](https://github.com/formosa-ventures/arneb/commit/16e472c02252c073821016da4ace5917267c678d)), refs [#557](https://github.com/formosa-ventures/arneb/issues/557)
+
 ## [0.3.4](https://github.com/formosa-ventures/arneb/compare/v0.3.3...v0.3.4) (2026-12-15)
 
 

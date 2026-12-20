@@ -691,6 +691,8 @@ pub fn resolve_admission_limits(
 /// max_total_retained_bytes = 1073741824  # ARNEB_AGENT_MAX_TOTAL_RETAINED_BYTES
 /// max_wait_ms        = 10000     # ARNEB_AGENT_MAX_WAIT_MS
 /// idle_timeout_secs  = 600       # ARNEB_AGENT_IDLE_TIMEOUT_SECS
+/// max_scan_bytes     = 0         # ARNEB_AGENT_MAX_SCAN_BYTES; 0 = no budget
+/// read_only          = false     # ARNEB_AGENT_READ_ONLY
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -721,6 +723,12 @@ pub struct AgentApiConfig {
     pub max_wait_ms: u64,
     /// Idle time before a statement is reaped; at least `max_wait_ms`.
     pub idle_timeout_secs: u64,
+    /// Scan-byte budget of every agent statement, from the planned scans'
+    /// table statistics, checked before it runs; also the ceiling for a
+    /// request's `max_scan_bytes`. `0`: no budget.
+    pub max_scan_bytes: u64,
+    /// Run every agent statement (`/api/v2/statements`, `/mcp`) read-only.
+    pub read_only: bool,
     /// The configured `max_user_retained_bytes` when it was below
     /// `max_retained_bytes` and raised to it; logged as a warning once
     /// tracing is up.
@@ -742,6 +750,8 @@ impl Default for AgentApiConfig {
             max_total_retained_bytes: d.max_total_retained_bytes,
             max_wait_ms: d.max_wait.as_millis() as u64,
             idle_timeout_secs: d.idle_timeout.as_secs(),
+            max_scan_bytes: d.max_scan_bytes.unwrap_or(0),
+            read_only: d.read_only,
             user_share_raised_from: None,
         }
     }
@@ -761,6 +771,8 @@ impl AgentApiConfig {
             max_total_retained_bytes: self.max_total_retained_bytes,
             max_wait: std::time::Duration::from_millis(self.max_wait_ms),
             idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
+            max_scan_bytes: (self.max_scan_bytes > 0).then_some(self.max_scan_bytes),
+            read_only: self.read_only,
         }
     }
 
@@ -813,6 +825,11 @@ impl AgentApiConfig {
             "ARNEB_AGENT_IDLE_TIMEOUT_SECS",
             &mut self.idle_timeout_secs,
         )?;
+        set(&env, "ARNEB_AGENT_MAX_SCAN_BYTES", &mut self.max_scan_bytes)?;
+        if let Some(v) = env("ARNEB_AGENT_READ_ONLY") {
+            self.read_only = parse_env_bool("ARNEB_AGENT_READ_ONLY", &v)?;
+        }
+
         // Only the per-statement cap was raised (say to 512 MiB, with a
         // larger total): follow it rather than refuse to start.
         if self.max_user_retained_bytes < self.max_retained_bytes {
@@ -3190,6 +3207,35 @@ port = 18080
         );
         assert_eq!(c.limits().max_rows, 10_000);
         assert_eq!(c.limits().max_wait, std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn agent_api_guardrails_from_file_and_env() {
+        let c = agent_api("port = 5432", &[]).unwrap();
+        assert_eq!((c.max_scan_bytes, c.read_only), (0, false));
+        assert_eq!(c.limits().max_scan_bytes, None);
+        let file = "[agent_api]\nmax_scan_bytes = 1000000\nread_only = true\n";
+        let c = agent_api(file, &[]).unwrap();
+        assert_eq!(c.limits().max_scan_bytes, Some(1_000_000));
+        assert!(c.limits().read_only);
+        let c = agent_api(
+            file,
+            &[
+                ("ARNEB_AGENT_MAX_SCAN_BYTES", "0"),
+                ("ARNEB_AGENT_READ_ONLY", "false"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.limits().max_scan_bytes, None);
+        assert!(!c.limits().read_only);
+        let err = agent_api(file, &[("ARNEB_AGENT_READ_ONLY", "maybe")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ARNEB_AGENT_READ_ONLY"), "{err}");
+        let err = agent_api(file, &[("ARNEB_AGENT_MAX_SCAN_BYTES", "-1")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ARNEB_AGENT_MAX_SCAN_BYTES"), "{err}");
     }
 
     #[test]

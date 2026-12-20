@@ -162,6 +162,7 @@ fn schemas() -> Value {
         "query_failed",
         "exceeded_memory",
         "exceeded_time",
+        "exceeded_scan_budget",
         "cancelled",
         "manage_requires_auth",
         "audit_unavailable",
@@ -180,6 +181,7 @@ fn schemas() -> Value {
         "query_failed",
         "exceeded_memory",
         "exceeded_time",
+        "exceeded_scan_budget",
         "cancelled",
         "forbidden",
         "overloaded",
@@ -286,7 +288,8 @@ fn schemas() -> Value {
                 "created_ms": int(),
                 "elapsed_ms": int(),
                 "rows": nullable(int()),
-            }), &[]),
+                "tags": doc(schema_ref("QueryTags"), "The client's query tags; absent when it sent none."),
+            }), &["tags"]),
             "QueryList": object(json!({"queries": array(schema_ref("Query"))}), &[]),
             "KillResult": object(json!({
                 "query_id": string(),
@@ -512,11 +515,35 @@ fn schemas() -> Value {
                 }), &[])),
                 "estimated_scan_bytes": nullable(int()),
             }), &[]),
+            "QueryTags": {
+                "type": "object",
+                "description": "Client query tags such as `{\"agent\": \"claude-code\"}`: at most 16; \
+                    keys of 1 to 64 ASCII letters, digits, `_`, `-` or `.`; values are trimmed, then \
+                    must be 1 to 256 bytes (UTF-8) with no `,` or control character.",
+                "maxProperties": 16,
+                "propertyNames": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$"},
+                "additionalProperties": {
+                    "type": "string",
+                    "pattern": "^[^,\\u0000-\\u001f\\u007f-\\u009f]*[^\\s,\\u0000-\\u001f\\u007f-\\u009f][^,\\u0000-\\u001f\\u007f-\\u009f]*$",
+                },
+            },
             "SubmitRequest": request(json!({
                 "sql": string(),
                 "catalog": nullable(string()),
                 "schema": nullable(string()),
                 "max_rows": nullable(int()),
+                "max_scan_bytes": doc(nullable(json!({"type": "integer", "minimum": 1})),
+                    "Scan-byte budget: the statement fails with `exceeded_scan_budget`, without \
+                     running, when its planned table scans are estimated (as `POST /api/v2/explain` \
+                     reports them; unknown sizes count as 0) to read more. Defaults to the server's \
+                     `[agent_api] max_scan_bytes`; above it, or 0, is `invalid_argument`."),
+                "read_only": doc(boolean(),
+                    "Refuse writes (`CREATE`, `DROP`, `INSERT`, `DELETE`, `COPY ... TO`) with \
+                     `forbidden` (default false; a server with `[agent_api] read_only` always does)."),
+                "tags": doc(schema_ref("QueryTags"),
+                    "Tags listed with the query in `GET /api/v2/queries`, `system.runtime.queries` \
+                     and the `query.cancel` audit entry; a tag that breaks the rules is \
+                     `invalid_argument`."),
             }), &["sql"], false),
             "StatementState": enumeration(&["queued", "running", "finished", "failed", "cancelled"]),
             "TruncatedBy": enumeration(&["max_rows", "max_retained_bytes", "user_budget", "server_budget"]),

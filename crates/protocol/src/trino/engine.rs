@@ -79,6 +79,7 @@ fn engine_session(session: &ClientSession) -> arneb_engine::Session {
     arneb_engine::Session::new(session.user.clone())
         .with_catalog(session.catalog.clone())
         .with_schema(session.schema.clone())
+        .with_read_only(session.read_only)
 }
 
 fn filter_like(names: Vec<String>, like: &Option<String>) -> Vec<String> {
@@ -126,13 +127,16 @@ impl BatchSink for FirstSchema<'_> {
 impl Engine {
     /// The catalog manager this session plans against: the root, checked
     /// against the access rules for the session user. Fails when the rules
-    /// do not let the user run statements.
+    /// do not let the user run statements. Read-only for a read-only
+    /// session.
     pub(crate) fn session_root(
         &self,
         session: &ClientSession,
     ) -> Result<Arc<CatalogManager>, TrinoError> {
+        let user =
+            arneb_engine::Session::new(session.user.clone()).with_read_only(session.read_only);
         self.core
-            .session_catalogs(&arneb_engine::Session::new(session.user.clone()))
+            .session_catalogs(&user)
             .map_err(|e| TrinoError::from_arneb(&e, None))
     }
 
@@ -214,14 +218,16 @@ impl Engine {
     /// [`run`](Self::run) and [`plan_for_explain`](Self::plan_for_explain) so
     /// the two cannot disagree: the access-checked root, scoped to the
     /// session's catalog/schema defaults, or the virtual catalogs for
-    /// `system.runtime.queries` and the metadata schemas.
+    /// `system.runtime.queries` and the metadata schemas. A read-only
+    /// session gets read-only catalogs either way, so the guard refuses its
+    /// writes (`forbidden`).
     async fn statement_scope(
         &self,
         session: &ClientSession,
         sql: &str,
     ) -> Result<StatementScope, TrinoError> {
         let virtual_scope = |(cm, registry): (CatalogManager, ConnectorRegistry)| StatementScope {
-            catalogs: Arc::new(cm),
+            catalogs: Arc::new(cm.with_read_only(session.read_only)),
             virtual_registry: Some(registry),
         };
         if arneb_engine::runtime_queries::references_runtime_queries(sql) {
@@ -519,12 +525,15 @@ fn schema_not_found(catalog: &str, schema: &str) -> TrinoError {
     )
 }
 
-/// Must never be reached with a write plan: it does not run
-/// `check_write_privileges`. Callers gate on a plain `SELECT` (the
-/// Query-only gate in the agent explain path).
-///
 /// Parses, plans and optimizes `sql` over `cm`; returns the plan text and
-/// the scan estimates.
+/// the scan estimates. `COPY ... TO` is planned as its query, the rows it
+/// reads.
+///
+/// It only plans, never executes, so it does not run
+/// `check_write_privileges`: a write plan (CTAS, `INSERT ... SELECT`, from
+/// the agent scan budget) is planned for its scans, and the write itself
+/// is checked when the statement runs. The plan text is only shown for a
+/// plain query (the Query-only gate in the agent explain path).
 async fn plan_text_and_scans(
     sql: &str,
     cm: &CatalogManager,
@@ -532,7 +541,12 @@ async fn plan_text_and_scans(
 ) -> Result<(String, Vec<ScanEstimate>), TrinoError> {
     let source = SourceFile::new("<query>", sql);
     let fail = |e: arneb_common::error::ArnebError| TrinoError::from_arneb(&e, Some(&source));
-    let statement = arneb_sql_parser::parse(sql).map_err(|e| fail(e.into()))?;
+    let statement = match arneb_sql_parser::parse(sql).map_err(|e| fail(e.into()))? {
+        arneb_sql_parser::ast::Statement::CopyTo { query, span, .. } => {
+            arneb_sql_parser::ast::Statement::Query { query, span }
+        }
+        statement => statement,
+    };
     let (plan, _) = arneb_engine::query_planner(cm, executor)
         .with_dialect(arneb_planner::SqlDialect::Trino)
         .plan_statement_with_context(&statement)

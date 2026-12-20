@@ -59,7 +59,11 @@ with query retry on; workers drain for rolling upgrades;
 `system.runtime.queries`; [images and a Helm chart](/guide/kubernetes).
 
 **Driven by agents.** Every operation is a versioned [HTTP API](/guide/http-api)
-and an [MCP](/guide/mcp) tool, with API tokens or OAuth.
+and an [MCP](/guide/mcp) tool, with API tokens or OAuth, described by an
+[OpenAPI 3.1 document](/guide/http-api#openapi) and driven from a terminal
+with [`arneb admin`](/guide/admin-cli). Agent statements can run read-only,
+under a scan-byte budget and with query tags
+([agent guardrails](/guide/configuration#agent-guardrails)).
 
 **Everywhere.** The same engine without a server:
 
@@ -85,7 +89,7 @@ and an [MCP](/guide/mcp) tool, with API tokens or OAuth.
 
 ## Current status
 
-The latest release is **v0.3.4** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Releases are source releases; see [Quickstart](/guide/quickstart#build-a-release).
+The latest release is **v0.3.5** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Releases are source releases; see [Quickstart](/guide/quickstart#build-a-release).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

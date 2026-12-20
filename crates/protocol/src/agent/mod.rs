@@ -20,7 +20,10 @@ pub use explain::{ExplainRequest, Explanation, ScanEstimate};
 pub use limits::AgentLimits;
 pub use results::{ColumnSummary, ResultPage, ResultSummary, TruncatedBy};
 pub use service::AgentQueryService;
-pub use statement::{Column, StatementState, StatementStatus, SubmitRequest};
+pub use statement::{
+    tag_value, validate_tags, Column, StatementState, StatementStatus, SubmitRequest, MAX_TAGS,
+    MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES,
+};
 
 /// Cuts `text` to at most `max_bytes` bytes, backing off to the previous
 /// character boundary so the result stays valid UTF-8. Returns whether it

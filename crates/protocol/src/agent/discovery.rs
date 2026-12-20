@@ -390,17 +390,20 @@ impl AgentQueryService {
             quote(table)
         );
         let wait: Duration = self.limits.max_wait;
+        // Reads at most `rows` rows, so no scan budget.
         let status = self
-            .submit(
+            .submit_with(
                 user,
                 SubmitRequest {
                     sql,
                     catalog: None,
                     schema: None,
                     max_rows: Some(rows),
+                    ..Default::default()
                 },
                 wait,
                 page_bytes,
+                false,
             )
             .await?;
         // The query resolves the table itself (once); when the listings now
@@ -477,17 +480,20 @@ impl AgentQueryService {
             "SELECT {} FROM (SELECT * FROM {name} LIMIT {rows}) AS profiled",
             select.join(", ")
         );
+        // Reads at most `rows` rows, so no scan budget.
         let status = self
-            .submit(
+            .submit_with(
                 user,
                 SubmitRequest {
                     sql,
                     catalog: None,
                     schema: None,
                     max_rows: Some(1),
+                    ..Default::default()
                 },
                 self.limits.max_wait,
                 None,
+                false,
             )
             .await?;
         let id = status.id.clone();
@@ -880,6 +886,7 @@ mod tests {
                     catalog: None,
                     schema: None,
                     max_rows: None,
+                    ..Default::default()
                 },
                 Duration::from_secs(30),
                 None,
@@ -1131,6 +1138,7 @@ mod tests {
                     catalog: None,
                     schema: None,
                     max_rows: Some(1),
+                    ..Default::default()
                 },
                 Duration::from_secs(5),
                 None,

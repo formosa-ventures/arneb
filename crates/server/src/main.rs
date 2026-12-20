@@ -1623,7 +1623,12 @@ async fn run(
             max_total_retained_bytes = agent_limits.max_total_retained_bytes,
             max_wait_ms = config.agent_api.max_wait_ms,
             idle_timeout_secs = config.agent_api.idle_timeout_secs,
+            max_scan_bytes = %agent_limits
+                .max_scan_bytes
+                .map_or_else(|| "off".to_owned(), |b| b.to_string()),
+            read_only = agent_limits.read_only,
             "agent_api effective settings ([agent_api] / ARNEB_AGENT_*)"
+
         );
         tracing::info!(
             target: "arneb::config",

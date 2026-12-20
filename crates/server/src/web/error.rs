@@ -49,6 +49,8 @@ pub enum ErrorCode {
     ExceededMemory,
     /// The statement exceeded its time limit (400).
     ExceededTime,
+    /// The statement's estimated scan is over its scan-byte budget (400).
+    ExceededScanBudget,
     /// The statement was cancelled (409).
     Cancelled,
     /// A manage action under `[auth] type = "none"` (403).
@@ -87,7 +89,8 @@ impl ErrorCode {
             | Self::NotSupported
             | Self::QueryFailed
             | Self::ExceededMemory
-            | Self::ExceededTime => StatusCode::BAD_REQUEST,
+            | Self::ExceededTime
+            | Self::ExceededScanBudget => StatusCode::BAD_REQUEST,
             Self::CatalogNotFound | Self::SchemaNotFound | Self::TableNotFound => {
                 StatusCode::NOT_FOUND
             }
@@ -162,6 +165,8 @@ impl From<AgentError> for ApiError {
             A::QueryFailed => ErrorCode::QueryFailed,
             A::ExceededMemory => ErrorCode::ExceededMemory,
             A::ExceededTime => ErrorCode::ExceededTime,
+            A::ExceededScanBudget => ErrorCode::ExceededScanBudget,
+
             A::Cancelled => ErrorCode::Cancelled,
             A::Forbidden => ErrorCode::Forbidden,
             A::Overloaded => ErrorCode::Overloaded,

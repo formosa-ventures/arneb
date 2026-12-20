@@ -7,6 +7,7 @@
 //! (`CREATE TABLE`, `INSERT 0 3`, ...); other entry points see its rows
 //! (`rows`, the affected row count, for DML; nothing for DDL).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
@@ -239,6 +240,10 @@ async fn run(
                     let mut ctx = AnalyzerContext::new();
                     ctx.catalog_stats = analyzer_ctx.catalog_stats.clone();
                     ctx.dialect = analyzer_ctx.dialect;
+                    // The files (or other snapshot) of the table the kept
+                    // rows are read from, as planned: the provider checks at
+                    // commit that no other write changed the table since.
+                    let read = scanned_properties(&keep, &table);
                     let keep = Analyzer::default_pipeline().run(*keep, &mut ctx)?;
                     // Read the rows that stay, then replace the table's rows
                     // with them in one change.
@@ -252,7 +257,7 @@ async fn run(
                         None,
                     ))
                     .await?;
-                    provider.replace_rows(&table, kept)?
+                    provider.replace_rows(&table, &read, kept)?
                 }
             };
             done("DELETE", Some(rows))
@@ -264,6 +269,23 @@ async fn run(
             .into())
         }
         _ => Err(ExecutionError::InvalidOperation("not a DDL or DML statement".to_string()).into()),
+    }
+}
+
+/// The planned properties of the scan of `table` under the unanalyzed
+/// kept-rows query of a `DELETE` (`SELECT * FROM table WHERE ...`: a
+/// projection over a filter over the scan); empty when there is none.
+fn scanned_properties(plan: &LogicalPlan, table: &TableReference) -> HashMap<String, String> {
+    match plan {
+        LogicalPlan::TableScan {
+            table: scanned,
+            properties,
+            ..
+        } if scanned.table == table.table => properties.clone(),
+        LogicalPlan::Projection { input, .. } | LogicalPlan::Filter { input, .. } => {
+            scanned_properties(input, table)
+        }
+        _ => HashMap::new(),
     }
 }
 

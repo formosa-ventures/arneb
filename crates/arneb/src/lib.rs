@@ -214,14 +214,20 @@ impl Connection {
     /// as it was before the statement or after it: never a table without
     /// its rows, nor rows a failed statement wrote. Files no manifest lists
     /// (from such a crash, or replaced by `DELETE` and `DROP TABLE`) are
-    /// deleted when the database is next opened or closed.
+    /// deleted when the database is next opened or closed, not before (a
+    /// query may still be reading them): a writer kept open for long that
+    /// rewrites tables again and again grows the directory until then.
     ///
     /// One connection may have a database open to write it, or any number
     /// with [`OpenOptions::with_read_only`], but not both: opening fails at
     /// once with [`Error::Invalid`] while another connection or process
-    /// holds it. Clones of the connection share it. A read-only open of a
-    /// directory with no database fails, as does opening a directory that
-    /// holds other files.
+    /// holds it. Clones of the connection share it; a `DELETE ... WHERE`
+    /// that another clone's write to the same table overtakes (between
+    /// reading the rows that stay and committing) fails rather than lose
+    /// that write's rows, and can be run again. A read-only open needs
+    /// read access only, so a database on a read-only mount opens. A
+    /// read-only open of a directory with no database fails, as does
+    /// opening a directory that holds other files.
     ///
     /// Tables registered with [`Self::register_batches`] and the files
     /// registered with [`Self::register_parquet`] and

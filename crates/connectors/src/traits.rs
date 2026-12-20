@@ -77,13 +77,20 @@ pub trait DDLProvider: Send + Sync + Debug {
     /// the rows kept. `DELETE ... WHERE` runs through it with the rows
     /// that stay.
     ///
+    /// `read` holds the planned properties of the scan `batches` were read
+    /// from (empty when unknown). A provider whose table can change
+    /// between that scan and this call checks them and fails rather than
+    /// replace rows another write added meanwhile.
+    ///
     /// The default deletes every row and inserts `batches`; a provider that
     /// persists its tables overrides it to commit both at once.
     fn replace_rows(
         &self,
         table: &TableReference,
+        read: &HashMap<String, String>,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<u64, ConnectorError> {
+        let _ = read;
         let before = self.delete_from(table, None)?;
         let kept = self.insert_into(table, batches)?;
         Ok(before.saturating_sub(kept))

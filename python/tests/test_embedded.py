@@ -523,12 +523,22 @@ def test_queries_run_in_a_forked_child(conn, inherited):
 
 def test_database_keeps_tables_across_connections(tmp_path):
     path = tmp_path / "analytics.arneb"
-    with arneb.connect(path) as c:
+    with arneb.connect(database=path) as c:
         c.sql("CREATE TABLE t (id BIGINT, name VARCHAR)")
         c.sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
         # One writer at a time.
         with pytest.raises(arneb.Error, match="is locked"):
-            arneb.connect(path)
-    with arneb.connect(str(path), read_only=True) as c:
+            arneb.connect(database=path)
+    with arneb.connect(database=str(path), read_only=True) as c:
         assert c.tables() == ["t"]
         assert c.sql("SELECT name FROM t ORDER BY id").fetchall() == [("a",), ("b",)]
+
+
+def test_connect_takes_memory_limit_positionally():
+    # As before ``database`` was added: it is keyword-only.
+    with arneb.connect(512 * 1024 * 1024) as c:
+        assert c.sql("SELECT 1").fetchone() == (1,)
+        c.sql("CREATE TABLE t (x INTEGER)")
+        assert c.tables() == ["t"]
+    with pytest.raises(TypeError):
+        arneb.connect(512 * 1024 * 1024, None, False, "analytics.arneb")  # type: ignore[misc]

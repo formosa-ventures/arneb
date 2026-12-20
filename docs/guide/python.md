@@ -41,12 +41,12 @@ pip install ./python            # builds the wheel with maturin, then installs i
 
 ## Querying
 
-- **`arneb.connect(database=None, memory_limit=None, file_roots=None, read_only=False)`**
+- **`arneb.connect(memory_limit=None, file_roots=None, read_only=False, *, database=None)`**
   opens an engine. Without `database` it has no tables, and the tables it
   makes live as long as the connection.
   - `database` is a directory: the tables `CREATE TABLE`, CTAS, `INSERT`,
     `DELETE` and `DROP TABLE` change are kept there as Parquet files plus a
-    manifest, and are there the next time (`arneb.connect("analytics.arneb")`).
+    manifest, and are there the next time (`arneb.connect(database="analytics.arneb")`).
     It is created when nothing is there. One connection may write it at a
     time; with `read_only=True` any number may read it while none writes.
     Opening fails at once while it is taken. See

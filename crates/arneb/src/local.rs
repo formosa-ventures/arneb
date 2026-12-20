@@ -363,11 +363,12 @@ impl DDLProvider for LocalDdl {
     fn replace_rows(
         &self,
         table: &TableReference,
+        read: &HashMap<String, String>,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<u64, ConnectorError> {
         match self.target(table)? {
-            Target::Memory(memory) => memory.replace_rows(table, batches),
-            Target::Db(db) => db.replace_rows(table, batches),
+            Target::Memory(memory) => memory.replace_rows(table, read, batches),
+            Target::Db(db) => db.replace_rows(table, read, batches),
         }
     }
 }

@@ -2,6 +2,7 @@ use arneb_engine::ParameterTemplate;
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
+use tracing::Instrument;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ExecutionError};
@@ -29,7 +30,7 @@ use crate::encoding::{
     column_info_to_field_info, encode_record_batches, with_described_types, with_result_formats,
 };
 use crate::session::{handle_search_path, SearchPath};
-use crate::statement::{AdvanceError, Outcome, StatementResources, TrackedStatement};
+use crate::statement::{AdvanceError, Outcome, Protocol, StatementResources, TrackedStatement};
 use arneb_scheduler::{KillSwitch, QueryState};
 use pgwire::api::portal::Format;
 
@@ -117,7 +118,14 @@ fn start_statement(
     user: Option<String>,
 ) -> (TrackedStatement, KillSwitch) {
     let switch = KillSwitch::new();
-    let statement = TrackedStatement::start(engine, "pgwire", sql, user, switch.canceller(|_| {}));
+    let statement = TrackedStatement::start(
+        engine,
+        Protocol::Pgwire,
+        tokio::time::Instant::now(),
+        sql,
+        user,
+        switch.canceller(|_| {}),
+    );
 
     (statement, switch)
 }
@@ -227,11 +235,12 @@ impl ConnectionHandler {
     async fn admit(
         &self,
         sql: &str,
+        template: &str,
         tracked: &TrackedStatement,
     ) -> PgWireResult<StatementResources> {
         let controller = self.engine.admission().filter(|_| needs_admission(sql));
 
-        StatementResources::acquire(controller, sql, tracked.memory_pool())
+        StatementResources::acquire(controller, template, tracked.memory_pool())
             .await
             .map_err(|e| {
                 PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
@@ -249,6 +258,7 @@ impl ConnectionHandler {
         &self,
         client: &C,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &Arc<CatalogManager>,
     ) -> PgWireResult<
         Result<
@@ -260,11 +270,13 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let submitted = std::time::Instant::now();
-        let (mut tracked, switch) = start_statement(&self.engine, sql, user);
+        let label = template.unwrap_or(sql);
+
+        let (mut tracked, switch) = start_statement(&self.engine, label, user);
+        let span = tracked.span();
 
         let work = self.with_timeout(client, async {
-            let mut resources = self.admit(sql, &tracked).await?;
+            let mut resources = self.admit(sql, label, &tracked).await?;
 
             // A tracker cancellation can land while the statement waits for a slot.
             if let Err(error) = tracked.advance_to(QueryState::Running) {
@@ -303,31 +315,32 @@ impl ConnectionHandler {
             Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
         });
 
-        let result = switch.guard(work).await;
-
-        tracing::info!(
-            target: "arneb::profile",
-            op = "PgwireQuery",
-            query_id = %tracked.id,
-            elapsed_ms = submitted.elapsed().as_millis() as u64,
-            query_peak_bytes = tracked.query_peak(),
-            "pgwire query finished"
-        );
-
-        let Some(result) = result else {
-            tracked.complete(Outcome::Cancelled);
+        let Some(result) = switch.guard(work).instrument(span).await else {
+            tracked.complete_with_status(Outcome::Cancelled, Some("57014"), None);
             return Err(user_cancelled());
         };
 
-        let outcome = match &result {
-            Ok(Ok((_, batches))) => {
-                Outcome::Finished(batches.iter().map(|b| b.num_rows() as u64).sum())
+        let (outcome, sqlstate) = match &result {
+            Ok(Ok((_, batches))) => (
+                Outcome::Finished(batches.iter().map(|b| b.num_rows() as u64).sum()),
+                None,
+            ),
+            Ok(Err(e)) => {
+                let message = if template.is_some() {
+                    format!("bound query failed ({})", e.sqlstate())
+                } else {
+                    e.to_string()
+                };
+
+                (Outcome::Failed(message), Some(e.sqlstate()))
             }
-            Ok(Err(e)) => Outcome::Failed(e.to_string()),
-            Err(e) => Outcome::Failed(e.to_string()),
+            Err(PgWireError::UserError(e)) => {
+                (Outcome::Failed(e.to_string()), Some(e.code.as_str()))
+            }
+            Err(e) => (Outcome::Failed(e.to_string()), None),
         };
 
-        tracked.complete(outcome);
+        tracked.complete_with_status(outcome, sqlstate, None);
         result
     }
 
@@ -361,6 +374,7 @@ impl ConnectionHandler {
     async fn metadata(
         &self,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
     ) -> Option<crate::metadata::MetadataResult> {
@@ -390,8 +404,8 @@ impl ConnectionHandler {
             arneb_common::metrics::pg_catalog_fallback();
             tracing::warn!(
                 target: "arneb::protocol",
-                %error,
-                sql,
+                error = template.is_none().then(|| tracing::field::display(&error)),
+                sql = template.unwrap_or(sql),
                 "pg_catalog statement answered with the fixed result"
             );
             return Some(fixed);
@@ -405,6 +419,7 @@ impl ConnectionHandler {
         &self,
         client: &C,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
         let current = client.session_extensions().get::<SearchPath>();
@@ -421,7 +436,7 @@ impl ConnectionHandler {
             }
             return Some(result);
         }
-        self.metadata(sql, catalog_manager, &catalog_cache(client))
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
             .await
     }
 
@@ -474,7 +489,7 @@ impl ConnectionHandler {
 
         // Intercept metadata queries for Describe too
         match self
-            .describe_intercept(client, sql.trim(), &catalog_manager)
+            .describe_intercept(client, sql.trim(), None, &catalog_manager)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
@@ -516,6 +531,7 @@ impl ConnectionHandler {
 
         if portal.parameter_len() == 0 {
             return Ok(BoundPortal {
+                template: None,
                 sql: Cow::Borrowed(sql),
                 description: None,
             });
@@ -542,6 +558,7 @@ impl ConnectionHandler {
         let params = extract_params(portal, types)?;
 
         Ok(BoundPortal {
+            template: Some(sql),
             sql: Cow::Owned(portal.statement.statement.bind_literals(&params)),
             description,
         })
@@ -572,6 +589,7 @@ impl ConnectionHandler {
         &self,
         client: &C,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
         match crate::timeout::parse(sql) {
@@ -600,7 +618,7 @@ impl ConnectionHandler {
         {
             return Some(result);
         }
-        self.metadata(sql, catalog_manager, &catalog_cache(client))
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
             .await
     }
 }
@@ -626,7 +644,10 @@ impl SimpleQueryHandler for ConnectionHandler {
         // Intercept session commands and metadata queries (pg_catalog,
         // information_schema, version()).
         let catalog_manager = self.session_catalog(client)?;
-        if let Some(meta_result) = self.intercept(client, trimmed, &catalog_manager).await {
+        if let Some(meta_result) = self
+            .intercept(client, trimmed, None, &catalog_manager)
+            .await
+        {
             return match meta_result {
                 Ok(resp) => metadata_to_response(resp, &Format::UnifiedText).map(|r| vec![r]),
                 Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
@@ -642,7 +663,7 @@ impl SimpleQueryHandler for ConnectionHandler {
         let source = SourceFile::new("<query>", trimmed);
 
         let result = self
-            .run_statement(client, trimmed, &catalog_manager)
+            .run_statement(client, trimmed, None, &catalog_manager)
             .await?;
 
         match result {
@@ -672,6 +693,7 @@ impl SimpleQueryHandler for ConnectionHandler {
 // ---------------------------------------------------------------------------
 
 struct BoundPortal<'a> {
+    template: Option<&'a str>,
     sql: Cow<'a, str>,
     description: Option<DescribeStatementResponse>,
 }
@@ -1355,14 +1377,20 @@ impl ExtendedQueryHandler for ConnectionHandler {
             return Ok(Response::EmptyQuery);
         }
 
-        tracing::debug!(query = trimmed, "processing extended query");
+        tracing::debug!(
+            query = bound.template.unwrap_or(trimmed),
+            "processing extended query"
+        );
         let format = &portal.result_column_format;
         if let Some(response) = self.timeout_command(client, trimmed, format) {
             return response;
         }
 
         // Intercept session commands and metadata queries
-        if let Some(meta_result) = self.intercept(client, trimmed, &catalog_manager).await {
+        if let Some(meta_result) = self
+            .intercept(client, trimmed, bound.template, &catalog_manager)
+            .await
+        {
             return match meta_result {
                 Ok(resp) => metadata_to_response(resp, format),
                 Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
@@ -1373,7 +1401,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
 
         let source = SourceFile::new("<query>", trimmed);
         let result = self
-            .run_statement(client, trimmed, &catalog_manager)
+            .run_statement(client, trimmed, bound.template, &catalog_manager)
             .await?;
 
         match result {
@@ -1433,7 +1461,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
 
         // Intercept metadata queries
         match self
-            .describe_intercept(client, trimmed, &catalog_manager)
+            .describe_intercept(client, trimmed, bound.template, &catalog_manager)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {

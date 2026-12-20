@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::statement::{AdvanceError, Outcome, TrackedStatement};
+use crate::statement::{AdvanceError, Outcome, Protocol, TrackedStatement};
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::metrics::{FlightPhase, FLIGHT_SQL};
 use arneb_engine::{Engine, ReadQuery, Session};
@@ -259,7 +259,8 @@ impl FlightQueries {
 
             let statement = TrackedStatement::start(
                 &self.engine,
-                "flight_sql",
+                Protocol::FlightSql,
+                submitted,
                 &template,
                 Some(owner.to_owned()),
                 Box::new(move |_| {
@@ -288,7 +289,6 @@ impl FlightQueries {
         };
 
         let mut task = Running {
-            submitted,
             key,
             statement,
             registry: Arc::downgrade(&self.registry),
@@ -302,10 +302,10 @@ impl FlightQueries {
         let mut revoked = self.revoked.clone();
         let deadline = self
             .timeout
-            .and_then(|duration| submitted.checked_add(duration));
+            .and_then(|duration| task.statement.submitted.checked_add(duration));
         let session = session.clone();
 
-        let span = tracing::info_span!("flight_sql", query_id = %task.statement.id);
+        let span = task.statement.span();
 
         let work = async move {
             let mut response = Some(response);
@@ -518,7 +518,6 @@ impl Drop for Reader {
 
 struct Running {
     binding: Option<Arc<sessions::BoundStatement>>,
-    submitted: Instant,
     key: Uuid,
     statement: TrackedStatement,
     registry: Weak<Mutex<Registry>>,
@@ -526,7 +525,7 @@ struct Running {
 }
 
 impl Running {
-    fn advance_to(&mut self, state: QueryState) -> Result<(), Status> {
+    fn advance_to(&mut self, state: QueryState) -> Result<Duration, Status> {
         self.statement
             .advance_to(state)
             .map_err(|error| match error {
@@ -594,7 +593,7 @@ impl Running {
             FLIGHT_SQL.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
             frame_number += 1;
             if frame_number == 2 {
-                FLIGHT_SQL.first_batch(self.submitted.elapsed());
+                FLIGHT_SQL.first_batch(self.statement.submitted.elapsed());
             }
             reply = demand(&mut requests, limits.idle_timeout).await?;
         }
@@ -614,18 +613,23 @@ impl Running {
             _ => {}
         }
 
-        let outcome = result.as_ref().err().map_or(Code::Ok, Status::code);
-        tracing::info!(target: "arneb::profile", op = "FlightSqlQuery", query_id = %self.statement.id,
-            elapsed_ms = self.submitted.elapsed().as_millis() as u64,
-            query_peak_bytes = self.statement.query_peak(), ?outcome, "Flight SQL query finished");
+        let code = result.as_ref().err().map_or(Code::Ok, Status::code);
+        let sqlstate = result
+            .as_ref()
+            .err()
+            .and_then(|s| s.metadata().get("x-arneb-sqlstate"))
+            .and_then(|value| value.to_str().ok());
 
         let bound = self.binding.take().is_some();
-        self.statement.complete(match &result {
+        let outcome = match &result {
             Ok(rows) => Outcome::Finished(*rows),
             Err(s) if s.code() == Code::Cancelled => Outcome::Cancelled,
             Err(s) if bound => Outcome::Failed(format!("bound query failed ({})", s.code())),
             Err(s) => Outcome::Failed(s.message().to_owned()),
-        });
+        };
+
+        self.statement
+            .complete_with_status(outcome, sqlstate, Some(&code));
 
         // Publish completion and free the quota together. Shutdown must see
         // the entry until the tracker has recorded its terminal state.

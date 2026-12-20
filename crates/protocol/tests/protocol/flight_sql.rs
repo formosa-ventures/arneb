@@ -26,6 +26,7 @@ mod listener;
 mod metadata;
 mod output;
 mod parameters;
+mod profile;
 
 const SQL: &str = "SELECT 1 AS n";
 

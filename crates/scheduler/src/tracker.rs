@@ -221,6 +221,17 @@ struct Entry {
     kill: Option<KillWatch>,
 }
 
+impl Entry {
+    fn outcome(&self) -> Option<QueryOutcome> {
+        match self.machine.state {
+            QueryState::Finished => Some(QueryOutcome::Finished),
+            QueryState::Failed => Some(QueryOutcome::Failed),
+            QueryState::Cancelled => Some(QueryOutcome::Cancelled),
+            _ => None,
+        }
+    }
+}
+
 struct Inner {
     queries: HashMap<QueryId, Entry>,
     /// Terminal queries, oldest first, for eviction.
@@ -342,6 +353,15 @@ impl QueryTracker {
             .queries
             .get(id)
             .map(QueryInfo::from)
+    }
+
+    /// Read the first terminal outcome and row count without cloning query text.
+    /// Active and evicted queries have no recorded outcome here.
+    pub fn terminal_outcome(&self, id: &QueryId) -> Option<(QueryOutcome, Option<u64>)> {
+        let inner = self.inner.read().unwrap();
+        let entry = inner.queries.get(id)?;
+
+        Some((entry.outcome()?, entry.rows))
     }
 
     pub fn transition_query(&self, id: &QueryId, state: QueryState) -> Result<(), ExecutionError> {
@@ -578,7 +598,7 @@ impl QueryTracker {
         let result = f(entry);
         let m = &entry.machine;
         if !was_started && m.started.is_some() {
-            metrics::query_started();
+            metrics::query_started_for(&entry.source);
         }
         let ended = !was_terminal && m.state.is_terminal();
         if ended {
@@ -613,24 +633,24 @@ async fn wait_for_kill(mut watch: KillWatch) -> Option<Settled> {
 
 fn report_end(entry: &Entry) {
     let m = &entry.machine;
-    let outcome = match m.state {
-        QueryState::Finished => QueryOutcome::Finished,
-        QueryState::Failed => QueryOutcome::Failed,
-        _ => QueryOutcome::Cancelled,
-    };
+    let outcome = entry.outcome().expect("only terminal queries are reported");
     let from = m.started.unwrap_or(m.created);
     let elapsed = m
         .ended
         .and_then(|end| end.duration_since(from).ok())
         .unwrap_or(Duration::ZERO);
-    metrics::query_ended(QueryEnd {
-        outcome,
-        elapsed,
-        was_running: m.started.is_some(),
-        rows: entry.rows,
-        error: m.error.as_deref(),
-        sql: &m.sql,
-    });
+    metrics::query_ended_for(
+        &entry.source,
+        Some(m.query_id),
+        QueryEnd {
+            outcome,
+            elapsed,
+            was_running: m.started.is_some(),
+            rows: entry.rows,
+            error: m.error.as_deref(),
+            sql: &m.sql,
+        },
+    );
 }
 
 impl Default for QueryTracker {
@@ -818,11 +838,40 @@ mod tests {
     }
 
     #[test]
+    fn terminal_outcome_tracks_the_first_result_until_eviction() {
+        let tracker = QueryTracker::with_history_limit(1);
+        let id = tracker.create_query("SELECT 1".into());
+        assert_eq!(tracker.terminal_outcome(&id), None);
+
+        tracker.advance_to(&id, QueryState::Running).unwrap();
+        tracker.finish_query(&id, 7).unwrap();
+        assert!(tracker.cancel_query(&id).is_err());
+        assert_eq!(
+            tracker.terminal_outcome(&id),
+            Some((QueryOutcome::Finished, Some(7)))
+        );
+
+        let failed = tracker.create_query("SELECT 1 / 0".into());
+        tracker
+            .fail_query(&failed, "division by zero".into())
+            .unwrap();
+        assert_eq!(
+            tracker.terminal_outcome(&failed),
+            Some((QueryOutcome::Failed, None))
+        );
+        assert_eq!(tracker.terminal_outcome(&id), None);
+    }
+
+    #[test]
     fn cancel_query() {
         let tracker = QueryTracker::new();
         let id = tracker.create_query("SELECT 1".into());
         tracker.transition_query(&id, QueryState::Planning).unwrap();
         tracker.cancel_query(&id).unwrap();
+        assert_eq!(
+            tracker.terminal_outcome(&id),
+            Some((QueryOutcome::Cancelled, None))
+        );
 
         let info = tracker.get_query(&id).unwrap();
         assert_eq!(info.state, QueryState::Cancelled);

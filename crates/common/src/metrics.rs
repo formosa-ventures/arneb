@@ -1,10 +1,8 @@
 //! Process-wide query and exchange metrics in the Prometheus text
 //! exposition format.
 //!
-//! Query lifecycle and exchange counters live here as atomics. The query tracker, which
-//! owns every pgwire and Trino statement's lifecycle, reports into them
-//! through [`query_started`] and [`query_ended`], so no registry is passed
-//! around. Values that are cheap to read at scrape time (admission
+//! The query tracker reports lifecycle changes once, across all listeners.
+//! Values that are cheap to read at scrape time (admission
 //! queue, memory pool, workers) are not stored: the `/metrics` handler reads
 //! them and hands them to [`render`] as [`Gauge`]s.
 
@@ -27,7 +25,8 @@ pub enum QueryOutcome {
 impl QueryOutcome {
     const ALL: [QueryOutcome; 3] = [Self::Finished, Self::Failed, Self::Cancelled];
 
-    fn label(self) -> &'static str {
+    /// Stable label shared by Prometheus and query profiles.
+    pub fn label(self) -> &'static str {
         match self {
             Self::Finished => "finished",
             Self::Failed => "failed",
@@ -69,19 +68,135 @@ impl Histogram {
         self.sum_micros
             .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     }
+
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let separator = if labels.is_empty() { "" } else { "," };
+        let mut cumulative = 0;
+
+        for (bound, bucket) in DURATION_BUCKETS_SECS.iter().zip(&self.buckets) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{{labels}{separator}le=\"{bound}\"}} {cumulative}"
+            );
+        }
+
+        let count = self.count.load(Ordering::Relaxed);
+        let sum = self.sum_micros.load(Ordering::Relaxed) as f64 / 1e6;
+
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{{labels}{separator}le=\"+Inf\"}} {count}"
+        );
+
+        if labels.is_empty() {
+            let _ = writeln!(out, "{name}_sum {sum}");
+            let _ = writeln!(out, "{name}_count {count}");
+        } else {
+            let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
+            let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
+        }
+    }
 }
 
+#[derive(Default)]
 struct QueryMetrics {
+    rows: AtomicU64,
     running: AtomicI64,
     outcomes: [AtomicU64; 3],
     durations: [Histogram; 3],
 }
 
-static QUERY_METRICS: QueryMetrics = QueryMetrics {
-    running: AtomicI64::new(0),
-    outcomes: [const { AtomicU64::new(0) }; 3],
-    durations: [const { Histogram::new() }; 3],
-};
+static QUERY_METRICS: std::sync::LazyLock<QueryMetrics> =
+    std::sync::LazyLock::new(QueryMetrics::default);
+
+// Sources come from the tracker. Only these fixed labels may reach Prometheus.
+const PROTOCOLS: [&str; 5] = ["pgwire", "flight_sql", "trino", "api", "other"];
+static BY_PROTOCOL: std::sync::LazyLock<[QueryMetrics; PROTOCOLS.len()]> =
+    std::sync::LazyLock::new(Default::default);
+
+fn protocol_metrics(source: &str) -> (&'static str, &'static QueryMetrics) {
+    let index = PROTOCOLS
+        .iter()
+        .position(|p| *p == source)
+        .unwrap_or(PROTOCOLS.len() - 1);
+    (PROTOCOLS[index], &BY_PROTOCOL[index])
+}
+
+impl QueryMetrics {
+    fn observe(&self, end: QueryEnd<'_>) {
+        if end.was_running {
+            self.running.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        self.outcomes[end.outcome.index()].fetch_add(1, Ordering::Relaxed);
+        self.durations[end.outcome.index()].observe(end.elapsed);
+    }
+}
+
+fn render_protocols(out: &mut String) {
+    header(
+        out,
+        "arneb_protocol_queries_running",
+        "Running queries by protocol.",
+        "gauge",
+    );
+    for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
+        let _ = writeln!(
+            out,
+            "arneb_protocol_queries_running{{protocol=\"{protocol}\"}} {}",
+            m.running.load(Ordering::Relaxed).max(0)
+        );
+    }
+
+    header(
+        out,
+        "arneb_protocol_queries_total",
+        "Queries by protocol and outcome.",
+        "counter",
+    );
+    for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
+        for outcome in QueryOutcome::ALL {
+            let _ = writeln!(
+                out,
+                "arneb_protocol_queries_total{{protocol=\"{protocol}\",outcome=\"{}\"}} {}",
+                outcome.label(),
+                m.outcomes[outcome.index()].load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    header(
+        out,
+        "arneb_protocol_rows_total",
+        "Rows recorded for finished queries by protocol.",
+        "counter",
+    );
+    for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
+        let _ = writeln!(
+            out,
+            "arneb_protocol_rows_total{{protocol=\"{protocol}\"}} {}",
+            m.rows.load(Ordering::Relaxed)
+        );
+    }
+
+    header(
+        out,
+        "arneb_protocol_query_duration_seconds",
+        "Query wall time by protocol and outcome.",
+        "histogram",
+    );
+    for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
+        for outcome in QueryOutcome::ALL {
+            let labels = format!("protocol=\"{protocol}\",outcome=\"{}\"", outcome.label());
+            m.durations[outcome.index()].render(
+                out,
+                "arneb_protocol_query_duration_seconds",
+                &labels,
+            );
+        }
+    }
+}
 
 /// Flight SQL statement delivery, aggregated across client connections on this node.
 #[derive(Default)]
@@ -197,22 +312,9 @@ impl FlightSqlMetrics {
             let _ = writeln!(out, "{name} {}", value.load(Ordering::Relaxed));
         }
 
-        let h = &self.first_batch;
         let name = "arneb_flight_sql_first_batch_seconds";
         header(out, name, "Time to the first data frame.", "histogram");
-        let mut cumulative = 0;
-        for (bound, bucket) in DURATION_BUCKETS_SECS.iter().zip(&h.buckets) {
-            cumulative += bucket.load(Ordering::Relaxed);
-            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
-        }
-        let count = h.count.load(Ordering::Relaxed);
-        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
-        let _ = writeln!(
-            out,
-            "{name}_sum {}",
-            h.sum_micros.load(Ordering::Relaxed) as f64 / 1e6
-        );
-        let _ = writeln!(out, "{name}_count {count}");
+        self.first_batch.render(out, name, "");
 
         let name = "arneb_flight_sql_phase_seconds";
         header(
@@ -225,26 +327,7 @@ impl FlightSqlMetrics {
             .into_iter()
             .zip(&self.phases)
         {
-            let mut cumulative = 0;
-            for (bound, bucket) in DURATION_BUCKETS_SECS.iter().zip(&h.buckets) {
-                cumulative += bucket.load(Ordering::Relaxed);
-                let _ = writeln!(
-                    out,
-                    "{name}_bucket{{phase=\"{phase}\",le=\"{bound}\"}} {cumulative}"
-                );
-            }
-
-            let count = h.count.load(Ordering::Relaxed);
-            let _ = writeln!(
-                out,
-                "{name}_bucket{{phase=\"{phase}\",le=\"+Inf\"}} {count}"
-            );
-            let _ = writeln!(
-                out,
-                "{name}_sum{{phase=\"{phase}\"}} {}",
-                h.sum_micros.load(Ordering::Relaxed) as f64 / 1e6
-            );
-            let _ = writeln!(out, "{name}_count{{phase=\"{phase}\"}} {count}");
+            h.render(out, name, &format!("phase=\"{phase}\""));
         }
     }
 }
@@ -274,7 +357,16 @@ const SLOW_QUERY_SQL_CHARS: usize = 2000;
 
 /// A query started executing (it was admitted).
 pub fn query_started() {
+    query_started_for("other");
+}
+
+/// Report entry into Running for a query tracker source.
+pub fn query_started_for(source: &str) {
     QUERY_METRICS.running.fetch_add(1, Ordering::Relaxed);
+    protocol_metrics(source)
+        .1
+        .running
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// How one query ended, for [`query_ended`].
@@ -282,7 +374,7 @@ pub fn query_started() {
 pub struct QueryEnd<'a> {
     /// Its outcome.
     pub outcome: QueryOutcome,
-    /// Wall time from admission (or submission, when never admitted).
+    /// Wall time since entering Running, or since submission if never started.
     pub elapsed: Duration,
     /// Whether [`query_started`] was reported for it.
     pub was_running: bool,
@@ -297,16 +389,26 @@ pub struct QueryEnd<'a> {
 /// A query ended: count it by outcome and duration, and log it on
 /// `arneb::slow_query` when it ran at least the slow-query threshold.
 pub fn query_ended(end: QueryEnd<'_>) {
-    let m = &QUERY_METRICS;
-    if end.was_running {
-        m.running.fetch_sub(1, Ordering::Relaxed);
+    query_ended_for("other", None, end);
+}
+
+/// Record the same terminal transition in the aggregate and protocol series.
+/// Query IDs are used only for log correlation.
+pub fn query_ended_for(source: &str, id: Option<crate::identifiers::QueryId>, end: QueryEnd<'_>) {
+    let (protocol, metrics) = protocol_metrics(source);
+    QUERY_METRICS.observe(end);
+    metrics.observe(end);
+
+    if let (QueryOutcome::Finished, Some(rows)) = (end.outcome, end.rows) {
+        metrics.rows.fetch_add(rows, Ordering::Relaxed);
     }
-    m.outcomes[end.outcome.index()].fetch_add(1, Ordering::Relaxed);
-    m.durations[end.outcome.index()].observe(end.elapsed);
+
     if slow_query_threshold().is_some_and(|t| end.elapsed >= t) {
         let sql: String = end.sql.chars().take(SLOW_QUERY_SQL_CHARS).collect();
         tracing::warn!(
             target: "arneb::slow_query",
+            protocol,
+            query_id = id.as_ref().map(tracing::field::display),
             duration_ms = end.elapsed.as_millis() as u64,
             outcome = end.outcome.label(),
             rows = end.rows,
@@ -458,25 +560,15 @@ pub fn render(gauges: &[Gauge]) -> String {
         "histogram",
     );
     for o in QueryOutcome::ALL {
-        let outcome = o.label();
-        let h = &m.durations[o.index()];
-        let mut cumulative = 0;
-        for (bound, bucket) in DURATION_BUCKETS_SECS.iter().zip(&h.buckets) {
-            cumulative += bucket.load(Ordering::Relaxed);
-            let _ = writeln!(
-                out,
-                "arneb_query_duration_seconds_bucket{{outcome=\"{outcome}\",le=\"{bound}\"}} {cumulative}"
-            );
-        }
-        let count = h.count.load(Ordering::Relaxed);
-        let sum = h.sum_micros.load(Ordering::Relaxed) as f64 / 1e6;
-        let _ = writeln!(
-            out,
-            "arneb_query_duration_seconds_bucket{{outcome=\"{outcome}\",le=\"+Inf\"}} {count}\n\
-             arneb_query_duration_seconds_sum{{outcome=\"{outcome}\"}} {sum}\n\
-             arneb_query_duration_seconds_count{{outcome=\"{outcome}\"}} {count}"
+        m.durations[o.index()].render(
+            &mut out,
+            "arneb_query_duration_seconds",
+            &format!("outcome=\"{}\"", o.label()),
         );
     }
+
+    render_protocols(&mut out);
+
     header(
         &mut out,
         "arneb_query_retries_total",
@@ -565,11 +657,19 @@ mod tests {
             error: None,
             sql: "SELECT 1",
         };
-        query_started();
+
+        query_started_for("pgwire");
         let mid = render(&[]);
         assert!(sample(&mid, "arneb_queries_running") >= 1.0);
-        query_ended(end(QueryOutcome::Finished, true));
-        query_ended(end(QueryOutcome::Failed, false)); // refused before admission
+
+        let running = r#"arneb_protocol_queries_running{protocol="pgwire"}"#;
+        assert_eq!(sample(&mid, running) - sample(&before, running), 1.0);
+
+        let mut finished_pg = end(QueryOutcome::Finished, true);
+        finished_pg.rows = Some(7);
+
+        query_ended_for("pgwire", None, finished_pg);
+        query_ended_for("flight_sql", None, end(QueryOutcome::Failed, false));
         query_started();
         query_ended(end(QueryOutcome::Cancelled, true));
         exchange_stream_broke(true);
@@ -587,6 +687,32 @@ mod tests {
             ],
         }]);
         for (series, delta) in [
+            (running, 0.0),
+            (r#"arneb_protocol_rows_total{protocol="pgwire"}"#, 7.0),
+            (
+                r#"arneb_protocol_queries_total{protocol="pgwire",outcome="finished"}"#,
+                1.0,
+            ),
+            (
+                r#"arneb_protocol_queries_total{protocol="other",outcome="cancelled"}"#,
+                1.0,
+            ),
+            (
+                r#"arneb_protocol_queries_total{protocol="flight_sql",outcome="failed"}"#,
+                1.0,
+            ),
+            (
+                r#"arneb_protocol_queries_running{protocol="flight_sql"}"#,
+                0.0,
+            ),
+            (
+                r#"arneb_protocol_query_duration_seconds_count{protocol="pgwire",outcome="finished"}"#,
+                1.0,
+            ),
+            (
+                r#"arneb_protocol_query_duration_seconds_bucket{protocol="flight_sql",outcome="failed",le="+Inf"}"#,
+                1.0,
+            ),
             (finished, 1.0),
             (failed, 1.0),
             (cancelled, 1.0),
@@ -616,6 +742,15 @@ mod tests {
             "{after}"
         );
         assert!(after.contains("arneb_build_info{version="));
+    }
+
+    #[test]
+    fn protocol_labels_are_bounded() {
+        for source in ["pgwire", "flight_sql", "trino", "api", "other"] {
+            assert_eq!(protocol_metrics(source).0, source);
+        }
+
+        assert_eq!(protocol_metrics("client-supplied-id").0, "other");
     }
 
     #[test]

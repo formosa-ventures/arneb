@@ -1,14 +1,17 @@
 //! Query tracking and resource accounting for pgwire and Flight SQL.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::identifiers::QueryId;
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation, QueryMemoryPool};
+use arneb_common::metrics::QueryOutcome;
 use arneb_engine::{admission_label, Engine};
 use arneb_scheduler::{
     AdmissionController, AdmissionError, AdmissionPermit, Canceller, QueryState, QueryTracker,
 };
+use tokio::time::Instant;
 
 /// Hold the admission slot and any virtual catalog snapshot for the same
 /// lifetime as the work. The protocol decides when delivery is complete.
@@ -44,6 +47,28 @@ impl StatementResources {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Protocol {
+    Pgwire,
+    FlightSql,
+}
+
+impl Protocol {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Pgwire => "pgwire",
+            Self::FlightSql => "flight_sql",
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Pgwire => "PgwireQuery",
+            Self::FlightSql => "FlightSqlQuery",
+        }
+    }
+}
+
 pub(crate) enum Outcome {
     Finished(u64),
     Failed(String),
@@ -62,6 +87,9 @@ pub(crate) enum AdvanceError {
 /// entry unless the protocol has already recorded a terminal outcome.
 pub(crate) struct TrackedStatement {
     pub(crate) id: QueryId,
+    pub(crate) submitted: Instant,
+    protocol: Protocol,
+    queue: Option<Duration>,
     tracker: Arc<QueryTracker>,
     pool: Arc<QueryMemoryPool>,
     ended: bool,
@@ -70,17 +98,21 @@ pub(crate) struct TrackedStatement {
 impl TrackedStatement {
     pub(crate) fn start(
         engine: &Engine,
-        source: &'static str,
+        protocol: Protocol,
+        submitted: Instant,
         sql: &str,
         user: Option<String>,
         cancel: Canceller,
     ) -> Self {
         let tracker = engine.query_tracker().clone();
-        let id = tracker.create_query_from(sql.to_owned(), source, user);
+        let id = tracker.create_query_from(sql.to_owned(), protocol.source(), user);
         tracker.set_canceller(&id, cancel);
 
         Self {
             id,
+            submitted,
+            protocol,
+            queue: None,
             tracker,
             pool: engine.tracked_statement_memory_pool(),
             ended: false,
@@ -95,27 +127,53 @@ impl TrackedStatement {
         self.pool.query_peak()
     }
 
-    pub(crate) fn advance_to(&mut self, state: QueryState) -> Result<(), AdvanceError> {
+    /// Attach the tracker identity to nested engine and delivery events.
+    pub(crate) fn span(&self) -> tracing::Span {
+        tracing::info_span!(target: "arneb::profile", "statement",
+            protocol = self.protocol.source(), query_id = %self.id)
+    }
+
+    /// Return the same submission-to-admission time on every transition.
+    pub(crate) fn advance_to(&mut self, state: QueryState) -> Result<Duration, AdvanceError> {
+        let queue = *self.queue.get_or_insert_with(|| self.submitted.elapsed());
+
         self.tracker.advance_to(&self.id, state).map_err(|error| {
-            if self.tracker.cancelled_by(&self.id).is_some() {
-                // The tracker already recorded the cancellation. Neither the
-                // protocol error path nor Drop should submit a second outcome.
-                self.ended = true;
+            if matches!(
+                self.tracker.terminal_outcome(&self.id),
+                Some((QueryOutcome::Cancelled, _))
+            ) {
                 AdvanceError::Cancelled
             } else {
                 AdvanceError::Execution(error)
             }
-        })
+        })?;
+
+        Ok(queue)
     }
 
     /// Record the first outcome only. A concurrent tracker kill may already
     /// have put the entry in a terminal state.
     pub(crate) fn complete(&mut self, outcome: Outcome) {
+        self.complete_with_status(outcome, None, None);
+    }
+
+    pub(crate) fn complete_with_status(
+        &mut self,
+        outcome: Outcome,
+        sqlstate: Option<&str>,
+        grpc_code: Option<&dyn std::fmt::Debug>,
+    ) {
         if self.ended {
             return;
         }
 
         self.ended = true;
+
+        let (mut status, mut rows) = match &outcome {
+            Outcome::Finished(rows) => (QueryOutcome::Finished, Some(*rows)),
+            Outcome::Failed(_) => (QueryOutcome::Failed, None),
+            Outcome::Cancelled => (QueryOutcome::Cancelled, None),
+        };
 
         let result = match outcome {
             Outcome::Finished(rows) => self.tracker.finish_query(&self.id, rows),
@@ -125,7 +183,29 @@ impl TrackedStatement {
 
         if let Err(error) = result {
             tracing::debug!(%error, query_id = %self.id, "query already ended");
+
+            // The tracker won the race. Use its outcome in the profile too.
+            if let Some(terminal) = self.tracker.terminal_outcome(&self.id) {
+                (status, rows) = terminal;
+            }
         }
+
+        let elapsed = self.submitted.elapsed();
+
+        tracing::info!(
+            target: "arneb::profile",
+            op = self.protocol.operation(),
+            protocol = self.protocol.source(),
+            query_id = %self.id,
+            outcome = status.label(),
+            rows,
+            queue_ms = self.queue.unwrap_or(elapsed).as_millis() as u64,
+            elapsed_ms = elapsed.as_millis() as u64,
+            query_peak_bytes = self.query_peak(),
+            sqlstate,
+            grpc_code = grpc_code.map(tracing::field::debug),
+            "query finished"
+        );
     }
 }
 
@@ -141,14 +221,39 @@ mod tests {
     use crate::test_support::statement_engine;
     use arneb_scheduler::KillSwitch;
 
-    fn start(engine: &Engine, source: &'static str) -> TrackedStatement {
+    fn start(engine: &Engine, protocol: Protocol) -> TrackedStatement {
         TrackedStatement::start(
             engine,
-            source,
+            protocol,
+            Instant::now(),
             "SELECT 1",
             Some("reader".into()),
             KillSwitch::new().canceller(|_| {}),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_time_includes_registration_and_stops_at_planning() {
+        let engine = statement_engine(None);
+        let submitted = Instant::now();
+        tokio::time::advance(Duration::from_millis(7)).await;
+
+        let mut statement = TrackedStatement::start(
+            &engine,
+            Protocol::FlightSql,
+            submitted,
+            "SELECT 1",
+            None,
+            KillSwitch::new().canceller(|_| {}),
+        );
+
+        tokio::time::advance(Duration::from_millis(3)).await;
+        let queue = statement.advance_to(QueryState::Planning).unwrap();
+        assert_eq!(queue, Duration::from_millis(10));
+
+        tokio::time::advance(Duration::from_millis(5)).await;
+        assert_eq!(statement.advance_to(QueryState::Starting).unwrap(), queue);
+        assert_eq!(statement.submitted.elapsed(), Duration::from_millis(15));
     }
 
     #[test]
@@ -156,8 +261,8 @@ mod tests {
         let engine = statement_engine(None);
         let tracker = engine.query_tracker();
 
-        let mut pg = start(&engine, "pgwire");
-        let flight = start(&engine, "flight_sql");
+        let mut pg = start(&engine, Protocol::Pgwire);
+        let flight = start(&engine, Protocol::FlightSql);
         let (pg_id, flight_id) = (pg.id, flight.id);
 
         pg.advance_to(QueryState::Running).unwrap();
@@ -181,7 +286,7 @@ mod tests {
     #[test]
     fn failure_preserves_the_error_and_prevents_a_return_to_running() {
         let engine = statement_engine(None);
-        let mut statement = start(&engine, "flight_sql");
+        let mut statement = start(&engine, Protocol::FlightSql);
         let id = statement.id;
 
         statement.advance_to(QueryState::Planning).unwrap();
@@ -205,7 +310,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_reuses_the_reservation_and_releases_it_with_the_permit() {
         let engine = statement_engine(Some(60));
-        let statement = start(&engine, "pgwire");
+        let statement = start(&engine, Protocol::Pgwire);
         let admission = AdmissionController::new(1, 0);
 
         let mut resources =
@@ -231,8 +336,8 @@ mod tests {
     fn statements_share_node_capacity_but_track_independent_peaks() {
         for limit in [None, Some(60)] {
             let engine = statement_engine(limit);
-            let pg = start(&engine, "pgwire");
-            let flight = start(&engine, "flight_sql");
+            let pg = start(&engine, Protocol::Pgwire);
+            let flight = start(&engine, Protocol::FlightSql);
 
             let mut first = MemoryConsumer::new("pg").register(pg.memory_pool());
             let mut second = MemoryConsumer::new("flight").register(flight.memory_pool());

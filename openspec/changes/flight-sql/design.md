@@ -220,10 +220,16 @@ These labels do not reserve the buffers a second time.
 | `read-stream-normalize` | New buffers allocated to match the planned Arrow schema |
 
 After planning succeeds, `FlightSqlPlan` reports `queue_ms` and `planning_ms`.
-The matching `FlightSqlQuery` event reports the outcome, `elapsed_ms` and
-`query_peak_bytes`. Both events carry the tracker's `query_id`. Phase
-histograms separate queueing, planning, startup, fetching, encoding and
-waiting for demand.
+The plan and completion events use the same queue duration, measured from
+submission before registration to the first planning transition.
+The matching `FlightSqlQuery` event shares its completion fields with
+`PgwireQuery`. Both include `protocol`, `query_id`, `queue_ms`, `elapsed_ms`,
+`query_peak_bytes` and a common outcome. Completed reads include their row
+count. Flight SQL also records `grpc_code`. The tracker updates global and
+per-protocol metrics on the same state transitions. Only logs and profiles
+carry query IDs. See [query metrics](../../../docs/guide/observability.md).
+Phase histograms separate queueing, planning, startup, fetching, encoding
+and waiting for demand.
 
 The encoder emits one `arneb::profile` event with
 `op="FlightSqlOutput"` on completion, error or cancellation. It reports

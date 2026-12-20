@@ -86,9 +86,9 @@ impl FlightQueries {
         let start = Instant::now();
 
         if let Some(task) = task.as_deref_mut() {
-            task.advance_to(QueryState::Planning)?;
+            let queue = task.advance_to(QueryState::Planning)?;
 
-            tracing::debug!(query_id = %task.statement.id, queue_ms = task.submitted.elapsed().as_millis() as u64, "Flight SQL planning");
+            tracing::debug!(query_id = %task.statement.id, queue_ms = queue.as_millis() as u64, "Flight SQL planning");
         }
 
         // Admission and history use the template. Only planning needs the values.
@@ -154,10 +154,10 @@ impl FlightQueries {
             .map_err(execution_status)?;
 
         if let Some(task) = task {
-            task.advance_to(QueryState::Starting)?;
+            let queue = task.advance_to(QueryState::Starting)?;
 
-            tracing::info!(target: "arneb::profile", op = "FlightSqlPlan", query_id = %task.statement.id,
-                queue_ms = start.duration_since(task.submitted).as_millis() as u64,
+            tracing::info!(target: "arneb::profile", op = "FlightSqlPlan", protocol = "flight_sql", query_id = %task.statement.id,
+                queue_ms = queue.as_millis() as u64,
                 planning_ms = start.elapsed().as_millis() as u64, "Flight SQL planning finished");
         }
 

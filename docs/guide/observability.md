@@ -17,9 +17,13 @@ or heartbeat ages it serves.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `arneb_queries_total` | counter | `outcome` | Statements that ended: `finished`, `failed`, or `cancelled` (cancel, `statement_timeout`, or the client left) |
-| `arneb_query_duration_seconds` | histogram | `outcome` | Statement wall time, from parse to the last batch; time spent waiting in the admission queue is not included |
+| `arneb_queries_total` | counter | `outcome` | Statements that ended as `finished`, `failed` or `cancelled` |
+| `arneb_query_duration_seconds` | histogram | `outcome` | Wall time from entering `RUNNING` to the terminal state, or from submission if the query never ran |
 | `arneb_queries_running` | gauge | | Statements executing now, whether or not admission control is on |
+| `arneb_protocol_queries_running` | gauge | `protocol` | Running statements by protocol |
+| `arneb_protocol_queries_total` | counter | `protocol`, `outcome` | Terminal statements by protocol and outcome |
+| `arneb_protocol_query_duration_seconds` | histogram | `protocol`, `outcome` | Same timing and buckets as `arneb_query_duration_seconds` |
+| `arneb_protocol_rows_total` | counter | `protocol` | Rows recorded for successfully completed statements |
 | `arneb_admission_running` / `arneb_admission_queued` | gauge | | Admission slots in use and the queue length, when admission control is on |
 | `arneb_memory_pool_reserved_bytes` / `_peak_bytes` / `_limit_bytes` | gauge | | This node's memory pool (the limit only appears when the pool is bounded) |
 | `arneb_workers` | gauge | `state` | Registered workers, `alive` or `dead` |
@@ -32,10 +36,19 @@ or heartbeat ages it serves.
 | `arneb_pg_catalog_fallbacks_total` | counter | | pgwire `pg_catalog` statements the engine could not run, answered with a fixed result that may not match the query; each one is also logged at `warn` on `arneb::protocol` with its SQL ([catalog introspection](/guide/clients#not-supported-yet)) |
 
 Query metrics count statements recorded in [query history](/guide/configuration#query-history)
-across pgwire, Trino and Flight SQL. pgwire metadata queries answered
+across pgwire, Trino, Flight SQL and the agent API. pgwire metadata queries answered
 by the protocol layer (`pg_catalog`, `SET`, `SHOW`) do not count. A statement
 refused by admission or timed out in the queue counts as `failed`. Workers have no HTTP listener, so their memory
 pools are not exported. The coordinator reports their liveness.
+
+The `protocol` label is limited to `pgwire`, `flight_sql`, `trino`, `api` and
+`other`. The aggregate and protocol series count the same transitions.
+Use one set per calculation to avoid counting a query twice. For example,
+to compare failure rates in queries per second over five minutes, use
+
+```text
+sum by (protocol) (rate(arneb_protocol_queries_total{outcome="failed"}[5m]))
+```
 
 `arneb_queries_running` and `arneb_admission_running` measure different
 things. The first counts every statement the engine is executing and exists
@@ -46,9 +59,20 @@ admission cap", use the admission pair.
 
 ### Statement memory
 
-With `--profile`, `PgwireQuery` and `FlightSqlQuery` report the query ID,
-elapsed time and `query_peak_bytes`. This peak measures the statement's
-reservations on the local node, even without a per-query cap. It excludes
+With `--profile`, `PgwireQuery` and `FlightSqlQuery` report `protocol`,
+`query_id`, `outcome`, `queue_ms`, `elapsed_ms` and `query_peak_bytes`.
+The outcome matches the Prometheus labels. Successful executions include
+`rows`. Errors include `sqlstate` when available. Flight SQL records its
+gRPC status in `grpc_code` (previously reported in `outcome`).
+
+`elapsed_ms` starts at submission and includes `queue_ms`, the time until
+planning starts on Flight SQL or execution starts on pgwire. When a statement
+ends before admission, the entire elapsed time counts toward `queue_ms`.
+For Flight SQL, the statement deadline, first-batch latency and profile
+share a submission timestamp taken before registration and quota checks.
+
+The memory peak measures the statement's reservations on the local node,
+even without a per-query cap. It excludes
 other queries and unreserved allocations. A read of `system.runtime.queries`
 charges its snapshot of visible queries to the same budget as its operators.
 
@@ -59,8 +83,10 @@ Flight SQL retains the slot through delivery, including the wait for a reader.
 
 Queries appear in the shared query history with source `flight_sql`.
 Admission and planning failures appear in history. Successful schema checks
-and preparation do not count as executions. History shows placeholders for
-bound reads. Engine errors include SQLSTATE in the gRPC message and
+and preparation do not count as executions. Failed schema checks and
+preparations appear in history and failure counters without a
+`FlightSqlQuery` execution profile. History shows placeholders for bound
+reads. Engine errors include SQLSTATE in the gRPC message and
 `x-arneb-sqlstate` metadata.
 
 | Metric | Meaning |
@@ -106,12 +132,16 @@ to leave on, unlike `h2=debug`.
 Statements that take at least `[observability] slow_query_threshold_ms`
 milliseconds (`ARNEB_SLOW_QUERY_THRESHOLD_MS`; default `10000`; `0` turns the
 log off) are logged at `warn` on the
-`arneb::slow_query` target. Each entry has the duration, outcome, row count or
-error, and the SQL (up to 2000 characters). As with the histogram, the
-duration starts once the statement is admitted:
+`arneb::slow_query` target. Use `protocol` and `query_id` to match an entry
+to its profile and query history. The duration follows the query histogram.
+For bound pgwire and Flight SQL reads, the tracker keeps the SQL template
+and omits bound values from the error text. The log includes up to 2000
+characters of SQL. When a bound pgwire catalog query falls back to a fixed
+result, the warning logs the template and omits the engine error, which
+may contain parameter values.
 
 ```text
-WARN arneb::slow_query: slow query duration_ms=12731 outcome="finished" rows=175 sql=SELECT ...
+WARN arneb::slow_query: slow query protocol="pgwire" query_id=... duration_ms=12731 outcome="finished" rows=175 sql="SELECT ..."
 ```
 
 To keep only these events, set `RUST_LOG=warn,arneb::slow_query=warn` or use a

@@ -13,15 +13,20 @@ impl ParameterTemplate {
     /// Tokenize numbered parameters without rewriting question marks.
     pub fn numbered(sql: &str) -> Result<Self, arneb_common::error::ParseError> {
         let positions = arneb_sql_parser::dollar_placeholders(sql)?;
-        if positions.iter().any(|p| p.number == 0) {
-            return Err(arneb_common::error::ParseError::InvalidSyntax(
-                "parameter indices start at 1".into(),
-            ));
-        }
+
+        let count = positions.iter().try_fold(0, |highest, p| {
+            if p.number == 0 {
+                return Err(arneb_common::error::ParseError::InvalidSyntax(
+                    "parameter indices start at 1".into(),
+                ));
+            }
+
+            Ok(highest.max(p.number))
+        })?;
 
         Ok(Self {
             sql: sql.to_owned(),
-            count: highest_index(&positions),
+            count,
             positions,
         })
     }
@@ -42,10 +47,6 @@ impl ParameterTemplate {
     }
 }
 
-fn highest_index(positions: &[DollarPlaceholder]) -> usize {
-    positions.iter().map(|p| p.number).max().unwrap_or(0)
-}
-
 /// Substitute `$1`, `$2`, ... placeholders with parameter values, each
 /// already a SQL literal. Shared by pgwire's extended protocol and the
 /// embedding API's prepared statements.
@@ -60,6 +61,7 @@ pub fn bind_parameters(sql: &str, params: &[String]) -> String {
     let Ok(placeholders) = arneb_sql_parser::dollar_placeholders(sql) else {
         return sql.to_string();
     };
+
     render(sql, &placeholders, params)
 }
 
@@ -87,7 +89,7 @@ fn render(sql: &str, placeholders: &[DollarPlaceholder], params: &[String]) -> S
 /// three, as in PostgreSQL). `None` when the SQL does not tokenize.
 pub fn parameter_count(sql: &str) -> Option<usize> {
     let placeholders = arneb_sql_parser::dollar_placeholders(sql).ok()?;
-    Some(highest_index(&placeholders))
+    Some(placeholders.iter().map(|p| p.number).max().unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -97,11 +99,13 @@ mod tests {
     #[test]
     fn numbered_template_reuses_positions_for_every_bind() {
         let template = ParameterTemplate::numbered("SELECT $2, ?, $1, $2, '$8' /* $5 */").unwrap();
+
         assert_eq!(template.count(), 2);
         assert!(ParameterTemplate::numbered("SELECT $0").is_err());
 
         for value in ["1", "'$2'", "NULL"] {
             let args = [value.to_string(), "7".into()];
+
             assert_eq!(
                 template.bind_literals(&args),
                 format!("SELECT 7, ?, {value}, 7, '$8' /* $5 */")

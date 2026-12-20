@@ -103,6 +103,7 @@ fn decode(v: &[u8], precision: u8, target_scale: Option<i8>) -> Result<(i128, i8
 
     for i in 0..ndigits {
         let digit = u16::from_be_bytes([v[8 + 2 * i], v[9 + 2 * i]]) as i128;
+
         if digit >= 10_000 {
             return Err(Invalid("invalid numeric digit"));
         }
@@ -119,6 +120,7 @@ fn decode(v: &[u8], precision: u8, target_scale: Option<i8>) -> Result<(i128, i8
             digit.checked_mul(factor).ok_or_else(overflow)?
         } else {
             let divisor = 10i128.pow((-exp).min(4) as u32);
+
             if (-exp) >= 4 || digit % divisor != 0 {
                 return Err(OutOfRange(format!(
                     "numeric value has more than {scale} fractional digits; \
@@ -154,6 +156,7 @@ pub fn parse_parameter(text: &str) -> Result<(i128, i8), NumericError> {
     if unsigned.eq_ignore_ascii_case("nan") {
         return Err(NumericError::NonFinite("NaN"));
     }
+
     if unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity") {
         return Err(NumericError::NonFinite("infinity"));
     }
@@ -172,6 +175,7 @@ pub fn parse_parameter(text: &str) -> Result<(i128, i8), NumericError> {
     };
 
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+
     if whole.is_empty() && fraction.is_empty() {
         return Err(invalid());
     }
@@ -258,6 +262,7 @@ mod tests {
         }
 
         let bytes = [0, 0, 0, 0, 0, 0, 0, 39];
+
         assert!(matches!(
             decode_parameter(&bytes),
             Err(NumericError::OutOfRange(_))
@@ -265,6 +270,7 @@ mod tests {
         assert_eq!(decode_numeric(&bytes, 8, 2).unwrap(), 0);
 
         let negative = [0, 1, 255, 255, 64, 0, 0, 2, 1, 244];
+
         assert_eq!(decode_parameter(&negative).unwrap(), (-5, 2));
         assert_eq!(decode_numeric(&negative, 8, 4).unwrap(), -500);
     }

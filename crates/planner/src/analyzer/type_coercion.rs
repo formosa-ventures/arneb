@@ -1568,6 +1568,7 @@ fn record_and_annotate_parameter(
     let PlanExpr::Parameter { index, span, .. } = expr else {
         return Ok(expr);
     };
+
     if let Some(prev) = ctx.param_types.get_mut(&index) {
         if prev != t {
             // A repeated parameter can serve columns of different numeric widths.

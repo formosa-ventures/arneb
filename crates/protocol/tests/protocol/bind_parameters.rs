@@ -115,6 +115,7 @@ async fn declared_projection_types_survive_sort_limit_and_distinct() {
         assert_eq!(stmt.columns()[0].type_(), &Type::INT4, "{sql}");
 
         let row = client.query_one(&stmt, &[&42i32]).await.unwrap();
+
         assert_eq!(row.get::<_, i32>("v"), 42);
 
         if stmt.columns().len() == 2 {
@@ -130,6 +131,7 @@ async fn bare_parameters_keep_the_declared_type_in_binary_results() {
     let client = connect(start_server().await).await;
 
     let types = [Type::INT4, Type::NUMERIC, Type::INT2];
+
     let stmt = client
         .prepare_typed(
             "SELECT $1 AS i, $2 AS amount, $3 AS x, CAST($1 AS BIGINT) AS widened, $1 AS again",
@@ -141,6 +143,7 @@ async fn bare_parameters_keep_the_declared_type_in_binary_results() {
     assert_eq!(stmt.params(), types);
 
     let columns: Vec<_> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+
     assert_eq!(
         columns,
         [
@@ -187,6 +190,7 @@ async fn binary_numeric_parameters_preserve_fractional_digits_and_nulls() {
         Some(Decimal::new(1000000, 0)),
     ] {
         let row = client.query_one(&stmt, &[&value]).await.unwrap();
+
         assert_eq!(row.get::<_, Option<Decimal>>(0), value);
     }
 }
@@ -218,6 +222,7 @@ async fn prepared_mixed_types_survive_nulls_and_rebinding() {
         let row = client.query_one(&stmt, &[&n, &s, &flag, &d]).await.unwrap();
 
         assert_eq!(row.get::<_, Option<bool>>("flag"), flag);
+
         assert_eq!(row.get::<_, Option<i32>>("n"), n);
         assert_eq!(row.get::<_, Option<f64>>("d"), d);
         assert_eq!(row.get::<_, Option<&str>>("s"), s);
@@ -238,6 +243,7 @@ async fn prepared_integer_limits_round_trip_as_binary() {
 
     for (small, big) in [(i16::MIN, i64::MIN), (0, 0), (i16::MAX, i64::MAX)] {
         let row = client.query_one(&stmt, &[&small, &big]).await.unwrap();
+
         assert_eq!(row.get::<_, i16>(0), small);
         assert_eq!(row.get::<_, i64>(1), big);
     }
@@ -263,6 +269,7 @@ async fn prepared_dates_and_timestamps_preserve_subseconds() {
         let row = client.query_one(&stmt, &[&day, &timestamp]).await.unwrap();
 
         assert_eq!(row.get::<_, NaiveDate>(0), day);
+
         assert_eq!(row.get::<_, NaiveDateTime>(1), timestamp);
     }
 }
@@ -290,6 +297,7 @@ async fn prepared_text_preserves_quotes_whitespace_and_placeholder_like_values()
         let row = client.query_one(&stmt, &[&value]).await.unwrap();
 
         assert_eq!(row.get::<_, &str>("v"), value);
+
         assert_eq!(row.get::<_, &str>("$3"), "$2");
         assert_eq!(row.get::<_, &str>("again"), value);
     }
@@ -315,6 +323,7 @@ async fn prepared_double_digit_positions_do_not_overlap() {
         .unwrap();
 
     let values: Vec<&str> = (0..row.len()).map(|i| row.get(i)).collect();
+
     assert_eq!(
         values,
         ["$1", "a", "b", "c", "d", "e", "f", "g", "h", "i", "$1"]
@@ -331,12 +340,14 @@ async fn prepared_execution_recovers_after_division_by_zero() {
         .unwrap();
 
     let err = client.query_one(&stmt, &[&0i64]).await.unwrap_err();
+
     assert_eq!(
         err.code(),
         Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)
     );
 
     let row = client.query_one(&stmt, &[&3i64]).await.unwrap();
+
     assert_eq!(row.get::<_, i64>("n"), 4);
 }
 
@@ -354,9 +365,11 @@ async fn prepared_queries_keep_independent_bindings_and_result_shapes() {
 
     for name in [Some("secret"), Some("absent"), None, Some("secret")] {
         let rows = client.query(&by_name, &[&name]).await.unwrap();
+
         assert_eq!(rows.len(), usize::from(name == Some("secret")));
 
         let row = client.query_one(&constant, &[]).await.unwrap();
+
         assert_eq!(row.get::<_, i64>("n"), 1);
     }
 }
@@ -364,6 +377,7 @@ async fn prepared_queries_keep_independent_bindings_and_result_shapes() {
 #[tokio::test]
 async fn a_declared_integer_can_be_both_projected_and_a_literal_argument() {
     let client = connect(start_server().await).await;
+
     let stmt = client
         .prepare_typed(
             "SELECT $1 AS n, CAST(round(1.2345, $1) AS DOUBLE) AS r",
@@ -381,6 +395,7 @@ async fn a_declared_integer_can_be_both_projected_and_a_literal_argument() {
 #[tokio::test]
 async fn a_repeated_parameter_accepts_mixed_integer_widths() {
     let client = connect(start_server().await).await;
+
     let stmt = client
         .prepare("SELECT v FROM t WHERE CAST(1 AS INTEGER) = $1 OR CAST(2 AS BIGINT) = $1")
         .await
@@ -390,6 +405,7 @@ async fn a_repeated_parameter_accepts_mixed_integer_widths() {
 
     for value in [1i64, 2] {
         let row = client.query_one(&stmt, &[&value]).await.unwrap();
+
         assert_eq!(row.get::<_, &str>(0), "secret");
     }
 }
@@ -402,6 +418,7 @@ async fn conflicting_parameter_types_report_a_type_error() {
         .prepare("SELECT v FROM t WHERE v = $1 AND $1 = DATE '2020-01-01'")
         .await
         .unwrap_err();
+
     assert_eq!(err.code().unwrap().code(), "42P08");
 }
 
@@ -410,10 +427,17 @@ async fn describe_counts_only_parameters_that_fit_the_wire_format() {
     let client = connect(start_server().await).await;
 
     let literal = client.prepare("SELECT '$65536' AS v -- $2").await.unwrap();
+
     assert!(literal.params().is_empty());
 
     let err = client.prepare("SELECT $65536").await.unwrap_err();
+
     assert_eq!(err.code().unwrap().code(), "54000");
+}
+
+#[tokio::test]
+async fn repeated_parameter_uses_the_first_direct_cast_hint() {
+    let client = connect(start_server().await).await;
 
     let stmt = client
         .prepare("SELECT CAST($1 AS SMALLINT) AS n, CAST($1 AS VARCHAR) AS s")
@@ -423,10 +447,12 @@ async fn describe_counts_only_parameters_that_fit_the_wire_format() {
     assert_eq!(stmt.params(), &[tokio_postgres::types::Type::INT2]);
 
     let row = client.query_one(&stmt, &[&7i16]).await.unwrap();
+
     assert_eq!(row.get::<_, i16>(0), 7);
     assert_eq!(row.get::<_, String>(1), "7");
 
     let row = client.query_one(&stmt, &[&None::<i16>]).await.unwrap();
+
     assert_eq!(row.get::<_, Option<i16>>(0), None);
     assert_eq!(row.get::<_, Option<String>>(1), None);
 }

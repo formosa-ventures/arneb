@@ -107,8 +107,8 @@ pub(crate) fn rebuild_field(f: &FieldInfo, datatype: Type, format: FieldFormat) 
     .with_type_modifier(f.type_modifier())
 }
 
-/// `fields` with each binary column typed as `described` (the statement's
-/// Describe) says, where the two differ.
+/// Restore described binary types and integer widths lost when a bound
+/// parameter is planned as a BIGINT literal or an untyped NULL.
 ///
 /// A statement with `$N` placeholders is described before its parameters
 /// are bound, and Arneb plans the bound SQL again, so a column such as
@@ -125,8 +125,11 @@ pub fn with_described_types(fields: Vec<FieldInfo>, described: &[FieldInfo]) -> 
         .into_iter()
         .zip(described)
         .map(|(f, d)| {
-            if f.format() == FieldFormat::Binary && f.datatype() != d.datatype() {
-                rebuild_field(&f, d.datatype().clone(), FieldFormat::Binary)
+            let integer = matches!(*d.datatype(), Type::INT2 | Type::INT4 | Type::INT8)
+                && matches!(*f.datatype(), Type::INT8 | Type::TEXT);
+
+            if f.datatype() != d.datatype() && (f.format() == FieldFormat::Binary || integer) {
+                rebuild_field(&f, d.datatype().clone(), f.format())
             } else {
                 f
             }
@@ -346,6 +349,7 @@ fn with_era(date: chrono::NaiveDate, rest: String) -> String {
 pub(crate) fn format_decimal128(value: i128, scale: i8) -> String {
     if scale <= 0 {
         let mut digits = value.to_string();
+
         if value != 0 {
             digits.extend(std::iter::repeat_n('0', usize::from(scale.unsigned_abs())));
         }
@@ -1060,6 +1064,7 @@ mod tests {
 
         for (value, scale) in [(max, 0), (-max, 2), (1, 38), (-5, 2), (123400, 4), (0, 8)] {
             let bytes = numeric(value, scale);
+
             assert_eq!(decode_parameter(&bytes).unwrap(), (value, scale));
         }
     }

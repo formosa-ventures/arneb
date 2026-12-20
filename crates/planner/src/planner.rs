@@ -52,10 +52,9 @@ pub struct QueryPlanner<'a> {
     /// scope. Scoping is enforced via snapshot-restore around each
     /// `plan_query` call.
     cte_plans: std::sync::Mutex<std::collections::HashMap<String, LogicalPlan>>,
-    /// `$N` placeholders found in LIMIT/OFFSET. They leave no node in the
-    /// plan, so the analyzer never sees them; they are seeded into the
-    /// analyzer context as int8, which is what PostgreSQL reports.
-    limit_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
+    /// Literal arguments removed during planning leave no parameter node
+    /// for the analyzer. Record their input types for Describe.
+    literal_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
     /// Statistics of the file scans planned so far. Files are not tables of
     /// a registered catalog, so [`Self::collect_catalog_statistics`] cannot
     /// look them up by reference; the provider the resolver returned is
@@ -405,7 +404,7 @@ impl<'a> QueryPlanner<'a> {
             catalog,
             describing: false,
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
-            limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
+            literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
@@ -480,8 +479,9 @@ impl<'a> QueryPlanner<'a> {
         let plan = self.plan_statement_inner(stmt).await?;
         let mut ctx = AnalyzerContext::new();
         ctx.dialect = self.dialect;
-        if let Ok(limit_params) = self.limit_params.lock() {
-            ctx.param_types.extend(limit_params.clone());
+        if let Ok(params) = self.literal_params.lock() {
+            ctx.param_types
+                .extend(params.iter().map(|(&i, ty)| (i, ty.clone())));
         }
         // Populate per-query statistics for cost-based passes. Walks
         // every `TableScan` in the plan, asks each `TableProvider` for
@@ -1529,10 +1529,17 @@ impl<'a> QueryPlanner<'a> {
         ctx: &PlanningContext,
     ) -> Result<(), PlanError> {
         let planned = Box::pin(self.plan_expr(dim, ctx)).await?;
+
         // psycopg sends an unbound dimension as $1::INTEGER. The dimension
         // does not affect the output schema and is checked again after Bind.
-        if self.describing && parameter_index(&planned).is_some() {
-            return Ok(());
+        if self.describing {
+            if let Some(index) = parameter_index(&planned) {
+                if let Ok(mut params) = self.literal_params.lock() {
+                    params.entry(index).or_insert(DataType::Int32);
+                }
+
+                return Ok(());
+            }
         }
 
         let is_one = |e: &PlanExpr| {
@@ -4257,8 +4264,8 @@ impl<'a> QueryPlanner<'a> {
         // still in place, and only reports the output columns. Execution
         // substitutes the bound text first, so it never reaches this arm.
         if let Some(index) = parameter_index(&folded) {
-            if let Ok(mut limit_params) = self.limit_params.lock() {
-                limit_params.insert(index, DataType::Int64);
+            if let Ok(mut params) = self.literal_params.lock() {
+                params.insert(index, DataType::Int64);
             }
             return Ok(None);
         }

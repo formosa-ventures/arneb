@@ -556,7 +556,7 @@ impl ConnectionHandler {
             });
         }
 
-        // Reuse the unbound description for both parameter decoding and binary
+        // Reuse the unbound description for both parameter decoding and
         // results. Keep the planner future off the Execute stack.
         let needs_inference = (0..portal.parameter_len()).any(|i| {
             portal.parameter_format.is_binary(i)
@@ -582,15 +582,27 @@ impl ConnectionHandler {
         })
     }
 
-    /// Keep binary output consistent with the unbound statement's description.
-    async fn binary_as_described<C: ClientInfo + Sync>(
+    /// Preserve described binary types and declared integer widths in text results.
+    async fn fields_as_described<C: ClientInfo + Sync>(
         &self,
         client: &C,
         portal: &Portal<Arc<ParameterTemplate>>,
         description: Option<DescribeStatementResponse>,
         fields: Vec<FieldInfo>,
     ) -> PgWireResult<Vec<FieldInfo>> {
-        if portal.parameter_len() == 0 || fields.iter().all(|f| f.format() != FieldFormat::Binary) {
+        if portal.parameter_len() == 0 {
+            return Ok(fields);
+        }
+
+        let binary = fields.iter().any(|f| f.format() == FieldFormat::Binary);
+        let declared_integer = portal
+            .statement
+            .parameter_types
+            .iter()
+            .flatten()
+            .any(|ty| matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8));
+
+        if !binary && !declared_integer {
             return Ok(fields);
         }
 
@@ -840,6 +852,7 @@ fn param_literal(
             format!("invalid input syntax for type {}", declared.name()),
         )
     };
+
     let overflow = || {
         parameter_error(
             "22003",
@@ -906,6 +919,7 @@ fn decimal_literal(
             NumericError::OutOfRange(_) => "22003",
             NumericError::NonFinite(_) => "0A000",
         };
+
         parameter_error(code, error.to_string())
     })?;
 
@@ -1307,13 +1321,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
         let supplied = message.parameters.len();
         let formats = message.parameter_format_codes.len();
 
-        let invalid_bind = |detail| {
-            PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-                "ERROR".into(),
-                "08P01".into(),
-                detail,
-            )))
-        };
+        let invalid_bind = |detail| parameter_error("08P01", detail);
 
         if supplied != expected {
             return Err(invalid_bind(format!(
@@ -1330,10 +1338,12 @@ impl ExtendedQueryHandler for ConnectionHandler {
         match entry {
             Entry::Value(statement) => {
                 let portal = Portal::try_new(&message, statement)?;
+
                 client.portal_store().put_portal(Arc::new(portal));
             }
             Entry::Empty => {
                 let name = message.portal_name.as_deref().unwrap_or(DEFAULT_NAME);
+
                 client.portal_store().put_empty_portal(name);
             }
         }
@@ -1397,7 +1407,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
                 let field_info = with_result_formats(column_info_to_field_info(&columns), format)?;
 
                 let field_info = self
-                    .binary_as_described(&*client, portal, bound.description, field_info)
+                    .fields_as_described(&*client, portal, bound.description, field_info)
                     .await?;
                 let schema = Arc::new(field_info);
                 let (rows, _row_count) = encode_record_batches(&schema, &batches)?;
@@ -1472,7 +1482,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
         let fields = describe_formats(fields, &target.result_column_format);
 
         let fields = self
-            .binary_as_described(&*client, target, bound.description, fields)
+            .fields_as_described(&*client, target, bound.description, fields)
             .await?;
 
         Ok(DescribePortalResponse::new(fields))

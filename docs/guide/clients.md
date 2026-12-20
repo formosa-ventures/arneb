@@ -198,6 +198,10 @@ subscripts, field access, untyped literals) and
 - **Binary parameters** support integers, floats, booleans, text, dates,
   timestamps and finite `numeric` values. Send unsupported binary types
   such as `bytea` and `uuid` as text.
+- **Float parameters.** A parameter explicitly declared as `float4` or
+  `float8` keeps its declared type and binary encoding. Text values outside
+  the type's range return SQLSTATE `22003` (overflow/underflow) instead of
+  zero or infinity; negative zero keeps its sign.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
   format per column. pgJDBC switches a statement to binary results from its

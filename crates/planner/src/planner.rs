@@ -50,6 +50,7 @@ fn cte_self_agg_window_enabled() -> bool {
 pub struct QueryPlanner<'a> {
     catalog: &'a CatalogManager,
     describing: bool,
+    declared_param_types: std::collections::HashMap<usize, DataType>,
     /// CTE registry, populated as each `WITH name AS (...)` is encountered
     /// in [`Self::plan_query`] and consulted by [`Self::plan_table_factor`]
     /// when resolving an unqualified table name. Single-part names beat
@@ -450,6 +451,7 @@ impl<'a> QueryPlanner<'a> {
         Self {
             catalog,
             describing: false,
+            declared_param_types: Default::default(),
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
             copied_nodes: AtomicUsize::new(0),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -465,6 +467,15 @@ impl<'a> QueryPlanner<'a> {
     /// Execution must replan the bound statement to validate literal arguments.
     pub fn for_describe(mut self) -> Self {
         self.describing = true;
+        self
+    }
+
+    /// Set client-declared parameter types by 1-based placeholder index.
+    pub fn with_parameter_types(
+        mut self,
+        types: std::collections::HashMap<usize, DataType>,
+    ) -> Self {
+        self.declared_param_types = types;
         self
     }
 
@@ -539,6 +550,7 @@ impl<'a> QueryPlanner<'a> {
             ctx.param_types
                 .extend(params.iter().map(|(&i, ty)| (i, ty.clone())));
         }
+        ctx.param_types.extend(self.declared_param_types.clone());
         // Populate per-query statistics for cost-based passes. Walks
         // every `TableScan` in the plan, asks each `TableProvider` for
         // its statistics, and seeds `AnalyzerContext::catalog_stats`.
@@ -3117,7 +3129,7 @@ impl<'a> QueryPlanner<'a> {
             } => Box::pin(self.plan_any_all(expr, *op, array, node_span, ctx)).await,
             ast::Expr::Parameter { index, .. } => Ok(PlanExpr::Parameter {
                 index: *index,
-                type_hint: None,
+                type_hint: self.declared_param_types.get(index).cloned(),
                 span: node_span,
             }),
             ast::Expr::Interval { .. } => Err(interval_outside_arithmetic(node_span)),

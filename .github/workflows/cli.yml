@@ -35,6 +35,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/cli.yml
+      - crates/server/Cargo.toml
       - packaging/**
       - scripts/install.sh
       - scripts/package-cli.sh

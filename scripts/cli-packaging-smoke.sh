@@ -96,4 +96,37 @@ grep -q 'checksum mismatch' "$work/err" || {
 }
 [ ! -e "$work/bin2/arneb" ] || { echo "error: corrupted binary installed" >&2; exit 1; }
 
+echo "== install.sh refuses a binary that does not run here"
+broken="$work/arneb-broken"
+printf '#!/bin/sh\necho "arneb-broken: needs a newer libc" >&2\nexit 1\n' >"$broken"
+chmod 755 "$broken"
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+    x86_64-apple-darwin aarch64-apple-darwin; do
+    "$root/scripts/package-cli.sh" "$broken" v0.0.1 "$target" "$work/dist/v0.0.1" >/dev/null
+done
+if ARNEB_DOWNLOAD_URL="http://127.0.0.1:$port" sh "$root/scripts/install.sh" \
+    --version v0.0.1 --dir "$work/bin3" 2>"$work/err"; then
+    echo "error: install.sh installed a binary that does not run" >&2
+    exit 1
+fi
+if ! grep -q 'needs a newer libc' "$work/err" || ! grep -q 'nothing was installed' "$work/err"; then
+    cat "$work/err" >&2
+    exit 1
+fi
+if [ -e "$work/bin3/arneb" ] || [ -e "$work/bin3/.arneb.new" ]; then
+    echo "error: a binary that does not run was installed" >&2
+    exit 1
+fi
+
+echo "== install.sh explains a release without builds"
+if ARNEB_DOWNLOAD_URL="http://127.0.0.1:$port" sh "$root/scripts/install.sh" \
+    --version v0.0.2 --dir "$work/bin4" 2>"$work/err"; then
+    echo "error: install.sh succeeded for a release without builds" >&2
+    exit 1
+fi
+grep -q 'builds may still be uploading' "$work/err" || {
+    cat "$work/err" >&2
+    exit 1
+}
+
 echo "ok"

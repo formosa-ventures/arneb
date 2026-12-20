@@ -4,7 +4,7 @@ Get Arneb running and execute your first query.
 
 ## Install
 
-Releases after v0.3.4 ship prebuilt binaries for macOS and Linux (x86_64 and
+Releases from v0.3.6 on ship prebuilt binaries for macOS and Linux (x86_64 and
 arm64). Any of these puts `arneb` on your machine; [Install](./install.md)
 has the details:
 

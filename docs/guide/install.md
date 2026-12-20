@@ -1,6 +1,6 @@
 # Install
 
-Releases after v0.3.4 ship a prebuilt `arneb` binary for macOS and
+Releases from v0.3.6 on ship a prebuilt `arneb` binary for macOS and
 Linux, on x86_64 and arm64. It is one file with no runtime dependencies: the
 same binary runs `arneb sql`, `arneb mcp`, `arneb serve` and the rest.
 
@@ -28,7 +28,7 @@ after `sh -s --`:
 ```bash
 # A given release, into another directory
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
-  | sh -s -- --version v0.3.5 --dir /usr/local/bin
+  | sh -s -- --version v0.3.6 --dir /usr/local/bin
 ```
 
 | Option | Variable | Default |
@@ -38,6 +38,18 @@ curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/in
 | | `ARNEB_DOWNLOAD_URL` | `https://github.com/formosa-ventures/arneb/releases/download` (assets are read from `<url>/<tag>/<file>`) |
 
 It needs `curl` or `wget`, `tar`, and `sha256sum`, `shasum` or `openssl`.
+On Linux it checks the glibc version first, and it runs the downloaded
+binary once before installing it, so a build that cannot run on your system
+is reported and not installed.
+
+A new release is published a few minutes before its binaries and
+`install.sh` are attached (all at once, after every build has finished). In
+that window `releases/latest/download/install.sh` returns 404, and a script
+from an earlier release that looks up the latest one reports that its builds
+may still be uploading. Wait a few minutes, or install an earlier release
+with its own script,
+`https://github.com/formosa-ventures/arneb/releases/download/<tag>/install.sh`,
+and `--version <tag>`.
 
 ## Homebrew
 
@@ -66,7 +78,7 @@ Every [release](https://github.com/formosa-ventures/arneb/releases) has
 `.sha256` file next to each, and `SHA256SUMS` for all of them:
 
 ```bash
-tag=v0.3.5 target=aarch64-apple-darwin
+tag=v0.3.6 target=aarch64-apple-darwin
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz.sha256"
 shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux

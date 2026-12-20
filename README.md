@@ -396,7 +396,7 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 The latest release is **v0.3.5** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
-[`CHANGELOG.md`](CHANGELOG.md). Releases after v0.3.4 carry prebuilt `arneb`
+[`CHANGELOG.md`](CHANGELOG.md). Releases from v0.3.6 on carry prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 

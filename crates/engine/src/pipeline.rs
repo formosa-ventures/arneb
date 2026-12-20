@@ -605,7 +605,10 @@ pub(crate) async fn execute_logical_plan(
     // — without the coalesce we'd silently drop N-1 partitions.
     let physical_plan: Arc<dyn arneb_execution::ExecutionPlan> =
         if physical_plan.output_partitioning().partition_count() > 1 {
-            Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
+            Arc::new(
+                arneb_execution::CoalescePartitionsExec::new(physical_plan)
+                    .with_memory_pool(Arc::clone(memory_pool)),
+            )
         } else {
             physical_plan
         };

@@ -812,7 +812,8 @@ impl ExecutionContext {
     ) -> Result<PlanExpr, ExecutionError> {
         match expr {
             PlanExpr::ScalarSubquery { subplan, span } => {
-                let exec = coalesce_if_multi(self.create_physical_plan(subplan)?);
+                let exec =
+                    coalesce_if_multi(self.create_physical_plan(subplan)?, &self.memory_pool);
                 let stream = exec.execute(0).await?;
                 let batches = arneb_common::stream::collect_stream(stream)
                     .await
@@ -1307,6 +1308,7 @@ impl ExecutionContext {
                         &right_keys,
                         *join_type,
                         &self.inflight_budget,
+                        &self.memory_pool,
                     );
                     let join = HashJoinExec {
                         left: left_arg,
@@ -1351,8 +1353,8 @@ impl ExecutionContext {
 
                 // Fall back to nested loop for non-equi joins.
                 Ok(Arc::new(NestedLoopJoinExec {
-                    left: coalesce_if_multi(left_plan),
-                    right: coalesce_if_multi(right_plan),
+                    left: coalesce_if_multi(left_plan, &self.memory_pool),
+                    right: coalesce_if_multi(right_plan, &self.memory_pool),
                     join_type: *join_type,
                     condition: condition.clone(),
                     memory_pool: self.memory_pool.clone(),
@@ -1398,7 +1400,7 @@ impl ExecutionContext {
                 // hash-free fold aggregate. Saves the 36-key row-hash
                 // overhead in the F-Perf11c Q21 rewrite.
                 if let Some(unique_idx) = find_unique_key_idx(input.as_ref(), group_by) {
-                    let input_plan = coalesce_if_multi(self.convert(input)?);
+                    let input_plan = coalesce_if_multi(self.convert(input)?, &self.memory_pool);
                     return Ok(Arc::new(crate::operator::StreamingHashAggregateExec {
                         input: input_plan,
                         group_by: group_by.clone(),
@@ -1431,7 +1433,7 @@ impl ExecutionContext {
                 aggr_exprs,
                 schema,
             } => Ok(Arc::new(RollupAggregateExec {
-                input: coalesce_if_multi(self.convert(input)?),
+                input: coalesce_if_multi(self.convert(input)?, &self.memory_pool),
                 group_by: group_by.clone(),
                 aggr_exprs: aggr_exprs.clone(),
                 output_schema: schema.clone(),
@@ -1458,7 +1460,7 @@ impl ExecutionContext {
                 }
                 tracing::info!(target: "arneb::profile", op = "SortExec", partitions, parallelism = 1, "global sort strategy");
                 Ok(Arc::new(SortExec {
-                    input: coalesce_if_multi(input_plan),
+                    input: coalesce_if_multi(input_plan, &self.memory_pool),
                     order_by: order_by.clone(),
                     memory_pool: self.memory_pool.clone(),
                 }))
@@ -1501,7 +1503,7 @@ impl ExecutionContext {
                                 Vec::new(),
                             ));
                             return Ok(Arc::new(LimitExec {
-                                input: coalesce_if_multi(scan),
+                                input: coalesce_if_multi(scan, &self.memory_pool),
                                 limit: *limit,
                                 offset: *offset,
                             }));
@@ -1522,7 +1524,7 @@ impl ExecutionContext {
                         if let Some(remote) = self.try_pushdown_topn(sort_input, order_by, k) {
                             return Ok(remote);
                         }
-                        let inner = coalesce_if_multi(self.convert(sort_input)?);
+                        let inner = coalesce_if_multi(self.convert(sort_input)?, &self.memory_pool);
                         return Ok(Arc::new(TopKExec {
                             input: inner,
                             order_by: order_by.clone(),
@@ -1531,7 +1533,7 @@ impl ExecutionContext {
                         }));
                     }
                 }
-                let input_plan = coalesce_if_multi(self.convert(input)?);
+                let input_plan = coalesce_if_multi(self.convert(input)?, &self.memory_pool);
                 Ok(Arc::new(LimitExec {
                     input: input_plan,
                     limit: *limit,
@@ -1652,8 +1654,10 @@ impl ExecutionContext {
                 dynamic_filter_ids,
                 probe_side_filter_ids,
             } => {
-                let left_exec = coalesce_if_multi(self.create_physical_plan(left)?);
-                let right_exec = coalesce_if_multi(self.create_physical_plan(right)?);
+                let left_exec =
+                    coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let right_exec =
+                    coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
                 let build_left = self.semi_mark_join_build_left(left, right);
                 // Same-fragment dynamic-filter targets for the probe key:
                 // its equivalence class within the left subtree (index
@@ -1694,8 +1698,10 @@ impl ExecutionContext {
                 residual,
                 probe_side_filter_ids,
             } => {
-                let left_exec = coalesce_if_multi(self.create_physical_plan(left)?);
-                let right_exec = coalesce_if_multi(self.create_physical_plan(right)?);
+                let left_exec =
+                    coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let right_exec =
+                    coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
                 let build_left = self.semi_mark_join_build_left(left, right);
                 Ok(Arc::new(
                     crate::semi_join::SemiJoinExec::new(
@@ -1720,7 +1726,8 @@ impl ExecutionContext {
             }
 
             LogicalPlan::ScalarSubquery { subplan } => {
-                let sub_exec = coalesce_if_multi(self.create_physical_plan(subplan)?);
+                let sub_exec =
+                    coalesce_if_multi(self.create_physical_plan(subplan)?, &self.memory_pool);
                 Ok(Arc::new(crate::scalar_subquery::ScalarSubqueryExec::new(
                     sub_exec,
                 )))
@@ -1729,13 +1736,16 @@ impl ExecutionContext {
             LogicalPlan::UnionAll { inputs } => {
                 let children: Vec<Arc<dyn ExecutionPlan>> = inputs
                     .iter()
-                    .map(|p| self.create_physical_plan(p).map(coalesce_if_multi))
+                    .map(|p| {
+                        self.create_physical_plan(p)
+                            .map(|c| coalesce_if_multi(c, &self.memory_pool))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Arc::new(crate::set_ops::UnionAllExec::new(children)))
             }
 
             LogicalPlan::Distinct { input } => {
-                let child = coalesce_if_multi(self.create_physical_plan(input)?);
+                let child = coalesce_if_multi(self.create_physical_plan(input)?, &self.memory_pool);
                 Ok(Arc::new(crate::set_ops::DistinctExec::new(
                     child,
                     self.memory_pool.clone(),
@@ -1743,8 +1753,8 @@ impl ExecutionContext {
             }
 
             LogicalPlan::Intersect { left, right } => {
-                let l = coalesce_if_multi(self.create_physical_plan(left)?);
-                let r = coalesce_if_multi(self.create_physical_plan(right)?);
+                let l = coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let r = coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
                 Ok(Arc::new(crate::set_ops::IntersectExec::new(
                     l,
                     r,
@@ -1753,8 +1763,8 @@ impl ExecutionContext {
             }
 
             LogicalPlan::Except { left, right } => {
-                let l = coalesce_if_multi(self.create_physical_plan(left)?);
-                let r = coalesce_if_multi(self.create_physical_plan(right)?);
+                let l = coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let r = coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
                 Ok(Arc::new(crate::set_ops::ExceptExec::new(
                     l,
                     r,
@@ -1775,7 +1785,7 @@ impl ExecutionContext {
             )),
 
             LogicalPlan::Window { input, functions } => {
-                let child = coalesce_if_multi(self.create_physical_plan(input)?);
+                let child = coalesce_if_multi(self.create_physical_plan(input)?, &self.memory_pool);
                 Ok(Arc::new(crate::window::WindowExec::new(
                     child,
                     functions.clone(),
@@ -1847,7 +1857,7 @@ impl ExecutionContext {
             return Some(scan);
         }
         Some(Arc::new(TopKExec {
-            input: coalesce_if_multi(scan),
+            input: coalesce_if_multi(scan, &self.memory_pool),
             order_by: order_by.to_vec(),
             fetch: limit,
             memory_pool: self.memory_pool.clone(),
@@ -2993,9 +3003,17 @@ fn find_assign_unique_id_column(plan: &arneb_planner::LogicalPlan) -> Option<Str
 /// etc.) call this on each child so they see a single merged stream;
 /// stateless operators (Projection, Filter) skip the wrap and inherit
 /// their input's partitioning for downstream parallelism.
-fn coalesce_if_multi(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+///
+/// The merge channel's batches are counted on `memory_pool` (the query's
+/// pool; see [`crate::channel_memory`]).
+fn coalesce_if_multi(
+    input: Arc<dyn ExecutionPlan>,
+    memory_pool: &Arc<dyn MemoryPool>,
+) -> Arc<dyn ExecutionPlan> {
     if input.output_partitioning().partition_count() > 1 {
-        Arc::new(crate::CoalescePartitionsExec::new(input))
+        Arc::new(
+            crate::CoalescePartitionsExec::new(input).with_memory_pool(Arc::clone(memory_pool)),
+        )
     } else {
         input
     }
@@ -3139,6 +3157,7 @@ fn hash_repartition(
     key_indices: &[usize],
     n: usize,
     inflight_budget: &Arc<InflightBudget>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> Arc<dyn ExecutionPlan> {
     let schema = input.schema();
     let exprs: Vec<PlanExpr> = key_indices
@@ -3151,7 +3170,8 @@ fn hash_repartition(
         .collect();
     Arc::new(
         crate::RepartitionExec::new(input, crate::partitioning::Partitioning::Hash(exprs, n))
-            .with_inflight_budget(Arc::clone(inflight_budget)),
+            .with_inflight_budget(Arc::clone(inflight_budget))
+            .with_memory_pool(Arc::clone(memory_pool)),
     )
 }
 
@@ -3177,6 +3197,7 @@ fn build_join_inputs(
     right_keys: &[usize],
     join_type: arneb_sql_parser::ast::JoinType,
     inflight_budget: &Arc<InflightBudget>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
     use arneb_sql_parser::ast::JoinType as JT;
     match join_type {
@@ -3192,21 +3213,26 @@ fn build_join_inputs(
                 || right.output_partitioning().partition_count() > 1;
             if leaf_to_leaf && some_multi {
                 let n = target_partitions().max(2);
-                let left_hashed = hash_repartition(left, left_keys, n, inflight_budget);
-                let right_hashed = hash_repartition(right, right_keys, n, inflight_budget);
+                let left_hashed =
+                    hash_repartition(left, left_keys, n, inflight_budget, memory_pool);
+                let right_hashed =
+                    hash_repartition(right, right_keys, n, inflight_budget, memory_pool);
                 (left_hashed, right_hashed)
             } else {
                 (
-                    spread_single_scan_probe(left, inflight_budget),
-                    coalesce_if_multi(right),
+                    spread_single_scan_probe(left, inflight_budget, memory_pool),
+                    coalesce_if_multi(right, memory_pool),
                 )
             }
         }
         JT::Left => (
-            spread_single_scan_probe(left, inflight_budget),
-            coalesce_if_multi(right),
+            spread_single_scan_probe(left, inflight_budget, memory_pool),
+            coalesce_if_multi(right, memory_pool),
         ),
-        _ => (coalesce_if_multi(left), coalesce_if_multi(right)),
+        _ => (
+            coalesce_if_multi(left, memory_pool),
+            coalesce_if_multi(right, memory_pool),
+        ),
     }
 }
 
@@ -3219,6 +3245,7 @@ fn build_join_inputs(
 fn spread_single_scan_probe(
     left: Arc<dyn ExecutionPlan>,
     inflight_budget: &Arc<InflightBudget>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> Arc<dyn ExecutionPlan> {
     let n = target_partitions();
     if n <= 1 || left.output_partitioning().partition_count() != 1 || !left.is_leaf_scan_subtree() {
@@ -3226,7 +3253,8 @@ fn spread_single_scan_probe(
     }
     Arc::new(
         crate::RepartitionExec::new(left, crate::partitioning::Partitioning::RoundRobinBatch(n))
-            .with_inflight_budget(Arc::clone(inflight_budget)),
+            .with_inflight_budget(Arc::clone(inflight_budget))
+            .with_memory_pool(Arc::clone(memory_pool)),
     )
 }
 
@@ -4200,6 +4228,7 @@ mod tests {
                 &[0],
                 ast::JoinType::Inner,
                 &budget,
+                &(Arc::new(crate::memory_pool::UnboundedMemoryPool::new()) as Arc<dyn MemoryPool>),
             );
             assert_eq!(left.display_name(), "RepartitionExec", "{name}");
             assert_eq!(right.display_name(), "RepartitionExec", "{name}");
@@ -5071,6 +5100,64 @@ mod tests {
             })
             .unwrap();
         assert_eq!(topk.display_name(), "TopKExec");
+    }
+
+    /// Pool spy: the names of the consumers that reserved, and the bytes
+    /// still reserved.
+    #[derive(Debug, Default)]
+    struct NamesPool {
+        names: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        used: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MemoryPool for NamesPool {
+        fn register(&self, _c: &crate::memory_pool::MemoryConsumer) {}
+        fn unregister(&self, _c: &crate::memory_pool::MemoryConsumer) {}
+        fn try_grow(
+            &self,
+            c: &crate::memory_pool::MemoryConsumer,
+            additional: usize,
+        ) -> Result<(), ExecutionError> {
+            self.grow(c, additional);
+            Ok(())
+        }
+        fn grow(&self, c: &crate::memory_pool::MemoryConsumer, additional: usize) {
+            self.names.lock().unwrap().insert(c.name().to_string());
+            self.used
+                .fetch_add(additional, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn shrink(&self, _c: &crate::memory_pool::MemoryConsumer, bytes: usize) {
+            self.used
+                .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn reserved(&self) -> usize {
+            self.used.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn planned_merge_channels_count_on_the_query_pool() {
+        let (ctx, logical) = partitioned_sort(PlanExpr::Column {
+            index: 1,
+            name: "id".into(),
+            span: None,
+        });
+        let spy = Arc::new(NamesPool::default());
+        let mut ctx = ctx.with_memory_pool(spy.clone());
+        ctx.sort_mode = SortMode::Sort;
+        let plan = ctx.create_physical_plan(&logical).unwrap();
+        collect_stream(plan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            spy.names
+                .lock()
+                .unwrap()
+                .contains("CoalescePartitionsExec.channel"),
+            "{:?}",
+            spy.names.lock().unwrap()
+        );
+        assert_eq!(spy.reserved(), 0);
     }
 
     #[tokio::test]

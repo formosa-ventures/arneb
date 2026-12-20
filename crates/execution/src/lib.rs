@@ -13,6 +13,7 @@ mod agg_output;
 mod agg_resident_spill;
 mod agg_state_grace;
 mod aggregate;
+pub mod channel_memory;
 pub mod coalesce;
 mod coop;
 mod datasource;

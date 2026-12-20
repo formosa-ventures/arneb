@@ -77,3 +77,17 @@ jobs:
     uses: ./.github/workflows/image.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
+
+  # CLI archives, checksums, install.sh and the Homebrew formula on the
+  # release just created.
+  cli:
+    name: Publish CLI
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/cli.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

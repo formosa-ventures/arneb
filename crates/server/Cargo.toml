@@ -3,10 +3,20 @@ name = "arneb-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/formosa-ventures/arneb"
 
 [[bin]]
 name = "arneb"
 path = "src/main.rs"
+
+# `cargo binstall` downloads the release archives that
+# .github/workflows/cli.yml attaches to each GitHub release
+# (scripts/package-cli.sh names them) instead of building from source.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/arneb-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "arneb-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
 
 [features]
 # Diagnostic-only: build jemalloc with `--enable-prof` so a worker can emit

@@ -5022,6 +5022,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn topk_zero_preserves_schema_without_collecting_input() {
+        let (ctx, sort) = partitioned_sort(PlanExpr::Column {
+            index: 1,
+            name: "id".into(),
+            span: None,
+        });
+
+        let schema = column_info_to_arrow_schema(&sort.schema());
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        let ctx = ctx.with_memory_pool(pool.clone());
+
+        let plan = ctx
+            .create_physical_plan(&LogicalPlan::Limit {
+                input: Box::new(sort),
+                limit: Some(0),
+                offset: None,
+            })
+            .unwrap();
+
+        assert_eq!(plan.display_name(), "TopKExec");
+
+        let stream = plan.execute(0).await.unwrap();
+
+        assert_eq!(stream.schema(), schema);
+        assert!(collect_stream(stream).await.unwrap().is_empty());
+        assert_eq!(pool.reserved_peak(), 0);
+    }
+
+    #[tokio::test]
     async fn parallel_sort_matches_global_sort_and_preserves_topk() {
         let (ctx, logical) = partitioned_sort(PlanExpr::Column {
             index: 1,

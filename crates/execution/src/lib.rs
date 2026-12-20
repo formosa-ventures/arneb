@@ -50,6 +50,8 @@ mod set_ops;
 pub mod sort_comparator;
 mod sort_spill;
 mod task_guard;
+#[cfg(test)]
+mod test_support;
 mod window;
 
 pub use aggregate::{

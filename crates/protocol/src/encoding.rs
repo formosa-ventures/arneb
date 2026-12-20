@@ -94,7 +94,7 @@ pub fn with_result_formats(
         .collect())
 }
 
-fn rebuild_field(f: &FieldInfo, datatype: Type, format: FieldFormat) -> FieldInfo {
+pub(crate) fn rebuild_field(f: &FieldInfo, datatype: Type, format: FieldFormat) -> FieldInfo {
     FieldInfo::new(
         f.name().to_string(),
         f.table_id(),
@@ -233,10 +233,10 @@ fn encode_value(array: &dyn Array, row: usize) -> Option<String> {
             };
             Some(format_timestamp(value, per_sec))
         }
-        arrow_types::DataType::Decimal128(precision, scale) => {
+        arrow_types::DataType::Decimal128(_, scale) => {
             let arr = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
             let raw = arr.value(row);
-            format_decimal128(raw, *precision, *scale)
+            Some(format_decimal128(raw, *scale))
         }
         arrow_types::DataType::Dictionary(_, value_type) => {
             let materialized = arrow::compute::cast(array, value_type.as_ref()).ok()?;
@@ -343,22 +343,26 @@ fn with_era(date: chrono::NaiveDate, rest: String) -> String {
     }
 }
 
-fn format_decimal128(value: i128, _precision: u8, scale: i8) -> Option<String> {
+pub(crate) fn format_decimal128(value: i128, scale: i8) -> String {
     if scale <= 0 {
-        let multiplier = 10i128.pow((-scale) as u32);
-        return Some((value * multiplier).to_string());
+        let mut digits = value.to_string();
+        if value != 0 {
+            digits.extend(std::iter::repeat_n('0', usize::from(scale.unsigned_abs())));
+        }
+
+        return digits;
     }
     let scale = scale as u32;
     let divisor = 10u128.pow(scale);
     let sign = if value < 0 { "-" } else { "" };
     let integer_part = value.unsigned_abs() / divisor;
     let fractional_part = value.unsigned_abs() % divisor;
-    Some(format!(
+    format!(
         "{sign}{}.{:0>width$}",
         integer_part,
         fractional_part,
         width = scale as usize
-    ))
+    )
 }
 
 /// The error for a struct (composite) column requested in binary: there is
@@ -490,7 +494,8 @@ fn unsupported_binary(field: &FieldInfo, dt: &arrow_types::DataType) -> PgWireEr
 }
 
 /// Whether values of Arrow type `dt` have a binary encoding as PostgreSQL
-/// type `ty`: the exact type or a lossless widening of it.
+/// type `ty`. Integer literals are BIGINT even for narrower parameter
+/// types. The writer checks the value fits before encoding it.
 fn binary_supported(ty: &Type, dt: &arrow_types::DataType) -> bool {
     use arrow_types::DataType as A;
     if matches!(dt, A::Null) {
@@ -510,9 +515,7 @@ fn binary_supported(ty: &Type, dt: &arrow_types::DataType) -> bool {
     // 1082 date, 1114 timestamp, 1184 timestamptz.
     match ty.oid() {
         16 => matches!(dt, A::Boolean),
-        21 => matches!(dt, A::Int8 | A::Int16),
-        23 => matches!(dt, A::Int8 | A::Int16 | A::Int32),
-        20 => matches!(dt, A::Int8 | A::Int16 | A::Int32 | A::Int64),
+        20 | 21 | 23 => matches!(dt, A::Int8 | A::Int16 | A::Int32 | A::Int64),
         700 => matches!(dt, A::Float32),
         701 => matches!(dt, A::Float32 | A::Float64),
         1700 => matches!(
@@ -1047,6 +1050,18 @@ mod tests {
     /// `ndigits, weight, sign, dscale, digits...` as big-endian 16-bit words.
     fn words(w: &[i32]) -> Vec<u8> {
         w.iter().flat_map(|v| (*v as u16).to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn binary_numeric_parameters_round_trip_at_decimal128_limits() {
+        use arneb_common::pg_numeric::decode_parameter;
+
+        let max = 10i128.pow(38) - 1;
+
+        for (value, scale) in [(max, 0), (-max, 2), (1, 38), (-5, 2), (123400, 4), (0, 8)] {
+            let bytes = numeric(value, scale);
+            assert_eq!(decode_parameter(&bytes).unwrap(), (value, scale));
+        }
     }
 
     #[test]

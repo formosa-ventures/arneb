@@ -252,6 +252,29 @@ async fn assert_columns(family: &str) {
 }
 
 #[tokio::test]
+async fn reflect_pk_with_a_bound_subscript_dimension() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = fallbacks();
+    let client = connect(pg_server().await).await;
+    let oid = nation_oid(&client).await;
+
+    // psycopg 3 sends the dimension as a small integer in binary.
+    let sql = captured("pk_psycopg.sql")
+        .replace(CAPTURED_OID, &oid)
+        .replace("indkey, 1::INTEGER", "indkey, $1::INTEGER");
+    let stmt = client
+        .prepare_typed(&sql, &[tokio_postgres::types::Type::INT2])
+        .await
+        .unwrap();
+    assert_eq!(stmt.columns().len(), 6);
+
+    let rows = client.query(&stmt, &[&1i16]).await.unwrap();
+
+    assert!(rows.is_empty());
+    assert_eq!(fallbacks(), before);
+}
+
+#[tokio::test]
 async fn reflect_pk() {
     reflect_empty(
         "pk",

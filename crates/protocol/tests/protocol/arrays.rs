@@ -868,6 +868,30 @@ async fn srf_nested_in_expression_is_refused() {
 }
 
 #[tokio::test]
+async fn generate_subscripts_checks_the_bound_dimension_at_execution() {
+    let client = connect(pg_server().await).await;
+    let stmt = client
+        .prepare_typed(
+            "SELECT generate_subscripts(ARRAY[1], $1::INTEGER)",
+            &[tokio_postgres::types::Type::INT2],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.columns().len(), 1);
+
+    let error = client.query(&stmt, &[&2i16]).await.unwrap_err();
+    assert!(error
+        .as_db_error()
+        .unwrap()
+        .message()
+        .contains("dimension 1"));
+
+    let rows = client.query(&stmt, &[&1i16]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
 async fn generate_subscripts_dim_other_than_1_is_refused() {
     let client = connect(pg_server().await).await;
     let message = error_message(&client, "SELECT generate_subscripts(ARRAY[1], 2)").await;

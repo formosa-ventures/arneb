@@ -44,6 +44,7 @@ fn cte_self_agg_window_enabled() -> bool {
 /// Converts parsed SQL statements into logical query plans.
 pub struct QueryPlanner<'a> {
     catalog: &'a CatalogManager,
+    describing: bool,
     /// CTE registry, populated as each `WITH name AS (...)` is encountered
     /// in [`Self::plan_query`] and consulted by [`Self::plan_table_factor`]
     /// when resolving an unqualified table name. Single-part names beat
@@ -402,6 +403,7 @@ impl<'a> QueryPlanner<'a> {
     pub fn new(catalog: &'a CatalogManager) -> Self {
         Self {
             catalog,
+            describing: false,
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
             limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -410,6 +412,13 @@ impl<'a> QueryPlanner<'a> {
             distributed: false,
             dynamic_filters: false,
         }
+    }
+
+    /// Plan only for Describe, when parameter values are not yet available.
+    /// Execution must replan the bound statement to validate literal arguments.
+    pub fn for_describe(mut self) -> Self {
+        self.describing = true;
+        self
     }
 
     /// Sets the dialect the statement is analyzed in: PostgreSQL (the
@@ -1520,6 +1529,12 @@ impl<'a> QueryPlanner<'a> {
         ctx: &PlanningContext,
     ) -> Result<(), PlanError> {
         let planned = Box::pin(self.plan_expr(dim, ctx)).await?;
+        // psycopg sends an unbound dimension as $1::INTEGER. The dimension
+        // does not affect the output schema and is checked again after Bind.
+        if self.describing && parameter_index(&planned).is_some() {
+            return Ok(());
+        }
+
         let is_one = |e: &PlanExpr| {
             matches!(
                 e,
@@ -4241,15 +4256,7 @@ impl<'a> QueryPlanner<'a> {
         // Describe plans the statement before Bind with its placeholders
         // still in place, and only reports the output columns. Execution
         // substitutes the bound text first, so it never reaches this arm.
-        let param_index = |e: &PlanExpr| match e {
-            PlanExpr::Parameter { index, .. } => Some(*index),
-            _ => None,
-        };
-        let placeholder = param_index(&folded).or_else(|| match &folded {
-            PlanExpr::Cast { expr, .. } => param_index(expr),
-            _ => None,
-        });
-        if let Some(index) = placeholder {
+        if let Some(index) = parameter_index(&folded) {
             if let Ok(mut limit_params) = self.limit_params.lock() {
                 limit_params.insert(index, DataType::Int64);
             }
@@ -5520,6 +5527,19 @@ fn srf_array_argument(kind: SrfKind, call: &ast::Expr) -> Result<&ast::Expr, Pla
             message: "_pg_expandarray takes exactly one array argument".to_string(),
             location: None,
         }),
+    }
+}
+
+/// A placeholder, optionally wrapped in a single cast.
+fn parameter_index(expr: &PlanExpr) -> Option<usize> {
+    let expr = match expr {
+        PlanExpr::Cast { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+
+    match expr {
+        PlanExpr::Parameter { index, .. } => Some(*index),
+        _ => None,
     }
 }
 

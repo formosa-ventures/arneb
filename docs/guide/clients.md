@@ -179,9 +179,22 @@ subscripts, field access, untyped literals) and
   COMMIT`) are refused; drivers send them one at a time.
 - **`JOIN … USING`** works with `INNER` and `LEFT` joins. `RIGHT` / `FULL`
   joins with `USING`, and `NATURAL JOIN`, are refused.
-- **Binary parameters** other than integers, floats, booleans, text, dates
-  and timestamps (for example `bytea`, `uuid`, `numeric`) are refused with
-  SQLSTATE `0A000`; send them in text format.
+- **Prepared statements.** Parse can declare parameter types for all or
+  part of the statement. Describe infers the remaining types. Repeated
+  references to the same parameter can use compatible numeric widths.
+  Incompatible parameter requirements return SQLSTATE `42P08`. Bind
+  rejects missing or extra values with `08P01` before execution.
+- **Text parameters.** A declared integer requires an integer value.
+  For example, sending `1.5` as `int4` returns `22P02`.
+- **Exact decimals.** For a parameter declared as PostgreSQL `numeric`
+  (OID 1700), pgwire accepts decimal text, exponent notation and binary
+  values. It preserves the input scale before applying any SQL cast.
+  Precision and scale must fit within 38 digits. Malformed text returns
+  `22P02`, malformed binary data returns `22P03` and values outside the
+  supported range return `22003`. A `numeric` NaN or infinity returns `0A000`.
+- **Binary parameters** support integers, floats, booleans, text, dates,
+  timestamps and finite `numeric` values. Send unsupported binary types
+  such as `bytea` and `uuid` as text.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
   format per column. pgJDBC switches a statement to binary results from its

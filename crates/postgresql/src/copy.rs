@@ -249,58 +249,10 @@ fn format_uuid(v: &[u8]) -> String {
     )
 }
 
-/// The unscaled `Decimal128` value at `scale` of a binary `numeric`, or an
-/// error if the value cannot be represented exactly in
-/// `DECIMAL(precision, scale)`.
-pub(crate) fn decode_numeric(v: &[u8], precision: u8, scale: i8) -> Result<i128, String> {
-    if v.len() < 8 {
-        return Err("truncated numeric".into());
-    }
-    let ndigits = u16::from_be_bytes([v[0], v[1]]) as usize;
-    let weight = i16::from_be_bytes([v[2], v[3]]) as i32;
-    let sign = u16::from_be_bytes([v[4], v[5]]);
-    match sign {
-        0x0000 | 0x4000 => {}
-        0xC000 => return Err("numeric NaN cannot be represented as DECIMAL".into()),
-        0xD000 | 0xF000 => return Err("numeric infinity cannot be represented as DECIMAL".into()),
-        other => return Err(format!("invalid numeric sign 0x{other:04x}")),
-    }
-    if v.len() != 8 + 2 * ndigits {
-        return Err("truncated numeric".into());
-    }
-    let overflow = || format!("numeric value does not fit DECIMAL({precision},{scale})");
-    let mut acc: i128 = 0;
-    for i in 0..ndigits {
-        let digit = u16::from_be_bytes([v[8 + 2 * i], v[9 + 2 * i]]) as i128;
-        if digit >= 10_000 {
-            return Err("invalid numeric digit".into());
-        }
-        // This base-10000 digit is worth digit × 10^(4·(weight−i)); at the
-        // target scale, × 10^exp with exp = 4·(weight−i) + scale.
-        let exp = 4 * (weight - i as i32) + scale as i32;
-        let term = if exp >= 0 {
-            let factor = 10i128.checked_pow(exp as u32).ok_or_else(overflow)?;
-            digit.checked_mul(factor).ok_or_else(overflow)?
-        } else {
-            let divisor = 10i128.pow((-exp).min(4) as u32);
-            if (-exp) >= 4 || digit % divisor != 0 {
-                if digit != 0 {
-                    return Err(format!(
-                        "numeric value has more than {scale} fractional digits; \
-                         it cannot be read as DECIMAL({precision},{scale}) without rounding"
-                    ));
-                }
-                0
-            } else {
-                digit / divisor
-            }
-        };
-        acc = acc.checked_add(term).ok_or_else(overflow)?;
-    }
-    if acc >= 10i128.pow(precision as u32) {
-        return Err(overflow());
-    }
-    Ok(if sign == 0x4000 { -acc } else { acc })
+// The Arrow column fixes the scale for every row. Let the COPY decoder
+// attach the column name to any conversion error.
+fn decode_numeric(v: &[u8], precision: u8, scale: i8) -> Result<i128, String> {
+    arneb_common::pg_numeric::decode_numeric(v, precision, scale).map_err(|e| e.to_string())
 }
 
 /// Incremental binary-COPY decoder producing record batches.

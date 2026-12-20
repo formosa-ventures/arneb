@@ -47,6 +47,54 @@ pub trait DDLProvider: Send + Sync + Debug {
         table: &TableReference,
         batches: Vec<arrow::record_batch::RecordBatch>,
     ) -> Result<(), ConnectorError>;
+
+    /// Create the table `table` with the columns `schema` and the rows of
+    /// `batches` (each with those columns), as one change: a reader never
+    /// sees the table without its rows. Returns the number of rows. `CREATE
+    /// TABLE ... AS SELECT` runs through it.
+    ///
+    /// The default creates the table, inserts the rows, and drops the table
+    /// again when the insert fails; a provider that persists its tables
+    /// overrides it to commit both at once.
+    fn create_table_with_rows(
+        &self,
+        table: &TableReference,
+        schema: &[ColumnInfo],
+        batches: Vec<arrow::record_batch::RecordBatch>,
+    ) -> Result<u64, ConnectorError> {
+        self.create_table(table, schema)?;
+        match self.insert_into(table, batches) {
+            Ok(rows) => Ok(rows),
+            Err(e) => {
+                let _ = self.drop_table(table);
+                Err(e)
+            }
+        }
+    }
+
+    /// Replace every row of `table` with the rows of `batches`, as one
+    /// change. Returns the number of rows removed: the rows before, less
+    /// the rows kept. `DELETE ... WHERE` runs through it with the rows
+    /// that stay.
+    ///
+    /// `read` holds the planned properties of the scan `batches` were read
+    /// from (empty when unknown). A provider whose table can change
+    /// between that scan and this call checks them and fails rather than
+    /// replace rows another write added meanwhile.
+    ///
+    /// The default deletes every row and inserts `batches`; a provider that
+    /// persists its tables overrides it to commit both at once.
+    fn replace_rows(
+        &self,
+        table: &TableReference,
+        read: &HashMap<String, String>,
+        batches: Vec<arrow::record_batch::RecordBatch>,
+    ) -> Result<u64, ConnectorError> {
+        let _ = read;
+        let before = self.delete_from(table, None)?;
+        let kept = self.insert_into(table, batches)?;
+        Ok(before.saturating_sub(kept))
+    }
 }
 
 /// Factory that creates [`DataSource`] instances for a connector type.

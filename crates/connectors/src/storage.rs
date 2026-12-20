@@ -213,7 +213,18 @@ impl StorageUri {
     }
 
     /// Get the object store path for this URI.
+    ///
+    /// A local path is taken as it is (`ObjectPath::parse`): the local
+    /// store maps it back to the same file name, where `ObjectPath::from`
+    /// would percent-encode `#`, `%`, non-ASCII letters and the like, and
+    /// name a file that is not there. A local path `parse` refuses (one
+    /// with a control character) falls back to `from`.
     pub fn object_path(&self) -> ObjectPath {
+        if self.scheme == StorageScheme::Local {
+            if let Ok(path) = ObjectPath::parse(&self.path) {
+                return path;
+            }
+        }
         ObjectPath::from(self.path.as_str())
     }
 

@@ -34,13 +34,35 @@ use crate::ConnectorFactory;
 /// it: files are reached through `read_*` and quoted paths alone.
 pub const FILES_CATALOG: &str = "$files";
 
-/// Table property: the files to read, one URI per line.
+/// Table property: the files to read, as a JSON array of URIs (any
+/// character, a newline included, may be in a path).
 const PATHS_PROPERTY: &str = "files.paths";
 /// Table property: the files' format.
 const FORMAT_PROPERTY: &str = "files.format";
 /// Table property: `true` when the files' columns are matched by name
 /// (`union_by_name => true`).
 const UNION_PROPERTY: &str = "files.union_by_name";
+
+/// The table properties under which [`FilesConnectorFactory`] reads the
+/// Parquet files `uris` (local paths or object-store URIs) as one table
+/// whose columns every file has, in order. For a connector that keeps its
+/// own list of Parquet files and hands the scan to this factory.
+pub fn parquet_files_properties(uris: &[String]) -> HashMap<String, String> {
+    let mut properties = HashMap::from([
+        (PATHS_PROPERTY.to_string(), encode_paths(uris)),
+        (
+            parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
+            parquet_scan::local_scan_parallelism().to_string(),
+        ),
+    ]);
+    properties.extend(FilesFormat::Parquet.properties());
+    properties
+}
+
+/// [`PATHS_PROPERTY`]'s value for `paths`.
+fn encode_paths(paths: &[String]) -> String {
+    serde_json::to_string(paths).expect("a list of strings serializes")
+}
 
 /// How many file footers are read at once while resolving a glob.
 const FOOTER_CONCURRENCY: usize = 16;
@@ -913,7 +935,7 @@ impl TableProvider for FilesTable {
 
     fn properties(&self) -> HashMap<String, String> {
         let mut properties = HashMap::from([
-            (PATHS_PROPERTY.to_string(), self.paths.join("\n")),
+            (PATHS_PROPERTY.to_string(), encode_paths(&self.paths)),
             (
                 parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
                 parquet_scan::local_scan_parallelism().to_string(),
@@ -978,8 +1000,13 @@ impl ConnectorFactory for FilesConnectorFactory {
         let paths = properties
             .get(PATHS_PROPERTY)
             .ok_or_else(|| missing(PATHS_PROPERTY))?;
+        let paths: Vec<String> = serde_json::from_str(paths).map_err(|e| {
+            ConnectorError::ReadError(format!(
+                "file scan {table}: {PATHS_PROPERTY} is not a JSON array of paths: {e}"
+            ))
+        })?;
         let files = paths
-            .lines()
+            .iter()
             .map(|uri| open(&self.storage, uri))
             .collect::<Result<Vec<_>, _>>()?;
         let union_by_name = properties.get(UNION_PROPERTY).is_some_and(|v| v == "true");

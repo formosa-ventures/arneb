@@ -4,6 +4,7 @@ the remote client."""
 from __future__ import annotations
 
 import datetime
+import os
 import re
 import time
 from collections.abc import Iterator, Sequence
@@ -192,9 +193,11 @@ class Connection(BaseConnection):
         memory_limit: int | None = None,
         file_roots: Sequence[str] | None = None,
         read_only: bool = False,
+        database: str | os.PathLike[str] | None = None,
     ) -> None:
         roots = None if file_roots is None else [str(r) for r in file_roots]
-        self._native = NativeConnection(memory_limit, roots, read_only)
+        path = None if database is None else os.fspath(database)
+        self._native = NativeConnection(memory_limit, roots, read_only, path)
 
     def sql(self, query: str, params: Sequence[Any] | None = None) -> Result:
         """Runs one SQL statement and returns its result. ``params`` binds

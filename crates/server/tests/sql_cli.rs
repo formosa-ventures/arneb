@@ -201,6 +201,27 @@ fn ddl_and_dml_write_in_memory_tables() {
 }
 
 #[test]
+fn db_keeps_tables_across_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("analytics.arneb");
+    let out = arneb_sql(
+        &["--db", path(&db), "--format", "csv"],
+        Some(
+            "CREATE TABLE t (id BIGINT, name VARCHAR);\n\
+             INSERT INTO t VALUES (1, 'a'), (2, 'b');\n\
+             CREATE TABLE s AS SELECT id * 10 AS v FROM t;\n",
+        ),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = arneb_sql(
+        &["--db", path(&db), "--format", "csv"],
+        Some(".tables\nSELECT name FROM t ORDER BY id;\nSELECT sum(v) AS total FROM s;\n"),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "name\ns\nt\nname\na\nb\ntotal\n30\n");
+}
+
+#[test]
 fn stdin_runs_statements_and_meta_commands() {
     let dir = tempfile::tempdir().unwrap();
     data(dir.path());

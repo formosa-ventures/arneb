@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use arneb_common::types::DataType;
 use arneb_common::ServerConfig;
 use arneb_connectors::{CloudStorageConfig, S3StorageConfig};
@@ -39,7 +39,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub trino: TrinoProtocolConfig,
 
-    /// TLS for the client-facing listeners (pgwire, Trino); effective
+    /// Optional Arrow Flight SQL client listener, separate from cluster RPC.
+    #[serde(default)]
+    pub flight_sql: FlightSqlConfig,
+
+    /// TLS for client listeners (pgwire, Trino and Flight SQL), with effective
     /// settings in [`TlsConfig::settings`] after [`AppConfig::load`].
     #[serde(default)]
     pub tls: TlsConfig,
@@ -1565,6 +1569,70 @@ pub fn check_trino_transport(trino_enabled: bool, password_auth: bool, tls: bool
     Ok(())
 }
 
+/// Opt-in Flight SQL listener for standalone nodes and coordinators.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlightSqlConfig {
+    /// Enable the client listener.
+    pub enabled: bool,
+    /// An explicit, dedicated port is required when enabled.
+    pub port: Option<u16>,
+}
+
+impl FlightSqlConfig {
+    fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(value) = get("ARNEB_FLIGHT_SQL_ENABLED") {
+            self.enabled = parse_env_bool("ARNEB_FLIGHT_SQL_ENABLED", &value)?;
+        }
+        if let Some(value) = get("ARNEB_FLIGHT_SQL_PORT") {
+            if arneb_common::config::is_service_link(&value) {
+                tracing::warn!("ignoring Kubernetes service link in ARNEB_FLIGHT_SQL_PORT");
+            } else {
+                self.port = Some(
+                    value
+                        .trim()
+                        .parse()
+                        .context("invalid ARNEB_FLIGHT_SQL_PORT")?,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AppConfig {
+    /// Resolve the client port after CLI overrides and before any listener binds.
+    pub fn flight_sql_port(
+        &self,
+        serves_clients: bool,
+        password: bool,
+        tls: bool,
+    ) -> Result<Option<u16>> {
+        if !serves_clients || !self.flight_sql.enabled {
+            return Ok(None);
+        }
+
+        let port = self
+            .flight_sql
+            .port
+            .filter(|p| *p != 0)
+            .context("[flight_sql] requires port > 0 (or ARNEB_FLIGHT_SQL_PORT)")?;
+
+        if password && !tls {
+            bail!("Flight SQL password authentication requires [tls]");
+        }
+        if port == self.server.port
+            || Some(port) == self.server.port.checked_add(1000)
+            || port == self.cluster.rpc_port
+            || (self.trino.enabled && port == self.trino.port)
+        {
+            bail!("flight_sql.port {port} conflicts with another listener");
+        }
+
+        Ok(Some(port))
+    }
+}
+
 /// Trino client REST protocol (`POST /v1/statement`) listener.
 ///
 /// ```toml
@@ -2605,6 +2673,7 @@ impl AppConfig {
                         memory: MemoryConfig::default(),
                         auth: AuthConfig::default(),
                         trino: TrinoProtocolConfig::default(),
+                        flight_sql: FlightSqlConfig::default(),
                         tls: TlsConfig::default(),
                         web: WebConfig::default(),
                         admission: AdmissionConfig::default(),
@@ -2626,6 +2695,9 @@ impl AppConfig {
         server.validate()?;
         let mut trino = config.trino;
         trino.apply_env_overrides()?;
+
+        let mut flight_sql = config.flight_sql;
+        flight_sql.apply_env(|k| std::env::var(k).ok())?;
         let mut tls = config.tls;
         tls.apply_env(|k| std::env::var(k).ok())?;
         let mut web = config.web;
@@ -2675,6 +2747,7 @@ impl AppConfig {
             memory: config.memory,
             auth: config.auth,
             trino,
+            flight_sql,
             tls,
             web,
             admission,
@@ -2840,6 +2913,64 @@ schema = [
         assert_eq!(schema.len(), 2);
         assert_eq!(schema[0].name, "id");
         assert_eq!(schema[0].r#type, "int32");
+    }
+
+    #[test]
+    fn flight_sql_is_opt_in_and_requires_a_dedicated_client_port() {
+        let mut cfg: AppConfig = toml::from_str("port = 5432").unwrap();
+        assert_eq!(cfg.flight_sql_port(true, false, false).unwrap(), None);
+
+        cfg.flight_sql.enabled = true;
+        assert!(cfg.flight_sql_port(true, false, false).is_err());
+        for port in [0, 5432, 6432, cfg.cluster.rpc_port, cfg.trino.port] {
+            cfg.flight_sql.port = Some(port);
+            assert!(cfg.flight_sql_port(true, false, false).is_err(), "{port}");
+        }
+
+        cfg.trino.enabled = false;
+        assert_eq!(
+            cfg.flight_sql_port(true, false, false).unwrap(),
+            Some(cfg.trino.port)
+        );
+
+        assert!(cfg.flight_sql_port(true, true, false).is_err());
+        assert_eq!(
+            cfg.flight_sql_port(true, true, true).unwrap(),
+            Some(cfg.trino.port)
+        );
+
+        assert_eq!(cfg.flight_sql_port(false, true, false).unwrap(), None);
+    }
+
+    #[test]
+    fn flight_sql_env_overrides_and_service_links() {
+        let mut cfg: AppConfig =
+            toml::from_str("port = 5432\n[flight_sql]\nenabled = true\nport = 32010").unwrap();
+        assert_eq!(
+            cfg.flight_sql_port(true, false, false).unwrap(),
+            Some(32010)
+        );
+
+        cfg.flight_sql
+            .apply_env(env_from(&[
+                ("ARNEB_FLIGHT_SQL_ENABLED", "false"),
+                ("ARNEB_FLIGHT_SQL_PORT", "32011"),
+            ]))
+            .unwrap();
+        assert!(!cfg.flight_sql.enabled);
+        assert_eq!(cfg.flight_sql.port, Some(32011));
+
+        cfg.flight_sql
+            .apply_env(env_from(&[(
+                "ARNEB_FLIGHT_SQL_PORT",
+                "tcp://10.0.0.1:32010",
+            )]))
+            .unwrap();
+        assert_eq!(cfg.flight_sql.port, Some(32011));
+
+        for key in ["ARNEB_FLIGHT_SQL_ENABLED", "ARNEB_FLIGHT_SQL_PORT"] {
+            assert!(cfg.flight_sql.apply_env(env_from(&[(key, "bad")])).is_err());
+        }
     }
 
     #[test]

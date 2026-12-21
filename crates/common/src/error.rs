@@ -67,7 +67,7 @@ impl ArnebError {
                 PlanError::TableNotFound(_) => "42P01",
                 PlanError::AccessDenied(_) => "42501",
                 PlanError::FunctionNotFound { .. } => "42883",
-                PlanError::TypeMismatch { .. } => "42804",
+                PlanError::TypeMismatch { .. } | PlanError::ParameterTypeConflict { .. } => "42804",
                 PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. } => {
                     "42601"
                 }

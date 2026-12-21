@@ -31,6 +31,8 @@
 //!   doesn't shift the projection output type. We keep the schema
 //!   as-is.
 
+use std::collections::HashMap;
+
 use arneb_common::error::PlanError;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, CHAR_MAX_LENGTH};
 use arneb_sql_parser::ast;
@@ -55,6 +57,14 @@ impl TypeCoercion {
     }
 }
 
+// Casts can convert an input of a different type. Keep their hints separate
+// until comparisons and arithmetic have established the required input types.
+struct CoercionContext<'a> {
+    dialect: SqlDialect,
+    param_types: &'a mut HashMap<usize, DataType>,
+    cast_hints: HashMap<usize, DataType>,
+}
+
 impl AnalysisPass for TypeCoercion {
     fn name(&self) -> &'static str {
         "TypeCoercion"
@@ -65,12 +75,19 @@ impl AnalysisPass for TypeCoercion {
         plan: LogicalPlan,
         ctx: &mut AnalyzerContext,
     ) -> Result<LogicalPlan, PlanError> {
-        let plan = analyze_plan(plan, ctx)?;
-        // Second walk: promote any remaining `Parameter { type_hint:
-        // None }` nodes to `Utf8`. This matches Trino/Postgres'
-        // "unknown → varchar" fallback for lone placeholders.
-        let plan = default_unresolved_parameters(plan, ctx);
-        Ok(plan)
+        let mut coercion = CoercionContext {
+            dialect: ctx.dialect,
+            param_types: &mut ctx.param_types,
+            cast_hints: HashMap::new(),
+        };
+
+        let plan = analyze_plan(plan, &mut coercion)?;
+
+        for (index, hint) in coercion.cast_hints {
+            ctx.param_types.entry(index).or_insert(hint);
+        }
+
+        Ok(default_unresolved_parameters(plan, ctx))
     }
 }
 
@@ -78,7 +95,10 @@ impl AnalysisPass for TypeCoercion {
 // Plan walker
 // ---------------------------------------------------------------------------
 
-fn analyze_plan(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> Result<LogicalPlan, PlanError> {
+fn analyze_plan(
+    plan: LogicalPlan,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<LogicalPlan, PlanError> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
             let input = analyze_plan(*input, ctx)?;
@@ -399,7 +419,7 @@ fn analyze_project_set(
     input: LogicalPlan,
     srfs: Vec<(crate::plan::SrfKind, PlanExpr)>,
     schema: Vec<ColumnInfo>,
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<LogicalPlan, PlanError> {
     let input = analyze_plan(input, ctx)?;
     let input_schema = input.schema();
@@ -423,7 +443,7 @@ fn analyze_project_set(
 fn coerce_order_by(
     order_by: Option<Box<Vec<crate::plan::SortExpr>>>,
     schema: &[ColumnInfo],
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<Option<Box<Vec<crate::plan::SortExpr>>>, PlanError> {
     let Some(v) = order_by else { return Ok(None) };
     let mut out = Vec::with_capacity(v.len());
@@ -439,7 +459,7 @@ fn coerce_order_by(
 fn coerce_expr(
     expr: PlanExpr,
     schema: &[ColumnInfo],
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
     // Post-order: coerce children first so their types are already
     // aligned when the parent decides its own supertype.
@@ -601,11 +621,28 @@ fn coerce_expr(
             expr,
             data_type,
             span,
-        } => Ok(PlanExpr::Cast {
-            expr: Box::new(coerce_expr(*expr, schema, ctx)?),
-            data_type,
-            span,
-        }),
+        } => {
+            let expr = coerce_expr(*expr, schema, ctx)?;
+
+            // A direct cast can supply a missing input type. Further casts of
+            // the same parameter convert that input to their own target types.
+            if let PlanExpr::Parameter {
+                index,
+                type_hint: None,
+                ..
+            } = &expr
+            {
+                ctx.cast_hints
+                    .entry(*index)
+                    .or_insert_with(|| data_type.clone());
+            }
+
+            Ok(PlanExpr::Cast {
+                expr: Box::new(expr),
+                data_type,
+                span,
+            })
+        }
         PlanExpr::ScalarSubquery { subplan, span } => Ok(PlanExpr::ScalarSubquery {
             // Recurse: the subquery's inner plan (aggregates,
             // projections, etc.) needs the same coercion treatment
@@ -630,7 +667,7 @@ fn unify_binary_operands(
     op: &ast::BinaryOp,
     schema: &[ColumnInfo],
     location: Option<arneb_common::error::Location>,
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<(PlanExpr, PlanExpr), PlanError> {
     // Logical operators (AND/OR) require Boolean on each side but
     // don't need type unification — skip.
@@ -1011,7 +1048,7 @@ fn coerce_array_contains(
     negated: bool,
     span: Option<arneb_sql_parser::Span>,
     schema: &[ColumnInfo],
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
     let expr = coerce_expr(expr, schema, ctx)?;
     let array = coerce_expr(array, schema, ctx)?;
@@ -1032,7 +1069,7 @@ fn coerce_array_contains(
 fn coerce_array_element(
     pair: Box<(PlanExpr, PlanExpr)>,
     schema: &[ColumnInfo],
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
     let (array, index) = *pair;
     let array = coerce_expr(array, schema, ctx)?;
@@ -1065,7 +1102,7 @@ fn coerce_array_element(
 fn coerce_get_field(
     pair: Box<(PlanExpr, String)>,
     schema: &[ColumnInfo],
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
     let (expr, field) = *pair;
     let expr = coerce_expr(expr, schema, ctx)?;
@@ -1084,7 +1121,7 @@ fn unify_array_contains(
     array: PlanExpr,
     schema: &[ColumnInfo],
     location: Option<arneb_common::error::Location>,
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<(PlanExpr, PlanExpr), PlanError> {
     let unbound = |e: &PlanExpr| {
         matches!(
@@ -1494,7 +1531,7 @@ fn infer_parameter_pair(
     right: PlanExpr,
     schema: &[ColumnInfo],
     location: Option<arneb_common::error::Location>,
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<(PlanExpr, PlanExpr), PlanError> {
     // Left parameter unifies with right's type.
     let left = match (&left, plan_expr_type(&right, schema)) {
@@ -1526,7 +1563,7 @@ fn record_and_annotate_parameter(
     expr: PlanExpr,
     t: &DataType,
     location: Option<arneb_common::error::Location>,
-    ctx: &mut AnalyzerContext,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
     let PlanExpr::Parameter { index, span, .. } = expr else {
         return Ok(expr);
@@ -2830,6 +2867,22 @@ mod tests {
         let mut ctx = AnalyzerContext::new();
         let plan = Analyzer::new(vec![Box::new(TypeCoercion::new())]).run(plan, &mut ctx)?;
         Ok((plan, ctx))
+    }
+
+    #[test]
+    fn direct_cast_hints_preserve_the_first_parameter_type() {
+        let plan = LogicalPlan::Projection {
+            input: Box::new(scan(vec![])),
+            exprs: vec![
+                cast_to(&DataType::Int64, param(1)),
+                cast_to(&DataType::Utf8, param(1)),
+            ],
+            schema: vec![],
+        };
+
+        let (_, ctx) = run_with_ctx(plan).unwrap();
+
+        assert_eq!(ctx.param_types.get(&1), Some(&DataType::Int64));
     }
 
     #[test]

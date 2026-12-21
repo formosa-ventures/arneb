@@ -87,6 +87,34 @@ async fn pgwire_over_limit_is_53200_and_the_server_recovers() {
 }
 
 #[tokio::test]
+async fn pgwire_runtime_snapshot_uses_the_statement_budget() {
+    let pool = node_pool();
+    let port = support::pg_server(state(), |s| {
+        s.with_memory_pool(pool.clone())
+            .with_query_memory_limit(Some(64))
+    })
+    .await;
+
+    let client = pg_connect(port, "user=tester").await;
+
+    let err = client
+        .simple_query("SELECT * FROM system.runtime.queries")
+        .await
+        .unwrap_err();
+
+    let db = err.as_db_error().unwrap();
+    assert_eq!(db.code(), &SqlState::OUT_OF_MEMORY);
+    assert!(
+        db.message().contains("pgwire-runtime-queries"),
+        "{}",
+        db.message()
+    );
+    assert_eq!(pool.reserved(), 0);
+
+    client.simple_query("SELECT 1").await.unwrap();
+}
+
+#[tokio::test]
 async fn trino_over_limit_is_exceeded_local_memory_limit() {
     let base = support::trino_server(TrinoConfig::default(), state(), |s| {
         s.with_memory_pool(node_pool())

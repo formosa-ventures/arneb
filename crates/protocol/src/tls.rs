@@ -1,9 +1,9 @@
-//! TLS for the client-facing listeners (pgwire and the Trino client protocol).
+//! TLS for pgwire, Trino and Flight SQL client connections.
 //!
 //! One PEM certificate chain and private key (the `[tls]` config section) is
 //! loaded once at startup into two rustls server configs that differ only in
-//! ALPN: `postgresql` for pgwire (PostgreSQL 17 direct TLS) and
-//! `h2` / `http/1.1` for the Trino listener. rustls runs on the aws-lc-rs
+//! ALPN selects `postgresql` for pgwire (PostgreSQL 17 direct TLS),
+//! `h2` / `http/1.1` for Trino and `h2` for Flight SQL. rustls runs on the aws-lc-rs
 //! provider, the same one pgwire and the SCRAM code already use.
 
 use std::path::{Path, PathBuf};
@@ -95,6 +95,7 @@ impl std::fmt::Debug for PgwireTls {
 pub struct ServerTls {
     pgwire: TlsAcceptor,
     trino: TlsAcceptor,
+    flight_sql: TlsAcceptor,
 }
 
 impl std::fmt::Debug for ServerTls {
@@ -105,7 +106,7 @@ impl std::fmt::Debug for ServerTls {
 
 impl ServerTls {
     /// Load a PEM certificate chain (leaf first) and private key (PKCS#8,
-    /// PKCS#1 or SEC1) and build the pgwire and Trino acceptors.
+    /// PKCS#1 or SEC1) and build the client listener acceptors.
     pub fn load(cert_path: &Path, key_path: &Path) -> Result<Self, TlsConfigError> {
         let certs = load_certs(cert_path)?;
         let key = load_key(key_path)?;
@@ -120,9 +121,11 @@ impl ServerTls {
         };
         let pgwire = build(vec![PGWIRE_ALPN.to_vec()])?;
         let trino = build(vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+        let flight_sql = build(vec![b"h2".to_vec()])?;
         Ok(Self {
             pgwire: TlsAcceptor::from(pgwire),
             trino: TlsAcceptor::from(trino),
+            flight_sql: TlsAcceptor::from(flight_sql),
         })
     }
 
@@ -134,6 +137,10 @@ impl ServerTls {
     /// Acceptor for the Trino listener (ALPN `h2`, `http/1.1`).
     pub fn trino_acceptor(&self) -> TlsAcceptor {
         self.trino.clone()
+    }
+
+    pub(crate) fn flight_sql_acceptor(&self) -> TlsAcceptor {
+        self.flight_sql.clone()
     }
 }
 

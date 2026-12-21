@@ -29,6 +29,56 @@ async fn pg_client(port: u16) -> tokio_postgres::Client {
 }
 
 #[tokio::test]
+async fn pgwire_does_not_execute_a_statement_cancelled_while_queued() {
+    use arneb_scheduler::{QueryState, QueryTracker};
+    use std::sync::Arc;
+    use tokio_postgres::error::SqlState;
+
+    let admission = AdmissionController::new(1, 1);
+    let tracker = Arc::new(QueryTracker::new());
+
+    let port = support::pg_server(empty_state(), |s| {
+        s.with_admission(Some(admission.clone()))
+            .with_query_tracker(tracker.clone())
+    })
+    .await;
+    let client = pg_connect(port, "user=t").await;
+
+    let held = admission.admit("test").unwrap().wait().await;
+
+    let queued = client.simple_query("SELECT 1");
+    tokio::pin!(queued);
+
+    tokio::select! {
+        result = &mut queued => panic!("expected a queued statement, got {result:?}"),
+        _ = wait_for(|| admission.snapshot().queued == 1) => {}
+    }
+
+    // End the tracker entry directly to exercise the transition after admission
+    // independently of the protocol's kill switch.
+    let id = tracker.list_queries(Some(QueryState::Queued))[0].query_id;
+    tracker.cancel_query(&id).unwrap();
+    let cancelled = tracker.get_query(&id).unwrap();
+    drop(held);
+
+    let err = tokio::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED));
+    let entry = tracker.get_query(&id).unwrap();
+    assert_eq!(entry.state, QueryState::Cancelled);
+    assert_eq!(entry.error, None);
+    assert_eq!(entry.ended, cancelled.ended);
+    assert_eq!(entry.rows, None);
+    assert_eq!(admission.snapshot().running, 0);
+    assert_eq!(admission.snapshot().queued, 0);
+
+    client.simple_query("SELECT 2").await.unwrap();
+}
+
+#[tokio::test]
 async fn pgwire_queues_rejects_and_bypasses() {
     let admission = AdmissionController::new(1, 1);
     let port = pg_server(&admission).await;

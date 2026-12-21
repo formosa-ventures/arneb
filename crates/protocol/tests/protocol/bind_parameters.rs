@@ -1,5 +1,5 @@
-//! End-to-end test that Extended Query parameters bind as values, never as
-//! SQL text, even when one parameter's value looks like a placeholder.
+//! Prepared statements over pgwire's extended query protocol. Exercise
+//! parameter descriptions, repeated binary binds and recovery after errors.
 
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ use arrow::array::StringArray;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use tokio::net::TcpListener;
+use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
 
 use arneb_catalog::CatalogManager;
@@ -71,6 +72,330 @@ async fn connect(port: u16) -> Client {
     .expect("connect");
     tokio::spawn(conn);
     client
+}
+
+#[tokio::test]
+async fn declared_parameters_take_precedence_over_casts_and_fill_unknown_slots() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare_typed(
+            "SELECT CAST($1 AS BIGINT), CAST($2 AS INTEGER), CAST($3 AS BOOLEAN)",
+            &[Type::INT4, Type::UNKNOWN],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::INT4, Type::INT4, Type::BOOL]);
+    assert_eq!(*stmt.columns()[0].type_(), Type::INT8);
+
+    let row = client
+        .query_one(&stmt, &[&45i32, &7i32, &true])
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, i64>(0), 45);
+    assert_eq!(row.get::<_, i32>(1), 7);
+    assert!(row.get::<_, bool>(2));
+}
+
+#[tokio::test]
+async fn declared_projection_types_survive_sort_limit_and_distinct() {
+    let client = connect(start_server().await).await;
+
+    for sql in [
+        "SELECT $1 AS v LIMIT 1",
+        "SELECT $1 AS v ORDER BY v",
+        "SELECT DISTINCT $1 AS v ORDER BY v LIMIT 1",
+        "SELECT $1 AS v, CAST($1 AS BIGINT) AS wide ORDER BY v LIMIT 1",
+    ] {
+        let stmt = client.prepare_typed(sql, &[Type::INT4]).await.unwrap();
+
+        assert_eq!(stmt.params(), &[Type::INT4]);
+        assert_eq!(stmt.columns()[0].type_(), &Type::INT4, "{sql}");
+
+        let row = client.query_one(&stmt, &[&42i32]).await.unwrap();
+        assert_eq!(row.get::<_, i32>("v"), 42);
+
+        if stmt.columns().len() == 2 {
+            assert_eq!(row.get::<_, i64>("wide"), 42);
+        }
+    }
+}
+
+#[tokio::test]
+async fn bare_parameters_keep_the_declared_type_in_binary_results() {
+    use rust_decimal::Decimal;
+
+    let client = connect(start_server().await).await;
+
+    let types = [Type::INT4, Type::NUMERIC, Type::FLOAT4];
+    let stmt = client
+        .prepare_typed(
+            "SELECT $1 AS i, $2 AS amount, $3 AS x, CAST($1 AS BIGINT) AS widened, $1 AS again",
+            &types,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), types);
+
+    let columns: Vec<_> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    assert_eq!(
+        columns,
+        [
+            Type::INT4,
+            Type::NUMERIC,
+            Type::FLOAT4,
+            Type::INT8,
+            Type::INT4
+        ]
+    );
+
+    let decimal = Decimal::new(-12345, 3);
+
+    let row = client
+        .query_one(&stmt, &[&45i32, &decimal, &1.25f32])
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, i32>("i"), 45);
+    assert_eq!(row.get::<_, Decimal>("amount"), decimal);
+    assert_eq!(row.get::<_, f32>("x"), 1.25);
+    assert_eq!(row.get::<_, i64>("widened"), 45);
+    assert_eq!(row.get::<_, i32>("again"), 45);
+}
+
+#[tokio::test]
+async fn binary_numeric_parameters_preserve_fractional_digits_and_nulls() {
+    use rust_decimal::Decimal;
+
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT CAST($1 AS DECIMAL(38, 8))")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::NUMERIC]);
+
+    for value in [
+        Some(Decimal::new(123400, 4)),
+        Some(Decimal::new(-1, 8)),
+        Some(Decimal::ZERO),
+        None,
+        Some(Decimal::new(1000000, 0)),
+    ] {
+        let row = client.query_one(&stmt, &[&value]).await.unwrap();
+        assert_eq!(row.get::<_, Option<Decimal>>(0), value);
+    }
+}
+
+#[tokio::test]
+async fn prepared_mixed_types_survive_nulls_and_rebinding() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare(
+            "SELECT CAST($3 AS BOOLEAN) AS flag, CAST($1 AS INTEGER) AS n, \
+             CAST($4 AS DOUBLE PRECISION) AS d, CAST($2 AS VARCHAR) AS s, \
+             CAST($1 AS INTEGER) AS repeated",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stmt.params(),
+        &[Type::INT4, Type::VARCHAR, Type::BOOL, Type::FLOAT8]
+    );
+
+    for (n, s, flag, d) in [
+        (Some(i32::MIN), Some("  left  "), Some(false), Some(-1.25)),
+        (None, None, None, None),
+        (Some(i32::MAX), Some(""), Some(true), Some(0.0)),
+        (Some(0), None, Some(false), Some(3.125)),
+    ] {
+        let row = client.query_one(&stmt, &[&n, &s, &flag, &d]).await.unwrap();
+
+        assert_eq!(row.get::<_, Option<bool>>("flag"), flag);
+        assert_eq!(row.get::<_, Option<i32>>("n"), n);
+        assert_eq!(row.get::<_, Option<f64>>("d"), d);
+        assert_eq!(row.get::<_, Option<&str>>("s"), s);
+        assert_eq!(row.get::<_, Option<i32>>("repeated"), n);
+    }
+}
+
+#[tokio::test]
+async fn prepared_integer_limits_round_trip_as_binary() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT CAST($1 AS SMALLINT), CAST($2 AS BIGINT)")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::INT2, Type::INT8]);
+
+    for (small, big) in [(i16::MIN, i64::MIN), (0, 0), (i16::MAX, i64::MAX)] {
+        let row = client.query_one(&stmt, &[&small, &big]).await.unwrap();
+        assert_eq!(row.get::<_, i16>(0), small);
+        assert_eq!(row.get::<_, i64>(1), big);
+    }
+}
+
+#[tokio::test]
+async fn prepared_dates_and_timestamps_preserve_subseconds() {
+    use chrono::{NaiveDate, NaiveDateTime};
+
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT CAST($1 AS DATE), CAST($2 AS TIMESTAMP)")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::DATE, Type::TIMESTAMP]);
+
+    for date in ["1969-12-31", "2000-01-01", "2024-02-29"] {
+        let day = date.parse::<NaiveDate>().unwrap();
+        let timestamp = day.and_hms_micro_opt(23, 59, 59, 123456).unwrap();
+
+        let row = client.query_one(&stmt, &[&day, &timestamp]).await.unwrap();
+
+        assert_eq!(row.get::<_, NaiveDate>(0), day);
+        assert_eq!(row.get::<_, NaiveDateTime>(1), timestamp);
+    }
+}
+
+#[tokio::test]
+async fn prepared_text_preserves_quotes_whitespace_and_placeholder_like_values() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT $1 AS v, '$2' AS \"$3\", $1 AS again /* $4 */ -- $5")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::VARCHAR]);
+
+    for value in [
+        "",
+        "   ",
+        " a  ",
+        "a'b\"c",
+        "$1 $$ $2",
+        "/* ? */ -- $3",
+        "茶\nβ",
+    ] {
+        let row = client.query_one(&stmt, &[&value]).await.unwrap();
+
+        assert_eq!(row.get::<_, &str>("v"), value);
+        assert_eq!(row.get::<_, &str>("$3"), "$2");
+        assert_eq!(row.get::<_, &str>("again"), value);
+    }
+}
+
+#[tokio::test]
+async fn prepared_double_digit_positions_do_not_overlap() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT $10, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::VARCHAR; 10]);
+
+    let row = client
+        .query_one(
+            &stmt,
+            &[&"a", &"b", &"c", &"d", &"e", &"f", &"g", &"h", &"i", &"$1"],
+        )
+        .await
+        .unwrap();
+
+    let values: Vec<&str> = (0..row.len()).map(|i| row.get(i)).collect();
+    assert_eq!(
+        values,
+        ["$1", "a", "b", "c", "d", "e", "f", "g", "h", "i", "$1"]
+    );
+}
+
+#[tokio::test]
+async fn prepared_execution_recovers_after_division_by_zero() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT 12 / CAST($1 AS BIGINT) AS n")
+        .await
+        .unwrap();
+
+    let err = client.query_one(&stmt, &[&0i64]).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)
+    );
+
+    let row = client.query_one(&stmt, &[&3i64]).await.unwrap();
+    assert_eq!(row.get::<_, i64>("n"), 4);
+}
+
+#[tokio::test]
+async fn prepared_queries_keep_independent_bindings_and_result_shapes() {
+    let client = connect(start_server().await).await;
+
+    let by_name = client
+        .prepare("SELECT v FROM t WHERE v = $1")
+        .await
+        .unwrap();
+    let constant = client.prepare("SELECT 1 AS n").await.unwrap();
+
+    assert!(constant.params().is_empty());
+
+    for name in [Some("secret"), Some("absent"), None, Some("secret")] {
+        let rows = client.query(&by_name, &[&name]).await.unwrap();
+        assert_eq!(rows.len(), usize::from(name == Some("secret")));
+
+        let row = client.query_one(&constant, &[]).await.unwrap();
+        assert_eq!(row.get::<_, i64>("n"), 1);
+    }
+}
+
+#[tokio::test]
+async fn conflicting_parameter_types_report_a_type_error() {
+    let client = connect(start_server().await).await;
+
+    let err = client
+        .prepare("SELECT v FROM t WHERE v = $1 AND $1 = DATE '2020-01-01'")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().unwrap().code(), "42804");
+}
+
+#[tokio::test]
+async fn describe_counts_only_parameters_that_fit_the_wire_format() {
+    let client = connect(start_server().await).await;
+
+    let literal = client.prepare("SELECT '$65536' AS v -- $2").await.unwrap();
+    assert!(literal.params().is_empty());
+
+    let err = client.prepare("SELECT $65536").await.unwrap_err();
+    assert_eq!(err.code().unwrap().code(), "54000");
+
+    let stmt = client
+        .prepare("SELECT CAST($1 AS SMALLINT) AS n, CAST($1 AS VARCHAR) AS s")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[tokio_postgres::types::Type::INT2]);
+
+    let row = client.query_one(&stmt, &[&7i16]).await.unwrap();
+    assert_eq!(row.get::<_, i16>(0), 7);
+    assert_eq!(row.get::<_, String>(1), "7");
+
+    let row = client.query_one(&stmt, &[&None::<i16>]).await.unwrap();
+    assert_eq!(row.get::<_, Option<i16>>(0), None);
+    assert_eq!(row.get::<_, Option<String>>(1), None);
 }
 
 /// Binding `$2 = '$1'` must not pull `$1`'s value into the statement a

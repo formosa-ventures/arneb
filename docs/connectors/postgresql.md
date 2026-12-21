@@ -92,10 +92,15 @@ first, then a unique case-insensitive one, so `pg.public.mixedcase` finds
 | `uuid` | VARCHAR, canonical lower-case form |
 | `bytea` | VARBINARY |
 
-Values are never rounded or truncated silently. The query fails with an error
-naming the column when a value does not fit its mapped type: a `numeric` with
-more fractional digits than the scale, `NaN` or `±Infinity` in `numeric`, or
-`±infinity` dates and timestamps.
+The binary COPY reader converts each `numeric` value to the target column's
+scale. For example, `12.3400` fits `DECIMAL(8,2)` exactly, while `12.345`
+would require rounding and fails the query. The error names the column.
+The reader also rejects `NaN` and `±Infinity` in `numeric` and `±infinity`
+dates and timestamps.
+
+`unconstrained_numeric_scale` applies to source columns without a declared
+precision. [Prepared statement parameters](/guide/clients) sent to Arneb
+over pgwire retain their own scale.
 
 A column of any other type, such as `jsonb`, arrays, enums or domains, still
 appears in the table schema. A query that **reads** it fails with

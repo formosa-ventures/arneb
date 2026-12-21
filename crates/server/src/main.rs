@@ -360,6 +360,7 @@ struct Preflight<'a> {
     query_retry: Option<coordinator::QueryRetry>,
     include_coordinator: bool,
     server_tls: Option<ServerTls>,
+    flight_sql_port: Option<u16>,
     web_host: String,
     web_reason: &'static str,
     file_tables: Vec<FileTable<'a>>,
@@ -413,8 +414,7 @@ fn preflight(config: &AppConfig, role: ServerRole) -> Result<Preflight<'_>> {
             .context("invalid [cluster] include_coordinator")?,
         _ => false,
     };
-    // Client-facing TLS ([tls] / ARNEB_TLS_*): one certificate for pgwire and
-    // the Trino listener. Workers serve neither, so they skip loading it.
+    // All client protocols share the certificate. Workers skip loading it.
     let server_tls = match (&config.tls.settings, role) {
         (Some(t), ServerRole::Coordinator | ServerRole::Standalone) => Some(
             ServerTls::load(&t.cert_path, &t.key_path).context("invalid [tls] configuration")?,
@@ -427,6 +427,12 @@ fn preflight(config: &AppConfig, role: ServerRole) -> Result<Preflight<'_>> {
     let trino_enabled = config.trino.enabled && serves_clients;
     config::check_trino_transport(
         trino_enabled,
+        matches!(config_auth, arneb_protocol::AuthMethod::ScramSha256(_)),
+        server_tls.is_some(),
+    )?;
+
+    let flight_sql_port = config.flight_sql_port(
+        serves_clients,
         matches!(config_auth, arneb_protocol::AuthMethod::ScramSha256(_)),
         server_tls.is_some(),
     )?;
@@ -445,6 +451,7 @@ fn preflight(config: &AppConfig, role: ServerRole) -> Result<Preflight<'_>> {
         query_retry,
         include_coordinator,
         server_tls,
+        flight_sql_port,
         web_host,
         web_reason,
         file_tables,
@@ -508,6 +515,13 @@ fn config_check(path: Option<&std::path::Path>, role: ServerRole) -> Result<()> 
             } else {
                 "off".to_string()
             }
+        );
+        println!(
+            "  flight sql: {}",
+            checked
+                .flight_sql_port
+                .map(|port| format!("{}:{port}", config.server.bind_address))
+                .unwrap_or_else(|| "off".into())
         );
         println!(
             "  web:        {}:{} ({})",
@@ -738,6 +752,7 @@ async fn run(
         query_retry,
         include_coordinator,
         server_tls,
+        flight_sql_port,
         web_host,
         web_reason,
         file_tables,
@@ -1429,10 +1444,8 @@ async fn run(
         arneb_protocol::AuthMethod::ScramSha256(creds) => Some(Arc::clone(creds)),
         arneb_protocol::AuthMethod::None => None,
     };
-    // Only the coordinator's Trino and Web listeners check Basic credentials
-    // (workers serve neither). They share one PBKDF2 limiter and success
-    // cache, but each has its own wait queue (Web this handle, Trino its
-    // `sibling`), so a flood on one port cannot 503 the other.
+    // Web, Trino and Flight SQL share a PBKDF2 limiter and success cache.
+    // Each listener has its own wait queue.
     let basic_auth = password_users
         .clone()
         .filter(|_| serves_clients)
@@ -1752,6 +1765,33 @@ async fn run(
         None
     };
 
+    tracing::info!(target: "arneb::config", flight_sql_enabled = flight_sql_port.is_some(),
+        port = ?flight_sql_port, tls = server_tls.is_some(), password_auth = basic_auth.is_some(),
+        "Flight SQL effective settings ([flight_sql] / ARNEB_FLIGHT_SQL_ENABLED / ARNEB_FLIGHT_SQL_PORT)");
+
+    let flight_sql = if let Some(port) = flight_sql_port {
+        let listener = tokio::net::TcpListener::bind((config.server.bind_address.as_str(), port))
+            .await
+            .with_context(|| format!("binding Flight SQL port {port}"))?;
+        let service = arneb_protocol::flight_sql::FlightSqlServer::from_engine(
+            &engine,
+            basic_auth.as_ref().map(|auth| auth.sibling()),
+        );
+        let (stop, stopping) = tokio::sync::oneshot::channel();
+        tracing::info!(address = %listener.local_addr()?, "Flight SQL listening");
+
+        let task = tokio::spawn(async move {
+            service
+                .serve(listener, server_tls.as_ref(), async {
+                    let _ = stopping.await;
+                })
+                .await
+        });
+        Some((stop, task))
+    } else {
+        None
+    };
+
     // Agent query API (`/api/v2` statements): whenever SQL is served,
     // independent of the Trino listener. Same engine state as the other
     // protocols; statements show in the tracker with source "api".
@@ -1883,7 +1923,17 @@ async fn run(
         (stop, task)
     });
 
+    let (flight_stop, mut flight_task) = flight_sql.unzip();
     let fatal = tokio::select! {
+        result = async {
+            match &mut flight_task {
+                Some(task) => task.await,
+                None => futures::future::pending().await,
+            }
+        } => {
+            flight_task = None;
+            Some(anyhow::anyhow!("Flight SQL listener stopped unexpectedly: {result:?}"))
+        }
         // pgwire server (coordinator + standalone only)
         result = server.start(), if matches!(role, ServerRole::Coordinator | ServerRole::Standalone) => {
             result.err().map(|e| {
@@ -1937,6 +1987,14 @@ async fn run(
     // On a signal and on a fatal server error alike: the Web API finishes
     // its requests (bounded), then audited actions still running get a
     // bounded wait and completions whose write failed one last try.
+    if let (Some(stop), Some(task)) = (flight_stop, flight_task) {
+        let _ = stop.send(());
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Flight SQL shutdown failed"),
+            Err(error) => tracing::warn!(%error, "Flight SQL listener task failed"),
+        }
+    }
     stop_web_then_flush_audit(web_server, audit_for_shutdown).await;
     match fatal {
         Some(e) => Err(e),

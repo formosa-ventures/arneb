@@ -221,6 +221,17 @@ struct Entry {
     kill: Option<KillWatch>,
 }
 
+impl Entry {
+    fn outcome(&self) -> Option<QueryOutcome> {
+        match self.machine.state {
+            QueryState::Finished => Some(QueryOutcome::Finished),
+            QueryState::Failed => Some(QueryOutcome::Failed),
+            QueryState::Cancelled => Some(QueryOutcome::Cancelled),
+            _ => None,
+        }
+    }
+}
+
 struct Inner {
     queries: HashMap<QueryId, Entry>,
     /// Terminal queries, oldest first, for eviction.
@@ -306,6 +317,35 @@ impl QueryTracker {
         out
     }
 
+    /// Snapshot visible rows only, charging their owned data before cloning it.
+    /// The predicate runs under the tracker read lock.
+    pub fn snapshot_queries(
+        &self,
+        visible: impl Fn(&str) -> bool,
+        memory: &mut arneb_common::memory_pool::MemoryReservation,
+    ) -> Result<Vec<QueryInfo>, ExecutionError> {
+        let inner = self.inner.read().unwrap();
+        let mut rows = Vec::new();
+
+        for entry in inner.queries.values() {
+            let user = entry.user.as_deref().unwrap_or_default();
+            if !visible(user) {
+                continue;
+            }
+
+            let text = entry.machine.sql.len()
+                + entry.machine.error.as_deref().map_or(0, str::len)
+                + entry.source.len()
+                + user.len();
+            memory.try_grow(std::mem::size_of::<QueryInfo>() + text)?;
+            rows.push(QueryInfo::from(entry));
+        }
+
+        drop(inner);
+        rows.sort_unstable_by_key(|q| Reverse(q.created));
+        Ok(rows)
+    }
+
     pub fn get_query(&self, id: &QueryId) -> Option<QueryInfo> {
         self.inner
             .read()
@@ -313,6 +353,15 @@ impl QueryTracker {
             .queries
             .get(id)
             .map(QueryInfo::from)
+    }
+
+    /// Read the first terminal outcome and row count without cloning query text.
+    /// Active and evicted queries have no recorded outcome here.
+    pub fn terminal_outcome(&self, id: &QueryId) -> Option<(QueryOutcome, Option<u64>)> {
+        let inner = self.inner.read().unwrap();
+        let entry = inner.queries.get(id)?;
+
+        Some((entry.outcome()?, entry.rows))
     }
 
     pub fn transition_query(&self, id: &QueryId, state: QueryState) -> Result<(), ExecutionError> {
@@ -349,7 +398,10 @@ impl QueryTracker {
     /// query never turns `Finished`).
     pub fn finish_query(&self, id: &QueryId, rows: u64) -> Result<(), ExecutionError> {
         self.update(id, |e| {
-            advance_machine(&mut e.machine, QueryState::Finished)?;
+            // advance_machine is idempotent. Require the final transition to
+            // succeed before publishing a row count, even on a repeated finish.
+            advance_machine(&mut e.machine, QueryState::Finishing)?;
+            e.machine.transition(QueryState::Finished)?;
             e.rows = Some(rows);
             Ok(())
         })
@@ -546,7 +598,7 @@ impl QueryTracker {
         let result = f(entry);
         let m = &entry.machine;
         if !was_started && m.started.is_some() {
-            metrics::query_started();
+            metrics::query_started_for(&entry.source);
         }
         let ended = !was_terminal && m.state.is_terminal();
         if ended {
@@ -581,24 +633,24 @@ async fn wait_for_kill(mut watch: KillWatch) -> Option<Settled> {
 
 fn report_end(entry: &Entry) {
     let m = &entry.machine;
-    let outcome = match m.state {
-        QueryState::Finished => QueryOutcome::Finished,
-        QueryState::Failed => QueryOutcome::Failed,
-        _ => QueryOutcome::Cancelled,
-    };
+    let outcome = entry.outcome().expect("only terminal queries are reported");
     let from = m.started.unwrap_or(m.created);
     let elapsed = m
         .ended
         .and_then(|end| end.duration_since(from).ok())
         .unwrap_or(Duration::ZERO);
-    metrics::query_ended(QueryEnd {
-        outcome,
-        elapsed,
-        was_running: m.started.is_some(),
-        rows: entry.rows,
-        error: m.error.as_deref(),
-        sql: &m.sql,
-    });
+    metrics::query_ended_for(
+        &entry.source,
+        Some(m.query_id),
+        QueryEnd {
+            outcome,
+            elapsed,
+            was_running: m.started.is_some(),
+            rows: entry.rows,
+            error: m.error.as_deref(),
+            sql: &m.sql,
+        },
+    );
 }
 
 impl Default for QueryTracker {
@@ -786,11 +838,40 @@ mod tests {
     }
 
     #[test]
+    fn terminal_outcome_tracks_the_first_result_until_eviction() {
+        let tracker = QueryTracker::with_history_limit(1);
+        let id = tracker.create_query("SELECT 1".into());
+        assert_eq!(tracker.terminal_outcome(&id), None);
+
+        tracker.advance_to(&id, QueryState::Running).unwrap();
+        tracker.finish_query(&id, 7).unwrap();
+        assert!(tracker.cancel_query(&id).is_err());
+        assert_eq!(
+            tracker.terminal_outcome(&id),
+            Some((QueryOutcome::Finished, Some(7)))
+        );
+
+        let failed = tracker.create_query("SELECT 1 / 0".into());
+        tracker
+            .fail_query(&failed, "division by zero".into())
+            .unwrap();
+        assert_eq!(
+            tracker.terminal_outcome(&failed),
+            Some((QueryOutcome::Failed, None))
+        );
+        assert_eq!(tracker.terminal_outcome(&id), None);
+    }
+
+    #[test]
     fn cancel_query() {
         let tracker = QueryTracker::new();
         let id = tracker.create_query("SELECT 1".into());
         tracker.transition_query(&id, QueryState::Planning).unwrap();
         tracker.cancel_query(&id).unwrap();
+        assert_eq!(
+            tracker.terminal_outcome(&id),
+            Some((QueryOutcome::Cancelled, None))
+        );
 
         let info = tracker.get_query(&id).unwrap();
         assert_eq!(info.state, QueryState::Cancelled);
@@ -852,6 +933,33 @@ mod tests {
 
     /// The tracker feeds `/metrics`. The registry is process-wide and tests
     /// run in parallel, so this checks lower bounds.
+    #[test]
+    fn late_outcomes_preserve_terminal_query_metadata() {
+        let tracker = QueryTracker::new();
+        let cancelled = tracker.create_query("SELECT 1".into());
+        let failed = tracker.create_query("SELECT 2".into());
+        let finished = tracker.create_query("SELECT 3".into());
+
+        tracker.cancel_query(&cancelled).unwrap();
+        tracker
+            .fail_query(&failed, "original error".into())
+            .unwrap();
+        tracker.finish_query(&finished, 3).unwrap();
+
+        for id in [cancelled, failed, finished] {
+            let before = tracker.get_query(&id).unwrap();
+            assert!(tracker.fail_query(&id, "late failure".into()).is_err());
+            assert!(tracker.finish_query(&id, 99).is_err());
+            assert!(tracker.cancel_query(&id).is_err());
+
+            let after = tracker.get_query(&id).unwrap();
+            assert_eq!(after.state, before.state);
+            assert_eq!(after.error, before.error);
+            assert_eq!(after.ended, before.ended);
+            assert_eq!(after.rows, before.rows);
+        }
+    }
+
     #[test]
     fn terminal_transitions_are_counted_by_outcome() {
         fn total(outcome: &str) -> f64 {

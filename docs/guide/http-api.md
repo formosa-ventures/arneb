@@ -888,9 +888,9 @@ curl -s -H "$H" -X PUT "$B/access-rules" \
   verifier only; a password is never logged, audited or returned.
 - A password change revokes all of the user's tokens (the preview says how
   many). A delete removes the user and their tokens.
-- After either, the user's cached Trino/Basic logins are dropped and their
-  Web sessions end at once. **pgwire connections already open stay open**
-  until they disconnect, as in Trino and PostgreSQL.
+- Both changes clear cached password checks across Web, Trino and Flight SQL.
+  Web sessions end immediately. Flight SQL rejects the old session on the
+  next RPC. **Open pgwire connections stay open** until they disconnect.
 - A config user (`from_config: true`) that gets a new password is detached:
   the config file no longer manages it, and every start logs a WARN while
   the name is still in `[[auth.users]]`. Deleting a user that came from the
@@ -1128,11 +1128,10 @@ user returns no entries.
   passwords as tokens. Do not choose such a password.
 - **No login lockout.** Repeated wrong passwords are not locked out.
   Concurrent PBKDF2 work is bounded by one process-wide limiter shared by
-  Basic checks (Web and Trino) and token issuance. Each listener and token
-  issuance has its own bounded wait queue, so a burst on one of them cannot
-  make the others answer `overloaded` (503); it can still slow their uncached
-  logins, because the CPU limiter is shared. This limits the cost, not the
-  guessing. Use long passwords, or tokens, and rate-limit at your proxy.
+  password checks (Web, Trino and Flight SQL) and token issuance. Each
+  listener and token issuance have separate bounded queues. A burst on
+  one listener can slow uncached checks on the others without filling their
+  queues. Use long passwords or tokens and rate-limit at your proxy.
 - **Plaintext tokens** appear only in the issue response. The server never
   logs them.
 - **The Web port is plain HTTP.** Terminate TLS in front of it when it

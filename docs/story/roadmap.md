@@ -18,7 +18,10 @@ the v0.3.x work.
 | Release | Planned |
 |---|---|
 | next | **Publishing the [Python](/guide/python) package** to PyPI (it shipped in 0.3.2; build it from a checkout until then). **Packaging**: Homebrew, an install script, prebuilt binaries. **Typed clients** generated from the [OpenAPI document](/guide/http-api#openapi). The rest of the **guardrails for agents**: read-only API tokens, auditing agent statements, and tags from Trino and pgwire clients. [`arneb admin`](/guide/admin-cli), the OpenAPI document and the first [agent guardrails](/guide/configuration#agent-guardrails) (read-only, scan-byte budgets, query tags) shipped in 0.3.5. |
-| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC; a **persistent local database** (`Connection::open("analytics.arneb")`). |
+| later | A **persistent local database** (`Connection::open("analytics.arneb")`). |
+
+The [Arrow Flight SQL endpoint](/guide/clients#arrow-flight-sql) is available
+in the source tree for read-only ADBC and JDBC clients. It is off by default.
 
 ## After Phase 3
 

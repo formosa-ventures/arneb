@@ -9424,6 +9424,86 @@ mod tests {
         assert_task_local_filter_needs_no_coordinator("1").await;
     }
 
+    /// #526: the probe scan sits below a per-key sum (the `PartialAggregate`
+    /// eager aggregation puts below a dimension join), grouped on the join
+    /// key. The join builds first and resolves the filter in its own task, so
+    /// the scan below the aggregate gets it without the coordinator, and the
+    /// joined keys are the same as without any filter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn task_local_filter_reaches_a_scan_below_a_per_key_aggregate() {
+        let _env = DF_TEST_ENV.lock().await;
+        let _grace = env_test_guard().await;
+        std::env::remove_var("ARNEB_DISABLE_DF");
+
+        for grace in ["0", "1"] {
+            std::env::set_var("ARNEB_GRACE_HJ", grace);
+            for (n_probe, right, expected) in [
+                (4, right_source(), vec![2, 3, 5]),
+                (1, right_source(), vec![2, 3, 5]),
+                (4, empty_right_source(), vec![]),
+            ] {
+                let collector = crate::dynamic_filter_collector::DynamicFilterCollector::new();
+                let sent = Arc::new(Mutex::new(Vec::new()));
+                let mut join = broadcast_df_join(Arc::new(
+                    crate::dynamic_filter_publisher::TaskLocalPublisher {
+                        inner: Arc::new(CapturingDynamicFilterPublisher {
+                            calls: Arc::clone(&sent),
+                        }),
+                        collector: collector.clone(),
+                    },
+                ));
+                let id = ColumnInfo {
+                    name: "id".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                };
+                join.left = Arc::new(crate::operator::HashAggregateExec {
+                    input: consumer_probe_scan(n_probe, collector),
+                    group_by: vec![PlanExpr::Column {
+                        index: 0,
+                        name: "id".into(),
+                        span: None,
+                    }],
+                    aggr_exprs: vec![],
+                    output_schema: vec![id],
+                    output_order: None,
+                    estimated_groups: None,
+                    memory_pool: Arc::new(crate::memory_pool::UnboundedMemoryPool::new()),
+                });
+                join.right = right;
+
+                let started = std::time::Instant::now();
+                let batches = tokio::time::timeout(WAIT_534 * 3, async {
+                    collect_stream(join.execute(0).await.unwrap())
+                        .await
+                        .unwrap()
+                })
+                .await
+                .expect("join finished");
+                let elapsed = started.elapsed();
+                let mut ids: Vec<i32> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                ids.sort_unstable();
+                let case = format!("grace={grace} n_probe={n_probe}");
+                assert_eq!(ids, expected, "{case}");
+                assert!(
+                    elapsed < MAX_534_LATENCY,
+                    "{case}: the scan below the aggregate waited {elapsed:?} for its filter"
+                );
+            }
+        }
+        std::env::remove_var("ARNEB_GRACE_HJ");
+    }
+
     // dynamic-filter-provenance-targeting: a build-key filter must reach ONLY
     // the join-key column's owning scan, by INDEX descent — never every scan
     // that happens to share the column NAME. Builds a probe subtree with two

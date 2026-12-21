@@ -451,6 +451,19 @@ fn df_through_joins_enabled() -> bool {
     })
 }
 
+/// Whether [`tag_consumer`] finds the `TableScan` that produces the column
+/// at `idx` in `plan`'s output, i.e. whether a join on that column gets a
+/// consumer on the scan.
+pub(crate) fn column_traces_to_scan(plan: &LogicalPlan, idx: usize) -> bool {
+    tag_consumer(
+        plan.clone(),
+        idx,
+        arneb_common::DynamicFilterId(0),
+        String::new(),
+    )
+    .is_ok()
+}
+
 /// Tries to attach a [`DynamicFilterConsumer`] annotation to the
 /// `TableScan` that produces the column at `idx` in `plan`'s output
 /// schema. Returns `Ok(modified_plan)` on success, `Err(original_plan)`

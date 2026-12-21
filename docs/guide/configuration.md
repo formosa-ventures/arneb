@@ -113,6 +113,7 @@ runs the in-binary defaults.
 | Broadcast build cap | `1000000000` bytes | `ARNEB_BROADCAST_MAX_BUILD_BYTES=<bytes>` (`0` disables broadcast) | Largest estimated build side that is broadcast rather than hash-partitioned. |
 | Scan batch size | `16384` rows | `ARNEB_SCAN_BATCH_SIZE=<rows>` | Arrow batch size for file and Hive scans; larger amortises per-batch overhead at the cost of in-flight memory. |
 | Scan back-pressure | on | `ARNEB_SCAN_BACKPRESSURE=0` (or `false`, `off`, `no`) | A Parquet split whose read buffer does not fit in the query's memory pool waits until another split of the same scan reads a batch or finishes, instead of being counted past the cap. Each scan always reads at least one split, and a split that has waited 5 s with no progress from the others is let in anyway (logged on `arneb::mem`). Under a per-query cap the scans' share of the pool stays within the cap plus one row group per scan running at once; without pressure nothing waits. |
+| Channel back-pressure | on | `ARNEB_CHANNEL_BACKPRESSURE=0` (or `false`, `off`, `no`) | Batches waiting in the channels between operators inside a node (the merge of a scan's partitions, the shuffle in front of a partitioned join) are counted on the query's memory pool until the next operator takes them. When the pool is full and a channel already holds a batch, the operator feeding it waits until that batch is taken. An empty channel always takes one batch, and a batch that has waited 5 s without its channel being read is let in anyway (logged on `arneb::mem`); those batches are not counted on the pool, so they never take room from an operator that cannot spill, and each channel holds at most about one batch past the cap. Without a memory limit nothing is counted or waits. `0` sends a batch the pool has no room for at once, uncounted. |
 | Global sort mode | `sort` | `ARNEB_SORT_MODE=merge` | Opt in to parallel, per-partition sorting followed by a streaming global merge for multi-partition `ORDER BY` on column keys. Single-partition input and other sort expressions use the original global sort. Sort concurrency is capped by available CPUs, and finite-limit TopK rewrites take precedence. See [merge mode memory requirements](#merge-mode-memory-requirements) below. The mode is read once per process. To see the effective value in `arneb sql`, enable `RUST_LOG=arneb::config=info`. |
 | Streaming hash probe | on | `ARNEB_STREAM_HASH_PROBE=0` (an empty value also turns it off) | Probes a shared Single-build hash join one batch at a time to avoid buffering the whole probe side. |
 | Probe prefetch | on | `ARNEB_PROBE_PREFETCH=0` | Hash-join probe prefetches the bucket a few rows ahead (CPU hint, no effect on results). |
@@ -354,7 +355,9 @@ first on the node with the most data. Start around 0.5–0.8 × the node's
 spill budget. Parquet scans cannot spill: when the query is at its limit they
 read fewer splits at once instead of failing, down to one split per scan, so
 a query can go past the limit by about one row group per scan running at
-once (see `ARNEB_SCAN_BACKPRESSURE` above).
+once (see `ARNEB_SCAN_BACKPRESSURE` above). Batches waiting between
+operators are counted too; under the limit their producers wait, and each
+channel can hold one uncounted batch past it (see `ARNEB_CHANNEL_BACKPRESSURE`).
 
 S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
 moves them to a separate runtime, so a response body keeps arriving while

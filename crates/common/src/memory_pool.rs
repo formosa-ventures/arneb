@@ -158,6 +158,16 @@ pub trait MemoryPool: fmt::Debug + Send + Sync + 'static {
         self.reserved()
     }
 
+    /// Whether [`try_grow`](Self::try_grow) can never fail here: no node
+    /// budget and no per-query cap. A consumer that counts bytes only so
+    /// the pool can refuse them (the batches waiting in in-process
+    /// channels, see `arneb_execution::channel_memory`) skips this pool
+    /// when it returns `true`. Default `false`, so a pool that does not say
+    /// is treated as bounded.
+    fn is_unbounded(&self) -> bool {
+        false
+    }
+
     /// Optional read-only diagnostic snapshot for gated memory profiling.
     fn memory_profile_snapshot(&self) -> Option<MemoryProfileSnapshot> {
         None
@@ -402,6 +412,10 @@ impl MemoryPool for UnboundedMemoryPool {
     fn register(&self, _consumer: &MemoryConsumer) {}
     fn unregister(&self, _consumer: &MemoryConsumer) {}
 
+    fn is_unbounded(&self) -> bool {
+        true
+    }
+
     fn try_grow(
         &self,
         _consumer: &MemoryConsumer,
@@ -637,6 +651,10 @@ impl MemoryPool for TrackConsumersPool {
 
     fn reserved_peak(&self) -> usize {
         self.inner.reserved_peak()
+    }
+
+    fn is_unbounded(&self) -> bool {
+        self.inner.is_unbounded()
     }
 }
 

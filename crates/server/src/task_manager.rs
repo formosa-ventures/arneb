@@ -964,13 +964,19 @@ impl TaskManager {
         let n_out = std::cmp::max(1, descriptor.output_partitions);
         let physical_plan: Arc<dyn arneb_execution::ExecutionPlan> =
             if n_out == 1 && physical_plan.output_partitioning().partition_count() > 1 {
-                Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
+                Arc::new(
+                    arneb_execution::CoalescePartitionsExec::new(physical_plan)
+                        .with_memory_pool(query_pool.clone()),
+                )
             } else if n_out > 1 && !descriptor.output_hash_columns.is_empty() {
                 // Coalesce any incidental multi-partition input first so the
                 // RepartitionExec sees a single stream to hash-route.
                 let coalesced: Arc<dyn arneb_execution::ExecutionPlan> =
                     if physical_plan.output_partitioning().partition_count() > 1 {
-                        Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
+                        Arc::new(
+                            arneb_execution::CoalescePartitionsExec::new(physical_plan)
+                                .with_memory_pool(query_pool.clone()),
+                        )
                     } else {
                         physical_plan
                     };

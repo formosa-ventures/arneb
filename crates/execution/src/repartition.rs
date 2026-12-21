@@ -35,8 +35,9 @@ use futures::{Stream, StreamExt};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Semaphore;
 
+use crate::channel_memory::{ChannelBytes, ChannelMemory, ChannelReservation};
 use crate::expression;
-use crate::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+use crate::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use crate::operator::{materialize_dictionary_array, ExecutionPlan};
 use crate::partitioning::Partitioning;
 use crate::task_guard::TaskGroup;
@@ -69,18 +70,17 @@ fn scan_decode_concurrency() -> usize {
     })
 }
 
-/// Releases an exchange-channel memory reservation when the batch it
-/// accompanies leaves the bounded channel — whether the consumer pulls
-/// it (released in `MpscStream::poll_next`) or the channel is dropped
-/// with the batch still buffered (released here on `Drop`). This keeps
-/// the global pool's reserved total balanced with no leak on either path.
+/// Releases a routed batch's accounting when it leaves the bounded
+/// channel — whether the consumer pulls it (released in
+/// `MpscStream::poll_next`) or the channel is dropped with the batch still
+/// buffered (released here on `Drop`). This keeps the pool's reserved total
+/// balanced with no leak on either path.
 ///
-/// `bytes` is the amount actually granted by `try_grow` (0 if the pool
-/// declined — D1 tracks best-effort and never gates; gating/spill is D2).
+/// `memory` counts the batch on the operator's pool (the query pool under
+/// the planner, see [`crate::channel_memory`]); a producer waits for it when
+/// the pool is full and the target channel already holds a batch.
 struct ChannelReservationGuard {
-    pool: Arc<dyn MemoryPool>,
-    consumer: MemoryConsumer,
-    bytes: usize,
+    _memory: ChannelReservation,
     inflight_budget: Arc<InflightBudget>,
     budget_bytes: u64,
     live_bytes: u64,
@@ -91,10 +91,6 @@ impl Drop for ChannelReservationGuard {
         if self.live_bytes > 0 {
             record_live_free("RepartitionExec.live", self.live_bytes);
             self.live_bytes = 0;
-        }
-        if self.bytes > 0 {
-            self.pool.shrink(&self.consumer, self.bytes);
-            self.bytes = 0;
         }
         if self.budget_bytes > 0 {
             self.inflight_budget.release(self.budget_bytes);
@@ -237,8 +233,11 @@ impl ExecutionPlan for RepartitionExec {
             let input = Arc::clone(&self.input);
             let partitioning = self.partitioning.clone();
             let senders = Arc::new(senders);
+            let channels: Arc<Vec<Arc<ChannelBytes>>> =
+                Arc::new((0..n).map(|_| Arc::default()).collect());
             let counter = Arc::new(AtomicUsize::new(0));
-            let memory_pool = Arc::clone(&self.memory_pool);
+            let memory =
+                ChannelMemory::new(Arc::clone(&self.memory_pool), "RepartitionExec.channel");
             let inflight_budget = Arc::clone(&self.inflight_budget);
             let decode_sem = Arc::new(Semaphore::new(scan_decode_concurrency()));
             let m = input.output_partitioning().partition_count();
@@ -246,9 +245,10 @@ impl ExecutionPlan for RepartitionExec {
             for input_partition in 0..m {
                 let input = Arc::clone(&input);
                 let senders = Arc::clone(&senders);
+                let channels = Arc::clone(&channels);
                 let counter = Arc::clone(&counter);
                 let partitioning = partitioning.clone();
-                let memory_pool = Arc::clone(&memory_pool);
+                let memory = memory.clone();
                 let inflight_budget = Arc::clone(&inflight_budget);
                 let decode_sem = Arc::clone(&decode_sem);
                 tasks.spawn(async move {
@@ -257,9 +257,10 @@ impl ExecutionPlan for RepartitionExec {
                         input,
                         input_partition,
                         senders,
+                        channels,
                         counter,
                         partitioning,
-                        memory_pool,
+                        memory,
                         inflight_budget,
                     )
                     .await;
@@ -294,20 +295,21 @@ impl ExecutionPlan for RepartitionExec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn route_one_input_partition(
     input: Arc<dyn ExecutionPlan>,
     input_partition: usize,
     senders: Arc<Vec<Sender<ChannelItem>>>,
+    channels: Arc<Vec<Arc<ChannelBytes>>>,
     counter: Arc<AtomicUsize>,
     partitioning: Partitioning,
-    memory_pool: Arc<dyn MemoryPool>,
+    memory: ChannelMemory,
     inflight_budget: Arc<InflightBudget>,
 ) {
-    // Account each routed batch against the global pool while it sits in
-    // the bounded channel; the guard releases when the consumer pulls it
-    // (or the channel drops). D1 tracks best-effort — `try_grow` failure
-    // does not gate or error (granted = 0); gating/spill is D2.
-    let channel_consumer = MemoryConsumer::new("RepartitionExec.channel");
+    // Account each routed batch against the operator's pool while it sits
+    // in the bounded channel; the guard releases when the consumer pulls it
+    // (or the channel drops). When the pool is full and the target channel
+    // already holds a batch, routing waits (`channel_memory`).
     let t_route = std::time::Instant::now();
     let mut total_rows: u64 = 0;
     let mut total_bytes: u64 = 0;
@@ -351,8 +353,7 @@ async fn route_one_input_partition(
                 let target = counter.fetch_add(1, Ordering::Relaxed) % n;
                 let t_send = std::time::Instant::now();
                 let item =
-                    make_channel_item(batch, &memory_pool, &channel_consumer, &inflight_budget)
-                        .await;
+                    make_channel_item(batch, &memory, &channels[target], &inflight_budget).await;
                 if senders[target].send(item).await.is_err() {
                     // Receiver dropped — graceful shutdown.
                     return;
@@ -374,7 +375,7 @@ async fn route_one_input_partition(
                     }
                     let t_send = std::time::Instant::now();
                     let item =
-                        make_channel_item(sub, &memory_pool, &channel_consumer, &inflight_budget)
+                        make_channel_item(sub, &memory, &channels[out_partition], &inflight_budget)
                             .await;
                     if senders[out_partition].send(item).await.is_err() {
                         return;
@@ -402,25 +403,19 @@ async fn route_one_input_partition(
 
 async fn make_channel_item(
     batch: RecordBatch,
-    memory_pool: &Arc<dyn MemoryPool>,
-    channel_consumer: &MemoryConsumer,
+    memory: &ChannelMemory,
+    channel: &Arc<ChannelBytes>,
     inflight_budget: &Arc<InflightBudget>,
 ) -> ChannelItem {
     let bytes = crate::operator::record_batch_bytes(&batch);
     inflight_budget.acquire(bytes as u64).await;
     let live_bytes = bytes as u64;
     record_live_alloc("RepartitionExec.live", live_bytes);
-    let granted = if memory_pool.try_grow(channel_consumer, bytes).is_ok() {
-        bytes
-    } else {
-        0
-    };
+    let memory = memory.reserve(channel, bytes).await;
     Ok((
         batch,
         ChannelReservationGuard {
-            pool: Arc::clone(memory_pool),
-            consumer: channel_consumer.clone(),
-            bytes: granted,
+            _memory: memory,
             inflight_budget: Arc::clone(inflight_budget),
             budget_bytes: bytes as u64,
             live_bytes,
@@ -844,6 +839,151 @@ mod tests {
             0,
             "all channel reservations must be released after a full drain (no leak)"
         );
+    }
+
+    /// A one-partition scan of `batches` batches of 1 000 Int32 rows.
+    fn scan_of(batches: usize) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let data = (0..batches as i32)
+            .map(|b| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int32Array::from_iter_values(
+                        b * 1000..(b + 1) * 1000,
+                    ))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let source: Arc<dyn crate::datasource::DataSource> = Arc::new(InMemoryDataSource::new(
+            vec![ColumnInfo {
+                name: "id".to_string(),
+                data_type: DataType::Int32,
+                nullable: false,
+            }],
+            data,
+        ));
+        Arc::new(ScanExec {
+            source,
+            _table_name: "t".to_string(),
+            scan_context: ScanContext::default(),
+            dynamic_filters: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+            dynamic_filter_collector: None,
+            dynamic_filtering_enabled: false,
+            dynamic_filtering_wait_timeout: std::time::Duration::from_secs(10),
+            scan_task_index: 0,
+            scan_task_count: 1,
+        })
+    }
+
+    fn batch_bytes() -> usize {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let b = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from_iter_values(0..1000))],
+        )
+        .unwrap();
+        crate::operator::record_batch_bytes(&b)
+    }
+
+    /// Drain every output partition of `rep` concurrently, sleeping 1 ms per
+    /// batch; returns the ids, sorted.
+    async fn drain_slowly(rep: Arc<RepartitionExec>, n: usize) -> Vec<i32> {
+        let mut tasks = Vec::new();
+        for p in 0..n {
+            let rep = Arc::clone(&rep);
+            tasks.push(tokio::spawn(async move {
+                let mut stream = rep.execute(p).await.unwrap();
+                let mut ids = Vec::new();
+                while let Some(b) = stream.next().await {
+                    let b = b.unwrap();
+                    let a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                    ids.extend(a.values().iter().copied());
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                ids
+            }));
+        }
+        let mut all = Vec::new();
+        for t in tasks {
+            all.extend(t.await.unwrap());
+        }
+        all.sort_unstable();
+        all
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn under_a_cap_routing_waits_for_the_consumers() {
+        const BATCHES: usize = 40;
+        let bytes = batch_bytes();
+        let expected: Vec<i32> = (0..(BATCHES * 1000) as i32).collect();
+
+        // Uncapped, the slow consumers leave the channels full.
+        let roomy = Arc::new(crate::memory_pool::GreedyMemoryPool::new(1 << 30));
+        let rep = Arc::new(
+            RepartitionExec::new(scan_of(BATCHES), Partitioning::RoundRobinBatch(2))
+                .with_memory_pool(roomy.clone()),
+        );
+        assert_eq!(drain_slowly(rep, 2).await, expected);
+        assert!(
+            roomy.reserved_peak() >= 4 * bytes,
+            "{}",
+            roomy.reserved_peak()
+        );
+        assert_eq!(roomy.reserved(), 0);
+
+        // Capped below one batch: every batch is a forced one (one per
+        // channel at a time), and none is counted past the limit.
+        let capped = Arc::new(crate::memory_pool::GreedyMemoryPool::new(bytes / 2));
+        let rep = Arc::new(
+            RepartitionExec::new(scan_of(BATCHES), Partitioning::RoundRobinBatch(2))
+                .with_memory_pool(capped.clone()),
+        );
+        assert_eq!(drain_slowly(rep, 2).await, expected, "same rows");
+        assert_eq!(
+            capped.reserved_peak(),
+            0,
+            "forced batches are not counted on the pool"
+        );
+        assert_eq!(capped.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_outputs_releases_the_routed_batches() {
+        let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(1 << 30));
+        let rep = Arc::new(
+            RepartitionExec::new(scan_of(40), Partitioning::RoundRobinBatch(2))
+                .with_memory_pool(pool.clone()),
+        );
+        let mut first = rep.execute(0).await.unwrap();
+        let second = rep.execute(1).await.unwrap();
+        first.next().await.unwrap().unwrap();
+        let mut filled = false;
+        for _ in 0..200 {
+            if pool.reserved() >= 4 * batch_bytes() {
+                filled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(filled, "reserved {}", pool.reserved());
+        drop((first, second, rep));
+        for _ in 0..200 {
+            if pool.reserved() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

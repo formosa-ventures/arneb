@@ -113,6 +113,10 @@ impl MemoryPool for MemoryProfilePool {
         self.inner.unregister(consumer);
     }
 
+    fn is_unbounded(&self) -> bool {
+        self.inner.is_unbounded()
+    }
+
     fn try_grow(
         &self,
         consumer: &MemoryConsumer,

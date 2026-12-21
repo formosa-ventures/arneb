@@ -2349,6 +2349,59 @@ impl ExecutionPlan for HashAggregateExec {
 #[derive(Debug)]
 struct PartialAggregateExec(Arc<HashAggregateExec>);
 
+const PARTIAL_HLL_REGISTERS: usize = 1024;
+
+/// A HyperLogLog over the worker's group keys, kept across table flushes.
+/// Count each key once per table for comparison, since repeats within one
+/// table already collapse even if we flush it.
+struct PartialReduction {
+    registers: [u8; PARTIAL_HLL_REGISTERS],
+    total_groups: usize,
+    checked_in_table: usize,
+}
+
+impl PartialReduction {
+    fn should_flush(&mut self, table: &GroupByHash, state_bytes: usize) -> bool {
+        // Soft limit checked after each batch, including keys and accumulators.
+        const PARTIAL_STATE_BYTES: usize = 16 * 1024 * 1024;
+        if state_bytes < PARTIAL_STATE_BYTES {
+            return false;
+        }
+
+        let n = table.num_groups();
+        let added = n - self.checked_in_table;
+        // Once we keep a table, amortize rescanning the registers over new groups.
+        if self.checked_in_table != 0 && added < self.registers.len() {
+            return false;
+        }
+        // Low bits select the register. Count leading zeros in the remaining bits.
+        let rank_bits = u64::BITS - PARTIAL_HLL_REGISTERS.ilog2();
+        for id in self.checked_in_table..n {
+            let Some(hash) = table.group_hash(id) else {
+                // No cheap stable hash for the fallback key store.
+                return true;
+            };
+            let index = hash as usize % self.registers.len();
+            let rank = hash.leading_zeros().min(rank_bits) + 1;
+            self.registers[index] = self.registers[index].max(rank as u8);
+        }
+        self.total_groups += added;
+
+        let m = self.registers.len() as f64;
+        let sum: f64 = self
+            .registers
+            .iter()
+            .map(|&r| 1.0 / (1u64 << r) as f64)
+            .sum();
+        let distinct = (0.7213 / (1.0 + 1.079 / m)) * m * m / sum;
+        // Require a saving well above the sketch's ~3% error before
+        // growing past the soft limit. Resume flushing if overlap fades.
+        let flush = distinct >= 0.8 * self.total_groups as f64;
+        self.checked_in_table = if flush { 0 } else { n };
+        flush
+    }
+}
+
 #[async_trait]
 impl ExecutionPlan for PartialAggregateExec {
     fn can_reexecute(&self) -> bool {
@@ -2370,9 +2423,16 @@ impl ExecutionPlan for PartialAggregateExec {
         let inner = async_stream::try_stream! {
             let mut in_flight = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.output")
                 .register(aggregate.memory_pool.clone());
+            let mut reduction = PartialReduction {
+                registers: [0; PARTIAL_HLL_REGISTERS],
+                total_groups: 0,
+                checked_in_table: 0,
+            };
             let mut remaining = Some(input);
             while let Some(stream) = remaining {
-                let (mut output, rest) = aggregate.build_grouped(stream, &aggr_info, true).await?;
+                let (mut output, rest) = aggregate
+                    .build_grouped(stream, &aggr_info, Some(&mut reduction))
+                    .await?;
                 while let Some(batch) = output.next_batch()? {
                     in_flight.grow(record_batch_bytes(&batch));
                     yield batch;
@@ -3036,7 +3096,7 @@ impl HashAggregateExec {
                 .await;
         }
 
-        let (output, _) = self.build_grouped(stream, &aggr_info, false).await?;
+        let (output, _) = self.build_grouped(stream, &aggr_info, None).await?;
         Ok(output)
     }
 
@@ -3045,11 +3105,8 @@ impl HashAggregateExec {
         &self,
         mut stream: SendableRecordBatchStream,
         aggr_info: &[AggrInfo],
-        partial: bool,
+        mut partial: Option<&mut PartialReduction>,
     ) -> Result<(Box<dyn OutputSource>, Option<SendableRecordBatchStream>), ExecutionError> {
-        // A soft limit checked after each batch, including keys and accumulators.
-        const PARTIAL_STATE_BYTES: usize = 16 * 1024 * 1024;
-
         let spill_enabled = agg_spill_enabled();
         let mut gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
         let mut accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
@@ -3112,7 +3169,10 @@ impl HashAggregateExec {
                 gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>(),
                 spill_enabled,
             )?;
-            if partial && reservation.size() >= PARTIAL_STATE_BYTES {
+            if partial
+                .as_deref_mut()
+                .is_some_and(|p| p.should_flush(&gbh, reservation.size()))
+            {
                 remaining = Some(stream);
                 break;
             }

@@ -337,3 +337,75 @@ async fn partial_aggregate_still_reduces_repeated_keys() {
         "partial aggregate of 100 keys emitted {rows} rows"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_aggregate_reduces_keys_that_repeat_far_apart() {
+    // Two million keys, each seen six times, two million rows apart (the
+    // shape of TPC-H q17: 180M `lineitem` rows over 6M `l_partkey`s in
+    // scan order). No stretch of the input short enough to fit a small
+    // state repeats a key, yet the whole input reduces six times. Passing
+    // these rows through costs more in the exchange and the final
+    // aggregate than the state saves: q17 at SF30 went from 25 s to 60 s
+    // when the partial aggregates emitted 176M of their 180M input rows.
+    let keys = 2_000_000i64;
+    let repeats = 6i64;
+    let n = keys * repeats;
+    let ctx = context(PartitionedSource {
+        partitions: vec![batches((0..n).map(|i| i % keys), 0..n)],
+        held_open: false,
+    });
+    let out = collect_all(&ctx, &partial_plan()).await;
+    let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+    assert!(
+        rows <= (n / 2) as usize,
+        "partial aggregate emitted {rows} rows for {n} input rows over \
+         {keys} keys: it passed most of its input through"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_aggregate_keeps_emitting_keys_that_never_repeat() {
+    // Six million distinct keys, then the input stays open (the shape of
+    // TPC-DS q23b, where the state was the query's memory peak). Holding
+    // them buys no reduction, so most must have been emitted by the time
+    // the input goes quiet: at most a third may still be held.
+    let n = 6_000_000i64;
+    let ctx = context(PartitionedSource {
+        partitions: vec![batches(0..n, 0..n)],
+        held_open: true,
+    });
+    let exec = ctx.create_physical_plan(&partial_plan()).unwrap();
+    let partitions = exec.output_partitioning().partition_count();
+    let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let readers: Vec<_> = (0..partitions)
+        .map(|partition| {
+            let exec = exec.clone();
+            let emitted = emitted.clone();
+            tokio::spawn(async move {
+                let mut stream = exec.execute(partition).await.unwrap();
+                while let Some(batch) = stream.next().await {
+                    emitted.fetch_add(
+                        batch.unwrap().num_rows(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            })
+        })
+        .collect();
+    let want = (n as usize) * 2 / 3;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while emitted.load(std::sync::atomic::Ordering::Relaxed) < want
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rows = emitted.load(std::sync::atomic::Ordering::Relaxed);
+    for reader in readers {
+        reader.abort();
+    }
+    assert!(
+        rows >= want,
+        "the partial aggregate emitted {rows} of {n} distinct keys while \
+         its input stayed open: it holds the rest"
+    );
+}

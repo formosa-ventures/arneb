@@ -40,7 +40,7 @@
 
 ## 6. Follow-ups (not in this change)
 
-- [ ] 6.1 PyPI: a maintainer creates the `arneb` project on PyPI with a trusted publisher for this repository's release workflow (or a token secret), then a release job runs `python-wheels.yml`'s builds and `pypa/gh-action-pypi-publish`; the first release reserves the name
+- [ ] 6.1 PyPI: a maintainer creates the `arneb` project's trusted publisher on PyPI (workflow `release.yml`, environment `pypi`) and sets the repository variable `PYPI_PUBLISH` to `true`; the release workflow already builds the wheels and the sdist, attaches them to the GitHub release and holds the publishing job. The first release after that reserves the name
 - [x] 6.2 Run the test matrix on every supported CPython, 3.11 to 3.15 (CI)
 - [ ] 6.3 A streaming `Result` over `Connection::sql_stream` for results larger than memory
 - [ ] 6.4 Replace the remote client's HTTP layer with the A5 OpenAPI client when it exists

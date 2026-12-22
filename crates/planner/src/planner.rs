@@ -4255,8 +4255,26 @@ impl<'a> QueryPlanner<'a> {
             }
             return Ok(None);
         }
+
+        // Folding leaves unary signs intact. Apply each minus separately
+        // because even a double negation can overflow on i64::MIN.
+        let mut expr = &folded;
+        let mut negations = 0;
+
+        while let PlanExpr::UnaryOp {
+            op, expr: inner, ..
+        } = expr
+        {
+            match op {
+                ast::UnaryOp::Minus => negations += 1,
+                ast::UnaryOp::Plus => {}
+                ast::UnaryOp::Not => return Err(not_constant()),
+            }
+            expr = inner;
+        }
+
         // `1::SMALLINT` keeps its range-checked cast over the literal.
-        let value = match &folded {
+        let value = match expr {
             PlanExpr::Literal { value, .. } => value,
             PlanExpr::Cast { expr, .. } => match &**expr {
                 PlanExpr::Literal { value, .. } => value,
@@ -4264,7 +4282,8 @@ impl<'a> QueryPlanner<'a> {
             },
             _ => return Err(not_constant()),
         };
-        let n = match value {
+
+        let mut n = match value {
             ScalarValue::Int32(n) => i64::from(*n),
             ScalarValue::Int64(n) => *n,
             _ => {
@@ -4273,12 +4292,21 @@ impl<'a> QueryPlanner<'a> {
                 ))
             }
         };
+
+        let out_of_range =
+            || PlanError::invalid_expression("LIMIT/OFFSET is out of range".to_string());
+
+        for _ in 0..negations {
+            n = n.checked_neg().ok_or_else(out_of_range)?;
+        }
+
         if n < 0 {
             return Err(PlanError::invalid_expression(
                 "LIMIT/OFFSET must be non-negative".to_string(),
             ));
         }
-        Ok(Some(n as usize))
+
+        usize::try_from(n).map(Some).map_err(|_| out_of_range())
     }
 }
 
@@ -7379,6 +7407,10 @@ mod tests {
                 Some(1),
             ),
             ("SELECT id FROM users LIMIT 1 + 2", 3, None),
+            ("SELECT id FROM users ORDER BY id LIMIT -0", 0, None),
+            ("SELECT id FROM users ORDER BY id LIMIT 1 - 1", 0, None),
+            ("SELECT id FROM users ORDER BY id LIMIT -(-1)", 1, None),
+            ("SELECT id FROM users LIMIT +2 OFFSET -(-1)", 2, Some(1)),
         ] {
             match plan_sql(sql).await.unwrap() {
                 LogicalPlan::Limit { limit, offset, .. } => {
@@ -7387,6 +7419,26 @@ mod tests {
                 }
                 other => panic!("expected Limit for {sql}, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_limit_rejects_negative_integers_before_execution() {
+        for limit in ["-1", "-(-(-1))", "1 - 2", "-9223372036854775808"] {
+            let sql = format!("SELECT id FROM users ORDER BY id LIMIT {limit}");
+            let err = plan_sql(&sql).await.unwrap_err().to_string();
+
+            assert!(err.contains("must be non-negative"), "{sql}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn limit_rejects_overflow_in_an_intermediate_negation() {
+        for limit in ["-(-9223372036854775808)", "-(-(-9223372036854775808))"] {
+            let sql = format!("SELECT id FROM users ORDER BY id LIMIT {limit}");
+            let err = plan_sql(&sql).await.unwrap_err().to_string();
+
+            assert!(err.contains("LIMIT/OFFSET is out of range"), "{sql}: {err}");
         }
     }
 

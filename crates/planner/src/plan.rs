@@ -1049,36 +1049,26 @@ pub fn null_extend<'a>(
 }
 
 impl LogicalPlan {
-    /// q21/q02 SF30 silent-truncation fix (2026-06-12): true if this operator
-    /// may legitimately stop reading its input *before* EOF, so a mid-stream
-    /// dropped receiver on its producer is a real early-stop (not a silent
-    /// truncation). The coordinator calls this on a consumer fragment's root
-    /// to set [`arneb_rpc::TaskDescriptor::must_drain`] on its producers: a
-    /// non-early-stopper that loses its receiver mid-stream was SILENTLY
-    /// truncated by an upstream stall/reset (q21), so it must fail loud
-    /// instead of returning `Ok` with missing rows.
-    ///
-    /// Only a **finite `Limit`** short-circuits — and ONLY when no blocking
-    /// operator sits between it and the source. This must be *structural*, not
-    /// just "is it a `Limit` node" (2026-06-12 hardening): the planner rewrites
-    /// `Limit(Sort)` (finite k, no offset) into a `TopKExec` that COLLECTS its
-    /// whole input (`operator.rs`), and a `Limit` over any blocking operator
-    /// (Sort, aggregate, join, window) drains the producer to EOF
-    /// before the limit ever sees a row. An offset-only / unbounded `Limit`
-    /// also reads to EOF. In all those cases the producer must_drain. (A
-    /// physical `ExecutionPlan::may_drop_input_early()` would be the ideal home
-    /// for this, but `must_drain` is computed at the coordinator on the logical
-    /// fragment root; the recursion below faithfully mirrors the physical TopK
-    /// rewrite + blocking-operator draining without building the physical plan.)
+    /// Whether the consumer may stop before EOF. The coordinator uses this
+    /// to distinguish a legitimate early stop from a truncated exchange.
+    /// A positive TopK consumes its whole input, as do blocking operators
+    /// below a finite limit. A zero-row TopK never opens its input.
     pub fn may_stop_input_early(&self) -> bool {
-        match self {
-            // Unbounded / offset-only Limit reads to EOF — not an early-stopper.
-            LogicalPlan::Limit { limit: None, .. } => false,
-            // A finite Limit short-circuits its producer UNLESS a blocking
-            // operator below it drains the input first.
-            LogicalPlan::Limit { input, .. } => !input.drains_input_to_eof(),
-            _ => false,
+        self.is_zero_topk()
+            || matches!(self, Self::Limit { input, limit: Some(_), .. }
+                if !input.drains_input_to_eof())
+    }
+
+    fn is_zero_topk(&self) -> bool {
+        // TopN normalization can move the output projection above the limit.
+        let mut root = self;
+
+        while let Self::Projection { input, .. } = root {
+            root = input;
         }
+
+        matches!(root, Self::Limit { input, limit: Some(0), offset: None }
+            if matches!(input.as_ref(), Self::Sort { .. }))
     }
 
     /// True if executing this plan reads its leaf input stream(s) to EOF
@@ -1091,8 +1081,8 @@ impl LogicalPlan {
     fn drains_input_to_eof(&self) -> bool {
         match self {
             // Blocking: consume the whole input before/while emitting, so a
-            // downstream LIMIT cannot stop the input early. (`Limit(Sort)`
-            // becomes a TopKExec that likewise collects its whole input.)
+            // downstream LIMIT cannot stop the input early. The zero-row
+            // TopK exception is handled by may_stop_input_early.
             LogicalPlan::Sort { .. }
             | LogicalPlan::Aggregate { .. }
             | LogicalPlan::RollupAggregate { .. }
@@ -1705,8 +1695,34 @@ mod tests {
     }
 
     #[test]
+    fn only_zero_row_topk_can_skip_its_exchange() {
+        let topk = |k| LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Sort {
+                input: Box::new(LogicalPlan::ExchangeNode {
+                    stage_id: arneb_common::identifiers::StageId(7),
+                    schema: vec![],
+                }),
+                order_by: vec![],
+            }),
+            limit: Some(k),
+            offset: None,
+        };
+
+        assert!(topk(0).may_stop_input_early());
+        assert!(!topk(1).may_stop_input_early());
+
+        let projected = LogicalPlan::Projection {
+            input: Box::new(topk(0)),
+            exprs: vec![],
+            schema: vec![],
+        };
+
+        assert!(projected.may_stop_input_early());
+    }
+
+    #[test]
     fn limit_early_stop_is_structural_not_just_the_limit_node() {
-        // q21/q02 SF30 hardening (2026-06-12): a `Limit` only legitimately
+        // q21/q02 SF30 hardening (2026-06-12): a positive `Limit` only legitimately
         // stops its producer early when NO blocking operator below it drains
         // the input first. `Limit(Sort)` is rewritten into a draining TopKExec,
         // and `Limit` over any blocking op (aggregate / join / window)

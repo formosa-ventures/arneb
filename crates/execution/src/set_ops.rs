@@ -877,47 +877,12 @@ impl ExecutionPlan for ExceptExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::CountingSource;
     use arneb_common::types::DataType;
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType as ArrowDataType, Field};
     use futures::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Mock leaf that records how many times `execute` is called, so a
-    /// test can assert UnionAllExec is lazy (children executed on demand,
-    /// not all up front) — the property that keeps it from materializing
-    /// the whole input. See project_2026-06-08_q18_oom_heapprofile_rootcause.
-    #[derive(Debug)]
-    struct CountingSource {
-        batches: Vec<RecordBatch>,
-        execute_count: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl ExecutionPlan for CountingSource {
-        fn schema(&self) -> Vec<ColumnInfo> {
-            vec![ColumnInfo {
-                name: "v".to_string(),
-                data_type: DataType::Int32,
-                nullable: false,
-            }]
-        }
-
-        async fn execute(
-            &self,
-            _partition: usize,
-        ) -> Result<SendableRecordBatchStream, ExecutionError> {
-            self.execute_count.fetch_add(1, Ordering::SeqCst);
-            Ok(stream_from_batches(
-                build_schema(&self.schema()),
-                self.batches.clone(),
-            ))
-        }
-
-        fn display_name(&self) -> &str {
-            "CountingSource"
-        }
-    }
 
     fn int_batch(vals: &[i32]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new(

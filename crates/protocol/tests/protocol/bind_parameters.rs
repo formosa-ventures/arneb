@@ -73,6 +73,32 @@ async fn connect(port: u16) -> Client {
     client
 }
 
+#[tokio::test]
+async fn ordered_limit_can_be_rebound_after_a_negative_value() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT v FROM t ORDER BY v LIMIT $1")
+        .await
+        .unwrap();
+
+    let err = client.query(&stmt, &[&-1i64]).await.unwrap_err();
+
+    assert!(
+        err.as_db_error()
+            .unwrap()
+            .message()
+            .contains("must be non-negative"),
+        "{err:?}"
+    );
+
+    assert!(client.query(&stmt, &[&0i64]).await.unwrap().is_empty());
+
+    let row = client.query_one(&stmt, &[&1i64]).await.unwrap();
+
+    assert_eq!(row.get::<_, &str>(0), "secret");
+}
+
 /// Binding `$2 = '$1'` must not pull `$1`'s value into the statement a
 /// second time. If it did, `$1`'s text would land outside its quotes and
 /// run as SQL: here `OR 1=1` would return the row.

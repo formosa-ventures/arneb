@@ -4493,7 +4493,7 @@ impl RecordBatchStream for LimitOutputStream {
 pub(crate) struct TopKExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
     pub(crate) order_by: Vec<SortExpr>,
-    /// Number of rows to keep. Always > 0.
+    /// Number of rows to keep. Zero skips the input entirely.
     pub(crate) fetch: usize,
     /// See [`SortExec::memory_pool`]. Phase M.3 (2026-05-21).
     #[allow(dead_code)]
@@ -4511,6 +4511,16 @@ impl ExecutionPlan for TopKExec {
     }
 
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let empty = || {
+            let schema = crate::datasource::column_info_to_arrow_schema(&self.schema());
+
+            profile_stream("TopKExec", partition, stream_from_batches(schema, vec![]))
+        };
+
+        if self.fetch == 0 {
+            return Ok(empty());
+        }
+
         let t_total = Instant::now();
         let stream = self.input.execute(partition).await?;
         let t_collect = Instant::now();
@@ -4520,12 +4530,7 @@ impl ExecutionPlan for TopKExec {
         let collect_ms = t_collect.elapsed().as_millis() as u64;
 
         if batches.is_empty() {
-            let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.input.schema());
-            return Ok(profile_stream(
-                "TopKExec",
-                partition,
-                stream_from_batches(arrow_schema, vec![]),
-            ));
+            return Ok(empty());
         }
 
         let schema = batches[0].schema();
@@ -5880,6 +5885,32 @@ mod tests {
         assert_eq!(ids1.value(0), 0);
         assert_eq!(ids2.value(0), 3);
         assert_eq!(ids2.value(2), 5);
+    }
+
+    #[tokio::test]
+    async fn topk_opens_input_only_for_positive_fetch() {
+        use crate::test_support::CountingSource;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut topk = TopKExec {
+            input: Arc::new(CountingSource {
+                batches: vec![],
+                execute_count: calls.clone(),
+            }),
+            order_by: vec![],
+            fetch: 0,
+            memory_pool: Arc::new(crate::memory_pool::UnboundedMemoryPool::new()),
+        };
+
+        let stream = topk.execute(0).await.unwrap();
+        assert!(collect_stream(stream).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        topk.fetch = 1;
+        let stream = topk.execute(0).await.unwrap();
+        assert!(collect_stream(stream).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

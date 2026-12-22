@@ -1533,7 +1533,7 @@ fn expr_struct_eq(a: &PlanExpr, b: &PlanExpr) -> bool {
 /// Right-fold `conjuncts` into `c0 AND c1 AND … AND cN`. Panics if
 /// `conjuncts` is empty (caller's invariant: only invoked when at
 /// least one conjunct survived).
-fn combine_and(conjuncts: Vec<PlanExpr>) -> PlanExpr {
+pub(super) fn combine_and(conjuncts: Vec<PlanExpr>) -> PlanExpr {
     let mut iter = conjuncts.into_iter();
     let mut acc = iter.next().expect("combine_and: empty conjuncts");
     for c in iter {

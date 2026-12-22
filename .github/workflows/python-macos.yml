@@ -1,0 +1,36 @@
+name: Python macOS
+
+# The oldest supported Python on macOS, once a day. ci.yml runs the newest on
+# every pull request and push; this one is kept out of it because hosted macOS
+# runners are scarce. Same steps as `python-test-macos` in ci.yml: keep the
+# two in step.
+
+on:
+  schedule:
+    - cron: "43 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  python-test-macos-oldest:
+    name: Python tests (macOS, 3.11)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python -> target
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: pip install "maturin>=1.9.4,<2"
+      - run: maturin build --release --manifest-path python/Cargo.toml --out dist
+      - run: pip install dist/*.whl pytest pyarrow pandas polars
+      # From the repository root, as in ci.yml.
+      - run: pytest python/tests -v

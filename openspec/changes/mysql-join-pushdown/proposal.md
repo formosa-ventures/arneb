@@ -12,7 +12,7 @@ refused. This is the last open Phase 3 M4 item.
 ## What Changes
 
 - **Join pushdown** for MySQL catalogs (`join_pushdown_enabled`, default
-  `true`): the connector marks its scans with its catalog name as the join
+  `false`): the connector marks its scans with its catalog name as the join
   group and lists as join keys the columns whose MySQL `=` is Arneb's
   equality: integers, `decimal`, `date`, `datetime`, and `varchar` / `text`
   under an exact collation (`*_bin` or `binary`, `NO PAD`) that fit in the

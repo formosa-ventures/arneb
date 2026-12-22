@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Join pushdown
-When `join_pushdown_enabled` is true (the default), the MySQL connector SHALL
+When `join_pushdown_enabled` is true (it defaults to false), the MySQL connector SHALL
 mark each scan with its catalog name as `remote_join.group`, so the planner's
 `RemoteJoinPushdown` pass (capability `rdbms-connector`, requirement "Join
 pushdown") can replace an `INNER` or key-only `LEFT` join of two of its
@@ -63,6 +63,6 @@ SHALL carry `pushed_join=true` and the join's label as `table`.
 - **WHEN** `SELECT r_regionkey, count(*) FROM nation JOIN region ON n_regionkey = r_regionkey GROUP BY r_regionkey` runs with all switches on
 - **THEN** one MySQL statement contains both the `JOIN` and the `GROUP BY`
 
-#### Scenario: Switch off
-- **WHEN** a catalog has `join_pushdown_enabled = false`
+#### Scenario: Off by default
+- **WHEN** a catalog does not set `join_pushdown_enabled`, or sets it to `false`
 - **THEN** `EXPLAIN` shows no `remote join` and no statement it sends contains `JOIN`

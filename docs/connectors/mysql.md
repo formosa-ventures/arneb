@@ -40,7 +40,7 @@ default_schema = "sales"    # a MySQL database
 # domain_compaction_threshold = 1000
 # aggregation_pushdown_enabled = true
 # topn_pushdown_enabled = true
-# join_pushdown_enabled = true
+# join_pushdown_enabled = false
 ```
 
 | Field | Default | Description |
@@ -56,7 +56,7 @@ default_schema = "sales"    # a MySQL database
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
 | `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in MySQL. See [Aggregate pushdown](#aggregate-pushdown). |
 | `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in MySQL. See [TopN pushdown](#topn-pushdown). |
-| `join_pushdown_enabled` | `true` | Run eligible joins between this catalog's tables in MySQL. See [Join pushdown](#join-pushdown). |
+| `join_pushdown_enabled` | `false` | Run eligible joins between this catalog's tables in MySQL. See [Join pushdown](#join-pushdown). |
 
 `unconstrained_numeric_scale` is a PostgreSQL option. Setting it on a `mysql`
 catalog is an error.
@@ -230,10 +230,16 @@ last descending. Where the requested order differs (Arneb's default
 
 ## Join pushdown
 
-With `join_pushdown_enabled = true` (the default), a join whose inputs are
-both tables of the same MySQL catalog runs in MySQL as one statement. A chain
-of such joins, such as `region ⋈ nation ⋈ supplier`, becomes one statement
-too. Set it to `false` to run the catalog's joins in Arneb. Arneb pushes:
+With `join_pushdown_enabled = true`, a join whose inputs are both tables of the
+same MySQL catalog runs in MySQL as one statement. A chain of such joins, such
+as `region ⋈ nation ⋈ supplier`, becomes one statement too.
+
+It is off by default, unlike for PostgreSQL. The rows are the same either way,
+but the speed depends on MySQL's plan: without an index on the join columns,
+MySQL may look up one row at a time, and two of the TPC-H queries we measured
+at SF1 ran 2.5 to 2.8 times slower pushed. With indexes, one of them ran faster
+pushed and the other was still about twice as slow. Turn it on where the join
+columns are indexed, and compare your own queries. Arneb pushes:
 
 - `INNER` joins with at least one `a.col = b.col` condition and no other
   equality between the two tables that cannot be such a condition (one on a
@@ -284,7 +290,7 @@ JOIN tpch.region t1 ON …`), and `RUST_LOG=arneb::rdbms=debug` logs each
 statement in a `remote query` event with `pushed_join=true`.
 
 Arneb's own dynamic filters no longer run between the two sides of a pushed
-join. If a join is slower pushed, set `join_pushdown_enabled = false`.
+join.
 
 ## Parallel reads
 

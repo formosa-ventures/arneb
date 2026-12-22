@@ -4,7 +4,7 @@
 `[[catalogs]]` entries SHALL accept `type = "mysql"` alongside `"hive"` and
 `"postgresql"`, with the fields listed by the `mysql-connector` capability,
 including `aggregation_pushdown_enabled`, `topn_pushdown_enabled` and
-`join_pushdown_enabled`.
+`join_pushdown_enabled` (default `false`).
 The password SHALL be read from `password` or, overriding it,
 `ARNEB_CATALOG_<NAME>_PASSWORD`, as for PostgreSQL; two `postgresql` or
 `mysql` catalogs whose names map to the same variable SHALL be refused. The
@@ -27,8 +27,8 @@ unchanged.
 - **THEN** the catalog connects with that password
 
 #### Scenario: Switches survive the state store
-- **WHEN** a `mysql` catalog with `join_pushdown_enabled = false` is stored through the manage API and read back
-- **THEN** the switch is still false
+- **WHEN** a `mysql` catalog with `join_pushdown_enabled = true` is stored through the manage API and read back
+- **THEN** the switch is still true
 
 #### Scenario: PostgreSQL-only option
 - **WHEN** a `mysql` entry sets `unconstrained_numeric_scale`

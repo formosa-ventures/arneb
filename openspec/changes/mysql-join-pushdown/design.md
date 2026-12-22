@@ -23,7 +23,7 @@ of `mysql-agg-topn-pushdown`.
   MySQL, with results identical to Arneb's join.
 - Only keys whose MySQL equality is Arneb's are offered.
 - Aggregate pushdown keeps working on top of a pushed join.
-- `join_pushdown_enabled` works for `mysql` catalogs.
+- `join_pushdown_enabled` works for `mysql` catalogs (default `false`).
 
 **Non-Goals**
 
@@ -33,26 +33,22 @@ of `mysql-agg-topn-pushdown`.
 
 ## Decisions
 
-### D1. Default `true`, like PostgreSQL
+### D1. Default `false`, unlike PostgreSQL
 
-MySQL gives no reason to default differently:
+The first version defaulted to `true`. Latency measured after the rebase
+(2026-12-23, `measurements/README.md`) showed why it should not:
 
-- MySQL 8 merges a derived table without aggregation or `LIMIT` into the
-  outer query (`derived_merge`, on by default), so the outer `WHERE`, the
-  projection and the split range reach the base tables and their indexes,
-  as in PostgreSQL. The `EXPLAIN` of the SF1 statements shows no
-  materialized derived table.
-- Joins without a usable index use MySQL's hash join (8.0.18+; the connector
-  is tested on 8.4), not a block nested loop, so an unindexed equi-join is
-  not a pathological plan.
-- Running the join where both tables live ships one result instead of both
-  tables. In the TPC-H mixed layout the pushed joins are dimension chains
-  (`region ⋈ nation ⋈ supplier`, `partsupp ⋈ part`, …) whose result is
-  usually smaller than the inputs because of filters on `r_name` / `p_type`.
-- Key eligibility (D2) is conservative, so a pushed join is never a
-  correctness risk; the remaining cost is Arneb's dynamic filters no longer
-  running between the two sides, the same trade PostgreSQL made, and the
-  switch turns it off per catalog.
+- With primary keys only, q02 and q11 took 2.5 and 2.8 times as long pushed.
+  `EXPLAIN ANALYZE` shows MySQL scanning `partsupp` (800,000 rows) and
+  looking up `supplier` once per row; one of q02's joins first builds a
+  4,000,000-row cross product.
+- With indexes on the foreign-key columns q11 was faster pushed, but q02
+  still took about twice as long. That one is not explained yet.
+
+Results are identical either way, so the switch is only about speed, and an
+upgrade should not slow existing queries. MySQL does merge the derived table
+into the outer query, so filters reach the base tables; the cost is in the
+join plan itself.
 
 ### D2. Join keys: `exact_order` minus `timestamp`
 
@@ -150,13 +146,14 @@ collations) and distributed with all three switches on; 8 of 22 queries
   Filters from joins above the pushed scan still apply.
 - **MySQL plan quality**: the join order inside the statement is MySQL's
   choice. For dimension joins this is cheap; for a bad plan,
-  `join_pushdown_enabled = false` restores the previous behavior.
+  the switch stays off (D1).
 - **Text keys**: only `utf8mb4_0900_bin`-style collations are keys, so most
   real schemas (default `utf8mb4_0900_ai_ci`) join on text in Arneb. That is
   the correct result, not a gap.
 
 ## Follow-ups
 
+- Why q02 is slower pushed even with indexes; then reconsider the default.
 - TopN over a pushed join (shared with PostgreSQL).
 - Arneb's hash repartition has no key hashing for TINYINT, SMALLINT and
   TIMESTAMP (`hash repartition: unsupported key type`), so a local join on

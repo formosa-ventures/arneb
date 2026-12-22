@@ -253,7 +253,8 @@ All gated per dialect capability, falling back to Arneb-side evaluation.
   (`openspec/changes/pg-join-pushdown`)**, with the per-catalog switch
   `join_pushdown_enabled`. **MySQL has aggregate and TopN pushdown
   (`openspec/changes/mysql-agg-topn-pushdown`) and the same join pushdown
-  (`openspec/changes/mysql-join-pushdown`)**, behind the same three switches.
+  (`openspec/changes/mysql-join-pushdown`)**, behind the same three
+  switches (join pushdown is off by default for MySQL).
 
 **Acceptance**
 - `EXPLAIN` shows what was pushed; the remote query log shows the SQL.

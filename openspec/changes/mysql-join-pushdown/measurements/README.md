@@ -7,7 +7,7 @@ Hive on RustFS, reference Trino 484 with a `mysql` catalog over the same
 server. Arneb is the host release build of this branch with
 `aggregation_pushdown_enabled`, `topn_pushdown_enabled` and
 `join_pushdown_enabled` all set to `true` explicitly. **Tier 2** (local); no
-performance claim.
+performance claim (latency was measured later, see the end).
 
 ## Correctness gate — 22/22 in every mode
 
@@ -56,3 +56,31 @@ join, so aggregate-over-join is covered by the live tests only.
 [q02-mysql-explain.md](q02-mysql-explain.md) shows MySQL merging the derived
 table: the outer filters reach the base tables and the joins are primary-key
 lookups.
+
+## Re-run after the rebase onto main (2026-12-23)
+
+Tier 2, SF1, `utf8mb4_0900_bin`, `join_pushdown_enabled = true`: 22/22
+standalone and distributed; `gate-sf1.txt` and `gate-sf1-distributed.txt` are
+from this run. The case-insensitive copy and the per-query files are from the
+2026-12-06 run. The pushed joins are the same, except that q05 no longer pushes
+one standalone (the join order differs; distributed it still does).
+
+Standalone latency, switch on / off, median of 4 alternating rounds of 7 runs
+(2 warm-up each), in ms. "Indexed" adds indexes on `n_regionkey`,
+`s_nationkey`, `c_nationkey` and `ps_suppkey` and runs `ANALYZE TABLE`; the
+seed creates primary keys only.
+
+| Query | PK only, on | off | on/off | Indexed, on | off | on/off |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 508 | 201 | 2.52 | 392 | 200 | 1.96 |
+| q05 | 182 | 184 | 0.99 | 525 | 393 | 1.34 |
+| q07 | 173 | 178 | 0.97 | 190 | 281 | 0.68 |
+| q08 | 212 | 231 | 0.92 | 218 | 226 | 0.96 |
+| q11 | 624 | 220 | 2.84 | 243 | 310 | 0.79 |
+| q16 | 150 | 214 | 0.70 | 116 | 180 | 0.65 |
+| q20 | 215 | 215 | 1.00 | 227 | 220 | 1.03 |
+| q21 | 587 | 614 | 0.96 | 617 | 650 | 0.95 |
+
+Laptop, noisy: q05 pushes no join standalone, so its 1.34 is noise, and
+differences of that size mean nothing here. Distributed latency was not
+measured.

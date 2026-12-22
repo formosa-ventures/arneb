@@ -1,6 +1,6 @@
 ## 1. Connector
 
-- [x] 1.1 `MysqlConfig.join_pushdown_enabled` (default `true`, D1), in `Debug`
+- [x] 1.1 `MysqlConfig.join_pushdown_enabled` (default `false`, D1), in `Debug`
 - [x] 1.2 `pushdown::join_key_column` (D2, D3); unit test for every type and collation tag
 - [x] 1.3 Catalog: `remote_join.group` (catalog name) and `remote_join.key_columns` when the switch is on
 - [x] 1.4 Data source: read `remote_join.spec` into a `RemoteJoin`; `build_join_select`; `RemoteJoinScanExec`; `pushed_join` and the join label in the `remote query` event
@@ -25,3 +25,10 @@
 
 - [x] 5.1 `docs/connectors/mysql.md` join-pushdown section and switch; `docs/guide/configuration.md`
 - [x] 5.2 `docs/story/phase-3.md`, `docs/story/roadmap.md`, the Phase 3 design doc and `CLAUDE.md`: M4 done
+
+## 6. Rebase onto main (2026-12-23)
+
+- [x] 6.1 Text keys limited to `max_sort_length`, following `exact_order` since #462
+- [x] 6.2 Gate re-run: 22/22 standalone and distributed (`_bin`; the `_ai_ci` copy was not re-run)
+- [x] 6.3 On/off latency; default changed to `false` (D1)
+- [ ] 6.4 Explain q02's slowdown with indexes

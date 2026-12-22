@@ -22,6 +22,7 @@ use futures::stream::{self, Stream, StreamExt};
 
 use super::*;
 use crate::datasource::column_info_to_arrow_schema;
+use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 const BATCH_ROWS: usize = 8192;
 
@@ -237,6 +238,67 @@ async fn first_output_rows(ctx: &ExecutionContext) -> Option<usize> {
         .map(|(rows, _, _)| rows)
 }
 
+/// Reads every output partition of the partial aggregate over an input that
+/// stays open, until `want` rows arrived or `limit` passed. Returns the rows
+/// that arrived.
+async fn rows_emitted_while_open(ctx: &ExecutionContext, want: usize, limit: Duration) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let exec = ctx.create_physical_plan(&partial_plan()).unwrap();
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let readers: Vec<_> = (0..exec.output_partitioning().partition_count())
+        .map(|partition| {
+            let exec = exec.clone();
+            let emitted = emitted.clone();
+            tokio::spawn(async move {
+                let mut stream = exec.execute(partition).await.unwrap();
+                while let Some(batch) = stream.next().await {
+                    emitted.fetch_add(batch.unwrap().num_rows(), Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + limit;
+    while emitted.load(Ordering::Relaxed) < want && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for reader in readers {
+        reader.abort();
+    }
+    emitted.load(Ordering::Relaxed)
+}
+
+/// Merges partial output by key and checks that each of `keys` keys counts
+/// `repeats` rows, with the values `k`, `k + keys`, `k + 2 * keys`, ...
+fn assert_every_row_counted_once(out: &[RecordBatch], keys: i64, repeats: i64) {
+    let mut merged = vec![(0i64, i64::MAX, i64::MIN); keys as usize];
+    for batch in out {
+        let cols: Vec<&Int64Array> = (0..4)
+            .map(|c| {
+                batch
+                    .column(c)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+            })
+            .collect();
+        for row in 0..batch.num_rows() {
+            let state = &mut merged[cols[0].value(row) as usize];
+            state.0 += cols[1].value(row);
+            state.1 = state.1.min(cols[2].value(row));
+            state.2 = state.2.max(cols[3].value(row));
+        }
+    }
+    for (k, state) in merged.iter().enumerate() {
+        let k = k as i64;
+        assert_eq!(
+            *state,
+            (repeats, k, k + (repeats - 1) * keys),
+            "count, min and max of key {k}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_aggregate_emits_before_its_input_ends() {
     // Two million distinct keys, then the input stays open. Waiting for
@@ -374,38 +436,79 @@ async fn partial_aggregate_keeps_emitting_keys_that_never_repeat() {
         partitions: vec![batches(0..n, 0..n)],
         held_open: true,
     });
-    let exec = ctx.create_physical_plan(&partial_plan()).unwrap();
-    let partitions = exec.output_partitioning().partition_count();
-    let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let readers: Vec<_> = (0..partitions)
-        .map(|partition| {
-            let exec = exec.clone();
-            let emitted = emitted.clone();
-            tokio::spawn(async move {
-                let mut stream = exec.execute(partition).await.unwrap();
-                while let Some(batch) = stream.next().await {
-                    emitted.fetch_add(
-                        batch.unwrap().num_rows(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-            })
-        })
-        .collect();
     let want = (n as usize) * 2 / 3;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    while emitted.load(std::sync::atomic::Ordering::Relaxed) < want
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let rows = emitted.load(std::sync::atomic::Ordering::Relaxed);
-    for reader in readers {
-        reader.abort();
-    }
+    let rows = rows_emitted_while_open(&ctx, want, Duration::from_secs(120)).await;
     assert!(
         rows >= want,
         "the partial aggregate emitted {rows} of {n} distinct keys while \
          its input stayed open: it holds the rest"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_aggregate_emits_instead_of_spilling_when_the_pool_refuses() {
+    // A pool smaller than the partial's own bound refuses its table first.
+    // Emitting the table frees the memory and the final aggregate merges the
+    // keys anyway. Spilling reads the rest of the input to disk before the
+    // first row comes out, so nothing would arrive while the input is open.
+    let n = 1_000_000i64;
+    let pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let ctx = context(PartitionedSource {
+        partitions: vec![batches(0..n, 0..n)],
+        held_open: true,
+    })
+    .with_memory_pool(pool);
+    let want = (n as usize) * 2 / 3;
+    let rows = rows_emitted_while_open(&ctx, want, Duration::from_secs(30)).await;
+    assert!(
+        rows >= want,
+        "under a 4 MiB pool the partial aggregate emitted {rows} of {n} \
+         distinct keys while its input stayed open"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_aggregate_counts_every_row_once_when_the_pool_refuses() {
+    // The batch the pool refuses is partly in the table already: its rows
+    // must be neither lost nor counted twice when the table is emitted.
+    let (keys, repeats) = (300_000i64, 4i64);
+    let pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let ctx = context(PartitionedSource {
+        partitions: vec![batches(
+            (0..keys * repeats).map(|i| i % keys),
+            0..keys * repeats,
+        )],
+        held_open: false,
+    })
+    .with_memory_pool(pool.clone());
+    let out = collect_all(&ctx, &partial_plan()).await;
+    assert_every_row_counted_once(&out, keys, repeats);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "the partial aggregate released its memory"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_aggregate_finishes_when_the_pool_has_no_room_for_one_batch() {
+    // Another operator holds all but 64 KiB, so even an empty table cannot
+    // take the first batch. There is nothing to emit that would make room;
+    // the aggregate must still get through its input.
+    let (keys, repeats) = (50_000i64, 2i64);
+    let pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let mut other = MemoryConsumer::new("other operator").register(pool.clone());
+    other.try_grow(4 * 1024 * 1024 - 64 * 1024).unwrap();
+    let ctx = context(PartitionedSource {
+        partitions: vec![batches(
+            (0..keys * repeats).map(|i| i % keys),
+            0..keys * repeats,
+        )],
+        held_open: false,
+    })
+    .with_memory_pool(pool);
+    let out = tokio::time::timeout(Duration::from_secs(30), collect_all(&ctx, &partial_plan()))
+        .await
+        .expect("the partial aggregate never finished");
+    assert_every_row_counted_once(&out, keys, repeats);
 }

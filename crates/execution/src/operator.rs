@@ -2358,6 +2358,8 @@ struct PartialReduction {
     registers: [u8; PARTIAL_HLL_REGISTERS],
     total_groups: usize,
     checked_in_table: usize,
+    /// Refused keys and aggregate inputs, evaluated once and retried on a fresh table.
+    pending: Option<(Vec<ArrayRef>, Vec<ArrayRef>)>,
 }
 
 impl PartialReduction {
@@ -2427,6 +2429,7 @@ impl ExecutionPlan for PartialAggregateExec {
                 registers: [0; PARTIAL_HLL_REGISTERS],
                 total_groups: 0,
                 checked_in_table: 0,
+                pending: None,
             };
             let mut remaining = Some(input);
             while let Some(stream) = remaining {
@@ -3120,14 +3123,22 @@ impl HashAggregateExec {
             .with_can_spill(spill_enabled);
         let mut reservation = consumer.register(self.memory_pool.clone());
 
+        let mut pending = partial.as_deref_mut().and_then(|p| p.pending.take());
         let mut remaining = None;
+        let mut output_pool = Some(self.memory_pool.clone());
         let mut rows_seen = 0usize;
-        while let Some(batch_res) = stream.next().await {
-            let batch =
-                batch_res.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
-            let (group_cols, aggr_input_cols) = self.grouped_input_columns(&batch, aggr_info)?;
+        loop {
+            let (group_cols, aggr_input_cols) = if let Some(columns) = pending.take() {
+                columns
+            } else if let Some(batch) = stream.next().await {
+                let batch =
+                    batch.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
+                self.grouped_input_columns(&batch, aggr_info)?
+            } else {
+                break;
+            };
             let admitted_groups = gbh.num_groups();
-            rows_seen = rows_seen.saturating_add(batch.num_rows());
+            rows_seen = rows_seen.saturating_add(group_cols[0].len());
             let group_ids = if spill_enabled {
                 match admit_batch(
                     &mut gbh,
@@ -3140,6 +3151,24 @@ impl HashAggregateExec {
                     Ok(ids) => ids,
                     Err(ExecutionError::ResourceExhausted(_)) => {
                         let resident = retain_admitted(gbh, admitted_groups)?;
+                        // Admission may have inserted keys, but no rows of this
+                        // batch have been folded. Retry only if flushing frees
+                        // a table, otherwise spill to guarantee progress.
+                        if let Some(p) = partial.as_deref_mut() {
+                            if let Some(table) = resident {
+                                gbh = table;
+                                settle_admitted(
+                                    &mut reservation,
+                                    gbh.heap_bytes() + grouped_heap_bytes(&accs),
+                                    spill_enabled,
+                                )?;
+                                p.checked_in_table = 0;
+                                p.pending = Some((group_cols, aggr_input_cols));
+                                output_pool = None; // No room to build output up front.
+                                remaining = Some(stream);
+                                break;
+                            }
+                        }
                         let output = self
                             .execute_partitioned_spill_batch_aware(
                                 stream,
@@ -3166,7 +3195,7 @@ impl HashAggregateExec {
             }
             settle_admitted(
                 &mut reservation,
-                gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>(),
+                gbh.heap_bytes() + grouped_heap_bytes(&accs),
                 spill_enabled,
             )?;
             if partial
@@ -3183,7 +3212,7 @@ impl HashAggregateExec {
             gbh,
             accs,
             Some(reservation),
-            Some(self.memory_pool.clone()),
+            output_pool,
         );
         Ok((Box::new(output), remaining))
     }

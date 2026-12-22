@@ -276,19 +276,17 @@ jobs:
           ARNEB_REQUIRE_REMOTE_TESTS: "1"
 
   python-test-macos:
-    # The oldest and newest supported Python on macOS. The CI wheel is built
-    # on Linux, so this job builds its own (arm64, abi3) with maturin.
+    # The newest supported Python on macOS; the oldest runs daily in
+    # python-macos.yml, because hosted macOS runners are scarce and a job that
+    # gets none fails the run. The CI wheel is built on Linux, so this job
+    # builds its own (arm64, abi3) with maturin.
     # Embedded tests only: the remote tests need the server binary, and
     # building it here would add a full release build of the server workspace
     # (and the web frontend it embeds) on a macOS runner per run; the remote
     # client is pure Python (urllib) and is covered by the Linux jobs.
     # test_remote.py skips itself without ARNEB_BIN.
-    name: Python tests (macOS, ${{ matrix.python }})
+    name: Python tests (macOS, 3.15)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -297,7 +295,7 @@ jobs:
           workspaces: python -> target
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.15"
       - run: pip install "maturin>=1.9.4,<2"
       - run: maturin build --release --manifest-path python/Cargo.toml --out dist
       - run: pip install dist/*.whl pytest pyarrow pandas polars

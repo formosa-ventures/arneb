@@ -43,6 +43,7 @@ Install a prebuilt binary (macOS and Linux, x86_64 and arm64; [Install](https://
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh | sh
 # or: brew install formosa-ventures/tap/arneb
 # or: cargo binstall --git https://github.com/formosa-ventures/arneb arneb-server
+# or, for a server: the .deb and .rpm packages on each release (see Install)
 ```
 
 or build from source (`./target/release/arneb` below is then plain `arneb` with an installed binary):

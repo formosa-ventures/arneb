@@ -1,15 +1,16 @@
 name: CLI
 
 # Builds the `arneb` CLI for macOS and Linux on x86_64 and arm64, and attaches
-# the archives, their .sha256 files, SHA256SUMS, install.sh and the rendered
-# Homebrew formula to the GitHub release. Called by release.yml when
-# release-please creates a release (its tag uses GITHUB_TOKEN, so an
-# `on: push: tags` trigger would never fire); run it by hand to (re)publish
-# an existing tag.
+# the archives, the .deb and .rpm packages for Linux, their .sha256 files,
+# SHA256SUMS, install.sh and the rendered Homebrew formula to the GitHub
+# release. Called by release.yml when release-please creates a release (its
+# tag uses GITHUB_TOKEN, so an `on: push: tags` trigger would never fire); run
+# it by hand to (re)publish an existing tag.
 #
 # With `dry_run` set, the builds and their smoke tests run in full but the
 # publish job does not: nothing is uploaded to the release or the Homebrew
-# tap, and the archives are only kept as artifacts of the workflow run.
+# tap, and the archives and packages are only kept as artifacts of the
+# workflow run.
 #
 # Homebrew: with a HOMEBREW_TAP_TOKEN secret (a token that can push to the tap
 # repository, formosa-ventures/homebrew-tap unless the HOMEBREW_TAP variable
@@ -17,8 +18,9 @@ name: CLI
 # is skipped and the formula is only a release asset.
 #
 # On pull requests that touch the packaging it runs a cheap dry run instead:
-# shellcheck, plus scripts/cli-packaging-smoke.sh with a stub binary. No
-# release build runs on pull requests.
+# shellcheck, plus scripts/cli-packaging-smoke.sh and
+# scripts/linux-packages-smoke.sh with a stub binary. No release build runs on
+# pull requests.
 
 on:
   workflow_call:
@@ -53,9 +55,11 @@ on:
       - packaging/**
       - scripts/install.sh
       - scripts/package-cli.sh
+      - scripts/package-linux.sh
       - scripts/homebrew-formula.sh
       - scripts/cli-packaging-smoke.sh
       - scripts/linux-compat-smoke.sh
+      - scripts/linux-packages-smoke.sh
 
 permissions:
   contents: read
@@ -68,9 +72,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: shellcheck
-        run: shellcheck -s sh scripts/install.sh scripts/package-cli.sh scripts/homebrew-formula.sh scripts/cli-packaging-smoke.sh scripts/linux-compat-smoke.sh
+        run: shellcheck -s sh scripts/install.sh scripts/package-cli.sh scripts/package-linux.sh scripts/homebrew-formula.sh scripts/cli-packaging-smoke.sh scripts/linux-compat-smoke.sh scripts/linux-packages-smoke.sh packaging/linux/*.sh
       - name: Package, render the formula and install from a local server
         run: scripts/cli-packaging-smoke.sh
+      - name: Make the Linux packages and install them in containers
+        run: scripts/linux-packages-smoke.sh
 
   build:
     name: Build (${{ matrix.target }})
@@ -141,6 +147,14 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: scripts/package-cli.sh "src/target/${{ matrix.target }}/release/arneb" "$TAG" "${{ matrix.target }}" dist
+      - name: Package (.deb and .rpm)
+        if: ${{ runner.os == 'Linux' }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: scripts/package-linux.sh "src/target/${{ matrix.target }}/release/arneb" "$TAG" "${{ matrix.target }}" dist
+      - name: Install the .deb and .rpm on the supported Linux systems
+        if: ${{ runner.os == 'Linux' }}
+        run: scripts/linux-packages-smoke.sh "src/target/${{ matrix.target }}/release/arneb"
       - name: Size
         run: |
           echo "${{ matrix.target }}: $(du -h dist/*.tar.gz | cut -f1)" >> "$GITHUB_STEP_SUMMARY"

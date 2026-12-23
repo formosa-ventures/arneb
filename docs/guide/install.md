@@ -62,6 +62,64 @@ brew install formosa-ventures/tap/arneb
 `brew upgrade arneb` picks up new releases. The formula installs the same
 release archives.
 
+## Debian, Ubuntu, RHEL and Fedora packages
+
+Each release also has a `.deb` and an `.rpm` for x86_64 and arm64, for a
+machine that runs a server. They install the same binary as `/usr/bin/arneb`
+and what a service needs around it: a system user `arneb`, the config file
+`/etc/arneb/arneb.toml`, the data directory `/var/lib/arneb` and a systemd
+unit. They need the same glibc as the archives above.
+
+```bash
+# Debian, Ubuntu
+v=0.3.6 arch=$(dpkg --print-architecture)      # amd64 or arm64
+curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb_$v-1_$arch.deb"
+sudo apt install "./arneb_$v-1_$arch.deb"
+
+# RHEL, AlmaLinux, Rocky Linux, Fedora
+v=0.3.6 arch=$(uname -m)                       # x86_64 or aarch64
+sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
+```
+
+Installing does not start anything. The config listens on `127.0.0.1`
+without authentication: before other machines connect, go through the
+comments in the file and the
+[production checklist](./production-checklist.md). Then:
+
+```bash
+sudo arneb config check --config /etc/arneb/arneb.toml
+sudo systemctl enable --now arneb
+journalctl -u arneb -f
+```
+
+- **The service** runs `arneb serve --config /etc/arneb/arneb.toml` as the
+  user `arneb`. Change how it is started with `sudo systemctl edit arneb`,
+  not in the unit file, which upgrades replace. For a worker of a cluster
+  (see [Distributed](./distributed.md)), put this there; the empty
+  `ExecStart=` clears the packaged command first:
+
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=/usr/bin/arneb worker --config /etc/arneb/arneb.toml
+  ```
+- **Files.** Only root and `arneb` can read the config, since it can hold
+  password hashes and catalog credentials. The service has its own `/tmp`
+  and `/var/tmp`, so it does not see files in the system's: keep data files
+  somewhere else that `arneb` can read.
+- **Spill files** go to that private `/var/tmp`, which is on disk, and are
+  removed when the service stops.
+- **Upgrades.** Install the newer package the same way. The config is kept,
+  and a running server keeps running the old version until
+  `sudo systemctl restart arneb`.
+- **Removing** the package stops and disables the service. What is in
+  `/var/lib/arneb` (users, API tokens, the audit log) stays, and so does a
+  config you edited (`dnf` renames it to `arneb.toml.rpmsave`);
+  `apt purge arneb` deletes the config.
+- There is no apt or dnf repository yet and the packages are not signed, so
+  `apt upgrade` and `dnf upgrade` do not find new releases. The release's
+  `SHA256SUMS` lists their checksums.
+
 ## cargo binstall
 
 [`cargo binstall`](https://github.com/cargo-bins/cargo-binstall) downloads

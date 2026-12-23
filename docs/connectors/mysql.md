@@ -197,7 +197,8 @@ MySQL builds its sort keys from that many leading bytes, and some versions
 and `longtext` columns are grouped in Arneb. `MIN` and `MAX` compare whole
 values and are pushed on any of them. `SUM(bigint)`, `AVG` of decimals, anything on `float`/`double`,
 `char(n)`, `enum`, `set`, `json` and binary columns, expressions as arguments,
-and `DISTINCT` aggregates run in Arneb. Every `WHERE` conjunct below the
+and `DISTINCT` aggregates run in Arneb; distributed, an `AVG` of a
+`decimal(p,s)` with p ≤ 20 pushes its `SUM` and `COUNT`. Every `WHERE` conjunct below the
 aggregate must be pushed exactly (see [Pushdown](#pushdown)); otherwise the
 aggregate runs in Arneb.
 

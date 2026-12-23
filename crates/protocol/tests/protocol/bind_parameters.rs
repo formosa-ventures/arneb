@@ -119,6 +119,42 @@ async fn zero_limit_preserves_parent_results() {
 }
 
 #[tokio::test]
+async fn zero_limit_input_preserves_global_aggregate_values() {
+    let client = connect(start_server().await).await;
+
+    let row = client
+        .query_one(
+            "SELECT COUNT(DISTINCT x), SUM(x), AVG(x), MIN(x), MAX(x), COALESCE(SUM(x), 0)
+             FROM (SELECT CAST(7 AS BIGINT) AS x FROM t LIMIT $1) sub",
+            &[&0i64],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, i64>(0), 0);
+    assert_eq!(row.get::<_, Option<i64>>(1), None);
+    assert_eq!(row.get::<_, Option<f64>>(2), None);
+    assert_eq!(row.get::<_, Option<i64>>(3), None);
+    assert_eq!(row.get::<_, Option<i64>>(4), None);
+    assert_eq!(row.get::<_, i64>(5), 0);
+}
+
+#[tokio::test]
+async fn zero_limit_returns_no_rows_for_grouped_filtered_or_limited_aggregates() {
+    let client = connect(start_server().await).await;
+
+    for sql in [
+        "SELECT v, COUNT(*) FROM (SELECT v FROM t LIMIT $1) sub GROUP BY v",
+        "SELECT COUNT(*) FROM (SELECT v FROM t LIMIT $1) sub HAVING COUNT(*) > 0",
+        "SELECT COUNT(*) FROM t LIMIT $1",
+    ] {
+        let rows = client.query(sql, &[&0i64]).await.unwrap();
+
+        assert!(rows.is_empty(), "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn unordered_limit_can_be_rebound_after_zero() {
     let client = connect(start_server().await).await;
 

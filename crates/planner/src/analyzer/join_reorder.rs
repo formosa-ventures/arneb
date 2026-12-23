@@ -467,6 +467,7 @@ fn recurse_remap(
         | L::DeleteFrom { .. }
         | L::DropView { .. }
         | L::ExchangeNode { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => (plan, None),
 
         L::Projection {
@@ -864,6 +865,7 @@ where
         | L::DeleteFrom { .. }
         | L::DropView { .. }
         | L::ExchangeNode { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => plan,
 
         L::Projection {
@@ -2347,6 +2349,7 @@ fn indices_consistent(plan: &LogicalPlan) -> bool {
         | L::DeleteFrom { .. }
         | L::DropView { .. }
         | L::ExchangeNode { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => true,
 
         L::Projection { input, exprs, .. } => {

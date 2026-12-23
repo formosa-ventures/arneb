@@ -529,6 +529,7 @@ where
         | L::DropTable { .. }
         | L::DeleteFrom { .. }
         | L::DropView { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => plan,
         L::Projection {
             input,

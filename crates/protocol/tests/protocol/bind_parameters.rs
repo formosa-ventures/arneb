@@ -99,6 +99,42 @@ async fn ordered_limit_can_be_rebound_after_a_negative_value() {
     assert_eq!(row.get::<_, &str>(0), "secret");
 }
 
+#[tokio::test]
+async fn zero_limit_preserves_parent_results() {
+    let client = connect(start_server().await).await;
+
+    let count = client
+        .query_one("SELECT COUNT(*) FROM (SELECT v FROM t LIMIT 0) sub", &[])
+        .await
+        .unwrap();
+
+    assert_eq!(count.get::<_, i64>(0), 0);
+
+    let scalar = client
+        .query_one("SELECT (SELECT v FROM t ORDER BY v LIMIT 0)", &[])
+        .await
+        .unwrap();
+
+    assert!(scalar.get::<_, Option<String>>(0).is_none());
+}
+
+#[tokio::test]
+async fn unordered_limit_can_be_rebound_after_zero() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT v AS label FROM t LIMIT $1")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.columns()[0].name(), "label");
+    assert!(client.query(&stmt, &[&0i64]).await.unwrap().is_empty());
+
+    let row = client.query_one(&stmt, &[&1i64]).await.unwrap();
+
+    assert_eq!(row.get::<_, &str>(0), "secret");
+}
+
 /// Binding `$2 = '$1'` must not pull `$1`'s value into the statement a
 /// second time. If it did, `$1`'s text would land outside its quotes and
 /// run as SQL: here `OR 1=1` would return the row.

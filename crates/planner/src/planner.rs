@@ -5750,6 +5750,7 @@ fn collect_table_scan_refs(
         | L::DropTable { .. }
         | L::DeleteFrom { .. }
         | L::DropView { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => {}
     }
 }
@@ -6677,6 +6678,66 @@ mod tests {
         let planner = QueryPlanner::new(&catalog);
         let stmt = arneb_sql_parser::parse(sql).expect("parse failed");
         planner.plan_statement(&stmt).await
+    }
+
+    #[tokio::test]
+    async fn zero_limit_preserves_schema_without_scan_fragments() {
+        let optimizer = crate::LogicalOptimizer::default_rules();
+
+        for sql in [
+            "SELECT id, name AS label FROM users LIMIT 0",
+            "SELECT name FROM users ORDER BY id LIMIT 0",
+            "SELECT age FROM users ORDER BY age LIMIT 0 OFFSET 5",
+            "SELECT id FROM (SELECT id FROM users LIMIT 0) sub",
+            "SELECT count(*) FROM (SELECT id FROM users ORDER BY id LIMIT 0) sub",
+            "SELECT name FROM users WHERE false",
+        ] {
+            let plan = plan_sql(sql).await.unwrap();
+            let schema = plan.schema();
+            let optimized = optimizer.optimize(plan).unwrap();
+
+            assert_eq!(optimized.schema(), schema, "{sql}");
+            assert_eq!(count_table_scans(&optimized, "users"), 0, "{sql}");
+
+            let root = crate::PlanFragmenter::new().fragment(optimized);
+
+            assert!(root.source_fragments.is_empty(), "{sql}: {root:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_limit_only_eliminates_scans_in_its_own_subtree() {
+        let optimizer = crate::LogicalOptimizer::default_rules();
+
+        for sql in [
+            "SELECT (SELECT name FROM users LIMIT 0) IS NULL FROM orders",
+            "SELECT order_id FROM orders WHERE (SELECT id FROM users LIMIT 0) IS NULL",
+            "SELECT id FROM (SELECT id FROM users LIMIT 0) sub UNION ALL SELECT order_id FROM orders",
+        ] {
+            let plan = plan_sql(sql).await.unwrap();
+
+            assert_eq!(count_table_scans(&plan, "users"), 1, "{sql}");
+
+            let optimized = optimizer.optimize(plan).unwrap();
+
+            assert_eq!(count_table_scans(&optimized, "users"), 0, "{sql}");
+            assert_eq!(count_table_scans(&optimized, "orders"), 1, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn positive_limit_and_offset_only_keep_scan_fragments() {
+        let optimizer = crate::LogicalOptimizer::default_rules();
+
+        for sql in [
+            "SELECT id FROM users ORDER BY id LIMIT 1",
+            "SELECT id FROM users OFFSET 1",
+        ] {
+            let plan = optimizer.optimize(plan_sql(sql).await.unwrap()).unwrap();
+            let root = crate::PlanFragmenter::new().fragment(plan);
+
+            assert!(!root.source_fragments.is_empty(), "{sql}");
+        }
     }
 
     async fn plan_q15_with_cte_window_gate(enabled: bool) -> LogicalPlan {

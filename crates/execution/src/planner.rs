@@ -756,7 +756,8 @@ impl ExecutionContext {
                 .iter()
                 .all(|input| Self::all_scans_have_row_count(input, stats)),
             LogicalPlan::ExchangeNode { .. } => false,
-            LogicalPlan::OneRow
+            LogicalPlan::EmptyRelation { .. }
+            | LogicalPlan::OneRow
             | LogicalPlan::CreateTable { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::CreateTableAsSelect { .. }
@@ -1818,6 +1819,9 @@ impl ExecutionContext {
             }
 
             LogicalPlan::OneRow => Ok(Arc::new(crate::operator::OneRowExec)),
+            LogicalPlan::EmptyRelation { schema } => Ok(Arc::new(crate::operator::EmptyExec {
+                schema: schema.clone(),
+            })),
         }
     }
 
@@ -5059,6 +5063,32 @@ mod tests {
         ctx.sort_mode = SortMode::Merge;
         let plan = ctx.create_physical_plan(&logical).unwrap();
         assert_eq!(plan.display_name(), "SortExec");
+    }
+
+    #[tokio::test]
+    async fn empty_relation_reexecutes_with_the_same_schema() {
+        let schema = vec![ColumnInfo {
+            name: "label".into(),
+            data_type: DataType::Utf8,
+            nullable: true,
+        }];
+        let logical = LogicalPlan::EmptyRelation {
+            schema: schema.clone(),
+        };
+        let plan = ExecutionContext::new()
+            .create_physical_plan(&logical)
+            .unwrap();
+
+        assert_eq!(plan.display_name(), "EmptyExec");
+        assert_eq!(plan.schema(), schema);
+        assert!(plan.can_reexecute());
+
+        for _ in 0..2 {
+            let stream = plan.execute(0).await.unwrap();
+
+            assert_eq!(stream.schema(), column_info_to_arrow_schema(&schema));
+            assert!(collect_stream(stream).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

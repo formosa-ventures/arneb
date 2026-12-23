@@ -348,7 +348,8 @@ fn all_scans_have_row_count(plan: &LogicalPlan, stats: &crate::cost::CatalogStat
         | LogicalPlan::InsertInto { source, .. }
         | LogicalPlan::CreateView { plan: source, .. } => all_scans_have_row_count(source, stats),
         LogicalPlan::ExchangeNode { .. } => false,
-        LogicalPlan::OneRow
+        LogicalPlan::EmptyRelation { .. }
+        | LogicalPlan::OneRow
         | LogicalPlan::CreateTable { .. }
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
@@ -1252,6 +1253,7 @@ fn remove_dynamic_filter_consumers_for_join(
         },
         L::ExchangeNode { stage_id, schema } => L::ExchangeNode { stage_id, schema },
         L::OneRow => L::OneRow,
+        L::EmptyRelation { .. } => plan,
     }
 }
 
@@ -1595,6 +1597,7 @@ fn root_placement(plan: &LogicalPlan) -> RootPlacement {
     use LogicalPlan as L;
     let own = match plan {
         L::ExchangeNode { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow
         | L::Projection { .. }
         | L::Filter { .. }
@@ -3441,7 +3444,12 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             .map(|stats| crate::cost::estimated_cardinality(&input, stats).ceil() as u64);
         let (input_plan, mut input_frags) = self.split(input);
         let group_by_only = !group_by.is_empty() && aggr_exprs.is_empty();
-        if !group_by_only && !is_decomposable_for_split(&aggr_exprs) {
+
+        // An empty input has no work to distribute. Keep the aggregate
+        // itself so a global COUNT still emits its single row.
+        if matches!(input_plan, LogicalPlan::EmptyRelation { .. })
+            || (!group_by_only && !is_decomposable_for_split(&aggr_exprs))
+        {
             return (
                 LogicalPlan::Aggregate {
                     input: Box::new(input_plan),
@@ -3894,7 +3902,7 @@ fn rewrite_avg_for_split(plan: LogicalPlan) -> LogicalPlan {
 fn recurse_avg_children(plan: LogicalPlan) -> LogicalPlan {
     use LogicalPlan as L;
     match plan {
-        L::TableScan { .. } | L::ExchangeNode { .. } | L::OneRow => plan,
+        L::TableScan { .. } | L::ExchangeNode { .. } | L::EmptyRelation { .. } | L::OneRow => plan,
         L::Projection {
             input,
             exprs,
@@ -4876,6 +4884,7 @@ mod tests {
             }
             LogicalPlan::CreateView { plan, .. } => count_table_scans_in_plan(plan, table_name),
             LogicalPlan::ExchangeNode { .. }
+            | LogicalPlan::EmptyRelation { .. }
             | LogicalPlan::OneRow
             | LogicalPlan::CreateTable { .. }
             | LogicalPlan::DropTable { .. }

@@ -103,3 +103,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Reading an LZ4 spill file zero-fills a block buffer per frame, one byte at a
+# time when unoptimized. The spill tests spent nearly all their time there (#605).
+[profile.dev.package.arrow-ipc]
+opt-level = 3
+debug = false

@@ -435,6 +435,58 @@ async fn text_portals_preserve_declared_integer_widths() {
 }
 
 #[tokio::test]
+async fn text_portals_preserve_declared_float_special_values() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+    for (ty, input) in [
+        (Type::FLOAT8, "NaN"),
+        (Type::FLOAT8, "Infinity"),
+        (Type::FLOAT8, "-Infinity"),
+        (Type::FLOAT4, "NaN"),
+        (Type::VARCHAR, "NaN"),
+    ] {
+        let mut out = parse_and_bind("SELECT $1 AS x", &[ty.oid()], &[0], &[input.as_bytes()]);
+        frontend::describe(b'P', "", &mut out).unwrap();
+        frontend::execute("", 0, &mut out).unwrap();
+        frontend::sync(&mut out);
+
+        let messages = exchange(&mut stream, out).await;
+        let mut oid = None;
+        let mut value = None;
+        for message in &messages {
+            match message {
+                backend::Message::RowDescription(body) => {
+                    let field = body.fields().next().unwrap().unwrap();
+                    assert_eq!(field.format(), 0);
+                    oid = Some(field.type_oid());
+                }
+                backend::Message::DataRow(row) => {
+                    let range = row.ranges().next().unwrap().unwrap().unwrap();
+                    value = Some(std::str::from_utf8(&row.buffer()[range]).unwrap());
+                }
+                _ => {}
+            }
+        }
+
+        let oid = oid.expect("missing RowDescription");
+        let value = value.expect("missing DataRow");
+        if ty == Type::FLOAT4 {
+            assert!([Type::FLOAT4.oid(), Type::FLOAT8.oid()].contains(&oid));
+        } else {
+            assert_eq!(oid, ty.oid(), "{ty} input {input}");
+        }
+        if ty == Type::VARCHAR {
+            assert_eq!(value, input);
+        } else if input == "NaN" {
+            assert!(value.parse::<f64>().unwrap().is_nan());
+        } else {
+            assert_eq!(value.parse::<f64>().unwrap(), input.parse::<f64>().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
 async fn declared_text_inputs_are_checked_before_sql_coercion() {
     use fallible_iterator::FallibleIterator;
 

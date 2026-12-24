@@ -885,6 +885,11 @@ fn param_literal(
 
             signed_literal(number.to_string())
         }
+        // NaN and infinities need SQL function calls instead of quoted strings.
+        Type::FLOAT4 | Type::FLOAT8 => match value.parse::<f64>() {
+            Ok(v) if !v.is_finite() => float_literal(v),
+            _ => numeric_literal(&value).unwrap_or_else(|| quoted(value)),
+        },
         Type::NUMERIC => decimal_literal(arneb_common::pg_numeric::parse_parameter(text), "22P02")?,
         Type::DATE => format!("CAST({} AS DATE)", quoted(value)),
         Type::TIMESTAMP => format!("CAST({} AS TIMESTAMP)", quoted(value)),

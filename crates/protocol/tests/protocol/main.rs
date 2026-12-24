@@ -54,6 +54,7 @@ mod nested_aggregates;
 mod nested_join;
 mod not_in_null_semantics;
 mod not_in_null_semantics_at_scale;
+mod or_subquery_join_columns;
 mod order_by_qualified_hidden;
 mod outer_join_nullability;
 mod parenthesized_set_operations;

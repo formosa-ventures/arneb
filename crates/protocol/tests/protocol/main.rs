@@ -75,6 +75,7 @@ mod simple_case_coercion;
 mod small_integer_coercion;
 mod small_sql_gaps;
 mod smallint_literal_coercion;
+mod subquery_key_types;
 mod subquery_under_or_and_not;
 mod subquery_under_or_at_scale;
 mod subquery_under_or_with_comma_join;

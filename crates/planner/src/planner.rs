@@ -973,7 +973,7 @@ impl<'a> QueryPlanner<'a> {
                             &ob.expr,
                             &input_ctx,
                             rollup_group_by_keys(&resolve_group_by_ordinals(body)?)?
-                                .map_or_else(|| body.group_by.len(), |keys| keys.len()),
+                                .map_or(body.group_by.len(), |keys| keys.len()),
                         ),
                         _ => ob.expr.clone(),
                     };

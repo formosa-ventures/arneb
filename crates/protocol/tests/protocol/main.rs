@@ -70,6 +70,7 @@ mod scalar_subquery_comma_join;
 mod scalar_subquery_inside_subquery;
 mod scalar_subquery_pre_evaluation;
 mod search_path;
+mod semi_join_outer_condition;
 mod session_functions;
 mod simple_case_coercion;
 mod small_integer_coercion;

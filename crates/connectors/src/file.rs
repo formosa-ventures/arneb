@@ -230,7 +230,6 @@ impl DataSource for ParquetDataSource {
             .await
             .map_err(|e| ExecutionError::InvalidOperation(format!("Parquet reader error: {e}")))?;
 
-        let arrow_schema = builder.schema().clone();
         let buffer_bytes = crate::parquet_scan::row_group_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -250,6 +249,7 @@ impl DataSource for ParquetDataSource {
             0,
             1,
         )?;
+        let arrow_schema = stream.schema().clone();
 
         // Phase 3b.7b (2026-05-21): true streaming. Previously this
         // collected every parquet batch into a `Vec<RecordBatch>`
@@ -1725,6 +1725,111 @@ mod tests {
     }
 
     // -- Parquet nested type tests --
+
+    /// A scan returns the projected columns in the order asked for, and as
+    /// often as asked for, whatever order the file has them in: read as one
+    /// file, as a registered table and in splits.
+    #[tokio::test]
+    async fn a_parquet_scan_returns_the_projected_columns_in_order() {
+        use arrow::array::{ArrayRef, StructArray};
+        use arrow::datatypes::Fields;
+        use object_store::memory::InMemory;
+        use object_store::PutPayload;
+        use parquet::arrow::arrow_writer::ArrowWriter;
+
+        // A struct has two leaf columns, so a column's leaf number is not
+        // its place in the table.
+        let struct_fields = Fields::from(vec![
+            Field::new("x", ArrowDataType::Int32, false),
+            Field::new("y", ArrowDataType::Int32, false),
+        ]);
+        let ints = |values: [i32; 2]| -> ArrayRef { Arc::new(Int32Array::from(values.to_vec())) };
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int32, false),
+            Field::new("s", ArrowDataType::Struct(struct_fields.clone()), false),
+            Field::new("name", ArrowDataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                ints([1, 2]),
+                Arc::new(StructArray::new(
+                    struct_fields,
+                    vec![ints([10, 20]), ints([11, 21])],
+                    None,
+                )),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = ObjectPath::from("data/t.parquet");
+        store.put(&path, PutPayload::from(buf)).await.unwrap();
+
+        let single = ParquetDataSource::new(store.clone(), path).await.unwrap();
+        let columns = single.schema();
+        let registry = Arc::new(StorageRegistry::new());
+        registry.register_store("s3://order-bucket", store);
+        let factory = FileConnectorFactory::new(registry);
+        factory
+            .register_table(
+                "t",
+                "s3://order-bucket/data/t.parquet",
+                FileFormat::Parquet,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut sources: Vec<(String, Arc<dyn DataSource>)> =
+            vec![("one file".to_string(), Arc::new(single))];
+        for splits in [1, 3] {
+            let table = factory
+                .create_data_source(&TableReference::table("t"), &columns, &parallelism(splits))
+                .await
+                .unwrap();
+            sources.push((format!("a table in {splits} splits"), table));
+        }
+
+        for (source, ds) in &sources {
+            for (projection, names, expected) in [
+                (vec![0, 2], "id|name", ["1|a", "2|b"]),
+                (vec![2, 0], "name|id", ["a|1", "b|2"]),
+                (
+                    vec![2, 1, 0],
+                    "name|s|id",
+                    ["a|{x: 10, y: 11}|1", "b|{x: 20, y: 21}|2"],
+                ),
+                (vec![0, 2, 0], "id|name|id", ["1|a|1", "2|b|2"]),
+                (vec![2, 2], "name|name", ["a|a", "b|b"]),
+            ] {
+                let ctx = ScanContext::default().with_projection(projection.clone());
+                let mut rows = Vec::new();
+                for p in 0..ds.partition_count() {
+                    let stream = ds.scan(&ctx, p).await.unwrap();
+                    for batch in arneb_common::stream::collect_stream(stream).await.unwrap() {
+                        let schema = batch.schema();
+                        let columns: Vec<&str> =
+                            schema.fields().iter().map(|f| f.name().as_str()).collect();
+                        assert_eq!(columns.join("|"), names, "{source}: {projection:?}");
+                        for r in 0..batch.num_rows() {
+                            let cells: Vec<String> = batch
+                                .columns()
+                                .iter()
+                                .map(|c| arrow::util::display::array_value_to_string(c, r).unwrap())
+                                .collect();
+                            rows.push(cells.join("|"));
+                        }
+                    }
+                }
+                rows.sort();
+                assert_eq!(rows, expected, "{source}: {projection:?}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn parquet_scan_with_nested_columns_projection() {

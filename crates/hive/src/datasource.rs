@@ -1060,6 +1060,56 @@ mod tests {
         assert_eq!(all_names, vec!["a".to_string(), "b".to_string()]);
     }
 
+    /// A scan returns the projected columns in the order asked for, and as
+    /// often as asked for, whatever order the file has them in.
+    #[tokio::test]
+    async fn scan_returns_the_projected_columns_in_order() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store
+            .put(
+                &ObjectPath::from("warehouse/db/table/data.parquet"),
+                PutPayload::from_bytes(write_parquet_bytes(vec![1, 2], vec!["a", "b"]).into()),
+            )
+            .await
+            .unwrap();
+        let ds = HiveDataSource::from_prefix(
+            store,
+            ObjectPath::from("warehouse/db/table"),
+            test_column_schema(),
+        )
+        .await
+        .unwrap();
+
+        for (projection, names, expected) in [
+            (vec![0, 1], "id|name", ["1|a", "2|b"]),
+            (vec![1, 0], "name|id", ["a|1", "b|2"]),
+            (vec![0, 1, 0], "id|name|id", ["1|a|1", "2|b|2"]),
+            (vec![1, 1], "name|name", ["a|a", "b|b"]),
+        ] {
+            let ctx = ScanContext::default().with_projection(projection.clone());
+            let mut rows = Vec::new();
+            for p in 0..ds.partition_count() {
+                let stream = ds.scan(&ctx, p).await.unwrap();
+                for batch in collect_stream(stream).await.unwrap() {
+                    let schema = batch.schema();
+                    let columns: Vec<&str> =
+                        schema.fields().iter().map(|f| f.name().as_str()).collect();
+                    assert_eq!(columns.join("|"), names, "projection {projection:?}");
+                    for r in 0..batch.num_rows() {
+                        let cells: Vec<String> = batch
+                            .columns()
+                            .iter()
+                            .map(|c| arrow::util::display::array_value_to_string(c, r).unwrap())
+                            .collect();
+                        rows.push(cells.join("|"));
+                    }
+                }
+            }
+            rows.sort();
+            assert_eq!(rows, expected, "projection {projection:?}");
+        }
+    }
+
     #[tokio::test]
     async fn hive_data_source_debug() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

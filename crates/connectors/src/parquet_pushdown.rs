@@ -582,8 +582,8 @@ fn try_build_predicate(
 
 /// Build a closure that evaluates `col IN (values...)` over a Parquet
 /// batch. Specialised by element type (Int32/Int64/Date32/Utf8) — the
-/// types `inject_inlist_dynamic_filters` produces and the same types
-/// covered by `evaluate_inlist_hashset` in the execution layer.
+/// types `inject_inlist_dynamic_filters` produces. A list of another type
+/// is left to `evaluate_inlist_hashset` in the execution layer.
 fn build_inlist_predicate(
     values: Vec<ScalarValue>,
 ) -> Option<

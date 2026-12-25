@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use arneb_common::identifiers::StageId;
+use arneb_common::stack::with_planning_stack;
 use arneb_common::types::{ColumnInfo, DataType};
 
 use crate::analyzer::assign_dynamic_filter_ids::{assign_for_join, tag_probe_side_consumer};
@@ -1974,6 +1975,10 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
 
     /// Fragments the given logical plan into a tree of [`PlanFragment`]s.
     pub fn fragment(&mut self, plan: LogicalPlan) -> PlanFragment {
+        with_planning_stack(|| self.fragment_plan(plan))
+    }
+
+    fn fragment_plan(&mut self, plan: LogicalPlan) -> PlanFragment {
         // Pre-fragmentation: decompose AVG into SUM/COUNT so AVG-bearing
         // aggregates become decomposable and split into Partial+Final
         // (workers emit O(groups) partial rows, not O(input) raw rows).

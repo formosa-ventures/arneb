@@ -1389,6 +1389,33 @@ async fn thousands_of_union_all_branches_plan_flat_and_return_every_row() {
     assert_eq!(plan.matches("OneRow").count(), 1000, "{plan}");
 }
 
+/// A chain of thousands of `AND` or `OR` terms runs. A chain of another
+/// operator runs up to a limit, and past it fails with a clean error instead
+/// of overflowing the stack, which aborted the process (at about 285).
+#[tokio::test]
+async fn long_operator_chains_run_or_fail_cleanly() {
+    let conn = Connection::open_in_memory().unwrap();
+    let chain = |op: &str, terms: usize, term: &dyn Fn(usize) -> String| {
+        (0..terms).map(term).collect::<Vec<_>>().join(op)
+    };
+    let keys = "(VALUES (0), (1), (2), (3), (4)) t(k)";
+    let ne = chain(" AND ", 5000, &|i| format!("k <> {}", i + 3));
+    let eq = chain(" OR ", 5000, &|i| format!("k = {}", i + 3));
+    for (filter, expected) in [(&ne, "3"), (&eq, "2")] {
+        let sql = format!("SELECT count(*) FROM {keys} WHERE {filter}");
+        let result = conn.sql(&sql).await.unwrap();
+        assert_eq!(first_column(&result), [expected]);
+        conn.sql(&format!("EXPLAIN {sql}")).await.unwrap();
+    }
+    let ones = |terms: usize| format!("SELECT {}", chain(" + ", terms, &|_| "1".to_string()));
+    let result = conn.sql(&ones(285)).await.unwrap();
+    assert_eq!(first_column(&result), ["285"]);
+    let err = conn.sql(&ones(100_000)).await.unwrap_err().to_string();
+    assert!(err.contains("too deeply nested"), "{err:.200}");
+    let result = conn.sql("SELECT 1").await.unwrap();
+    assert_eq!(first_column(&result), ["1"]);
+}
+
 /// Other set operations still nest one plan level each: a short chain runs,
 /// one past the depth limit fails with a clean error instead of overflowing
 /// the stack, and the connection keeps working.

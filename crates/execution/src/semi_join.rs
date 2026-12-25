@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 
 use arneb_common::error::ExecutionError;
 use arneb_common::memory_profile::LiveBytesGuard;
+use arneb_common::stack::with_room;
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
@@ -3305,6 +3306,10 @@ impl arneb_common::stream::RecordBatchStream for SemiAsyncBatchStream {
 /// passing its index. Used for column-pruning analysis (find which
 /// columns the residual touches) without allocating a result vector.
 fn collect_column_indices<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
+    with_room(|| collect_column_indices_of_node(expr, cb))
+}
+
+fn collect_column_indices_of_node<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
     match expr {
         PlanExpr::Column { index, .. } => cb(*index),
         PlanExpr::Literal { .. } | PlanExpr::Parameter { .. } => {}
@@ -3380,6 +3385,13 @@ fn collect_column_indices<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
 /// to its mapped value if present in `remap`, leaving anything not in
 /// the map untouched.
 fn remap_column_indices(
+    expr: PlanExpr,
+    remap: &std::collections::HashMap<usize, usize>,
+) -> PlanExpr {
+    with_room(|| remap_column_indices_of_node(expr, remap))
+}
+
+fn remap_column_indices_of_node(
     expr: PlanExpr,
     remap: &std::collections::HashMap<usize, usize>,
 ) -> PlanExpr {

@@ -4,6 +4,7 @@
 //! before physical planning.
 
 use arneb_common::error::PlanError;
+use arneb_common::stack::with_planning_stack;
 use arneb_common::types::{DataType, ScalarValue};
 use arneb_sql_parser::ast;
 
@@ -35,10 +36,12 @@ impl LogicalOptimizer {
 
     /// Applies all rules in sequence.
     pub fn optimize(&self, mut plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
-        for rule in &self.rules {
-            plan = rule.optimize(plan)?;
-        }
-        Ok(plan)
+        with_planning_stack(|| {
+            for rule in &self.rules {
+                plan = rule.optimize(plan)?;
+            }
+            Ok(plan)
+        })
     }
 }
 

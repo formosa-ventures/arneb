@@ -183,6 +183,7 @@ impl QueryPlanner<'_> {
         ctx: &mut PlanningContext,
         joins: Vec<SelectSubqueryJoin>,
     ) -> Result<LogicalPlan, PlanError> {
+        check_levels(joins.len())?;
         for join in joins {
             // Outer keys resolve against the outer columns only.
             let mut outer_keys = Vec::with_capacity(join.outer_keys.len());
@@ -200,7 +201,7 @@ impl QueryPlanner<'_> {
                     },
                 ));
             }
-            let condition = outer_keys
+            let keys = outer_keys
                 .into_iter()
                 .enumerate()
                 .map(|(i, outer)| PlanExpr::BinaryOp {
@@ -213,13 +214,9 @@ impl QueryPlanner<'_> {
                     }),
                     span: None,
                 })
-                .reduce(|left, right| PlanExpr::BinaryOp {
-                    left: Box::new(left),
-                    op: ast::BinaryOp::And,
-                    right: Box::new(right),
-                    span: None,
-                })
-                .expect("a decorrelated subquery has at least one key");
+                .collect();
+            let condition =
+                PlanExpr::conjunction(keys).expect("a decorrelated subquery has at least one key");
             plan = LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(join.plan),

@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arneb_common::error::PlanError;
+use arneb_common::stack::{with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_sql_parser::ast;
 
@@ -144,6 +145,10 @@ mod hint_tests {
 /// avoid a reverse dependency from `arneb-planner` onto
 /// `arneb-execution`.
 pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
+    with_room(|| plan_node_type(expr, schema))
+}
+
+fn plan_node_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
     match expr {
         PlanExpr::Column { index, .. } => schema.get(*index).map(|c| c.data_type.clone()),
         PlanExpr::Literal { value, .. } => Some(value.data_type()),
@@ -212,23 +217,24 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
             ..
         } => {
             // Unify all THEN + ELSE arms. Untyped string literals take
-            // the type of a numeric arm, so they do not take part.
-            let results = || {
-                when_clauses
-                    .iter()
-                    .map(|(_, r)| r)
-                    .chain(else_result.as_deref())
-            };
-            let skip_strings = results()
-                .filter(|r| !is_untyped_string_literal(r))
-                .filter_map(|r| plan_expr_type(r, schema))
-                .any(|t| is_numeric_type(&t));
+            // the type of a numeric arm, so they do not take part. Each arm
+            // is typed once: twice would double the work at every level of
+            // nested CASEs.
+            let arms: Vec<(&PlanExpr, Option<DataType>)> = when_clauses
+                .iter()
+                .map(|(_, result)| result)
+                .chain(else_result.as_deref())
+                .map(|result| (result, plan_expr_type(result, schema)))
+                .collect();
+            let skip_strings = arms.iter().any(|(result, ty)| {
+                !is_untyped_string_literal(result) && ty.as_ref().is_some_and(is_numeric_type)
+            });
             let mut acc: Option<DataType> = None;
-            for (_, result) in when_clauses {
+            for (result, ty) in arms {
                 if skip_strings && is_untyped_string_literal(result) {
                     continue;
                 }
-                let rt = plan_expr_type(result, schema)?;
+                let rt = ty?;
                 acc = Some(match acc {
                     None => rt,
                     Some(a) => coercion_matrix::common_supertype(
@@ -237,23 +243,6 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
                         coercion_matrix::CoercionSite::CaseBranch {
                             left_is_literal: false,
                             right_is_literal: is_literal_like(result),
-                        },
-                    )?,
-                });
-            }
-            if let Some(er) = else_result
-                .as_deref()
-                .filter(|e| !(skip_strings && is_untyped_string_literal(e)))
-            {
-                let rt = plan_expr_type(er, schema)?;
-                acc = Some(match acc {
-                    None => rt,
-                    Some(a) => coercion_matrix::common_supertype(
-                        &a,
-                        &rt,
-                        coercion_matrix::CoercionSite::CaseBranch {
-                            left_is_literal: false,
-                            right_is_literal: is_literal_like(er),
                         },
                     )?,
                 });
@@ -1014,10 +1003,12 @@ impl Analyzer {
         mut plan: LogicalPlan,
         ctx: &mut AnalyzerContext,
     ) -> Result<LogicalPlan, PlanError> {
-        for pass in &self.passes {
-            plan = pass.analyze(plan, ctx)?;
-        }
-        Ok(plan)
+        with_planning_stack(|| {
+            for pass in &self.passes {
+                plan = pass.analyze(plan, ctx)?;
+            }
+            Ok(plan)
+        })
     }
 }
 

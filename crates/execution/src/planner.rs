@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::inflight_budget::InflightBudget;
+use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_planner::{
     estimated_cardinality, pushdown::rewrite_column_indices, simple_column_projection_indices,
     CatalogStats, LogicalPlan, PlanExpr,
 };
 
 use crate::datasource::{AggregatePushdown, DataSource};
+use crate::deep_plan::{nests_deep, DeepPlanExec, SHALLOW_LEVELS};
 use crate::dynamic_filter_collector::DynamicFilterCollector;
 use crate::dynamic_filter_publisher::DynamicFilterPublisherRef;
 use crate::functions::{default_registry, FunctionRegistry};
@@ -669,7 +671,10 @@ impl ExecutionContext {
             });
         }
         // Innermost filter first, as the stack would evaluate them.
-        for p in predicates.into_iter().rev() {
+        for (filters_below, p) in predicates.into_iter().rev().enumerate() {
+            if filters_below >= SHALLOW_LEVELS {
+                plan = Arc::new(DeepPlanExec::new(plan));
+            }
             plan = Arc::new(FilterExec {
                 input: plan,
                 predicate: p.clone(),
@@ -807,6 +812,13 @@ impl ExecutionContext {
 
     /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with Literal values.
     pub async fn resolve_scalar_subqueries(
+        &self,
+        expr: &PlanExpr,
+    ) -> Result<PlanExpr, ExecutionError> {
+        step_with_room(Box::pin(self.resolve_scalar_subqueries_of_node(expr))).await
+    }
+
+    async fn resolve_scalar_subqueries_of_node(
         &self,
         expr: &PlanExpr,
     ) -> Result<PlanExpr, ExecutionError> {
@@ -1019,13 +1031,26 @@ impl ExecutionContext {
         // — lineitem's 16 cols typically reduce to 3-5 actually
         // used. Non-INNER joins and unsupported variants bail out
         // (return original subtree + identity mapping).
-        let needed_at_root: std::collections::BTreeSet<usize> =
-            (0..logical.schema().len()).collect();
-        let (pruned, _) = prune_for_columns(logical, &needed_at_root);
-        self.convert(&pruned)
+        with_planning_stack(|| {
+            let needed_at_root: std::collections::BTreeSet<usize> = (0..logical.width()).collect();
+            let (pruned, _) = prune_for_columns(logical, &needed_at_root);
+            self.convert(&pruned)
+        })
     }
 
     fn convert(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
+        let plan = self.convert_node(logical)?;
+        Ok(if nests_deep(logical) {
+            Arc::new(DeepPlanExec::new(plan))
+        } else {
+            plan
+        })
+    }
+
+    fn convert_node(
+        &self,
+        logical: &LogicalPlan,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         // (`wrap_multipartition_scan` lives at module scope — see below.)
         match logical {
             LogicalPlan::TableScan {
@@ -1260,21 +1285,15 @@ impl ExecutionContext {
                         }
                         left_plan = append_join_keys(left_plan, left_exprs, left_schema);
                         right_plan = append_join_keys(right_plan, right_exprs, right_schema);
-                        let residual = residual
-                            .into_iter()
-                            .chain(demoted)
-                            .reduce(|left, right| PlanExpr::BinaryOp {
-                                left: Box::new(left),
-                                op: arneb_sql_parser::ast::BinaryOp::And,
-                                right: Box::new(right),
-                                span: None,
-                            })
-                            .map(|expr| {
-                                let mapping = (left_col_count..left_col_count + right_col_count)
-                                    .map(|index| (index, index + key_pairs.len()))
-                                    .collect();
-                                rewrite_column_indices(&expr, &mapping)
-                            });
+                        let residual =
+                            PlanExpr::conjunction(residual.into_iter().chain(demoted).collect())
+                                .map(|expr| {
+                                    let mapping = (left_col_count
+                                        ..left_col_count + right_col_count)
+                                        .map(|index| (index, index + key_pairs.len()))
+                                        .collect();
+                                    rewrite_column_indices(&expr, &mapping)
+                                });
                         split = Some((key_pairs, residual));
                         expression_keys = true;
                     }
@@ -2255,7 +2274,7 @@ pub fn prune_for_columns_with_exchange_fallback(
     use arneb_sql_parser::ast;
     use std::collections::BTreeSet;
 
-    let n_out = plan.schema().len();
+    let n_out = plan.width();
 
     match plan {
         L::Distinct { input } => {
@@ -2594,7 +2613,7 @@ pub fn prune_for_columns_with_exchange_fallback(
                     *expr = rewrite_column_indices(expr, &mapping);
                 }
             }
-            let new_input_width = new_input.schema().len();
+            let new_input_width = new_input.width();
             for (new, &old) in kept.iter().enumerate() {
                 mapping.insert(input_width + old, new_input_width + new);
             }
@@ -2663,8 +2682,8 @@ pub fn prune_for_columns_with_exchange_fallback(
             ) {
                 return (plan.clone(), identity_map(n_out));
             }
-            let left_n = left.schema().len();
-            let _right_n = right.schema().len();
+            let left_n = left.width();
+            let _right_n = right.width();
 
             // Collect cols used by the join condition. These MUST stay
             // alive in their respective sides regardless of `needed`.
@@ -2697,7 +2716,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             let (new_right, right_mapping) =
                 prune_for_columns_with_exchange_fallback(right, &right_needed, exchange_fallback);
 
-            let new_left_n = new_left.schema().len();
+            let new_left_n = new_left.width();
             let mut combined: HashMap<usize, usize> = HashMap::new();
             for (&old, &new) in &left_mapping {
                 combined.insert(old, new);
@@ -2765,7 +2784,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             // residual predicate's right half. Prune right down to those.
             // Without this, lineitem's 16 cols stay in the build side
             // (Q21: 1 GB build vs ~100 MB needed — kills container bench).
-            let left_width = left.schema().len();
+            let left_width = left.width();
 
             // Parent's `needed` indices refer to SemiJoin output ==
             // left schema, so they map straight into left_needed.
@@ -2792,7 +2811,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             let (new_right, right_mapping) =
                 prune_for_columns_with_exchange_fallback(right, &right_needed, exchange_fallback);
 
-            let new_left_width = new_left.schema().len();
+            let new_left_width = new_left.width();
             let new_left_key = rewrite_column_indices(left_key, &left_mapping);
             let new_right_key = rewrite_column_indices(right_key, &right_mapping);
 
@@ -3127,15 +3146,7 @@ fn extract_expression_join_keys(
     if keys.is_empty() {
         return None;
     }
-    let residual = residuals
-        .into_iter()
-        .reduce(|left, right| PlanExpr::BinaryOp {
-            left: Box::new(left),
-            op: arneb_sql_parser::ast::BinaryOp::And,
-            right: Box::new(right),
-            span: None,
-        });
-    Some((keys, residual))
+    Some((keys, PlanExpr::conjunction(residuals)))
 }
 
 /// Target number of partitions for hash-repartitioned joins. Hardware-

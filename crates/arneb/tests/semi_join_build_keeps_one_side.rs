@@ -96,3 +96,46 @@ async fn builds_that_keep_one_side_return_the_same_rows() {
         );
     }
 }
+
+/// The extra condition of the join reads only the side that is kept, so the
+/// semi join needs no column of the other side but its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_on_the_kept_side_returns_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = tables(&dir).await;
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "p IN (SELECT a.o FROM sales a JOIN sales b ON a.o = b.o AND a.wh <> 10)",
+            &["1", "1", "5"],
+        ),
+        (
+            "p IN (SELECT a.o FROM sales b JOIN sales a ON a.o = b.o AND a.item > 2)",
+            &["2"],
+        ),
+        (
+            "p IN (SELECT ro FROM returned JOIN sales ON ro = o AND ro + 0 < 5)",
+            &["1", "1", "2"],
+        ),
+        (
+            "NOT EXISTS (SELECT 1 FROM sales a JOIN sales b ON a.o = b.o AND a.wh <> 10 \
+             WHERE a.o = p)",
+            &["2", "3", "4", "7", "NULL"],
+        ),
+        // No row passes it.
+        (
+            "p IN (SELECT a.o FROM sales a JOIN sales b ON a.o = b.o AND a.wh > 30)",
+            &[],
+        ),
+    ];
+    for (condition, expected) in cases {
+        let sql = format!("SELECT p FROM probe WHERE {condition} ORDER BY p NULLS LAST");
+        assert_eq!(first_column(&conn, &sql).await, expected, "{sql}");
+        let plan = first_column(&conn, &format!("EXPLAIN {sql}"))
+            .await
+            .join("\n");
+        assert!(
+            !plan.contains("Join: Inner"),
+            "the build still expands the join: {sql}\n{plan}"
+        );
+    }
+}

@@ -25,7 +25,9 @@
 //!   through the execution-side cast path. This is explicitly
 //!   allowed by the spec ("If no signature, leave as-is"). A
 //!   follow-up change that lifts `FunctionSignature` into
-//!   `arneb-common` will re-enable this.
+//!   `arneb-common` will re-enable this. `mod(a, b)` is the exception:
+//!   it is `a % b`, and its arguments are coerced like that operator's
+//!   operands.
 //! - **Schema recomputation** for `Projection`/`Aggregate`: the
 //!   existing `QueryPlanner::expr_to_column_info` already produces
 //!   the widened-supertype output, so inserting internal `Cast`s
@@ -461,6 +463,27 @@ fn coerce_order_by(
     Ok(Some(Box::new(out)))
 }
 
+/// `mod(a, b)` is `a % b`, so its arguments take the types of that
+/// operator's operands. Any other number of arguments is left for the
+/// function to reject. Out of line so the recursive `coerce_expr` frame
+/// stays small.
+#[inline(never)]
+fn coerce_mod_args(
+    args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    location: Option<arneb_common::error::Location>,
+    ctx: &mut AnalyzerContext,
+) -> Result<Vec<PlanExpr>, PlanError> {
+    match <[PlanExpr; 2]>::try_from(args) {
+        Ok([left, right]) => {
+            let op = ast::BinaryOp::Modulo;
+            let (left, right) = unify_binary_operands(left, right, &op, schema, location, ctx)?;
+            Ok(vec![left, right])
+        }
+        Err(args) => Ok(args),
+    }
+}
+
 fn coerce_expr(
     expr: PlanExpr,
     schema: &[ColumnInfo],
@@ -612,6 +635,9 @@ fn coerce_expr(
             {
                 let arg = args.remove(0);
                 args.insert(0, pad_char_operand(arg, schema));
+            }
+            if name.eq_ignore_ascii_case("mod") {
+                args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
             }
             let order_by = coerce_order_by(order_by, schema, ctx)?;
             Ok(PlanExpr::Function {
@@ -2925,6 +2951,33 @@ mod tests {
         };
         let (_, ctx) = run_with_ctx(plan).unwrap();
         assert_eq!(ctx.param_types.get(&1), Some(&DataType::Utf8));
+    }
+
+    #[test]
+    fn mod_with_a_parameter_has_no_type_until_it_is_bound() {
+        // SELECT k FROM t WHERE mod(k, $1) = 1, with k INTEGER.
+        let schema = vec![ColumnInfo {
+            name: "k".into(),
+            data_type: DataType::Int32,
+            nullable: true,
+        }];
+        // A bound integer is a BIGINT literal, so INTEGER would be wrong.
+        let call = PlanExpr::Function {
+            order_by: None,
+            name: "mod".into(),
+            args: vec![col(0, "k"), param(1)],
+            distinct: false,
+            span: None,
+        };
+        assert_eq!(plan_expr_type(&call, &schema), None);
+        let predicate = PlanExpr::BinaryOp {
+            left: Box::new(call),
+            op: ast::BinaryOp::Eq,
+            right: Box::new(lit(ScalarValue::Int64(1))),
+            span: None,
+        };
+        let (_, ctx) = run_with_ctx(filter(scan(schema), predicate)).unwrap();
+        assert_eq!(ctx.param_types.get(&1), Some(&DataType::Int32));
     }
 
     #[test]

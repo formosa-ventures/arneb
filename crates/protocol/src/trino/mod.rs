@@ -551,10 +551,12 @@ async fn submit(
     let session = ClientSession::from_headers(&headers, user.as_ref().map(|Extension(u)| u));
     let id = new_query_id(&state.counter);
     let slug = format!("y{}", uuid::Uuid::new_v4().simple());
-    let tracker_id =
-        state
-            .tracker
-            .create_query_from(sql.clone(), "trino", Some(session.user.clone()));
+    let tracker_id = state.tracker.create_query_tagged(
+        sql.clone(),
+        "trino",
+        Some(session.user.clone()),
+        session.tags.clone(),
+    );
     let (done, _) = watch::channel(false);
     let reads = only_reads(&session, &sql);
     let query = Arc::new(Query {

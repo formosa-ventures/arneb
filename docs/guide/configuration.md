@@ -467,11 +467,37 @@ ORDER BY created DESC;
 | `rows` | Rows returned, once finished |
 | `created`, `started`, `end` | Timestamps (UTC) |
 | `error_message` | Why it failed, including statement timeouts and admission refusals |
-| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. Agent API statements and MCP tool calls set them (see [Agent Query API](#agent-query-api)) |
+| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. See [Query tags](#query-tags) |
 
 The Web UI's query list (`/api/v1/queries`) shows the same history.
 `system.runtime.queries` is a snapshot taken when the statement starts, and
 it cannot be joined with other catalogs' tables.
+
+### Query tags
+
+A client can say who it is and what a query is for. The tags are shown in
+`system.runtime.queries`, the queries API and the audit entry of a kill
+(`query.cancel`):
+
+| Client | How it sets tags |
+|---|---|
+| `/api/v2/statements` | The request's [`tags`](/guide/http-api#submit-and-poll) |
+| MCP | `submit_query`'s `tags`; `agent=<client name>` unless the call names an `agent` |
+| pgwire | `SET arneb.query_tags = 'agent=claude-code,task=report'`. The connection's `application_name` (also with `SET`) is the tag `application_name` |
+| Trino | `X-Trino-Client-Tags` (`trino --client-tags agent=claude-code,etl`); an entry without `=` gets the value `true`. `X-Trino-Source` is the tag `source` |
+
+```sql
+SELECT query_id, "user", tags FROM system.runtime.queries WHERE tags LIKE '%agent=claude-code%';
+```
+
+- At most 16 tags; keys of 1 to 64 ASCII letters, digits, `_`, `-` or `.`;
+  values of 1 to 256 bytes. `SET arneb.query_tags` and the agent API refuse
+  anything else. Trino headers and startup parameters never make a query
+  fail: other characters become `_`, and what is too long or too many is cut.
+- A pgwire session keeps its tags until it sets or resets them (`RESET ALL`
+  included).
+- Clients choose their own tags, so use them to find queries, not to decide
+  who may do what.
 
 ## Table Registration
 

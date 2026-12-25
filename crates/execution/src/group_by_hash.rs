@@ -1394,7 +1394,8 @@ impl<'a> TypedGroupCol<'a> {
             TypedGroupCol::Boolean(a) => a.is_null(row),
             TypedGroupCol::Date32(a) => a.is_null(row),
             TypedGroupCol::Decimal128(a, _, _) => a.is_null(row),
-            TypedGroupCol::Generic(a) => a.is_null(row),
+            // A `NullArray` (`GROUP BY NULL`) has no validity buffer.
+            TypedGroupCol::Generic(a) => a.data_type().is_null() || a.is_null(row),
         }
     }
 }
@@ -1529,6 +1530,15 @@ mod tests {
             assert_eq!(ids, vec![0, 0, 1]);
             assert_eq!(gbh.num_groups(), 2);
         }
+    }
+
+    /// `GROUP BY NULL, k` when it spills.
+    #[test]
+    fn partitions_rows_with_a_null_typed_key() {
+        let null = arrow::array::new_null_array(&arrow::datatypes::DataType::Null, 3);
+        let k: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 1]));
+        let p = group_partition_assignments(&[null, k], 16).unwrap();
+        assert_eq!(p[0], p[2]);
     }
 
     #[test]

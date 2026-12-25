@@ -1568,7 +1568,8 @@ impl DataSource for TextFilesDataSource {
             .unwrap_or_else(crate::file::scan_default_batch_size);
         let decoder_error =
             |e: arrow::error::ArrowError| ExecutionError::InvalidOperation(e.to_string());
-        // CSV read by name: how each output column comes from the file.
+        // CSV read by name, and JSON with a column projected more than once:
+        // how each output column comes from the file.
         let mut adapter: Option<Vec<ColumnSource>> = None;
         let (label, decoder) = match &self.format {
             FilesFormat::Csv(options) if self.union_by_name => {
@@ -1600,7 +1601,25 @@ impl DataSource for TextFilesDataSource {
                 // schema reads only those keys, and others are skipped.
                 // A key inferred as text because its values mix numbers,
                 // booleans and strings reads them all as text (`1` as '1').
-                let decoder = arrow_json::ReaderBuilder::new(output_schema.clone())
+                let mut read_schema = output_schema.clone();
+                if let Some(projection) = &ctx.projection {
+                    let mut read = projection.clone();
+                    read.sort_unstable();
+                    read.dedup();
+                    // The decoder fills only the first field of a name, so a
+                    // column projected more than once is decoded once and
+                    // repeated from there.
+                    if read.len() < projection.len() {
+                        read_schema = Arc::new(full_schema.project(&read).map_err(decoder_error)?);
+                        adapter = Some(
+                            projection
+                                .iter()
+                                .map(|i| ColumnSource::File(read.partition_point(|r| r < i)))
+                                .collect(),
+                        );
+                    }
+                }
+                let decoder = arrow_json::ReaderBuilder::new(read_schema)
                     .with_batch_size(batch_size)
                     .with_strict_mode(false)
                     .with_coerce_primitive(true)

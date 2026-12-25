@@ -9,7 +9,7 @@ the v0.3.x work.
 
 | Item | Status |
 |---|---|
-| Memory accounting at SF30 | Under a per-query limit, aggregates (v0.3.3) and sorts, joins and window functions (v0.3.4) spill instead of failing, Parquet scans wait for room (v0.3.4), and more of a query's memory is reserved on the pool. Left: validating this under a limit at SF30, the memory still outside the pool (decoded batches in flight and the rows a `UNION`, `INTERSECT` or `EXCEPT` keeps among it), and validating tracked memory against RSS at SF30 and the SF100 spill smoke. See the [known limitations](/guide/production-checklist). |
+| Memory accounting | Under a per-query limit, aggregates, sorts, joins and window functions spill instead of failing, and since v0.3.6 set operations and the batches between operators count against it. The SF30 queries that used to run out of memory or fail under a limit now pass and match Trino. Left: spilling `DISTINCT` aggregates and set operations, counting the output of `GROUP BY ROLLUP`, and the SF100 spill smoke. See the [known limitations](/guide/production-checklist#_10-known-limitations). |
 | Production on a real deployment | The [production checklist](/guide/production-checklist) exists; walking it on a real team deployment remains. |
 | Join pushdown | Done for `INNER` and key-only `LEFT` joins within one PostgreSQL or MySQL catalog ([PostgreSQL](/connectors/postgresql#join-pushdown), [MySQL](/connectors/mysql#join-pushdown), off by default there). Left: TopN over a pushed join, `RIGHT`/`FULL` joins. |
 
@@ -17,8 +17,8 @@ the v0.3.x work.
 
 | Release | Planned |
 |---|---|
-| next | **Publishing the [Python](/guide/python) package** to PyPI (it shipped in 0.3.2; build it from a checkout until then). **Packaging**: Homebrew, an install script, prebuilt binaries. **Typed clients** generated from the [OpenAPI document](/guide/http-api#openapi). The rest of the **guardrails for agents**: read-only API tokens, auditing agent statements, and tags from Trino and pgwire clients. [`arneb admin`](/guide/admin-cli), the OpenAPI document and the first [agent guardrails](/guide/configuration#agent-guardrails) (read-only, scan-byte budgets, query tags) shipped in 0.3.5. |
-| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC; a **persistent local database** (`Connection::open("analytics.arneb")`). |
+| next | **Publishing the [Python](/guide/python) package** to PyPI (it shipped in 0.3.2; build it from a checkout until then), with wheels on each release. **Packaging**: `.deb` and `.rpm` packages; the binaries, install script and Homebrew formula are [there](/guide/install). The rest of the **guardrails for agents**: read-only API tokens, auditing agent statements, and tags from Trino and pgwire clients. |
+| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC. The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: views, compaction of many small `INSERT` files, and `arneb mcp` over a database. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
 
 ## After Phase 3
 

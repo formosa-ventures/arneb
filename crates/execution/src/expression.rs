@@ -1165,7 +1165,7 @@ fn typed_cmp<T: arrow::array::Datum>(
 }
 
 /// Evaluate a binary operation (arithmetic, comparison, logical, string).
-fn evaluate_binary_op(
+pub(crate) fn evaluate_binary_op(
     left: &ArrayRef,
     op: &ast::BinaryOp,
     right: &ArrayRef,

@@ -1420,6 +1420,187 @@ async fn abs_ceil_and_floor_of_decimals_keep_a_decimal() {
     );
 }
 
+/// `mod(a, b)` is `a % b`, as in Trino (#591): the exact value, in the type
+/// both arguments share. It went through DOUBLE and took its first
+/// argument's type, so a large BIGINT lost its low digits and
+/// `mod(7, 0.3)` was 0.
+#[tokio::test]
+async fn mod_has_the_value_and_type_of_the_percent_operator() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql(
+        "CREATE TABLE t AS SELECT CAST(-7 AS TINYINT) y, CAST(-7 AS SMALLINT) s, \
+         CAST(-7 AS INTEGER) i, CAST(-7 AS BIGINT) b, \
+         CAST(9223372036854775807 AS BIGINT) big, \
+         CAST(-7.25 AS DECIMAL(7, 2)) d, CAST(3.125 AS DECIMAL(9, 3)) e, \
+         CAST('12345678901234567.01' AS DECIMAL(19, 2)) wide, \
+         CAST(-7.5 AS REAL) r, CAST(-7.5 AS DOUBLE) f",
+    )
+    .await
+    .unwrap();
+    for (a, b, data_type, value) in [
+        // A DOUBLE does not hold every integer past 2^53.
+        ("big", "10", "Int64", "7"),
+        ("9007199254740993", "2", "Int64", "1"),
+        ("-9007199254740993", "2", "Int64", "-1"),
+        ("7311112223334445557", "16", "Int64", "5"),
+        ("wide", "1", "Decimal128(12, 2)", "0.01"),
+        // Two types: the result is in the one that holds both.
+        ("y", "CAST(4 AS TINYINT)", "Int8", "-3"),
+        ("y", "CAST(4 AS SMALLINT)", "Int16", "-3"),
+        ("s", "CAST(4 AS INTEGER)", "Int32", "-3"),
+        ("i", "CAST(4 AS INTEGER)", "Int32", "-3"),
+        ("i", "CAST(4 AS BIGINT)", "Int64", "-3"),
+        ("b", "CAST(4 AS INTEGER)", "Int64", "-3"),
+        ("i", "3", "Int64", "-1"),
+        ("7", "0.3", "Decimal128(1, 1)", "0.1"),
+        ("i", "e", "Decimal128(9, 3)", "-0.750"),
+        ("b", "e", "Decimal128(9, 3)", "-0.750"),
+        ("d", "3", "Decimal128(7, 2)", "-1.25"),
+        ("d", "e", "Decimal128(8, 3)", "-1.000"),
+        ("i", "CAST(2.5 AS DOUBLE)", "Float64", "-2.0"),
+        ("d", "CAST(2.5 AS DOUBLE)", "Float64", "-2.25"),
+        ("r", "CAST(2 AS REAL)", "Float32", "-1.5"),
+        ("r", "i", "Float32", "-0.5"),
+        ("r", "CAST(2 AS DOUBLE)", "Float64", "-1.5"),
+        ("f", "2", "Float64", "-1.5"),
+    ] {
+        let result = conn
+            .sql(&format!("SELECT mod({a}, {b}), {a} % {b} FROM t"))
+            .await
+            .unwrap_or_else(|e| panic!("mod({a}, {b}): {e}"));
+        assert_eq!(
+            column_types(&result),
+            [data_type, data_type],
+            "mod({a}, {b})"
+        );
+        let values: Vec<String> = result.batches()[0]
+            .columns()
+            .iter()
+            .map(|c| arrow::util::display::array_value_to_string(c, 0).unwrap())
+            .collect();
+        assert_eq!(values, [value, value], "mod({a}, {b})");
+    }
+
+    // The column is named after the call, not after the operator.
+    let result = conn
+        .sql("SELECT mod(i, 3), mod(d, e) FROM t")
+        .await
+        .unwrap();
+    let schema = result.batches()[0].schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["mod(i, 3)", "mod(d, e)"]);
+}
+
+/// `mod` works wherever an expression does (#591). Outside a select list it
+/// failed on every type but DOUBLE: as a grouping key, in a comparison, and
+/// under an aggregate.
+#[tokio::test]
+async fn mod_works_as_a_key_in_a_filter_and_under_an_aggregate() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE n AS SELECT * FROM (VALUES (1, 1.50), (2, 4.25), (4, NULL)) v(k, d)")
+        .await
+        .unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT mod(k, 3) FROM n GROUP BY mod(k, 3) ORDER BY 1",
+            vec!["1", "2"],
+        ),
+        (
+            "SELECT count(*), mod(k, 3) FROM n GROUP BY mod(k, 3) ORDER BY mod(k, 3)",
+            vec!["2", "1"],
+        ),
+        ("SELECT CAST(sum(mod(k, 3)) AS VARCHAR) FROM n", vec!["4"]),
+        (
+            "SELECT CAST(count(DISTINCT mod(k, 3)) AS VARCHAR) FROM n",
+            vec!["2"],
+        ),
+        (
+            "SELECT CAST(sum(mod(d, 3)) AS VARCHAR) FROM n",
+            vec!["2.75"],
+        ),
+        (
+            "SELECT CAST(avg(mod(d, 3)) AS VARCHAR) FROM n",
+            vec!["1.38"],
+        ),
+        (
+            "SELECT CAST(k AS VARCHAR) FROM n WHERE mod(k, 3) = 1 ORDER BY k",
+            vec!["1", "4"],
+        ),
+        (
+            "SELECT CAST(k AS VARCHAR) FROM n WHERE mod(d, 3) < 1.5 ORDER BY k",
+            vec!["2"],
+        ),
+        (
+            "SELECT CAST(k AS VARCHAR) FROM n ORDER BY mod(k, 3) DESC, k DESC",
+            vec!["2", "4", "1"],
+        ),
+        (
+            "SELECT CAST(a.k AS VARCHAR) FROM n a JOIN n b ON mod(a.k, 3) = b.k ORDER BY a.k",
+            vec!["1", "2", "4"],
+        ),
+    ] {
+        let result = conn.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(first_column(&result), expected, "{sql}");
+    }
+}
+
+/// A zero divisor is an error for integers and DECIMAL and NaN for DOUBLE
+/// and REAL, and a NULL on either side gives NULL, as for `%` (#591). `mod`
+/// returned NULL for every zero divisor and failed on a bare NULL.
+#[tokio::test]
+async fn mod_by_zero_and_with_null_is_that_of_the_percent_operator() {
+    let conn = Connection::open_in_memory().unwrap();
+    for expr in [
+        "mod(5, 0)",
+        "mod(CAST(5 AS INTEGER), CAST(0 AS SMALLINT))",
+        "mod(1.5, 0)",
+        "mod(5, 0.0)",
+    ] {
+        match conn.sql(&format!("SELECT {expr}")).await {
+            Err(Error::Query(e)) => assert_eq!(e.sqlstate(), "22012", "{expr}: {e}"),
+            Err(e) => panic!("{expr}: {e}"),
+            Ok(r) => panic!("{expr} is {:?}", first_column(&r)),
+        }
+    }
+    for (expr, expected) in [
+        ("mod(CAST(5 AS DOUBLE), 0)", "NaN"),
+        ("mod(5, CAST(0 AS DOUBLE))", "NaN"),
+        ("mod(CAST(5 AS REAL), CAST(0 AS REAL))", "NaN"),
+        ("mod(NULL, 3)", ""),
+        ("mod(5, NULL)", ""),
+        ("mod(CAST(NULL AS BIGINT), 0)", ""),
+        ("mod(CAST(NULL AS DECIMAL(7, 2)), 3)", ""),
+        ("try(mod(5, 0))", ""),
+    ] {
+        let result = conn
+            .sql(&format!("SELECT {expr}"))
+            .await
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(first_column(&result), [expected], "{expr}");
+    }
+    // Rows a guard leaves out are not divided.
+    for (sql, expected) in [
+        (
+            "SELECT CAST(CASE WHEN n <> 0 THEN mod(k, n) ELSE -1 END AS VARCHAR) \
+             FROM (VALUES (5, 0), (5, 3)) v(k, n) ORDER BY n",
+            vec!["-1", "2"],
+        ),
+        (
+            "SELECT CAST(n AS VARCHAR) FROM (VALUES (5, 0), (5, 3)) v(k, n) \
+             WHERE n <> 0 AND mod(k, n) = 2",
+            vec!["3"],
+        ),
+    ] {
+        let result = conn.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(first_column(&result), expected, "{sql}");
+    }
+    let e = conn.sql("SELECT mod(5)").await.unwrap_err().to_string();
+    assert!(
+        e.to_lowercase().contains("mod") && e.contains("2 arguments"),
+        "{e}"
+    );
+}
+
 /// `-9223372036854775808` is i64::MIN as a BIGINT literal, as in Trino,
 /// wherever a literal can appear; the unsigned magnitude stays an error.
 #[tokio::test]

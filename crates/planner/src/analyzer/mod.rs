@@ -155,43 +155,7 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
             } else {
                 let lt = plan_expr_type(left, schema)?;
                 let rt = plan_expr_type(right, schema)?;
-                // `date - date` is a number of days (PostgreSQL). An
-                // untyped string literal side is coerced to DATE.
-                if is_date_difference(op, left, &lt, right, &rt) {
-                    return Some(DataType::Int32);
-                }
-                // `date ± integer days` stays DATE (the executor's
-                // `date_int_mix` path).
-                let date_and_int = matches!(
-                    (&lt, &rt),
-                    (DataType::Date32, DataType::Int32 | DataType::Int64)
-                        | (DataType::Int32 | DataType::Int64, DataType::Date32)
-                );
-                if date_and_int && matches!(op, ast::BinaryOp::Plus | ast::BinaryOp::Minus) {
-                    return Some(DataType::Date32);
-                }
-                // An untyped string literal takes the numeric operand's
-                // type (see `TypeCoercion`).
-                if is_untyped_string_literal(left) && is_numeric_type(&rt) {
-                    return Some(rt);
-                }
-                if is_untyped_string_literal(right) && is_numeric_type(&lt) {
-                    return Some(lt);
-                }
-                // Decimal arithmetic has its own (Trino) result type.
-                if let Some((l, r)) = decimal_arithmetic_operands(left, &lt, right, &rt) {
-                    let (precision, scale) = coercion_matrix::decimal_arithmetic_type(op, l, r)?;
-                    return Some(DataType::Decimal128 { precision, scale });
-                }
-                // Other arithmetic: widen to the common supertype.
-                coercion_matrix::common_supertype(
-                    &lt,
-                    &rt,
-                    coercion_matrix::CoercionSite::Binary {
-                        left_is_literal: is_literal_like(left),
-                        right_is_literal: is_literal_like(right),
-                    },
-                )
+                arithmetic_type(op, left, lt, right, rt)
             }
         }
         PlanExpr::UnaryOp {
@@ -274,6 +238,55 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
         PlanExpr::GetField(pair) => get_field_result_type(&pair.0, &pair.1, schema),
         PlanExpr::Wildcard => None,
     }
+}
+
+/// The type of `left op right` for an arithmetic `op`, where the operands
+/// have the types `lt` and `rt`.
+#[inline(never)]
+fn arithmetic_type(
+    op: &ast::BinaryOp,
+    left: &PlanExpr,
+    lt: DataType,
+    right: &PlanExpr,
+    rt: DataType,
+) -> Option<DataType> {
+    // `date - date` is a number of days (PostgreSQL). An
+    // untyped string literal side is coerced to DATE.
+    if is_date_difference(op, left, &lt, right, &rt) {
+        return Some(DataType::Int32);
+    }
+    // `date ± integer days` stays DATE (the executor's
+    // `date_int_mix` path).
+    let date_and_int = matches!(
+        (&lt, &rt),
+        (DataType::Date32, DataType::Int32 | DataType::Int64)
+            | (DataType::Int32 | DataType::Int64, DataType::Date32)
+    );
+    if date_and_int && matches!(op, ast::BinaryOp::Plus | ast::BinaryOp::Minus) {
+        return Some(DataType::Date32);
+    }
+    // An untyped string literal takes the numeric operand's
+    // type (see `TypeCoercion`).
+    if is_untyped_string_literal(left) && is_numeric_type(&rt) {
+        return Some(rt);
+    }
+    if is_untyped_string_literal(right) && is_numeric_type(&lt) {
+        return Some(lt);
+    }
+    // Decimal arithmetic has its own (Trino) result type.
+    if let Some((l, r)) = decimal_arithmetic_operands(left, &lt, right, &rt) {
+        let (precision, scale) = coercion_matrix::decimal_arithmetic_type(op, l, r)?;
+        return Some(DataType::Decimal128 { precision, scale });
+    }
+    // Other arithmetic: widen to the common supertype.
+    coercion_matrix::common_supertype(
+        &lt,
+        &rt,
+        coercion_matrix::CoercionSite::Binary {
+            left_is_literal: is_literal_like(left),
+            right_is_literal: is_literal_like(right),
+        },
+    )
 }
 
 /// The type of `array[i]`: the element type of a `List` operand.
@@ -630,10 +643,16 @@ pub(crate) fn function_return_type(
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),
-        "MOD" => args
-            .first()
-            .and_then(|a| plan_expr_type(a, schema))
-            .or(Some(DataType::Int64)),
+        // `mod(a, b)` is `a % b` and has its type: also none while an
+        // argument, such as an unbound parameter, has none.
+        "MOD" => {
+            let [left, right] = args else {
+                return None;
+            };
+            let lt = plan_expr_type(left, schema)?;
+            let rt = plan_expr_type(right, schema)?;
+            arithmetic_type(&ast::BinaryOp::Modulo, left, lt, right, rt)
+        }
         "SIGN" | "TRUNCATE" => args
             .first()
             .and_then(|a| plan_expr_type(a, schema))
@@ -710,6 +729,26 @@ pub fn integral_decimal_type(precision: u8, scale: i8) -> DataType {
             scale: 0,
         }
     }
+}
+
+/// The type of `mod(a, b)`, which is `a % b`, for two columns of these
+/// types, or `None` when `%` does not take them. Shared with the
+/// execution-side implementation so the planned and evaluated types always
+/// agree.
+pub fn modulo_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    // A column stands in for each argument: only literals are typed by value.
+    let column = PlanExpr::Column {
+        index: 0,
+        name: String::new(),
+        span: None,
+    };
+    arithmetic_type(
+        &ast::BinaryOp::Modulo,
+        &column,
+        left.clone(),
+        &column,
+        right.clone(),
+    )
 }
 
 fn is_integer_type(t: &DataType) -> bool {

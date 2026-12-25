@@ -268,20 +268,8 @@ fn analyze_plan(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> Result<LogicalP
         } => {
             let left = analyze_plan(*left, ctx)?;
             let right = analyze_plan(*right, ctx)?;
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            // Keys are evaluated against their respective inputs, so
-            // we unify the PAIR's types via a synthetic binary site.
-            let left_key = coerce_expr(left_key, &left_schema, ctx)?;
-            let right_key = coerce_expr(right_key, &right_schema, ctx)?;
-            let residual = match residual {
-                Some(r) => {
-                    let mut combined = left_schema.clone();
-                    combined.extend(right_schema.iter().cloned());
-                    Some(coerce_expr(r, &combined, ctx)?)
-                }
-                None => None,
-            };
+            let (left_key, right_key, residual) =
+                coerce_semi_join_condition(&left, &right, left_key, right_key, residual, ctx)?;
             Ok(LogicalPlan::SemiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -302,18 +290,8 @@ fn analyze_plan(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> Result<LogicalP
         } => {
             let left = analyze_plan(*left, ctx)?;
             let right = analyze_plan(*right, ctx)?;
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            let left_key = coerce_expr(left_key, &left_schema, ctx)?;
-            let right_key = coerce_expr(right_key, &right_schema, ctx)?;
-            let residual = match residual {
-                Some(r) => {
-                    let mut combined = left_schema.clone();
-                    combined.extend(right_schema.iter().cloned());
-                    Some(coerce_expr(r, &combined, ctx)?)
-                }
-                None => None,
-            };
+            let (left_key, right_key, residual) =
+                coerce_semi_join_condition(&left, &right, left_key, right_key, residual, ctx)?;
             Ok(LogicalPlan::AntiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -391,6 +369,58 @@ fn analyze_plan(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> Result<LogicalP
         | LogicalPlan::DropView { .. }
         | LogicalPlan::OneRow) => Ok(leaf),
     }
+}
+
+/// Coerces the keys and the residual of a semi or anti join. The operator
+/// compares the keys by typed value, so they get the types of the operands of
+/// `left_key = right_key`, or the type mismatch of that comparison. Each key
+/// reads the columns of its own input: the right one is moved to the joined
+/// layout for the comparison, and back.
+///
+/// Out of line so the recursive `analyze_plan` frame stays small.
+#[inline(never)]
+fn coerce_semi_join_condition(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    left_key: PlanExpr,
+    right_key: PlanExpr,
+    residual: Option<PlanExpr>,
+    ctx: &mut AnalyzerContext,
+) -> Result<(PlanExpr, PlanExpr, Option<PlanExpr>), PlanError> {
+    let mut schema = left.schema();
+    let left_width = schema.len();
+    let left_key = coerce_expr(left_key, &schema, ctx)?;
+    let right_schema = right.schema();
+    let right_key = coerce_expr(right_key, &right_schema, ctx)?;
+    schema.extend(right_schema);
+
+    let location = left_key
+        .best_span()
+        .or_else(|| right_key.best_span())
+        .map(|s| s.start);
+    let (left_key, right_key) = unify_binary_operands(
+        left_key,
+        move_columns(right_key, &|index| index + left_width),
+        &ast::BinaryOp::Eq,
+        &schema,
+        location,
+        ctx,
+    )?;
+    let right_key = move_columns(right_key, &|index| index - left_width);
+    let residual = residual.map(|r| coerce_expr(r, &schema, ctx)).transpose()?;
+    Ok((left_key, right_key, residual))
+}
+
+/// `expr` with every column reference moved to `to(index)`.
+fn move_columns(expr: PlanExpr, to: &dyn Fn(usize) -> usize) -> PlanExpr {
+    walk_expr(expr, &mut |expr| match expr {
+        PlanExpr::Column { index, name, span } => PlanExpr::Column {
+            index: to(index),
+            name,
+            span,
+        },
+        other => other,
+    })
 }
 
 /// Out of line so the recursive `analyze_plan` frame stays small.
@@ -3148,5 +3178,98 @@ mod tests {
             other => panic!("expected Projection, got {other:?}"),
         }
         assert!(matches!(&inputs[1], LogicalPlan::TableScan { .. }));
+    }
+
+    /// A semi and an anti join of `l(a INTEGER, b BIGINT)` with
+    /// `r(c BIGINT, d <key type>)` on `a = d`, coerced: the left key, the
+    /// right key and the residual (`b <> c`) of each.
+    fn coerced_semi_joins(key: DataType) -> Vec<(PlanExpr, PlanExpr, Option<PlanExpr>)> {
+        let column = |name: &str, data_type: DataType| ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+        };
+        let left = scan(vec![
+            column("a", DataType::Int32),
+            column("b", DataType::Int64),
+        ]);
+        let right = scan(vec![column("c", DataType::Int64), column("d", key)]);
+        let residual = PlanExpr::BinaryOp {
+            left: Box::new(col(1, "b")),
+            op: ast::BinaryOp::NotEq,
+            right: Box::new(col(2, "c")),
+            span: None,
+        };
+        let plans = [
+            LogicalPlan::SemiJoin {
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+                left_key: col(0, "a"),
+                right_key: col(1, "d"),
+                residual: Some(residual.clone()),
+                dynamic_filter_ids: Vec::new(),
+                probe_side_filter_ids: Vec::new(),
+            },
+            LogicalPlan::AntiJoin {
+                left: Box::new(left),
+                right: Box::new(right),
+                left_key: col(0, "a"),
+                right_key: col(1, "d"),
+                residual: Some(residual),
+                probe_side_filter_ids: Vec::new(),
+            },
+        ];
+        plans
+            .into_iter()
+            .map(|plan| match run(plan).unwrap() {
+                LogicalPlan::SemiJoin {
+                    left_key,
+                    right_key,
+                    residual,
+                    ..
+                }
+                | LogicalPlan::AntiJoin {
+                    left_key,
+                    right_key,
+                    residual,
+                    ..
+                } => (left_key, right_key, residual),
+                other => panic!("still a semi or anti join: {other}"),
+            })
+            .collect()
+    }
+
+    /// The keys of `a IN (SELECT d ...)` get the common type of `a = d`. The
+    /// right key still reads its own input, where `d` is column 1, and the
+    /// residual the joined row, where `c` is column 2.
+    #[test]
+    fn semi_join_keys_of_two_types_get_one_type() {
+        for (key, common) in [
+            (DataType::Int64, DataType::Int64),
+            (DataType::Float64, DataType::Float64),
+            (dec(12, 2), dec(12, 2)),
+        ] {
+            for (left_key, right_key, residual) in coerced_semi_joins(key) {
+                assert_eq!(left_key, cast_to(&common, col(0, "a")));
+                assert_eq!(right_key, col(1, "d"));
+                let Some(PlanExpr::BinaryOp { left, right, .. }) = residual else {
+                    panic!("the residual is a comparison: {residual:?}");
+                };
+                assert_eq!((*left, *right), (col(1, "b"), col(2, "c")));
+            }
+        }
+        // Both keys are cast when neither has the common type.
+        for (left_key, right_key, _) in coerced_semi_joins(dec(5, 2)) {
+            assert_eq!(left_key, cast_to(&dec(12, 2), col(0, "a")));
+            assert_eq!(right_key, cast_to(&dec(12, 2), col(1, "d")));
+        }
+    }
+
+    /// Plain columns as keys can be partitioned on and filter scans.
+    #[test]
+    fn semi_join_keys_of_one_type_stay_plain_columns() {
+        for (left_key, right_key, _) in coerced_semi_joins(DataType::Int32) {
+            assert_eq!((left_key, right_key), (col(0, "a"), col(1, "d")));
+        }
     }
 }

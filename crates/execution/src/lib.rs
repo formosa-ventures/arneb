@@ -78,4 +78,5 @@ pub use planner::{
 };
 pub use repartition::RepartitionExec;
 // QueryCoordinator is in the server crate (avoids execution↔rpc cycle)
+pub use scalar_subquery::{scalar_subquery_expr, scalar_subquery_value};
 pub use scan_context::{ConnectorCapabilities, DynamicFilterDomain, ScanContext};

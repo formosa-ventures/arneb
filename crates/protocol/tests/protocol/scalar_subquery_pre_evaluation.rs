@@ -191,3 +191,125 @@ async fn multi_row_subquery_inside_case_still_fails() {
         .expect_err("a scalar subquery returning several rows must fail");
     assert!(err.contains("at most one row"), "unexpected error: {err}");
 }
+
+/// A subquery without a value is a NULL of the subquery's type (#594): `max`
+/// over no rows, and no row at all. Around it, the query is planned with
+/// that type, so an untyped NULL failed with `mismatched types`.
+#[tokio::test]
+async fn a_subquery_without_a_value_is_a_null_of_its_type() {
+    for none in [
+        "(SELECT max(v) FROM t WHERE v > 100)",
+        "(SELECT v FROM t WHERE v > 100)",
+    ] {
+        for (sql, expected) in [
+            // Comparisons are unknown for every row.
+            ("SELECT count(*) FROM t WHERE v > {}", table(&[&["0"]])),
+            ("SELECT count(*) FROM t WHERE {} = v", table(&[&["0"]])),
+            (
+                "SELECT count(*) FROM t WHERE NOT (v < {})",
+                table(&[&["0"]]),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE v < {} OR k = 1",
+                table(&[&["1"]]),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE v BETWEEN 0 AND {}",
+                table(&[&["0"]]),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE v BETWEEN {} AND 100",
+                table(&[&["0"]]),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE v IN (10, {})",
+                table(&[&["1"]]),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE v NOT IN (10, {})",
+                table(&[&["0"]]),
+            ),
+            // A list this long is looked up in a hash set when it holds
+            // only literals; the NULL must not get lost there.
+            (
+                "SELECT count(*) FROM t WHERE v NOT IN \
+                 (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, {})",
+                table(&[&["0"]]),
+            ),
+            ("SELECT sum(v) FROM t HAVING sum(v) > {}", table(&[])),
+            // Arithmetic gives NULL.
+            ("SELECT count(*) FROM t WHERE v > 1 + {}", table(&[&["0"]])),
+            (
+                "SELECT k, v + {} FROM t WHERE k < 3 ORDER BY k",
+                table(&[&["1", "NULL"], &["2", "NULL"]]),
+            ),
+            (
+                "SELECT uk, -{} FROM u WHERE uk = 1",
+                table(&[&["1", "NULL"]]),
+            ),
+            // CASE takes its ELSE branch.
+            (
+                "SELECT CASE WHEN v > {} THEN 1 ELSE 0 END FROM t WHERE k = 1",
+                table(&[&["0"]]),
+            ),
+            (
+                "SELECT CASE {} WHEN 10 THEN 1 ELSE 0 END FROM t WHERE k = 1",
+                table(&[&["0"]]),
+            ),
+            // These worked before.
+            ("SELECT count(*) FROM t WHERE {} IS NULL", table(&[&["4"]])),
+            (
+                "SELECT COALESCE({}, 7) FROM u WHERE uk = 1",
+                table(&[&["7"]]),
+            ),
+        ] {
+            let sql = sql.replace("{}", none);
+            assert_eq!(run(&sql).await, Ok(expected), "{sql}");
+        }
+    }
+}
+
+/// The same for types other than integers.
+#[tokio::test]
+async fn a_null_subquery_of_each_type_compares_as_null() {
+    for (value, below) in [
+        ("'m'", "'a'"),
+        ("DATE '2020-06-01'", "DATE '1990-01-01'"),
+        (
+            "TIMESTAMP '2020-06-01 12:00:00'",
+            "TIMESTAMP '1990-01-01 00:00:00'",
+        ),
+        ("1.50", "0.10"),
+        ("CAST(1.5 AS DOUBLE)", "CAST(0.1 AS DOUBLE)"),
+        ("CAST(1.5 AS REAL)", "CAST(0.1 AS REAL)"),
+        ("CAST(3 AS SMALLINT)", "CAST(1 AS SMALLINT)"),
+        ("CAST(3 AS BIGINT)", "CAST(1 AS BIGINT)"),
+    ] {
+        for op in ["=", ">", "<="] {
+            let sql = format!(
+                "SELECT count(*) FROM (VALUES ({value})) x(a) WHERE a {op} \
+                 (SELECT max(b) FROM (VALUES ({value})) y(b) WHERE b < {below})"
+            );
+            assert_eq!(run(&sql).await, Ok(table(&[&["0"]])), "{sql}");
+        }
+    }
+    let like = "SELECT count(*) FROM (VALUES ('m')) x(a) WHERE a LIKE \
+                (SELECT max(b) FROM (VALUES ('m')) y(b) WHERE b < 'a')";
+    assert_eq!(run(like).await, Ok(table(&[&["0"]])), "{like}");
+}
+
+/// `(SELECT NULL)` has no type of its own, and is still a NULL.
+#[tokio::test]
+async fn an_untyped_null_subquery_is_null() {
+    for (sql, expected) in [
+        ("SELECT count(*) FROM t WHERE (SELECT NULL) IS NULL", "4"),
+        ("SELECT count(*) FROM t WHERE v > (SELECT NULL)", "0"),
+        (
+            "SELECT count(*) FROM t WHERE v = 10 OR v = (SELECT NULL)",
+            "1",
+        ),
+        ("SELECT COALESCE((SELECT NULL), 7) FROM u WHERE uk = 1", "7"),
+    ] {
+        assert_eq!(run(sql).await, Ok(table(&[&[expected]])), "{sql}");
+    }
+}

@@ -273,6 +273,7 @@ Limits:
 
 - `ROLLUP(...)` must be the whole GROUP BY clause: one ROLLUP, not mixed
   with plain keys, and no composite elements such as `ROLLUP((a, b), c)`.
+- At most 255 keys (256 grouping sets).
 - `CUBE` and `GROUPING SETS` are not supported.
 
 ## Arrays

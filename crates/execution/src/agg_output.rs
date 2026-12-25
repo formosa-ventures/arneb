@@ -151,15 +151,6 @@ impl OutputShape {
 pub(crate) trait OutputSource: Send {
     /// The next output batch, or `None` when the output is complete.
     fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError>;
-
-    /// Every remaining batch (ROLLUP levels, which combine their outputs).
-    fn drain(&mut self) -> Result<Vec<RecordBatch>, ExecutionError> {
-        let mut out = Vec::new();
-        while let Some(batch) = self.next_batch()? {
-            out.push(batch);
-        }
-        Ok(out)
-    }
 }
 
 /// Output already built (a global aggregate's single row).
@@ -330,6 +321,7 @@ impl OutputSource for GroupedOutput {
 
 /// What the `arneb::profile` event of an aggregate reports.
 pub(crate) struct ProfileInfo {
+    pub(crate) op: &'static str,
     pub(crate) started: Instant,
     pub(crate) partition: usize,
     pub(crate) n_input_partitions: usize,
@@ -369,7 +361,7 @@ impl AggregateOutputStream {
         })
     }
 
-    /// HashAggregateExec builds its state before its first batch, so the
+    /// An aggregate builds its state before its first batch, so the
     /// event carries the time to the first batch (the build) and to the
     /// last (build + output).
     fn report(&mut self) {
@@ -380,7 +372,7 @@ impl AggregateOutputStream {
         let elapsed_ms = self.profile.started.elapsed().as_millis() as u64;
         tracing::info!(
             target: "arneb::profile",
-            op = "HashAggregateExec",
+            op = self.profile.op,
             partition = self.profile.partition,
             elapsed_ms,
             first_batch_ms = self.first_batch_ms.unwrap_or(elapsed_ms),

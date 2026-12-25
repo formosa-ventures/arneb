@@ -51,6 +51,10 @@ pub struct MysqlConfig {
     pub aggregation_pushdown_enabled: bool,
     /// Run eligible `ORDER BY ... LIMIT` queries in MySQL.
     pub topn_pushdown_enabled: bool,
+    /// Run eligible joins between this catalog's tables in MySQL. Off by
+    /// default: without indexes on the join columns, MySQL's plan can be
+    /// slower than Arneb's own join.
+    pub join_pushdown_enabled: bool,
 }
 
 /// The refusal for a password inside the URL.
@@ -72,6 +76,7 @@ impl MysqlConfig {
             domain_compaction_threshold: arneb_rdbms::DEFAULT_DOMAIN_COMPACTION_THRESHOLD,
             aggregation_pushdown_enabled: true,
             topn_pushdown_enabled: true,
+            join_pushdown_enabled: false,
         }
     }
 
@@ -158,6 +163,7 @@ impl fmt::Debug for MysqlConfig {
                 &self.aggregation_pushdown_enabled,
             )
             .field("topn_pushdown_enabled", &self.topn_pushdown_enabled)
+            .field("join_pushdown_enabled", &self.join_pushdown_enabled)
             .finish()
     }
 }

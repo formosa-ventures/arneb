@@ -251,7 +251,10 @@ All gated per dialect capability, falling back to Arneb-side evaluation.
 - Join pushdown when both sides are in the same PostgreSQL/MySQL catalog.
   **Done for PostgreSQL `INNER` and key-only `LEFT` joins
   (`openspec/changes/pg-join-pushdown`)**, with the per-catalog switch
-  `join_pushdown_enabled`.
+  `join_pushdown_enabled`. **MySQL has aggregate and TopN pushdown
+  (`openspec/changes/mysql-agg-topn-pushdown`) and the same join pushdown
+  (`openspec/changes/mysql-join-pushdown`)**, behind the same three
+  switches (join pushdown is off by default for MySQL).
 
 **Acceptance**
 - `EXPLAIN` shows what was pushed; the remote query log shows the SQL.

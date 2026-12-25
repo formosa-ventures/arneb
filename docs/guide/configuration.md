@@ -586,8 +586,9 @@ password = "arneb"
 ```
 
 A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
-and `join_pushdown_enabled` (see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
-[TopN pushdown](/connectors/mysql#topn-pushdown) for its two switches). Its
+(see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown),
+[TopN pushdown](/connectors/mysql#topn-pushdown) and
+[join pushdown](/connectors/mysql#join-pushdown) for its three switches; join pushdown is off by default). Its
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See
 [MySQL](/connectors/mysql).

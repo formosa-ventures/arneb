@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arneb_catalog::{CatalogManager, TablePrivilege};
 use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
 use arneb_connectors::ConnectorRegistry;
@@ -20,6 +21,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_recursion::async_recursion;
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 /// Trait for distributed query execution. Implemented by QueryCoordinator
 /// in the server crate and injected into the protocol handler.
@@ -422,7 +424,7 @@ pub async fn execute_query_capped(
     let (logical_plan, analyzer_ctx) = planner.plan_statement_with_context(&statement).await?;
     let logical_plan = match (&row_cap, &statement) {
         (Some(cap), arneb_sql_parser::ast::Statement::Query { .. }) => {
-            cap_plan_rows(logical_plan, cap.rows)
+            with_planning_stack(|| cap_plan_rows(logical_plan, cap.rows))
         }
         _ => logical_plan,
     };
@@ -521,12 +523,12 @@ pub(crate) async fn execute_logical_plan(
             Ok(value) => value.parse::<usize>().ok().filter(|&bytes| bytes > 0),
             Err(_) => Some(1_000_000_000),
         });
-    register_data_sources(
+    planning_step(register_data_sources(
         &logical_plan,
         catalog_manager,
         connector_registry,
         &mut exec_ctx,
-    )
+    ))
     .await?;
 
     // Workers joining during planning cannot turn a local plan into a
@@ -543,7 +545,7 @@ pub(crate) async fn execute_logical_plan(
 
     // The plan before its scalar subqueries are resolved: on the distributed
     // path, a local physical plan of it gives the result's schema.
-    let schema_plan = logical_plan.clone();
+    let schema_plan = with_planning_stack(|| logical_plan.clone());
 
     // Step 3.5: Resolve scalar subqueries in expressions (pre-evaluate them)
     let logical_plan = if runs_nothing {
@@ -558,7 +560,8 @@ pub(crate) async fn execute_logical_plan(
         (runs_nothing, distributed_executor, &logical_plan)
     {
         if executor.has_workers() {
-            if let Some(text) = executor.explain((**input).clone(), &exec_ctx)? {
+            let input = with_planning_stack(|| (**input).clone());
+            if let Some(text) = executor.explain(input, &exec_ctx)? {
                 let local_plan = exec_ctx.create_physical_plan(&schema_plan)?;
                 let schema = Arc::new(arrow::datatypes::Schema::new(vec![
                     arrow::datatypes::Field::new("plan", arrow::datatypes::DataType::Utf8, false),
@@ -703,7 +706,7 @@ async fn resolve_project_set_subqueries(
     srfs: Vec<(SrfKind, PlanExpr)>,
     schema: Vec<arneb_common::types::ColumnInfo>,
 ) -> Result<LogicalPlan, ArnebError> {
-    let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, input)).await?;
+    let input = walk_plan_subqueries(ctx, distributed_executor, input).await?;
     let mut resolved = Vec::with_capacity(srfs.len());
     for (kind, expr) in srfs {
         let expr = resolve_expr_subqueries_distributed(ctx, distributed_executor, expr).await?;
@@ -752,14 +755,25 @@ async fn resolve_plan_subqueries(
         .await
 }
 
-async fn walk_plan_subqueries(
+/// Walks one level of `plan` and those below it, with room on the stack for
+/// each: this runs the subqueries it finds, so it is no [`planning_step`].
+fn walk_plan_subqueries<'a>(
+    ctx: &'a ExecutionContext,
+    distributed_executor: Option<&'a dyn DistributedExecutor>,
+    plan: LogicalPlan,
+) -> BoxFuture<'a, Result<LogicalPlan, ArnebError>> {
+    let level = walk_plan_level(ctx, distributed_executor, plan);
+    Box::pin(step_with_room(Box::pin(level)))
+}
+
+async fn walk_plan_level(
     ctx: &ExecutionContext,
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan, ArnebError> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             let predicate =
                 resolve_expr_subqueries_distributed(ctx, distributed_executor, predicate).await?;
             Ok(LogicalPlan::Filter {
@@ -772,7 +786,7 @@ async fn walk_plan_subqueries(
             exprs,
             schema,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             let mut resolved = Vec::with_capacity(exprs.len());
             for expr in exprs {
                 let r =
@@ -791,7 +805,7 @@ async fn walk_plan_subqueries(
             aggr_exprs,
             schema,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Aggregate {
                 input: Box::new(input),
                 group_by,
@@ -805,7 +819,7 @@ async fn walk_plan_subqueries(
             aggr_exprs,
             schema,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(input),
                 group_by,
@@ -814,7 +828,7 @@ async fn walk_plan_subqueries(
             })
         }
         LogicalPlan::Sort { input, order_by } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Sort {
                 input: Box::new(input),
                 order_by,
@@ -825,7 +839,7 @@ async fn walk_plan_subqueries(
             limit,
             offset,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Limit {
                 input: Box::new(input),
                 limit,
@@ -833,7 +847,7 @@ async fn walk_plan_subqueries(
             })
         }
         LogicalPlan::Window { input, functions } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Window {
                 input: Box::new(input),
                 functions,
@@ -856,13 +870,12 @@ async fn walk_plan_subqueries(
         LogicalPlan::UnionAll { inputs } => {
             let mut resolved = Vec::with_capacity(inputs.len());
             for input in inputs {
-                resolved
-                    .push(Box::pin(walk_plan_subqueries(ctx, distributed_executor, input)).await?);
+                resolved.push(walk_plan_subqueries(ctx, distributed_executor, input).await?);
             }
             Ok(LogicalPlan::UnionAll { inputs: resolved })
         }
         LogicalPlan::Distinct { input } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Distinct {
                 input: Box::new(input),
             })
@@ -874,8 +887,8 @@ async fn walk_plan_subqueries(
             condition,
             dynamic_filter_ids,
         } => {
-            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
             // A1.5 (2026-05-27): preserve cross-fragment DF
             // annotations. Stripping them here (previous behaviour)
             // silently broke A1.5 producers — the worker's
@@ -904,8 +917,8 @@ async fn walk_plan_subqueries(
             // (TPC-H Q22) never reach `resolve_scalar_subqueries`,
             // and FilterExec then panics with "scalar subquery requires
             // pre-evaluation at operator level".
-            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
             Ok(LogicalPlan::SemiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -925,8 +938,8 @@ async fn walk_plan_subqueries(
             residual,
             ..
         } => {
-            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
             Ok(LogicalPlan::AntiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -1042,9 +1055,8 @@ fn resolve_expr_subqueries_distributed_inner<'a>(
     ) {
         return resolve_array_contains_subqueries(ctx, executor, expr);
     }
-    Box::pin(resolve_expr_subqueries_distributed_body(
-        ctx, executor, expr,
-    ))
+    let level = resolve_expr_subqueries_distributed_body(ctx, executor, expr);
+    Box::pin(step_with_room(Box::pin(level)))
 }
 
 async fn resolve_expr_subqueries_distributed_body(
@@ -1062,14 +1074,16 @@ async fn resolve_expr_subqueries_distributed_body(
             }) {
                 return Ok(scalar_subquery_expr(value, &subplan, span));
             }
-            let subplan = Box::pin(walk_plan_subqueries(ctx, executor, *subplan)).await?;
+            let subplan = walk_plan_subqueries(ctx, executor, *subplan).await?;
             let Some(executor) = executor.filter(|_| is_uncorrelated(&subplan)) else {
                 return Ok(PlanExpr::ScalarSubquery {
                     subplan: Box::new(subplan),
                     span,
                 });
             };
-            let batches = executor.execute(subplan.clone(), ctx).await?;
+            let batches = executor
+                .execute(with_planning_stack(|| subplan.clone()), ctx)
+                .await?;
             let value = scalar_subquery_value(&batches)?;
             if let Some(key) = key {
                 let _ = SCALAR_RESULTS.try_with(|cache| cache.borrow_mut().insert(key, value.clone()));
@@ -1324,15 +1338,17 @@ fn scalar_cache_key(plan: &LogicalPlan) -> Option<Vec<u8>> {
             _ => true,
         }
     }
-    let value = serde_json::to_value(plan).ok()?;
-    if !reusable(&value) {
-        return None;
-    }
-    serde_json::to_vec(&value).ok()
+    with_planning_stack(|| {
+        let value = serde_json::to_value(plan).ok()?;
+        if !reusable(&value) {
+            return None;
+        }
+        serde_json::to_vec(&value).ok()
+    })
 }
 
 fn is_uncorrelated(plan: &LogicalPlan) -> bool {
-    plan_columns_in_range(plan)
+    with_planning_stack(|| plan_columns_in_range(plan))
 }
 
 fn plan_columns_in_range(plan: &LogicalPlan) -> bool {

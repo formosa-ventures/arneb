@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use arneb_common::stack::{join_chain, with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
 use arneb_common::DynamicFilterId;
 use arneb_sql_parser::ast;
@@ -68,7 +69,7 @@ pub struct DynamicFilterConsumer {
 /// user-visible descendant. The span field is excluded from `serde`
 /// serialization so `EXPLAIN (FORMAT JSON)` output stays
 /// position-independent.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum PlanExpr {
     /// A column reference resolved to its index in the input schema.
     Column {
@@ -257,6 +258,44 @@ pub enum PlanExpr {
         #[serde(skip)]
         span: Option<Span>,
     },
+}
+
+/// Not derived, to ask for room at every level: operators copy their
+/// expressions while a query runs, on threads with little stack.
+impl Clone for PlanExpr {
+    fn clone(&self) -> Self {
+        macro_rules! clone_variant {
+            ($($variant:ident { $($field:ident),+ })+) => {
+                match self {
+                    $(PlanExpr::$variant { $($field),+ } => PlanExpr::$variant {
+                        $($field: Clone::clone($field)),+
+                    },)+
+                    PlanExpr::ArrayElement(pair) => PlanExpr::ArrayElement(pair.clone()),
+                    PlanExpr::GetField(pair) => PlanExpr::GetField(pair.clone()),
+                    PlanExpr::Wildcard => PlanExpr::Wildcard,
+                }
+            };
+        }
+        with_room(|| {
+            clone_variant! {
+                Column { index, name, span }
+                Literal { value, span }
+                BinaryOp { left, op, right, span }
+                UnaryOp { op, expr, span }
+                Function { name, args, distinct, order_by, span }
+                IsNull { expr, span }
+                IsNotNull { expr, span }
+                Between { expr, negated, low, high, span }
+                InList { expr, list, negated, span }
+                Cast { expr, data_type, span }
+                ScalarSubquery { subplan, span }
+                CaseExpr { operand, when_clauses, else_result, span }
+                Array { elements, element_type, span }
+                ArrayContains { expr, array, negated, span }
+                Parameter { index, type_hint, span }
+            }
+        })
+    }
 }
 
 /// Rebuilds `expr = ANY (array)` with `f` applied to both operands.
@@ -452,6 +491,26 @@ impl PlanExpr {
             | PlanExpr::Parameter { span, .. } => *span,
             PlanExpr::Wildcard | PlanExpr::ArrayElement(_) | PlanExpr::GetField(_) => None,
         }
+    }
+
+    /// Joins `conditions` with `AND`, in order. `None` without one. A long
+    /// list nests only a few levels, see [`join_chain`].
+    pub fn conjunction(conditions: Vec<PlanExpr>) -> Option<PlanExpr> {
+        Self::chain(conditions, ast::BinaryOp::And)
+    }
+
+    /// Joins `conditions` with `OR`, like [`Self::conjunction`].
+    pub fn disjunction(conditions: Vec<PlanExpr>) -> Option<PlanExpr> {
+        Self::chain(conditions, ast::BinaryOp::Or)
+    }
+
+    fn chain(operands: Vec<PlanExpr>, op: ast::BinaryOp) -> Option<PlanExpr> {
+        join_chain(operands, |left, right| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span: None,
+        })
     }
 
     /// Returns this node's own span if present, otherwise walks the
@@ -1396,6 +1455,34 @@ impl LogicalPlan {
 
     /// Returns the output schema of this plan node.
     pub fn schema(&self) -> Vec<ColumnInfo> {
+        with_room(|| self.node_schema())
+    }
+
+    /// How many columns [`Self::schema`] has. It copies none of them, where
+    /// asking a chain of joins for its schema copies those of every table.
+    pub fn width(&self) -> usize {
+        match self {
+            LogicalPlan::TableScan { schema, .. }
+            | LogicalPlan::Projection { schema, .. }
+            | LogicalPlan::ProjectSet { schema, .. }
+            | LogicalPlan::Aggregate { schema, .. }
+            | LogicalPlan::RollupAggregate { schema, .. }
+            | LogicalPlan::PartialAggregate { schema, .. }
+            | LogicalPlan::FinalAggregate { schema, .. }
+            | LogicalPlan::ExchangeNode { schema, .. } => schema.len(),
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Distinct { input }
+            | LogicalPlan::SemiJoin { left: input, .. }
+            | LogicalPlan::AntiJoin { left: input, .. } => input.width(),
+            LogicalPlan::Join { left, right, .. } => left.width() + right.width(),
+            LogicalPlan::Window { input, functions } => input.width() + functions.len(),
+            _ => self.schema().len(),
+        }
+    }
+
+    fn node_schema(&self) -> Vec<ColumnInfo> {
         match self {
             LogicalPlan::TableScan { schema, .. } => schema.clone(),
             LogicalPlan::Projection { schema, .. } => schema.clone(),
@@ -1496,6 +1583,12 @@ impl LogicalPlan {
 
 impl fmt::Display for PlanExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        with_room(|| self.fmt_node(f))
+    }
+}
+
+impl PlanExpr {
+    fn fmt_node(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PlanExpr::Column { name, .. } => write!(f, "{name}"),
             PlanExpr::Literal { value, .. } => write!(f, "{value}"),
@@ -1628,7 +1721,7 @@ impl fmt::Display for PlanExpr {
 
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_plan(self, f, 0)
+        with_planning_stack(|| fmt_plan(self, f, 0))
     }
 }
 
@@ -1908,6 +2001,83 @@ mod tests {
             assert_eq!(left[0].nullable, left_nullable, "{join_type:?} left");
             assert_eq!(right[0].nullable, right_nullable, "{join_type:?} right");
         }
+    }
+
+    fn int(value: i64) -> PlanExpr {
+        PlanExpr::Literal {
+            value: ScalarValue::Int64(value),
+            span: None,
+        }
+    }
+
+    #[test]
+    fn a_long_chain_keeps_the_order_of_its_terms() {
+        assert_eq!(PlanExpr::conjunction(vec![]), None);
+        assert_eq!(PlanExpr::disjunction(vec![int(7)]), Some(int(7)));
+        for terms in [2, 64, 65, 5000] {
+            let text = |op: &str| {
+                (0..terms)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(op)
+            };
+            let chain = PlanExpr::conjunction((0..terms).map(int).collect()).unwrap();
+            assert_eq!(chain.to_string(), text(" AND "));
+            let chain = PlanExpr::disjunction((0..terms).map(int).collect()).unwrap();
+            assert_eq!(chain.to_string(), text(" OR "));
+        }
+    }
+
+    #[test]
+    fn a_deep_expression_is_copied_and_printed_on_a_small_stack() {
+        let deep = (0..3000).fold(int(0), |left, _| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op: ast::BinaryOp::Minus,
+            right: Box::new(int(1)),
+            span: None,
+        });
+        let text = deep.clone().to_string();
+        assert_eq!(text.matches(" - 1").count(), 3000);
+    }
+
+    #[test]
+    fn the_width_of_a_plan_is_that_of_its_schema() {
+        let scan = |columns: &[&str]| LogicalPlan::TableScan {
+            table: arneb_common::types::TableReference::table("t"),
+            schema: columns
+                .iter()
+                .map(|name| ColumnInfo {
+                    name: name.to_string(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                })
+                .collect(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: vec![],
+        };
+        let filter = LogicalPlan::Filter {
+            input: Box::new(scan(&["a", "b"])),
+            predicate: int(1),
+        };
+        let numbered = LogicalPlan::AssignUniqueId {
+            input: Box::new(scan(&["c"])),
+            id_column: "id".to_string(),
+        };
+        let join = |left, right, join_type| LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type,
+            condition: JoinCondition::None,
+            dynamic_filter_ids: vec![],
+        };
+        let plan = join(
+            join(filter, numbered, ast::JoinType::Left),
+            scan(&["d", "e", "f"]),
+            ast::JoinType::Cross,
+        );
+        assert_eq!(plan.schema().len(), 7);
+        assert_eq!(plan.width(), 7);
     }
 
     #[test]

@@ -104,9 +104,9 @@ impl SelectSubquery {
         };
         let offset = plan.schema().len();
         let schema = join.plan.schema();
-        let mut condition: Option<PlanExpr> = None;
+        let mut keys = Vec::with_capacity(join.outer_keys.len());
         for (i, outer) in join.outer_keys.iter().enumerate() {
-            let equality = PlanExpr::BinaryOp {
+            keys.push(PlanExpr::BinaryOp {
                 left: Box::new(lower(outer)?),
                 op: ast::BinaryOp::Eq,
                 right: Box::new(PlanExpr::Column {
@@ -115,18 +115,10 @@ impl SelectSubquery {
                     span: None,
                 }),
                 span: None,
-            };
-            condition = Some(match condition {
-                None => equality,
-                Some(condition) => PlanExpr::BinaryOp {
-                    left: Box::new(condition),
-                    op: ast::BinaryOp::And,
-                    right: Box::new(equality),
-                    span: None,
-                },
             });
         }
-        let condition = condition.expect("a decorrelated subquery has at least one key");
+        let condition =
+            PlanExpr::conjunction(keys).expect("a decorrelated subquery has at least one key");
         Ok(LogicalPlan::Join {
             left: Box::new(plan),
             right: Box::new(join.plan),
@@ -199,6 +191,7 @@ impl QueryPlanner<'_> {
             }
             replacements.push(Some(subquery.replacement.clone()));
             subqueries.push(subquery);
+            check_levels(subqueries.len())?;
             first_columns.push(first);
         }
         if subqueries.is_empty() {

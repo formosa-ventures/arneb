@@ -22,6 +22,7 @@ use crate::cost::{
     selective_dim_first_enabled, selinger_cost, CatalogStats, Cost, SELECTIVE_DIM_CHAIN_SMALL_ROWS,
     SELECTIVE_DIM_TINY_FILTER_ROWS,
 };
+use crate::depth::MAX_SINGLE_FILTERS;
 use crate::plan::{JoinCondition, LogicalPlan, PlanExpr};
 use crate::pushdown::{resolve_scan_path, ScanPath};
 
@@ -1129,6 +1130,9 @@ fn try_reorder_chain(
         return None;
     }
 
+    if chain_leaves(plan) > MAX_REORDERED_LEAVES {
+        return None;
+    }
     let mut leaves: Vec<LogicalPlan> = Vec::new();
     let mut edges: Vec<PlanExpr> = Vec::new();
     if !flatten_inner_chain(plan, 0, &mut leaves, &mut edges) {
@@ -1172,7 +1176,7 @@ fn try_reorder_chain(
     let original_cost = estimated_cardinality(plan, stats);
 
     // Selinger DP for small chains; greedy fallback for big ones.
-    let mut order = if leaves.len() <= config.dp_max_tables {
+    let mut order = if leaves.len() <= config.dp_max_tables && edges.len() <= MAX_SINGLE_FILTERS {
         selinger_order(&leaves, &edges, stats)
             .unwrap_or_else(|| greedy_order(&leaves, &edges, stats))
     } else {
@@ -1670,6 +1674,8 @@ fn connected_to_prefix(edge_refs: &[Vec<usize>], prefix: &[usize], candidate: us
 /// `emit_left_deep` refuses any order that would leave a step without
 /// one. Returns `false` if an Inner join without a condition is
 /// encountered, signalling to caller that no rewrite should be attempted.
+///
+/// [`chain_leaves`] counts the leaves it returns.
 fn flatten_inner_chain(
     plan: &LogicalPlan,
     offset: usize,
@@ -1726,6 +1732,35 @@ fn flatten_inner_chain(
             leaves.push(plan.clone());
             true
         }
+    }
+}
+
+/// The longest join chain that is reordered. Of a longer chain only the part
+/// below, up to this many tables, is: those after it join in the order of
+/// the text.
+const MAX_REORDERED_LEAVES: usize = 150;
+
+/// How many leaves [`flatten_inner_chain`] finds under `plan`.
+fn chain_leaves(plan: &LogicalPlan) -> usize {
+    match plan {
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type: JoinType::Inner | JoinType::Cross,
+            ..
+        } => chain_leaves(left) + chain_leaves(right),
+        LogicalPlan::Filter { input, .. }
+            if matches!(
+                **input,
+                LogicalPlan::Join {
+                    join_type: JoinType::Inner,
+                    ..
+                }
+            ) =>
+        {
+            chain_leaves(input)
+        }
+        _ => 1,
     }
 }
 
@@ -1895,16 +1930,24 @@ fn greedy_order(leaves: &[LogicalPlan], edges: &[PlanExpr], stats: &CatalogStats
         let remaining = (0..n).filter(|i| !chosen[*i]);
         let connected = |i| connected_to_prefix(&edge_refs, &order, i);
         let has_connected = remaining.clone().any(connected);
-        let next = remaining
+        let candidates: Vec<usize> = remaining
             .filter(|&i| !has_connected || connected(i))
-            .min_by(|&a, &b| {
-                let cost_a = candidate_cost(leaves, edges, stats, &order, a);
-                let cost_b = candidate_cost(leaves, edges, stats, &order, b);
-                cost_a
-                    .partial_cmp(&cost_b)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .expect("at least one unchosen leaf");
+            .collect();
+        let next = match candidates[..] {
+            [only] => only,
+            _ => {
+                candidates
+                    .into_iter()
+                    .map(|i| (i, candidate_cost(leaves, edges, stats, &order, i)))
+                    .min_by(|(_, cost_a), (_, cost_b)| {
+                        cost_a
+                            .partial_cmp(cost_b)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .expect("at least one unchosen leaf")
+                    .0
+            }
+        };
         order.push(next);
         chosen[next] = true;
     }
@@ -2033,7 +2076,9 @@ fn emit_left_deep(
         }
         edges_left = still_left;
 
-        let condition = if atoms.is_empty() {
+        let condition = if let Some(on) = PlanExpr::conjunction(atoms) {
+            JoinCondition::On(on)
+        } else {
             // No atoms attach here. For partial-prefix Selinger DP
             // calls this is acceptable IFF an upstream future call
             // (with more leaves) will pick this edge up. We emit a
@@ -2049,8 +2094,6 @@ fn emit_left_deep(
                 return None;
             }
             JoinCondition::None
-        } else {
-            JoinCondition::On(combine_with_and(atoms))
         };
 
         let joined_schema = {
@@ -2081,20 +2124,6 @@ fn emit_left_deep(
     }
 
     Some(current)
-}
-
-fn combine_with_and(mut atoms: Vec<PlanExpr>) -> PlanExpr {
-    if atoms.len() == 1 {
-        return atoms.pop().unwrap();
-    }
-    let mut iter = atoms.into_iter();
-    let first = iter.next().unwrap();
-    iter.fold(first, |acc, e| PlanExpr::BinaryOp {
-        left: Box::new(acc),
-        op: BinaryOp::And,
-        right: Box::new(e),
-        span: None,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2529,6 +2558,7 @@ fn indices_consistent(plan: &LogicalPlan) -> bool {
 mod tests {
     use super::*;
     use arneb_catalog::TableStatistics;
+    use arneb_common::stack::with_planning_stack;
     use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
     use std::collections::HashMap;
 
@@ -3574,6 +3604,48 @@ mod tests {
             "the chain was not reordered as a whole; spine = {spine:?}"
         );
         assert_join_column_indices_consistent(&after);
+    }
+
+    #[test]
+    fn a_chain_past_the_limit_is_reordered_in_its_lower_part() {
+        // Each table joins the one before it. The large one is inside the
+        // part that is reordered, which puts it first.
+        let tables = MAX_REORDERED_LEAVES + 50;
+        let large = MAX_REORDERED_LEAVES - 5;
+        let name = |i: usize| format!("t{i}");
+        let mut stats = CatalogStats::new();
+        for i in 0..tables {
+            let rows = if i == large { 1_000_000 } else { 10 };
+            stats.insert(
+                TableReference::table(name(i)),
+                stats_for(&name(i), rows, &[("k", 10)]),
+            );
+        }
+        let mut plan = scan(&name(0), &["k"]);
+        for i in 1..tables {
+            plan = LogicalPlan::Join {
+                left: Box::new(plan),
+                right: Box::new(scan(&name(i), &["k"])),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(eq(col_expr(i - 1, "k"), col_expr(i, "k"))),
+                dynamic_filter_ids: Vec::new(),
+            };
+        }
+        let mut ctx = AnalyzerContext::with_stats(std::sync::Arc::new(stats));
+        with_planning_stack(|| {
+            let after = JoinReorder::new().analyze(plan, &mut ctx).unwrap();
+            let spine = collect_join_leaves_left_deep(&after);
+            assert_eq!(spine.len(), tables);
+            assert_eq!(spine[0], name(large));
+            let mut lower = spine[..MAX_REORDERED_LEAVES].to_vec();
+            lower.sort();
+            let mut expected: Vec<String> = (0..MAX_REORDERED_LEAVES).map(name).collect();
+            expected.sort();
+            assert_eq!(lower, expected);
+            let upper: Vec<String> = (MAX_REORDERED_LEAVES..tables).map(name).collect();
+            assert_eq!(spine[MAX_REORDERED_LEAVES..], upper);
+            assert_join_column_indices_consistent(&after);
+        });
     }
 
     // -- Robustness ---------------------------------------------------

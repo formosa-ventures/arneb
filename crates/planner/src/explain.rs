@@ -9,6 +9,8 @@
 //! row counts are available — Phase 2.7 produces the estimate-only
 //! variant; runtime instrumentation for the actual counts is a follow-up.
 
+use arneb_common::stack::with_planning_stack;
+
 use crate::cost::{estimated_cardinality, CatalogStats};
 use crate::plan::LogicalPlan;
 
@@ -27,7 +29,7 @@ const INDENT: usize = 2;
 /// estimates use the cost model's defaults (`DEFAULT_TABLE_SIZE`).
 pub fn format_plan_with_estimates(plan: &LogicalPlan, stats: &CatalogStats) -> String {
     let mut out = String::new();
-    format_node(plan, stats, 0, &mut out);
+    with_planning_stack(|| format_node(plan, stats, 0, &mut out));
     out
 }
 

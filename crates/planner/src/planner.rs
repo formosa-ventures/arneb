@@ -1,14 +1,17 @@
 //! Query planner that converts a parsed SQL AST into a logical plan.
 
 use async_recursion::async_recursion;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{CatalogError, PlanError};
+use arneb_common::stack::{join_chain, planning_step};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_sql_parser::ast;
 
 use crate::analyzer::{plan_expr_type, Analyzer, AnalyzerContext};
+use crate::depth::{check_copied_nodes, check_levels, PlanSize};
 use crate::plan::{
     null_extend, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind, WindowFunctionDef,
 };
@@ -52,7 +55,10 @@ pub struct QueryPlanner<'a> {
     /// the catalog so the CTE shadows any same-named base table inside its
     /// scope. Scoping is enforced via snapshot-restore around each
     /// `plan_query` call.
-    cte_plans: std::sync::Mutex<std::collections::HashMap<String, LogicalPlan>>,
+    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
+    /// How much the statement's plan has been copied. See
+    /// [`Self::copy_plan`].
+    copied_nodes: AtomicUsize,
     /// `$N` placeholders found in LIMIT/OFFSET. They leave no node in the
     /// plan, so the analyzer never sees them; they are seeded into the
     /// analyzer context as int8, which is what PostgreSQL reports.
@@ -444,6 +450,7 @@ impl<'a> QueryPlanner<'a> {
         Self {
             catalog,
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            copied_nodes: AtomicUsize::new(0),
             limit_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
@@ -509,6 +516,14 @@ impl<'a> QueryPlanner<'a> {
         &self,
         stmt: &ast::Statement,
     ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
+        planning_step(self.plan_and_analyze(stmt)).await
+    }
+
+    async fn plan_and_analyze(
+        &self,
+        stmt: &ast::Statement,
+    ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
+        self.copied_nodes.store(0, Ordering::Relaxed);
         let plan = self.plan_statement_inner(stmt).await?;
         let mut ctx = AnalyzerContext::new();
         ctx.dialect = self.dialect;
@@ -854,7 +869,7 @@ impl<'a> QueryPlanner<'a> {
             self.cte_plans
                 .lock()
                 .unwrap()
-                .insert(cte.name.clone(), cte_plan);
+                .insert(cte.name.clone(), Arc::new(cte_plan));
         }
 
         check_set_operation_depth(&query.body)?;
@@ -874,7 +889,16 @@ impl<'a> QueryPlanner<'a> {
         // Restore the outer CTE scope.
         *self.cte_plans.lock().unwrap() = saved_ctes;
 
+        check_levels(PlanSize::of(&plan).levels)?;
         Ok(plan)
+    }
+
+    /// Copies a plan that the statement's plan reads more than once. Fails
+    /// when the copies made so far are too large.
+    fn copy_plan(&self, plan: &LogicalPlan) -> Result<LogicalPlan, PlanError> {
+        let nodes = PlanSize::of(plan).nodes;
+        check_copied_nodes(nodes + self.copied_nodes.fetch_add(nodes, Ordering::Relaxed))?;
+        Ok(plan.clone())
     }
 
     /// Plan a QueryBody (SELECT or set operation) and its ORDER BY.
@@ -1069,30 +1093,23 @@ impl<'a> QueryPlanner<'a> {
                     ctx.add_table_columns(Some(WHERE_SUBQUERY_QUALIFIER.into()), &spec_schema);
                     // Build the conjunctive equi-join condition: every
                     // (outer_key_i = inner_key_i) AND-ed together.
-                    let mut cond: Option<PlanExpr> = None;
+                    let mut keys = Vec::with_capacity(outer_keys.len());
                     for (i, (_, inner_idx)) in spec.correlations.iter().enumerate() {
                         let inner_key = PlanExpr::Column {
                             index: inner_offset + inner_idx,
                             name: spec_schema[*inner_idx].name.clone(),
                             span: None,
                         };
-                        let eq = PlanExpr::BinaryOp {
+                        keys.push(PlanExpr::BinaryOp {
                             left: Box::new(outer_keys[i].clone()),
                             op: ast::BinaryOp::Eq,
                             right: Box::new(inner_key),
                             span: None,
-                        };
-                        cond = Some(match cond {
-                            None => eq,
-                            Some(prev) => PlanExpr::BinaryOp {
-                                left: Box::new(prev),
-                                op: ast::BinaryOp::And,
-                                right: Box::new(eq),
-                                span: None,
-                            },
                         });
                     }
-                    let condition = JoinCondition::On(cond.expect("at least one correlation"));
+                    let condition = JoinCondition::On(
+                        PlanExpr::conjunction(keys).expect("at least one correlation"),
+                    );
                     plan = LogicalPlan::Join {
                         left: Box::new(plan),
                         right: Box::new(spec.plan),
@@ -1179,6 +1196,8 @@ impl<'a> QueryPlanner<'a> {
                 Some(functions) => functions.push(def),
                 None => specs.push(vec![def]),
             }
+            // A Sort and a Window each.
+            check_levels(2 * specs.len())?;
         }
         for def in specs.into_iter().flatten() {
             let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
@@ -1451,6 +1470,7 @@ impl<'a> QueryPlanner<'a> {
                 }
                 other => residual.push(other),
             }
+            check_levels(specs.len())?;
         }
         Ok((combine_and(residual), specs))
     }
@@ -1463,6 +1483,14 @@ impl<'a> QueryPlanner<'a> {
         ctx: &PlanningContext,
         truth: PredicateTruth,
     ) -> Result<LogicalPlan, PlanError> {
+        if let Some(shorter) = join_plain_operands(expr)? {
+            return if contains_nested_subquery(&shorter) {
+                self.filter_nested_subqueries(input, &shorter, ctx, truth)
+                    .await
+            } else {
+                self.filter_by_truth(input, &shorter, ctx, truth).await
+            };
+        }
         match expr {
             ast::Expr::Nested { expr, .. } => {
                 self.filter_nested_subqueries(input, expr, ctx, truth).await
@@ -1496,7 +1524,7 @@ impl<'a> QueryPlanner<'a> {
                             .await
                     } else {
                         let first = self
-                            .filter_nested_subqueries(input.clone(), left, ctx, truth)
+                            .filter_nested_subqueries(self.copy_plan(&input)?, left, ctx, truth)
                             .await?;
                         let rest = self
                             .filter_nested_subqueries(input, left, ctx, PredicateTruth::True)
@@ -1511,7 +1539,7 @@ impl<'a> QueryPlanner<'a> {
                 }
                 PredicateTruth::False => {
                     let first = self
-                        .filter_nested_subqueries(input.clone(), left, ctx, truth)
+                        .filter_nested_subqueries(self.copy_plan(&input)?, left, ctx, truth)
                         .await?;
                     let rest = self
                         .filter_nested_subqueries(input, left, ctx, PredicateTruth::NotFalse)
@@ -1539,7 +1567,7 @@ impl<'a> QueryPlanner<'a> {
             } => match truth {
                 PredicateTruth::True | PredicateTruth::NotFalse => {
                     let first = self
-                        .filter_nested_subqueries(input.clone(), left, ctx, truth)
+                        .filter_nested_subqueries(self.copy_plan(&input)?, left, ctx, truth)
                         .await?;
                     let rest = self
                         .filter_nested_subqueries(
@@ -1616,43 +1644,53 @@ impl<'a> QueryPlanner<'a> {
                 };
                 Ok(specs.into_iter().fold(input, apply_semi_join))
             }
-            _ => {
-                let predicate = self.plan_expr(expr, ctx).await?;
-                let predicate = match truth {
-                    PredicateTruth::True => predicate,
-                    PredicateTruth::False => PlanExpr::UnaryOp {
+            _ => self.filter_by_truth(input, expr, ctx, truth).await,
+        }
+    }
+
+    /// The rows of `input` where `expr`, a condition without a nested
+    /// subquery, has the truth value `truth`.
+    async fn filter_by_truth(
+        &self,
+        input: LogicalPlan,
+        expr: &ast::Expr,
+        ctx: &PlanningContext,
+        truth: PredicateTruth,
+    ) -> Result<LogicalPlan, PlanError> {
+        let predicate = self.plan_expr(expr, ctx).await?;
+        let predicate = match truth {
+            PredicateTruth::True => predicate,
+            PredicateTruth::False => PlanExpr::UnaryOp {
+                op: ast::UnaryOp::Not,
+                expr: Box::new(predicate),
+                span: None,
+            },
+            PredicateTruth::NotTrue | PredicateTruth::NotFalse => {
+                let null = PlanExpr::IsNull {
+                    expr: Box::new(predicate.clone()),
+                    span: None,
+                };
+                let known = if truth == PredicateTruth::NotTrue {
+                    PlanExpr::UnaryOp {
                         op: ast::UnaryOp::Not,
                         expr: Box::new(predicate),
                         span: None,
-                    },
-                    PredicateTruth::NotTrue | PredicateTruth::NotFalse => {
-                        let null = PlanExpr::IsNull {
-                            expr: Box::new(predicate.clone()),
-                            span: None,
-                        };
-                        let known = if truth == PredicateTruth::NotTrue {
-                            PlanExpr::UnaryOp {
-                                op: ast::UnaryOp::Not,
-                                expr: Box::new(predicate),
-                                span: None,
-                            }
-                        } else {
-                            predicate
-                        };
-                        PlanExpr::BinaryOp {
-                            left: Box::new(known),
-                            op: ast::BinaryOp::Or,
-                            right: Box::new(null),
-                            span: None,
-                        }
                     }
+                } else {
+                    predicate
                 };
-                Ok(LogicalPlan::Filter {
-                    input: Box::new(input),
-                    predicate,
-                })
+                PlanExpr::BinaryOp {
+                    left: Box::new(known),
+                    op: ast::BinaryOp::Or,
+                    right: Box::new(null),
+                    span: None,
+                }
             }
-        }
+        };
+        Ok(LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        })
     }
 
     /// The rows of `input` where `<expr> IN (subquery)` is TRUE or NULL, i.e.
@@ -1677,7 +1715,7 @@ impl<'a> QueryPlanner<'a> {
             .decorrelate_in_subquery(expr.clone(), subquery.clone(), ctx, false)
             .await?;
         let matched = specs.remove(0);
-        let sub_plan = matched.right_plan.clone();
+        let sub_plan = self.copy_plan(&matched.right_plan)?;
         let sub_column = sub_plan.schema().remove(0);
         let outer_nullable = match &matched.left_key {
             PlanExpr::Column { index, .. } => ctx.columns[*index].1.nullable,
@@ -1685,10 +1723,10 @@ impl<'a> QueryPlanner<'a> {
             _ => true,
         };
         let unmatched = apply_semi_join(
-            input.clone(),
+            self.copy_plan(&input)?,
             SemiJoinSpec {
                 kind: SemiJoinKind::Anti,
-                right_plan: matched.right_plan.clone(),
+                right_plan: self.copy_plan(&matched.right_plan)?,
                 left_key: matched.left_key.clone(),
                 right_key: matched.right_key.clone(),
                 residual: None,
@@ -1727,7 +1765,7 @@ impl<'a> QueryPlanner<'a> {
         };
         if sub_column.nullable {
             parts.push(apply_semi_join(
-                unmatched.clone(),
+                self.copy_plan(&unmatched)?,
                 subquery_has_null(SemiJoinKind::Semi),
             ));
         }
@@ -1893,12 +1931,12 @@ impl<'a> QueryPlanner<'a> {
         };
         let mut specs = Vec::new();
         let null_check_plan = if negated && sub_schema[0].nullable {
-            Some(subplan.clone())
+            Some(self.copy_plan(&subplan)?)
         } else {
             None
         };
         let nonempty_check_plan = if negated && outer_nullable {
-            Some(subplan.clone())
+            Some(self.copy_plan(&subplan)?)
         } else {
             None
         };
@@ -2002,6 +2040,7 @@ impl<'a> QueryPlanner<'a> {
                 .try_rewrite_scalar_subquery_predicate(part, outer_ctx, &mut specs)
                 .await?;
             residual.push(rewritten);
+            check_levels(specs.len())?;
         }
         Ok((combine_and(residual), specs))
     }
@@ -2462,6 +2501,7 @@ impl<'a> QueryPlanner<'a> {
             return Ok((LogicalPlan::OneRow, PlanningContext::new()));
         }
 
+        check_levels(from.iter().map(|item| 1 + item.joins.len()).sum())?;
         let (mut plan, mut ctx) = self.plan_table_with_joins(&from[0]).await?;
 
         // Multiple FROM items → implicit CROSS JOIN
@@ -2538,18 +2578,10 @@ impl<'a> QueryPlanner<'a> {
                             right: column(right + left_len),
                             span: None,
                         })
-                        .reduce(|acc, eq| PlanExpr::BinaryOp {
-                            left: Box::new(acc),
-                            op: ast::BinaryOp::And,
-                            right: Box::new(eq),
-                            span: None,
-                        })
-                        .ok_or_else(|| {
-                            PlanError::invalid_expression(
-                                "USING needs at least one column".to_string(),
-                            )
-                        })?;
-                    JoinCondition::On(on)
+                        .collect();
+                    JoinCondition::On(PlanExpr::conjunction(on).ok_or_else(|| {
+                        PlanError::invalid_expression("USING needs at least one column".to_string())
+                    })?)
                 }
                 ast::JoinCondition::None => JoinCondition::None,
             };
@@ -2592,6 +2624,7 @@ impl<'a> QueryPlanner<'a> {
                 if name.catalog.is_none() && name.schema.is_none() {
                     let cte_plan = self.cte_plans.lock().unwrap().get(&name.table).cloned();
                     if let Some(plan) = cte_plan {
+                        let plan = self.copy_plan(&plan)?;
                         let plan = apply_table_column_aliases(
                             plan,
                             column_aliases,
@@ -4365,10 +4398,15 @@ fn split_and(expr: &ast::Expr) -> Vec<ast::Expr> {
 /// Reduce a list of conjuncts to a single expression using AND.
 /// Returns `None` for an empty list (i.e. no remaining predicate).
 fn combine_and(parts: Vec<ast::Expr>) -> Option<ast::Expr> {
-    parts.into_iter().reduce(|acc, e| ast::Expr::BinaryOp {
-        left: Box::new(acc),
-        op: ast::BinaryOp::And,
-        right: Box::new(e),
+    combine(parts, ast::BinaryOp::And)
+}
+
+/// Joins `parts` with `op`, `AND` or `OR`, in order.
+fn combine(parts: Vec<ast::Expr>, op: ast::BinaryOp) -> Option<ast::Expr> {
+    join_chain(parts, |left, right| ast::Expr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
         span: arneb_sql_parser::Span::empty(),
     })
 }
@@ -4395,12 +4433,59 @@ fn split_or(expr: &ast::Expr) -> Vec<ast::Expr> {
 }
 
 fn combine_or(parts: Vec<ast::Expr>) -> Option<ast::Expr> {
-    parts.into_iter().reduce(|acc, expr| ast::Expr::BinaryOp {
-        left: Box::new(acc),
-        op: ast::BinaryOp::Or,
-        right: Box::new(expr),
-        span: arneb_sql_parser::Span::empty(),
-    })
+    combine(parts, ast::BinaryOp::Or)
+}
+
+/// An `AND` or `OR` with a nested subquery is planned operand by operand, one
+/// filter each, in chains of up to this many operands.
+const MAX_SPLIT_OPERANDS: usize = 100;
+
+/// A chain of `AND` or of `OR` longer than [`MAX_SPLIT_OPERANDS`], with
+/// neighbours that hold no nested subquery joined into one operand: planned
+/// one by one they would stack a filter each, and under an `OR` each operand
+/// repeats the plan of those before it. `None` when `expr` is something else
+/// or has nothing to join.
+fn join_plain_operands(expr: &ast::Expr) -> Result<Option<ast::Expr>, PlanError> {
+    let ast::Expr::BinaryOp {
+        op: op @ (ast::BinaryOp::And | ast::BinaryOp::Or),
+        span,
+        ..
+    } = expr
+    else {
+        return Ok(None);
+    };
+    let mut operands = Vec::new();
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            ast::Expr::BinaryOp {
+                left,
+                op: inner,
+                right,
+                ..
+            } if inner == op => pending.extend([right.as_ref(), left.as_ref()]),
+            operand => operands.push(operand),
+        }
+    }
+    if operands.len() <= MAX_SPLIT_OPERANDS {
+        return Ok(None);
+    }
+    let mut joined = Vec::new();
+    for run in
+        operands.chunk_by(|a, b| !contains_nested_subquery(a) && !contains_nested_subquery(b))
+    {
+        let run = combine(run.iter().map(|&e| e.clone()).collect(), *op).expect("not empty");
+        // In brackets it stays one operand.
+        joined.push(ast::Expr::Nested {
+            expr: Box::new(run),
+            span: *span,
+        });
+    }
+    if joined.len() == operands.len() {
+        return Ok(None);
+    }
+    check_levels(joined.len())?;
+    Ok(combine(joined, *op))
 }
 
 type CorrelationPair = (ast::Expr, ast::Expr);
@@ -8054,6 +8139,91 @@ mod tests {
             let err = check_set_operation_depth(&query_body(&chain(op, n))).unwrap_err();
             assert!(err.to_string().contains("too deeply nested"), "{op}: {err}");
         }
+    }
+
+    fn where_clause(condition: &str) -> ast::Expr {
+        let sql = format!("SELECT 1 FROM users WHERE {condition}");
+        match query_body(&sql) {
+            ast::QueryBody::Select(select) => *select.selection.expect("a condition"),
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn neighbours_without_a_subquery_are_joined_in_a_long_chain() {
+        let plain = |n: usize| (0..n).map(|i| format!("id <> {i}")).collect::<Vec<_>>();
+        let nested = "EXISTS (SELECT 1 FROM orders)".to_string();
+        for op in ["AND", "OR"] {
+            let joined = |terms: &[String]| {
+                join_plain_operands(&where_clause(&terms.join(&format!(" {op} ")))).unwrap()
+            };
+            // Short enough to be planned term by term.
+            assert_eq!(joined(&plain(MAX_SPLIT_OPERANDS)), None, "{op}");
+            // The terms on either side of a subquery, and the subquery.
+            let terms = [plain(500), vec![nested.clone()], plain(700)].concat();
+            let chain = joined(&terms).expect("a long chain");
+            let mut operands = Vec::new();
+            let mut pending = vec![&chain];
+            while let Some(expr) = pending.pop() {
+                match expr {
+                    ast::Expr::BinaryOp { left, right, .. } => {
+                        pending.extend([right.as_ref(), left.as_ref()])
+                    }
+                    operand => operands.push(operand),
+                }
+            }
+            assert_eq!(operands.len(), 3, "{op}");
+            assert!(!contains_nested_subquery(operands[0]), "{op}");
+            assert!(contains_nested_subquery(operands[1]), "{op}");
+            assert!(!contains_nested_subquery(operands[2]), "{op}");
+        }
+    }
+
+    /// Each branch is typed once, not once more at every level above it.
+    #[tokio::test]
+    async fn nested_case_expressions_are_planned_in_linear_time() {
+        for (before, after) in [
+            ("CASE WHEN id > 1 THEN ", " ELSE 0 END"),
+            ("CASE WHEN id > 1 THEN 0 ELSE ", " END"),
+        ] {
+            let sql = format!(
+                "SELECT {}id{} FROM users",
+                before.repeat(40),
+                after.repeat(40)
+            );
+            plan_sql(&sql).await.unwrap();
+        }
+    }
+
+    /// Every reference to a `WITH` query plans it again, so this one would
+    /// have two to the sixtieth power of scans.
+    #[tokio::test]
+    async fn with_queries_that_double_the_plan_fail_to_plan() {
+        let mut sql = "WITH c0 AS (SELECT id FROM users)".to_string();
+        for i in 1..=60 {
+            let before = i - 1;
+            sql += &format!(
+                ", c{i} AS (SELECT a.id FROM c{before} a JOIN c{before} b ON a.id = b.id)"
+            );
+        }
+        let error = plan_sql(&(sql + " SELECT count(*) FROM c60"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too deeply nested"), "{error}");
+        assert!(error.contains("the limit is"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_plan_with_too_many_levels_fails_to_plan() {
+        let joins = |n: usize| {
+            let tables: Vec<String> = (0..=n).map(|i| format!("users u{i}")).collect();
+            format!("SELECT count(*) FROM {}", tables.join(" CROSS JOIN "))
+        };
+        plan_sql(&joins(500)).await.unwrap();
+        let error = plan_sql(&joins(1500)).await.unwrap_err().to_string();
+        assert!(error.contains("too deeply nested"), "{error}");
+        assert!(error.contains("the limit is 1000"), "{error}");
     }
 
     #[tokio::test]

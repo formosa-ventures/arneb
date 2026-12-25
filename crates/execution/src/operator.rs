@@ -55,6 +55,11 @@ pub trait ExecutionPlan: Any + Send + Sync + Debug {
     /// The output schema of this operator.
     fn schema(&self) -> Vec<ColumnInfo>;
 
+    /// How many columns [`Self::schema`] has.
+    fn width(&self) -> usize {
+        self.schema().len()
+    }
+
     /// Executes the operator and returns a stream of result batches.
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError>;
 

@@ -50,6 +50,9 @@ ahash = "0.8"
 # SQL parsing
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
+# Runs a deep recursion on a larger stack (crates/common/src/stack.rs).
+stacker = "0.1"
+
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
 

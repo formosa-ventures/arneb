@@ -914,7 +914,7 @@ fn build_rewrite(
         partial_aggr_kinds.push(kind);
     }
 
-    let preagg_filter_predicate = residuals
+    let preagg_filters = residuals
         .iter()
         .map(|predicate| {
             if expr_side(predicate, left_width, right_schema.len())? != preagg_side {
@@ -922,9 +922,8 @@ fn build_rewrite(
             }
             remap_expr_to_side(predicate, preagg_side, left_width)
         })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .reduce(and_expr);
+        .collect::<Option<Vec<_>>>()?;
+    let preagg_filter_predicate = PlanExpr::conjunction(preagg_filters);
 
     let preagg_key_col = preagg_schema.get(preagg_key_index)?.clone();
     let preagg_group_by = vec![PlanExpr::Column {
@@ -1838,15 +1837,6 @@ fn eq_expr(left: PlanExpr, right: PlanExpr) -> PlanExpr {
     }
 }
 
-fn and_expr(left: PlanExpr, right: PlanExpr) -> PlanExpr {
-    PlanExpr::BinaryOp {
-        left: Box::new(left),
-        op: BinaryOp::And,
-        right: Box::new(right),
-        span: None,
-    }
-}
-
 fn zero_if_null(expr: PlanExpr) -> PlanExpr {
     PlanExpr::CaseExpr {
         operand: None,
@@ -2014,10 +2004,13 @@ mod tests {
             left: Box::new(customer),
             right: Box::new(orders),
             join_type: ast::JoinType::Left,
-            condition: JoinCondition::On(and_expr(
-                eq_expr(col(0, "c_custkey"), col(1, "o_custkey")),
-                predicate,
-            )),
+            condition: JoinCondition::On(
+                PlanExpr::conjunction(vec![
+                    eq_expr(col(0, "c_custkey"), col(1, "o_custkey")),
+                    predicate,
+                ])
+                .unwrap(),
+            ),
             dynamic_filter_ids: Vec::new(),
         };
         LogicalPlan::Aggregate {

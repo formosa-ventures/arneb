@@ -17,6 +17,7 @@ pub mod channel_memory;
 pub mod coalesce;
 mod coop;
 mod datasource;
+mod deep_plan;
 pub mod distributed;
 pub mod dynamic_filter_collector;
 pub mod dynamic_filter_publisher;

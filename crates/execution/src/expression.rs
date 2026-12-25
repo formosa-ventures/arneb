@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
+use arneb_common::stack::with_room;
 use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
 use arneb_planner::analyzer::coercion_matrix::decimal_arithmetic_type;
 use arneb_planner::analyzer::plan_expr_type;
@@ -57,6 +58,14 @@ fn process_default_registry() -> &'static FunctionRegistry {
 /// When `registry` is provided, scalar function calls are resolved through it.
 /// Aggregate functions are still handled by the aggregate operator, not here.
 pub(crate) fn evaluate(
+    expr: &PlanExpr,
+    batch: &RecordBatch,
+    registry: Option<&FunctionRegistry>,
+) -> Result<ArrayRef, ExecutionError> {
+    with_room(|| evaluate_node(expr, batch, registry))
+}
+
+fn evaluate_node(
     expr: &PlanExpr,
     batch: &RecordBatch,
     registry: Option<&FunctionRegistry>,
@@ -401,21 +410,25 @@ fn try_null_type(
 
 /// `left AND right` / `left OR right` in SQL three-valued logic.
 ///
-/// The right side counts only for the rows the left side leaves open (not
+/// The operator is associative, so a side that is the same operator again
+/// is taken apart: the terms of the whole chain are evaluated one by one,
+/// from the left, however they are nested. The planner nests a long chain
+/// on both sides to keep it shallow.
+///
+/// A term counts only for the rows the terms before it leave open (not
 /// FALSE for AND, not TRUE for OR), as in Trino: a guard such as
 /// `s <> 'n/a' AND CAST(s AS INTEGER) > 0` never fails on a row it rules
-/// out. The right side is evaluated over the whole batch first (one
-/// vectorized pass, the common case); only if that fails is it evaluated
-/// again over just the open rows, where an error is the query's.
+/// out. A term is evaluated over the whole batch first (one vectorized
+/// pass, the common case); only if that fails is it evaluated again over
+/// just the open rows, where an error is the query's.
 ///
 /// Cost of the retry: on a batch where the whole-batch pass fails, the
-/// right side is evaluated twice (once over the batch, once over the open
-/// rows) plus a `take` to gather those rows. A chain written left to right
-/// (`a AND b AND c` parses as `(a AND b) AND c`) evaluates each conjunct at
-/// most twice. An `AND` / `OR` nested on the right side doubles that at each
-/// level whose whole-batch pass fails, so `a AND (b AND c)` can evaluate `c`
-/// four times. Clean data, or a left side that decides every row, pays
-/// nothing extra.
+/// term is evaluated twice (once over the batch, once over the open rows)
+/// plus a `take` to gather those rows. So a chain evaluates each of its
+/// terms at most twice. The other operator nested in a term doubles that at
+/// each level whose whole-batch pass fails, so `a AND (b OR c)` can evaluate
+/// `c` four times. Clean data, or terms that decide every row, pay nothing
+/// extra.
 fn evaluate_logical(
     left: &PlanExpr,
     op: &ast::BinaryOp,
@@ -425,39 +438,68 @@ fn evaluate_logical(
 ) -> Result<ArrayRef, ExecutionError> {
     let is_and = matches!(op, ast::BinaryOp::And);
     let name = if is_and { "AND" } else { "OR" };
-    let l = as_boolean_operand(&evaluate(left, batch, registry)?, name)?;
     let num_rows = batch.num_rows();
-    // Every row decided by the left side alone: FALSE under AND, TRUE
-    // under OR.
+    // Every row decided by the terms so far: FALSE under AND, TRUE under OR.
     let deciding = if is_and { 0 } else { num_rows };
-    if l.null_count() == 0 && l.true_count() == deciding {
-        return Ok(Arc::new(l));
-    }
-    let right_arr = match evaluate(right, batch, registry) {
-        Ok(arr) => arr,
-        Err(e) => {
-            // The rows the left side leaves open: not FALSE for AND, not
-            // TRUE for OR.
-            let open: Vec<u32> = (0..num_rows)
-                .filter(|&i| l.is_null(i) || l.value(i) == is_and)
-                .map(|i| i as u32)
-                .collect();
-            if open.len() == num_rows {
-                return Err(e);
-            }
-            // Rows left out come back NULL, which the Kleene kernels
-            // resolve to the left side's deciding value.
-            let arr = evaluate_case_rows(right, batch, &open, registry)?;
-            expand_case_rows(&arr, &open, num_rows)?
+    let mut terms = ChainTerms {
+        op,
+        pending: vec![right, left],
+    };
+    let first = terms.next().expect("a chain has terms");
+    let mut result = as_boolean_operand(&evaluate(first, batch, registry)?, name)?;
+    for term in terms {
+        if result.null_count() == 0 && result.true_count() == deciding {
+            break;
         }
-    };
-    let r = as_boolean_operand(&right_arr, name)?;
-    let result = if is_and {
-        kernels::boolean::and_kleene(&l, &r)?
-    } else {
-        kernels::boolean::or_kleene(&l, &r)?
-    };
+        let arr = match evaluate(term, batch, registry) {
+            Ok(arr) => arr,
+            Err(e) => {
+                // The rows the terms so far leave open: not FALSE for AND,
+                // not TRUE for OR.
+                let open: Vec<u32> = (0..num_rows)
+                    .filter(|&i| result.is_null(i) || result.value(i) == is_and)
+                    .map(|i| i as u32)
+                    .collect();
+                if open.len() == num_rows {
+                    return Err(e);
+                }
+                // Rows left out come back NULL, which the Kleene kernels
+                // resolve to the deciding value they already have.
+                let arr = evaluate_case_rows(term, batch, &open, registry)?;
+                expand_case_rows(&arr, &open, num_rows)?
+            }
+        };
+        let values = as_boolean_operand(&arr, name)?;
+        result = if is_and {
+            kernels::boolean::and_kleene(&result, &values)?
+        } else {
+            kernels::boolean::or_kleene(&result, &values)?
+        };
+    }
     Ok(Arc::new(result))
+}
+
+/// The terms of a chain of `op`, left to right. Walks the chain without
+/// recursion: it can have thousands of terms on the left of one another.
+struct ChainTerms<'a> {
+    op: &'a ast::BinaryOp,
+    /// What is still to be taken apart, the leftmost last.
+    pending: Vec<&'a PlanExpr>,
+}
+
+impl<'a> Iterator for ChainTerms<'a> {
+    type Item = &'a PlanExpr;
+
+    fn next(&mut self) -> Option<&'a PlanExpr> {
+        loop {
+            match self.pending.pop()? {
+                PlanExpr::BinaryOp {
+                    left, op, right, ..
+                } if op == self.op => self.pending.extend([right.as_ref(), left.as_ref()]),
+                term => return Some(term),
+            }
+        }
+    }
 }
 
 /// Evaluate `arg` over `batch` in order, appending each succeeding run's
@@ -1625,6 +1667,10 @@ fn evaluate_case_rows(
 }
 
 fn case_referenced_columns(expr: &PlanExpr, referenced: &mut [bool]) {
+    with_room(|| case_referenced_columns_of_node(expr, referenced))
+}
+
+fn case_referenced_columns_of_node(expr: &PlanExpr, referenced: &mut [bool]) {
     match expr {
         PlanExpr::Column { index, .. } => {
             if let Some(column) = referenced.get_mut(*index) {
@@ -2733,6 +2779,118 @@ mod tests {
             cast_gt_0,
         );
         assert!(evaluate(&unguarded, &batch, None).is_err());
+    }
+
+    /// However a chain is nested, its terms are evaluated from the left, at
+    /// most twice each, and a guard protects all the terms after it.
+    #[test]
+    fn a_chain_evaluates_each_term_at_most_twice_however_it_is_nested() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Whether a text is a positive number. Fails on other texts.
+        #[derive(Debug, Default)]
+        struct IsPositive(AtomicUsize);
+
+        impl crate::functions::ScalarFunction for IsPositive {
+            fn name(&self) -> &str {
+                "IS_POSITIVE"
+            }
+
+            fn return_type(
+                &self,
+                _: &[arneb_common::types::DataType],
+            ) -> Result<arneb_common::types::DataType, ExecutionError> {
+                Ok(arneb_common::types::DataType::Boolean)
+            }
+
+            fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let texts = args[0].as_any().downcast_ref::<StringArray>().unwrap();
+                let values: Result<BooleanArray, _> = texts
+                    .iter()
+                    .map(|text| {
+                        text.map(|text| text.parse::<i64>().map(|n| n > 0))
+                            .transpose()
+                    })
+                    .collect();
+                match values {
+                    Ok(values) => Ok(Arc::new(values)),
+                    Err(e) => Err(ExecutionError::InvalidOperation(e.to_string())),
+                }
+            }
+        }
+
+        let batch = single_column_batch(Arc::new(StringArray::from(vec![
+            Some("12"),
+            Some("abc"),
+            Some("-1"),
+            None,
+        ])));
+        let x = || PlanExpr::Column {
+            index: 0,
+            name: "x".to_string(),
+            span: None,
+        };
+        let positive = PlanExpr::Function {
+            name: "IS_POSITIVE".to_string(),
+            args: vec![x()],
+            distinct: false,
+            order_by: None,
+            span: None,
+        };
+        const TERMS: usize = 300;
+        for (op, join, guard_op, expected) in [
+            (
+                ast::BinaryOp::And,
+                PlanExpr::conjunction as fn(_) -> _,
+                ast::BinaryOp::NotEq,
+                [Some(true), Some(false), Some(false), None],
+            ),
+            (
+                ast::BinaryOp::Or,
+                PlanExpr::disjunction,
+                ast::BinaryOp::Eq,
+                [Some(true), Some(true), Some(false), None],
+            ),
+        ] {
+            let guard = bin(x(), guard_op, lit(ScalarValue::Utf8("abc".to_string())));
+            let terms = || vec![positive.clone(); TERMS];
+            let on_the_left = terms()
+                .into_iter()
+                .fold(guard.clone(), |chain, term| bin(chain, op, term));
+            let on_the_right = terms()
+                .into_iter()
+                .reduce(|chain, term| bin(term, op, chain))
+                .map(|chain| bin(guard.clone(), op, chain))
+                .unwrap();
+            let on_both_sides = join([vec![guard], terms()].concat()).unwrap();
+            for chain in [on_the_left, on_the_right, on_both_sides] {
+                let function = Arc::new(IsPositive::default());
+                let mut registry = FunctionRegistry::new();
+                registry.register(function.clone());
+                let result = evaluate(&chain, &batch, Some(&registry)).unwrap();
+                let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+                assert_eq!(result.iter().collect::<Vec<_>>(), expected, "{op}");
+                assert_eq!(function.0.load(Ordering::Relaxed), 2 * TERMS, "{op}");
+            }
+        }
+    }
+
+    /// Runs on the 2 MiB of a test thread, like those of a server.
+    #[test]
+    fn a_deep_expression_is_evaluated_with_room() {
+        let batch = single_column_batch(Arc::new(Int64Array::from(vec![Some(5), None])));
+        let x = PlanExpr::Column {
+            index: 0,
+            name: "x".to_string(),
+            span: None,
+        };
+        let deep = (0..3000).fold(x, |sum, _| {
+            bin(sum, ast::BinaryOp::Plus, lit(ScalarValue::Int64(1)))
+        });
+        let result = evaluate(&deep, &batch, None).unwrap();
+        let result = result.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(result.iter().collect::<Vec<_>>(), [Some(3005), None]);
     }
 
     #[test]

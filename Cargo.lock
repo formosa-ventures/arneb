@@ -228,6 +228,7 @@ dependencies = [
  "num_cpus",
  "serde",
  "sqlparser",
+ "stacker",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -51,17 +51,18 @@ partitions), [Iceberg](/connectors/iceberg) tables through the same
 metastore, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
 and join pushdown, and [MySQL](/connectors/mysql) catalogs with filter,
-aggregate and TopN pushdown — joined in one statement.
+aggregate, TopN and (off by default) join pushdown — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
 [Prometheus metrics, a slow-query log](/guide/observability) and
-`system.runtime.queries`; [images and a Helm chart](/guide/kubernetes).
+`system.runtime.queries`; [images and a Helm chart](/guide/kubernetes) on GHCR.
 
 **Driven by agents.** Every operation is a versioned [HTTP API](/guide/http-api)
 and an [MCP](/guide/mcp) tool, with API tokens or OAuth, described by an
 [OpenAPI 3.1 document](/guide/http-api#openapi) and driven from a terminal
-with [`arneb admin`](/guide/admin-cli). Agent statements can run read-only,
+with [`arneb admin`](/guide/admin-cli) or a
+[typed client](/guide/http-api#typed-clients). Agent statements can run read-only,
 under a scan-byte budget and with query tags
 ([agent guardrails](/guide/configuration#agent-guardrails)).
 
@@ -70,10 +71,10 @@ under a scan-byte budget and with query tags
 | | |
 |---|---|
 | [Reading Files](/sql/files) | `read_parquet`, `read_csv`, `read_json`, `FROM 'path'` and `COPY ... TO` — on a server, the CLI or the embedded engine |
-| [SQL from the Command Line](/guide/sql-cli) | `arneb sql`: a REPL and script runner with streamed output in seven formats, locally or against a server with `--server` |
-| [Embedding in Rust](/guide/embedding) | The `arneb` crate: `Connection`, `sql()`, register Arrow, Parquet or CSV, prepared statements |
+| [SQL from the Command Line](/guide/sql-cli) | `arneb sql`: a REPL and script runner with streamed output in seven formats, locally, on a [database on disk](/guide/sql-cli#a-database-on-disk) with `--db`, or against a server with `--server` |
+| [Embedding in Rust](/guide/embedding) | The `arneb` crate: `Connection`, `sql()`, register Arrow, Parquet or CSV, prepared statements, [databases on disk](/guide/embedding#databases-on-disk) |
 | [MCP Server](/guide/mcp) | `arneb mcp`: MCP over stdio on local files, or relayed to a cluster; catalogs as resources, two prompts; a Claude Code plugin |
-| [Python](/guide/python) | The `arneb` package: the embedded engine in Python, or the same calls against a server; `.to_arrow()`, `.df()`, `.pl()`, DB-API 2.0 |
+| [Python](/guide/python) | The `arneb` package: the embedded engine in Python, in memory or on a database directory, or the same calls against a server; `.to_arrow()`, `.df()`, `.pl()`, DB-API 2.0 |
 
 ## Supported data sources
 
@@ -89,7 +90,7 @@ under a scan-byte budget and with query tags
 
 ## Current status
 
-The latest release is **v0.3.6** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Releases are source releases; see [Quickstart](/guide/quickstart#build-a-release).
+The latest release is **v0.3.6** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

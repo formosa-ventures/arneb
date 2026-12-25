@@ -12,3 +12,15 @@ keywords:
   - query-engine
   - trino
   - arrow
+  - distributed-sql
+  - federation
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: database
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://arneb.io/guide/kubernetes
+    - name: Production checklist
+      url: https://arneb.io/guide/production-checklist
+    - name: support
+      url: https://github.com/formosa-ventures/arneb/issues

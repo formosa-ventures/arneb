@@ -1074,7 +1074,13 @@ response returns:
 - the manage actions, except dry runs;
 - cancelling another user's query (`query.cancel`); its `parameters` hold
   the query's `owner` and, when it has any, its client `tags` (such as
-  `{"agent": "claude-code"}`).
+  `{"agent": "claude-code"}`);
+- agent statements (`statement.run`), when
+  [`[agent_api] audit_statements`](/guide/configuration#agent-guardrails)
+  covers them. The `target` is the statement id; `parameters` hold the `sql`,
+  the requested `catalog` and `schema`, the `tags` and, once finished, the
+  `rows`. Their completion is written right after the statement ends, not
+  before the response.
 
 A refused request (no credentials, no privilege, a malformed body or token
 id) is not recorded. If the intent cannot be written, the action is refused

@@ -118,7 +118,7 @@ impl ServerHandler for ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         let who = self.identity(&ctx)?;
-        let svc = agent::service(&self.state).map_err(resources::to_error)?;
+        let svc = &agent::service(&self.state, &who).map_err(resources::to_error)?;
         let cursor = request.as_ref().and_then(|r| r.cursor.as_deref());
         resources::list(svc, &who.user, cursor, resources::PAGE_SIZE).await
     }
@@ -137,7 +137,7 @@ impl ServerHandler for ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let who = self.identity(&ctx)?;
-        let svc = agent::service(&self.state).map_err(resources::to_error)?;
+        let svc = &agent::service(&self.state, &who).map_err(resources::to_error)?;
         Ok(resources::read(svc, &who.user, &request.uri).await?.into())
     }
 

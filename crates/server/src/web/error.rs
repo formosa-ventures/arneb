@@ -169,6 +169,7 @@ impl From<AgentError> for ApiError {
 
             A::Cancelled => ErrorCode::Cancelled,
             A::Forbidden => ErrorCode::Forbidden,
+            A::AuditUnavailable => ErrorCode::AuditUnavailable,
             A::Overloaded => ErrorCode::Overloaded,
             A::InvalidArgument => ErrorCode::InvalidArgument,
             A::NotFound => ErrorCode::NotFound,

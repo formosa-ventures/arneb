@@ -1101,7 +1101,7 @@ export interface components {
         StatementError: {
             candidates?: string[];
             /** @enum {string} */
-            code: "syntax_error" | "catalog_not_found" | "schema_not_found" | "table_not_found" | "column_not_found" | "function_not_found" | "type_mismatch" | "not_supported" | "query_failed" | "exceeded_memory" | "exceeded_time" | "exceeded_scan_budget" | "cancelled" | "forbidden" | "overloaded" | "invalid_argument" | "not_found" | "internal";
+            code: "syntax_error" | "catalog_not_found" | "schema_not_found" | "table_not_found" | "column_not_found" | "function_not_found" | "type_mismatch" | "not_supported" | "query_failed" | "exceeded_memory" | "exceeded_time" | "exceeded_scan_budget" | "cancelled" | "forbidden" | "audit_unavailable" | "overloaded" | "invalid_argument" | "not_found" | "internal";
             hint?: string;
             location?: components["schemas"]["SqlLocation"];
             message: string;

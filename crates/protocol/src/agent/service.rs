@@ -15,6 +15,7 @@ use arneb_scheduler::{
     AdmissionController, AdmissionPermit, KillSwitch, QueryState, QueryTags, QueryTracker,
 };
 
+use super::audit::{AuditSlot, AuditedStatement, StatementAudit};
 use super::error::{AgentError, AgentErrorCode};
 use super::limits::AgentLimits;
 use super::results::{Collector, Evict, ResultPage, RetainedBudget, Shortfall};
@@ -23,8 +24,8 @@ use super::statement::{
 };
 use crate::handler::DistributedExecutor;
 use crate::trino::{
-    needs_admission, parse_control, with_deadline, ClientSession, ControlStatement, Engine,
-    QueryOutput, TimeLimits, TrinoError,
+    needs_admission, only_reads, parse_control, with_deadline, ClientSession, ControlStatement,
+    Engine, QueryOutput, TimeLimits, TrinoError,
 };
 
 /// Statements (running or finished) one user may hold; at the cap the least
@@ -52,6 +53,8 @@ pub struct AgentQueryService {
     /// `max_total_retained_bytes` (and `max_user_retained_bytes` per
     /// user), shared by every statement's results.
     retained_budget: Arc<RetainedBudget>,
+    /// Where this handle's statements are audited; see [`Self::with_audit`].
+    audit: Option<Arc<dyn StatementAudit>>,
 }
 
 impl AgentQueryService {
@@ -69,6 +72,7 @@ impl AgentQueryService {
             limits: Arc::new(limits),
             statements: Arc::new(Mutex::new(HashMap::new())),
             evicted: Arc::default(),
+            audit: None,
         }
     }
 
@@ -147,6 +151,14 @@ impl AgentQueryService {
         self.with_engine(|e| e.access_rules(rules))
     }
 
+    /// This service for one caller, whose statements are recorded in `audit`
+    /// when [`AgentLimits::audit_statements`] covers them. The statements
+    /// themselves are shared with every other handle.
+    pub fn with_audit(mut self, audit: Option<Arc<dyn StatementAudit>>) -> Self {
+        self.audit = audit;
+        self
+    }
+
     /// Spawn the reaper: every `min(idle_timeout / 4, 30 s)` it drops
     /// terminal statements and cancels running ones (as abandoned) that no
     /// request has touched for `idle_timeout`.
@@ -221,15 +233,15 @@ impl AgentQueryService {
         let mut tags = req.tags;
         validate_tags(&mut tags)?;
         let read_only = self.limits.read_only || req.read_only;
+        let session =
+            ClientSession::for_agent(user, req.catalog, req.schema).with_read_only(read_only);
         let statement = self.register(
-            user,
+            &session,
             sql.to_string(),
             max_rows,
             budget.filter(|_| scan_budget),
             tags,
         )?;
-        let session =
-            ClientSession::for_agent(user, req.catalog, req.schema).with_read_only(read_only);
         tracing::debug!(
             statement_id = %statement.id,
             user,
@@ -416,12 +428,21 @@ impl AgentQueryService {
     /// the statement map, atomically.
     fn register(
         &self,
-        user: &str,
+        session: &ClientSession,
         sql: String,
         max_rows: usize,
         scan_budget: Option<u64>,
         tags: QueryTags,
     ) -> Result<Arc<Statement>, AgentError> {
+        let user = session.user.as_str();
+        let audit = self
+            .audit
+            .as_ref()
+            .filter(|_| {
+                let policy = self.limits.audit_statements;
+                policy.covers(|| only_reads(session, &sql))
+            })
+            .cloned();
         let mut statements = lock(&self.statements);
         let mine = statements.values().filter(|s| s.user == user).count();
         // At a cap, make room by evicting the least-recently-accessed
@@ -454,10 +475,20 @@ impl AgentQueryService {
             sql.clone(),
             "api",
             Some(user.to_string()),
-            tags,
+            tags.clone(),
         );
         let mut statement = Statement::new(tracker_id, user, sql, max_rows);
         statement.scan_budget = scan_budget;
+        statement.audit = audit.map(|audit| {
+            let about = AuditedStatement {
+                id: statement.id.clone(),
+                sql: statement.sql.clone(),
+                catalog: session.catalog.clone(),
+                schema: session.schema.clone(),
+                tags,
+            };
+            AuditSlot::new(audit, about)
+        });
         let statement = Arc::new(statement);
         statements.insert(statement.id.clone(), Arc::clone(&statement));
         Ok(statement)
@@ -500,14 +531,38 @@ impl AgentQueryService {
         if statement.is_terminal() {
             return; // cancelled before the task started
         }
+        let work = async {
+            self.begin_audit(&statement).await?;
+            self.execute(&statement, &session).await
+        };
         // `None`: killed first, and the kill already ended the statement.
-        let Some(result) = switch.guard(self.execute(&statement, &session)).await else {
+        let Some(result) = switch.guard(work).await else {
             return;
         };
         match result {
             Ok((output, collector)) => self.complete(&statement, output, collector),
             Err(err) => self.fail(&statement, err),
         }
+    }
+
+    /// Writes the record of an audited statement, or refuses to run it. A
+    /// kill meanwhile drops this wait but not the write, which then finds
+    /// the statement ended and records that.
+    async fn begin_audit(&self, statement: &Arc<Statement>) -> Result<(), TrinoError> {
+        if statement.audit.is_none() {
+            return Ok(());
+        }
+        let writing = Arc::clone(statement);
+        let begun = tokio::task::spawn_blocking(move || {
+            let audit = writing.audit.as_ref().expect("checked above");
+            audit.begin()?;
+            writing.finish_audit();
+            Ok(())
+        });
+        begun
+            .await
+            .unwrap_or_else(|e| Err(format!("the audit task failed: {e}")))
+            .map_err(TrinoError::audit_unavailable)
     }
 
     /// The statement's work: admission, then execution under its time
@@ -1689,7 +1744,13 @@ mod tests {
             .unwrap();
         let (svc, tracker) = runtime.block_on(async { service() });
         let statement = svc
-            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .register(
+                &ClientSession::for_agent("alice", None, None),
+                "SELECT 1".into(),
+                10,
+                None,
+                QueryTags::new(),
+            )
             .unwrap();
         let _switch = svc.kill_switch(&statement);
         let handle = runtime.handle().clone();
@@ -2390,7 +2451,13 @@ mod tests {
     async fn a_kill_after_the_work_completed_keeps_the_result() {
         let (svc, tracker) = service();
         let statement = svc
-            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .register(
+                &ClientSession::for_agent("alice", None, None),
+                "SELECT 1".into(),
+                10,
+                None,
+                QueryTags::new(),
+            )
             .unwrap();
         let id = statement.tracker_id;
         let switch = svc.kill_switch(&statement);
@@ -2422,7 +2489,13 @@ mod tests {
     async fn a_client_cancel_after_the_work_returned_keeps_the_result() {
         let (svc, tracker) = service();
         let statement = svc
-            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .register(
+                &ClientSession::for_agent("alice", None, None),
+                "SELECT 1".into(),
+                10,
+                None,
+                QueryTags::new(),
+            )
             .unwrap();
         let switch = svc.kill_switch(&statement);
         assert_eq!(switch.guard(async { "done" }).await, Some("done"));
@@ -2456,7 +2529,13 @@ mod tests {
     async fn a_client_cancel_during_the_completing_poll_keeps_the_result() {
         let (svc, tracker) = service();
         let statement = svc
-            .register("alice", "INSERT INTO t".into(), 10, None, QueryTags::new())
+            .register(
+                &ClientSession::for_agent("alice", None, None),
+                "INSERT INTO t".into(),
+                10,
+                None,
+                QueryTags::new(),
+            )
             .unwrap();
         let switch = svc.kill_switch(&statement);
         let (t, s) = (Arc::clone(&tracker), Arc::clone(&statement));
@@ -2501,7 +2580,13 @@ mod tests {
     async fn a_kill_before_the_task_starts_stops_the_work() {
         let (svc, tracker) = service();
         let statement = svc
-            .register("alice", "SELECT 1".into(), 10, None, QueryTags::new())
+            .register(
+                &ClientSession::for_agent("alice", None, None),
+                "SELECT 1".into(),
+                10,
+                None,
+                QueryTags::new(),
+            )
             .unwrap();
         let id = statement.tracker_id;
         let switch = svc.kill_switch(&statement);
@@ -2980,5 +3065,65 @@ mod tests {
         assert_eq!(queries[0].source, "api");
         assert_eq!(queries[0].user.as_deref(), Some("alice"));
         assert_eq!(queries[0].rows, Some(1));
+    }
+
+    /// An audit whose write waits for `release` and reports the outcome.
+    struct SlowAudit {
+        begun: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        ended: std::sync::mpsc::Sender<crate::agent::AuditedOutcome>,
+    }
+
+    impl StatementAudit for SlowAudit {
+        fn begin(&self, _: &AuditedStatement) -> Result<crate::agent::AuditEnd, String> {
+            self.begun.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            let ended = self.ended.clone();
+            Ok(Box::new(move |outcome| ended.send(outcome).unwrap()))
+        }
+    }
+
+    /// Cancelled while its audit record is being written: the statement
+    /// never runs, and the record still gets its outcome, once.
+    #[tokio::test]
+    async fn a_cancel_during_the_audit_write_is_recorded() {
+        let (svc, _) = service_with(AgentLimits {
+            audit_statements: crate::agent::AuditStatements::All,
+            ..AgentLimits::default()
+        });
+        let (begun_tx, begun) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let svc = svc.with_audit(Some(Arc::new(SlowAudit {
+            begun: begun_tx,
+            release: Mutex::new(release_rx),
+            ended: ended_tx,
+        })));
+        let request = SubmitRequest {
+            sql: "SELECT 1".into(),
+            ..Default::default()
+        };
+        let status = svc
+            .submit("alice", request, Duration::ZERO, None)
+            .await
+            .unwrap();
+        let wait = Duration::from_secs(10);
+        let begun = tokio::task::spawn_blocking(move || begun.recv_timeout(wait));
+        begun.await.unwrap().unwrap();
+        let cancelled = svc.cancel("alice", &status.id).await.unwrap();
+        assert_eq!(cancelled.state, super::super::StatementState::Cancelled);
+        assert!(ended.try_recv().is_err(), "nothing to complete yet");
+        release.send(()).unwrap();
+        let (outcome, again) = tokio::task::spawn_blocking(move || {
+            let first = ended.recv_timeout(wait);
+            (first, ended.recv_timeout(Duration::from_millis(100)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            crate::agent::AuditedOutcome::Error(AgentErrorCode::Cancelled)
+        );
+        assert!(again.is_err(), "recorded once");
     }
 }

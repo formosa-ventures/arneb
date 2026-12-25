@@ -16,7 +16,13 @@
 //! `pending`, and the next start reports it at WARN on `arneb::audit` and
 //! records it as `interrupted`.
 
-use arneb_state::{AuditEntry, AuditOutcome, AuditQuery, AuditRecord};
+use std::sync::Arc;
+
+use arneb_protocol::agent::{
+    truncate_on_char_boundary, AgentError, AuditEnd, AuditedOutcome, AuditedStatement,
+    StatementAudit,
+};
+use arneb_state::{AuditEntry, AuditLog, AuditOutcome, AuditQuery, AuditRecord, StateError};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::response::Json;
@@ -143,6 +149,121 @@ fn shutting_down() -> ApiError {
     .with_hint("nothing was applied; retry against a running server")
 }
 
+/// Writes the intent `record`, reopening an unwritable log first. Blocking.
+fn begin(log: &AuditLog, record: AuditRecord) -> Result<AuditEntry, StateError> {
+    log.ensure_writable()?;
+    let closing = record.clone();
+    log.begin(record).map_err(|e| {
+        // A write was attempted and may have reached the disk (a failed
+        // fsync): close the intent, best effort, as refused, so a restart
+        // does not report an action that never ran as interrupted. (If this
+        // fails too, the log keeps the closing entry and appends it when it
+        // reopens.) An intent refused without a write (the log turned
+        // unwritable meanwhile) is not in the file, so there is nothing to
+        // close.
+        if matches!(e.source, StateError::Io { .. }) && log.ensure_writable().is_ok() {
+            let outcome = AuditOutcome::Error(ErrorCode::AuditUnavailable.name());
+            let _ = log.complete(e.entry.seq, AuditRecord { outcome, ..closing });
+        }
+        e.source
+    })
+}
+
+/// Writes the completion of the intent `intent_seq`. Blocking. A failure is
+/// logged with the whole entry, which the log keeps to append once it
+/// reopens.
+fn complete(log: &AuditLog, intent_seq: u64, record: AuditRecord) {
+    if let Err(arneb_state::AuditAppendError { entry, source }) = log.complete(intent_seq, record) {
+        tracing::error!(
+            target: "arneb::audit",
+            seq = entry.seq,
+            intent_seq,
+            time_ms = entry.time_ms,
+            entry = %serde_json::to_string(&entry).unwrap_or_default(),
+            error = %source,
+            "the action was applied but its audit completion could not be written \
+             (it is appended once the log reopens); audited actions are refused \
+             until the audit log is writable"
+        );
+    }
+}
+
+/// Longest SQL text kept in an audit entry; a longer one is cut.
+const MAX_AUDITED_SQL_BYTES: usize = 16 << 10;
+
+/// Records one caller's agent statements (`[agent_api] audit_statements`) as
+/// `statement.run`.
+pub(super) struct AgentAudit {
+    log: Arc<AuditLog>,
+    user: String,
+    via: &'static str,
+}
+
+impl AgentAudit {
+    pub(super) fn new(log: Arc<AuditLog>, who: &Identity) -> Self {
+        Self {
+            log,
+            user: who.user.clone(),
+            via: who.via.as_str(),
+        }
+    }
+}
+
+impl StatementAudit for AgentAudit {
+    fn begin(&self, statement: &AuditedStatement) -> Result<AuditEnd, String> {
+        let mut sql = statement.sql.clone();
+        let cut = truncate_on_char_boundary(&mut sql, MAX_AUDITED_SQL_BYTES);
+        let mut parameters = serde_json::json!({
+            "sql": sql,
+            "catalog": statement.catalog,
+            "schema": statement.schema,
+        });
+        if cut {
+            parameters["sql_truncated"] = true.into();
+        }
+        if !statement.tags.is_empty() {
+            parameters["tags"] = serde_json::json!(statement.tags);
+        }
+        let mut record = AuditRecord {
+            user: self.user.clone(),
+            via: self.via.to_owned(),
+            action: "statement.run".to_owned(),
+            target: statement.id.clone(),
+            parameters,
+            outcome: AuditOutcome::Pending,
+        };
+        // Only the write counts as an action in flight: a shutdown stops the
+        // statements still running, which are then recorded as interrupted.
+        let Some(_writing) = self.log.track_action() else {
+            return Err("the server is shutting down".to_owned());
+        };
+        let begun = begin(&self.log, record.clone()).map_err(|e| {
+            tracing::error!(
+                target: "arneb::audit",
+                user = %self.user,
+                statement_id = %statement.id,
+                error = %e,
+                "refusing an agent statement: the audit log is not writable"
+            );
+            "the audit log cannot be written".to_owned()
+        })?;
+        let log = Arc::clone(&self.log);
+        Ok(Box::new(move |outcome| {
+            record.outcome = match outcome {
+                AuditedOutcome::Finished { rows } => {
+                    record.parameters["rows"] = rows.into();
+                    AuditOutcome::Ok
+                }
+                AuditedOutcome::Error(code) => {
+                    AuditOutcome::Error(ApiError::from(AgentError::new(code, "")).code.name())
+                }
+            };
+            let _writing = log.track_action();
+            complete(&log, begun.seq, record);
+        }))
+    }
+}
+
 /// Runs `run` as the audited `action` of `who`: records `intent` (what is
 /// known before the action runs) as a `pending` entry first, refusing with
 /// `audit_unavailable` before running anything when the log is unwritable
@@ -182,32 +303,12 @@ pub(super) fn audited<T>(
     let Some(_running) = state.audit.track_action() else {
         return Err(shutting_down());
     };
-    if let Err(e) = state.audit.ensure_writable() {
-        return Err(refuse(&e));
-    }
     let closing = AuditSubject {
         target: intent.target.clone(),
         parameters: intent.parameters.clone(),
     };
-    let begun = match state.audit.begin(record(intent, AuditOutcome::Pending)) {
-        Ok(entry) => entry,
-        Err(e) => {
-            // A write was attempted and may have reached the disk (a failed
-            // fsync): close the intent, best effort, as refused, so a
-            // restart does not report an action that never ran as
-            // interrupted. (If this fails too, the log keeps the closing
-            // entry and appends it when it reopens.) An intent refused
-            // without a write (the log turned unwritable meanwhile) is not
-            // in the file, so there is nothing to close.
-            if matches!(e.source, arneb_state::StateError::Io { .. }) {
-                let refused = AuditOutcome::Error(ErrorCode::AuditUnavailable.name());
-                if state.audit.ensure_writable().is_ok() {
-                    let _ = state.audit.complete(e.entry.seq, record(closing, refused));
-                }
-            }
-            return Err(refuse(&e.source));
-        }
-    };
+    let begun =
+        begin(&state.audit, record(intent, AuditOutcome::Pending)).map_err(|e| refuse(&e))?;
     // A panicking action is recorded as `interrupted` (it may or may not
     // have been applied: the panic may follow the side effect), then the
     // panic continues, so its intent does not stay pending.
@@ -234,21 +335,7 @@ pub(super) fn audited<T>(
         Err(e) => AuditOutcome::Error(e.code.name()),
     };
     let done = record(subject(out.as_ref()), outcome);
-    if let Err(arneb_state::AuditAppendError { entry, source }) =
-        state.audit.complete(begun.seq, done)
-    {
-        tracing::error!(
-            target: "arneb::audit",
-            seq = entry.seq,
-            intent_seq = begun.seq,
-            time_ms = entry.time_ms,
-            entry = %serde_json::to_string(&entry).unwrap_or_default(),
-            error = %source,
-            "the action was applied but its audit completion could not be written \
-             (it is appended once the log reopens); audited actions are refused \
-             until the audit log is writable"
-        );
-    }
+    complete(&state.audit, begun.seq, done);
     out
 }
 

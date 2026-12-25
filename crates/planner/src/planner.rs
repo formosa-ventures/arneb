@@ -13,8 +13,10 @@ use crate::plan::{
     null_extend, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind, WindowFunctionDef,
 };
 
+mod select_clauses;
 mod select_subquery;
-use select_subquery::SELECT_SUBQUERY_QUALIFIER;
+use select_clauses::{AggregateRows, Output};
+use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
 
 static CTE_SELF_AGG_WINDOW_TEST_OVERRIDE: OnceLock<std::sync::Mutex<Option<bool>>> =
     OnceLock::new();
@@ -103,12 +105,13 @@ impl Qualifier {
                 .zip(parts)
                 .all(|(own, written)| own.eq_ignore_ascii_case(written))
     }
+}
 
-    /// The qualifier a column reference writes, `None` when it has none.
-    fn of(col_ref: &ast::ColumnRef) -> Option<Self> {
-        let parts = col_ref.qualifier();
-        (!parts.is_empty()).then(|| Self(parts.into_iter().map(str::to_string).collect()))
-    }
+/// Whether a column's qualifier is one of the planner's own.
+fn is_internal(qualifier: &Option<Qualifier>) -> bool {
+    qualifier
+        .as_ref()
+        .is_some_and(|q| q.name().starts_with('\u{0}'))
 }
 
 impl From<&str> for Qualifier {
@@ -124,6 +127,12 @@ impl From<String> for Qualifier {
 }
 
 /// Tracks the available columns from resolved tables during planning.
+///
+/// A SELECT plans all its clauses over one of these: the columns of FROM, and
+/// behind them the columns the planner adds itself (subqueries joined on,
+/// markers of a ROLLUP, results of window and set-returning functions), each
+/// under a qualifier that no query can write.
+#[derive(Default)]
 struct PlanningContext {
     /// All columns available in the current scope.
     /// (qualifier, column_info)
@@ -132,36 +141,41 @@ struct PlanningContext {
     /// their table qualifier, and left out of `*`, so the joined column
     /// appears once (the left copy), as in PostgreSQL and Trino.
     merged: std::collections::HashSet<usize>,
-    /// The `GROUP BY` keys of the aggregate whose output this context
-    /// describes (empty otherwise), for `GROUPING(...)` under a plain
-    /// `GROUP BY`.
-    group_by: Vec<ast::Expr>,
+    /// The copies among them that hold in every row what the left copy
+    /// holds, each with that copy. Also the columns of a set-returning
+    /// function or correlated subquery that the SELECT list repeats, each
+    /// with that of the first.
+    joined: std::collections::HashMap<usize, usize>,
+    /// The `GROUP BY` keys. This and all below is over `columns`.
+    group_by: Vec<PlanExpr>,
+    /// The marker column of the first key of a `ROLLUP`; those of the others
+    /// follow it.
+    rollup_markers: Option<usize>,
+    /// The window functions of the SELECT list, each with its result column.
+    windows: Vec<(usize, WindowFunctionDef)>,
+    /// The set-returning functions of the SELECT list, each with its result
+    /// column and its array argument. Set for ORDER BY, as all below.
+    srfs: Vec<(usize, SrfKind, PlanExpr)>,
+    /// The correlated subqueries of the SELECT list.
+    subqueries: Vec<SelectSubquery>,
+    /// The output columns, which are also the last of `columns`.
+    outputs: Vec<Output>,
 }
 
 impl PlanningContext {
     /// The columns `SELECT *` expands to, with their index: every column in
-    /// scope except the planner's own (window results, set-returning
-    /// function output, select-list subqueries) and the right-hand copies
-    /// of `JOIN ... USING` columns.
+    /// scope except the planner's own and the right-hand copies of `JOIN ...
+    /// USING` columns.
     fn star_columns(&self) -> impl Iterator<Item = (usize, &ColumnInfo)> {
         self.columns
             .iter()
             .enumerate()
-            .filter(|(i, (q, _))| {
-                !matches!(
-                    q.as_ref().map(Qualifier::name),
-                    Some(WINDOW_QUALIFIER | SRF_QUALIFIER | SELECT_SUBQUERY_QUALIFIER)
-                ) && !self.merged.contains(i)
-            })
+            .filter(|(i, (q, _))| !is_internal(q) && !self.merged.contains(i))
             .map(|(i, (_, col))| (i, col))
     }
 
     fn new() -> Self {
-        Self {
-            columns: Vec::new(),
-            merged: std::collections::HashSet::new(),
-            group_by: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Add columns from a table scan into the context.
@@ -169,6 +183,28 @@ impl PlanningContext {
         for col in schema {
             self.columns.push((qualifier.clone(), col.clone()));
         }
+    }
+
+    /// Appends the columns of a join's right input.
+    fn append(&mut self, right: PlanningContext) {
+        let offset = self.columns.len();
+        self.merged.extend(right.merged.iter().map(|i| i + offset));
+        self.joined
+            .extend(right.joined.iter().map(|(i, l)| (i + offset, l + offset)));
+        self.columns.extend(right.columns);
+    }
+
+    /// Whether two expressions over these columns are the same one. A column
+    /// joined by USING is one column, whichever table it is written with, and
+    /// so are the others in `joined`.
+    fn same(&self, a: &PlanExpr, b: &PlanExpr) -> bool {
+        let left_copy = |mut index: usize| {
+            while let Some(&left) = self.joined.get(&index) {
+                index = left;
+            }
+            index
+        };
+        a.eq_by(b, &|(a, _), (b, _)| left_copy(a) == left_copy(b))
     }
 
     /// Resolve a column reference to a (global_index, ColumnInfo) pair.
@@ -188,7 +224,7 @@ impl PlanningContext {
     ) -> Result<(usize, ColumnInfo), PlanError> {
         let mut found = None;
         for (i, (own, col)) in self.columns.iter().enumerate() {
-            if qualifier.is_empty() && self.merged.contains(&i) {
+            if qualifier.is_empty() && (self.merged.contains(&i) || is_internal(own)) {
                 continue;
             }
             let name_matches = col.name.eq_ignore_ascii_case(name);
@@ -214,7 +250,12 @@ impl PlanningContext {
             location,
             candidates: arneb_common::suggest::nearest(
                 name,
-                self.columns.iter().map(|(_, c)| c.name.as_str()),
+                self.columns
+                    .iter()
+                    .filter(|(own, _)| !is_internal(own))
+                    .map(|(_, col)| col)
+                    .chain(self.outputs.iter().map(|output| &output.column))
+                    .map(|col| col.name.as_str()),
                 3,
             ),
         })
@@ -747,9 +788,19 @@ impl<'a> QueryPlanner<'a> {
     }
 
     /// Plan a Query (CTEs + body + ORDER BY + LIMIT/OFFSET).
+    async fn plan_query(&self, query: &ast::Query) -> Result<LogicalPlan, PlanError> {
+        self.plan_query_ordered(query, &query.order_by).await
+    }
+
+    /// [`Self::plan_query`] with the `ORDER BY` to apply, which is that of
+    /// the enclosing query for `(SELECT ...) ORDER BY ...`.
     #[allow(clippy::double_must_use)] // async_recursion emits a bare #[must_use]
     #[async_recursion]
-    async fn plan_query(&self, query: &ast::Query) -> Result<LogicalPlan, PlanError> {
+    async fn plan_query_ordered(
+        &self,
+        query: &ast::Query,
+        order_by: &[ast::OrderByExpr],
+    ) -> Result<LogicalPlan, PlanError> {
         // Snapshot the CTE registry on entry and restore it on exit so
         // a CTE defined in a nested WITH doesn't leak into the outer
         // scope and so two sibling queries that reuse the same CTE
@@ -807,81 +858,7 @@ impl<'a> QueryPlanner<'a> {
         }
 
         check_set_operation_depth(&query.body)?;
-        let mut plan = self.plan_query_body(&query.body, &query.order_by).await?;
-
-        // ORDER BY
-        if !query.order_by.is_empty() {
-            let ctx = self.context_from_plan(&plan);
-
-            // Build alias→index mapping from SELECT list for ORDER BY resolution
-            let select_items = match &query.body {
-                ast::QueryBody::Select(body) => Some(&body.projection),
-                _ => None,
-            };
-
-            let mut sort_exprs = Vec::with_capacity(query.order_by.len());
-            let mut unresolved = None;
-            for ob in &query.order_by {
-                let ordinal = select_ordinal(&ob.expr, ctx.columns.len(), "ORDER BY")?;
-                let resolved = match ordinal {
-                    Some(index) => Some(PlanExpr::Column {
-                        index,
-                        name: ctx.columns[index].1.name.clone(),
-                        span: None,
-                    }),
-                    None => self.resolve_order_by_expr_with_select(&ob.expr, &ctx, select_items),
-                };
-                let expr = match resolved {
-                    Some(resolved) => resolved,
-                    None => match self.plan_expr(&ob.expr, &ctx).await {
-                        Ok(expr) => expr,
-                        Err(e) => {
-                            unresolved = Some(e);
-                            break;
-                        }
-                    },
-                };
-                sort_exprs.push(SortExpr {
-                    expr,
-                    asc: ob.asc.unwrap_or(true),
-                    nulls_first: ob.nulls_first.unwrap_or(false),
-                });
-            }
-            plan = match unresolved {
-                None => LogicalPlan::Sort {
-                    input: Box::new(plan),
-                    order_by: sort_exprs,
-                },
-                // ORDER BY a column that is not in the SELECT list (e.g.
-                // `SELECT name FROM t ORDER BY position`): sort beneath the
-                // projection, where every input column is still visible.
-                Some(err) => match plan {
-                    LogicalPlan::Projection {
-                        input,
-                        exprs,
-                        schema,
-                    } => {
-                        let order_by = self
-                            .order_by_below_projection(query, &ctx, select_items, &input, &exprs)
-                            .await
-                            .map_err(|_| err)?;
-                        LogicalPlan::Projection {
-                            input: Box::new(LogicalPlan::Sort { input, order_by }),
-                            exprs,
-                            schema,
-                        }
-                    }
-                    // SELECT DISTINCT wraps the projection in an Aggregate,
-                    // so a key outside the select list can't be sorted on.
-                    _ if matches!(&query.body, ast::QueryBody::Select(b) if b.distinct) => {
-                        return Err(PlanError::invalid_expression(
-                            "For SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                        ))
-                    }
-                    _ => return Err(err),
-                },
-            };
-        }
+        let mut plan = self.plan_query_body(&query.body, order_by).await?;
 
         // LIMIT / OFFSET
         let limit = self.eval_limit_expr(query.limit.as_deref()).await?;
@@ -900,96 +877,7 @@ impl<'a> QueryPlanner<'a> {
         Ok(plan)
     }
 
-    /// Resolves ORDER BY keys against the input of the final projection.
-    /// Keys that name a SELECT output column are rewritten to that column's
-    /// projection expression, so aliases keep working below the projection.
-    async fn order_by_below_projection(
-        &self,
-        query: &ast::Query,
-        output_ctx: &PlanningContext,
-        select_items: Option<&Vec<ast::SelectItem>>,
-        input: &LogicalPlan,
-        exprs: &[PlanExpr],
-    ) -> Result<Vec<SortExpr>, PlanError> {
-        let mut input_ctx = self.context_from_plan(input);
-        if let ast::QueryBody::Select(body) = &query.body {
-            let group_by = resolve_group_by_ordinals(body)?;
-            let group_by = rollup_group_by_keys(&group_by)?.unwrap_or(group_by);
-            if !group_by.is_empty() {
-                for (col, key) in input_ctx.columns.iter_mut().zip(&group_by) {
-                    col.0 = group_by_qualifier(key);
-                }
-            } else if !matches!(input, LogicalPlan::Aggregate { .. }) {
-                let (_, from_ctx) = self.plan_from(&body.from).await?;
-                // Columns appended above the FROM (decorrelated SELECT-list
-                // subqueries) leave the FROM columns as a prefix.
-                if input_ctx.columns.len() >= from_ctx.columns.len() {
-                    for (col, source) in input_ctx.columns.iter_mut().zip(from_ctx.columns) {
-                        col.0 = source.0;
-                    }
-                }
-            }
-        }
-        // Restore the qualifiers of selected columns. A wildcard expands to
-        // several expressions, so items and exprs only line up without one.
-        if let Some(items) = select_items.filter(|items| {
-            items.len() == exprs.len()
-                && !items.iter().any(|item| {
-                    matches!(
-                        item,
-                        ast::SelectItem::Wildcard | ast::SelectItem::QualifiedWildcard(_)
-                    )
-                })
-        }) {
-            for (item, expr) in items.iter().zip(exprs) {
-                if let (
-                    ast::SelectItem::UnnamedExpr(ast::Expr::Column { col_ref, .. }),
-                    PlanExpr::Column { index, .. },
-                ) = (item, expr)
-                {
-                    if let Some(col) = input_ctx.columns.get_mut(*index) {
-                        col.0 = Qualifier::of(col_ref);
-                    }
-                }
-            }
-        }
-        let mut order_by = Vec::with_capacity(query.order_by.len());
-        for ob in &query.order_by {
-            let resolved = match select_ordinal(&ob.expr, exprs.len(), "ORDER BY")? {
-                Some(index) => Some(index),
-                None => {
-                    match self.resolve_order_by_expr_with_select(&ob.expr, output_ctx, select_items)
-                    {
-                        Some(PlanExpr::Column { index, .. }) if index < exprs.len() => Some(index),
-                        _ => None,
-                    }
-                }
-            };
-            let expr = match resolved {
-                Some(index) => exprs[index].clone(),
-                None => {
-                    let rewritten = match &query.body {
-                        ast::QueryBody::Select(body) => self.rewrite_aggregates_as_columns(
-                            &ob.expr,
-                            &input_ctx,
-                            rollup_group_by_keys(&resolve_group_by_ordinals(body)?)?
-                                .map_or(body.group_by.len(), |keys| keys.len()),
-                        ),
-                        _ => ob.expr.clone(),
-                    };
-                    self.plan_expr(&rewritten, &input_ctx).await?
-                }
-            };
-            order_by.push(SortExpr {
-                expr,
-                asc: ob.asc.unwrap_or(true),
-                nulls_first: ob.nulls_first.unwrap_or(false),
-            });
-        }
-        Ok(order_by)
-    }
-
-    /// Plan a QueryBody (SELECT or set operation).
+    /// Plan a QueryBody (SELECT or set operation) and its ORDER BY.
     #[allow(clippy::double_must_use)] // async_recursion emits a bare #[must_use]
     #[async_recursion]
     async fn plan_query_body(
@@ -997,9 +885,15 @@ impl<'a> QueryPlanner<'a> {
         body: &ast::QueryBody,
         order_by: &[ast::OrderByExpr],
     ) -> Result<LogicalPlan, PlanError> {
-        match body {
-            ast::QueryBody::Select(select) => self.plan_select(select, order_by).await,
-            ast::QueryBody::Query(query) => self.plan_query(query).await,
+        let plan = match body {
+            ast::QueryBody::Select(select) => return self.plan_select(select, order_by).await,
+            // Parentheses around a whole query: the ORDER BY is still its own.
+            ast::QueryBody::Query(query)
+                if query.order_by.is_empty() && query.limit.is_none() && query.offset.is_none() =>
+            {
+                return self.plan_query_ordered(query, order_by).await
+            }
+            ast::QueryBody::Query(query) => self.plan_query(query).await?,
             ast::QueryBody::SetOperation {
                 op: ast::SetOperator::UnionAll,
                 ..
@@ -1010,37 +904,101 @@ impl<'a> QueryPlanner<'a> {
                 for branch in union_all_branches(body) {
                     inputs.push(self.plan_query_body(branch, &[]).await?);
                 }
-                Ok(LogicalPlan::UnionAll {
+                LogicalPlan::UnionAll {
                     inputs: align_set_op_branch_types(inputs)?,
-                })
+                }
             }
             ast::QueryBody::SetOperation { op, left, right } => {
                 let left_plan = self.plan_query_body(left, &[]).await?;
                 let right_plan = self.plan_query_body(right, &[]).await?;
                 let (left_plan, right_plan) = align_set_op_inputs(left_plan, right_plan)?;
                 match op {
-                    ast::SetOperator::UnionAll => Ok(LogicalPlan::UnionAll {
+                    ast::SetOperator::UnionAll => LogicalPlan::UnionAll {
                         inputs: vec![left_plan, right_plan],
-                    }),
-                    ast::SetOperator::Union => Ok(LogicalPlan::Distinct {
+                    },
+                    ast::SetOperator::Union => LogicalPlan::Distinct {
                         input: Box::new(LogicalPlan::UnionAll {
                             inputs: vec![left_plan, right_plan],
                         }),
-                    }),
-                    ast::SetOperator::Intersect => Ok(LogicalPlan::Intersect {
+                    },
+                    ast::SetOperator::Intersect => LogicalPlan::Intersect {
                         left: Box::new(left_plan),
                         right: Box::new(right_plan),
-                    }),
-                    ast::SetOperator::Except => Ok(LogicalPlan::Except {
+                    },
+                    ast::SetOperator::Except => LogicalPlan::Except {
                         left: Box::new(left_plan),
                         right: Box::new(right_plan),
-                    }),
+                    },
                 }
             }
+        };
+        if order_by.is_empty() {
+            return Ok(plan);
+        }
+        Box::pin(self.sort_by_output(plan, body, order_by)).await
+    }
+
+    /// Applies the ORDER BY of a set operation, `body`, which sees its output
+    /// columns only.
+    async fn sort_by_output(
+        &self,
+        plan: LogicalPlan,
+        body: &ast::QueryBody,
+        order_by: &[ast::OrderByExpr],
+    ) -> Result<LogicalPlan, PlanError> {
+        let ctx = self.context_from_plan(&plan);
+        let first_select = match order_by.iter().any(|ob| is_computed(&ob.expr)) {
+            true => self.plan_first_select(body).await,
+            false => None,
+        };
+        let mut sort_exprs = Vec::with_capacity(order_by.len());
+        for ob in order_by {
+            let key = self.plan_output_key(&ob.expr, &ctx, first_select.as_ref());
+            sort_exprs.push(SortExpr {
+                expr: key.await?,
+                asc: ob.asc.unwrap_or(true),
+                nulls_first: ob.nulls_first.unwrap_or(false),
+            });
+        }
+        Ok(LogicalPlan::Sort {
+            input: Box::new(plan),
+            order_by: sort_exprs,
+        })
+    }
+
+    /// An ORDER BY key of a set operation over `ctx`, its output columns: one
+    /// by position, by name or by repeating what `first_select` computes for
+    /// it, or an expression over them.
+    async fn plan_output_key(
+        &self,
+        key: &ast::Expr,
+        ctx: &PlanningContext,
+        first_select: Option<&PlanningContext>,
+    ) -> Result<PlanExpr, PlanError> {
+        let mut position = select_ordinal(key, ctx.columns.len(), "ORDER BY")?;
+        if let (true, Some(first_select)) = (is_computed(key), first_select) {
+            position = self.repeated_output(key, first_select).await;
+        }
+        if let Some(index) = position {
+            return Ok(PlanExpr::Column {
+                index,
+                name: ctx.columns[index].1.name.clone(),
+                span: None,
+            });
+        }
+        if is_computed(key) && !self.contains_aggregate(key) {
+            if let Ok(expr) = self.plan_expr(key, ctx).await {
+                return Ok(expr);
+            }
+        }
+        match self.resolve_order_by_expr(key, ctx) {
+            Some(resolved) => Ok(resolved),
+            None => self.plan_expr(key, ctx).await,
         }
     }
 
-    /// Plan a SelectBody: FROM → WHERE → GROUP BY/HAVING → SELECT projection.
+    /// Plan a SelectBody and its ORDER BY: FROM → WHERE → GROUP BY/HAVING →
+    /// SELECT projection → sort.
     async fn plan_select(
         &self,
         body: &ast::SelectBody,
@@ -1108,9 +1066,7 @@ impl<'a> QueryPlanner<'a> {
                     }
                     let inner_offset = ctx.columns.len();
                     let spec_schema = spec.plan.schema();
-                    for c in &spec_schema {
-                        ctx.columns.push((None, c.clone()));
-                    }
+                    ctx.add_table_columns(Some(WHERE_SUBQUERY_QUALIFIER.into()), &spec_schema);
                     // Build the conjunctive equi-join condition: every
                     // (outer_key_i = inner_key_i) AND-ed together.
                     let mut cond: Option<PlanExpr> = None;
@@ -1192,327 +1148,144 @@ impl<'a> QueryPlanner<'a> {
             }
         }
 
-        // 3. GROUP BY / HAVING → Aggregate
-        // Also handle implicit aggregate: SELECT SUM(x) FROM t (no GROUP BY but has aggregates)
-        let mut group_by_ast = resolve_group_by_ordinals(body)?;
-        let rollup = rollup_group_by_keys(&group_by_ast)?;
-        if let Some(keys) = &rollup {
-            group_by_ast = keys.clone();
-        }
-        let has_group_by = !group_by_ast.is_empty();
-        let mut aggr_exprs = self.collect_aggregates(&body.projection, &ctx).await?;
-        // Aggregates can appear in HAVING without being in SELECT (e.g.
-        // `... GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`).
-        // Pick those up too so the Aggregate node materializes them and
-        // the HAVING rewrite can replace the call with a column ref.
-        if let Some(having) = &body.having {
-            self.extract_aggregates(having, &ctx, &mut aggr_exprs)
-                .await?;
-        }
-        for item in order_by {
-            self.extract_aggregates(&item.expr, &ctx, &mut aggr_exprs)
-                .await?;
-        }
-        let has_aggregates = has_group_by || !aggr_exprs.is_empty();
+        // 3. GROUP BY / HAVING, the SELECT list, DISTINCT and ORDER BY
+        let clauses = Box::pin(self.plan_select_clauses(body, order_by, &mut ctx)).await?;
+        self.build_select(plan, ctx, clauses)
+    }
 
-        if has_aggregates {
-            let mut group_by = Vec::with_capacity(group_by_ast.len());
-            for e in &group_by_ast {
-                group_by.push(self.plan_expr(e, &ctx).await?);
-            }
-
-            // Build output schema: group-by columns + aggregate results
-            let mut schema = Vec::new();
-            for gb in &group_by {
-                schema.push(self.expr_to_column_info(gb, &ctx));
-            }
-            for agg in &aggr_exprs {
-                schema.push(self.expr_to_column_info(agg, &ctx));
-            }
-
-            plan = if rollup.is_some() {
-                let key_count = group_by.len();
-                let mut output_schema = schema.clone();
-                for col in output_schema.iter_mut().take(key_count) {
-                    col.nullable = true;
-                }
-                for key in &group_by_ast {
-                    output_schema.push(ColumnInfo {
-                        name: format!("GROUPING({})", format_ast_unqualified(key)),
-                        data_type: DataType::Int64,
-                        nullable: false,
-                    });
-                }
-                schema = output_schema;
-                LogicalPlan::RollupAggregate {
-                    input: Box::new(plan),
-                    group_by,
-                    aggr_exprs: aggr_exprs.clone(),
-                    schema: schema.clone(),
-                }
-            } else {
-                LogicalPlan::Aggregate {
-                    input: Box::new(plan),
-                    group_by: group_by.clone(),
-                    aggr_exprs: aggr_exprs.clone(),
-                    schema: schema.clone(),
-                }
-            };
-
-            // Update context to reflect aggregate output.
-            //
-            // For group-by columns, carry the source qualifier forward
-            // so that later `n1.n_name` vs `n2.n_name` references in
-            // the SELECT/HAVING list resolve to the correct slot. Without
-            // this, self-joins whose SELECT projects both aliases of a
-            // shared column (`SELECT n1.n_name, n2.n_name ...`) collapse
-            // onto the first group-by slot.
-            ctx = PlanningContext::new();
-            for (i, col) in schema.iter().enumerate() {
-                let qualifier = if i < group_by_ast.len() {
-                    group_by_qualifier(&group_by_ast[i])
-                } else {
-                    None
-                };
-                ctx.columns.push((qualifier, col.clone()));
-            }
-            ctx.group_by = group_by_ast.clone();
-
-            // HAVING (applied after aggregation)
-            // Rewrite aggregate expressions in HAVING to column references
-            if let Some(having) = &body.having {
-                let num_group_by = group_by_ast.len();
-                let rewritten = self.rewrite_aggregates_as_columns(having, &ctx, num_group_by);
-                let predicate = self.plan_expr(&rewritten, &ctx).await?;
-                plan = LogicalPlan::Filter {
-                    input: Box::new(plan),
-                    predicate,
-                };
-            }
-        }
-
-        // 3a. Correlated scalar subqueries in the SELECT list: each becomes
-        // a LEFT JOIN below the projection, and the item reads its columns.
-        let decorrelated_items;
-        let select_items: &[ast::SelectItem] = match Box::pin(self.rewrite_select_list_subqueries(
-            &body.projection,
-            &ctx,
-            has_aggregates.then_some(group_by_ast.len()),
-        ))
-        .await?
-        {
-            Some((items, joins)) => {
-                plan = Box::pin(self.attach_select_subquery_joins(plan, &mut ctx, joins)).await?;
-                decorrelated_items = items;
-                &decorrelated_items
-            }
-            None => &body.projection,
-        };
-
-        // 3b. Window functions: computed after WHERE / GROUP BY / HAVING and
-        // before the projection (ORDER BY / LIMIT are applied above it).
-        let mut window_calls = Vec::new();
-        for item in select_items {
+    /// Plans the SELECT list's window-function calls over `ctx`, those with
+    /// the same OVER clause next to each other, and appends the column that
+    /// holds each result to `ctx`, which is how `plan_expr` finds it. Two
+    /// calls that are the same one share a column.
+    async fn plan_windows(
+        &self,
+        items: &[ast::SelectItem],
+        ctx: &mut PlanningContext,
+    ) -> Result<(), PlanError> {
+        let mut calls = Vec::new();
+        for item in items {
             if let ast::SelectItem::UnnamedExpr(expr)
             | ast::SelectItem::ExprWithAlias { expr, .. } = item
             {
-                collect_window_calls(expr, &mut window_calls);
+                collect_window_calls(expr, &mut calls);
             }
         }
-        if !window_calls.is_empty() {
-            let num_group_by = has_aggregates.then_some(group_by_ast.len());
-            plan = self
-                .plan_windows(plan, &mut ctx, &window_calls, num_group_by)
-                .await?;
+        // The functions of each OVER clause, in first-seen order.
+        let mut specs: Vec<Vec<WindowFunctionDef>> = Vec::new();
+        for call in calls {
+            let def = self.plan_window_call(call, ctx).await?;
+            match specs.iter_mut().find(|s| ctx.same_over(&s[0], &def)) {
+                Some(functions) if functions.iter().any(|f| ctx.same_window(f, &def)) => {}
+                Some(functions) => functions.push(def),
+                None => specs.push(vec![def]),
+            }
         }
-
-        // 3c. Set-returning functions (`unnest`, `generate_subscripts`) as
-        // whole SELECT items: evaluated by a ProjectSet below the projection,
-        // which then reads each one as a column.
-        let srf_items;
-        let projection_items = if select_items.iter().any(|i| srf_call(i).is_some()) {
-            let num_group_by = has_aggregates.then_some(group_by_ast.len());
-            let (set_plan, items) =
-                Box::pin(self.plan_project_set(plan, &mut ctx, select_items, num_group_by)).await?;
-            plan = set_plan;
-            srf_items = items;
-            &srf_items
-        } else {
-            select_items
-        };
-
-        // 4. Projection (SELECT list)
-        // After aggregate, SELECT expressions that ARE aggregate functions should reference
-        // the aggregate output columns by index, not re-resolve their arguments.
-        let (proj_exprs, proj_schema) = if has_aggregates {
-            self.plan_aggregate_projection(projection_items, &ctx, &group_by_ast)
-                .await?
-        } else {
-            self.plan_projection(projection_items, &ctx).await?
-        };
-
-        plan = LogicalPlan::Projection {
-            input: Box::new(plan),
-            exprs: proj_exprs,
-            schema: proj_schema,
-        };
-
-        if cte_self_agg_window_enabled() {
-            plan = rewrite_cte_self_agg_scalar_to_window(plan);
-        }
-
-        // 5. SELECT DISTINCT → Aggregate grouping by every output column,
-        // planned and fragmented exactly like a GROUP BY.
-        if body.distinct {
-            let schema = plan.schema();
-            let group_by = schema
-                .iter()
-                .enumerate()
-                .map(|(index, c)| PlanExpr::Column {
-                    index,
-                    name: c.name.clone(),
-                    span: None,
-                })
-                .collect();
-            plan = LogicalPlan::Aggregate {
-                input: Box::new(plan),
-                group_by,
-                aggr_exprs: Vec::new(),
-                schema,
+        for def in specs.into_iter().flatten() {
+            let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+            let column = ColumnInfo {
+                name: def.output_name.clone(),
+                data_type: def.output_type(&schema),
+                nullable: true,
             };
+            ctx.windows.push((ctx.columns.len(), def));
+            ctx.columns.push((Some(WINDOW_QUALIFIER.into()), column));
         }
-
-        Ok(plan)
+        Ok(())
     }
 
-    /// Plans the SELECT list's window-function calls above `plan`: one
-    /// `Sort` (PARTITION BY keys, then ORDER BY keys) + `Window` pair per
-    /// distinct OVER spec. Each result column is named by the call's display
-    /// string and appended to `ctx`, which is how `plan_expr` resolves the
-    /// call in the projection and in ORDER BY. `num_group_by` is set when the
-    /// SELECT aggregates, so `rank() OVER (ORDER BY sum(x))` reads the
-    /// Aggregate's output column.
-    async fn plan_windows(
+    /// Plans one window-function call over `ctx`.
+    async fn plan_window_call(
         &self,
-        mut plan: LogicalPlan,
-        ctx: &mut PlanningContext,
-        calls: &[ast::Expr],
-        num_group_by: Option<usize>,
-    ) -> Result<LogicalPlan, PlanError> {
-        // (OVER-spec key, functions sharing it), in first-seen order.
-        let mut specs: Vec<(String, Vec<WindowFunctionDef>)> = Vec::new();
-        for call in calls {
-            let ast::Expr::WindowFunction {
-                name,
-                args,
-                partition_by,
-                order_by,
-                rows_frame,
-                ..
-            } = call
-            else {
-                continue;
-            };
-            let upper = name.to_ascii_uppercase();
-            let arity_ok = match upper.as_str() {
-                "ROW_NUMBER" | "RANK" | "DENSE_RANK" => args.is_empty(),
-                "COUNT" => args.len() <= 1,
-                "SUM" | "AVG" | "MIN" | "MAX" => args.len() == 1,
-                _ => {
-                    return Err(PlanError::UnsupportedExpression {
-                        message: format!(
-                            "window function {name} is not supported (supported: ROW_NUMBER, \
-                             RANK, DENSE_RANK, SUM, AVG, COUNT, MIN, MAX)"
-                        ),
-                        location: None,
-                    })
-                }
-            };
-            if !arity_ok {
-                return Err(PlanError::invalid_expression(format!(
-                    "wrong number of arguments to window function {name}"
-                )));
-            }
-
-            let operand = |e: &ast::Expr| match num_group_by {
-                Some(n) => self.rewrite_aggregates_as_columns(e, ctx, n),
-                None => e.clone(),
-            };
-            let mut fn_args = Vec::with_capacity(args.len());
-            for a in args {
-                fn_args.push(self.plan_expr(&operand(a), ctx).await?);
-            }
-            let mut fn_partition = Vec::with_capacity(partition_by.len());
-            for p in partition_by {
-                fn_partition.push(self.plan_expr(&operand(p), ctx).await?);
-            }
-            let mut fn_order = Vec::with_capacity(order_by.len());
-            for o in order_by {
-                fn_order.push(SortExpr {
-                    expr: self.plan_expr(&operand(&o.expr), ctx).await?,
-                    asc: o.asc.unwrap_or(true),
-                    nulls_first: o.nulls_first.unwrap_or(false),
-                });
-            }
-
-            let mut key = String::new();
-            for p in &fn_partition {
-                key.push_str(&format!("{p},"));
-            }
-            key.push('|');
-            for s in &fn_order {
-                key.push_str(&format!("{} {} {},", s.expr, s.asc, s.nulls_first));
-            }
-            let def = WindowFunctionDef {
-                name: upper,
-                args: fn_args,
-                partition_by: fn_partition,
-                order_by: fn_order,
-                rows_frame: *rows_frame,
-                output_name: call.to_string(),
-            };
-            match specs.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, functions)) => functions.push(def),
-                None => specs.push((key, vec![def])),
-            }
-        }
-
-        let base_width = plan.schema().len();
-        for (_, functions) in specs {
-            // WindowExec detects partitions and peers as runs of adjacent
-            // rows, so its input must be sorted by the spec's keys.
-            let sort_keys: Vec<SortExpr> = functions[0]
-                .partition_by
-                .iter()
-                .map(|e| SortExpr {
-                    expr: e.clone(),
-                    asc: true,
-                    nulls_first: false,
+        call: &ast::Expr,
+        ctx: &PlanningContext,
+    ) -> Result<WindowFunctionDef, PlanError> {
+        let ast::Expr::WindowFunction {
+            name,
+            args,
+            partition_by,
+            order_by,
+            rows_frame,
+            ..
+        } = call
+        else {
+            unreachable!("collect_window_calls returns window-function calls");
+        };
+        let upper = name.to_ascii_uppercase();
+        let arity_ok = match upper.as_str() {
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" => args.is_empty(),
+            "COUNT" => args.len() <= 1,
+            "SUM" | "AVG" | "MIN" | "MAX" => args.len() == 1,
+            _ => {
+                return Err(PlanError::UnsupportedExpression {
+                    message: format!(
+                        "window function {name} is not supported (supported: ROW_NUMBER, \
+                         RANK, DENSE_RANK, SUM, AVG, COUNT, MIN, MAX)"
+                    ),
+                    location: None,
                 })
-                .chain(functions[0].order_by.iter().cloned())
-                .collect();
-            let input = if sort_keys.is_empty() {
-                plan
-            } else {
-                LogicalPlan::Sort {
-                    input: Box::new(plan),
-                    order_by: sort_keys,
-                }
-            };
-            plan = LogicalPlan::Window {
-                input: Box::new(input),
-                functions,
-            };
+            }
+        };
+        if !arity_ok {
+            return Err(PlanError::invalid_expression(format!(
+                "wrong number of arguments to window function {name}"
+            )));
         }
-        for col in plan.schema().into_iter().skip(base_width) {
-            ctx.columns.push((Some(WINDOW_QUALIFIER.into()), col));
+
+        let mut fn_args = Vec::with_capacity(args.len());
+        for a in args {
+            fn_args.push(self.plan_expr(a, ctx).await?);
         }
-        Ok(plan)
+        let mut fn_partition = Vec::with_capacity(partition_by.len());
+        for p in partition_by {
+            fn_partition.push(self.plan_expr(p, ctx).await?);
+        }
+        let mut fn_order = Vec::with_capacity(order_by.len());
+        for o in order_by {
+            fn_order.push(SortExpr {
+                expr: self.plan_expr(&o.expr, ctx).await?,
+                asc: o.asc.unwrap_or(true),
+                nulls_first: o.nulls_first.unwrap_or(false),
+            });
+        }
+        Ok(WindowFunctionDef {
+            name: upper,
+            args: fn_args,
+            partition_by: fn_partition,
+            order_by: fn_order,
+            rows_frame: *rows_frame,
+            output_name: call.to_string(),
+        })
+    }
+
+    /// A window-function call as the column that holds its result: it is
+    /// computed by a Window node below the projection. Out of line so the
+    /// recursive `plan_expr` future stays small.
+    async fn plan_window_result(
+        &self,
+        call: &ast::Expr,
+        ctx: &PlanningContext,
+    ) -> Result<PlanExpr, PlanError> {
+        let planned = self.plan_window_call(call, ctx).await.ok();
+        let name = ctx.as_written(call);
+        let Some(index) = planned.and_then(|call| ctx.window_column(call)) else {
+            return Err(PlanError::UnsupportedExpression {
+                message: format!(
+                    "window function {name} is only supported in the SELECT list \
+                     (and in ORDER BY when it also appears in the SELECT list)"
+                ),
+                location: None,
+            });
+        };
+        Ok(PlanExpr::Column {
+            index,
+            name,
+            span: Some(call.span()),
+        })
     }
 
     /// `generate_subscripts`' dimension must be a constant that folds to 1
     /// (`1`, `1::INTEGER`, ...): Arneb arrays have one dimension. Out of line
-    /// so `plan_project_set`'s future stays small.
+    /// so `plan_srfs`' future stays small.
     #[inline(never)]
     async fn check_generate_subscripts_dim(
         &self,
@@ -1542,21 +1315,16 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
-    /// Plans the SELECT items that are set-returning function calls into a
-    /// `ProjectSet` above `plan`. Each SRF becomes a column appended to `ctx`
-    /// (under [`SRF_QUALIFIER`]), and the returned SELECT list reads it as a
-    /// column reference, named like PostgreSQL does (`unnest`) unless the
-    /// item has an alias. `num_group_by` is set when the SELECT aggregates.
-    async fn plan_project_set(
+    /// Plans the SELECT items that are set-returning function calls. Each SRF
+    /// becomes a column appended to `ctx` (under [`SRF_QUALIFIER`]), and the
+    /// returned SELECT list reads it as a column reference, named like
+    /// PostgreSQL does (`unnest`) unless the item has an alias.
+    async fn plan_srfs(
         &self,
-        plan: LogicalPlan,
-        ctx: &mut PlanningContext,
         items: &[ast::SelectItem],
-        num_group_by: Option<usize>,
-    ) -> Result<(LogicalPlan, Vec<ast::SelectItem>), PlanError> {
-        let input_schema = plan.schema();
-        let mut srfs: Vec<(SrfKind, PlanExpr)> = Vec::new();
-        let mut schema = input_schema.clone();
+        ctx: &mut PlanningContext,
+    ) -> Result<(Vec<ast::SelectItem>, Vec<(usize, SrfKind, PlanExpr)>), PlanError> {
+        let mut srfs = Vec::new();
         let mut rewritten = Vec::with_capacity(items.len());
         for item in items {
             let Some((kind, call)) = srf_call(item) else {
@@ -1569,11 +1337,7 @@ impl<'a> QueryPlanner<'a> {
             {
                 self.check_generate_subscripts_dim(dim, ctx).await?;
             }
-            let array = match num_group_by {
-                Some(n) => self.rewrite_aggregates_as_columns(array, ctx, n),
-                None => array.clone(),
-            };
-            let planned = self.plan_expr(&array, ctx).await?;
+            let planned = self.plan_expr(array, ctx).await?;
             // Typed against the planning context the argument was resolved in.
             let ctx_schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
             let array_type = match plan_expr_type(&planned, &ctx_schema) {
@@ -1596,7 +1360,10 @@ impl<'a> QueryPlanner<'a> {
                 }
             };
             let mut name = kind.display(&planned);
-            if schema.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+            if ctx_schema
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&name))
+            {
                 name = format!("{name}#{}", srfs.len() + 1);
             }
             let column = ColumnInfo {
@@ -1604,10 +1371,14 @@ impl<'a> QueryPlanner<'a> {
                 data_type: kind.output_type(&array_type),
                 nullable: true,
             };
-            ctx.columns
-                .push((Some(SRF_QUALIFIER.into()), column.clone()));
-            schema.push(column);
-            srfs.push((kind, planned));
+            let index = ctx.columns.len();
+            let same =
+                |(_, k, a): &&(usize, SrfKind, PlanExpr)| *k == kind && ctx.same(a, &planned);
+            if let Some(&(first, ..)) = srfs.iter().find(same) {
+                ctx.joined.insert(index, first);
+            }
+            srfs.push((index, kind, planned));
+            ctx.columns.push((Some(SRF_QUALIFIER.into()), column));
             let reference = ast::Expr::Column {
                 col_ref: ast::ColumnRef::qualified(
                     SRF_QUALIFIER,
@@ -1632,12 +1403,7 @@ impl<'a> QueryPlanner<'a> {
                 alias,
             });
         }
-        let plan = LogicalPlan::ProjectSet {
-            input: Box::new(plan),
-            srfs,
-            schema,
-        };
-        Ok((plan, rewritten))
+        Ok((rewritten, srfs))
     }
 
     /// Split the WHERE-clause AND-tree, pull every `EXISTS (...)` /
@@ -2040,28 +1806,20 @@ impl<'a> QueryPlanner<'a> {
                     "GROUPING takes grouping expressions as arguments",
                 ));
             };
-            let marker = format!("GROUPING({})", format_ast_unqualified(key));
-            if let Some((index, (_, col))) = ctx
-                .columns
-                .iter()
-                .enumerate()
-                .find(|(_, (_, col))| col.name.eq_ignore_ascii_case(&marker))
-            {
-                bits.push(Some(PlanExpr::Column {
-                    index,
-                    name: col.name.clone(),
-                    span,
-                }));
-                continue;
-            }
-            // Not a ROLLUP key: it must be a key of a plain GROUP BY.
-            if ctx.group_by.is_empty() || !self.is_group_by_expr(key, &ctx.group_by) {
+            let planned = self.plan_expr(key, ctx).await.ok();
+            let position =
+                planned.and_then(|planned| ctx.group_by.iter().position(|k| ctx.same(k, &planned)));
+            let Some(position) = position else {
                 return Err(PlanError::invalid_expression(format!(
                     "GROUPING argument {} is not a grouping expression",
                     format_ast_unqualified(key)
                 )));
-            }
-            bits.push(None);
+            };
+            bits.push(ctx.rollup_markers.map(|first| PlanExpr::Column {
+                index: first + position,
+                name: ctx.columns[first + position].1.name.clone(),
+                span,
+            }));
         }
         let n = bits.len();
         let literal = |value: i64| PlanExpr::Literal {
@@ -2355,14 +2113,12 @@ impl<'a> QueryPlanner<'a> {
             .expect("decorrelated plan has at least the value column")
             .name
             .clone();
-        let placeholder = ast::Expr::Column {
-            col_ref: ast::ColumnRef::unqualified(value_col_name, span),
+        let column = |name: String| ast::Expr::Column {
+            col_ref: ast::ColumnRef::qualified(WHERE_SUBQUERY_QUALIFIER, name, span),
             span,
         };
-        let match_key = ast::Expr::Column {
-            col_ref: ast::ColumnRef::unqualified(spec.plan.schema()[0].name.clone(), span),
-            span,
-        };
+        let placeholder = column(value_col_name);
+        let match_key = column(spec.plan.schema()[0].name.clone());
         let placeholder = ast::Expr::Case {
             operand: None,
             conditions: vec![ast::Expr::IsNotNull {
@@ -2491,9 +2247,9 @@ impl<'a> QueryPlanner<'a> {
         }
 
         // Collect aggregates referenced by the projection expression.
+        let value = self.plan_expr(proj_expr, inner_ctx).await?;
         let mut aggrs: Vec<PlanExpr> = Vec::new();
-        self.extract_aggregates(proj_expr, inner_ctx, &mut aggrs)
-            .await?;
+        inner_ctx.collect_aggregates(&value, &mut aggrs);
         if aggrs.is_empty() {
             // No aggregate ⇒ the scalar subquery isn't a single-row
             // aggregation we can decorrelate this simply.
@@ -2511,19 +2267,20 @@ impl<'a> QueryPlanner<'a> {
             schema: agg_schema.clone(),
         };
 
-        let mut post_agg_ctx = PlanningContext::new();
-        for c in &agg_schema {
-            post_agg_ctx.columns.push((None, c.clone()));
-        }
         let num_group_by = correlations.len();
-        let rewritten_proj =
-            self.rewrite_aggregates_as_columns(proj_expr, &post_agg_ctx, num_group_by);
-        let projected_scalar = self.plan_expr(&rewritten_proj, &post_agg_ctx).await?;
+        let rows = AggregateRows {
+            ctx: inner_ctx,
+            from_width: inner_ctx.columns.len(),
+            keys: &group_by_exprs,
+            aggregates: &aggrs,
+            columns: &agg_schema,
+        };
+        let projected_scalar = rows.lower(value)?;
         let value_name = format!("__corr_scalar_{suffix}");
         let scalar_info = ColumnInfo {
             name: value_name.clone(),
             data_type: self
-                .expr_to_column_info(&projected_scalar, &post_agg_ctx)
+                .expr_to_column_info(&projected_scalar, &self.context_from_plan(&agg_plan))
                 .data_type,
             nullable: true,
         };
@@ -2713,7 +2470,7 @@ impl<'a> QueryPlanner<'a> {
                 .plan_table_with_joins(twj)
                 .await
                 .map_err(|e| select_subquery::lateral_reference_error(e, &ctx))?;
-            ctx.columns.extend(right_ctx.columns);
+            ctx.append(right_ctx);
             plan = LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(right_plan),
@@ -2745,9 +2502,7 @@ impl<'a> QueryPlanner<'a> {
                 }
                 _ => Vec::new(),
             };
-            ctx.merged
-                .extend(right_ctx.merged.iter().map(|i| i + left_len));
-            ctx.columns.extend(right_ctx.columns);
+            ctx.append(right_ctx);
 
             let condition = match &join.condition {
                 ast::JoinCondition::On(expr) => {
@@ -2756,8 +2511,18 @@ impl<'a> QueryPlanner<'a> {
                 }
                 ast::JoinCondition::Using(_) => {
                     // `USING (a, b)` = `ON l.a = r.a AND l.b = r.b`.
-                    ctx.merged
-                        .extend(using.iter().map(|&(_, right)| right + left_len));
+                    for &(left, right) in &using {
+                        let right = right + left_len;
+                        ctx.merged.insert(right);
+                        if join.join_type == ast::JoinType::Inner
+                            && equal_means_identical(
+                                &ctx.columns[left].1.data_type,
+                                &ctx.columns[right].1.data_type,
+                            )
+                        {
+                            ctx.joined.insert(right, left);
+                        }
+                    }
                     let column = |index: usize| {
                         Box::new(PlanExpr::Column {
                             index,
@@ -3088,8 +2853,8 @@ impl<'a> QueryPlanner<'a> {
                 order_by,
                 ..
             } => {
-                if SrfKind::from_name(name).is_some() {
-                    return Err(srf_not_supported_here(name, node_span));
+                if let Some(kind) = SrfKind::from_name(name) {
+                    return Box::pin(self.plan_repeated_srf(kind, expr, ctx)).await;
                 }
                 if !order_by.is_empty() {
                     check_aggregate_order_by(name)?;
@@ -3100,7 +2865,7 @@ impl<'a> QueryPlanner<'a> {
                     ));
                 }
                 if name.eq_ignore_ascii_case("GROUPING") {
-                    return self.plan_grouping(args, ctx, node_span).await;
+                    return Box::pin(self.plan_grouping(args, ctx, node_span)).await;
                 }
                 if args.is_empty() {
                     if let Some(literal) = session_literal(self.catalog, name, node_span) {
@@ -3235,15 +3000,8 @@ impl<'a> QueryPlanner<'a> {
                 })
             }
             ast::Expr::Nested { expr: inner, .. } => self.plan_expr(inner, ctx).await,
-            ast::Expr::Subquery { query, .. } => {
-                let subplan = self
-                    .plan_query(query)
-                    .await
-                    .map_err(|e| select_subquery::outer_reference_error(e, ctx))?;
-                Ok(PlanExpr::ScalarSubquery {
-                    subplan: Box::new(subplan),
-                    span: node_span,
-                })
+            ast::Expr::Subquery { query, span } => {
+                Box::pin(self.plan_scalar_subquery(query, *span, ctx)).await
             }
             ast::Expr::Case {
                 operand,
@@ -3278,23 +3036,7 @@ impl<'a> QueryPlanner<'a> {
                 ))
             }
             ast::Expr::WindowFunction { .. } => {
-                // Computed by a Window node below the projection
-                // (`plan_windows`), which exposes each call as a column
-                // named by the call's display string.
-                let (index, col_info) = ctx
-                    .resolve_column(&expr.to_string(), &[], None)
-                    .map_err(|_| PlanError::UnsupportedExpression {
-                        message: format!(
-                            "window function {expr} is only supported in the SELECT list \
-                             (and in ORDER BY when it also appears in the SELECT list)"
-                        ),
-                        location: None,
-                    })?;
-                Ok(PlanExpr::Column {
-                    index,
-                    name: col_info.name,
-                    span: node_span,
-                })
+                Box::pin(self.plan_window_result(expr, ctx)).await
             }
             ast::Expr::Array { elements, .. } => {
                 if elements.is_empty() {
@@ -3331,291 +3073,6 @@ impl<'a> QueryPlanner<'a> {
                 Box::pin(self.plan_field_access(expr, field, ctx)).await
             }
         }
-    }
-
-    /// Build projection expressions and output schema from SELECT items.
-    async fn plan_projection(
-        &self,
-        items: &[ast::SelectItem],
-        ctx: &PlanningContext,
-    ) -> Result<(Vec<PlanExpr>, Vec<ColumnInfo>), PlanError> {
-        let mut exprs = Vec::new();
-        let mut schema = Vec::new();
-
-        for item in items {
-            match item {
-                ast::SelectItem::UnnamedExpr(expr) => {
-                    let plan_expr = self.plan_expr(expr, ctx).await?;
-                    let mut col_info = self.expr_to_column_info(&plan_expr, ctx);
-                    if matches!(plan_expr, PlanExpr::Literal { .. }) {
-                        if let Some(name) = session_function_name(expr) {
-                            col_info.name = name;
-                        }
-                    }
-                    exprs.push(plan_expr);
-                    schema.push(col_info);
-                }
-                ast::SelectItem::ExprWithAlias { expr, alias } => {
-                    let plan_expr = self.plan_expr(expr, ctx).await?;
-                    let mut col_info = self.expr_to_column_info(&plan_expr, ctx);
-                    col_info.name = alias.clone();
-                    exprs.push(plan_expr);
-                    schema.push(col_info);
-                }
-                ast::SelectItem::Wildcard => {
-                    // Expand * to all columns (not the window results)
-                    for (i, col) in ctx.star_columns() {
-                        exprs.push(PlanExpr::Column {
-                            index: i,
-                            name: col.name.clone(),
-                            span: None,
-                        });
-                        schema.push(col.clone());
-                    }
-                }
-                ast::SelectItem::QualifiedWildcard(table_ref) => {
-                    let qualified_cols =
-                        ctx.columns_for_qualifier(&table_reference_parts(table_ref));
-                    if qualified_cols.is_empty() {
-                        return Err(PlanError::TableNotFound(table_ref.to_string()));
-                    }
-                    for (i, col) in qualified_cols {
-                        exprs.push(PlanExpr::Column {
-                            index: i,
-                            name: col.name.clone(),
-                            span: None,
-                        });
-                        schema.push(col);
-                    }
-                }
-            }
-        }
-
-        Ok((exprs, schema))
-    }
-
-    /// Build projection for a SELECT with aggregation.
-    ///
-    /// After GROUP BY, the context only has group-by columns + aggregate outputs.
-    /// Expressions in SELECT that are aggregate functions must be mapped to the
-    /// aggregate output column by index, not re-resolved.
-    async fn plan_aggregate_projection(
-        &self,
-        items: &[ast::SelectItem],
-        ctx: &PlanningContext,
-        group_by_exprs: &[ast::Expr],
-    ) -> Result<(Vec<PlanExpr>, Vec<ColumnInfo>), PlanError> {
-        let num_group_by = group_by_exprs.len();
-        let mut exprs = Vec::new();
-        let mut schema = Vec::new();
-
-        for item in items {
-            match item {
-                ast::SelectItem::UnnamedExpr(expr)
-                | ast::SelectItem::ExprWithAlias { expr, .. } => {
-                    let alias = match item {
-                        ast::SelectItem::ExprWithAlias { alias, .. } => Some(alias.clone()),
-                        _ => None,
-                    };
-
-                    // Check if this expression is an aggregate function — match by display string
-                    if let Some(agg_idx) = self.find_aggregate_index(expr, ctx, num_group_by) {
-                        let col_info = ctx.columns.get(agg_idx).map(|(_, c)| c.clone());
-                        let mut ci = col_info.unwrap_or(ColumnInfo {
-                            name: format!("{expr}"),
-                            data_type: DataType::Null,
-                            nullable: true,
-                        });
-                        if let Some(a) = alias {
-                            ci.name = a;
-                        }
-                        exprs.push(PlanExpr::Column {
-                            index: agg_idx,
-                            name: ci.name.clone(),
-                            span: None,
-                        });
-                        schema.push(ci);
-                    } else if self.is_group_by_expr(expr, group_by_exprs) {
-                        // It's a group-by column — resolve in post-aggregate ctx
-                        // Try normal resolution first; if that fails (qualified ref vs
-                        // unqualified ctx), try by column name only
-                        let plan_expr = match self.plan_expr(expr, ctx).await {
-                            Ok(pe) => pe,
-                            Err(_) => {
-                                // Try matching by unqualified column name first.
-                                if let ast::Expr::Column { col_ref, .. } = expr {
-                                    let col_name = &col_ref.name;
-                                    let mut found = None;
-                                    for (i, (_, c)) in ctx.columns.iter().enumerate() {
-                                        if c.name.eq_ignore_ascii_case(col_name) {
-                                            found = Some(PlanExpr::Column {
-                                                index: i,
-                                                name: c.name.clone(),
-                                                span: None,
-                                            });
-                                            break;
-                                        }
-                                    }
-                                    found.ok_or_else(|| {
-                                        PlanError::column_not_found(col_name.clone())
-                                    })?
-                                } else {
-                                    // Non-Column group-by expr (e.g.
-                                    // `EXTRACT(YEAR FROM l_shipdate)`, a CASE
-                                    // expression, an arithmetic expression).
-                                    // The group-by columns are laid out at
-                                    // indices [0..group_by_exprs.len()) in the
-                                    // post-aggregate ctx, in the order they
-                                    // appear in the GROUP BY clause. Find this
-                                    // expr's position there by structural
-                                    // equality (same Display).
-                                    let expr_str = format!("{expr}");
-                                    let position = group_by_exprs
-                                        .iter()
-                                        .position(|gb| format!("{gb}") == expr_str)
-                                        .ok_or_else(|| {
-                                            PlanError::invalid_expression(format!(
-                                                "cannot resolve group-by expr: {expr}"
-                                            ))
-                                        })?;
-                                    let col = ctx
-                                        .columns
-                                        .get(position)
-                                        .map(|(_, c)| c.clone())
-                                        .unwrap_or(ColumnInfo {
-                                            name: expr_str.clone(),
-                                            data_type: DataType::Null,
-                                            nullable: true,
-                                        });
-                                    PlanExpr::Column {
-                                        index: position,
-                                        name: col.name,
-                                        span: None,
-                                    }
-                                }
-                            }
-                        };
-                        let mut ci = self.expr_to_column_info(&plan_expr, ctx);
-                        if let Some(a) = alias {
-                            ci.name = a;
-                        }
-                        exprs.push(plan_expr);
-                        schema.push(ci);
-                    } else if self.contains_aggregate(expr) {
-                        // Expression containing aggregate (e.g., 100 * SUM(x) / SUM(y))
-                        // Replace aggregate sub-expressions with column refs, then plan the rest
-                        let rewritten = self.rewrite_aggregates_as_columns(expr, ctx, num_group_by);
-                        let plan_expr = self.plan_expr(&rewritten, ctx).await?;
-                        let mut ci = self.expr_to_column_info(&plan_expr, ctx);
-                        if let Some(a) = alias.clone() {
-                            ci.name = a;
-                        }
-                        exprs.push(plan_expr);
-                        schema.push(ci);
-                    } else {
-                        // Non-aggregate, non-group-by expression — resolve normally
-                        let plan_expr = self.plan_expr(expr, ctx).await?;
-                        let mut ci = self.expr_to_column_info(&plan_expr, ctx);
-                        if let Some(a) = alias {
-                            ci.name = a;
-                        }
-                        exprs.push(plan_expr);
-                        schema.push(ci);
-                    }
-                }
-                ast::SelectItem::Wildcard => {
-                    for (i, col) in ctx.star_columns() {
-                        exprs.push(PlanExpr::Column {
-                            index: i,
-                            name: col.name.clone(),
-                            span: None,
-                        });
-                        schema.push(col.clone());
-                    }
-                }
-                ast::SelectItem::QualifiedWildcard(table_ref) => {
-                    let qualified_cols =
-                        ctx.columns_for_qualifier(&table_reference_parts(table_ref));
-                    if qualified_cols.is_empty() {
-                        return Err(PlanError::TableNotFound(table_ref.to_string()));
-                    }
-                    for (i, col) in qualified_cols {
-                        exprs.push(PlanExpr::Column {
-                            index: i,
-                            name: col.name.clone(),
-                            span: None,
-                        });
-                        schema.push(col);
-                    }
-                }
-            }
-        }
-
-        Ok((exprs, schema))
-    }
-
-    /// Find the index in the post-aggregate context for an aggregate expression.
-    ///
-    /// Matches by display string, but strips any column qualifiers from
-    /// the AST first — the stored aggregate column names come from
-    /// `PlanExpr` Display which is always unqualified, so the AST's
-    /// `SUM(t.col)` must normalize to `SUM(col)` for the comparison to
-    /// work. Without this normalization, two aggregates sharing a
-    /// function name (e.g. `SUM(CASE..)` and `SUM(t.col)`) would both
-    /// collapse onto the first slot once the historical name-prefix
-    /// fallback kicked in.
-    fn find_aggregate_index(
-        &self,
-        expr: &ast::Expr,
-        ctx: &PlanningContext,
-        num_group_by: usize,
-    ) -> Option<usize> {
-        if let ast::Expr::Function { name, .. } = expr {
-            if is_aggregate_function(name) {
-                let expr_str = format_ast_unqualified(expr);
-                for (i, (_, col)) in ctx.columns.iter().enumerate().skip(num_group_by) {
-                    if col.name == expr_str || col.name.eq_ignore_ascii_case(&expr_str) {
-                        return Some(i);
-                    }
-                }
-                // Last-ditch: exactly one aggregate slot — no ambiguity,
-                // safe to assume it is the target.
-                let agg_count = ctx
-                    .columns
-                    .iter()
-                    .skip(num_group_by)
-                    .filter(|(q, _)| q.as_ref().map(Qualifier::name) != Some(WINDOW_QUALIFIER))
-                    .count();
-                if agg_count == 1 {
-                    return Some(num_group_by);
-                }
-            }
-        }
-        None
-    }
-
-    /// Check if an expression matches any group-by expression.
-    fn is_group_by_expr(&self, expr: &ast::Expr, group_by_exprs: &[ast::Expr]) -> bool {
-        let s = format!("{expr}");
-        if group_by_exprs.iter().any(|gb| format!("{gb}") == s) {
-            return true;
-        }
-        // For qualified column refs (e.g., n1.n_name), check if unqualified name
-        // matches a group-by expression
-        if let ast::Expr::Column { col_ref: col, .. } = expr {
-            let unqualified = &col.name;
-            return group_by_exprs.iter().any(|gb| {
-                if let ast::Expr::Column {
-                    col_ref: gb_col, ..
-                } = gb
-                {
-                    gb_col.name.eq_ignore_ascii_case(unqualified)
-                } else {
-                    false
-                }
-            });
-        }
-        false
     }
 
     /// `array[index]`. The operand and index types are checked by the
@@ -3720,64 +3177,8 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
-    /// Try to resolve an ORDER BY expression that references an aggregate or alias.
-    /// Matches by display string against context column names.
-    /// Resolve ORDER BY expression, considering SELECT aliases.
-    fn resolve_order_by_expr_with_select(
-        &self,
-        expr: &ast::Expr,
-        ctx: &PlanningContext,
-        select_items: Option<&Vec<ast::SelectItem>>,
-    ) -> Option<PlanExpr> {
-        // First try normal resolution
-        if let Some(resolved) = self.resolve_order_by_expr(expr, ctx) {
-            return Some(resolved);
-        }
-        // Then check if the expression matches a SELECT item's pre-alias expression
-        if let Some(items) = select_items {
-            let expr_str = format!("{expr}");
-            for (idx, item) in items.iter().enumerate() {
-                if let ast::SelectItem::ExprWithAlias {
-                    expr: select_expr, ..
-                } = item
-                {
-                    let select_expr_str = format!("{select_expr}");
-                    if (select_expr_str == expr_str
-                        || select_expr_str.eq_ignore_ascii_case(&expr_str))
-                        && idx < ctx.columns.len()
-                    {
-                        return Some(PlanExpr::Column {
-                            index: idx,
-                            name: ctx.columns[idx].1.name.clone(),
-                            span: None,
-                        });
-                    }
-                }
-                // Also match by column name for aliased items
-                if let (
-                    ast::Expr::Column { col_ref, .. },
-                    ast::SelectItem::ExprWithAlias {
-                        expr:
-                            ast::Expr::Column {
-                                col_ref: sel_col, ..
-                            },
-                        ..
-                    },
-                ) = (expr, item)
-                {
-                    if sel_col.name.eq_ignore_ascii_case(&col_ref.name) && idx < ctx.columns.len() {
-                        return Some(PlanExpr::Column {
-                            index: idx,
-                            name: ctx.columns[idx].1.name.clone(),
-                            span: None,
-                        });
-                    }
-                }
-            }
-        }
-        None
-    }
-
+    /// Resolve an ORDER BY key of a set operation by its text against the
+    /// names of the output columns.
     fn resolve_order_by_expr(&self, expr: &ast::Expr, ctx: &PlanningContext) -> Option<PlanExpr> {
         let expr_str = format!("{expr}");
         // Match by exact display string
@@ -3820,308 +3221,13 @@ impl<'a> QueryPlanner<'a> {
         None
     }
 
-    /// Rewrite an expression by replacing aggregate function calls with column references
-    /// to the aggregate output. Non-aggregate parts are left as-is.
-    fn rewrite_aggregates_as_columns(
-        &self,
-        expr: &ast::Expr,
-        ctx: &PlanningContext,
-        num_group_by: usize,
-    ) -> ast::Expr {
-        match expr {
-            ast::Expr::Function { name, span, .. } if is_aggregate_function(name) => {
-                // Replace with a column reference to the aggregate output
-                if let Some(idx) = self.find_aggregate_index(expr, ctx, num_group_by) {
-                    if let Some((_, col)) = ctx.columns.get(idx) {
-                        return ast::Expr::Column {
-                            col_ref: ast::ColumnRef::unqualified(col.name.clone(), *span),
-                            span: *span,
-                        };
-                    }
-                }
-                expr.clone()
-            }
-            ast::Expr::BinaryOp {
-                left,
-                op,
-                right,
-                span,
-            } => ast::Expr::BinaryOp {
-                left: Box::new(self.rewrite_aggregates_as_columns(left, ctx, num_group_by)),
-                op: *op,
-                right: Box::new(self.rewrite_aggregates_as_columns(right, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::UnaryOp {
-                op,
-                expr: inner,
-                span,
-            } => ast::Expr::UnaryOp {
-                op: *op,
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::Nested { expr: inner, span } => ast::Expr::Nested {
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::Cast {
-                expr: inner,
-                data_type,
-                span,
-            } => ast::Expr::Cast {
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                data_type: data_type.clone(),
-                span: *span,
-            },
-            ast::Expr::IsNull { expr: inner, span } => ast::Expr::IsNull {
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::IsNotNull { expr: inner, span } => ast::Expr::IsNotNull {
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::Between {
-                expr: inner,
-                negated,
-                low,
-                high,
-                span,
-            } => ast::Expr::Between {
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                negated: *negated,
-                low: Box::new(self.rewrite_aggregates_as_columns(low, ctx, num_group_by)),
-                high: Box::new(self.rewrite_aggregates_as_columns(high, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::InList {
-                expr: inner,
-                list,
-                negated,
-                span,
-            } => ast::Expr::InList {
-                expr: Box::new(self.rewrite_aggregates_as_columns(inner, ctx, num_group_by)),
-                list: list
-                    .iter()
-                    .map(|e| self.rewrite_aggregates_as_columns(e, ctx, num_group_by))
-                    .collect(),
-                negated: *negated,
-                span: *span,
-            },
-            ast::Expr::Array { elements, span } => ast::Expr::Array {
-                elements: elements
-                    .iter()
-                    .map(|e| self.rewrite_aggregates_as_columns(e, ctx, num_group_by))
-                    .collect(),
-                span: *span,
-            },
-            ast::Expr::AnyAll {
-                expr,
-                op,
-                array,
-                span,
-            } => ast::Expr::AnyAll {
-                expr: Box::new(self.rewrite_aggregates_as_columns(expr, ctx, num_group_by)),
-                op: *op,
-                array: Box::new(self.rewrite_aggregates_as_columns(array, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::Subscript { expr, index, span } => ast::Expr::Subscript {
-                expr: Box::new(self.rewrite_aggregates_as_columns(expr, ctx, num_group_by)),
-                index: Box::new(self.rewrite_aggregates_as_columns(index, ctx, num_group_by)),
-                span: *span,
-            },
-            ast::Expr::FieldAccess { expr, field, span } => ast::Expr::FieldAccess {
-                expr: Box::new(self.rewrite_aggregates_as_columns(expr, ctx, num_group_by)),
-                field: field.clone(),
-                span: *span,
-            },
-            ast::Expr::Function {
-                name,
-                args,
-                distinct,
-                order_by,
-                span,
-            } => ast::Expr::Function {
-                order_by: order_by
-                    .iter()
-                    .map(|ob| ast::OrderByExpr {
-                        expr: self.rewrite_aggregates_as_columns(&ob.expr, ctx, num_group_by),
-                        asc: ob.asc,
-                        nulls_first: ob.nulls_first,
-                    })
-                    .collect(),
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| match arg {
-                        ast::FunctionArg::Unnamed(e) => ast::FunctionArg::Unnamed(
-                            self.rewrite_aggregates_as_columns(e, ctx, num_group_by),
-                        ),
-                        ast::FunctionArg::Wildcard => ast::FunctionArg::Wildcard,
-                    })
-                    .collect(),
-                distinct: *distinct,
-                span: *span,
-            },
-            ast::Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-                span,
-            } => ast::Expr::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|e| Box::new(self.rewrite_aggregates_as_columns(e, ctx, num_group_by))),
-                conditions: conditions
-                    .iter()
-                    .map(|e| self.rewrite_aggregates_as_columns(e, ctx, num_group_by))
-                    .collect(),
-                results: results
-                    .iter()
-                    .map(|e| self.rewrite_aggregates_as_columns(e, ctx, num_group_by))
-                    .collect(),
-                else_result: else_result
-                    .as_ref()
-                    .map(|e| Box::new(self.rewrite_aggregates_as_columns(e, ctx, num_group_by))),
-                span: *span,
-            },
-            _ => expr.clone(),
-        }
-    }
-
-    /// Collect aggregate function expressions from the SELECT list.
-    async fn collect_aggregates(
-        &self,
-        items: &[ast::SelectItem],
-        ctx: &PlanningContext,
-    ) -> Result<Vec<PlanExpr>, PlanError> {
-        let mut aggregates = Vec::new();
-        for item in items {
-            match item {
-                ast::SelectItem::UnnamedExpr(expr)
-                | ast::SelectItem::ExprWithAlias { expr, .. } => {
-                    self.extract_aggregates(expr, ctx, &mut aggregates).await?;
-                }
-                _ => {}
-            }
-        }
-        Ok(aggregates)
-    }
-
-    /// Recursively extract aggregate functions from an expression.
-    #[allow(clippy::double_must_use)] // async_recursion emits a bare #[must_use]
-    #[async_recursion]
-    async fn extract_aggregates(
-        &self,
-        expr: &ast::Expr,
-        ctx: &PlanningContext,
-        out: &mut Vec<PlanExpr>,
-    ) -> Result<(), PlanError> {
-        match expr {
-            ast::Expr::Function { name, .. } if is_aggregate_function(name) => {
-                let plan_expr = self.plan_expr(expr, ctx).await?;
-                // Avoid duplicates
-                if !out.iter().any(|e| format!("{e}") == format!("{plan_expr}")) {
-                    out.push(plan_expr);
-                }
-            }
-            ast::Expr::BinaryOp { left, right, .. } => {
-                self.extract_aggregates(left, ctx, out).await?;
-                self.extract_aggregates(right, ctx, out).await?;
-            }
-            ast::Expr::UnaryOp { expr, .. } => {
-                self.extract_aggregates(expr, ctx, out).await?;
-            }
-            ast::Expr::Nested { expr: inner, .. } => {
-                self.extract_aggregates(inner, ctx, out).await?;
-            }
-            ast::Expr::Cast { expr, .. }
-            | ast::Expr::IsNull { expr, .. }
-            | ast::Expr::IsNotNull { expr, .. } => {
-                self.extract_aggregates(expr, ctx, out).await?;
-            }
-            ast::Expr::Function { args, .. } => {
-                for arg in args {
-                    if let ast::FunctionArg::Unnamed(e) = arg {
-                        self.extract_aggregates(e, ctx, out).await?;
-                    }
-                }
-            }
-            ast::Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-                ..
-            } => {
-                for e in operand
-                    .iter()
-                    .chain(else_result.iter())
-                    .map(|e| &**e)
-                    .chain(conditions)
-                    .chain(results)
-                {
-                    self.extract_aggregates(e, ctx, out).await?;
-                }
-            }
-            ast::Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.extract_aggregates(expr, ctx, out).await?;
-                self.extract_aggregates(low, ctx, out).await?;
-                self.extract_aggregates(high, ctx, out).await?;
-            }
-            ast::Expr::InList { expr, list, .. } => {
-                self.extract_aggregates(expr, ctx, out).await?;
-                for e in list {
-                    self.extract_aggregates(e, ctx, out).await?;
-                }
-            }
-            ast::Expr::Array { elements, .. } => {
-                for e in elements {
-                    self.extract_aggregates(e, ctx, out).await?;
-                }
-            }
-            ast::Expr::AnyAll { expr, array, .. }
-            | ast::Expr::Subscript {
-                expr, index: array, ..
-            } => {
-                for e in [&**expr, &**array] {
-                    self.extract_aggregates(e, ctx, out).await?;
-                }
-            }
-            ast::Expr::FieldAccess { expr, .. } => {
-                self.extract_aggregates(expr, ctx, out).await?;
-            }
-            // `rank() OVER (ORDER BY sum(x))`: the inner aggregate is
-            // computed by the Aggregate node below the Window.
-            ast::Expr::WindowFunction {
-                args,
-                partition_by,
-                order_by,
-                ..
-            } => {
-                for e in args
-                    .iter()
-                    .chain(partition_by)
-                    .chain(order_by.iter().map(|o| &o.expr))
-                {
-                    self.extract_aggregates(e, ctx, out).await?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     /// Derive a ColumnInfo from a PlanExpr (best effort name + type inference).
     fn expr_to_column_info(&self, expr: &PlanExpr, ctx: &PlanningContext) -> ColumnInfo {
-        let input_schema: Vec<ColumnInfo> =
-            ctx.columns.iter().map(|(_, col)| col.clone()).collect();
-        let inferred_type = || plan_expr_type(expr, &input_schema).unwrap_or(DataType::Null);
+        let inferred_type = || {
+            let input_schema: Vec<ColumnInfo> =
+                ctx.columns.iter().map(|(_, col)| col.clone()).collect();
+            plan_expr_type(expr, &input_schema).unwrap_or(DataType::Null)
+        };
         match expr {
             PlanExpr::Column { index, name, .. } => {
                 if let Some((_, col)) = ctx.columns.get(*index) {
@@ -4636,7 +3742,11 @@ struct LeftJoinSpec {
 struct CteSelfAggWindowSpec {
     scalar_subplan: LogicalPlan,
     cte_plan: LogicalPlan,
-    cte_col_name: String,
+    /// The aggregated column, over `cte_plan`.
+    cte_col: PlanExpr,
+    cte_col_index: usize,
+    /// The column compared with the subquery, over the Filter's input.
+    outer_col_index: usize,
     agg_func: String,
     arith: Option<(ast::BinaryOp, PlanExpr)>,
 }
@@ -4653,9 +3763,11 @@ fn rewrite_cte_self_agg_scalar_to_window(plan: LogicalPlan) -> LogicalPlan {
             schema,
         },
         LogicalPlan::Filter { input, predicate } => {
-            if let Some(spec) = find_cte_self_agg_window_spec(&predicate) {
+            let mut specs = Vec::new();
+            find_cte_self_agg_window_specs(&predicate, &mut specs);
+            for spec in specs {
                 if let Some((rewritten_input, window_index)) =
-                    wrap_matching_cte_with_window((*input).clone(), &spec)
+                    wrap_matching_cte_with_window((*input).clone(), &spec, 0)
                 {
                     let replacement = cte_window_replacement_expr(&spec, window_index);
                     let predicate = rewrite_expr_after_column_insert(
@@ -4664,10 +3776,11 @@ fn rewrite_cte_self_agg_scalar_to_window(plan: LogicalPlan) -> LogicalPlan {
                         &spec.scalar_subplan,
                         &replacement,
                     );
-                    return LogicalPlan::Filter {
+                    let filter = LogicalPlan::Filter {
                         input: Box::new(rewritten_input),
                         predicate,
                     };
+                    return without_window_column(filter, window_index);
                 }
             }
 
@@ -4693,14 +3806,43 @@ fn rewrite_cte_self_agg_scalar_to_window(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
-fn find_cte_self_agg_window_spec(predicate: &PlanExpr) -> Option<CteSelfAggWindowSpec> {
+/// `plan` without the column at `window_index`: the nodes above it know
+/// nothing of that column. The last one may stay, since the others keep their
+/// index.
+fn without_window_column(plan: LogicalPlan, window_index: usize) -> LogicalPlan {
+    let mut schema = plan.schema();
+    if window_index + 1 == schema.len() {
+        return plan;
+    }
+    let mut exprs: Vec<PlanExpr> = schema
+        .iter()
+        .enumerate()
+        .map(|(index, column)| PlanExpr::Column {
+            index,
+            name: column.name.clone(),
+            span: None,
+        })
+        .collect();
+    exprs.remove(window_index);
+    schema.remove(window_index);
+    LogicalPlan::Projection {
+        input: Box::new(plan),
+        exprs,
+        schema,
+    }
+}
+
+fn find_cte_self_agg_window_specs(predicate: &PlanExpr, specs: &mut Vec<CteSelfAggWindowSpec>) {
     match predicate {
         PlanExpr::BinaryOp {
             left,
             op: ast::BinaryOp::And,
             right,
             ..
-        } => find_cte_self_agg_window_spec(left).or_else(|| find_cte_self_agg_window_spec(right)),
+        } => {
+            find_cte_self_agg_window_specs(left, specs);
+            find_cte_self_agg_window_specs(right, specs);
+        }
         PlanExpr::BinaryOp {
             left,
             op:
@@ -4712,19 +3854,19 @@ fn find_cte_self_agg_window_spec(predicate: &PlanExpr) -> Option<CteSelfAggWindo
             right,
             ..
         } => match (&**left, &**right) {
-            (PlanExpr::Column { name, .. }, PlanExpr::ScalarSubquery { subplan, .. })
-            | (PlanExpr::ScalarSubquery { subplan, .. }, PlanExpr::Column { name, .. }) => {
-                scalar_subquery_self_agg_spec(subplan, name)
+            (PlanExpr::Column { index, .. }, PlanExpr::ScalarSubquery { subplan, .. })
+            | (PlanExpr::ScalarSubquery { subplan, .. }, PlanExpr::Column { index, .. }) => {
+                specs.extend(scalar_subquery_self_agg_spec(subplan, *index));
             }
-            _ => None,
+            _ => {}
         },
-        _ => None,
+        _ => {}
     }
 }
 
 fn scalar_subquery_self_agg_spec(
     subplan: &LogicalPlan,
-    outer_col_name: &str,
+    outer_col_index: usize,
 ) -> Option<CteSelfAggWindowSpec> {
     let LogicalPlan::Projection { input, exprs, .. } = subplan else {
         return None;
@@ -4761,19 +3903,19 @@ fn scalar_subquery_self_agg_spec(
         return None;
     }
     let PlanExpr::Column {
-        name: cte_col_name, ..
+        index: cte_col_index,
+        ..
     } = &args[0]
     else {
         return None;
     };
-    if !cte_col_name.eq_ignore_ascii_case(outer_col_name) {
-        return None;
-    }
 
     Some(CteSelfAggWindowSpec {
         scalar_subplan: subplan.clone(),
         cte_plan: (**cte_plan).clone(),
-        cte_col_name: cte_col_name.clone(),
+        cte_col: args[0].clone(),
+        cte_col_index: *cte_col_index,
+        outer_col_index,
         agg_func: agg_name,
         arith,
     })
@@ -4816,26 +3958,22 @@ fn cte_window_replacement_expr(spec: &CteSelfAggWindowSpec, window_index: usize)
     }
 }
 
+/// Computes the aggregate of `spec` beside the rows of the CTE that the
+/// compared column is from. `offset` is where the columns of `plan` start in
+/// the Filter's input; the returned index of the new column is within `plan`.
 fn wrap_matching_cte_with_window(
     plan: LogicalPlan,
     spec: &CteSelfAggWindowSpec,
+    offset: usize,
 ) -> Option<(LogicalPlan, usize)> {
-    let schema = plan.schema();
-    if logical_plan_eq_ignoring_spans(&plan, &spec.cte_plan) {
-        let cte_col_index = schema
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&spec.cte_col_name))?;
-        let window_index = schema.len();
+    if spec.outer_col_index == offset + spec.cte_col_index && plan == spec.cte_plan {
+        let window_index = plan.schema().len();
         return Some((
             LogicalPlan::Window {
                 input: Box::new(plan),
                 functions: vec![WindowFunctionDef {
                     name: spec.agg_func.clone(),
-                    args: vec![PlanExpr::Column {
-                        index: cte_col_index,
-                        name: spec.cte_col_name.clone(),
-                        span: None,
-                    }],
+                    args: vec![spec.cte_col.clone()],
                     partition_by: Vec::new(),
                     order_by: Vec::new(),
                     rows_frame: false,
@@ -4857,7 +3995,7 @@ fn wrap_matching_cte_with_window(
             let left_width = left.schema().len();
             let right_width = right.schema().len();
             if let Some((new_left, local_index)) =
-                wrap_matching_cte_with_window((*left).clone(), spec)
+                wrap_matching_cte_with_window((*left).clone(), spec, offset)
             {
                 let condition = shift_join_condition_after_insert(condition, local_index);
                 return Some((
@@ -4872,7 +4010,7 @@ fn wrap_matching_cte_with_window(
                 ));
             }
             if let Some((new_right, local_index)) =
-                wrap_matching_cte_with_window((*right).clone(), spec)
+                wrap_matching_cte_with_window((*right).clone(), spec, offset + left_width)
             {
                 let global_index = left_width + local_index;
                 let condition = if local_index < right_width {
@@ -4948,7 +4086,7 @@ fn rewrite_expr_after_column_insert(
             span,
         },
         PlanExpr::ScalarSubquery { subplan, span } => {
-            if logical_plan_eq_ignoring_spans(&subplan, scalar_subplan) {
+            if *subplan == *scalar_subplan {
                 scalar_replacement.clone()
             } else {
                 PlanExpr::ScalarSubquery { subplan, span }
@@ -5186,10 +4324,6 @@ fn shift_plan_expr_columns(expr: PlanExpr, inserted_index: usize) -> PlanExpr {
     rewrite_expr_after_column_insert(expr, inserted_index, &LogicalPlan::OneRow, &replacement)
 }
 
-fn logical_plan_eq_ignoring_spans(left: &LogicalPlan, right: &LogicalPlan) -> bool {
-    serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
-}
-
 /// A pending SemiJoin/AntiJoin extracted from a WHERE-clause `EXISTS`
 /// (or `NOT EXISTS`) sub-predicate. Carries the decorrelated inner
 /// plan plus the single equi-correlation key pair and an optional
@@ -5340,6 +4474,15 @@ fn factor_or_correlations(
     Some((common, remainder))
 }
 
+/// Whether `ctx` has a column that `col_ref` names. An ambiguous name is one
+/// of this scope too, not one of the scopes around it.
+fn in_scope(col_ref: &ast::ColumnRef, ctx: &PlanningContext) -> bool {
+    !matches!(
+        ctx.resolve_column_ref(col_ref, None),
+        Err(PlanError::ColumnNotFound { .. })
+    )
+}
+
 /// Return `Some((outer_key, inner_key))` when `expr` is an equi
 /// predicate `<column on one side> = <column on other side>` with
 /// one side resolving in `outer_ctx` only and the other side
@@ -5368,10 +4511,10 @@ fn try_match_correlation(
         _ => return None,
     };
 
-    let left_in_inner = inner_ctx.resolve_column_ref(lc, None).is_ok();
-    let left_in_outer = outer_ctx.resolve_column_ref(lc, None).is_ok();
-    let right_in_inner = inner_ctx.resolve_column_ref(rc, None).is_ok();
-    let right_in_outer = outer_ctx.resolve_column_ref(rc, None).is_ok();
+    let left_in_inner = in_scope(lc, inner_ctx);
+    let left_in_outer = in_scope(lc, outer_ctx);
+    let right_in_inner = in_scope(rc, inner_ctx);
+    let right_in_outer = in_scope(rc, outer_ctx);
 
     // SQL resolves unqualified columns in the innermost scope first,
     // falling back to outer scopes. So a name appearing in both is
@@ -5414,16 +4557,19 @@ fn try_match_correlation(
 fn references_outer(expr: &ast::Expr, inner_ctx: &PlanningContext) -> bool {
     let mut found = false;
     walk_columns(expr, &mut |col_ref| {
-        if inner_ctx.resolve_column_ref(col_ref, None).is_err() {
+        if !in_scope(col_ref, inner_ctx) {
             found = true;
         }
     });
     found
 }
 
-/// Planning-context qualifier for window-function result columns. They are
-/// resolvable unqualified (by the call's display string) but are not user
-/// columns, so `*` expansion skips them.
+/// Planning-context qualifier of the columns a decorrelated WHERE subquery
+/// join appends. The planner's own qualifiers start with a NUL: no query can
+/// write one, and bare names and `*` skip their columns.
+const WHERE_SUBQUERY_QUALIFIER: &str = "\u{0}where";
+
+/// Planning-context qualifier for window-function result columns.
 const WINDOW_QUALIFIER: &str = "\u{0}window";
 
 /// Context qualifier of the columns a `ProjectSet` appends (one per SRF).
@@ -5567,16 +4713,11 @@ fn srf_not_supported_here(name: &str, span: Option<arneb_sql_parser::Span>) -> P
     }
 }
 
-/// Collects the distinct (by display string) window-function calls in `expr`.
-fn collect_window_calls(expr: &ast::Expr, out: &mut Vec<ast::Expr>) {
+/// Collects the window-function calls in `expr`.
+fn collect_window_calls<'e>(expr: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
     use ast::Expr as E;
     match expr {
-        E::WindowFunction { .. } => {
-            let s = expr.to_string();
-            if !out.iter().any(|e| e.to_string() == s) {
-                out.push(expr.clone());
-            }
-        }
+        E::WindowFunction { .. } => out.push(expr),
         E::BinaryOp { left, right, .. } => {
             collect_window_calls(left, out);
             collect_window_calls(right, out);
@@ -5777,6 +4918,16 @@ fn select_ordinal(
     }
 }
 
+/// Whether an ORDER BY key is more than a position or the name of an output
+/// column.
+fn is_computed(key: &ast::Expr) -> bool {
+    match key {
+        ast::Expr::Literal { .. } => false,
+        ast::Expr::Column { col_ref, .. } => col_ref.table.is_some(),
+        _ => true,
+    }
+}
+
 /// Replace `GROUP BY <ordinal>` items with the SELECT-list expression they
 /// name, leaving every other GROUP BY expression untouched.
 fn resolve_group_by_ordinals(body: &ast::SelectBody) -> Result<Vec<ast::Expr>, PlanError> {
@@ -5826,18 +4977,6 @@ fn rollup_group_by_keys(group_by: &[ast::Expr]) -> Result<Option<Vec<ast::Expr>>
         .map(Some)
 }
 
-/// If a GROUP BY AST expression is a qualified column reference
-/// (`t.col`), return its table qualifier. Used when rebuilding the
-/// post-aggregate context so a subsequent `SELECT t.col` resolves to
-/// the correct slot even when two aliases share a column name (e.g.
-/// self-joined `nation n1` / `nation n2`).
-fn group_by_qualifier(expr: &ast::Expr) -> Option<Qualifier> {
-    match expr {
-        ast::Expr::Column { col_ref, .. } => Qualifier::of(col_ref),
-        _ => None,
-    }
-}
-
 /// A table reference's parts as written, outermost first.
 fn table_reference_parts(reference: &arneb_common::types::TableReference) -> Vec<&str> {
     [reference.catalog.as_deref(), reference.schema.as_deref()]
@@ -5849,7 +4988,7 @@ fn table_reference_parts(reference: &arneb_common::types::TableReference) -> Vec
 
 /// An aggregate call's `ORDER BY`, written as `PlanExpr`'s Display writes it
 /// (direction and NULLS placement spelled out, with `plan_call_order_by`'s
-/// defaults), so `find_aggregate_index` matches the aggregate's output name.
+/// defaults).
 fn write_call_order_by_unqualified(out: &mut String, order_by: &[ast::OrderByExpr]) {
     for (i, ob) in order_by.iter().enumerate() {
         out.push_str(if i == 0 { " ORDER BY " } else { ", " });
@@ -5872,10 +5011,10 @@ fn write_call_order_by_unqualified(out: &mut String, order_by: &[ast::OrderByExp
 ///   so we drop the `table.` prefix.
 /// - `plan_expr` unwraps `ast::Expr::Nested` into its inner node (there
 ///   is no `PlanExpr::Nested` variant), so its Display loses the
-///   parentheses. We mirror that here; otherwise a SELECT expression
-///   like `SUM(x * (1 - y))` formats differently from its stored
-///   aggregate column name (`SUM(x * 1 - y)`) and misses the
-///   exact-match loop in `find_aggregate_index`.
+///   parentheses. We mirror that here.
+///
+/// It is a name to show, of a `GROUPING(...)` column: two expressions may
+/// have one.
 fn format_ast_unqualified(expr: &ast::Expr) -> String {
     let mut out = String::new();
     write_ast_unqualified(&mut out, expr);
@@ -6046,6 +5185,12 @@ fn write_ast_unqualified(out: &mut String, expr: &ast::Expr) {
             let _ = write!(out, "{other}");
         }
     }
+}
+
+/// Whether two columns that compare equal hold the very same value: columns
+/// of one type, but not floats, where `0.0 = -0.0`.
+fn equal_means_identical(a: &DataType, b: &DataType) -> bool {
+    a == b && !matches!(a, DataType::Float32 | DataType::Float64)
 }
 
 /// The (left index, right index) of each `JOIN ... USING` column, each

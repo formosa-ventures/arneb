@@ -2,7 +2,8 @@
 //!
 //! Walks a [`LogicalPlan`] and, at every site where operand types
 //! must agree, inserts [`PlanExpr::Cast`] nodes per the coercion
-//! matrix ([`super::coercion_matrix`]).
+//! matrix ([`super::coercion_matrix`]). The expressions of a window
+//! call (argument, PARTITION BY, ORDER BY) are walked like any other.
 //!
 //! Passes run post-order within each expression: children are
 //! coerced first, then the current node decides what supertype (if
@@ -374,10 +375,7 @@ fn analyze_plan(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> Result<LogicalP
             srfs,
             schema,
         } => analyze_project_set(*input, srfs, schema, ctx),
-        LogicalPlan::Window { input, functions } => Ok(LogicalPlan::Window {
-            input: Box::new(analyze_plan(*input, ctx)?),
-            functions,
-        }),
+        LogicalPlan::Window { input, functions } => analyze_window(*input, functions, ctx),
         LogicalPlan::AssignUniqueId { input, id_column } => Ok(LogicalPlan::AssignUniqueId {
             input: Box::new(analyze_plan(*input, ctx)?),
             id_column,
@@ -412,6 +410,33 @@ fn analyze_project_set(
         srfs,
         schema,
     ))
+}
+
+/// Every expression of a window call is coerced. The Sort that the planner
+/// puts below the window has the same keys, and gets the same casts. Out of
+/// line so the recursive `analyze_plan` frame stays small.
+#[inline(never)]
+fn analyze_window(
+    input: LogicalPlan,
+    mut functions: Vec<crate::plan::WindowFunctionDef>,
+    ctx: &mut AnalyzerContext,
+) -> Result<LogicalPlan, PlanError> {
+    let input = analyze_plan(input, ctx)?;
+    let input_schema = input.schema();
+    for function in &mut functions {
+        for expr in function
+            .args
+            .iter_mut()
+            .chain(&mut function.partition_by)
+            .chain(function.order_by.iter_mut().map(|sort| &mut sort.expr))
+        {
+            *expr = coerce_expr(expr.clone(), &input_schema, ctx)?;
+        }
+    }
+    Ok(LogicalPlan::Window {
+        input: Box::new(input),
+        functions,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2952,6 +2977,44 @@ mod tests {
         default_unresolved_parameters(plan, &mut ctx);
         assert_eq!(untyped, 0);
         assert_eq!(ctx.param_types.get(&1), Some(&DataType::Utf8));
+    }
+
+    #[test]
+    fn a_parameter_in_a_window_takes_the_type_of_the_other_operand() {
+        // sum(a + $1) OVER (PARTITION BY a > $2 ORDER BY a * $3), a INTEGER.
+        let schema = vec![ColumnInfo {
+            name: "a".into(),
+            data_type: DataType::Int32,
+            nullable: false,
+        }];
+        let with_param = |op, id| PlanExpr::BinaryOp {
+            left: Box::new(col(0, "a")),
+            op,
+            right: Box::new(param(id)),
+            span: None,
+        };
+        let plan = LogicalPlan::Window {
+            input: Box::new(scan(schema)),
+            functions: vec![crate::plan::WindowFunctionDef {
+                name: "SUM".into(),
+                args: vec![with_param(ast::BinaryOp::Plus, 1)],
+                partition_by: vec![with_param(ast::BinaryOp::Gt, 2)],
+                order_by: vec![SortExpr {
+                    expr: with_param(ast::BinaryOp::Multiply, 3),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                rows_frame: false,
+                output_name: "s".into(),
+            }],
+        };
+        let mut ctx = AnalyzerContext::new();
+        Analyzer::new(vec![Box::new(TypeCoercion::new())])
+            .run(plan, &mut ctx)
+            .unwrap();
+        for id in 1..=3 {
+            assert_eq!(ctx.param_types.get(&id), Some(&DataType::Int32), "${id}");
+        }
     }
 
     #[test]

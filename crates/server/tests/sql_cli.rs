@@ -58,6 +58,68 @@ fn data(dir: &Path) {
     .unwrap();
 }
 
+/// Relative paths start in the directory the command runs in, with `.` and
+/// `..`, in SQL as in the arguments.
+#[test]
+fn relative_paths_start_in_the_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    for (sub, x) in [("", 1), ("work", 2), ("data~1", 3)] {
+        let sub = dir.path().join(sub);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("p.csv"), format!("x\n{x}\n")).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+            .args(["sql", "--format", "csv"])
+            .args(args)
+            .current_dir(&work)
+            .env("HOME", dir.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        match out.status.success() {
+            true => Ok(text(&out.stdout)),
+            false => Err(text(&out.stderr)),
+        }
+    };
+    let mut wrong = Vec::new();
+    for (path, x) in [
+        ("p.csv", 2),
+        ("./p.csv", 2),
+        ("*.csv", 2),
+        ("./*.csv", 2),
+        ("../p.csv", 1),
+        ("../*.csv", 1),
+        ("../data~1/p.csv", 3),
+        ("../data~1/*.csv", 3),
+        (".././work/../data~1/p.csv", 3),
+    ] {
+        let expected = Ok(format!("x\n{x}\n"));
+        for args in [
+            vec!["-c".to_string(), format!("SELECT x FROM '{path}'")],
+            vec![
+                "-c".to_string(),
+                format!("SELECT x FROM read_csv('{path}')"),
+            ],
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let got = run(&args);
+            if got != expected {
+                wrong.push(format!("{args:?}: {got:?}"));
+            }
+        }
+        if !path.contains('*') {
+            assert_eq!(run(&[path, "-c", "SELECT x FROM p"]), expected, "{path}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let copy = "COPY (SELECT 7 AS x) TO '../data~1/out.csv'; SELECT x FROM '../data~1/out.csv'";
+    let out = run(&["-c", copy]).unwrap();
+    assert!(out.ends_with("x\n7\n"), "{out}");
+}
+
 #[test]
 fn logs_the_sort_mode_without_running_a_query() {
     let output = Command::new(env!("CARGO_BIN_EXE_arneb"))

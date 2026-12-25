@@ -50,6 +50,9 @@ ahash = "0.8"
 # SQL parsing
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
+# Runs a deep recursion on a larger stack (crates/common/src/stack.rs).
+stacker = "0.1"
+
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
 
@@ -102,4 +105,10 @@ mime_guess = "2"
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+debug = false
+
+# Reading an LZ4 spill file zero-fills a block buffer per frame, one byte at a
+# time when unoptimized. The spill tests spent nearly all their time there (#605).
+[profile.dev.package.arrow-ipc]
+opt-level = 3
 debug = false

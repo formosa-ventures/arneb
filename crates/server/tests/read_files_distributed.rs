@@ -313,3 +313,61 @@ async fn workers_read_the_files_the_coordinator_planned() {
         .any(|line| line.contains("starting distributed execution"));
     assert!(distributed, "{}", cluster.logs());
 }
+
+/// A plan travels to the workers as JSON. Its parser stopped at 128 levels,
+/// which 59 operators in a chain reached; about 285 aborted the coordinator.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_operator_chains_run_on_the_workers() {
+    let cluster = start_cluster();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let data = format!("{}/data/part-*.parquet", cluster.dir.path().display());
+    let chain = |op: &str, terms: usize, term: &dyn Fn(usize) -> String| {
+        (0..terms).map(term).collect::<Vec<_>>().join(op)
+    };
+    let ne = |terms: usize| chain(" AND ", terms, &|i| format!("k <> {i}"));
+    let eq = |terms: usize| chain(" OR ", terms, &|i| format!("k = {i}"));
+    let plus = |terms: usize| chain(" + ", terms, &|_| "g".to_string());
+    for (what, expected) in [
+        (
+            format!("count(*) FROM read_parquet('{data}') WHERE {}", ne(60)),
+            3940,
+        ),
+        (
+            format!("count(*) FROM read_parquet('{data}') WHERE {}", ne(3000)),
+            1000,
+        ),
+        (
+            format!("count(*) FROM read_parquet('{data}') WHERE {}", eq(60)),
+            60,
+        ),
+        (
+            format!("count(*) FROM read_parquet('{data}') WHERE {}", eq(3000)),
+            3000,
+        ),
+        // g = 0, 1, 2, 3, 4 for 800 rows each.
+        (
+            format!("sum({}) FROM read_parquet('{data}')", plus(60)),
+            60 * 8000,
+        ),
+        (
+            format!("sum({}) FROM read_parquet('{data}')", plus(285)),
+            285 * 8000,
+        ),
+    ] {
+        let rows = run(&client, &cluster, format!("SELECT {what}")).await;
+        assert_eq!(rows, vec![vec![expected.to_string()]], "SELECT {what:.80}");
+    }
+    let distributed = cluster
+        .log("coordinator")
+        .lines()
+        .filter(|line| line.contains("starting distributed execution"))
+        .count();
+    assert_eq!(distributed, 6, "{}", cluster.logs());
+}

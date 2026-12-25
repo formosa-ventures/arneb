@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::diagnostic::SourceFile;
+use arneb_common::stack::planning_step;
 use arneb_common::types::DataType;
 use arneb_connectors::ConnectorRegistry;
 use arrow::array::RecordBatch;
@@ -552,7 +553,7 @@ async fn plan_text_and_scans(
         .optimize(plan)
         .map_err(|e| fail(e.into()))?;
     let mut scans = Vec::new();
-    collect_scans(&plan, cm, &mut scans).await;
+    planning_step(collect_scans(&plan, cm, &mut scans)).await;
     Ok((plan.to_string(), scans))
 }
 

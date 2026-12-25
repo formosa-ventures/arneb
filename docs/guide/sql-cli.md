@@ -21,8 +21,8 @@ Each file named on the command line becomes a table named after the file:
 `data/trips.parquet` is `trips`, and `Sales-2024.csv` is `sales_2024`.
 Two files that would get the same name (`a/sales.csv` and `b/sales.csv`) are
 an error (exit status 2): open one, and query the other with `read_csv(...)`.
-A path with `[` or `%` in its file name cannot be opened this way, since
-those characters are read as a glob or URL escape.
+A JSON file with `*`, `?` or `[` in its path cannot be opened this way,
+since those characters are read as a glob.
 
 | Extension | Read as |
 |---|---|

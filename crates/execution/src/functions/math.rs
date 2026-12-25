@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
-use arneb_planner::analyzer::integral_decimal_type;
+use arneb_planner::analyzer::{integral_decimal_type, modulo_type};
+use arneb_sql_parser::ast::BinaryOp;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
 };
@@ -13,6 +14,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Decimal128Type, Float64Type, I
 use super::args::{check_arity, float64, int64, invalid};
 use super::registry::ScalarFunction;
 use crate::aggregate::div_round_half_up;
+use crate::expression::evaluate_binary_op;
 
 /// Return all built-in math functions.
 pub(crate) fn all_math_functions() -> Vec<Arc<dyn ScalarFunction>> {
@@ -808,6 +810,8 @@ impl ScalarFunction for FloorFunction {
 
 // -- MOD --
 
+/// `mod(a, b)` is `a % b`, evaluated by the operator's own kernel. Type
+/// coercion gives the arguments the types of that operator's operands.
 #[derive(Debug)]
 struct ModFunction;
 
@@ -815,30 +819,18 @@ impl ScalarFunction for ModFunction {
     fn name(&self) -> &str {
         "MOD"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Float64)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        let [a, b] = arg_types else {
+            return Err(invalid("MOD requires 2 arguments"));
+        };
+        modulo_type(a, b)
+            .ok_or_else(|| invalid(format!("MOD does not take arguments of types {a} and {b}")))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
-        if args.len() < 2 {
-            return Err(ExecutionError::InvalidOperation(
-                "MOD requires 2 arguments".to_string(),
-            ));
-        }
-        let a = as_f64_array(&args[0])?;
-        let b = as_f64_array(&args[1])?;
-        let result: Float64Array = (0..a.len())
-            .map(|i| {
-                if a.is_null(i) || b.is_null(i) {
-                    return None;
-                }
-                let divisor = b.value(i);
-                if divisor == 0.0 {
-                    return None; // NULL on division by zero
-                }
-                Some(a.value(i) % divisor)
-            })
-            .collect();
-        Ok(Arc::new(result))
+        let [a, b] = args else {
+            return Err(invalid("MOD requires 2 arguments"));
+        };
+        evaluate_binary_op(a, &BinaryOp::Modulo, b)
     }
 }
 
@@ -1265,14 +1257,58 @@ mod tests {
         let f = ModFunction;
         let result = f
             .evaluate(&[
-                make_f64(&[Some(10.0), Some(7.0), Some(5.0)]),
-                make_f64(&[Some(3.0), Some(0.0), Some(2.0)]),
+                make_f64(&[Some(10.0), Some(7.0), Some(-5.5), None]),
+                make_f64(&[Some(3.0), Some(0.0), Some(2.0), Some(0.0)]),
             ])
             .unwrap();
         let arr = result.as_any().downcast_ref::<Float64Array>().unwrap();
-        assert!((arr.value(0) - 1.0).abs() < f64::EPSILON);
-        assert!(arr.is_null(1)); // div by zero → NULL
-        assert!((arr.value(2) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(arr.value(0), 1.0);
+        // By zero: NaN, as Trino's mod(double, double).
+        assert!(arr.is_valid(1) && arr.value(1).is_nan());
+        assert_eq!(arr.value(2), -1.5);
+        assert!(arr.is_null(3));
+    }
+
+    /// BIGINT and DECIMAL stay exact: a DOUBLE does not hold every value of
+    /// either (#591).
+    #[test]
+    fn mod_of_integers_and_decimals_is_exact() {
+        let f = ModFunction;
+        let result = f
+            .evaluate(&[
+                make_i64(&[
+                    Some(i64::MAX),
+                    Some(-9_007_199_254_740_993),
+                    Some(i64::MIN),
+                    None,
+                ]),
+                make_i64(&[Some(10), Some(2), Some(-1), Some(0)]),
+            ])
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Int64);
+        assert_eq!(
+            result
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(7), Some(-1), Some(0), None]
+        );
+
+        let decimal = |value: i128| -> ArrayRef {
+            Arc::new(
+                Decimal128Array::from(vec![value])
+                    .with_precision_and_scale(19, 2)
+                    .unwrap(),
+            )
+        };
+        let result = f
+            .evaluate(&[decimal(1_234_567_890_123_456_701), decimal(100)])
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Decimal128(19, 2));
+        assert_eq!(result.as_primitive::<Decimal128Type>().value(0), 1);
+
+        let by_zero = f.evaluate(&[make_i64(&[Some(5)]), make_i64(&[Some(0)])]);
+        assert!(by_zero.is_err(), "{by_zero:?}");
     }
 
     #[test]

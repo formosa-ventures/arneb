@@ -871,7 +871,7 @@ fn array_param_literal(
         )));
     };
     let text = if portal.parameter_format.is_binary(i) {
-        let elements = decode_binary_array(raw, element).map_err(&unsupported)?;
+        let elements = decode_binary_array(raw, element).map_err(unsupported)?;
         let mut text = String::from("{");
         for (n, item) in elements.iter().enumerate() {
             if n > 0 {

@@ -25,6 +25,7 @@ use crate::operator::{
     NestedLoopJoinExec, ProjectionExec, RemoteAggregateExec, RollupAggregateExec, ScanExec,
     SortExec, TopKExec,
 };
+use crate::scalar_subquery::{scalar_subquery_expr, scalar_subquery_value};
 use crate::scan_context::ScanContext;
 
 /// Default wait timeout for cross-fragment dynamic filters at the
@@ -810,7 +811,8 @@ impl ExecutionContext {
         Ok(resolved)
     }
 
-    /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with Literal values.
+    /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with their
+    /// values ([`scalar_subquery_expr`]).
     pub async fn resolve_scalar_subqueries(
         &self,
         expr: &PlanExpr,
@@ -830,43 +832,8 @@ impl ExecutionContext {
                 let batches = arneb_common::stream::collect_stream(stream)
                     .await
                     .map_err(|e| ExecutionError::upstream("scalar subquery failed", e))?;
-                let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-                if total_rows > 1 {
-                    return Err(ExecutionError::InvalidOperation(
-                        "scalar subquery must return at most one row".to_string(),
-                    ));
-                }
-                if total_rows == 0 || batches.is_empty() {
-                    return Ok(PlanExpr::Literal {
-                        value: arneb_common::types::ScalarValue::Null,
-                        span: *span,
-                    });
-                }
-                let col = batches[0].column(0);
-                if col.is_null(0) {
-                    return Ok(PlanExpr::Literal {
-                        value: arneb_common::types::ScalarValue::Null,
-                        span: *span,
-                    });
-                }
-                let val = crate::operator::extract_scalar(col, 0)?;
-                let literal = PlanExpr::Literal {
-                    value: val,
-                    span: *span,
-                };
-                // `ScalarValue` has no 8/16-bit integer: a TINYINT or
-                // SMALLINT result comes back as Int32, so cast it back to
-                // the type the analyzer planned the comparison with.
-                let narrow = match col.data_type() {
-                    arrow::datatypes::DataType::Int8 => arneb_common::types::DataType::Int8,
-                    arrow::datatypes::DataType::Int16 => arneb_common::types::DataType::Int16,
-                    _ => return Ok(literal),
-                };
-                Ok(PlanExpr::Cast {
-                    expr: Box::new(literal),
-                    data_type: narrow,
-                    span: *span,
-                })
+                let value = scalar_subquery_value(&batches)?;
+                Ok(scalar_subquery_expr(value, subplan, *span))
             }
             PlanExpr::BinaryOp {
                 left,

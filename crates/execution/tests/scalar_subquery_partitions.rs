@@ -140,8 +140,16 @@ async fn expression_subquery_rejects_one_row_in_each_of_two_partitions() {
 
 #[tokio::test]
 async fn expression_subquery_over_empty_partitions_is_null() {
-    let value = literal_value(resolved(&[&[], &[]]).await.unwrap());
-    assert_eq!(value, ScalarValue::Null);
+    // A NULL of the column's type (#594).
+    let null = resolved(&[&[], &[]]).await.unwrap();
+    let PlanExpr::Cast {
+        expr, data_type, ..
+    } = null
+    else {
+        panic!("expected a typed NULL, got {null:?}");
+    };
+    assert_eq!(data_type, DataType::Int64);
+    assert_eq!(literal_value(*expr), ScalarValue::Null);
 }
 
 #[tokio::test]

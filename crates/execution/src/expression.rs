@@ -8,13 +8,14 @@ use std::sync::Arc;
 use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::stack::with_room;
-use arneb_common::types::{char_storage_value, DataType, ScalarValue};
+use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
 use arneb_planner::analyzer::coercion_matrix::decimal_arithmetic_type;
+use arneb_planner::analyzer::plan_expr_type;
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast;
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    NullArray, StringArray, UInt32Array,
+    Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, Float32Array, Float64Array, Int32Array,
+    Int64Array, NullArray, StringArray, UInt32Array,
 };
 use arrow::compute::kernels;
 use arrow::datatypes::DataType as ArrowDataType;
@@ -217,26 +218,25 @@ fn evaluate_node(
             negated,
             ..
         } => {
-            // Fast path: when the list is moderately large AND every
-            // item is a Literal (the dynamic-filter shape from
-            // `inject_inlist_dynamic_filters`), build a typed
-            // `FastHashSet<T>` once and check membership O(1) per row.
-            // For small lists (≤ INLIST_HASHSET_THRESHOLD) the OR-of-
-            // kernels path below is faster because Arrow's vectorised
+            let val = evaluate(expr, batch, registry)?;
+
+            // Fast path: build a typed `FastHashSet<T>` of the constants of a
+            // moderately large list (every item, in the dynamic-filter shape
+            // from `inject_inlist_dynamic_filters`) once and check membership
+            // O(1) per row. For small lists (< INLIST_HASHSET_THRESHOLD) the
+            // OR-of-kernels path below is faster because Arrow's vectorised
             // `eq` plus `boolean::or_kleene` outperforms scalar set lookups
             // when there are only a handful of literals.
-            if list.len() >= INLIST_HASHSET_THRESHOLD {
-                if let Some(literals) = try_collect_literals(list) {
-                    return evaluate_inlist_hashset(expr, &literals, *negated, batch, registry);
-                }
-            }
+            let (mut result, items) = if list.len() >= INLIST_HASHSET_THRESHOLD {
+                evaluate_inlist_hashset(&val, list)?
+            } else {
+                (None, list.iter().collect())
+            };
 
-            let val = evaluate(expr, batch, registry)?;
-            // OR together equality checks for each list item
-            let mut result: Option<BooleanArray> = None;
-            for item in list {
+            // OR together equality checks for each item the set does not cover
+            for item in items {
                 let item_val = evaluate(item, batch, registry)?;
-                let eq = compare_op(&val, &item_val, CompareOp::Eq)?;
+                let eq = inlist_item_eq(&val, &item_val)?;
                 result = Some(match result {
                     Some(prev) => kernels::boolean::or_kleene(&prev, &eq)?,
                     None => eq,
@@ -335,7 +335,8 @@ fn evaluate_node(
 /// fails, the batch is halved and each half retried, down to single rows,
 /// so rows that succeed keep their value and rows that fail become NULL.
 /// A batch with a few bad rows costs about `bad × log2(rows)` small
-/// evaluations instead of one per row. Every
+/// evaluations instead of one per row. The result has the type of `expr`
+/// even when every row fails ([`try_null_type`]). Every
 /// evaluation error is caught (Trino catches only a fixed set of error
 /// codes — division by zero, invalid cast/argument, overflow — but in
 /// practice those are the errors scalar evaluation raises).
@@ -362,7 +363,8 @@ fn evaluate_try(
         .map(|a| a.data_type().clone())
         .find(|t| *t != ArrowDataType::Null)
     else {
-        return Ok(Arc::new(NullArray::new(batch.num_rows())));
+        let data_type = try_null_type(arg, batch, registry);
+        return Ok(new_null_array(&data_type, batch.num_rows()));
     };
     let pieces: Vec<ArrayRef> = runs
         .into_iter()
@@ -374,6 +376,36 @@ fn evaluate_try(
         .collect::<Result<_, _>>()?;
     let refs: Vec<&dyn Array> = pieces.iter().map(|a| a.as_ref()).collect();
     Ok(kernels::concat::concat(&refs)?)
+}
+
+/// The type of `TRY(arg)` over a batch in which no row has a value to show
+/// it. Out of line so the recursive `evaluate` frame stays small.
+#[inline(never)]
+fn try_null_type(
+    arg: &PlanExpr,
+    batch: &RecordBatch,
+    registry: Option<&FunctionRegistry>,
+) -> ArrowDataType {
+    // Over no rows there is no bad value to fail on, and `arg` has the type
+    // it has in the batches where it succeeds. A slice of `batch` would not
+    // do: its list columns keep their elements, which `array_contains` reads.
+    let no_rows = RecordBatch::new_empty(batch.schema());
+    if let Ok(arr) = evaluate(arg, &no_rows, registry) {
+        return arr.data_type().clone();
+    }
+    // `arg` fails whatever the rows, such as a cast Arrow does not have:
+    // the type it was planned with.
+    let columns: Vec<ColumnInfo> = no_rows
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| ColumnInfo {
+            name: field.name().clone(),
+            data_type: DataType::try_from(field.data_type().clone()).unwrap_or(DataType::Null),
+            nullable: field.is_nullable(),
+        })
+        .collect();
+    plan_expr_type(arg, &columns).map_or(ArrowDataType::Null, ArrowDataType::from)
 }
 
 /// `left AND right` / `left OR right` in SQL three-valued logic.
@@ -500,119 +532,198 @@ fn try_bisect(
 /// O(1) lookup vs O(N) linear scan per row.
 const INLIST_HASHSET_THRESHOLD: usize = 16;
 
-/// Returns `Some(values)` if every item in `list` is a
-/// `PlanExpr::Literal`, else `None`. Used to decide whether the
-/// HashSet fast path is applicable.
-fn try_collect_literals(list: &[PlanExpr]) -> Option<Vec<ScalarValue>> {
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        match item {
-            PlanExpr::Literal { value, .. } => out.push(value.clone()),
-            _ => return None,
-        }
-    }
-    Some(out)
+/// `value = item` for one item of an IN list. An untyped NULL on either side
+/// is a NULL of the other side's type.
+fn inlist_item_eq(value: &ArrayRef, item: &ArrayRef) -> Result<BooleanArray, ExecutionError> {
+    let typed = |side: &ArrayRef, other: &ArrayRef| match side.data_type() {
+        ArrowDataType::Null => new_null_array(other.data_type(), side.len()),
+        _ => side.clone(),
+    };
+    compare_op(&typed(value, item), &typed(item, value), CompareOp::Eq)
 }
 
-/// Evaluate `expr IN (literals...)` (and optional NOT) via a typed
-/// `FastHashSet`. Specialised for Int32/Int64/Date32/Utf8 — the
-/// types `inject_inlist_dynamic_filters` produces, which covers all
-/// TPC-H join-key columns. For other types, falls back to building
-/// the boolean mask as all-false (caller-visible: the predicate is
-/// treated as "no match" rather than panicking; the optimizer
-/// should not produce such mixed-type lists in practice).
-fn evaluate_inlist_hashset(
-    expr: &PlanExpr,
-    literals: &[ScalarValue],
-    negated: bool,
-    batch: &RecordBatch,
-    registry: Option<&FunctionRegistry>,
-) -> Result<ArrayRef, ExecutionError> {
-    use crate::fast_hash::FastHashSet;
-    let arr = evaluate(expr, batch, registry)?;
-    let n = arr.len();
-
-    let mask: BooleanArray = match arr.data_type() {
-        ArrowDataType::Int64 => {
-            let mut set: FastHashSet<i64> = FastHashSet::default();
-            set.reserve(literals.len());
-            for v in literals {
-                if let ScalarValue::Int64(x) = v {
-                    set.insert(*x);
+/// Check each row of `value` against a typed `FastHashSet` of the constants
+/// in `list`: one lookup per row, however many there are.
+///
+/// Returns the mask and the items it does not cover, which the caller has to
+/// compare with `=` one by one: those that are not constant, fail to
+/// evaluate or are not of exactly `value`'s type, or every item (and no
+/// mask) when that type has no set. So `=` answers or refuses what the set
+/// does not know, and nothing counts as "no match" because it was not
+/// expected.
+fn evaluate_inlist_hashset<'a>(
+    value: &ArrayRef,
+    list: &'a [PlanExpr],
+) -> Result<(Option<BooleanArray>, Vec<&'a PlanExpr>), ExecutionError> {
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::new(arrow::datatypes::Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    let mut literals = Vec::with_capacity(list.len());
+    let mut computed: Vec<ArrayRef> = Vec::new();
+    let mut others = Vec::new();
+    for item in list {
+        match item {
+            PlanExpr::Literal { value, .. } => literals.push(value),
+            // The planner leaves some constants as expressions, such as
+            // `-1.5` and `CAST(NULL AS DOUBLE)`: compute those once, not for
+            // every row.
+            _ if is_constant(item) => match evaluate(item, &one_row, None) {
+                Ok(constant) if constant.data_type() == value.data_type() => {
+                    computed.push(constant)
                 }
-            }
-            let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-            inlist_mask_primitive(n, |i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(set.contains(&a.value(i)))
-                }
-            })
+                _ => others.push(item),
+            },
+            _ => others.push(item),
         }
-        ArrowDataType::Int32 => {
-            let mut set: FastHashSet<i32> = FastHashSet::default();
-            set.reserve(literals.len());
-            for v in literals {
-                if let ScalarValue::Int32(x) = v {
-                    set.insert(*x);
-                }
-            }
-            let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
-            inlist_mask_primitive(n, |i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(set.contains(&a.value(i)))
-                }
-            })
-        }
-        ArrowDataType::Date32 => {
-            let mut set: FastHashSet<i32> = FastHashSet::default();
-            set.reserve(literals.len());
-            for v in literals {
-                if let ScalarValue::Date32(x) = v {
-                    set.insert(*x);
-                }
-            }
-            let a = arr
-                .as_any()
-                .downcast_ref::<arrow::array::Date32Array>()
-                .unwrap();
-            inlist_mask_primitive(n, |i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(set.contains(&a.value(i)))
-                }
-            })
-        }
-        ArrowDataType::Utf8 => {
-            let mut set: FastHashSet<&str> = FastHashSet::default();
-            set.reserve(literals.len());
-            for v in literals {
-                if let ScalarValue::Utf8(s) = v {
-                    set.insert(s.as_str());
-                }
-            }
-            let a = arr.as_any().downcast_ref::<StringArray>().unwrap();
-            inlist_mask_primitive(n, |i| {
-                if a.is_null(i) {
-                    None
-                } else {
-                    Some(set.contains(a.value(i)))
-                }
-            })
-        }
-        _ => BooleanArray::from(vec![false; n]),
-    };
-
-    if negated {
-        let negated_mask = kernels::boolean::not(&mask)?;
-        Ok(Arc::new(negated_mask))
-    } else {
-        Ok(Arc::new(mask))
     }
+    let computed = if computed.is_empty() {
+        arrow::array::new_empty_array(value.data_type())
+    } else {
+        let arrays: Vec<&dyn Array> = computed.iter().map(|a| a.as_ref()).collect();
+        arrow::compute::concat(&arrays)?
+    };
+    match inlist_mask(value, &literals, &computed)? {
+        Some(mask) => Ok((Some(mask), others)),
+        None => Ok((None, list.iter().collect())),
+    }
+}
+
+/// Whether `expr` has the same value for every row: a literal, also behind
+/// casts, signs and operators. A function may be volatile, so none counts.
+fn is_constant(expr: &PlanExpr) -> bool {
+    match expr {
+        PlanExpr::Literal { .. } => true,
+        PlanExpr::Cast { expr, .. } | PlanExpr::UnaryOp { expr, .. } => is_constant(expr),
+        PlanExpr::BinaryOp { left, right, .. } => is_constant(left) && is_constant(right),
+        _ => false,
+    }
+}
+
+/// Whether each row of `value` is one of `literals` or of `computed`, an
+/// array of `value`'s type. `None` when that type has no set here, or a
+/// literal is neither NULL nor of exactly that type.
+fn inlist_mask(
+    value: &ArrayRef,
+    literals: &[&ScalarValue],
+    computed: &ArrayRef,
+) -> Result<Option<BooleanArray>, ExecutionError> {
+    use arrow::datatypes::*;
+
+    // For one type: the array, what two of its values are compared by, and
+    // the same for a literal of that type.
+    macro_rules! lookup {
+        ($cast:ident $(::<$arrow_type:ty>)?, $key:expr
+         $(, $literal:pat $(if $same_type:expr)? => $literal_key:expr)?) => {
+            inlist_lookup(
+                value.$cast$(::<$arrow_type>)?(),
+                computed.$cast$(::<$arrow_type>)?(),
+                literals,
+                $key,
+                |literal| match literal {
+                    $($literal $(if $same_type)? => Some($literal_key),)?
+                    _ => None,
+                },
+            )
+        };
+    }
+
+    match value.data_type() {
+        ArrowDataType::Boolean => lookup!(as_boolean, |v| v, ScalarValue::Boolean(v) => *v),
+        // No literal has one of these two types.
+        ArrowDataType::Int8 => lookup!(as_primitive::<Int8Type>, |v| v),
+        ArrowDataType::Int16 => lookup!(as_primitive::<Int16Type>, |v| v),
+        ArrowDataType::Int32 => {
+            lookup!(as_primitive::<Int32Type>, |v| v, ScalarValue::Int32(v) => *v)
+        }
+        ArrowDataType::Int64 => {
+            lookup!(as_primitive::<Int64Type>, |v| v, ScalarValue::Int64(v) => *v)
+        }
+        // Arrow's `eq` compares floating-point values by their bits.
+        ArrowDataType::Float32 => {
+            lookup!(as_primitive::<Float32Type>, f32::to_bits,
+                ScalarValue::Float32(v) => v.to_bits())
+        }
+        ArrowDataType::Float64 => {
+            lookup!(as_primitive::<Float64Type>, f64::to_bits,
+                ScalarValue::Float64(v) => v.to_bits())
+        }
+        ArrowDataType::Utf8 => lookup!(as_string::<i32>, |v| v, ScalarValue::Utf8(v) => v.as_str()),
+        ArrowDataType::Date32 => {
+            lookup!(as_primitive::<Date32Type>, |v| v, ScalarValue::Date32(v) => *v)
+        }
+        ArrowDataType::Decimal128(p, s) => {
+            lookup!(as_primitive::<Decimal128Type>, |v| v,
+                ScalarValue::Decimal128 { value, precision, scale }
+                    if (precision, scale) == (p, s) => *value)
+        }
+        ArrowDataType::Timestamp(unit, tz) => {
+            macro_rules! timestamp {
+                ($arrow_type:ty) => {
+                    lookup!(as_primitive::<$arrow_type>, |v| v,
+                        ScalarValue::Timestamp { value, unit: u, timezone }
+                            if TimeUnit::from(*u) == *unit
+                                && timezone.as_deref() == tz.as_deref() => *value)
+                };
+            }
+            match unit {
+                TimeUnit::Second => timestamp!(TimestampSecondType),
+                TimeUnit::Millisecond => timestamp!(TimestampMillisecondType),
+                TimeUnit::Microsecond => timestamp!(TimestampMicrosecondType),
+                TimeUnit::Nanosecond => timestamp!(TimestampNanosecondType),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// [`inlist_mask`] for one type. Two values are equal when `key` gives equal
+/// keys; `literal_key` is `None` for a literal of another type.
+fn inlist_lookup<'a, A, K>(
+    rows: A,
+    computed: A,
+    literals: &[&'a ScalarValue],
+    key: impl Fn(A::Item) -> K,
+    literal_key: impl Fn(&'a ScalarValue) -> Option<K>,
+) -> Result<Option<BooleanArray>, ExecutionError>
+where
+    A: ArrayAccessor,
+    K: Eq + std::hash::Hash,
+{
+    use crate::fast_hash::FastHashSet;
+    let mut set: FastHashSet<K> = FastHashSet::default();
+    set.reserve(literals.len() + computed.len());
+    let mut has_null = false;
+    for &literal in literals {
+        if matches!(literal, ScalarValue::Null) {
+            has_null = true;
+        } else if let Some(key) = literal_key(literal) {
+            set.insert(key);
+        } else {
+            return Ok(None);
+        }
+    }
+    for i in 0..computed.len() {
+        if computed.is_null(i) {
+            has_null = true;
+        } else {
+            set.insert(key(computed.value(i)));
+        }
+    }
+
+    let mut mask = inlist_mask_primitive(rows.len(), |i| {
+        if rows.is_null(i) {
+            None
+        } else {
+            Some(set.contains(&key(rows.value(i))))
+        }
+    });
+    if has_null {
+        // `= NULL` is unknown: TRUE stays, FALSE becomes NULL.
+        mask = kernels::boolean::or_kleene(&mask, &BooleanArray::new_null(rows.len()))?;
+    }
+    Ok(Some(mask))
 }
 
 /// Build a `BooleanArray` of length `n` from a per-row predicate that
@@ -2074,6 +2185,207 @@ mod tests {
         assert_eq!(eval_bool(&expr, &batch), vec![Some(true), None, None]);
     }
 
+    /// A long list of literals answers row by row as the same list does in
+    /// two short halves, for every type a literal can have, with and
+    /// without a NULL among the items.
+    #[test]
+    fn a_long_in_list_answers_like_two_short_ones() {
+        use arneb_common::types::TimeUnit;
+        use arrow::array::{
+            BinaryArray, Date32Array, Decimal128Array, Float32Array, TimestampMicrosecondArray,
+            TimestampMillisecondArray,
+        };
+
+        let timestamp =
+            |value: i64, unit: TimeUnit, timezone: Option<&str>| ScalarValue::Timestamp {
+                value,
+                unit,
+                timezone: timezone.map(str::to_string),
+            };
+        type Item = Box<dyn Fn(i32) -> ScalarValue>;
+        // Each column holds the values 0, 5, 15, 16 and 40 in its own type,
+        // then NULL; its list, the values 0 to 17.
+        let numbers = [Some(0), Some(5), Some(15), Some(16), Some(40), None];
+        let cases: Vec<(ArrayRef, Item)> = vec![
+            (
+                Arc::new(numbers.iter().copied().collect::<Int32Array>()),
+                Box::new(ScalarValue::Int32),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(i64::from))
+                        .collect::<Int64Array>(),
+                ),
+                Box::new(|i| ScalarValue::Int64(i.into())),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(|n: i32| n as f32))
+                        .collect::<Float32Array>(),
+                ),
+                Box::new(|i| ScalarValue::Float32(i as f32)),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(f64::from))
+                        .collect::<Float64Array>(),
+                ),
+                Box::new(|i| ScalarValue::Float64(i.into())),
+            ),
+            // Values equality has its own rules for.
+            (
+                Arc::new(Float64Array::from(vec![
+                    f64::NAN,
+                    0.0,
+                    -0.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    1.0,
+                ])),
+                Box::new(|i| {
+                    ScalarValue::Float64(match i {
+                        0 => f64::NAN,
+                        1 => -0.0,
+                        2 => f64::INFINITY,
+                        _ => f64::from(i) + 0.25,
+                    })
+                }),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(i128::from))
+                        .collect::<Decimal128Array>()
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                Box::new(|i| ScalarValue::Decimal128 {
+                    value: i.into(),
+                    precision: 10,
+                    scale: 2,
+                }),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(|n| n.to_string()))
+                        .collect::<StringArray>(),
+                ),
+                Box::new(|i| ScalarValue::Utf8(i.to_string())),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(|n| n.to_string().into_bytes()))
+                        .collect::<BinaryArray>(),
+                ),
+                Box::new(|i| ScalarValue::Binary(i.to_string().into_bytes())),
+            ),
+            (
+                Arc::new(numbers.iter().copied().collect::<Date32Array>()),
+                Box::new(ScalarValue::Date32),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(i64::from))
+                        .collect::<TimestampMicrosecondArray>(),
+                ),
+                Box::new(move |i| timestamp(i.into(), TimeUnit::Microsecond, None)),
+            ),
+            (
+                Arc::new(
+                    numbers
+                        .iter()
+                        .map(|n| n.map(i64::from))
+                        .collect::<TimestampMillisecondArray>()
+                        .with_timezone("UTC"),
+                ),
+                Box::new(move |i| timestamp(i.into(), TimeUnit::Millisecond, Some("UTC"))),
+            ),
+            (
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+                Box::new(|_| ScalarValue::Boolean(true)),
+            ),
+        ];
+
+        let in_list = |items: &[ScalarValue], negated: bool| PlanExpr::InList {
+            expr: Box::new(col_ref(0, "x")),
+            list: items.iter().cloned().map(lit).collect(),
+            negated,
+            span: None,
+        };
+        let mut wrong = Vec::new();
+        for (column, item) in cases {
+            let batch = single_column_batch(column);
+            let data_type = batch.column(0).data_type().clone();
+            let items: Vec<ScalarValue> = (0..18).map(item).collect();
+            for negated in [false, true] {
+                let join = match negated {
+                    false => ast::BinaryOp::Or,
+                    true => ast::BinaryOp::And,
+                };
+                let halves = bin(
+                    in_list(&items[..9], negated),
+                    join,
+                    in_list(&items[9..], negated),
+                );
+                let want = match evaluate(&halves, &batch, None) {
+                    Ok(_) => eval_bool(&halves, &batch),
+                    // A type `=` does not take: the long list says so too.
+                    Err(short) => {
+                        if evaluate(&in_list(&items, negated), &batch, None).is_ok() {
+                            wrong.push(format!(
+                                "{data_type:?}, negated {negated}: a short list fails with \
+                                 {short}, a long one answers"
+                            ));
+                        }
+                        continue;
+                    }
+                };
+                let got = evaluate(&in_list(&items, negated), &batch, None)
+                    .map(|_| eval_bool(&in_list(&items, negated), &batch))
+                    .map_err(|e| e.to_string());
+                if got.as_ref() != Ok(&want) {
+                    wrong.push(format!(
+                        "{data_type:?}, negated {negated}: got {got:?}, want {want:?}"
+                    ));
+                }
+
+                // With a NULL item, a value that is not found is unknown.
+                let mut with_null = items.clone();
+                with_null.insert(3, ScalarValue::Null);
+                let want: Vec<Option<bool>> =
+                    want.iter().map(|w| w.filter(|w| *w != negated)).collect();
+                let got = evaluate(&in_list(&with_null, negated), &batch, None)
+                    .map(|_| eval_bool(&in_list(&with_null, negated), &batch))
+                    .map_err(|e| e.to_string());
+                if got.as_ref() != Ok(&want) {
+                    wrong.push(format!(
+                        "{data_type:?} and a NULL item, negated {negated}: got {got:?}, \
+                         want {want:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
     #[test]
     fn between_with_null_bound_is_kleene() {
         // `x BETWEEN NULL AND 5`: x=10 -> (NULL AND FALSE) = FALSE,
@@ -2372,6 +2684,33 @@ mod tests {
             ints.iter().collect::<Vec<_>>(),
             vec![Some(7), None, Some(-1)]
         );
+    }
+
+    #[test]
+    fn try_of_rows_that_all_fail_keeps_the_type() {
+        let batch = single_column_batch(Arc::new(StringArray::from(vec!["a", "b"])));
+        for (data_type, expected) in [
+            (arneb_common::types::DataType::Int64, ArrowDataType::Int64),
+            (arneb_common::types::DataType::Date32, ArrowDataType::Date32),
+            (
+                arneb_common::types::DataType::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                ArrowDataType::Decimal128(10, 2),
+            ),
+        ] {
+            let expr = PlanExpr::Function {
+                name: "TRY".to_string(),
+                args: vec![cast_x(data_type)],
+                distinct: false,
+                order_by: None,
+                span: None,
+            };
+            let result = evaluate(&expr, &batch, None).unwrap();
+            assert_eq!(result.data_type(), &expected);
+            assert_eq!((result.len(), result.null_count()), (2, 2));
+        }
     }
 
     /// TRY keeps every good row and nulls every bad one, wherever the bad

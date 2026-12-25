@@ -147,6 +147,17 @@ pub(crate) const FLIGHT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// fails the call at once.
 pub(crate) const FLIGHT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Largest h2 frame a Flight client connection accepts, announced to the
+/// peer as SETTINGS_MAX_FRAME_SIZE.
+///
+/// A batch is mostly a few hundred KiB. In frames of 16 KiB, the h2
+/// default, it arrives in dozens of pieces, and each one can wake the task
+/// that reads the response, on another runtime than the connection's (see
+/// [`connection_runtime`]). With 1 MiB, TPC-H q18 at SF30 took 26% less
+/// time. Memory stayed the same: the flow-control windows, not the frame
+/// size, limit what a peer may send ahead of the reader.
+const FLIGHT_MAX_FRAME_SIZE: u32 = 1024 * 1024;
+
 /// Default worker threads of [`connection_runtime`]. A connection's task
 /// only moves h2 frames (the response's batches are decoded by the reader,
 /// on its own runtime), so two are plenty.
@@ -241,7 +252,8 @@ impl FlightPeer {
             _ => address.to_owned(),
         };
         let mut endpoint = Channel::from_shared(address.clone())
-            .map_err(|e| format!("invalid flight address {address}: {e}"))?;
+            .map_err(|e| format!("invalid flight address {address}: {e}"))?
+            .max_frame_size(FLIGHT_MAX_FRAME_SIZE);
         if let Some(tls) = &security.tls {
             endpoint = endpoint
                 .tls_config(
@@ -433,5 +445,65 @@ mod tests {
 
         let mut open = SecretCheck::new(None);
         assert!(open.call(Request::new(())).is_ok());
+    }
+
+    /// The value of the h2 setting `id` that a client announces in the
+    /// SETTINGS frame it opens a connection with.
+    async fn announced_setting(
+        client: impl std::io::Read + Send + 'static,
+        id: u16,
+    ) -> Option<u32> {
+        let mut client = client;
+        tokio::task::spawn_blocking(move || {
+            // The preface, then the header of the first frame: a 24-bit
+            // length, the type (4 = SETTINGS), flags and the stream.
+            let mut head = [0u8; 24 + 9];
+            client.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..24], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            let length = u32::from_be_bytes([0, head[24], head[25], head[26]]) as usize;
+            assert_eq!((head[27], length % 6), (4, 0));
+            let mut settings = vec![0u8; length];
+            client.read_exact(&mut settings).unwrap();
+            settings.chunks(6).find_map(|s| {
+                (u16::from_be_bytes([s[0], s[1]]) == id)
+                    .then(|| u32::from_be_bytes([s[2], s[3], s[4], s[5]]))
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A batch is mostly a few hundred KiB. In frames of 16 KiB, the h2
+    /// default, it takes dozens of reads, and each can wake the reader on the
+    /// other runtime.
+    #[tokio::test]
+    async fn a_peer_may_send_a_batch_in_large_frames() {
+        const MAX_FRAME_SIZE: u16 = 5;
+        for lazy in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let peer = FlightPeer::new(&address, &ClusterSecurity::default()).unwrap();
+            let client = tokio::spawn(async move {
+                if lazy {
+                    let _ = peer
+                        .connect_lazy()
+                        .do_get(arrow_flight::Ticket::default())
+                        .await;
+                } else {
+                    let _client = peer.connect().await;
+                    std::future::pending::<()>().await;
+                }
+            });
+            let (socket, _) = tokio::task::spawn_blocking(move || listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let size = announced_setting(socket, MAX_FRAME_SIZE).await;
+            client.abort();
+            assert_eq!(size, Some(1024 * 1024), "lazy: {lazy}");
+        }
     }
 }

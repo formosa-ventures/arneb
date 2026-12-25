@@ -10,16 +10,13 @@ use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::{ExecutionContext, ExecutionPlan};
+use arneb_execution::{
+    scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
+};
 use arneb_planner::{
     JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect, SrfKind,
 };
-use arrow::array::AsArray;
-use arrow::array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int32Array, Int64Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray,
-};
+use arrow::array::{AsArray, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_recursion::async_recursion;
@@ -1075,7 +1072,7 @@ async fn resolve_expr_subqueries_distributed_body(
             if let Some(value) = key.as_ref().and_then(|key| {
                 SCALAR_RESULTS.try_with(|cache| cache.borrow().get(key).cloned()).ok().flatten()
             }) {
-                return Ok(PlanExpr::Literal { value, span });
+                return Ok(scalar_subquery_expr(value, &subplan, span));
             }
             let subplan = walk_plan_subqueries(ctx, executor, *subplan).await?;
             let Some(executor) = executor.filter(|_| is_uncorrelated(&subplan)) else {
@@ -1087,11 +1084,11 @@ async fn resolve_expr_subqueries_distributed_body(
             let batches = executor
                 .execute(with_planning_stack(|| subplan.clone()), ctx)
                 .await?;
-            let value = scalar_value_from_batches(&batches)?;
+            let value = scalar_subquery_value(&batches)?;
             if let Some(key) = key {
                 let _ = SCALAR_RESULTS.try_with(|cache| cache.borrow_mut().insert(key, value.clone()));
             }
-            Ok(PlanExpr::Literal { value, span })
+            Ok(scalar_subquery_expr(value, &subplan, span))
         }
         PlanExpr::BinaryOp {
             left,
@@ -1558,130 +1555,6 @@ fn expr_columns_in_range(expr: &PlanExpr, input_width: usize) -> bool {
     }
 }
 
-fn scalar_value_from_batches(
-    batches: &[arrow::record_batch::RecordBatch],
-) -> Result<ScalarValue, ArnebError> {
-    let total_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-    if total_rows > 1 {
-        return Err(ArnebError::Execution(ExecutionError::InvalidOperation(
-            "scalar subquery must return at most one row".to_string(),
-        )));
-    }
-    if total_rows == 0 || batches.is_empty() {
-        return Ok(ScalarValue::Null);
-    }
-    let column = batches[0].column(0);
-    if column.is_null(0) {
-        return Ok(ScalarValue::Null);
-    }
-    Ok(arrow_to_scalar_value(column, 0))
-}
-
-fn arrow_to_scalar_value(array: &arrow::array::ArrayRef, row: usize) -> ScalarValue {
-    match array.data_type() {
-        ArrowDataType::Boolean => ScalarValue::Boolean(
-            array
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .expect("BooleanArray")
-                .value(row),
-        ),
-        ArrowDataType::Int32 => ScalarValue::Int32(
-            array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("Int32Array")
-                .value(row),
-        ),
-        ArrowDataType::Int64 => ScalarValue::Int64(
-            array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64Array")
-                .value(row),
-        ),
-        ArrowDataType::Float32 => ScalarValue::Float32(
-            array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .expect("Float32Array")
-                .value(row),
-        ),
-        ArrowDataType::Float64 => ScalarValue::Float64(
-            array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64Array")
-                .value(row),
-        ),
-        ArrowDataType::Utf8 => ScalarValue::Utf8(
-            array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("StringArray")
-                .value(row)
-                .to_string(),
-        ),
-        ArrowDataType::Binary => ScalarValue::Binary(
-            array
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .expect("BinaryArray")
-                .value(row)
-                .to_vec(),
-        ),
-        ArrowDataType::Decimal128(precision, scale) => ScalarValue::Decimal128 {
-            value: array
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .expect("Decimal128Array")
-                .value(row),
-            precision: *precision,
-            scale: *scale,
-        },
-        ArrowDataType::Date32 => ScalarValue::Date32(
-            array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .expect("Date32Array")
-                .value(row),
-        ),
-        ArrowDataType::Timestamp(unit, timezone) => {
-            let value = match unit {
-                arrow::datatypes::TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .expect("TimestampSecondArray")
-                    .value(row),
-                arrow::datatypes::TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .expect("TimestampMillisecondArray")
-                    .value(row),
-                arrow::datatypes::TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .expect("TimestampMicrosecondArray")
-                    .value(row),
-                arrow::datatypes::TimeUnit::Nanosecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .expect("TimestampNanosecondArray")
-                    .value(row),
-            };
-            ScalarValue::Timestamp {
-                value,
-                unit: (*unit).into(),
-                timezone: timezone.as_ref().map(|tz| tz.to_string()),
-            }
-        }
-        _ => {
-            let value = arrow::util::display::array_value_to_string(array, row).unwrap_or_default();
-            ScalarValue::Utf8(value)
-        }
-    }
-}
-
 /// The subplans of the scalar subqueries in `expr`, outermost first.
 fn expr_subplans(expr: &PlanExpr) -> Vec<&LogicalPlan> {
     fn walk<'a>(expr: &'a PlanExpr, out: &mut Vec<&'a LogicalPlan>) {
@@ -1859,6 +1732,10 @@ async fn register_data_sources(
 mod tests {
     use super::*;
     use arneb_sql_parser::ast;
+    use arrow::array::{
+        BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
+        Int32Array, Int64Array, Int8Array, ListArray, TimestampMillisecondArray,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -2063,6 +1940,132 @@ mod tests {
                 span: None,
             }
         );
+    }
+
+    /// Asserts that `expr` is a NULL of type `data_type`: a NULL literal,
+    /// under the casts that give it the type.
+    fn assert_null_of(expr: &PlanExpr, data_type: &DataType) {
+        assert_eq!(
+            arneb_planner::analyzer::plan_expr_type(expr, &[]).as_ref(),
+            Some(data_type),
+            "{expr:?}"
+        );
+        let mut inner = expr;
+        while let PlanExpr::Cast { expr, .. } = inner {
+            inner = expr;
+        }
+        assert!(
+            matches!(
+                inner,
+                PlanExpr::Literal {
+                    value: ScalarValue::Null,
+                    ..
+                }
+            ),
+            "{expr:?}"
+        );
+    }
+
+    /// A subquery without a value is a NULL of the subquery's type (#594):
+    /// the expression around it was planned with that type.
+    #[tokio::test]
+    async fn distributed_prepass_keeps_the_type_of_a_null_scalar_subquery() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            arrow::datatypes::DataType::Int64,
+            true,
+        )]));
+        let null_row = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![None::<i64>]))],
+        )
+        .unwrap();
+        for batches in [vec![], vec![RecordBatch::new_empty(schema)], vec![null_row]] {
+            let executor = MockDistributedExecutor {
+                has_workers: true,
+                batches,
+                calls: AtomicUsize::new(0),
+            };
+            let resolved = resolve_expr_subqueries_distributed_inner(
+                &ExecutionContext::new(),
+                Some(&executor),
+                scalar_subquery(one_col_plan()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+            assert_null_of(&resolved, &DataType::Int64);
+        }
+    }
+
+    /// A subquery with a value keeps its type too. `ScalarValue` has no
+    /// variant for some types, and those values became text, which the
+    /// expression around the subquery was not planned with.
+    #[tokio::test]
+    async fn distributed_prepass_keeps_the_type_of_a_scalar_subquery_value() {
+        use arrow::datatypes::Int64Type;
+        let values: Vec<arrow::array::ArrayRef> = vec![
+            Arc::new(Int8Array::from(vec![-3])),
+            Arc::new(Int16Array::from(vec![300])),
+            Arc::new(Int32Array::from(vec![70_000])),
+            Arc::new(Int64Array::from(vec![5_000_000_000])),
+            Arc::new(Float32Array::from(vec![1.5])),
+            Arc::new(Float64Array::from(vec![2.5])),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(StringArray::from(vec!["x"])),
+            Arc::new(Date32Array::from(vec![19_000])),
+            Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_123])),
+            Arc::new(
+                Decimal128Array::from(vec![1_234])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ),
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(1), None, Some(3)]),
+            ])),
+        ];
+        for value in values {
+            let data_type = DataType::try_from(value.data_type().clone()).unwrap();
+            let schema = Schema::new(vec![Field::new("v", value.data_type().clone(), true)]);
+            let executor = MockDistributedExecutor {
+                has_workers: true,
+                batches: vec![RecordBatch::try_new(Arc::new(schema), vec![value.clone()]).unwrap()],
+                calls: AtomicUsize::new(0),
+            };
+            let subplan = LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::OneRow),
+                exprs: vec![PlanExpr::Literal {
+                    value: ScalarValue::Int64(1),
+                    span: None,
+                }],
+                schema: vec![col("v", data_type.clone())],
+            };
+            let resolved = resolve_expr_subqueries_distributed_inner(
+                &ExecutionContext::new(),
+                Some(&executor),
+                scalar_subquery(subplan),
+            )
+            .await
+            .unwrap();
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                arneb_planner::analyzer::plan_expr_type(&resolved, &[]).as_ref(),
+                Some(&data_type),
+                "{resolved:?}"
+            );
+            let select = LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::OneRow),
+                exprs: vec![resolved.clone()],
+                schema: vec![col("v", data_type)],
+            };
+            let exec = ExecutionContext::new()
+                .create_physical_plan(&select)
+                .unwrap();
+            let rows = collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(rows[0].column(0).as_ref(), value.as_ref(), "{resolved:?}");
+        }
     }
 
     #[tokio::test]
@@ -2338,11 +2341,11 @@ mod tests {
             let executor = Recording::new(Answer::Empty);
             let resolved = resolve(&executor, union_of(sub(7), sub(7))).await.unwrap();
             assert_eq!(executor.runs(), 1);
-            let null = PlanExpr::Literal {
-                value: ScalarValue::Null,
-                span: None,
-            };
-            assert_eq!(branch_values(&resolved), [null.clone(), null]);
+            let values = branch_values(&resolved);
+            assert_eq!(values.len(), 2);
+            for value in &values {
+                assert_null_of(value, &DataType::Int64);
+            }
         }
 
         #[tokio::test]

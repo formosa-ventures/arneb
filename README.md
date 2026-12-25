@@ -422,4 +422,4 @@ See [Contributing](docs/contributing.md).
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

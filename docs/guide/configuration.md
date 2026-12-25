@@ -362,7 +362,7 @@ channel can hold one uncounted batch past it (see `ARNEB_CHANNEL_BACKPRESSURE`).
 S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
 moves them to a separate runtime, so a response body keeps arriving while
 the query's execution is busy. It is a switch for one known problem (S3
-reads failing because execution stalled for a minute or more, #542) and
+reads failing because execution stalled for a minute or more, #542, fixed in v0.3.5) and
 for A/B runs, not a tuning knob: on 2-CPU SF30 nodes the separate runtime
 made execution stalls about five times as frequent and q23a about 7%
 slower, with 1, 2 or 4 threads alike. With it on, a body the scan has not read yet is

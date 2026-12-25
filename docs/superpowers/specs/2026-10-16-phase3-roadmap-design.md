@@ -471,3 +471,17 @@ A join's dynamic filter resolves in its own task (#546), and local plans no
 longer build on the fact table (#521, standalone and embedded only). Left
 for M1: the SF30 validation under a cap (Tier 3), the rest of #247 and
 `DISTINCT` spill. The other Phase 3 items left above are unchanged.
+
+**Status (2026-12-26, v0.3.6):** M1's memory work is validated at SF30, and
+#247, #512, #513, #542 and #564 are closed. Set-operation row sets (#568) and
+batches waiting between operators (#575) are reserved on the pool, and the
+distributed partial aggregate bounds its state (#580). q04, q11 and q78 peak
+at 0.9–2.4 GB on 12 GiB workers instead of being OOM-killed, all 103 TPC-DS
+queries finish and match Trino at SF30, and the queries #513 lists pass under
+their caps. For M3, the q18 slowdown after #530 is answered by 1 MiB HTTP/2
+frames between nodes (#613, #557 closed), and the Helm chart is published to
+GHCR (#615). For M4, MySQL same-catalog join pushdown landed, off by default
+(#587). Left for M1: `DISTINCT` and set-operation spill, the output of
+`GROUP BY ROLLUP` on the pool (#603), and the SF100 spill smoke. Task-level
+retry (#248) and walking the production checklist on a real deployment are
+unchanged.

@@ -1,9 +1,8 @@
 //! Memory accounting of DISTINCT, INTERSECT and EXCEPT (#564).
 //!
-//! Each operator reserves its row set against the query's pool: it fails
-//! with the pool's `ResourceExhausted` error (SQLSTATE `53200`) instead of
-//! growing past the cap, and it releases the reservation when its stream
-//! ends or is dropped.
+//! Each operator reserves its row set against the query's pool, writes the
+//! rows it has no room for to disk, and releases the reservation when its
+//! stream ends or is dropped.
 
 use super::*;
 use arneb_common::error::ArnebError;
@@ -117,24 +116,199 @@ async fn run(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<RecordBatch>, ArnebErr
     collect_stream(stream).await
 }
 
+/// Bytes past the limit that are recorded, not refused: the encoder and the
+/// rows of one batch, and INTERSECT's bitset.
+const FORCED: usize = 512 * 1024;
+
 #[tokio::test]
-async fn set_ops_fail_with_resource_exhausted_under_a_small_pool() {
-    const LIMIT: usize = 256 * 1024;
+async fn set_ops_spill_under_a_small_pool() {
+    const LIMIT: usize = 512 * 1024;
     for op in OPS {
         let pool = Arc::new(GreedyMemoryPool::new(LIMIT));
-        let (plan, _) = plan(op, 100_000, pool.clone());
-        let err = run(&plan).await.expect_err("must exceed the pool");
+        let (plan, expected) = plan(op, 100_000, pool.clone());
+        // `values` sorts, so a row returned twice shows.
+        assert_eq!(values(&run(&plan).await.unwrap()), expected, "{op:?}");
         assert!(
-            arneb_common::error::is_resource_exhausted(&err),
-            "{op:?}: expected ResourceExhausted, got {err:?}"
-        );
-        assert!(
-            pool.reserved_peak() <= LIMIT,
+            pool.reserved_peak() <= LIMIT + FORCED,
             "{op:?}: peak {} over the limit {LIMIT}",
             pool.reserved_peak()
         );
-        assert_eq!(pool.reserved(), 0, "{op:?}: reservation leaked on error");
+        assert_eq!(pool.reserved(), 0, "{op:?}: reservation leaked");
     }
+}
+
+/// Another operator holds the whole pool: every pass has only
+/// [`MIN_SET_BYTES`], so partitions spill again.
+#[tokio::test]
+async fn set_ops_finish_when_the_pool_has_no_room_at_all() {
+    for op in OPS {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut other = MemoryConsumer::new("other").register(pool.clone());
+        other.try_grow(1 << 20).unwrap();
+        let (plan, expected) = plan(op, 100_000, pool.clone());
+        assert_eq!(values(&run(&plan).await.unwrap()), expected, "{op:?}");
+        assert_eq!(pool.reserved(), 1 << 20, "{op:?}: reservation leaked");
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_spilling_set_op_releases_the_reservation() {
+    for op in OPS {
+        let pool = Arc::new(GreedyMemoryPool::new(512 * 1024));
+        let (plan, _) = plan(op, 100_000, pool.clone());
+        let mut stream = plan.execute(0).await.unwrap();
+        stream.next().await.unwrap().unwrap();
+        drop(stream);
+        assert_eq!(pool.reserved(), 0, "{op:?}");
+    }
+}
+
+/// `(k, s)` rows with NULLs and repeats, in batches of 500.
+#[derive(Debug)]
+struct Pairs {
+    rows: Vec<Pair>,
+    nullable: bool,
+}
+
+type Pair = (Option<i64>, Option<String>);
+
+#[async_trait]
+impl ExecutionPlan for Pairs {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        [("k", DataType::Int64), ("s", DataType::Utf8)]
+            .map(|(name, data_type)| ColumnInfo {
+                name: name.to_string(),
+                data_type,
+                nullable: self.nullable,
+            })
+            .to_vec()
+    }
+
+    async fn execute(
+        &self,
+        _partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let schema = build_schema(&self.schema());
+        let batches = self
+            .rows
+            .chunks(500)
+            .map(|rows| {
+                let k: Int64Array = rows.iter().map(|r| r.0).collect();
+                let s: arrow::array::StringArray = rows.iter().map(|r| r.1.clone()).collect();
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(k), Arc::new(s)]).unwrap()
+            })
+            .collect();
+        Ok(stream_from_batches(schema, batches))
+    }
+
+    fn display_name(&self) -> &str {
+        "Pairs"
+    }
+}
+
+fn pairs(rows: Vec<Pair>, nullable: bool) -> Arc<dyn ExecutionPlan> {
+    Arc::new(Pairs { rows, nullable })
+}
+
+async fn run_pairs(plan: Arc<dyn ExecutionPlan>) -> Vec<Pair> {
+    let mut out = Vec::new();
+    for batch in run(&plan).await.unwrap() {
+        let k = batch.column(0).as_any().downcast_ref::<Int64Array>();
+        let s = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>();
+        out.extend(
+            k.unwrap()
+                .iter()
+                .zip(s.unwrap())
+                .map(|(k, s)| (k, s.map(String::from))),
+        );
+    }
+    out.sort();
+    out
+}
+
+/// Repeats and NULLs on both sides, compared with sets built in the test.
+#[tokio::test]
+async fn spilled_set_ops_match_a_reference_set() {
+    use std::collections::BTreeSet;
+    // splitmix64
+    let mut seed = 7u64;
+    let mut random = |n: u64| {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let x = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x ^ (x >> 27)) % n
+    };
+    let mut side = |n: usize| -> Vec<Pair> {
+        (0..n)
+            .map(|_| {
+                let k = random(12_000);
+                (
+                    (k % 11 != 0).then_some(k as i64),
+                    (k % 7 != 0).then(|| format!("text {}", k + random(2))),
+                )
+            })
+            .collect()
+    };
+    let (left, right) = (side(24_000), side(16_000));
+    let l: BTreeSet<_> = left.iter().cloned().collect();
+    let r: BTreeSet<_> = right.iter().cloned().collect();
+    // From "everything spills" to "nothing does".
+    for limit in [1, 600 << 10, 64 << 20] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let (left, right) = (pairs(left.clone(), true), pairs(right.clone(), true));
+        let distinct = DistinctExec::new(left.clone(), pool.clone());
+        let intersect = IntersectExec::new(left.clone(), right.clone(), pool.clone());
+        let except = ExceptExec::new(left, right, pool.clone());
+        assert_eq!(
+            run_pairs(Arc::new(distinct)).await,
+            l.iter().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            run_pairs(Arc::new(intersect)).await,
+            l.intersection(&r).cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            run_pairs(Arc::new(except)).await,
+            l.difference(&r).cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+/// The result takes the left side's schema, but NULLs on the right side
+/// must still reach the disk.
+#[tokio::test]
+async fn nulls_on_the_right_spill_under_a_non_nullable_left() {
+    let left: Vec<Pair> = (0..20_000)
+        .map(|k| (Some(k), Some(k.to_string())))
+        .collect();
+    let right = (0..20_000)
+        .map(|k| ((k % 2 == 0).then_some(k), Some(k.to_string())))
+        .collect();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let except = ExceptExec::new(pairs(left.clone(), false), pairs(right, true), pool);
+    let mut expected: Vec<Pair> = left.into_iter().filter(|r| r.0.unwrap() % 2 == 1).collect();
+    expected.sort();
+    assert_eq!(run_pairs(Arc::new(except)).await, expected);
+}
+
+/// Rows larger than what a set may take past a refusal.
+#[tokio::test]
+async fn rows_larger_than_the_floor_still_finish() {
+    let rows: Vec<Pair> = (0..40)
+        .map(|k| {
+            (
+                Some(k % 20),
+                Some("x".repeat(MIN_SET_BYTES + k as usize % 20)),
+            )
+        })
+        .collect();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let distinct = DistinctExec::new(pairs(rows, true), pool.clone());
+    assert_eq!(run_pairs(Arc::new(distinct)).await.len(), 20);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]

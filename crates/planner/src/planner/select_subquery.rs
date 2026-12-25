@@ -25,6 +25,7 @@
 //! path. Other correlated shapes fail with a "correlated subquery ... is not
 //! supported" error instead of "column not found".
 
+use super::select_clauses::SharedName;
 use super::*;
 
 /// Planning-context qualifier of the columns a decorrelated SELECT-list
@@ -51,6 +52,28 @@ struct SelectSubqueryJoin {
     plan: LogicalPlan,
     /// Outer key expressions, paired by position with the inner keys.
     outer_keys: Vec<PlanExpr>,
+}
+
+impl SelectSubqueryJoin {
+    /// Whether `other` adds the same columns. Only their names, which carry
+    /// the number of the subquery, differ then.
+    fn same(&self, other: &Self, ctx: &PlanningContext) -> bool {
+        use LogicalPlan::Projection;
+        let (
+            Projection { input, exprs, .. },
+            Projection {
+                input: other_input,
+                exprs: other_exprs,
+                ..
+            },
+        ) = (&self.plan, &other.plan)
+        else {
+            return false;
+        };
+        input == other_input
+            && exprs == other_exprs
+            && ctx.same_list(&self.outer_keys, &other.outer_keys)
+    }
 }
 
 /// [`SelectSubquery`] before its outer columns are resolved.
@@ -141,7 +164,9 @@ impl QueryPlanner<'_> {
         }
 
         let mut replacements: Vec<Option<ast::Expr>> = Vec::with_capacity(found.len());
-        let mut subqueries = Vec::new();
+        let mut subqueries: Vec<SelectSubquery> = Vec::new();
+        // Where the columns of each begin in `ctx`.
+        let mut first_columns = Vec::new();
         for (n, (query, span)) in found.iter().enumerate() {
             let decorrelated = self
                 .decorrelate_select_subquery(query, *span, ctx, n)
@@ -152,8 +177,18 @@ impl QueryPlanner<'_> {
                 continue;
             };
             let subquery = self.resolve_outer_columns(decorrelated, n, ctx).await?;
+            let first = ctx.columns.len();
             if let Some(join) = &subquery.join {
-                for column in join.plan.schema() {
+                let schema = join.plan.schema();
+                let repeated = subqueries
+                    .iter()
+                    .zip(&first_columns)
+                    .find(|(s, _)| s.join.as_ref().is_some_and(|j| j.same(join, ctx)));
+                if let Some((_, &earlier)) = repeated {
+                    let copies = (0..schema.len()).map(|i| (first + i, earlier + i));
+                    ctx.joined.extend(copies);
+                }
+                for column in schema {
                     let column = ColumnInfo {
                         nullable: true,
                         ..column
@@ -164,6 +199,7 @@ impl QueryPlanner<'_> {
             }
             replacements.push(Some(subquery.replacement.clone()));
             subqueries.push(subquery);
+            first_columns.push(first);
         }
         if subqueries.is_empty() {
             return Ok(None);
@@ -306,9 +342,9 @@ impl QueryPlanner<'_> {
             return Ok(false);
         };
         // Its outer columns are names in ORDER BY.
-        ctx.name_outputs(&mut again.replacement);
+        ctx.name_outputs(&mut again.replacement, SharedName::First)?;
         for key in again.join.iter_mut().flat_map(|(_, keys)| keys) {
-            ctx.name_outputs(key);
+            ctx.name_outputs(key, SharedName::First)?;
         }
         let again = self.resolve_outer_columns(again, number, ctx).await?;
         let mut same = match (&again.join, &selected.join) {

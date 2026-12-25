@@ -55,6 +55,16 @@ enum NamedBy {
     Value,
 }
 
+/// What a name means that several output columns have, when they do not all
+/// compute the same value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SharedName {
+    /// The first of them.
+    First,
+    /// Nothing: it is an error.
+    Ambiguous,
+}
+
 /// Makes an expression over the scope of a SELECT one over the rows of the
 /// nodes built so far.
 pub(super) type Lower<'a> = &'a dyn Fn(&PlanExpr) -> Result<PlanExpr, PlanError>;
@@ -208,8 +218,9 @@ impl QueryPlanner<'_> {
     /// Plans the ORDER BY of a SELECT whose output columns are in `ctx`. As
     /// in Trino, a bare name means the output column of that name if there is
     /// one, else a column of FROM; a name with its table means the column of
-    /// FROM. A key that computes what an item of the SELECT list computes is
-    /// that output column.
+    /// FROM. A bare name of several output columns is ambiguous unless they
+    /// all compute the same. A key that computes what an item of the SELECT
+    /// list computes is that output column.
     async fn plan_select_order_by(
         &self,
         order_by: &[ast::OrderByExpr],
@@ -221,7 +232,7 @@ impl QueryPlanner<'_> {
                 Some(position) => ctx.output_column(position),
                 None => {
                     let mut key = ob.expr.clone();
-                    ctx.name_outputs(&mut key);
+                    ctx.name_outputs(&mut key, SharedName::Ambiguous)?;
                     ctx.as_output(self.plan_expr(&key, ctx).await?)
                 }
             };
@@ -265,7 +276,7 @@ impl QueryPlanner<'_> {
         ctx: &PlanningContext,
     ) -> Option<usize> {
         let mut key = key.clone();
-        ctx.name_outputs(&mut key);
+        ctx.name_outputs(&mut key, SharedName::First).ok()?;
         let key = self.plan_expr(&key, ctx).await.ok()?;
         let over_outputs = ctx.reads_only_outputs(&key);
         let PlanExpr::Column { index, .. } = ctx.as_output(key) else {
@@ -537,7 +548,7 @@ impl PlanningContext {
         self.windows.iter().find(same).map(|(index, _)| *index)
     }
 
-    fn same_list(&self, a: &[PlanExpr], b: &[PlanExpr]) -> bool {
+    pub(super) fn same_list(&self, a: &[PlanExpr], b: &[PlanExpr]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.same(a, b))
     }
 
@@ -564,13 +575,14 @@ impl PlanningContext {
     /// set-returning function mean columns of FROM, and those in a subquery
     /// are its own to resolve.
     #[inline(never)]
-    pub(super) fn name_outputs(&self, key: &mut ast::Expr) {
+    pub(super) fn name_outputs(
+        &self,
+        key: &mut ast::Expr,
+        shared: SharedName,
+    ) -> Result<(), PlanError> {
         match key {
             ast::Expr::Column { col_ref, .. } => {
-                let named = |o: &Output| o.column.name.eq_ignore_ascii_case(&col_ref.name);
-                if let (None, Some(position)) =
-                    (&col_ref.table, self.outputs.iter().position(named))
-                {
+                if let Some(position) = self.output_named(col_ref, shared)? {
                     let position = position.to_string();
                     *col_ref = ast::ColumnRef::qualified(OUTPUT_QUALIFIER, position, col_ref.span);
                 }
@@ -581,10 +593,40 @@ impl PlanningContext {
                     || SrfKind::from_name(name).is_some() => {}
             _ => {
                 for child in children_mut(key) {
-                    self.name_outputs(child);
+                    self.name_outputs(child, shared)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The position of the output column that `name` means, if it is a bare
+    /// name that one has.
+    #[inline(never)]
+    fn output_named(
+        &self,
+        name: &ast::ColumnRef,
+        shared: SharedName,
+    ) -> Result<Option<usize>, PlanError> {
+        if name.table.is_some() {
+            return Ok(None);
+        }
+        let mut named = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.column.name.eq_ignore_ascii_case(&name.name));
+        let Some((position, first)) = named.next() else {
+            return Ok(None);
+        };
+        if shared == SharedName::Ambiguous && !named.all(|(_, o)| self.same(&first.value, &o.value))
+        {
+            return Err(PlanError::AmbiguousReference {
+                name: name.name.clone(),
+                location: Some(name.span.start),
+            });
+        }
+        Ok(Some(position))
     }
 
     /// The text of `expr` as it was before [`Self::name_outputs`].

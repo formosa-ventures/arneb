@@ -142,7 +142,9 @@ struct PlanningContext {
     /// appears once (the left copy), as in PostgreSQL and Trino.
     merged: std::collections::HashSet<usize>,
     /// The copies among them that hold in every row what the left copy
-    /// holds, each with that copy.
+    /// holds, each with that copy. Also the columns of a set-returning
+    /// function or correlated subquery that the SELECT list repeats, each
+    /// with that of the first.
     joined: std::collections::HashMap<usize, usize>,
     /// The `GROUP BY` keys. This and all below is over `columns`.
     group_by: Vec<PlanExpr>,
@@ -193,7 +195,8 @@ impl PlanningContext {
     }
 
     /// Whether two expressions over these columns are the same one. A column
-    /// joined by USING is one column, whichever table it is written with.
+    /// joined by USING is one column, whichever table it is written with, and
+    /// so are the others in `joined`.
     fn same(&self, a: &PlanExpr, b: &PlanExpr) -> bool {
         let left_copy = |mut index: usize| {
             while let Some(&left) = self.joined.get(&index) {
@@ -1368,7 +1371,13 @@ impl<'a> QueryPlanner<'a> {
                 data_type: kind.output_type(&array_type),
                 nullable: true,
             };
-            srfs.push((ctx.columns.len(), kind, planned));
+            let index = ctx.columns.len();
+            let same =
+                |(_, k, a): &&(usize, SrfKind, PlanExpr)| *k == kind && ctx.same(a, &planned);
+            if let Some(&(first, ..)) = srfs.iter().find(same) {
+                ctx.joined.insert(index, first);
+            }
+            srfs.push((index, kind, planned));
             ctx.columns.push((Some(SRF_QUALIFIER.into()), column));
             let reference = ast::Expr::Column {
                 col_ref: ast::ColumnRef::qualified(

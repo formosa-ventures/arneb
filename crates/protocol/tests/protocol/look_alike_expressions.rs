@@ -468,6 +468,118 @@ async fn order_by_a_qualified_name_means_that_column() {
     check(&cases).await;
 }
 
+/// Two output columns of one name that compute different values: the name in
+/// ORDER BY does not say which of them, alone or inside an expression.
+#[tokio::test]
+async fn order_by_a_name_of_two_different_output_columns_is_ambiguous() {
+    let state = state();
+    let from = "FROM x JOIN y ON x.id = 5 - y.id";
+    let mut wrong = Vec::new();
+    for sql in [
+        "SELECT y.v, x.v {from} ORDER BY v",
+        "SELECT y.v, x.v {from} ORDER BY V DESC",
+        "SELECT y.v, x.v {from} ORDER BY v + 0",
+        "SELECT y.v, x.v {from} ORDER BY -v",
+        "SELECT y.v, x.v {from} ORDER BY CASE WHEN v > 2 THEN 1 ELSE 0 END, y.v",
+        "SELECT y.v, x.v {from} ORDER BY x.id, v",
+        "SELECT y.v, x.v {from} ORDER BY v LIMIT 1",
+        "SELECT x.v, x.v, y.v {from} ORDER BY v",
+        "SELECT * {from} ORDER BY v",
+        "SELECT * {from} ORDER BY v + 0",
+        "SELECT DISTINCT y.v, x.v {from} ORDER BY v",
+        "SELECT DISTINCT y.v, x.v {from} ORDER BY v + 0",
+        "SELECT max(y.v) AS v, x.v {from} GROUP BY x.v ORDER BY v",
+        "SELECT max(y.v) AS v, x.v {from} GROUP BY x.v ORDER BY v + 0",
+        "SELECT row_number() OVER (ORDER BY y.v) AS v, x.v {from} ORDER BY v",
+        // One table, and an alias that is the name of another item.
+        "SELECT id AS v, v FROM x ORDER BY v",
+        "SELECT id AS v, v FROM x ORDER BY v + 0",
+        "SELECT *, 9 - id AS id FROM x ORDER BY id",
+        "SELECT v + w AS v, w + v AS v FROM x ORDER BY v",
+        "SELECT unnest(ARRAY[2, 1]), unnest(ARRAY[3, 4]) FROM x ORDER BY unnest",
+        "SELECT (SELECT max(v) FROM y WHERE y.k = x.k) AS m, \
+         (SELECT min(v) FROM y WHERE y.k = x.k) AS m FROM x ORDER BY m",
+        // The ORDER BY of one SELECT of a set operation.
+        "(SELECT id AS v, v FROM x ORDER BY v LIMIT 1) UNION ALL SELECT 0, 0",
+    ] {
+        let sql = sql.replace("{from}", from);
+        match run(&state, &sql).await {
+            Err(e) if e.contains("ambiguous column reference: ") => {}
+            got => wrong.push(format!("{sql}\n  {got:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two output columns of one name that compute the same are one value, and a
+/// name that only one output column has is that one, whatever FROM has.
+#[tokio::test]
+async fn order_by_a_name_that_means_one_value_is_accepted() {
+    let from = "FROM x JOIN y ON x.id = 5 - y.id";
+    let cases = [
+        (
+            "SELECT v, v FROM x ORDER BY v DESC",
+            "45|45 30|30 20|20 10|10",
+        ),
+        ("SELECT v, v FROM x ORDER BY -v", "45|45 30|30 20|20 10|10"),
+        (
+            "SELECT x.v, v FROM x ORDER BY -v",
+            "45|45 30|30 20|20 10|10",
+        ),
+        (
+            "SELECT DISTINCT v, v FROM x ORDER BY v",
+            "10|10 20|20 30|30 45|45",
+        ),
+        (
+            "SELECT v + 1 AS q, x.v + 1 AS q FROM x ORDER BY 0 - q LIMIT 2",
+            "46|46 31|31",
+        ),
+        (
+            "SELECT k, count(*) AS n, count(*) AS n FROM x WHERE id > 1 GROUP BY k ORDER BY n, k",
+            "1|1|1 2|2|2",
+        ),
+        ("SELECT y.v, x.v {from} ORDER BY x.v", "8|10 4|20 2|30 1|45"),
+        ("SELECT y.v, x.v {from} ORDER BY 1", "1|45 2|30 4|20 8|10"),
+        (
+            "SELECT y.v, x.v {from} ORDER BY x.v + 0",
+            "8|10 4|20 2|30 1|45",
+        ),
+        ("SELECT id AS v, v FROM x ORDER BY x.v DESC LIMIT 1", "4|45"),
+        // FROM has two columns `v`, the SELECT list one.
+        ("SELECT y.v {from} ORDER BY v", "1 2 4 8"),
+        ("SELECT y.v {from} ORDER BY -v", "8 4 2 1"),
+        (
+            "SELECT y.v AS a, x.id AS v {from} ORDER BY v",
+            "8|1 4|2 2|3 1|4",
+        ),
+        // Other names may be given twice.
+        (
+            "SELECT x.id, y.v, x.v {from} ORDER BY id",
+            "1|8|10 2|4|20 3|2|30 4|1|45",
+        ),
+        (
+            "SELECT unnest(ARRAY[2, 1]), unnest(ARRAY[2, 1]) FROM x WHERE id = 1 ORDER BY unnest",
+            "1|1 2|2",
+        ),
+        (
+            "SELECT (SELECT max(v) FROM y WHERE y.k = x.k) AS m, \
+             (SELECT max(v) FROM y WHERE y.k = x.k) AS m, id FROM x ORDER BY m DESC, id",
+            "2|2|3 2|2|4 1|1|1 1|1|2",
+        ),
+        // The argument of an aggregate names a column of FROM.
+        (
+            "SELECT k, max(id) AS id, min(id) AS id FROM x GROUP BY k ORDER BY sum(id) DESC",
+            "2|4|3 1|2|1",
+        ),
+    ]
+    .map(|(sql, want)| (sql.replace("{from}", from), want));
+    let cases: Vec<(&str, &str)> = cases
+        .iter()
+        .map(|(sql, want)| (sql.as_str(), *want))
+        .collect();
+    check(&cases).await;
+}
+
 /// A column that is neither grouped nor aggregated is refused, also when a
 /// grouped column of another table has its name.
 #[tokio::test]

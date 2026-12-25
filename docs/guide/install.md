@@ -8,12 +8,14 @@ same binary runs `arneb sql`, `arneb mcp`, `arneb serve` and the rest.
 |---|---|
 | macOS 11 or newer, Apple silicon | `aarch64-apple-darwin` |
 | macOS 11 or newer, Intel | `x86_64-apple-darwin` |
-| Linux arm64, glibc 2.35 or newer | `aarch64-unknown-linux-gnu` |
-| Linux x86_64, glibc 2.35 or newer | `x86_64-unknown-linux-gnu` |
+| Linux arm64, glibc 2.28 or newer | `aarch64-unknown-linux-gnu` |
+| Linux x86_64, glibc 2.28 or newer | `x86_64-unknown-linux-gnu` |
 
-glibc 2.35 or newer means Ubuntu 22.04, Debian 12, RHEL 10 or later. On
-Alpine and other musl-based systems, use the
-[container image](./kubernetes.md) or [build from source](#from-source).
+glibc 2.28 or newer means RHEL 8, Debian 11, Ubuntu 20.04 or later. On
+arm64 the builds also need a kernel with 4 KiB pages, which is what most
+distributions use; RHEL 8 on arm64 uses 64 KiB pages, so
+[build from source](#from-source) there. On Alpine and other musl-based
+systems, use the [container image](./kubernetes.md) or build from source.
 
 ## Install script
 

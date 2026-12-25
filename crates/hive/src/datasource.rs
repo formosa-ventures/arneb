@@ -284,7 +284,9 @@ impl HiveDataSource {
             };
             let uri = StorageUri::parse(&location)?;
             let store = registry.get_store(&uri)?;
-            let prefix = literal_object_path(&uri);
+            // An escaped partition directory (`ds=a%2Fb`) is a literal key,
+            // and the location names it with the same `%`.
+            let prefix = uri.object_path();
             let paths = list_data_files(&store, &prefix)
                 .await
                 .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
@@ -677,14 +679,6 @@ fn escape_path_name(s: &str) -> String {
         }
     }
     out
-}
-
-/// The object key prefix of a partition location, taken literally. Hive
-/// writes escaped partition directories (`ds=a%2Fb`) as literal keys and
-/// records the location the same way, so the `%` must not be re-encoded
-/// (as [`StorageUri::object_path`] does).
-fn literal_object_path(uri: &StorageUri) -> ObjectPath {
-    ObjectPath::parse(&uri.path).unwrap_or_else(|_| uri.object_path())
 }
 
 /// Hive's default location of a partition: `<table>/<k1>=<v1>/<k2>=<v2>`.

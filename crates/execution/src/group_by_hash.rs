@@ -200,6 +200,24 @@ impl GroupByHash {
         }
     }
 
+    /// Stable across fresh tables, for estimating overlap between partial outputs.
+    /// Only use hashes available in constant time, even for wide keys.
+    pub(crate) fn group_hash(&self, id: usize) -> Option<u64> {
+        match &self.storage {
+            KeyStorage::Bigint {
+                keys,
+                null_group_id,
+                ..
+            } => Some(if *null_group_id == Some(id as u32) {
+                u64::MAX // NULL has a placeholder zero in keys.
+            } else {
+                self.state.hash_one(keys[id])
+            }),
+            KeyStorage::FlatRow { hashes, .. } => Some(hashes[id]),
+            KeyStorage::Generic { .. } | KeyStorage::Uninit => None,
+        }
+    }
+
     /// Reserve hash buckets and key storage for at least `groups` groups.
     ///
     /// This is allocation-only: it does not insert keys, alter existing

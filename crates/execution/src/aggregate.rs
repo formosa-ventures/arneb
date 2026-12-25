@@ -11,7 +11,7 @@ use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::datatypes;
 
 use crate::fast_hash::FastHashSet;
-use crate::group_key::GroupKey;
+use crate::group_key::{DistinctKey, GroupKey};
 
 // Vec::resize uses amortized growth when the requested length exceeds capacity.
 fn vec_bytes<T>(values: &Vec<T>, groups: usize) -> usize {
@@ -65,8 +65,8 @@ pub(crate) const SKIP_GROUP: u32 = u32::MAX;
 /// can use direct typed-array access — no per-row allocation, no
 /// per-row dyn dispatch.
 ///
-/// Used by `HashAggregateExec` for non-DISTINCT aggregates. DISTINCT
-/// still uses the legacy `Accumulator` path in v1.
+/// Used by `HashAggregateExec`; a DISTINCT aggregate is a
+/// [`GroupedDistinctAccumulator`].
 pub trait GroupedAccumulator: Send + Sync {
     /// Heap bytes after ensuring capacity for this many groups (zero measures current state).
     fn heap_bytes(&self, groups: usize) -> usize;
@@ -3299,20 +3299,18 @@ impl GroupedAccumulator for GroupedBoolOrAccumulator {
 }
 
 /// Factory mirroring `create_accumulator` but for the batch-aware API.
-/// Returns `Err` for DISTINCT — callers MUST detect this and fall back
-/// to the legacy per-row path (`create_accumulator`).
 pub(crate) fn create_grouped_accumulator(
     func_name: &str,
     is_count_star: bool,
     distinct: bool,
 ) -> Result<Box<dyn GroupedAccumulator>, ExecutionError> {
-    if distinct {
-        return Err(ExecutionError::InvalidOperation(
-            "DISTINCT aggregates are not supported by GroupedAccumulator; use the legacy path"
-                .to_string(),
-        ));
-    }
     let upper = func_name.to_uppercase();
+    // Like `create_accumulator`: DISTINCT changes nothing for these.
+    if distinct && !is_count_star && upper != "MIN" && upper != "MAX" {
+        // Refuses the functions that have no DISTINCT form.
+        create_accumulator(func_name, false, true)?;
+        return Ok(Box::new(GroupedDistinctAccumulator::new(upper)));
+    }
     let acc: Box<dyn GroupedAccumulator> = match upper.as_str() {
         "COUNT" => {
             if is_count_star {
@@ -3453,6 +3451,188 @@ impl Accumulator for DistinctAccumulator {
 
     fn heap_bytes(&self) -> usize {
         self.seen_bytes + self.inner.heap_bytes()
+    }
+}
+
+/// `COUNT/SUM/AVG/...(DISTINCT expr)` per group. A group's state is only the
+/// set of its values: the function runs over them when the group is
+/// evaluated. So the state can be written to disk as input rows, one per
+/// value, and a spilling aggregate can free it (#316).
+pub(crate) struct GroupedDistinctAccumulator {
+    func_name: String,
+    /// Type of the input, once a batch was seen.
+    input_type: Option<datatypes::DataType>,
+    groups: Vec<DistinctValues>,
+    /// Total of [`DistinctValues::bytes`].
+    payload_bytes: usize,
+}
+
+#[derive(Default)]
+struct DistinctValues {
+    values: FastHashSet<DistinctKey>,
+    /// [`DistinctKey::entry_bytes`] total of `values`.
+    bytes: usize,
+}
+
+impl GroupedDistinctAccumulator {
+    fn new(func_name: String) -> Self {
+        Self {
+            func_name,
+            input_type: None,
+            groups: Vec::new(),
+            payload_bytes: 0,
+        }
+    }
+
+    fn insert(&mut self, group: usize, key: DistinctKey) {
+        let bytes = key.entry_bytes();
+        let group = &mut self.groups[group];
+        if group.values.insert(key) {
+            group.bytes += bytes;
+            self.payload_bytes += bytes;
+        }
+    }
+
+    /// The values of `group` as an array of the input type.
+    fn array(&self, group: &DistinctValues) -> Result<Option<ArrayRef>, ExecutionError> {
+        let Some(input_type) = &self.input_type else {
+            return Ok(None);
+        };
+        let values: Vec<ScalarValue> = group.values.iter().map(|k| k.0.clone()).collect();
+        Ok(Some(crate::operator::scalars_to_array(
+            &values, input_type,
+        )?))
+    }
+}
+
+impl GroupedAccumulator for GroupedDistinctAccumulator {
+    fn heap_bytes(&self, groups: usize) -> usize {
+        vec_bytes(&self.groups, groups) + self.payload_bytes
+    }
+
+    fn batch_heap_bytes(
+        &self,
+        groups: usize,
+        ids: &[u32],
+        values: &ArrayRef,
+    ) -> Result<usize, ExecutionError> {
+        let nulls = values.logical_nulls();
+        let mut bytes = self.heap_bytes(groups);
+        // A new value that repeats within the batch counts once.
+        let mut new = FastHashSet::default();
+        for (i, &id) in ids.iter().enumerate() {
+            if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+                continue;
+            }
+            let key = DistinctKey(scalar_from_array(values, i)?);
+            let held = self.groups.get(id as usize);
+            if held.is_some_and(|g| g.values.contains(&key)) {
+                continue;
+            }
+            let entry = key.entry_bytes();
+            if new.insert((id, key)) {
+                bytes += entry;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn ensure_capacity(&mut self, num_groups: usize) {
+        if self.groups.len() < num_groups {
+            self.groups.resize_with(num_groups, Default::default);
+        }
+    }
+
+    fn add_input(&mut self, group_ids: &[u32], values: &ArrayRef) -> Result<(), ExecutionError> {
+        self.input_type
+            .get_or_insert_with(|| values.data_type().clone());
+        // Logical nulls: a `NullArray` (`count(DISTINCT NULL)`) has no
+        // validity buffer.
+        let nulls = values.logical_nulls();
+        for (i, &group) in group_ids.iter().enumerate() {
+            if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+                continue;
+            }
+            let key = DistinctKey(scalar_from_array(values, i)?);
+            self.insert(group as usize, key);
+        }
+        Ok(())
+    }
+
+    fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
+        for group in &mut self.groups[groups] {
+            self.payload_bytes -= std::mem::take(group).bytes;
+        }
+    }
+
+    fn state_as_input(
+        &self,
+        groups: std::ops::Range<usize>,
+        input_type: &datatypes::DataType,
+    ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
+        let mut ids = Vec::new();
+        let mut values = Vec::new();
+        for g in groups {
+            for key in self.groups.get(g).iter().flat_map(|g| &g.values) {
+                ids.push(g as u32);
+                values.push(key.0.clone());
+            }
+        }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        Ok(exact_array(&values, input_type).map(|array| (ids, array)))
+    }
+
+    fn evaluate(&self, group_id: u32) -> Result<ScalarValue, ExecutionError> {
+        let group = self.groups.get(group_id as usize);
+        if self.func_name == "COUNT" {
+            let count = group.map_or(0, |g| g.values.len());
+            return Ok(ScalarValue::Int64(count as i64));
+        }
+        let mut function = create_accumulator(&self.func_name, false, false)?;
+        if let Some(group) = group.filter(|g| !g.values.is_empty()) {
+            if let Some(values) = self.array(group)? {
+                function.update_batch(&values)?;
+            }
+        }
+        function.evaluate()
+    }
+
+    fn num_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    fn merge_from(
+        &mut self,
+        other: &dyn GroupedAccumulator,
+        group_remap: &[u32],
+    ) -> Result<(), ExecutionError> {
+        let other = other
+            .as_any()
+            .downcast_ref::<GroupedDistinctAccumulator>()
+            .ok_or_else(|| {
+                ExecutionError::InvalidOperation(
+                    "GroupedDistinctAccumulator::merge_from: type mismatch".to_string(),
+                )
+            })?;
+        if self.input_type.is_none() {
+            self.input_type.clone_from(&other.input_type);
+        }
+        for (group, &dest) in other.groups.iter().zip(group_remap) {
+            if dest == SKIP_GROUP {
+                continue;
+            }
+            self.ensure_capacity(dest as usize + 1);
+            for key in &group.values {
+                self.insert(dest as usize, key.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -4737,12 +4917,57 @@ mod tests {
     }
 
     #[test]
-    fn create_grouped_accumulator_distinct_returns_err() {
-        let res = create_grouped_accumulator("SUM", false, true);
-        assert!(matches!(
-            res.as_ref().err(),
-            Some(ExecutionError::InvalidOperation(_))
-        ));
+    fn grouped_distinct_folds_each_value_once_per_group() {
+        let ids = [0, 1, 0, 0, 1, 2, 0];
+        let values: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![
+            Some(5),
+            Some(5),
+            Some(5),
+            Some(7),
+            Some(1),
+            None,
+            None,
+        ]));
+        let expected = [
+            ("COUNT", [2, 2, 0].map(ScalarValue::Int64)),
+            (
+                "SUM",
+                [
+                    ScalarValue::Int64(12),
+                    ScalarValue::Int64(6),
+                    ScalarValue::Null,
+                ],
+            ),
+            (
+                "AVG",
+                [
+                    ScalarValue::Float64(6.0),
+                    ScalarValue::Float64(3.0),
+                    ScalarValue::Null,
+                ],
+            ),
+        ];
+        for (name, expected) in expected {
+            let new = || create_grouped_accumulator(name, false, true).unwrap();
+            let mut acc = new();
+            let projected = acc.batch_heap_bytes(3, &ids, &values).unwrap();
+            acc.ensure_capacity(3);
+            acc.add_input(&ids, &values).unwrap();
+            assert!(acc.heap_bytes(0) <= projected, "{name}");
+            // Merging a state with itself adds no value; groups can be skipped.
+            let mut merged = new();
+            merged.merge_from(acc.as_ref(), &[0, 1, 2]).unwrap();
+            merged
+                .merge_from(acc.as_ref(), &[0, SKIP_GROUP, 2])
+                .unwrap();
+            for acc in [&acc, &merged] {
+                let got = [0, 1, 2].map(|g| acc.evaluate(g).unwrap());
+                assert_eq!(got, expected, "{name}");
+            }
+            state_round_trips(new(), &ids, values.clone());
+        }
+        assert!(create_grouped_accumulator("STDDEV", false, true).is_err());
+        assert!(create_grouped_accumulator("ARRAY_AGG", false, true).is_err());
     }
 
     #[test]

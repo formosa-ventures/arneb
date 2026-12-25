@@ -117,6 +117,10 @@ impl MemoryPool for MemoryProfilePool {
         self.inner.is_unbounded()
     }
 
+    fn byte_limit(&self) -> Option<usize> {
+        self.inner.byte_limit()
+    }
+
     fn try_grow(
         &self,
         consumer: &MemoryConsumer,

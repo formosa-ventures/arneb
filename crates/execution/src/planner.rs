@@ -1372,6 +1372,9 @@ impl ExecutionContext {
                 {
                     return Ok(remote);
                 }
+                if let Some(split) = split_global_distinct(input, group_by, aggr_exprs, schema) {
+                    return self.convert(&split);
+                }
                 let estimated_groups = self.estimated_groups_for(logical);
                 // Step CP (2026-05-16): combined column-projection
                 // and predicate pushdown for `Aggregate over
@@ -2947,6 +2950,77 @@ fn identity_map(n: usize) -> HashMap<usize, usize> {
     (0..n).map(|i| (i, i)).collect()
 }
 
+/// `count(DISTINCT x), sum(DISTINCT x), max(x) FROM t` without a GROUP BY as
+/// `count(x), sum(x), max(x) FROM (SELECT x FROM t GROUP BY x)`, when every
+/// aggregate takes the same `x`. One group's set of values cannot be split
+/// to spill it; the groups of a GROUP BY can.
+fn split_global_distinct(
+    input: &LogicalPlan,
+    group_by: &[PlanExpr],
+    aggr_exprs: &[PlanExpr],
+    schema: &[arneb_common::types::ColumnInfo],
+) -> Option<LogicalPlan> {
+    if !group_by.is_empty() {
+        return None;
+    }
+    let mut key: Option<&PlanExpr> = None;
+    let mut has_distinct = false;
+    let mut outer = Vec::with_capacity(aggr_exprs.len());
+    for aggr in aggr_exprs {
+        let PlanExpr::Function {
+            name,
+            args,
+            distinct,
+            order_by: None,
+            span,
+        } = aggr
+        else {
+            return None;
+        };
+        let upper = name.to_uppercase();
+        let any_multiplicity = matches!(upper.as_str(), "MIN" | "MAX");
+        if !any_multiplicity && !(*distinct && matches!(upper.as_str(), "COUNT" | "SUM" | "AVG")) {
+            return None;
+        }
+        has_distinct |= !any_multiplicity;
+        let [arg] = args.as_slice() else {
+            return None;
+        };
+        if matches!(arg, PlanExpr::Wildcard) || key.is_some_and(|key| key != arg) {
+            return None;
+        }
+        key = Some(arg);
+        outer.push(PlanExpr::Function {
+            name: name.clone(),
+            args: vec![PlanExpr::Column {
+                index: 0,
+                name: "distinct_value".to_string(),
+                span: None,
+            }],
+            distinct: false,
+            order_by: None,
+            span: *span,
+        });
+    }
+    let key = key.filter(|_| has_distinct)?;
+    let data_type = arneb_planner::analyzer::plan_expr_type(key, &input.schema())?;
+    Some(LogicalPlan::Aggregate {
+        input: Box::new(LogicalPlan::Aggregate {
+            input: Box::new(input.clone()),
+            group_by: vec![key.clone()],
+            aggr_exprs: vec![],
+            schema: vec![arneb_common::types::ColumnInfo {
+                name: "distinct_value".to_string(),
+                data_type,
+                nullable: true,
+            }],
+        }),
+        group_by: vec![],
+        aggr_exprs: outer,
+        schema: schema.to_vec(),
+    })
+}
+
 /// If `group_by` contains a `Column` reference whose `name` matches an
 /// `AssignUniqueId.id_column` somewhere in `input`'s subtree, return
 /// that column's index in `group_by`. The match implies the column is
@@ -3428,6 +3502,66 @@ mod tests {
         }
         values.sort_unstable();
         assert_eq!(values, [100, 200, 300, 400, 400, 500, 500]);
+    }
+
+    #[test]
+    fn a_global_distinct_is_split_when_every_aggregate_takes_one_value() {
+        use arneb_common::types::ColumnInfo;
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            data_type: DataType::Int64,
+            nullable: true,
+        };
+        let input = table_scan("t", vec![column("x"), column("y")]);
+        let call = |name: &str, index, distinct| PlanExpr::Function {
+            name: name.into(),
+            args: vec![PlanExpr::Column {
+                index,
+                name: String::new(),
+                span: None,
+            }],
+            distinct,
+            order_by: None,
+            span: None,
+        };
+        let split = |group_by: &[PlanExpr], aggrs: &[PlanExpr]| {
+            let schema: Vec<_> = aggrs.iter().map(|_| column("o")).collect();
+            split_global_distinct(&input, group_by, aggrs, &schema)
+        };
+        let count = call("COUNT", 0, true);
+        let Some(LogicalPlan::Aggregate {
+            input: inner,
+            group_by,
+            aggr_exprs,
+            ..
+        }) = split(&[], &[count.clone(), call("max", 0, false)])
+        else {
+            panic!("not split");
+        };
+        assert!(group_by.is_empty());
+        assert!(aggr_exprs.iter().all(|e| matches!(
+            e,
+            PlanExpr::Function {
+                distinct: false,
+                ..
+            }
+        )));
+        assert!(matches!(
+            *inner,
+            LogicalPlan::Aggregate { ref group_by, ref aggr_exprs, .. }
+                if group_by.len() == 1 && aggr_exprs.is_empty()
+        ));
+
+        // Another value, a plain COUNT or SUM, no DISTINCT, a GROUP BY.
+        assert!(split(&[], &[count.clone(), call("COUNT", 1, true)]).is_none());
+        assert!(split(&[], &[count.clone(), call("SUM", 0, false)]).is_none());
+        assert!(split(&[], &[call("MAX", 0, false)]).is_none());
+        let key = [PlanExpr::Column {
+            index: 1,
+            name: String::new(),
+            span: None,
+        }];
+        assert!(split(&key, &[count]).is_none());
     }
 
     #[tokio::test]

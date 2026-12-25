@@ -11,7 +11,7 @@ the v0.3.x work.
 |---|---|
 | Memory accounting at SF30 | Under a per-query limit, aggregates (v0.3.3) and sorts, joins and window functions (v0.3.4) spill instead of failing, Parquet scans wait for room (v0.3.4), and more of a query's memory is reserved on the pool. Left: validating this under a limit at SF30, the memory still outside the pool (decoded batches in flight and the rows a `UNION`, `INTERSECT` or `EXCEPT` keeps among it), and validating tracked memory against RSS at SF30 and the SF100 spill smoke. See the [known limitations](/guide/production-checklist). |
 | Production on a real deployment | The [production checklist](/guide/production-checklist) exists; walking it on a real team deployment remains. |
-| Join pushdown | Done for PostgreSQL `INNER` and key-only `LEFT` joins within one catalog ([Join pushdown](/connectors/postgresql#join-pushdown)). Left: TopN over a pushed join, `RIGHT`/`FULL` joins, and join pushdown for [MySQL](/connectors/mysql), which has filter, aggregate and TopN pushdown since v0.3.2. |
+| Join pushdown | Done for `INNER` and key-only `LEFT` joins within one PostgreSQL or MySQL catalog ([PostgreSQL](/connectors/postgresql#join-pushdown), [MySQL](/connectors/mysql#join-pushdown), off by default there). Left: TopN over a pushed join, `RIGHT`/`FULL` joins. |
 
 ## v0.3.x — the engine everywhere
 

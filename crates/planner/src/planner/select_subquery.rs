@@ -5,7 +5,7 @@
 //! at any depth (inside `CASE` conditions and branches, function arguments,
 //! comparisons, casts, arithmetic), and replaces each *correlated* one with
 //! an expression over the columns of a LEFT JOIN that
-//! [`QueryPlanner::attach_select_subquery_joins`] adds to the input:
+//! [`SelectSubquery::attach`] adds to the input:
 //!
 //! - The subquery's `WHERE` must be a conjunction of correlation equalities
 //!   `inner_expr = outer_expr` (either side may be an expression), inner-only
@@ -25,6 +25,7 @@
 //! path. Other correlated shapes fail with a "correlated subquery ... is not
 //! supported" error instead of "column not found".
 
+use super::select_clauses::SharedName;
 use super::*;
 
 /// Planning-context qualifier of the columns a decorrelated SELECT-list
@@ -35,27 +36,116 @@ pub(super) const SELECT_SUBQUERY_QUALIFIER: &str = "\u{0}subquery";
 /// single-row rule on the rows that evaluate it.
 const SINGLE_ROW_CHECK: &str = "__single_row_check";
 
-/// A LEFT JOIN to add below the projection for one decorrelated subquery.
-pub(super) struct SelectSubqueryJoin {
+/// A correlated subquery of the SELECT list, decorrelated.
+pub(super) struct SelectSubquery {
+    /// Its number, which is part of the names of its columns.
+    number: usize,
+    /// What its value is, over the outer columns and those of the join.
+    replacement: ast::Expr,
+    /// The LEFT JOIN to add below the projection. None when the subquery has
+    /// no FROM and is inlined.
+    join: Option<SelectSubqueryJoin>,
+}
+
+struct SelectSubqueryJoin {
     /// Right side. Its first `outer_keys.len()` columns are the inner keys.
     plan: LogicalPlan,
     /// Outer key expressions, paired by position with the inner keys.
-    outer_keys: Vec<ast::Expr>,
+    outer_keys: Vec<PlanExpr>,
 }
 
-/// Select items with their correlated subqueries rewritten, plus the joins
-/// those rewrites read from.
-pub(super) type RewrittenSelectList = (Vec<ast::SelectItem>, Vec<SelectSubqueryJoin>);
+impl SelectSubqueryJoin {
+    /// Whether `other` adds the same columns. Only their names, which carry
+    /// the number of the subquery, differ then.
+    fn same(&self, other: &Self, ctx: &PlanningContext) -> bool {
+        use LogicalPlan::Projection;
+        let (
+            Projection { input, exprs, .. },
+            Projection {
+                input: other_input,
+                exprs: other_exprs,
+                ..
+            },
+        ) = (&self.plan, &other.plan)
+        else {
+            return false;
+        };
+        input == other_input
+            && exprs == other_exprs
+            && ctx.same_list(&self.outer_keys, &other.outer_keys)
+    }
+}
+
+/// [`SelectSubquery`] before its outer columns are resolved.
+struct Decorrelated {
+    replacement: ast::Expr,
+    /// The right side of the join and its outer keys.
+    join: Option<(LogicalPlan, Vec<ast::Expr>)>,
+}
+
+/// Select items with their correlated subqueries rewritten, plus those
+/// subqueries.
+pub(super) type RewrittenSelectList = (Vec<ast::SelectItem>, Vec<SelectSubquery>);
+
+impl SelectSubquery {
+    /// The expressions of the outer query that the join compares.
+    pub(super) fn outer_keys(&self) -> &[PlanExpr] {
+        self.join.as_ref().map_or(&[], |join| &join.outer_keys)
+    }
+
+    /// LEFT JOINs the subquery onto `plan`.
+    pub(super) fn attach(
+        self,
+        plan: LogicalPlan,
+        lower: select_clauses::Lower<'_>,
+    ) -> Result<LogicalPlan, PlanError> {
+        let Some(join) = self.join else {
+            return Ok(plan);
+        };
+        let offset = plan.schema().len();
+        let schema = join.plan.schema();
+        let mut condition: Option<PlanExpr> = None;
+        for (i, outer) in join.outer_keys.iter().enumerate() {
+            let equality = PlanExpr::BinaryOp {
+                left: Box::new(lower(outer)?),
+                op: ast::BinaryOp::Eq,
+                right: Box::new(PlanExpr::Column {
+                    index: offset + i,
+                    name: schema[i].name.clone(),
+                    span: None,
+                }),
+                span: None,
+            };
+            condition = Some(match condition {
+                None => equality,
+                Some(condition) => PlanExpr::BinaryOp {
+                    left: Box::new(condition),
+                    op: ast::BinaryOp::And,
+                    right: Box::new(equality),
+                    span: None,
+                },
+            });
+        }
+        let condition = condition.expect("a decorrelated subquery has at least one key");
+        Ok(LogicalPlan::Join {
+            left: Box::new(plan),
+            right: Box::new(join.plan),
+            join_type: ast::JoinType::Left,
+            condition: JoinCondition::On(condition),
+            dynamic_filter_ids: Vec::new(),
+        })
+    }
+}
 
 impl QueryPlanner<'_> {
     /// Rewrites the correlated scalar subqueries in `items` (see the module
-    /// docs). `None` when there is nothing to rewrite, so the caller plans
-    /// the items exactly as before.
+    /// docs), and appends the columns of their joins to `ctx` under
+    /// [`SELECT_SUBQUERY_QUALIFIER`]. `None` when there is nothing to rewrite,
+    /// so the caller plans the items exactly as before.
     pub(super) async fn rewrite_select_list_subqueries(
         &self,
         items: &[ast::SelectItem],
-        ctx: &PlanningContext,
-        num_group_by: Option<usize>,
+        ctx: &mut PlanningContext,
     ) -> Result<Option<RewrittenSelectList>, PlanError> {
         let mut found: Vec<(ast::Query, arneb_sql_parser::Span)> = Vec::new();
         for item in items {
@@ -74,21 +164,44 @@ impl QueryPlanner<'_> {
         }
 
         let mut replacements: Vec<Option<ast::Expr>> = Vec::with_capacity(found.len());
-        let mut joins = Vec::new();
+        let mut subqueries: Vec<SelectSubquery> = Vec::new();
+        // Where the columns of each begin in `ctx`.
+        let mut first_columns = Vec::new();
         for (n, (query, span)) in found.iter().enumerate() {
-            match self
+            let decorrelated = self
                 .decorrelate_select_subquery(query, *span, ctx, n)
                 .await
-                .map_err(|e| outer_reference_error(e, ctx))?
-            {
-                Some((replacement, join)) => {
-                    replacements.push(Some(replacement));
-                    joins.extend(join);
+                .map_err(|e| outer_reference_error(e, ctx))?;
+            let Some(decorrelated) = decorrelated else {
+                replacements.push(None);
+                continue;
+            };
+            let subquery = self.resolve_outer_columns(decorrelated, n, ctx).await?;
+            let first = ctx.columns.len();
+            if let Some(join) = &subquery.join {
+                let schema = join.plan.schema();
+                let repeated = subqueries
+                    .iter()
+                    .zip(&first_columns)
+                    .find(|(s, _)| s.join.as_ref().is_some_and(|j| j.same(join, ctx)));
+                if let Some((_, &earlier)) = repeated {
+                    let copies = (0..schema.len()).map(|i| (first + i, earlier + i));
+                    ctx.joined.extend(copies);
                 }
-                None => replacements.push(None),
+                for column in schema {
+                    let column = ColumnInfo {
+                        nullable: true,
+                        ..column
+                    };
+                    ctx.columns
+                        .push((Some(SELECT_SUBQUERY_QUALIFIER.into()), column));
+                }
             }
+            replacements.push(Some(subquery.replacement.clone()));
+            subqueries.push(subquery);
+            first_columns.push(first);
         }
-        if replacements.iter().all(Option::is_none) {
+        if subqueries.is_empty() {
             return Ok(None);
         }
 
@@ -116,9 +229,7 @@ impl QueryPlanner<'_> {
             });
             let alias = match alias {
                 Some(alias) => Some(alias),
-                None if replaced => {
-                    Some(self.unnamed_item_name(&mut named, ctx, num_group_by).await)
-                }
+                None if replaced => Some(self.unnamed_item_name(&mut named, ctx).await),
                 None => None,
             };
             rewritten.push(match alias {
@@ -126,20 +237,14 @@ impl QueryPlanner<'_> {
                 None => ast::SelectItem::UnnamedExpr(expr),
             });
         }
-        let items = rewritten;
-        Ok(Some((items, joins)))
+        Ok(Some((rewritten, subqueries)))
     }
 
     /// The output name an unnamed item gets when its subqueries are planned
     /// on the uncorrelated path: each `(SELECT ...)` displays as
     /// `(scalar_subquery)`. Planned with every subquery swapped for
     /// `(SELECT NULL)`, so no helper column name leaks into it.
-    async fn unnamed_item_name(
-        &self,
-        expr: &mut ast::Expr,
-        ctx: &PlanningContext,
-        num_group_by: Option<usize>,
-    ) -> String {
+    async fn unnamed_item_name(&self, expr: &mut ast::Expr, ctx: &PlanningContext) -> String {
         let span = expr.span();
         let null_query = ast::Query {
             ctes: Vec::new(),
@@ -164,71 +269,99 @@ impl QueryPlanner<'_> {
                 span,
             };
         });
-        if let Some(num_group_by) = num_group_by {
-            if self.contains_aggregate(expr) {
-                *expr = self.rewrite_aggregates_as_columns(expr, ctx, num_group_by);
-            }
-        }
         match self.plan_expr(expr, ctx).await {
             Ok(planned) => self.expr_to_column_info(&planned, ctx).name,
             Err(_) => "(scalar_subquery)".to_string(),
         }
     }
 
-    /// LEFT JOINs each decorrelated subquery onto `plan` and appends its
-    /// columns to `ctx` under [`SELECT_SUBQUERY_QUALIFIER`].
-    pub(super) async fn attach_select_subquery_joins(
+    /// Plans the outer key expressions of a decorrelated subquery.
+    async fn resolve_outer_columns(
         &self,
-        mut plan: LogicalPlan,
-        ctx: &mut PlanningContext,
-        joins: Vec<SelectSubqueryJoin>,
-    ) -> Result<LogicalPlan, PlanError> {
-        for join in joins {
-            // Outer keys resolve against the outer columns only.
-            let mut outer_keys = Vec::with_capacity(join.outer_keys.len());
-            for key in &join.outer_keys {
-                outer_keys.push(self.plan_expr(key, ctx).await?);
+        decorrelated: Decorrelated,
+        number: usize,
+        ctx: &PlanningContext,
+    ) -> Result<SelectSubquery, PlanError> {
+        let join = match decorrelated.join {
+            Some((plan, keys)) => {
+                let mut outer_keys = Vec::with_capacity(keys.len());
+                for key in &keys {
+                    outer_keys.push(self.plan_expr(key, ctx).await?);
+                }
+                Some(SelectSubqueryJoin { plan, outer_keys })
             }
-            let offset = ctx.columns.len();
-            let schema = join.plan.schema();
-            for column in &schema {
-                ctx.columns.push((
-                    Some(SELECT_SUBQUERY_QUALIFIER.into()),
-                    ColumnInfo {
-                        nullable: true,
-                        ..column.clone()
-                    },
-                ));
+            None => None,
+        };
+        Ok(SelectSubquery {
+            number,
+            replacement: decorrelated.replacement,
+            join,
+        })
+    }
+
+    /// A scalar subquery in an expression, to be executed once. One that is
+    /// correlated is an error, except in an ORDER BY that repeats one of the
+    /// SELECT list. Out of line so the recursive `plan_expr` future stays
+    /// small.
+    pub(super) async fn plan_scalar_subquery(
+        &self,
+        query: &ast::Query,
+        span: arneb_sql_parser::Span,
+        ctx: &PlanningContext,
+    ) -> Result<PlanExpr, PlanError> {
+        for selected in &ctx.subqueries {
+            if self.repeats_subquery(query, span, selected, ctx).await? {
+                return self.plan_expr(&selected.replacement, ctx).await;
             }
-            let condition = outer_keys
-                .into_iter()
-                .enumerate()
-                .map(|(i, outer)| PlanExpr::BinaryOp {
-                    left: Box::new(outer),
-                    op: ast::BinaryOp::Eq,
-                    right: Box::new(PlanExpr::Column {
-                        index: offset + i,
-                        name: schema[i].name.clone(),
-                        span: None,
-                    }),
-                    span: None,
-                })
-                .reduce(|left, right| PlanExpr::BinaryOp {
-                    left: Box::new(left),
-                    op: ast::BinaryOp::And,
-                    right: Box::new(right),
-                    span: None,
-                })
-                .expect("a decorrelated subquery has at least one key");
-            plan = LogicalPlan::Join {
-                left: Box::new(plan),
-                right: Box::new(join.plan),
-                join_type: ast::JoinType::Left,
-                condition: JoinCondition::On(condition),
-                dynamic_filter_ids: Vec::new(),
-            };
         }
-        Ok(plan)
+        let subplan = self
+            .plan_query(query)
+            .await
+            .map_err(|e| outer_reference_error(e, ctx))?;
+        Ok(PlanExpr::ScalarSubquery {
+            subplan: Box::new(subplan),
+            span: Some(span),
+        })
+    }
+
+    /// Whether `query`, which is in ORDER BY, is the subquery `selected` of
+    /// the SELECT list again: decorrelated under the same number, it has the
+    /// same value over the same join.
+    async fn repeats_subquery(
+        &self,
+        query: &ast::Query,
+        span: arneb_sql_parser::Span,
+        selected: &SelectSubquery,
+        ctx: &PlanningContext,
+    ) -> Result<bool, PlanError> {
+        let number = selected.number;
+        let Ok(Some(mut again)) = self
+            .decorrelate_select_subquery(query, span, ctx, number)
+            .await
+        else {
+            return Ok(false);
+        };
+        // Its outer columns are names in ORDER BY.
+        ctx.name_outputs(&mut again.replacement, SharedName::First)?;
+        for key in again.join.iter_mut().flat_map(|(_, keys)| keys) {
+            ctx.name_outputs(key, SharedName::First)?;
+        }
+        let again = self.resolve_outer_columns(again, number, ctx).await?;
+        let mut same = match (&again.join, &selected.join) {
+            (Some(a), Some(b)) => a.plan == b.plan,
+            (None, None) => true,
+            _ => false,
+        };
+        same &= again.outer_keys().len() == selected.outer_keys().len();
+        for (a, b) in again.outer_keys().iter().zip(selected.outer_keys()) {
+            same &= ctx.same(&ctx.expand_outputs(a.clone()), b);
+        }
+        if !same {
+            return Ok(false);
+        }
+        let value = self.plan_expr(&selected.replacement, ctx).await?;
+        let again = self.plan_expr(&again.replacement, ctx).await?;
+        Ok(ctx.same(&ctx.expand_outputs(again), &value))
     }
 
     /// Decorrelates one SELECT-list subquery. `None` when it is not
@@ -242,7 +375,7 @@ impl QueryPlanner<'_> {
         span: arneb_sql_parser::Span,
         outer: &PlanningContext,
         n: usize,
-    ) -> Result<Option<(ast::Expr, Option<SelectSubqueryJoin>)>, PlanError> {
+    ) -> Result<Option<Decorrelated>, PlanError> {
         let ast::QueryBody::Select(body) = &query.body else {
             return Ok(None);
         };
@@ -302,13 +435,13 @@ impl QueryPlanner<'_> {
         if body.from.is_empty() {
             // `(SELECT <outer expr>)`: the value itself.
             if body.selection.is_none() && !self.contains_aggregate(&value) {
-                return Ok(Some((
-                    ast::Expr::Nested {
+                return Ok(Some(Decorrelated {
+                    replacement: ast::Expr::Nested {
                         expr: Box::new(value),
                         span,
                     },
-                    None,
-                )));
+                    join: None,
+                }));
             }
             return Err(unsupported("without FROM".into()));
         }
@@ -402,11 +535,10 @@ impl QueryPlanner<'_> {
                 else_result: Some(Box::new(empty_value)),
                 span,
             };
-            let join = SelectSubqueryJoin {
-                plan: spec.plan,
-                outer_keys,
-            };
-            return Ok(Some((replacement, Some(join))));
+            return Ok(Some(Decorrelated {
+                replacement,
+                join: Some((spec.plan, outer_keys)),
+            }));
         }
 
         // Non-aggregate: carry the inner columns the value reads.
@@ -560,10 +692,10 @@ impl QueryPlanner<'_> {
             else_result: None,
             span,
         };
-        Ok(Some((
+        Ok(Some(Decorrelated {
             replacement,
-            Some(SelectSubqueryJoin { plan, outer_keys }),
-        )))
+            join: Some((plan, outer_keys)),
+        }))
     }
 }
 
@@ -615,13 +747,7 @@ enum RefScope {
 }
 
 fn ref_scope(c: &ast::ColumnRef, outer: &PlanningContext, inner: &PlanningContext) -> RefScope {
-    let resolves = |ctx: &PlanningContext| {
-        !matches!(
-            ctx.resolve_column_ref(c, None),
-            Err(PlanError::ColumnNotFound { .. })
-        )
-    };
-    if !resolves(inner) && resolves(outer) {
+    if !in_scope(c, inner) && in_scope(c, outer) {
         RefScope::Outer
     } else {
         RefScope::Inner
@@ -814,7 +940,7 @@ fn children(expr: &ast::Expr) -> Vec<&ast::Expr> {
 }
 
 /// [`children`], mutably.
-fn children_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
+pub(super) fn children_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
     use ast::Expr as E;
     match expr {
         E::Column { .. }
@@ -882,8 +1008,12 @@ fn for_each_column(expr: &ast::Expr, f: &mut dyn FnMut(&ast::ColumnRef)) {
     }
 }
 
+/// Replaces each column reference in `expr` for which `f` has a replacement.
 #[inline(never)]
-fn replace_columns(expr: &mut ast::Expr, f: &mut dyn FnMut(&ast::ColumnRef) -> Option<ast::Expr>) {
+pub(super) fn replace_columns(
+    expr: &mut ast::Expr,
+    f: &mut dyn FnMut(&ast::ColumnRef) -> Option<ast::Expr>,
+) {
     if let ast::Expr::Column { col_ref, .. } = expr {
         if let Some(replacement) = f(col_ref) {
             *expr = replacement;

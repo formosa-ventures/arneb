@@ -38,3 +38,5 @@ connection_url = "mysql://127.0.0.1:3307"
 user = "arneb"
 password = "arneb"
 default_schema = "tpch_mixed"
+# Off by default; on here so the correctness gate covers it.
+join_pushdown_enabled = true

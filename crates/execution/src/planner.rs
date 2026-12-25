@@ -1572,8 +1572,6 @@ impl ExecutionContext {
                 }))
             }
 
-            // PartialAggregate and FinalAggregate are treated as regular Aggregate
-            // in single-node mode (no distribution).
             LogicalPlan::PartialAggregate {
                 input,
                 group_by,
@@ -1586,25 +1584,28 @@ impl ExecutionContext {
                 aggr_exprs,
                 schema,
             } => {
-                if matches!(logical, LogicalPlan::PartialAggregate { .. }) {
+                let partial = matches!(logical, LogicalPlan::PartialAggregate { .. });
+                if partial {
                     if let Some(remote) =
                         self.try_pushdown_aggregate(input, group_by, aggr_exprs, schema, true)
                     {
                         return Ok(remote);
                     }
                 }
-                let estimated_groups = self.estimated_groups_for(logical);
-                // Same multi-partition handling as `Aggregate` above.
-                let input_plan = self.convert(input)?;
-                Ok(Arc::new(HashAggregateExec {
-                    input: input_plan,
+                let aggregate = HashAggregateExec {
+                    input: self.convert(input)?,
                     group_by: group_by.clone(),
                     aggr_exprs: aggr_exprs.clone(),
                     output_schema: schema.clone(),
                     output_order: None,
-                    estimated_groups,
+                    estimated_groups: self.estimated_groups_for(logical),
                     memory_pool: self.memory_pool.clone(),
-                }))
+                };
+                if partial {
+                    Ok(aggregate.into_partial())
+                } else {
+                    Ok(Arc::new(aggregate))
+                }
             }
 
             LogicalPlan::ExchangeNode { stage_id, schema } => {
@@ -6382,3 +6383,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "partial_agg_bound_tests.rs"]
+mod partial_agg_bound_tests;

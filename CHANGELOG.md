@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.3.6](https://github.com/formosa-ventures/arneb/compare/v0.3.5...v0.3.6) (2026-12-25)
+
+
+### Features
+
+* **api:** typed clients checked against the /api/v2 OpenAPI document ([#570](https://github.com/formosa-ventures/arneb/issues/570)) ([fa65198](https://github.com/formosa-ventures/arneb/commit/fa65198a9925b72a39d6143188788cad789c9902))
+* **arneb:** persistent local database (directory of Parquet + manifest) ([#574](https://github.com/formosa-ventures/arneb/issues/574)) ([228172a](https://github.com/formosa-ventures/arneb/commit/228172a2436eb563a3fd86994ec4c2fd3f6b466f))
+* **mysql:** same-catalog join pushdown, off by default ([#587](https://github.com/formosa-ventures/arneb/issues/587)) ([9e51fe1](https://github.com/formosa-ventures/arneb/commit/9e51fe17be75c0868ac84549cf52fadb52a60eba))
+
+
+### Bug Fixes
+
+* **connectors:** open the file a path names ([#608](https://github.com/formosa-ventures/arneb/issues/608)) ([6e0636a](https://github.com/formosa-ventures/arneb/commit/6e0636a55bf334f20ae94b06a6cbcb1fcd9b3ad9))
+* **connectors:** return scan columns as projected ([#604](https://github.com/formosa-ventures/arneb/issues/604)) ([8140a04](https://github.com/formosa-ventures/arneb/commit/8140a04862ce088d5af5ea3ddbb25e5270601b06))
+* **engine:** keep the type of a scalar subquery's value ([#609](https://github.com/formosa-ventures/arneb/issues/609)) ([db10be7](https://github.com/formosa-ventures/arneb/commit/db10be7c981d83ddf5631c4a5c9dd6b5dd7ceaa2))
+* **execution:** compute mod() like the % operator ([#611](https://github.com/formosa-ventures/arneb/issues/611)) ([9540cc0](https://github.com/formosa-ventures/arneb/commit/9540cc0847a9fc0e626941c0deb640e0782b8477))
+* **execution:** count batches waiting between operators on the query pool ([#575](https://github.com/formosa-ventures/arneb/issues/575)) ([e25ae91](https://github.com/formosa-ventures/arneb/commit/e25ae911bd9e98c12ea6961b67ae592bbf0d59c9))
+* **execution:** find values of every type in a long IN list ([#606](https://github.com/formosa-ventures/arneb/issues/606)) ([b52d938](https://github.com/formosa-ventures/arneb/commit/b52d93895188c12024e2348933bd345b921383ac))
+* **execution:** keep the type of a TRY that always fails ([#610](https://github.com/formosa-ventures/arneb/issues/610)) ([dd88ed6](https://github.com/formosa-ventures/arneb/commit/dd88ed6a034fa5ee15e627796d0c7a3055e32c75))
+* **execution:** reserve set-operation row sets against the memory pool ([#568](https://github.com/formosa-ventures/arneb/issues/568)) ([e31cb7e](https://github.com/formosa-ventures/arneb/commit/e31cb7ea108d5044d9e71bdac865487276883dfa)), refs [#564](https://github.com/formosa-ventures/arneb/issues/564)
+* **execution:** run EXISTS with an outer-only condition ([#598](https://github.com/formosa-ventures/arneb/issues/598)) ([bfb272d](https://github.com/formosa-ventures/arneb/commit/bfb272dba4f3f2d1d627a73712fab6f275d2927f))
+* **execution:** skip TopK input for ORDER BY with LIMIT 0 ([#581](https://github.com/formosa-ventures/arneb/issues/581)) ([3f4a76a](https://github.com/formosa-ventures/arneb/commit/3f4a76a397e28fc1368c184b1682441323ac592e)), refs [#579](https://github.com/formosa-ventures/arneb/issues/579)
+* **planner:** coerce the expressions in a window call ([#607](https://github.com/formosa-ventures/arneb/issues/607)) ([77e6d92](https://github.com/formosa-ventures/arneb/commit/77e6d92d3a3cc36c1b54ae25fdb7c6e7e22a4f24))
+* **planner:** compare subquery keys as `=` does ([#597](https://github.com/formosa-ventures/arneb/issues/597)) ([476e37f](https://github.com/formosa-ventures/arneb/commit/476e37f6d01710424bf3c2be8751077b2ea876e0))
+* **planner:** keep a join's columns under OR subqueries ([#595](https://github.com/formosa-ventures/arneb/issues/595)) ([169616b](https://github.com/formosa-ventures/arneb/commit/169616bd352cb185fd971594cc098437840f7dc7))
+* **planner:** tell look-alike expressions apart ([#596](https://github.com/formosa-ventures/arneb/issues/596)) ([4540f07](https://github.com/formosa-ventures/arneb/commit/4540f07278898b49bc66bb0c90545a1ef1a58fc3))
+* run long operator chains without a crash ([#612](https://github.com/formosa-ventures/arneb/issues/612)) ([ccbc14c](https://github.com/formosa-ventures/arneb/commit/ccbc14c73f37c9f488da3f568294555f1c73da6f)), refs [#599](https://github.com/formosa-ventures/arneb/issues/599)
+
+
+### Performance Improvements
+
+* **execution:** bound the partial aggregate's state ([#580](https://github.com/formosa-ventures/arneb/issues/580)) ([cfa828a](https://github.com/formosa-ventures/arneb/commit/cfa828a6806222ea09471c31928331f8791c0dfa))
+* **planner:** fold a dimension CASE over a filtered dimension when the join's dynamic filter reaches the fact ([#526](https://github.com/formosa-ventures/arneb/issues/526)) ([#576](https://github.com/formosa-ventures/arneb/issues/576)) ([b0e590a](https://github.com/formosa-ventures/arneb/commit/b0e590ad6eafce1ba688e4a6ff1081f019d03c6e))
+* **planner:** split AVG over DECIMAL across workers ([#593](https://github.com/formosa-ventures/arneb/issues/593)) ([6610251](https://github.com/formosa-ventures/arneb/commit/6610251052887ed35da73de784dc23aff5611c60))
+* **rpc:** accept 1 MiB HTTP/2 frames between nodes ([#613](https://github.com/formosa-ventures/arneb/issues/613)) ([fc8bddd](https://github.com/formosa-ventures/arneb/commit/fc8bddd8c68d38eb8b14e256d79e2c4e595f493c)), refs [#557](https://github.com/formosa-ventures/arneb/issues/557)
+
 ## [0.3.5](https://github.com/formosa-ventures/arneb/compare/v0.3.4...v0.3.5) (2026-12-19)
 
 

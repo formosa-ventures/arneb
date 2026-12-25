@@ -153,6 +153,134 @@ async fn queries_read_files_directly() {
     assert_eq!(first_column(&count), ["2"]);
 }
 
+/// A local path names the file the system finds there: with `.`, `..` and
+/// repeated slashes, and in directories whose names hold characters an
+/// object store would escape (iCloud Drive is `com~apple~CloudDocs`).
+#[tokio::test]
+async fn a_local_path_means_what_it_means_to_the_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().display().to_string();
+    let names = [
+        "plain",
+        "com~apple~CloudDocs",
+        "a#b",
+        "100%",
+        "a%20b",
+        "{x}",
+        "\u{e9}t\u{e9} \u{53f0}\u{5317}",
+        "it's",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let sub = dir.path().join(name);
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("p.csv"), format!("x\n{i}\n")).unwrap();
+    }
+    let conn = Connection::open_in_memory().unwrap();
+    let mut wrong = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let quoted = name.replace('\'', "''");
+        for path in [
+            format!("{base}/{quoted}/p.csv"),
+            format!("{base}/{quoted}/*.csv"),
+            format!("{base}/{quoted}/./p.csv"),
+            format!("{base}/plain/../{quoted}/p.csv"),
+            format!("{base}/plain/../{quoted}/*.csv"),
+            format!("{base}/./plain/.././{quoted}//p.csv"),
+            #[cfg(not(windows))]
+            format!("file://{base}/plain/../{quoted}/p.csv"),
+        ] {
+            match conn.sql(&format!("SELECT x FROM '{path}'")).await {
+                Ok(result) if first_column(&result) == [i.to_string()] => {}
+                Ok(result) => wrong.push(format!("{path}: {:?}", first_column(&result))),
+                Err(e) => wrong.push(format!("{path}: {e}")),
+            }
+        }
+        // The same for a file registered as a table.
+        let table = format!("t{i}");
+        let path = format!("{base}/plain/../{name}/./p.csv");
+        match conn.register_csv(&table, &path).await {
+            Ok(()) => {
+                let result = conn.sql(&format!("SELECT x FROM {table}")).await.unwrap();
+                assert_eq!(first_column(&result), [i.to_string()], "{path}");
+            }
+            Err(e) => wrong.push(format!("register_csv {path}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // COPY writes where the same path reads.
+    let path = format!("{base}/plain/../com~apple~CloudDocs/out.csv");
+    conn.sql(&format!("COPY (SELECT 42 AS x) TO '{path}'"))
+        .await
+        .unwrap();
+    assert!(dir.path().join("com~apple~CloudDocs/out.csv").exists());
+    let read = conn.sql(&format!("SELECT x FROM '{path}'")).await.unwrap();
+    assert_eq!(first_column(&read), ["42"]);
+
+    // A path that leads nowhere is an error that names it, as written.
+    let missing = format!("{base}/missing/../plain/p.csv");
+    let err = conn
+        .sql(&format!("SELECT x FROM '{missing}'"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&missing), "{err}");
+}
+
+/// `..` goes up from where a symlink leads, as it does for the system and
+/// for the check of the roots, so the file that is read is the one that
+/// was allowed.
+#[cfg(unix)]
+#[tokio::test]
+async fn dot_dot_after_a_symlink_goes_up_from_its_target() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    for sub in ["root/deep/dir", "outside/dir"] {
+        std::fs::create_dir_all(at(sub)).unwrap();
+    }
+    for (file, x) in [
+        ("root/x.csv", 1),
+        ("root/deep/x.csv", 2),
+        ("outside/x.csv", 42),
+    ] {
+        std::fs::write(at(file), format!("x\n{x}\n")).unwrap();
+    }
+    symlink(at("root/deep/dir"), at("root/link")).unwrap();
+    symlink(at("root/deep/dir"), at("outside/link")).unwrap();
+    symlink(at("outside/dir"), at("root/out")).unwrap();
+
+    let conn = Connection::open_in_memory_with(
+        arneb::OpenOptions::default().with_file_roots([at("root").display().to_string()]),
+    )
+    .unwrap();
+    for path in [
+        "root/link/../x.csv",
+        "root/link/../x*.csv",
+        "outside/link/../x.csv",
+    ] {
+        let path = at(path);
+        let result = conn
+            .sql(&format!("SELECT x FROM '{}'", path.display()))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(first_column(&result), ["2"], "{}", path.display());
+    }
+    for path in [
+        "root/out/../x.csv",
+        "root/out/../x*.csv",
+        "root/../outside/x.csv",
+    ] {
+        let path = at(path);
+        let err = conn
+            .sql(&format!("SELECT x FROM '{}'", path.display()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only under"), "{}: {err}", path.display());
+    }
+}
+
 #[tokio::test]
 async fn tables_lists_and_describes_registered_tables() {
     let dir = tempfile::tempdir().unwrap();

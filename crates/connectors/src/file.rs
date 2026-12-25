@@ -67,6 +67,8 @@ pub enum FileFormat {
 pub struct CsvDataSource {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// What errors call the file.
+    name: String,
     column_schema: Vec<ColumnInfo>,
     arrow_schema: Arc<Schema>,
 }
@@ -77,6 +79,7 @@ impl CsvDataSource {
         let arrow_schema = column_info_to_arrow_schema(&schema);
         Self {
             store,
+            name: path.to_string(),
             path,
             column_schema: schema,
             arrow_schema,
@@ -103,10 +106,10 @@ impl DataSource for CsvDataSource {
         let _ = partition;
         // Fetch the entire CSV content via ObjectStore.
         let result = self.store.get(&self.path).await.map_err(|e| {
-            ExecutionError::InvalidOperation(format!("failed to read CSV '{}': {}", self.path, e))
+            ExecutionError::InvalidOperation(format!("failed to read CSV '{}': {}", self.name, e))
         })?;
         let bytes = result.bytes().await.map_err(|e| {
-            ExecutionError::InvalidOperation(format!("failed to buffer CSV '{}': {}", self.path, e))
+            ExecutionError::InvalidOperation(format!("failed to buffer CSV '{}': {}", self.name, e))
         })?;
 
         let cursor = std::io::Cursor::new(bytes);
@@ -276,6 +279,8 @@ impl DataSource for ParquetDataSource {
 struct FileTableEntry {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// The path as it was given, for errors.
+    name: String,
     format: FileFormat,
     schema: Vec<ColumnInfo>,
     /// Total row count, populated at registration time for Parquet files
@@ -413,6 +418,7 @@ impl FileConnectorFactory {
             FileTableEntry {
                 store,
                 path: obj_path,
+                name: path.to_string(),
                 format,
                 schema,
                 row_count,
@@ -492,11 +498,12 @@ impl ConnectorFactory for FileConnectorFactory {
 
         match entry.format {
             FileFormat::Csv => {
-                let ds = CsvDataSource::new(
+                let mut ds = CsvDataSource::new(
                     entry.store.clone(),
                     entry.path.clone(),
                     entry.schema.clone(),
                 );
+                ds.name = entry.name.clone();
                 Ok(Arc::new(ds))
             }
             FileFormat::Parquet => {
@@ -505,6 +512,7 @@ impl ConnectorFactory for FileConnectorFactory {
                 Ok(Arc::new(PreResolvedParquetDataSource {
                     store: entry.store.clone(),
                     path: entry.path.clone(),
+                    name: entry.name.clone(),
                     column_schema: entry.schema.clone(),
                     splits: parquet_file_splits(
                         entry.row_count,
@@ -541,6 +549,8 @@ fn parquet_file_splits(row_count: Option<u64>, target: usize) -> usize {
 struct PreResolvedParquetDataSource {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// What errors call the file.
+    name: String,
     column_schema: Vec<ColumnInfo>,
     splits: usize,
 }
@@ -572,7 +582,7 @@ impl DataSource for PreResolvedParquetDataSource {
         if partition >= self.splits {
             return Err(ExecutionError::InvalidOperation(format!(
                 "Parquet file '{}': partition {partition} out of range (have {} splits)",
-                self.path, self.splits
+                self.name, self.splits
             )));
         }
         // The shared scan Hive and Iceberg use: row-group pruning and
@@ -580,7 +590,9 @@ impl DataSource for PreResolvedParquetDataSource {
         // domains, projection, the scan batch size, and this split's row
         // row groups or row range. Pruning keeps every split's range over
         // the same rows, so the splits still cover the file exactly once.
-        let builder = crate::parquet_scan::open_parquet_builder(&self.store, &self.path).await?;
+        let builder =
+            crate::parquet_scan::open_named_parquet_builder(&self.store, &self.path, &self.name)
+                .await?;
         let buffer_bytes = crate::parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -589,7 +601,7 @@ impl DataSource for PreResolvedParquetDataSource {
         ) + crate::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
         let stream = crate::parquet_scan::build_split_stream(
             builder,
-            &self.path,
+            &self.name,
             &ctx.filters,
             &ctx.dynamic_filter_domains,
             ctx.projection.as_deref(),
@@ -601,11 +613,8 @@ impl DataSource for PreResolvedParquetDataSource {
 
         // Phase 3b.7b (2026-05-21): true streaming. Same change as
         // ParquetDataSource::scan above.
-        let stream = crate::parquet_scan::ParquetBatchStream::new(
-            arrow_schema,
-            stream,
-            self.path.to_string(),
-        );
+        let stream =
+            crate::parquet_scan::ParquetBatchStream::new(arrow_schema, stream, self.name.clone());
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
 }
@@ -1586,6 +1595,60 @@ mod tests {
         let got = collect_ids(single.scan(&ctx, 0).await.unwrap()).await;
         for want in [60_005, 70_000] {
             assert!(got.contains(&want), "single-file scan lost id {want}");
+        }
+    }
+
+    /// The path of a configured table starts in the working directory unless
+    /// it is absolute, and may hold `.` and `..`.
+    #[tokio::test]
+    async fn a_registered_local_path_is_the_file_the_system_finds() {
+        use parquet::arrow::arrow_writer::ArrowWriter;
+        let write = |path: &std::path::Path, id: i32| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "id",
+                ArrowDataType::Int32,
+                false,
+            )]));
+            let ids = Arc::new(Int32Array::from(vec![id]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![ids]).unwrap();
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+        // In the working directory of the test, so that a relative path
+        // leads there.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::create_dir(dir.path().join("a~b #1")).unwrap();
+        write(&dir.path().join("p.parquet"), 1);
+        write(&dir.path().join("a~b #1/p.parquet"), 2);
+        let absolute = std::fs::canonicalize(dir.path()).unwrap();
+        let absolute = absolute.to_str().unwrap();
+
+        let factory = FileConnectorFactory::new(Arc::new(StorageRegistry::new()));
+        for (path, id) in [
+            (format!("{absolute}/p.parquet"), 1),
+            (format!("{name}/p.parquet"), 1),
+            (format!("./{name}/p.parquet"), 1),
+            (format!("{name}/sub/../p.parquet"), 1),
+            (format!("{absolute}/sub/.././p.parquet"), 1),
+            (format!("{name}/a~b #1/p.parquet"), 2),
+            (format!("{absolute}/sub/../a~b #1/p.parquet"), 2),
+        ] {
+            factory
+                .register_table("t", &path, FileFormat::Parquet, None)
+                .await
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            let ds = factory
+                .create_data_source(&TableReference::table("t"), &[], &parallelism(1))
+                .await
+                .unwrap();
+            let stream = ds.scan(&ScanContext::default(), 0).await.unwrap();
+            let batches = arneb_common::stream::collect_stream(stream).await.unwrap();
+            let ids = batches[0].column(0).as_any().downcast_ref::<Int32Array>();
+            assert_eq!(ids.unwrap().value(0), id, "{path}");
         }
     }
 

@@ -636,6 +636,55 @@ async fn read_json_reads_mixed_values_as_text_and_reports_bad_data() {
     assert!(db.message().contains("bad.ndjson"), "{}", db.message());
 }
 
+/// An error names the path as the statement wrote it, whether the file is
+/// missing, has another schema or holds a value that cannot be read, and
+/// however the path leads there. `..` after a wildcard, and a file's path
+/// with a `/` after it, lead nowhere.
+#[tokio::test]
+async fn errors_name_the_path_as_it_was_written() {
+    let dir = dataset();
+    let d = format!("{}/sub/..", dir.path().display());
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("a.csv"), "x\n1\n").unwrap();
+    std::fs::write(dir.path().join("b.csv"), "y\n1\n").unwrap();
+    let mut lines: String = (0..10).map(|i| format!("{{\"n\": {i}}}\n")).collect();
+    lines.push_str("{\"n\": {\"nested\": 1}}\n");
+    std::fs::write(dir.path().join("bad.ndjson"), lines).unwrap();
+    let client = client(true).await;
+    for (scan, named, reason) in [
+        ("read_csv('{d}/no.csv')", "{d}/no.csv", "No such file"),
+        ("read_csv('{d}/n*.csv')", "{d}/n*.csv", "no files match"),
+        ("read_csv('{d}/*.csv')", "{d}/b.csv", "share one header"),
+        (
+            "read_json('{d}/bad.ndjson', sample_size => 5)",
+            "{d}/bad.ndjson",
+            "",
+        ),
+        (
+            "read_json('{d}/*.ndjson', sample_size => 5)",
+            "{d}/bad.ndjson",
+            "",
+        ),
+        (
+            "read_parquet('{d}/*/../a.parquet')",
+            "{d}/*/../a.parquet",
+            "'..' cannot follow a wildcard",
+        ),
+        (
+            "read_parquet('{d}/a.parquet/')",
+            "{d}/a.parquet/",
+            "Not a directory",
+        ),
+    ] {
+        let sql = format!("SELECT * FROM {scan}").replace("{d}", &d);
+        let err = client.simple_query(&sql).await.unwrap_err();
+        let message = err.as_db_error().expect("a server error").message();
+        let named = named.replace("{d}", &d);
+        assert!(message.contains(&named), "{sql}: {message}");
+        assert!(message.contains(reason), "{sql}: {message}");
+    }
+}
+
 /// Files with no objects (empty, or blank lines only) are skipped when
 /// the keys are inferred; only a glob where no file has any fails.
 #[tokio::test]

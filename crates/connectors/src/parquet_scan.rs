@@ -103,14 +103,23 @@ pub async fn open_parquet_builder(
     store: &Arc<dyn ObjectStore>,
     file_path: &ObjectPath,
 ) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
+    open_named_parquet_builder(store, file_path, file_path.as_ref()).await
+}
+
+/// [`open_parquet_builder`], with errors that call the file `name`.
+pub async fn open_named_parquet_builder(
+    store: &Arc<dyn ObjectStore>,
+    file_path: &ObjectPath,
+    name: &str,
+) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
     let meta = store.head(file_path).await.map_err(|e| {
-        ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{file_path}': {e}"))
+        ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{name}': {e}"))
     })?;
     let reader = ParquetObjectReader::new(store.clone(), meta.location).with_file_size(meta.size);
     ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .map_err(|e| {
-            ExecutionError::InvalidOperation(format!("Parquet reader error for '{file_path}': {e}"))
+            ExecutionError::InvalidOperation(format!("Parquet reader error for '{name}': {e}"))
         })
 }
 

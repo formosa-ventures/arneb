@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
-use arneb_common::types::{char_storage_value, DataType, ScalarValue};
+use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
 use arneb_planner::analyzer::coercion_matrix::decimal_arithmetic_type;
+use arneb_planner::analyzer::plan_expr_type;
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast;
 use arrow::array::{
@@ -326,7 +327,8 @@ pub(crate) fn evaluate(
 /// fails, the batch is halved and each half retried, down to single rows,
 /// so rows that succeed keep their value and rows that fail become NULL.
 /// A batch with a few bad rows costs about `bad × log2(rows)` small
-/// evaluations instead of one per row. Every
+/// evaluations instead of one per row. The result has the type of `expr`
+/// even when every row fails ([`try_null_type`]). Every
 /// evaluation error is caught (Trino catches only a fixed set of error
 /// codes — division by zero, invalid cast/argument, overflow — but in
 /// practice those are the errors scalar evaluation raises).
@@ -353,7 +355,8 @@ fn evaluate_try(
         .map(|a| a.data_type().clone())
         .find(|t| *t != ArrowDataType::Null)
     else {
-        return Ok(Arc::new(NullArray::new(batch.num_rows())));
+        let data_type = try_null_type(arg, batch, registry);
+        return Ok(new_null_array(&data_type, batch.num_rows()));
     };
     let pieces: Vec<ArrayRef> = runs
         .into_iter()
@@ -365,6 +368,36 @@ fn evaluate_try(
         .collect::<Result<_, _>>()?;
     let refs: Vec<&dyn Array> = pieces.iter().map(|a| a.as_ref()).collect();
     Ok(kernels::concat::concat(&refs)?)
+}
+
+/// The type of `TRY(arg)` over a batch in which no row has a value to show
+/// it. Out of line so the recursive `evaluate` frame stays small.
+#[inline(never)]
+fn try_null_type(
+    arg: &PlanExpr,
+    batch: &RecordBatch,
+    registry: Option<&FunctionRegistry>,
+) -> ArrowDataType {
+    // Over no rows there is no bad value to fail on, and `arg` has the type
+    // it has in the batches where it succeeds. A slice of `batch` would not
+    // do: its list columns keep their elements, which `array_contains` reads.
+    let no_rows = RecordBatch::new_empty(batch.schema());
+    if let Ok(arr) = evaluate(arg, &no_rows, registry) {
+        return arr.data_type().clone();
+    }
+    // `arg` fails whatever the rows, such as a cast Arrow does not have:
+    // the type it was planned with.
+    let columns: Vec<ColumnInfo> = no_rows
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| ColumnInfo {
+            name: field.name().clone(),
+            data_type: DataType::try_from(field.data_type().clone()).unwrap_or(DataType::Null),
+            nullable: field.is_nullable(),
+        })
+        .collect();
+    plan_expr_type(arg, &columns).map_or(ArrowDataType::Null, ArrowDataType::from)
 }
 
 /// `left AND right` / `left OR right` in SQL three-valued logic.
@@ -2326,6 +2359,33 @@ mod tests {
             ints.iter().collect::<Vec<_>>(),
             vec![Some(7), None, Some(-1)]
         );
+    }
+
+    #[test]
+    fn try_of_rows_that_all_fail_keeps_the_type() {
+        let batch = single_column_batch(Arc::new(StringArray::from(vec!["a", "b"])));
+        for (data_type, expected) in [
+            (arneb_common::types::DataType::Int64, ArrowDataType::Int64),
+            (arneb_common::types::DataType::Date32, ArrowDataType::Date32),
+            (
+                arneb_common::types::DataType::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                ArrowDataType::Decimal128(10, 2),
+            ),
+        ] {
+            let expr = PlanExpr::Function {
+                name: "TRY".to_string(),
+                args: vec![cast_x(data_type)],
+                distinct: false,
+                order_by: None,
+                span: None,
+            };
+            let result = evaluate(&expr, &batch, None).unwrap();
+            assert_eq!(result.data_type(), &expected);
+            assert_eq!((result.len(), result.null_count()), (2, 2));
+        }
     }
 
     /// TRY keeps every good row and nulls every bad one, wherever the bad

@@ -48,6 +48,7 @@ mod in_subquery_over_multi_key_group_by;
 mod information_schema_fallback;
 mod integration;
 mod join_on_expression_keys;
+mod long_in_lists;
 mod look_alike_expressions;
 mod memory_limit;
 mod metabase_features;

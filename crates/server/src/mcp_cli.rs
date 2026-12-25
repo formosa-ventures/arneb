@@ -177,6 +177,7 @@ async fn local(args: &McpArgs) -> Result<(), String> {
             user,
             via: AuthVia::Unauthenticated,
             oauth_expires_ms: None,
+            read_only_token: None,
         }),
     );
     let service = handler

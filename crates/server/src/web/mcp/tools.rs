@@ -286,6 +286,8 @@ struct CreateTokenArgs {
     name: Option<String>,
     /// Days until it expires (1 to 3650); omit for no expiry.
     expires_in_days: Option<i64>,
+    /// The token may read, and change nothing (default false).
+    read_only: Option<bool>,
 }
 
 /// Arguments of `revoke_token`.
@@ -415,6 +417,8 @@ struct IssueUserTokenArgs {
     token_name: Option<String>,
     /// Days until the token expires, 1 to 3650; omit for no expiry.
     expires_in_days: Option<i64>,
+    /// The token may read, and change nothing (default false).
+    read_only: Option<bool>,
     /// Preview only: report what the change would do and change nothing
     /// (default false).
     dry_run: Option<bool>,
@@ -808,7 +812,7 @@ impl ArnebMcp {
                     schema: a.schema,
                     max_rows: a.max_rows,
                     max_scan_bytes: a.max_scan_bytes,
-                    read_only: a.read_only.unwrap_or(false),
+                    read_only: a.read_only.unwrap_or(false) || who.read_only(),
                     tags,
                 };
 
@@ -1213,6 +1217,7 @@ impl ArnebMcp {
         let req = v2::IssueTokenRequest {
             name: a.name,
             expires_in_days: a.expires_in_days.map(serde_json::Value::from),
+            read_only: a.read_only.unwrap_or(false),
         };
         respond(v2::issue_token_for(&self.state, &who, v2::TokenTarget::Own, &headers, req).await)
     }
@@ -1438,6 +1443,7 @@ impl ArnebMcp {
         let req = v2::IssueTokenRequest {
             name: a.token_name,
             expires_in_days: a.expires_in_days.map(serde_json::Value::from),
+            read_only: a.read_only.unwrap_or(false),
         };
         respond(
             users::issue_user_token_for(

@@ -379,7 +379,13 @@ impl ConnectionHandler {
             .unzip();
         let session = arneb_engine::Session::new(user)
             .with_catalog(catalog)
-            .with_schema(schema);
+            .with_schema(schema)
+            .with_read_only(
+                client
+                    .session_extensions()
+                    .get::<crate::auth::ReadOnlyConnection>()
+                    .is_some(),
+            );
         self.engine
             .session_catalogs(&session)
             .map_err(|e| arneb_error_to_pg_error(&e))

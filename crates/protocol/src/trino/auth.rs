@@ -43,7 +43,7 @@ use serde_json::json;
 use tokio::sync::{OnceCell, Semaphore};
 
 use super::session::claimed_users;
-use crate::auth::{hmac_sha256, is_token_shaped, AuthConfigError, CredentialSource};
+use crate::auth::{hmac_sha256, is_token_shaped, AuthConfigError, CredentialSource, TokenGrant};
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const CACHE_CAPACITY: usize = 1024;
@@ -83,8 +83,9 @@ type InFlight = HashMap<CredKey, Arc<OnceCell<bool>>>;
 /// Outcome of [`BasicAuthenticator::check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasicVerdict {
-    /// The credentials are valid.
-    Valid,
+    /// The credentials are valid. `read_only`: they are an API token that may
+    /// not change anything (see [`TokenGrant::read_only`]).
+    Valid { read_only: bool },
     /// Wrong password, unknown user, or a dead token.
     Invalid,
     /// The verification queue is full; the client should retry.
@@ -93,7 +94,11 @@ pub enum BasicVerdict {
 
 /// The user a request authenticated as, stored in request extensions.
 #[derive(Debug, Clone)]
-pub(crate) struct AuthUser(pub(crate) String);
+pub(crate) struct AuthUser {
+    pub(crate) user: String,
+    /// The credential is a read-only API token.
+    pub(crate) read_only: bool,
+}
 
 /// HTTP Basic credential checker: a success cache, a PBKDF2 limiter and a
 /// single-flight map in front of a [`CredentialSource`]. Cheap to clone.
@@ -270,16 +275,18 @@ impl BasicAuthenticator {
     /// (one SHA-256 compare) and never cached, so revocation is immediate.
     pub async fn check(&self, user: &str, password: &str) -> BasicVerdict {
         if is_token_shaped(password) {
-            return if self.creds.verify_token(password).as_deref() == Some(user) {
-                BasicVerdict::Valid
-            } else {
-                BasicVerdict::Invalid
+            return match self.creds.verify_token(password) {
+                Some(TokenGrant {
+                    user: owner,
+                    read_only,
+                }) if owner == user => BasicVerdict::Valid { read_only },
+                _ => BasicVerdict::Invalid,
             };
         }
         let digest = hmac_sha256(&self.cache_key, password.as_bytes());
         let key = (user.to_owned(), digest);
         if self.is_cached(&key, Instant::now()) {
-            return BasicVerdict::Valid;
+            return BasicVerdict::Valid { read_only: false };
         }
         let cell = {
             let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,7 +315,7 @@ impl BasicAuthenticator {
             .await;
         drop(guard);
         if ok {
-            BasicVerdict::Valid
+            BasicVerdict::Valid { read_only: false }
         } else {
             BasicVerdict::Invalid
         }
@@ -431,8 +438,8 @@ pub(crate) async fn require_auth(
     if user.is_empty() {
         return unauthorized("Invalid credentials");
     }
-    match auth.check(&user, &password).await {
-        BasicVerdict::Valid => {}
+    let read_only = match auth.check(&user, &password).await {
+        BasicVerdict::Valid { read_only } => read_only,
         BasicVerdict::Invalid => {
             tracing::warn!(user = %user, "Trino password authentication failed");
             return unauthorized("Invalid credentials");
@@ -441,7 +448,7 @@ pub(crate) async fn require_auth(
             tracing::warn!(user = %user, "Trino authentication queue full; returning 503");
             return overloaded();
         }
-    }
+    };
 
     // The authenticated user is the session user (`ClientSession` reads it
     // from the extension): any user header naming someone else is
@@ -451,7 +458,7 @@ pub(crate) async fn require_auth(
             "User '{user}' cannot impersonate user '{claimed}'"
         ));
     }
-    req.extensions_mut().insert(AuthUser(user));
+    req.extensions_mut().insert(AuthUser { user, read_only });
     next.run(req).await
 }
 
@@ -480,7 +487,7 @@ mod tests {
             .unwrap();
         let pending = tokio::spawn({
             let auth = auth.clone();
-            async move { auth.check("alice", "wrong").await == BasicVerdict::Valid }
+            async move { auth.check("alice", "wrong").await == BasicVerdict::Valid { read_only: false } }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!pending.is_finished(), "verification must wait for a slot");
@@ -498,14 +505,17 @@ mod tests {
     #[tokio::test]
     async fn cache_hits_skip_the_limiter() {
         let (auth, counter) = authenticator();
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         let _held = Arc::clone(&auth.limiter)
             .acquire_many_owned(MAX_CONCURRENT_VERIFICATIONS as u32)
             .await
             .unwrap();
         let hit =
             tokio::time::timeout(Duration::from_secs(1), auth.check("alice", "alice-pw")).await;
-        assert_eq!(hit.ok(), Some(BasicVerdict::Valid));
+        assert_eq!(hit.ok(), Some(BasicVerdict::Valid { read_only: false }));
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
@@ -526,7 +536,7 @@ mod tests {
     #[tokio::test]
     async fn identical_concurrent_misses_verify_once() {
         for (password, expected) in [
-            ("alice-pw", BasicVerdict::Valid),
+            ("alice-pw", BasicVerdict::Valid { read_only: false }),
             ("wrong", BasicVerdict::Invalid),
         ] {
             let (auth, counter) = authenticator();
@@ -569,7 +579,10 @@ mod tests {
     #[tokio::test]
     async fn full_queue_rejects_new_misses_but_not_hits_or_joins() {
         let (auth, counter) = authenticator();
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         let held = hold_all_slots(&auth);
         let bound = MAX_CONCURRENT_VERIFICATIONS + MAX_QUEUED_VERIFICATIONS;
         let flood: Vec<_> = (0..bound)
@@ -588,7 +601,7 @@ mod tests {
         // A cached credential never touches the queue.
         let hit =
             tokio::time::timeout(Duration::from_secs(1), auth.check("alice", "alice-pw")).await;
-        assert_eq!(hit.ok(), Some(BasicVerdict::Valid));
+        assert_eq!(hit.ok(), Some(BasicVerdict::Valid { read_only: false }));
         // An identical miss joins its existing flight rather than being refused.
         let join = tokio::spawn({
             let auth = auth.clone();
@@ -634,13 +647,19 @@ mod tests {
         assert!(!queued.is_finished(), "waits on the shared limiter");
         assert_eq!(in_flight_len(&other), 1);
         drop(held);
-        assert_eq!(queued.await.unwrap(), BasicVerdict::Valid);
+        assert_eq!(
+            queued.await.unwrap(),
+            BasicVerdict::Valid { read_only: false }
+        );
         for t in flood {
             let _ = t.await;
         }
         // ... and a success on one handle is a cache hit on the other.
         let before = counter.load(Ordering::Relaxed);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), before);
     }
 
@@ -670,19 +689,37 @@ mod tests {
     #[tokio::test]
     async fn forget_user_drops_only_that_users_entries() {
         let (auth, counter) = two_user_authenticator();
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
-        assert_eq!(auth.check("bob", "bob-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
+        assert_eq!(
+            auth.check("bob", "bob-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 2);
         auth.forget_user("alice");
         // alice verifies again (PBKDF2); bob is still a cache hit.
-        assert_eq!(auth.check("bob", "bob-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("bob", "bob-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 2);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 3);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 3, "cached again");
         auth.forget_user("nobody");
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 3);
     }
 
@@ -701,9 +738,15 @@ mod tests {
         auth.forget_user("alice");
         assert_eq!(in_flight_len(&auth), 0, "a new request starts a new flight");
         drop(held);
-        assert_eq!(task.await.unwrap(), BasicVerdict::Valid);
+        assert_eq!(
+            task.await.unwrap(),
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 1);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(
             counter.load(Ordering::Relaxed),
             2,

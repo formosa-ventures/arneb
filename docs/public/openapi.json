@@ -812,6 +812,10 @@
               "string",
               "null"
             ]
+          },
+          "read_only": {
+            "description": "The token may read what its user may, and change nothing, on every protocol (default false).",
+            "type": "boolean"
           }
         },
         "required": [],
@@ -848,6 +852,9 @@
             "description": "Present (false) only when the state is in memory.",
             "type": "boolean"
           },
+          "read_only": {
+            "type": "boolean"
+          },
           "token": {
             "description": "The plaintext token, shown once.",
             "type": "string"
@@ -858,6 +865,7 @@
           "expires_ms",
           "id",
           "name",
+          "read_only",
           "token"
         ],
         "type": "object"
@@ -2016,13 +2024,17 @@
               "string",
               "null"
             ]
+          },
+          "read_only": {
+            "type": "boolean"
           }
         },
         "required": [
           "created_ms",
           "expires_ms",
           "id",
-          "name"
+          "name",
+          "read_only"
         ],
         "type": "object"
       },

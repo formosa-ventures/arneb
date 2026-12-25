@@ -232,9 +232,11 @@ signing in with that token itself, also when the new login is to another
 server or as another user. When that fails (the old server cannot be
 reached, say), `arneb login` warns that the old token is still valid and
 names its id, so it can be revoked there by hand. `--token-name` names the token
-(`arneb-cli` by default) and `--expires-in-days N` gives it an expiry; the
-server says when it keeps tokens in memory only, so they are lost when it
-restarts. `arneb sql` warns when the file can be read by other users.
+(`arneb-cli` by default), `--expires-in-days N` gives it an expiry and
+`--read-only` makes it a [read-only token](/guide/http-api#read-only-tokens),
+which cannot write or manage anything. The server says when it keeps tokens
+in memory only, so they are lost when it restarts. `arneb sql` warns when the
+file can be read by other users.
 
 A profile may also be written by hand:
 

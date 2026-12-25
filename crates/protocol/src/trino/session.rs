@@ -139,11 +139,12 @@ impl ClientSession {
     /// already rejected a header naming anyone else).
     pub(crate) fn from_headers(headers: &HeaderMap, auth_user: Option<&AuthUser>) -> Self {
         let family = header_family(headers);
-        let user = match auth_user {
-            Some(AuthUser(user)) => user.clone(),
-            None => header(headers, family, "User")
-                .unwrap_or("anonymous")
-                .to_string(),
+        let (user, read_only) = match auth_user {
+            Some(AuthUser { user, read_only }) => (user.clone(), *read_only),
+            None => {
+                let user = header(headers, family, "User").unwrap_or("anonymous");
+                (user.to_string(), false)
+            }
         };
         Self {
             family,
@@ -154,7 +155,7 @@ impl ClientSession {
             client_info: header(headers, family, "Client-Info").map(str::to_string),
             properties: key_values(headers, family, "Session"),
             prepared: key_values(headers, family, "Prepared-Statement"),
-            read_only: false,
+            read_only,
         }
     }
 
@@ -251,7 +252,10 @@ mod tests {
     fn authenticated_user_wins() {
         let mut h = HeaderMap::new();
         h.insert("X-Trino-User", HeaderValue::from_static(" "));
-        let auth = AuthUser("alice".to_owned());
+        let auth = AuthUser {
+            user: "alice".to_owned(),
+            read_only: false,
+        };
         let s = ClientSession::from_headers(&h, Some(&auth));
         assert_eq!(s.user, "alice");
         assert_eq!(

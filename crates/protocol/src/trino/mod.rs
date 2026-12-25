@@ -872,7 +872,7 @@ fn ended_phase(
 
 /// Under password auth, a query is only visible to the user who submitted it.
 fn not_owner(user: &Option<Extension<AuthUser>>, query: &Query) -> bool {
-    matches!(user, Some(Extension(AuthUser(u))) if *u != query.user)
+    matches!(user, Some(Extension(AuthUser { user: u, .. })) if *u != query.user)
 }
 
 fn lookup(state: &AppState, id: &str, slug: &str) -> Option<Arc<Query>> {

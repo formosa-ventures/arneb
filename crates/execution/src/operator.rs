@@ -45,7 +45,7 @@ use crate::group_by_hash::{
 };
 use crate::group_key::GroupKey;
 use crate::scan_context::{DynamicFilterDomain, ScanContext};
-use crate::sort_comparator::{evaluate_sort_key, sort_options, MergeComparator, RowComparator};
+use crate::sort_comparator::{evaluate_sort_key, sort_options};
 use crate::spill::PartitionedSpillWriter;
 use crate::task_guard::AbortOnDrop;
 
@@ -4651,27 +4651,20 @@ impl RecordBatchStream for LimitOutputStream {
 // TopKExec
 // ===========================================================================
 
-/// Partial selection for ORDER BY ... LIMIT k. Avoids the full O(n log n) sort
-/// that `SortExec` + `LimitExec` would perform — `select_nth_unstable`
-/// partitions the rows into "top k" and "rest" in O(n), then sorts
-/// only those k rows in O(k log k).
-///
-/// Comparison goes through Arrow's `RowConverter`, which encodes each
-/// row's sort columns into a packed byte slice that compares
-/// lexicographically with per-column asc/desc + nulls-first/last
-/// honoured.
+/// ORDER BY ... LIMIT k without sorting, or holding, the whole input: only
+/// the best k rows so far and the candidates since are kept (see
+/// [`crate::topk::TopK`]). Comparison goes through Arrow's `RowConverter`,
+/// which honours per-column asc/desc and nulls-first/last.
 ///
 /// Planner emits this in place of `LimitExec(SortExec)` whenever
-/// `limit.is_some()` and `offset.is_none()`. Falls back to a full sort
-/// when `n_rows <= fetch` (partial selection has no benefit).
+/// `limit.is_some()` and `offset.is_none()`.
 #[derive(Debug)]
 pub(crate) struct TopKExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
     pub(crate) order_by: Vec<SortExpr>,
     /// Number of rows to keep. Zero skips the input entirely.
     pub(crate) fetch: usize,
-    /// See [`SortExec::memory_pool`]. Phase M.3 (2026-05-21).
-    #[allow(dead_code)]
+    /// The held rows are reserved here.
     pub(crate) memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
 }
 
@@ -4696,78 +4689,36 @@ impl ExecutionPlan for TopKExec {
             return Ok(empty());
         }
 
-        let t_total = Instant::now();
-        let stream = self.input.execute(partition).await?;
-        let t_collect = Instant::now();
-        let (batches, _reservation) =
-            collect_stream_pool_tracked(stream, Arc::clone(&self.memory_pool), "TopKExec.input")
-                .await?;
-        let collect_ms = t_collect.elapsed().as_millis() as u64;
-
-        if batches.is_empty() {
+        let started = Instant::now();
+        let mut stream = self.input.execute(partition).await?;
+        let reservation = crate::memory_pool::MemoryConsumer::new("TopKExec")
+            .with_can_spill(false)
+            .register(Arc::clone(&self.memory_pool));
+        let mut topk = crate::topk::TopK::new(self.fetch, self.order_by.clone(), reservation);
+        let mut n_rows = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| ExecutionError::upstream("TopKExec: stream error", e))?;
+            n_rows += batch.num_rows();
+            topk.push(batch)?;
+        }
+        let collect_ms = started.elapsed().as_millis() as u64;
+        let Some(result) = topk.finish()? else {
             return Ok(empty());
-        }
-
-        let schema = batches[0].schema();
-        let combined = if batches.len() == 1 {
-            batches.into_iter().next().unwrap()
-        } else {
-            compute::concat_batches(&schema, batches.iter())?
         };
-        let n_rows = combined.num_rows();
-        if n_rows == 0 {
-            return Ok(profile_stream(
-                "TopKExec",
-                partition,
-                stream_from_batches(schema, vec![combined]),
-            ));
-        }
-        tracing::debug!(
-            target: "arneb::topk",
-            fetch = self.fetch,
-            n_rows,
-            order_cols = self.order_by.len(),
-            "TopKExec materialising",
-        );
-
-        let mut comparator = RowComparator::new(self.order_by.clone());
-        let rows = comparator.prepare(&combined)?;
-
-        let k = self.fetch.min(n_rows);
-
-        // Build the index buffer (one u32 per input row). Partial
-        // sort: `select_nth_unstable` places the k-th smallest at
-        // position k-1, with all "<= it" before and all "> it" after,
-        // in O(n) expected time. Then we sort just the k-element
-        // prefix.
-        let mut indices: Vec<u32> = (0..n_rows as u32).collect();
-        if k < n_rows {
-            indices.select_nth_unstable_by(k - 1, |&a, &b| {
-                comparator.compare(&rows, a as usize, &rows, b as usize)
-            });
-        }
-        indices[..k].sort_by(|&a, &b| comparator.compare(&rows, a as usize, &rows, b as usize));
-
-        let take_indices = UInt32Array::from(indices[..k].to_vec());
-        let cols: Vec<ArrayRef> = (0..combined.num_columns())
-            .map(|i| compute::take(combined.column(i), &take_indices, None).map_err(Into::into))
-            .collect::<Result<_, ExecutionError>>()?;
-
-        let result = RecordBatch::try_new(schema.clone(), cols)?;
         tracing::info!(
             target: "arneb::profile",
             op = "TopKExec.phases",
             partition,
-            total_ms = t_total.elapsed().as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
             collect_ms,
             n_rows = n_rows as u64,
-            k = k as u64,
+            k = result.num_rows() as u64,
             "TopKExec phases"
         );
         Ok(profile_stream(
             "TopKExec",
             partition,
-            stream_from_batches(schema, vec![result]),
+            stream_from_batches(result.schema(), vec![result]),
         ))
     }
 

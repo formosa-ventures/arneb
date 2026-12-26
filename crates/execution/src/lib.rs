@@ -54,6 +54,7 @@ mod sort_spill;
 mod task_guard;
 #[cfg(test)]
 mod test_support;
+mod topk;
 mod window;
 
 pub use aggregate::{

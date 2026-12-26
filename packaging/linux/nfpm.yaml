@@ -1,0 +1,102 @@
+# The .deb and the .rpm, built by nfpm (https://nfpm.goreleaser.com) from
+# this one file. scripts/package-linux.sh runs nfpm in this directory and sets
+# BINARY (path of the binary), VERSION (the tag without its v) and ARCH.
+name: arneb
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: database
+priority: optional
+maintainer: Arneb contributors <formosa-ventures@users.noreply.github.com>
+homepage: https://arneb.io
+license: Apache-2.0
+description: |-
+  Distributed SQL query engine for federated queries
+  Arneb runs SQL over Parquet, CSV and JSON files, Hive and Iceberg tables,
+  PostgreSQL and MySQL. PostgreSQL and Trino clients can connect to it.
+  This package has the arneb command and a systemd service, arneb.service,
+  which is not enabled or started by the installation.
+
+contents:
+  - src: ${BINARY}
+    dst: /usr/bin/arneb
+    expand: true
+    file_info:
+      mode: 0755
+  - src: arneb.service
+    dst: /usr/lib/systemd/system/arneb.service
+    file_info:
+      mode: 0644
+  - dst: /etc/arneb
+    type: dir
+    file_info:
+      mode: 0755
+  # A dpkg conffile and an rpm %config(noreplace): upgrades keep an edited
+  # file. postinstall.sh sets the same owner and mode again.
+  - src: arneb.toml
+    dst: /etc/arneb/arneb.toml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+      owner: root
+      group: arneb
+  # Removing the package removes this directory only when it is empty.
+  - dst: /var/lib/arneb
+    type: dir
+    file_info:
+      mode: 0750
+      owner: arneb
+      group: arneb
+  - src: copyright
+    dst: /usr/share/doc/arneb/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+  # Debian systems have the license text; copyright above points to it.
+  - dst: /usr/share/licenses/arneb
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - src: ../../LICENSE
+    dst: /usr/share/licenses/arneb/LICENSE
+    type: license
+    packager: rpm
+    file_info:
+      mode: 0644
+
+scripts:
+  preinstall: preinstall.sh
+  postinstall: postinstall.sh
+  preremove: preremove.sh
+  postremove: postremove.sh
+
+# The glibc version is the one scripts/install.sh asks for: change them
+# together (scripts/linux-packages-smoke.sh compares them). HTTPS object
+# stores and catalogs need the system's CA certificates; local files do not.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+      - libgcc-s1
+    recommends:
+      - ca-certificates
+  rpm:
+    depends:
+      - glibc >= 2.28
+      - libgcc
+      - shadow-utils
+      - coreutils
+    recommends:
+      - ca-certificates
+
+# gzip for both: dpkg and rpm on the older systems that must read the package
+# to refuse it cannot read zstd.
+deb:
+  compression: gzip
+  # preinstall.sh runs useradd before the package is unpacked.
+  predepends:
+    - passwd
+rpm:
+  compression: gzip

@@ -1,0 +1,24 @@
+[Unit]
+Description=Arneb SQL query engine
+Documentation=https://arneb.io
+Wants=network-online.target
+After=network-online.target
+
+# Change a setting here with `systemctl edit arneb`: upgrades replace this file.
+# Only directives that systemd 239 (RHEL 8) knows.
+[Service]
+User=arneb
+Group=arneb
+WorkingDirectory=/var/lib/arneb
+ExecStart=/usr/bin/arneb serve --config /etc/arneb/arneb.toml
+Restart=on-failure
+LimitNOFILE=65536
+# Queries that outgrow their memory spill to TMPDIR. /tmp is often kept in
+# memory, so use /var/tmp. PrivateTmp gives the service its own /tmp and
+# /var/tmp, which systemd empties when the service stops, so a crash leaves no
+# spill files behind.
+Environment=TMPDIR=/var/tmp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -5391,7 +5391,8 @@ pub(crate) fn extract_scalar(arr: &ArrayRef, index: usize) -> Result<ScalarValue
         return extract_scalar(&materialized, index);
     }
 
-    if arr.is_null(index) {
+    // A `NullArray` has no validity buffer, so `is_null` is false for it.
+    if arr.data_type().is_null() || arr.is_null(index) {
         return Ok(ScalarValue::Null);
     }
     crate::aggregate::scalar_from_array(arr, index)
@@ -5653,6 +5654,12 @@ mod tests {
             ],
             vec![batch],
         ))
+    }
+
+    #[test]
+    fn extract_scalar_reads_a_null_array() {
+        let arr = arrow::array::new_null_array(&ArrowDataType::Null, 2);
+        assert_eq!(extract_scalar(&arr, 1).unwrap(), ScalarValue::Null);
     }
 
     #[test]

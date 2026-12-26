@@ -5,7 +5,9 @@ name: Python wheels
 # attaches them to the GitHub release of `tag`. Called by release.yml for each
 # release, with the tag and `attach`. Run it by hand without `attach` for a
 # test build (artifacts only), or with a tag and `attach` to (re)attach an
-# existing release's wheels. Publishing to PyPI is a job in release.yml.
+# existing release's wheels. A build that fails keeps only its own file off
+# the release; "Re-run failed jobs" adds it. Publishing to PyPI is a job in
+# release.yml, which needs all of them.
 on:
   workflow_call:
     inputs:
@@ -109,7 +111,9 @@ jobs:
   attach:
     name: Attach to the release
     needs: [wheel, sdist]
-    if: ${{ inputs.attach }}
+    # Also when some builds failed: attach the others. The run stays failed,
+    # so the PyPI job in release.yml does not start.
+    if: ${{ !cancelled() && inputs.attach }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -129,6 +133,7 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@v8
+        if: needs.sdist.result == 'success'
         with:
           name: sdist
           path: dist

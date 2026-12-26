@@ -811,3 +811,100 @@ async fn union_by_name_lets_empty_columns_and_case_differences_merge() {
         .to_string();
     assert!(message.contains("has both id and ID"), "{message}");
 }
+
+/// Writes one `k` per row; `nullable` is what the file declares.
+fn write_keys(path: &Path, rows: &[(i64, Option<i64>)], nullable: bool) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, nullable),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.1))),
+        ],
+    )
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// Writers declare a column NOT NULL when the rows at hand have no NULL, so
+/// files of one table differ in it. The files are read in name order.
+#[tokio::test]
+async fn parquet_files_may_differ_in_which_columns_allow_null() {
+    let strict: &[(i64, Option<i64>)] = &[(1, Some(50)), (2, Some(10))];
+    let with_null: &[(i64, Option<i64>)] = &[(3, None), (4, Some(30))];
+    let client = client(true).await;
+    let mut wrong = Vec::new();
+    for (case, files) in [
+        ("NOT NULL first", vec![(strict, false), (with_null, true)]),
+        ("NOT NULL last", vec![(with_null, true), (strict, false)]),
+        (
+            "NOT NULL twice, then a file without NULL that allows it",
+            vec![(strict, false), (&[(5, Some(7))], false), (with_null, true)],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (rows, nullable)) in files.iter().enumerate() {
+            write_keys(&dir.path().join(format!("{i}.parquet")), rows, *nullable);
+        }
+        let extra = usize::from(files.len() == 3);
+        let all = 4 + extra;
+        for by_name in ["", ", union_by_name => true"] {
+            let table = format!(
+                "read_parquet('{}/*.parquet'{by_name})",
+                dir.path().display()
+            );
+            for (sql, expected) in [
+                (
+                    "SELECT count(*), count(k) FROM t",
+                    vec![vec![all.to_string(), (all - 1).to_string()]],
+                ),
+                (
+                    "SELECT id FROM t WHERE k IS NULL",
+                    vec![vec!["3".to_string()]],
+                ),
+                (
+                    "SELECT id, k FROM t WHERE id IN (2, 3) ORDER BY id",
+                    vec![
+                        vec!["2".into(), "10".into()],
+                        vec!["3".into(), "NULL".into()],
+                    ],
+                ),
+                (
+                    "SELECT id FROM t ORDER BY k DESC NULLS FIRST LIMIT 1",
+                    vec![vec!["3".to_string()]],
+                ),
+                (
+                    "SELECT count(*) FROM t WHERE id NOT IN (SELECT k FROM t)",
+                    vec![vec!["0".to_string()]],
+                ),
+                (
+                    "SELECT count(*) FROM t a JOIN t b ON a.id = b.id WHERE coalesce(b.k, -1) = -1",
+                    vec![vec!["1".to_string()]],
+                ),
+            ] {
+                let sql = sql
+                    .replace("FROM t", &format!("FROM {table}"))
+                    .replace("JOIN t ", &format!("JOIN {table} "));
+                match client.simple_query(&sql).await {
+                    Ok(messages) if rows(&messages) == expected => {}
+                    Ok(messages) => wrong.push(format!(
+                        "{case}{by_name}: {sql}\n  {:?}, expected {expected:?}",
+                        rows(&messages)
+                    )),
+                    Err(e) => wrong.push(format!(
+                        "{case}{by_name}: {sql}\n  {}",
+                        e.as_db_error()
+                            .map_or(e.to_string(), |d| d.message().to_string())
+                    )),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -135,13 +135,35 @@ property isn't set, it matches columns by their current names.
 | Schema evolution resolved by field ID | ✅ |
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
-| File pruning from manifest column bounds / partition values | ❌ Planned follow-up |
+| File pruning from manifest column bounds / partition values | ✅ See [below](#file-pruning) |
 | Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
 | Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
 | Writes (`INSERT`, `CTAS`, `DELETE`, `MERGE`) | ❌ Read-only |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
+
+### File pruning
+
+The manifests hold each data file's partition values, and usually the lowest
+and highest value and the number of `NULL`s of its columns. A file whose entry
+shows that no row can pass the query's filters is not opened, and neither are
+delete files that only apply to such files.
+
+- **Filters**: comparisons of a column with a constant, `BETWEEN`, `IN`, and
+  `IS [NOT] NULL`, combined with `AND` / `OR`. The filters a join builds at run
+  time count too, when they are ready before the file is opened.
+- **Partition transforms**: `identity`, `year`, `month`, `day`, `hour`,
+  `truncate`, and `bucket` (`=` and `IN` only). You filter on the column
+  itself, as in `WHERE created_at >= DATE '2026-01-01'`. Each file is judged
+  by the partition spec it was written with.
+- **Not used**: bounds of a floating-point column unless the manifest says the
+  file has no NaN in it, and conditions that apply a function to the column.
+
+All manifests of the snapshot are still read when the scan is set up. With
+`--profile`, a scan that skipped files logs an `arneb::profile` event with
+`op="IcebergScan"`, `files`, and `skipped_files`. In distributed mode each
+worker logs the files it skipped itself.
 
 ### Row-level deletes
 

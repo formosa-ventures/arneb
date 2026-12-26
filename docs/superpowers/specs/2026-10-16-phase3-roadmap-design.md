@@ -485,3 +485,12 @@ GHCR (#615). For M4, MySQL same-catalog join pushdown landed, off by default
 `GROUP BY ROLLUP` on the pool (#603), and the SF100 spill smoke. Task-level
 retry (#248) and walking the production checklist on a real deployment are
 unchanged.
+
+**Status (2026-12-26, on main after v0.3.6):** the two M1 spill items left above
+are done: `DISTINCT` aggregates (#620) and `UNION`, `INTERSECT` and `EXCEPT`
+(#621) spill, and a `ROLLUP` streams its output with at most 256 grouping sets
+(#619, closing #603). A global `DISTINCT` next to other aggregates, or over
+several columns, still has to fit in the pool. Left for M1: the SF100 spill
+smoke. Iceberg delete files, listed as out of scope above, are read since #643.
+Task-level retry (#248) and walking the production checklist on a real
+deployment are unchanged.

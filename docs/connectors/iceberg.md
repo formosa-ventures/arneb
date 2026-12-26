@@ -80,7 +80,8 @@ property isn't set, it matches columns by their current names.
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
 | File pruning from manifest column bounds / partition values | ❌ Planned follow-up |
-| **Row-level deletes** (position or equality delete files) | ❌ The query fails with an error (see below) |
+| Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
+| Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
 | Writes (`INSERT`, `CTAS`, `DELETE`, `MERGE`) | ❌ Read-only |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
@@ -88,22 +89,27 @@ property isn't set, it matches columns by their current names.
 
 ### Row-level deletes
 
-A merge-on-read `DELETE`, `UPDATE`, or `MERGE` writes delete files that
-readers must apply. Arneb doesn't apply them yet. If it returned the data
-files alone, the result would include rows that were already deleted.
-Instead, when the pinned snapshot has any live delete file, the query fails:
+A merge-on-read `DELETE`, `UPDATE`, or `MERGE` leaves the data files as they
+are and writes delete files next to them. Arneb applies both kinds of format
+v2 while it scans:
 
-```
-ERROR: unsupported operation: Iceberg table datalake.ice.orders_deletes has position
-delete files in snapshot 4518039616381... (row-level deletes / merge-on-read ...);
-reading tables with delete files is not supported yet. Compact the table
-(e.g. Trino `ALTER TABLE ... EXECUTE optimize`) or rewrite it with
-copy-on-write to make it readable
-```
+- **Position deletes** (Trino, Spark) name rows by file and position.
+- **Equality deletes** (Flink upserts) name rows by the values of some
+  columns.
 
-A compaction that rewrites the data files, such as Trino's
-`ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files` with
-delete-file removal, makes the table readable again.
+The delete files a scan needs are read once per scan (on a worker: once per
+task) and kept in memory until it ends. They count towards the
+[query memory limit](/guide/configuration) and cannot spill: a query they do
+not fit fails with an out-of-memory error. Many delete files also make every
+scan slower, so compact such tables from time to time, for example with
+Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
+
+The row count the planner estimates with comes from the snapshot's
+`total-records`, which still counts deleted rows.
+
+A table with a live delete file Arneb cannot read (a format v3 deletion
+vector, an ORC or Avro delete file) fails with an error rather than return
+deleted rows. Compacting it makes it readable.
 
 ## Local Walkthrough
 
@@ -125,7 +131,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT * FROM datalake.ice.nation_evolved ORDER BY
 | `ice.nation` | Plain CTAS |
 | `ice.orders` | Identity-partitioned on `o_orderpriority` |
 | `ice.nation_evolved` | Promoted `int`→`bigint`, a renamed column, an added column, and several snapshots |
-| `ice.orders_deletes` | Has position delete files. Arneb rejects it until it's compacted |
+| `ice.orders_deletes` | Has position delete files |
 
 Design notes (why a native reader instead of `iceberg-rust`, scan planning,
 field-ID resolution) are in `openspec/changes/iceberg-connector/design.md`.

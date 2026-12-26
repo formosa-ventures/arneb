@@ -22,7 +22,7 @@ the v0.3.x work.
 
 ## After Phase 3
 
-Candidates for a later phase: Iceberg delete files and Iceberg writes, Delta
+Candidates for a later phase: Iceberg writes, Delta
 Lake, writes to PostgreSQL catalogs, task-level retry with exchange spooling,
 and more connectors (ClickHouse, Elasticsearch, ...).
 

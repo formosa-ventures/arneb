@@ -256,6 +256,12 @@ pub struct TableMetadata {
     pub current_snapshot_id: Option<i64>,
     /// Table properties.
     pub properties: HashMap<String, String>,
+    /// Top-level fields of every schema the table has had, by field ID, as
+    /// the current schema has them if it still does. An equality delete file
+    /// can compare a column that was dropped since.
+    pub all_fields: HashMap<i32, IcebergField>,
+    /// Whether each partition spec partitions at all, by spec ID.
+    pub partitioned_specs: HashMap<i32, bool>,
 }
 
 /// The metadata JSON as written; unknown fields are ignored.
@@ -270,10 +276,26 @@ struct RawMetadata {
     /// v1: the single schema.
     schema: Option<IcebergSchema>,
     #[serde(default)]
+    partition_specs: Vec<RawPartitionSpec>,
+    #[serde(default)]
     snapshots: Vec<Snapshot>,
     current_snapshot_id: Option<i64>,
     #[serde(default)]
     properties: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RawPartitionSpec {
+    spec_id: i32,
+    #[serde(default)]
+    fields: Vec<RawPartitionField>,
+}
+
+#[derive(Deserialize)]
+struct RawPartitionField {
+    #[serde(default)]
+    transform: String,
 }
 
 /// One entry of the `schema.name-mapping.default` property.
@@ -313,6 +335,13 @@ impl TableMetadata {
             Some(_) => {}
         }
 
+        let mut all_fields: HashMap<i32, IcebergField> = raw
+            .schemas
+            .iter()
+            .flat_map(|s| &s.fields)
+            .map(|f| (f.id, f.clone()))
+            .collect();
+
         // v2 uses `schemas` + `current-schema-id`; v1 has `schema` (and
         // optionally the v2 fields as well).
         let current_schema = match raw.current_schema_id {
@@ -326,8 +355,17 @@ impl TableMetadata {
                 .ok_or_else(|| bad("missing 'schema' / 'schemas'"))?,
         };
 
+        all_fields.extend(current_schema.fields.iter().map(|f| (f.id, f.clone())));
+
         Ok(Self {
             current_schema,
+            all_fields,
+            // A dropped partition field stays in a v1 spec as `void`.
+            partitioned_specs: raw
+                .partition_specs
+                .into_iter()
+                .map(|s| (s.spec_id, s.fields.iter().any(|f| f.transform != "void")))
+                .collect(),
             snapshots: raw.snapshots,
             // `-1` (v1 convention) and `null` both mean "no current snapshot".
             current_snapshot_id: raw.current_snapshot_id.filter(|id| *id != -1),

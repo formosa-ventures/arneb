@@ -2768,6 +2768,21 @@ fn settle_admitted(
     }
 }
 
+/// Reserves the state of an aggregate without GROUP BY. It is one group, so
+/// it cannot spill, and most of the time it is a few bytes: like a grace
+/// partition it goes past a full pool up to a small bound, or whatever else
+/// fills the pool (the other levels of a ROLLUP, a join) would fail it.
+fn reserve_global_state(
+    reservation: &mut crate::memory_pool::MemoryReservation,
+    accs: &[Box<dyn GroupedAccumulator>],
+) -> Result<(), ExecutionError> {
+    crate::agg_state_grace::reserve_partition(
+        reservation,
+        grouped_heap_bytes(accs),
+        crate::agg_state_grace::partition_bound(0),
+    )
+}
+
 /// A table of the first `admitted` groups of `gbh`, with the same ids
 /// (`None` when there are none). Used after [`admit_batch`] is refused.
 fn retain_admitted(
@@ -3369,7 +3384,7 @@ impl HashAggregateExec {
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reservation.try_resize(grouped_heap_bytes(&accs))?;
+            reserve_global_state(&mut reservation, &accs)?;
         }
 
         let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
@@ -4339,7 +4354,7 @@ async fn build_partial_groups_batch_aware(
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reservation.try_resize(grouped_heap_bytes(&accs))?;
+            reserve_global_state(&mut reservation, &accs)?;
         }
         return Ok(PartialGroups {
             gbh,
@@ -8540,6 +8555,65 @@ mod tests {
             Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
             Ok(_) => panic!("expected ResourceExhausted under a tight pool, got Ok"),
         }
+    }
+
+    /// The levels keep their state until their output, so together they can
+    /// fill the pool. The grand total cannot spill and still gets its few
+    /// bytes; one that is not small fails.
+    #[tokio::test]
+    async fn rollup_grand_total_fits_in_a_full_pool() {
+        use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        let run = |value: String| async move {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                ArrowDataType::Utf8,
+                false,
+            )]));
+            let values: ArrayRef = Arc::new(StringArray::from(vec![value]));
+            let column = PlanExpr::Column {
+                index: 0,
+                name: "a".to_string(),
+                span: None,
+            };
+            let info = |name: &str, data_type| ColumnInfo {
+                name: name.to_string(),
+                data_type,
+                nullable: true,
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let mut others = MemoryConsumer::new("others").register(pool.clone());
+            others.grow(1 << 20);
+            let rollup = RollupAggregateExec {
+                input: Arc::new(crate::test_support::CountingSource {
+                    batches: vec![RecordBatch::try_new(schema, vec![values]).unwrap()],
+                    execute_count: Default::default(),
+                }),
+                group_by: vec![PlanExpr::Literal {
+                    value: ScalarValue::Int64(1),
+                    span: None,
+                }],
+                aggr_exprs: vec![PlanExpr::Function {
+                    order_by: None,
+                    name: "MAX".to_string(),
+                    args: vec![column],
+                    distinct: false,
+                    span: None,
+                }],
+                output_schema: vec![
+                    info("k", DataType::Int64),
+                    info("m", DataType::Utf8),
+                    info("g", DataType::Int64),
+                ],
+                memory_pool: pool,
+            };
+            let batches = collect_stream(rollup.execute(0).await?).await;
+            Ok::<_, ExecutionError>(batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>())
+        };
+        assert_eq!(run("x".to_string()).await.unwrap(), 2);
+        assert!(matches!(
+            run("x".repeat(1 << 20)).await,
+            Err(ExecutionError::ResourceExhausted(_))
+        ));
     }
 
     /// The output is built as the consumer pulls: before its first batch the

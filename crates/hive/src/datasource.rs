@@ -12,6 +12,7 @@
 //! location; a partitioned table lists the files of each partition
 //! registered in HMS, at that partition's own location.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::ObjectStore;
+use parquet::schema::types::SchemaDescriptor;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -33,7 +35,7 @@ use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{adapt_batch, remap_filter, ColumnSource};
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{DataSource, DynamicFilterDomain, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::orc;
@@ -310,9 +312,10 @@ impl HiveDataSource {
         ))
     }
 
-    /// Scan one split of a Parquet file of a partitioned table: read the
-    /// projected data columns, append the file's partition values.
-    async fn scan_partitioned_parquet(
+    /// Scan one split of a Parquet file. The data columns the file has (see
+    /// [`parquet_roots`]) are cast to the table's types, the others read as
+    /// NULL; partition columns have the file's partition values.
+    async fn scan_parquet(
         &self,
         ctx: &ScanContext,
         file: &HiveFile,
@@ -321,48 +324,81 @@ impl HiveDataSource {
         split_idx: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let n_data = self.column_schema.len() - self.partition_column_count;
-        let mut roots: Vec<usize> = projection.iter().copied().filter(|&i| i < n_data).collect();
+        let builder = parquet_scan::open_parquet_builder(&file.store, &file.path).await?;
+        let data_roots = parquet_roots(builder.parquet_schema(), &self.column_schema[..n_data]);
+        // `None` for a partition column too: its value comes from the
+        // partition, even when the file has a column of that name.
+        let file_root_of = |i: usize| data_roots.get(i).copied().flatten();
+        let mut roots: Vec<usize> = projection.iter().filter_map(|&i| file_root_of(i)).collect();
         roots.sort_unstable();
         roots.dedup();
         let sources: Vec<ColumnSource> = projection
             .iter()
-            .map(|&i| match i.checked_sub(n_data) {
-                None => ColumnSource::File(roots.binary_search(&i).unwrap_or_default()),
-                Some(p) => ColumnSource::Constant(file.partition_values[p].clone()),
+            .map(|&i| match (i.checked_sub(n_data), file_root_of(i)) {
+                (Some(p), _) => ColumnSource::Constant(file.partition_values[p].clone()),
+                (None, Some(root)) => {
+                    ColumnSource::File(roots.binary_search(&root).unwrap_or_default())
+                }
+                (None, None) => ColumnSource::Null,
             })
             .collect();
-        // Filters on partition columns stay above the scan.
-        let data_filters: Vec<PlanExpr> = ctx
-            .filters
-            .iter()
-            .filter_map(|f| remap_filter(f, &|i| (i < n_data).then_some(i)))
-            .collect();
-        // Same for dynamic filter domains: data columns keep their index in
-        // the file, partition columns are not in it.
-        let data_domains: Vec<_> = ctx
-            .dynamic_filter_domains
-            .iter()
-            .filter(|d| d.column_index < n_data)
-            .cloned()
-            .collect();
-        let builder = parquet_scan::open_parquet_builder(&file.store, &file.path).await?;
-        let buffer_bytes =
-            parquet_scan::split_buffer_bytes(
-                builder.metadata(),
-                Some(&roots),
-                split_idx,
-                self.splits_per_file,
-            ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&data_filters);
+        // Filters and dynamic filter domains are pushed only on columns the
+        // file has with the table's type: the row-group statistics and the
+        // Parquet predicates are compared with values of that type. The
+        // others stay above the scan.
+        let file_fields = builder.schema().fields();
+        let pushed_root_of = |i: usize| -> Option<usize> {
+            let root = file_root_of(i)?;
+            let table_type: ArrowDataType = self.column_schema[i].data_type.clone().into();
+            (file_fields.get(root)?.data_type() == &table_type).then_some(root)
+        };
+        // Nothing to map when every column has the table's index in the file
+        // too. This saves a copy for every split of a dynamic filter's IN
+        // list, which can hold hundreds of thousands of keys.
+        let same_columns = (0..self.column_schema.len()).all(|i| pushed_root_of(i) == Some(i));
+        let (filters, domains): (Cow<[PlanExpr]>, Cow<[DynamicFilterDomain]>) = if same_columns {
+            (
+                Cow::from(&ctx.filters),
+                Cow::from(&ctx.dynamic_filter_domains),
+            )
+        } else {
+            let filters = ctx
+                .filters
+                .iter()
+                .filter_map(|f| remap_filter(f, &pushed_root_of));
+            let domains = ctx.dynamic_filter_domains.iter().filter_map(|d| {
+                Some(DynamicFilterDomain {
+                    column_index: pushed_root_of(d.column_index)?,
+                    ..d.clone()
+                })
+            });
+            (filters.collect(), domains.collect())
+        };
+        let buffer_bytes = parquet_scan::split_buffer_bytes(
+            builder.metadata(),
+            Some(&roots),
+            split_idx,
+            self.splits_per_file,
+        ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
             &file.path,
-            &data_filters,
-            &data_domains,
+            &filters,
+            &domains,
             Some(&roots),
             ctx.batch_size,
             split_idx,
             self.splits_per_file,
         )?;
+
+        // True pipelined streaming: yield Parquet batches as they're
+        // produced instead of collecting the whole partition's output
+        // into a Vec first. The earlier `collect → stream_from_batches`
+        // path held an entire partition's worth of decoded Arrow
+        // batches in memory before the downstream operator saw the
+        // first row — for a 6M-row lineitem scan with 7 projected
+        // columns that's ~336 MB per query, which dominated the
+        // single-table-aggregate work-memory delta vs Trino.
         let schema = output_schema.clone();
         let path = file.path.to_string();
         let stream = ParquetBatchStream::new(output_schema, stream, path.clone()).with_adapter(
@@ -449,41 +485,9 @@ impl DataSource for HiveDataSource {
                 })
                 .await
             }
-            HiveFileFormat::Parquet if self.partition_column_count > 0 => {
-                self.scan_partitioned_parquet(ctx, file, &projection, output_schema, split_idx)
-                    .await
-            }
             HiveFileFormat::Parquet => {
-                let file_path = &file.path;
-                let builder = parquet_scan::open_parquet_builder(&file.store, file_path).await?;
-                let buffer_bytes =
-                    parquet_scan::split_buffer_bytes(
-                        builder.metadata(),
-                        ctx.projection.as_deref(),
-                        split_idx,
-                        self.splits_per_file,
-                    ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
-                let stream = parquet_scan::build_split_stream(
-                    builder,
-                    file_path,
-                    &ctx.filters,
-                    &ctx.dynamic_filter_domains,
-                    ctx.projection.as_deref(),
-                    ctx.batch_size,
-                    split_idx,
-                    self.splits_per_file,
-                )?;
-
-                // True pipelined streaming: yield Parquet batches as they're
-                // produced instead of collecting the whole partition's output
-                // into a Vec first. The earlier `collect → stream_from_batches`
-                // path held an entire partition's worth of decoded Arrow
-                // batches in memory before the downstream operator saw the
-                // first row — for a 6M-row lineitem scan with 7 projected
-                // columns that's ~336 MB per query, which dominated the
-                // single-table-aggregate work-memory delta vs Trino.
-                let stream = ParquetBatchStream::new(output_schema, stream, file_path.to_string());
-                Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
+                self.scan_parquet(ctx, file, &projection, output_schema, split_idx)
+                    .await
             }
         }
     }
@@ -695,6 +699,42 @@ fn default_partition_location(
         location.push_str(&escape_path_name(value));
     }
     location
+}
+
+/// The root column of a Parquet file each of the table's `data_columns` is
+/// read from, `None` for one the file does not have.
+///
+/// Columns are matched by name, ignoring case; of file columns that differ
+/// only in case the one spelled as in the table is taken, else the first.
+/// A file with only positional names (`_col0`, `_col1`, ...), none of them a
+/// column of the table, is matched by position.
+fn parquet_roots(file: &SchemaDescriptor, data_columns: &[ColumnInfo]) -> Vec<Option<usize>> {
+    let file_columns = file.root_schema().get_fields();
+    let mut exact = HashMap::new();
+    let mut any_case = HashMap::new();
+    for (root, column) in file_columns.iter().enumerate() {
+        exact.entry(column.name()).or_insert(root);
+        any_case.entry(column.name().to_lowercase()).or_insert(root);
+    }
+    let by_name: Vec<Option<usize>> = data_columns
+        .iter()
+        .map(|c| {
+            exact
+                .get(c.name.as_str())
+                .or_else(|| any_case.get(&c.name.to_lowercase()))
+                .copied()
+        })
+        .collect();
+    let positional = by_name.iter().all(Option::is_none)
+        && file_columns
+            .iter()
+            .all(|c| orc::is_positional_name(c.name()));
+    if positional {
+        return (0..data_columns.len())
+            .map(|i| (i < file_columns.len()).then_some(i))
+            .collect();
+    }
+    by_name
 }
 
 /// Convert `ColumnInfo` slice to an Arrow schema.

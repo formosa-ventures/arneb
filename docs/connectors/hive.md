@@ -58,6 +58,17 @@ Both formats are read-only and share the same file listing, splitting and
 projection. Hidden files and directories (names starting with `.` or `_`, e.g.
 `_SUCCESS`, `.trino-staging/`) are skipped.
 
+### Parquet
+
+- **Column mapping** is by name, case-insensitively, as in Trino. The position of a
+  column in a file does not matter, so files written before a column was dropped, or
+  by a writer with another column order, are read correctly. A renamed column reads as
+  NULL from files written before the rename. Files with the positional names of old
+  Hive versions (`_col0`, `_col1`, ...) are mapped by position.
+- **Missing columns** (added to the table after a file was written) read as NULL.
+- **Type differences**: a column that has another type in the file is cast to the
+  table's type. A value that does not fit is an error, never NULL.
+
 ### ORC
 
 - **Column mapping** is by name, case-insensitively. Files written by old Hive

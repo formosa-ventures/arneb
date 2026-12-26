@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Date32Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef, Date32Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
     TimestampMicrosecondArray,
 };
-use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, TimeUnit};
+use arrow::datatypes::{DataType as ArrowDataType, Field, Int32Type, Schema, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
@@ -17,9 +17,10 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
+use arneb_common::{BloomFilter, Domain};
 use arneb_connectors::storage::StorageRegistry;
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{DataSource, DynamicFilterDomain, ScanContext};
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 
@@ -478,6 +479,286 @@ async fn parquet_partitioned_table_reads_values_from_paths() {
         .with_projection(vec![1, 0])
         .with_filters(vec![eq(1, "p", ScalarValue::Int32(2))]);
     assert_eq!(scan_rows(&ds, ctx).await, vec!["1|10", "2|20"]);
+}
+
+/// A batch of INTEGER columns.
+fn ints(columns: &[(&str, &[i32])]) -> RecordBatch {
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|(name, _)| Field::new(*name, ArrowDataType::Int32, true))
+        .collect();
+    let arrays = columns
+        .iter()
+        .map(|(_, values)| Arc::new(Int32Array::from(values.to_vec())) as ArrayRef)
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+}
+
+/// A Parquet table with the data columns `columns` and one file per batch:
+/// first with every file in the table's directory, then with a partition
+/// `p` for each file. `p` comes after the data columns.
+async fn parquet_tables(
+    files: &[RecordBatch],
+    columns: &[ColumnInfo],
+) -> [(&'static str, Arc<dyn DataSource>); 2] {
+    let t = Table::new();
+    let mut partitions = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        t.put(&format!("w/flat/{i}.parquet"), parquet_bytes(file))
+            .await;
+        t.put(&format!("w/parts/p={i}/0.parquet"), parquet_bytes(file))
+            .await;
+        partitions.push(partition(
+            &[&i.to_string()],
+            &format!("s3://lake/w/parts/p={i}"),
+        ));
+    }
+    let table = |location: &str| {
+        HiveTableProvider::new(
+            columns.to_vec(),
+            location.to_string(),
+            PARQUET_INPUT.to_string(),
+        )
+    };
+    let parts = table("s3://lake/w/parts")
+        .with_partition_columns(vec![col("p", DataType::Int32)])
+        .with_partitions(partitions);
+    [
+        ("flat", t.open("flat", table("s3://lake/w/flat")).await),
+        ("partitioned", t.open("parts", parts).await),
+    ]
+}
+
+/// A scan of the columns `projection` with the condition `name = value`, in
+/// each form a condition can reach a scan: a filter of the query, and the
+/// keys of a join as a list or as a Bloom filter.
+fn conditions(
+    projection: &[usize],
+    index: usize,
+    name: &str,
+    value: ScalarValue,
+) -> [(&'static str, ScanContext); 3] {
+    let ctx = || ScanContext::default().with_projection(projection.to_vec());
+    let keys = PlanExpr::InList {
+        expr: Box::new(PlanExpr::Column {
+            index,
+            name: name.to_string(),
+            span: None,
+        }),
+        list: vec![PlanExpr::Literal {
+            value: value.clone(),
+            span: None,
+        }],
+        negated: false,
+        span: None,
+    };
+    let mut bloom = BloomFilter::with_fixed_params();
+    bloom.insert(&value);
+    let domain = DynamicFilterDomain {
+        column_index: index,
+        column_name: name.to_string(),
+        domain: Domain::Bloom(bloom),
+    };
+    [
+        ("filter", ctx().with_filters(vec![eq(index, name, value)])),
+        ("join keys", ctx().with_filters(vec![keys])),
+        (
+            "Bloom filter",
+            ctx().with_dynamic_filter_domains(vec![domain]),
+        ),
+    ]
+}
+
+/// The table's columns are `id` and `b`. Its files were written before the
+/// column `a` was dropped, by a writer with another column order, and with a
+/// column the catalog leaves out because it does not support the type.
+#[tokio::test]
+async fn parquet_columns_are_found_by_name() {
+    let tags = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(7), Some(8)])]);
+    let with_tags = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int32, true),
+            Field::new("tags", tags.data_type().clone(), true),
+            Field::new("b", ArrowDataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![3])),
+            Arc::new(tags),
+            Arc::new(Int32Array::from(vec![300])),
+        ],
+    )
+    .unwrap();
+    let files = [
+        ints(&[("id", &[1]), ("a", &[10]), ("b", &[100])]),
+        ints(&[("b", &[200]), ("id", &[2])]),
+        with_tags,
+    ];
+    let columns = [col("id", DataType::Int32), col("b", DataType::Int32)];
+    for (layout, ds) in parquet_tables(&files, &columns).await {
+        for (projection, expected) in [
+            (vec![0, 1], ["1|100", "2|200", "3|300"]),
+            (vec![1], ["100", "200", "300"]),
+            (vec![0], ["1", "2", "3"]),
+            (vec![1, 0], ["100|1", "200|2", "300|3"]),
+            (vec![1, 0, 1], ["100|1|100", "200|2|200", "300|3|300"]),
+        ] {
+            let ctx = ScanContext::default().with_projection(projection.clone());
+            assert_eq!(
+                try_scan_rows(&ds, ctx).await,
+                Ok(expected.map(String::from).to_vec()),
+                "{layout}, projection {projection:?}"
+            );
+        }
+    }
+}
+
+/// A pushed condition reads the column of that name too, both for the row
+/// groups it skips and for the rows it drops. `a` is where the table has
+/// `b`, and none of its values fits.
+#[tokio::test]
+async fn parquet_conditions_read_the_column_of_that_name() {
+    let files = [ints(&[
+        ("id", &[1, 2, 3]),
+        ("a", &[10, 20, 30]),
+        ("b", &[100, 200, 300]),
+    ])];
+    let columns = [col("id", DataType::Int32), col("b", DataType::Int32)];
+    for (layout, ds) in parquet_tables(&files, &columns).await {
+        for (what, ctx) in conditions(&[0, 1], 1, "b", ScalarValue::Int32(200)) {
+            assert_eq!(
+                try_scan_rows(&ds, ctx).await,
+                Ok(vec!["2|200".to_string()]),
+                "{layout}, {what}"
+            );
+        }
+    }
+}
+
+/// `b` was added to the table after the first file was written.
+#[tokio::test]
+async fn parquet_column_missing_in_a_file_is_null() {
+    let files = [ints(&[("id", &[1])]), ints(&[("id", &[2]), ("b", &[200])])];
+    let columns = [col("id", DataType::Int32), col("b", DataType::Int32)];
+    for (layout, ds) in parquet_tables(&files, &columns).await {
+        for (projection, expected) in [
+            (vec![0, 1], ["1|NULL", "2|200"]),
+            (vec![1], ["200", "NULL"]),
+            (vec![1, 0], ["200|2", "NULL|1"]),
+        ] {
+            let ctx = ScanContext::default().with_projection(projection.clone());
+            assert_eq!(
+                try_scan_rows(&ds, ctx).await,
+                Ok(expected.map(String::from).to_vec()),
+                "{layout}, projection {projection:?}"
+            );
+        }
+
+        for (what, ctx) in conditions(&[0, 1], 0, "id", ScalarValue::Int32(1)) {
+            assert_eq!(
+                try_scan_rows(&ds, ctx).await,
+                Ok(vec!["1|NULL".to_string()]),
+                "{layout}, {what} on a column every file has"
+            );
+        }
+        // Nothing to push into the first file: its row may come back, the
+        // filter or the join above the scan drops it.
+        for (what, ctx) in conditions(&[0, 1], 1, "b", ScalarValue::Int32(200)) {
+            let mut rows = try_scan_rows(&ds, ctx).await.unwrap();
+            rows.retain(|row| row != "1|NULL");
+            assert_eq!(rows, ["2|200"], "{layout}, {what} on the added column");
+        }
+    }
+}
+
+/// The file has `ID` and `Name`, and `id` is INTEGER in the file and BIGINT
+/// in the table.
+#[tokio::test]
+async fn parquet_names_match_in_any_case_and_types_widen() {
+    for (layout, ds) in parquet_tables(&[people(&[1, 2, 3])], &people_columns()).await {
+        let ctx = || ScanContext::default().with_projection(vec![1, 0]);
+        assert_eq!(
+            try_scan_rows(&ds, ctx()).await,
+            Ok(["NULL|3", "n1|1", "n2|2"].map(String::from).to_vec()),
+            "{layout}"
+        );
+        let stream = ds.scan(&ctx(), 0).await.unwrap();
+        for batch in collect_stream(stream).await.unwrap() {
+            assert_eq!(
+                batch.column(1).data_type(),
+                &ArrowDataType::Int64,
+                "{layout}"
+            );
+        }
+        // Pushed into the file or not, no row that passes may get lost.
+        for (what, ctx) in conditions(&[1, 0], 0, "id", ScalarValue::Int64(2)) {
+            let mut rows = try_scan_rows(&ds, ctx).await.unwrap();
+            rows.retain(|row| row == "n2|2");
+            assert_eq!(rows, ["n2|2"], "{layout}, {what} on the widened column");
+        }
+    }
+}
+
+#[tokio::test]
+async fn parquet_positional_hive_column_names_map_by_position() {
+    let files = [ints(&[("_col0", &[7]), ("_col1", &[70])])];
+    let columns = [col("k", DataType::Int32), col("v", DataType::Int32)];
+    for (layout, ds) in parquet_tables(&files, &columns).await {
+        let ctx = ScanContext::default().with_projection(vec![1, 0]);
+        assert_eq!(
+            try_scan_rows(&ds, ctx).await,
+            Ok(vec!["70|7".to_string()]),
+            "{layout}"
+        );
+    }
+}
+
+/// Some writers also put the partition column into the file; the value of
+/// the partition counts.
+/// A file with exactly the table's columns: conditions still drop rows inside
+/// the scan, not only above it.
+#[tokio::test]
+async fn parquet_conditions_are_pushed_when_the_columns_are_the_same() {
+    let files = [ints(&[("id", &[1, 2, 3]), ("b", &[100, 200, 300])])];
+    let columns = [col("id", DataType::Int32), col("b", DataType::Int32)];
+    for (layout, ds) in parquet_tables(&files, &columns).await {
+        for (what, ctx) in conditions(&[0, 1], 1, "b", ScalarValue::Int32(200)) {
+            assert_eq!(scan_rows(&ds, ctx).await, ["2|200"], "{layout}, {what}");
+        }
+    }
+}
+
+/// Of file columns that differ only in case, the one spelled as in the table
+/// is read, else the first.
+#[tokio::test]
+async fn parquet_exact_spelling_wins_over_another_case() {
+    let files = [
+        ints(&[("ID", &[-1]), ("id", &[1])]),
+        ints(&[("Id", &[2]), ("ID", &[-2])]),
+    ];
+    for (layout, ds) in parquet_tables(&files, &[col("id", DataType::Int32)]).await {
+        let ctx = ScanContext::default().with_projection(vec![0]);
+        assert_eq!(scan_rows(&ds, ctx).await, ["1", "2"], "{layout}");
+    }
+}
+
+/// A file of an old Hive version, written before `v` was added.
+#[tokio::test]
+async fn parquet_positional_file_with_fewer_columns_reads_null() {
+    let columns = [col("k", DataType::Int32), col("v", DataType::Int32)];
+    for (layout, ds) in parquet_tables(&[ints(&[("_col0", &[7])])], &columns).await {
+        let ctx = ScanContext::default().with_projection(vec![0, 1]);
+        assert_eq!(scan_rows(&ds, ctx).await, ["7|NULL"], "{layout}");
+    }
+}
+
+#[tokio::test]
+async fn parquet_partition_value_wins_over_a_file_column() {
+    let files = [ints(&[("p", &[99]), ("id", &[1])])];
+    let [_, (_, ds)] = parquet_tables(&files, &[col("id", DataType::Int32)]).await;
+    assert_eq!(
+        try_scan_rows(&ds, ScanContext::default()).await,
+        Ok(vec!["1|0".to_string()])
+    );
 }
 
 #[tokio::test]

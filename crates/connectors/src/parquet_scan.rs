@@ -5,7 +5,8 @@
 //! file with row-group pruning, `RowFilter` predicate pushdown, projection
 //! pushdown, and the scan batch size applied. Output batches are streamed
 //! (never collected per partition), optionally through a per-batch adapter
-//! (Iceberg uses it to cast promoted columns and null-fill added ones).
+//! (Hive and Iceberg use it to cast promoted columns and null-fill added
+//! ones).
 
 use std::fmt;
 use std::pin::Pin;
@@ -127,8 +128,8 @@ pub async fn open_named_parquet_builder(
 /// sub-partition and build its stream.
 ///
 /// - `filters` and `dynamic_domains` reference **file root column indices**
-///   (for Hive and registered files the table schema equals the file schema;
-///   Iceberg remaps by field ID). They are mapped to the leaf indices the
+///   (for registered files the table schema equals the file schema; Hive maps
+///   by name, Iceberg by field ID). They are mapped to the leaf indices the
 ///   Parquet pushdown works on here; one on a nested root is not pushed
 ///   (see [`roots_to_leaves`]).
 /// - `projection_roots`: file root columns to return, in this order and as

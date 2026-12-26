@@ -192,8 +192,8 @@ fn can_read_as(file: &ArrowDataType, table: &ArrowDataType) -> bool {
     }
 }
 
-/// Old Hive versions name ORC columns `_col0`, `_col1`, ...
-fn is_positional_name(name: &str) -> bool {
+/// Old Hive versions name the columns of a file `_col0`, `_col1`, ...
+pub(crate) fn is_positional_name(name: &str) -> bool {
     name.strip_prefix("_col")
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }

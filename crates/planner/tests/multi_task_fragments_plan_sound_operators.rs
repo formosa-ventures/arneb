@@ -257,7 +257,7 @@ fn tpcds_q23b_customer_joins_remain_parallel() {
                 }
             }
         }
-        for child in plan_inputs(plan) {
+        for child in arneb_planner::plan_children(plan) {
             customer_join_keys(child, found);
         }
     }
@@ -891,7 +891,7 @@ fn misplaced_references(
         }
         _ => {}
     }
-    for input in plan_inputs(plan) {
+    for input in arneb_planner::plan_children(plan) {
         misplaced_references(input, fragment, found);
     }
 }
@@ -956,41 +956,6 @@ fn column_references(expr: &PlanExpr) -> Vec<(usize, String)> {
         found.push((index, name[..end].to_string()));
     }
     found
-}
-
-fn plan_inputs(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
-    use LogicalPlan as L;
-    match plan {
-        L::Projection { input, .. }
-        | L::Filter { input, .. }
-        | L::Aggregate { input, .. }
-        | L::RollupAggregate { input, .. }
-        | L::Sort { input, .. }
-        | L::Limit { input, .. }
-        | L::Explain { input, .. }
-        | L::PartialAggregate { input, .. }
-        | L::FinalAggregate { input, .. }
-        | L::Distinct { input }
-        | L::Window { input, .. }
-        | L::AssignUniqueId { input, .. }
-        | L::ProjectSet { input, .. } => vec![input],
-        L::Join { left, right, .. }
-        | L::SemiJoin { left, right, .. }
-        | L::AntiJoin { left, right, .. }
-        | L::Intersect { left, right, .. }
-        | L::Except { left, right, .. } => vec![left, right],
-        L::ScalarSubquery { subplan, .. } => vec![subplan],
-        L::UnionAll { inputs } => inputs.iter().collect(),
-        L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => vec![source],
-        L::CreateView { plan, .. } => vec![plan],
-        L::TableScan { .. }
-        | L::ExchangeNode { .. }
-        | L::CreateTable { .. }
-        | L::DropTable { .. }
-        | L::DeleteFrom { .. }
-        | L::DropView { .. }
-        | L::OneRow => vec![],
-    }
 }
 
 async fn assert_shapes_plan_sound_fragments(names: &[&str]) {

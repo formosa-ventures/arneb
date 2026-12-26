@@ -171,7 +171,8 @@ fn push_exprs<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a PlanExpr>) {
         | L::CreateView { .. }
         | L::DropView { .. }
         | L::AssignUniqueId { .. }
-        | L::OneRow => {}
+        | L::OneRow
+        | L::EmptyRelation { .. } => {}
     }
 }
 

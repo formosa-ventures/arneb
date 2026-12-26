@@ -31,7 +31,11 @@ impl LogicalOptimizer {
 
     /// Creates an optimizer with the default rule set.
     pub fn default_rules() -> Self {
-        Self::new(vec![Box::new(SimplifyFilters), Box::new(ConstantFolding)])
+        Self::new(vec![
+            Box::new(SimplifyFilters),
+            Box::new(EvaluateZeroLimit),
+            Box::new(ConstantFolding),
+        ])
     }
 
     /// Applies all rules in sequence.
@@ -43,6 +47,109 @@ impl LogicalOptimizer {
             Ok(plan)
         })
     }
+}
+
+// ===========================================================================
+// EvaluateZeroLimit
+// ===========================================================================
+
+/// Discard unused inputs before data source registration and fragmentation.
+/// Runs after `SimplifyFilters` to also handle `WHERE false` and `WHERE NULL`.
+struct EvaluateZeroLimit;
+
+impl LogicalRule for EvaluateZeroLimit {
+    fn name(&self) -> &str {
+        "EvaluateZeroLimit"
+    }
+
+    fn optimize(&self, mut plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
+        fold_zero_limits(&mut plan);
+
+        Ok(plan)
+    }
+}
+
+fn fold_zero_limits(plan: &mut LogicalPlan) {
+    use LogicalPlan as L;
+
+    match plan {
+        // OFFSET cannot change the result of LIMIT 0.
+        L::Limit {
+            input,
+            limit: Some(0),
+            ..
+        } => {
+            *plan = L::EmptyRelation {
+                schema: input.schema(),
+            };
+        }
+
+        // The engine resolves scalar subqueries in these expressions separately.
+        L::Projection { input, exprs, .. } => {
+            fold_zero_limits(input);
+            exprs.iter_mut().for_each(fold_scalar_subqueries);
+        }
+        L::Filter { input, predicate } => {
+            fold_zero_limits(input);
+            fold_scalar_subqueries(predicate);
+        }
+        L::ProjectSet { input, srfs, .. } => {
+            fold_zero_limits(input);
+
+            for (_, expr) in srfs {
+                fold_scalar_subqueries(expr);
+            }
+        }
+
+        L::Sort { input, .. }
+        | L::Limit { input, .. }
+        | L::Explain { input, .. }
+        | L::Distinct { input }
+        | L::Aggregate { input, .. }
+        | L::RollupAggregate { input, .. }
+        | L::PartialAggregate { input, .. }
+        | L::FinalAggregate { input, .. }
+        | L::Window { input, .. }
+        | L::AssignUniqueId { input, .. }
+        | L::ScalarSubquery { subplan: input }
+        | L::CreateTableAsSelect { source: input, .. }
+        | L::InsertInto { source: input, .. }
+        | L::DeleteFrom {
+            keep: Some(input), ..
+        }
+        | L::CreateView { plan: input, .. } => fold_zero_limits(input),
+
+        L::Join { left, right, .. }
+        | L::SemiJoin { left, right, .. }
+        | L::AntiJoin { left, right, .. }
+        | L::Intersect { left, right }
+        | L::Except { left, right } => {
+            fold_zero_limits(left);
+            fold_zero_limits(right);
+        }
+        L::UnionAll { inputs } => inputs.iter_mut().for_each(fold_zero_limits),
+
+        L::TableScan { .. }
+        | L::ExchangeNode { .. }
+        | L::CreateTable { .. }
+        | L::DropTable { .. }
+        | L::DeleteFrom { keep: None, .. }
+        | L::DropView { .. }
+        | L::OneRow
+        | L::EmptyRelation { .. } => {}
+    }
+}
+
+fn fold_scalar_subqueries(expr: &mut PlanExpr) {
+    let original = std::mem::replace(expr, PlanExpr::Wildcard);
+
+    *expr = crate::analyzer::type_coercion::walk_expr(original, &mut |mut node| {
+        if let PlanExpr::ScalarSubquery { subplan, .. } = &mut node {
+            fold_zero_limits(subplan);
+        }
+
+        node
+    });
 }
 
 // ===========================================================================

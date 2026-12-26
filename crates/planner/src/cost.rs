@@ -347,6 +347,7 @@ pub fn estimated_cardinality(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
 
         // Synthetic single-row source (`SELECT 1`, `SELECT 1 + 1`).
         LogicalPlan::OneRow => 1.0,
+        LogicalPlan::EmptyRelation { .. } => 0.0,
     };
     clamp(raw)
 }

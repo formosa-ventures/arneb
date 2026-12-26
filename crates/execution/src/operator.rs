@@ -629,8 +629,38 @@ pub(crate) fn prepend_batches(
 }
 
 // ===========================================================================
-// OneRowExec
+// EmptyExec and OneRowExec
 // ===========================================================================
+
+/// An empty stream with the eliminated input's schema.
+#[derive(Debug)]
+pub(crate) struct EmptyExec {
+    pub(crate) schema: Vec<ColumnInfo>,
+}
+
+#[async_trait]
+impl ExecutionPlan for EmptyExec {
+    fn can_reexecute(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    async fn execute(
+        &self,
+        _partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let schema = crate::datasource::column_info_to_arrow_schema(&self.schema);
+
+        Ok(stream_from_batches(schema, vec![]))
+    }
+
+    fn display_name(&self) -> &str {
+        "EmptyExec"
+    }
+}
 
 /// Emits exactly one empty (zero-column) row. Backs the synthetic FROM
 /// source planner builds for `SELECT <expr>, ...` queries without a

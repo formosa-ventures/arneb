@@ -1190,6 +1190,11 @@ pub enum LogicalPlan {
     /// surrounding `Projection` evaluates literal/constant expressions
     /// against this one-row batch to produce the actual output.
     OneRow,
+    /// No rows, with the output columns of the eliminated plan.
+    EmptyRelation {
+        /// Columns visible to parent operators and clients.
+        schema: Vec<ColumnInfo>,
+    },
     /// Evaluates the set-returning functions of a `SELECT` list (`unnest`,
     /// `generate_subscripts`). Each input row yields `max(len_i)` rows,
     /// the input columns repeated, followed by one column per SRF; shorter
@@ -1449,6 +1454,7 @@ impl LogicalPlan {
             | LogicalPlan::Except { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::AssignUniqueId { .. }
+            | LogicalPlan::EmptyRelation { .. }
             | LogicalPlan::OneRow => false,
         }
     }
@@ -1484,7 +1490,9 @@ impl LogicalPlan {
 
     fn node_schema(&self) -> Vec<ColumnInfo> {
         match self {
-            LogicalPlan::TableScan { schema, .. } => schema.clone(),
+            LogicalPlan::TableScan { schema, .. } | LogicalPlan::EmptyRelation { schema } => {
+                schema.clone()
+            }
             LogicalPlan::Projection { schema, .. } => schema.clone(),
             LogicalPlan::ProjectSet { schema, .. } => schema.clone(),
             LogicalPlan::Filter { input, .. } => input.schema(),
@@ -1969,6 +1977,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             fmt_plan(input, f, indent + 1)
         }
         LogicalPlan::OneRow => writeln!(f, "{pad}OneRow"),
+        LogicalPlan::EmptyRelation { .. } => writeln!(f, "{pad}EmptyRelation"),
         LogicalPlan::ProjectSet { input, srfs, .. } => {
             let calls: Vec<String> = srfs.iter().map(|(k, e)| k.display(e)).collect();
             writeln!(f, "{pad}ProjectSet: [{}]", calls.join(", "))?;

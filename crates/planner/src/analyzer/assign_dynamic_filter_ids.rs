@@ -146,7 +146,7 @@ fn rewrite(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> LogicalPlan {
 fn recurse_children(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> LogicalPlan {
     use LogicalPlan as L;
     match plan {
-        L::TableScan { .. } | L::ExchangeNode { .. } | L::OneRow => plan,
+        L::TableScan { .. } | L::ExchangeNode { .. } | L::EmptyRelation { .. } | L::OneRow => plan,
         L::Projection {
             input,
             exprs,

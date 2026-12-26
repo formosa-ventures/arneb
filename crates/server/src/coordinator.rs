@@ -1710,39 +1710,14 @@ fn plan_node_label(plan: &LogicalPlan) -> String {
     format!("{base} «w={}»", plan.schema().len())
 }
 
-/// Children of a logical-plan node, stopping the descent at the
-/// ExchangeNode fragment boundary (its child belongs to another fragment).
-fn plan_node_children(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
-    use LogicalPlan as L;
-    match plan {
-        L::TableScan { .. } | L::ExchangeNode { .. } | L::OneRow => vec![],
-        L::Projection { input, .. }
-        | L::Filter { input, .. }
-        | L::Sort { input, .. }
-        | L::Limit { input, .. }
-        | L::Distinct { input }
-        | L::Aggregate { input, .. }
-        | L::RollupAggregate { input, .. }
-        | L::PartialAggregate { input, .. }
-        | L::FinalAggregate { input, .. }
-        | L::Window { input, .. }
-        | L::ProjectSet { input, .. }
-        | L::AssignUniqueId { input, .. } => vec![input.as_ref()],
-        L::Join { left, right, .. }
-        | L::SemiJoin { left, right, .. }
-        | L::AntiJoin { left, right, .. } => vec![left.as_ref(), right.as_ref()],
-        L::UnionAll { inputs } => inputs.iter().collect(),
-        _ => vec![],
-    }
-}
-
 fn write_plan_outline(plan: &LogicalPlan, depth: usize, out: &mut String) {
     out.push_str(&format!(
         "\n[FRAGTRACE]      {}{}",
         "  ".repeat(depth),
         plan_node_label(plan)
     ));
-    for child in plan_node_children(plan) {
+
+    for child in arneb_planner::plan_children(plan) {
         write_plan_outline(child, depth + 1, out);
     }
 }

@@ -387,6 +387,7 @@ fn analyze_plan(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow) => Ok(leaf),
     }
 }
@@ -1911,7 +1912,7 @@ fn walk_window(
     }
 }
 
-pub(super) fn walk_expr(expr: PlanExpr, f: &mut dyn FnMut(PlanExpr) -> PlanExpr) -> PlanExpr {
+pub(crate) fn walk_expr(expr: PlanExpr, f: &mut dyn FnMut(PlanExpr) -> PlanExpr) -> PlanExpr {
     // Recurse into children first so the transform sees leaves
     // before the parent applies.
     let expr = match expr {

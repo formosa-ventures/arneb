@@ -126,6 +126,7 @@ fn summarize_node(plan: &LogicalPlan) -> String {
         L::DropView { name, .. } => format!("DropView({})", name),
         L::AssignUniqueId { id_column, .. } => format!("AssignUniqueId({})", id_column),
         L::OneRow => "OneRow".to_string(),
+        L::EmptyRelation { .. } => "EmptyRelation".to_string(),
     }
 }
 
@@ -139,6 +140,7 @@ pub fn plan_children(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
         | L::DropTable { .. }
         | L::DeleteFrom { .. }
         | L::DropView { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => vec![],
         L::Projection { input, .. }
         | L::Filter { input, .. }

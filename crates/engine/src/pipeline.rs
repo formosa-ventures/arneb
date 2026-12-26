@@ -1353,9 +1353,10 @@ fn is_uncorrelated(plan: &LogicalPlan) -> bool {
 
 fn plan_columns_in_range(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::TableScan { .. } | LogicalPlan::ExchangeNode { .. } | LogicalPlan::OneRow => {
-            true
-        }
+        LogicalPlan::TableScan { .. }
+        | LogicalPlan::ExchangeNode { .. }
+        | LogicalPlan::EmptyRelation { .. }
+        | LogicalPlan::OneRow => true,
         LogicalPlan::Projection { input, exprs, .. } => {
             let width = input.schema().len();
             plan_columns_in_range(input)
@@ -1723,6 +1724,7 @@ async fn register_data_sources(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow => {}
     }
     Ok(())

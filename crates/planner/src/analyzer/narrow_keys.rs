@@ -452,6 +452,7 @@ fn collect_join_key_sources(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow => {}
     }
 }
@@ -616,6 +617,7 @@ fn collect_inner_join_equivalence_classes(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow => {}
     }
 }
@@ -791,7 +793,10 @@ fn collect_expr_join_key_blocks(
 fn block_plan_sources(plan: &LogicalPlan, blocked: &mut HashSet<ColumnSource>) {
     block_plan_output_sources(plan, blocked);
     match plan {
-        LogicalPlan::TableScan { .. } | LogicalPlan::ExchangeNode { .. } | LogicalPlan::OneRow => {}
+        LogicalPlan::TableScan { .. }
+        | LogicalPlan::ExchangeNode { .. }
+        | LogicalPlan::EmptyRelation { .. }
+        | LogicalPlan::OneRow => {}
         LogicalPlan::Projection { input, exprs, .. } => {
             block_plan_sources(input, blocked);
             for expr in exprs {
@@ -2512,6 +2517,7 @@ mod tests {
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::DeleteFrom { .. }
             | LogicalPlan::DropView { .. }
+            | LogicalPlan::EmptyRelation { .. }
             | LogicalPlan::OneRow => {}
         }
     }

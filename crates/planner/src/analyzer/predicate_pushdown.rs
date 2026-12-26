@@ -317,6 +317,7 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
         | L::DropTable { .. }
         | L::DeleteFrom { .. }
         | L::DropView { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow) => leaf,
     }
 }

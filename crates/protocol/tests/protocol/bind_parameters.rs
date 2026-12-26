@@ -483,6 +483,78 @@ async fn ordered_limit_can_be_rebound_after_a_negative_value() {
     assert_eq!(row.get::<_, &str>(0), "secret");
 }
 
+#[tokio::test]
+async fn zero_limit_preserves_parent_results() {
+    let client = connect(start_server().await).await;
+
+    let count = client
+        .query_one("SELECT COUNT(*) FROM (SELECT v FROM t LIMIT 0) sub", &[])
+        .await
+        .unwrap();
+
+    assert_eq!(count.get::<_, i64>(0), 0);
+
+    let scalar = client
+        .query_one("SELECT (SELECT v FROM t ORDER BY v LIMIT 0)", &[])
+        .await
+        .unwrap();
+
+    assert!(scalar.get::<_, Option<String>>(0).is_none());
+}
+
+#[tokio::test]
+async fn zero_limit_input_preserves_global_aggregate_values() {
+    let client = connect(start_server().await).await;
+
+    let row = client
+        .query_one(
+            "SELECT COUNT(DISTINCT x), SUM(x), AVG(x), MIN(x), MAX(x), COALESCE(SUM(x), 0)
+             FROM (SELECT CAST(7 AS BIGINT) AS x FROM t LIMIT $1) sub",
+            &[&0i64],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, i64>(0), 0);
+    assert_eq!(row.get::<_, Option<i64>>(1), None);
+    assert_eq!(row.get::<_, Option<f64>>(2), None);
+    assert_eq!(row.get::<_, Option<i64>>(3), None);
+    assert_eq!(row.get::<_, Option<i64>>(4), None);
+    assert_eq!(row.get::<_, i64>(5), 0);
+}
+
+#[tokio::test]
+async fn zero_limit_returns_no_rows_for_grouped_filtered_or_limited_aggregates() {
+    let client = connect(start_server().await).await;
+
+    for sql in [
+        "SELECT v, COUNT(*) FROM (SELECT v FROM t LIMIT $1) sub GROUP BY v",
+        "SELECT COUNT(*) FROM (SELECT v FROM t LIMIT $1) sub HAVING COUNT(*) > 0",
+        "SELECT COUNT(*) FROM t LIMIT $1",
+    ] {
+        let rows = client.query(sql, &[&0i64]).await.unwrap();
+
+        assert!(rows.is_empty(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn unordered_limit_can_be_rebound_after_zero() {
+    let client = connect(start_server().await).await;
+
+    let stmt = client
+        .prepare("SELECT v AS label FROM t LIMIT $1")
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.columns()[0].name(), "label");
+    assert!(client.query(&stmt, &[&0i64]).await.unwrap().is_empty());
+
+    let row = client.query_one(&stmt, &[&1i64]).await.unwrap();
+
+    assert_eq!(row.get::<_, &str>(0), "secret");
+}
+
 /// Binding `$2 = '$1'` must not pull `$1`'s value into the statement a
 /// second time. If it did, `$1`'s text would land outside its quotes and
 /// run as SQL: here `OR 1=1` would return the row.

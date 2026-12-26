@@ -877,7 +877,7 @@ async fn parquet_table(
             .collect();
         footers.extend(futures::future::try_join_all(reads).await?);
     }
-    let schema = if union_by_name {
+    let mut schema = if union_by_name {
         let per_file: Vec<(&str, Vec<ColumnInfo>)> = files
             .iter()
             .zip(&footers)
@@ -906,6 +906,15 @@ async fn parquet_table(
             files[i].name,
             describe(other)
         )));
+    }
+    if !union_by_name {
+        // A file may declare a column NOT NULL only because its own rows
+        // have no NULL, so one file that allows NULL makes it nullable.
+        for (columns, _) in &footers {
+            for (column, other) in schema.iter_mut().zip(columns) {
+                column.nullable |= other.nullable;
+            }
+        }
     }
     Ok(FilesTable {
         schema,
@@ -1176,9 +1185,43 @@ impl DataSource for ParquetFilesDataSource {
             split_idx,
             self.splits_per_file,
         )?;
-        let stream = ParquetBatchStream::new(output_schema, stream, name.clone());
+        let schema = output_schema.clone();
+        let stream = ParquetBatchStream::new(output_schema, stream, name.clone())
+            .with_adapter(Box::new(move |batch| allow_nulls_of(&schema, batch)));
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
+}
+
+/// `batch` with each column that is nullable in `table` declared nullable.
+/// A batch carries its own file's declaration, and an operator that combines
+/// batches gives the result the first one's schema.
+fn allow_nulls_of(
+    table: &arrow::datatypes::Schema,
+    batch: arrow::array::RecordBatch,
+) -> Result<arrow::array::RecordBatch, arneb_common::error::ArnebError> {
+    let schema = batch.schema();
+    let raised = |(file, table): (&arrow::datatypes::FieldRef, &arrow::datatypes::FieldRef)| {
+        table.is_nullable() && !file.is_nullable()
+    };
+    if !schema.fields().iter().zip(table.fields()).any(raised) {
+        return Ok(batch);
+    }
+    let fields: Vec<arrow::datatypes::FieldRef> = schema
+        .fields()
+        .iter()
+        .zip(table.fields())
+        .map(|pair| {
+            if raised(pair) {
+                Arc::new(pair.0.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(pair.0)
+            }
+        })
+        .collect();
+    let schema = arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone());
+    batch
+        .with_schema(Arc::new(schema))
+        .map_err(|e| ExecutionError::from(e).into())
 }
 
 impl ParquetFilesDataSource {
@@ -2309,6 +2352,97 @@ mod tests {
         );
         assert!(absolute("data/a.parquet").starts_with('/'));
         assert_eq!(absolute("s3://b/a"), "s3://b/a");
+    }
+
+    #[tokio::test]
+    async fn a_column_is_not_null_only_when_no_file_allows_null() {
+        use arrow::array::{Int64Array, RecordBatch};
+        use arrow::datatypes::{DataType as ArrowType, Field, Schema};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let storage = Arc::new(StorageRegistry::new());
+        storage.register_store("s3://b", Arc::clone(&store));
+        // (nullable, value) of columns a, b and c in each file.
+        for (key, columns) in [
+            (
+                "t/0.parquet",
+                [(false, Some(1)), (false, Some(2)), (true, None)],
+            ),
+            (
+                "t/1.parquet",
+                [(false, Some(4)), (true, None), (false, Some(6))],
+            ),
+        ] {
+            let schema = Arc::new(Schema::new(
+                ["a", "b", "c"]
+                    .iter()
+                    .zip(columns)
+                    .map(|(name, (nullable, _))| Field::new(*name, ArrowType::Int64, nullable))
+                    .collect::<Vec<_>>(),
+            ));
+            let arrays = columns
+                .iter()
+                .map(|(_, v)| Arc::new(Int64Array::from(vec![*v])) as arrow::array::ArrayRef)
+                .collect();
+            let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+            let mut file = Vec::new();
+            let mut writer = parquet::arrow::ArrowWriter::try_new(&mut file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            store
+                .put(&ObjectPath::from(key), file.into())
+                .await
+                .unwrap();
+        }
+
+        let files = list_files(&storage, "s3://b/t/*.parquet").await.unwrap();
+        let table = parquet_table(&storage, "s3://b/t/*.parquet", files, false)
+            .await
+            .unwrap();
+        let expected = vec![
+            column("a", DataType::Int64, false),
+            column("b", DataType::Int64, true),
+            column("c", DataType::Int64, true),
+        ];
+        assert_eq!(table.schema(), expected);
+
+        // The batches of both files declare it so too, in the order asked
+        // for, and with no column at all they keep their row count.
+        let reference = TableReference {
+            catalog: None,
+            schema: None,
+            table: "t".to_string(),
+        };
+        let source = FilesConnectorFactory::new(Arc::clone(&storage))
+            .create_data_source(&reference, &expected, &table.properties())
+            .await
+            .unwrap();
+        for (projection, nullable) in [
+            (None, vec![false, true, true]),
+            (Some(vec![1, 0]), vec![true, false]),
+            (Some(vec![]), vec![]),
+        ] {
+            let ctx = ScanContext {
+                projection: projection.clone(),
+                ..Default::default()
+            };
+            let mut rows = 0;
+            for partition in 0..source.partition_count() {
+                let mut stream = source.scan(&ctx, partition).await.unwrap();
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.unwrap();
+                    let declared: Vec<bool> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.is_nullable())
+                        .collect();
+                    assert_eq!(declared, nullable, "{projection:?}");
+                    rows += batch.num_rows();
+                }
+            }
+            assert_eq!(rows, 2, "{projection:?}");
+        }
     }
 
     /// Wildcards search the directory literally named before them: the `%`

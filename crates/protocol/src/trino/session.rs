@@ -65,6 +65,8 @@ pub(crate) struct ClientSession {
     pub(crate) catalog: Option<String>,
     pub(crate) schema: Option<String>,
     pub(crate) client_info: Option<String>,
+    /// Query tags from `X-Trino-Client-Tags` and `X-Trino-Source`.
+    pub(crate) tags: arneb_scheduler::QueryTags,
     /// `X-Trino-Session` key/value pairs (accepted and echoed by
     /// `SHOW SESSION`, not otherwise interpreted).
     pub(crate) properties: Vec<(String, String)>,
@@ -153,6 +155,13 @@ impl ClientSession {
             catalog: header(headers, family, "Catalog").map(str::to_string),
             schema: header(headers, family, "Schema").map(str::to_string),
             client_info: header(headers, family, "Client-Info").map(str::to_string),
+            tags: crate::client_tags::from_trino(
+                headers
+                    .get_all(family.name("Client-Tags"))
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+                header(headers, family, "Source"),
+            ),
             properties: key_values(headers, family, "Session"),
             prepared: key_values(headers, family, "Prepared-Statement"),
             read_only,
@@ -170,6 +179,7 @@ impl ClientSession {
             catalog,
             schema,
             client_info: None,
+            tags: Default::default(),
             properties: Vec::new(),
             prepared: Vec::new(),
             read_only: false,

@@ -125,8 +125,9 @@ impl TrackedStatement {
         tracker: &Arc<arneb_scheduler::QueryTracker>,
         sql: &str,
         user: Option<String>,
+        tags: arneb_scheduler::QueryTags,
     ) -> Self {
-        let id = tracker.create_query_from(sql.to_string(), "pgwire", user);
+        let id = tracker.create_query_tagged(sql.to_string(), "pgwire", user, tags);
         let switch = arneb_scheduler::KillSwitch::new();
         // Nothing else to stop: the guard drops the work on the kill.
         tracker.set_canceller(&id, switch.canceller(|_by| {}));
@@ -175,6 +176,30 @@ impl Drop for TrackedStatement {
     }
 }
 
+/// The query tags `client` has `SET`.
+fn session_tags<C: ClientInfo>(client: &C) -> crate::client_tags::SessionTags {
+    client
+        .session_extensions()
+        .get::<crate::client_tags::SessionTags>()
+        .map(|t| (*t).clone())
+        .unwrap_or_default()
+}
+
+/// SQLSTATE `22023`: a `SET` with a value the parameter does not take.
+fn invalid_parameter(message: String) -> PgWireError {
+    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+        "ERROR".to_owned(),
+        "22023".to_owned(),
+        message,
+    )))
+}
+
+fn invalid_operation(message: String) -> PgWireError {
+    arneb_error_to_pg_error(&ArnebError::Execution(ExecutionError::InvalidOperation(
+        message,
+    )))
+}
+
 /// SQLSTATE `57014`, as PostgreSQL answers a cancelled statement.
 fn user_cancelled() -> PgWireError {
     PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
@@ -201,6 +226,38 @@ impl ConnectionHandler {
             })
     }
 
+    /// Handle the settings kept per connection ahead of `search_path`: the
+    /// query tags (see [`crate::client_tags`]) and `statement_timeout`.
+    fn session_command<C: ClientInfo>(
+        &self,
+        client: &C,
+        sql: &str,
+        format: &Format,
+    ) -> Option<PgWireResult<Response>> {
+        use crate::client_tags::{Command, SessionTags};
+        if crate::timeout::is_reset_all(sql) {
+            client.session_extensions().insert(SessionTags::default());
+        }
+        let command = match crate::client_tags::parse(sql) {
+            None => return self.timeout_command(client, sql, format),
+            Some(Ok(command)) => command,
+            Some(Err(message)) => return Some(Err(invalid_parameter(message))),
+        };
+        let mut tags = session_tags(client);
+        let response = match (command.tag(), &command) {
+            (_, Command::Show(parameter)) => match tags.show(*parameter, client.metadata()) {
+                Ok(response) => response,
+                Err(e) => return Some(Err(invalid_operation(e))),
+            },
+            (tag, _) => {
+                tags.apply(command);
+                client.session_extensions().insert(tags);
+                crate::metadata::MetadataResponse::Command(tag.unwrap_or("SET").to_owned())
+            }
+        };
+        Some(metadata_to_response(response, format))
+    }
+
     /// Handle `SET` / `SHOW` / `RESET statement_timeout`, and reset it on
     /// `RESET ALL` (which then falls through to `search_path`). An invalid
     /// value is `ERROR 22023`.
@@ -219,11 +276,7 @@ impl ConnectionHandler {
         }
         let command = match crate::timeout::parse(sql)? {
             Ok(c) => c,
-            Err(msg) => {
-                return Some(Err(PgWireError::UserError(Box::new(
-                    pgwire::error::ErrorInfo::new("ERROR".to_owned(), "22023".to_owned(), msg),
-                ))))
-            }
+            Err(msg) => return Some(Err(invalid_parameter(msg))),
         };
         let response = match command.tag() {
             None => crate::timeout::show_result(self.effective_timeout(client)),
@@ -240,11 +293,7 @@ impl ConnectionHandler {
         };
         Some(
             response
-                .map_err(|e| {
-                    arneb_error_to_pg_error(&ArnebError::Execution(
-                        ExecutionError::InvalidOperation(e),
-                    ))
-                })
+                .map_err(invalid_operation)
                 .and_then(|resp| metadata_to_response(resp, format)),
         )
     }
@@ -314,7 +363,8 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let mut tracked = TrackedStatement::start(self.engine.query_tracker(), sql, user);
+        let tags = session_tags(client).effective(client.metadata());
+        let mut tracked = TrackedStatement::start(self.engine.query_tracker(), sql, user, tags);
         let work = self.with_timeout(client, async {
             let _admission = self.admit(sql).await?;
             tracked.running();
@@ -559,6 +609,19 @@ impl ConnectionHandler {
         sql: &str,
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
+        match crate::client_tags::parse(sql) {
+            Some(Ok(crate::client_tags::Command::Show(parameter))) => {
+                return Some(session_tags(client).show(parameter, client.metadata()))
+            }
+            // Execute reports an invalid value; Describe answers `SET`.
+            Some(command) => {
+                let tag = command.ok().and_then(|c| c.tag()).unwrap_or("SET");
+                return Some(Ok(crate::metadata::MetadataResponse::Command(
+                    tag.to_owned(),
+                )));
+            }
+            None => {}
+        }
         match crate::timeout::parse(sql) {
             Some(Ok(command)) => {
                 return Some(match command.tag() {
@@ -604,7 +667,7 @@ impl SimpleQueryHandler for ConnectionHandler {
         }
 
         tracing::debug!(query = trimmed, "processing simple query");
-        if let Some(response) = self.timeout_command(client, trimmed, &Format::UnifiedText) {
+        if let Some(response) = self.session_command(client, trimmed, &Format::UnifiedText) {
             return response.map(|r| vec![r]);
         }
 
@@ -1157,7 +1220,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
 
         tracing::debug!(query = trimmed, "processing extended query");
         let format = &portal.result_column_format;
-        if let Some(response) = self.timeout_command(client, trimmed, format) {
+        if let Some(response) = self.session_command(client, trimmed, format) {
             return response;
         }
 
@@ -1429,8 +1492,12 @@ mod tests {
     async fn a_kill_after_a_write_completed_is_not_applied() {
         use arneb_scheduler::{KillOutcome, QueryState};
         let tracker = Arc::new(arneb_scheduler::QueryTracker::new());
-        let mut tracked =
-            TrackedStatement::start(&tracker, "INSERT INTO t SELECT 1", Some("bob".into()));
+        let mut tracked = TrackedStatement::start(
+            &tracker,
+            "INSERT INTO t SELECT 1",
+            Some("bob".into()),
+            Default::default(),
+        );
         tracked.running();
         let id = tracked.0.as_ref().unwrap().1;
         assert_eq!(
@@ -1456,8 +1523,12 @@ mod tests {
     async fn a_kill_before_the_work_starts_stops_it() {
         use arneb_scheduler::{KillOutcome, QueryState};
         let tracker = Arc::new(arneb_scheduler::QueryTracker::new());
-        let mut tracked =
-            TrackedStatement::start(&tracker, "INSERT INTO t SELECT 1", Some("bob".into()));
+        let mut tracked = TrackedStatement::start(
+            &tracker,
+            "INSERT INTO t SELECT 1",
+            Some("bob".into()),
+            Default::default(),
+        );
         let id = tracked.0.as_ref().unwrap().1;
         assert_eq!(
             tracker.kill_query(&id, "root").await.unwrap(),

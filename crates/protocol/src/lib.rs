@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod auth;
 mod cancel;
+mod client_tags;
 mod encoding;
 mod error;
 mod handler;

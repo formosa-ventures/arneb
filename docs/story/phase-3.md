@@ -3,8 +3,8 @@
 **Goal:** turn a fast engine into something a team can run, return to the
 project's purpose — federated queries — and then take the engine out of the
 server.
-**Status:** in progress. M1–M3 and the path to production are done; M4 is
-partly done; v0.3.x is shipping.
+**Status:** in progress. M1–M4 and the path to production are done;
+v0.3.x is shipping.
 
 Phase 3 was planned on 2026-10-16 around two scenarios that had to actually
 run, not just compile:
@@ -55,7 +55,7 @@ and Azure through one storage layer.
 | Fault tolerance | A worker that crashes fails its queries at once; one that stops heartbeating is probed, then fails them — each with an error naming the worker. A failed task fails its query at once and cancels its siblings. With `retry_policy = "query"`, a read-only query that lost a worker re-runs on the rest. |
 | Rolling upgrades | Workers drain on SIGTERM and deregister; the coordinator refuses workers from another release. |
 | Observability | Prometheus `/metrics`, a slow-query log, an example Grafana dashboard, and a bounded query history queryable as `system.runtime.queries`. |
-| Deployment | Multi-arch images on `ghcr.io/formosa-ventures/arneb` and a Helm chart, checked on kind with TPC-H in CI. |
+| Deployment | Multi-arch images on `ghcr.io/formosa-ventures/arneb` and a Helm chart, on GHCR as an OCI chart since v0.3.6, checked on kind with TPC-H in CI. |
 
 [When a Worker Fails](/guide/distributed#when-a-worker-fails) ·
 [Observability](/guide/observability) · [Kubernetes](/guide/kubernetes)
@@ -69,7 +69,8 @@ PostgreSQL now takes more of each query: single-table aggregates (`COUNT`,
 such as `id + 1`, and joins between tables of one catalog (`INNER`, and
 `LEFT` on key equalities only), behind the per-catalog switch
 `join_pushdown_enabled`. A read-only [MySQL](/connectors/mysql) connector
-(v0.3.2) runs on the same framework, with aggregate and TopN pushdown.
+(v0.3.2) runs on the same framework, with aggregate and TopN pushdown, and
+same-catalog join pushdown that is off by default.
 
 ## Path to production — v0.1.6 to v0.2.x
 
@@ -109,6 +110,7 @@ scenarios: a laptop analyst, an agent on a laptop, and code.
 | **v0.3.3** | An engine release. An aggregate over several partitions spills instead of failing when memory runs short, and more of a query's memory is counted against the pool. Sorted streams merge through a loser tree. PostgreSQL TopN on expressions; SQLAlchemy 2.0 reflection over pgwire; `ABS`, `CEIL`, `FLOOR` and `ROUND` keep their argument's type, and `SUBSTRING` takes zero and negative positions, as in Trino. |
 | **v0.3.4** | **`arneb sql --server`**: the same REPL against a cluster over `/api/v2`, with Ctrl-C cancelling on the server, and **`arneb login`** to save an API token in a profile. **MCP resources and prompts**: catalogs, schemas and tables to browse as `arneb://` resources, and prompts to explore a dataset or explain a slow query. Under a per-query memory limit, sorts, joins of every type and window functions spill instead of failing, and Parquet scans wait for room. A deep `UNION ALL` no longer overflows the stack. SQLAlchemy 1.4 reflection over pgwire. |
 | **v0.3.5** | **`arneb admin`**: the manage routes from a terminal, each write previewed by the server's dry run before it applies. An **OpenAPI 3.1 document** of every `/api/v2` route at `/api/v2/openapi.json`, kept in sync with the router by tests. **Guardrails for agents**: statements on `/api/v2` and `/mcp` can run read-only, are refused before they run when their tables are estimated to exceed a scan-byte budget, and carry tags (`agent=…`) shown in `system.runtime.queries`. `UNION`, `INTERSECT` and `EXCEPT` compare rows by value, so `NULL` no longer equals `''`, and stream instead of collecting both inputs (TPC-DS q14a, q14b and q75 about 25–30% faster at SF30). Grace join pass 2 and a spilling aggregate's merge give the thread back, and standalone and embedded plans avoid building a hash table on the fact table (TPC-H q05). |
+| **v0.3.6** | **Databases on disk**: `Connection::open(dir)`, `arneb.connect(database=dir)` and `arneb sql --db DIR` keep tables in a directory of Parquet files plus a manifest. **Install without a toolchain**: prebuilt binaries for macOS and Linux, an install script, Homebrew and `cargo binstall`; the Helm chart on GHCR. A **TypeScript client**, and the Python remote client, checked against the OpenAPI document. MySQL join pushdown, off by default. **Correctness**: seven fixes for queries that returned wrong values without an error, among them a Parquet query that uses every column in another order than the file's ([upgrade notes](/guide/install#upgrading-to-v0-3-6)). Set operations and batches between operators count against the memory limit. `AVG` over `DECIMAL` is split across workers (TPC-DS q09 44 s to 30 s at SF30), and nodes exchange 1 MiB HTTP/2 frames (TPC-H q18 26% faster at SF30). |
 
 ```bash
 arneb sql 'data/*.parquet' zones.csv            # laptop analyst

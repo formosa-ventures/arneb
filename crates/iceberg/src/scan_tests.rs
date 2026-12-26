@@ -118,10 +118,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// Stores `bytes` under the key `uri` names, literally, as S3 does.
     async fn put(&self, uri: &str, bytes: Vec<u8>) {
         let path = uri.strip_prefix("s3://warehouse/").unwrap();
         self.store
-            .put(&ObjectPath::from(path), PutPayload::from(bytes))
+            .put(&ObjectPath::parse(path).unwrap(), PutPayload::from(bytes))
             .await
             .unwrap();
     }
@@ -293,6 +294,33 @@ async fn full_scan_resolves_columns_by_field_id() {
             "2|b|1|NULL",
             "3|c|1|NULL",
         ]
+    );
+}
+
+/// Iceberg writers escape a partition value in the directory name
+/// (`\u{53f0}\u{5317}` is `%E5%8F%B0%E5%8C%97`, `a/b` is `a%2Fb`), and the
+/// manifest gives the file's path with the `%` that is in the key.
+#[tokio::test]
+async fn a_file_in_an_escaped_partition_directory_is_read() {
+    let f = Fixture::new(false).await;
+    let a = format!("{BASE}/data/city=%E5%8F%B0%E5%8C%97/a.parquet");
+    let b = format!("{BASE}/data/city=a%2Fb+c/b.parquet");
+    f.put(&a, data_file(vec![1], vec!["a"], 1, false)).await;
+    f.put(&b, data_file(vec![2], vec!["b"], 2, true)).await;
+    let entry = |path| Entry {
+        status: 1,
+        content: 0,
+        path,
+    };
+    f.put(
+        &format!("{BASE}/metadata/m0.avro"),
+        manifest_bytes(&[entry(a.as_str()), entry(b.as_str())]),
+    )
+    .await;
+    let ds = f.source("00001.metadata.json").await.unwrap();
+    assert_eq!(
+        scan_rows(&ds, ScanContext::default()).await,
+        ["1|a|1|NULL", "2|b|2|NULL"]
     );
 }
 

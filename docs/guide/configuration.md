@@ -105,7 +105,7 @@ runs the in-binary defaults.
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
 | Partial aggregate over a join | on | `ARNEB_PARTIAL_AGG_OVER_JOIN=0` | Runs the partial aggregate inside the join's fragment, so each join task sends its aggregated partials instead of every joined row through the exchange (`SELECT count(*)` over a lineitem self-join at SF1: 1.8 billion rows → 1 per task; worker memory 2.7 GB → 0.2 GB). |
 | Flight connection runtime | on | `ARNEB_FLIGHT_IO_THREADS=0` | Outbound Flight connections (exchange reads, task submission, heartbeats) live on a small runtime of their own, so a busy execution runtime cannot make an h2 keep-alive fail a healthy exchange (#512, #530). `0` opens and drives them on the caller's (execution) runtime with no hand-off, as before #530, so both paths can be compared on one image (#557: TPC-H q18 at SF30). It is a switch for A/B runs, not a tuning knob. A value that is not a number keeps the default and logs a warning on `arneb::config`, where the effective value is logged at startup. |
-| ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (DOUBLE)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
+| ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (not of a DECIMAL wider than 20 digits)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
 | Aggregate pre-size | on | `ARNEB_AGG_PRESIZE=0` | Sizes hash-aggregate tables from the planner's group estimate (capped) to avoid rehash cascades. |
 | Adaptive aggregate pre-size | on | `ARNEB_AGG_PRESIZE_ADAPTIVE=0` | Exact final-from-partials sizing plus data-driven partial growth for high-cardinality `GROUP BY`. |
 | Data-parallel scan | on | `ARNEB_DATA_PARALLEL_SCAN=0` | Splits a fact-table scan across all workers (M×N fan-out) instead of one worker per table. |
@@ -362,7 +362,7 @@ channel can hold one uncounted batch past it (see `ARNEB_CHANNEL_BACKPRESSURE`).
 S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
 moves them to a separate runtime, so a response body keeps arriving while
 the query's execution is busy. It is a switch for one known problem (S3
-reads failing because execution stalled for a minute or more, #542) and
+reads failing because execution stalled for a minute or more, #542, fixed in v0.3.5) and
 for A/B runs, not a tuning knob: on 2-CPU SF30 nodes the separate runtime
 made execution stalls about five times as frequent and q23a about 7%
 slower, with 1, 2 or 4 threads alike. With it on, a body the scan has not read yet is
@@ -586,8 +586,9 @@ password = "arneb"
 ```
 
 A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
-and `join_pushdown_enabled` (see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
-[TopN pushdown](/connectors/mysql#topn-pushdown) for its two switches). Its
+(see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown),
+[TopN pushdown](/connectors/mysql#topn-pushdown) and
+[join pushdown](/connectors/mysql#join-pushdown) for its three switches; join pushdown is off by default). Its
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See
 [MySQL](/connectors/mysql).

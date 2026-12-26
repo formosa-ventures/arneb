@@ -1,6 +1,6 @@
 # Install
 
-Releases from v0.3.6 on ship a prebuilt `arneb` binary for macOS and
+Each release ships a prebuilt `arneb` binary for macOS and
 Linux, on x86_64 and arm64. It is one file with no runtime dependencies: the
 same binary runs `arneb sql`, `arneb mcp`, `arneb serve` and the rest.
 
@@ -173,3 +173,54 @@ tag.
 
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
+
+## Upgrading to v0.3.6
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**Check files written by earlier releases.** Until v0.3.6, a query that used
+every column of a Parquet table, in another order than the file's and with no
+`WHERE` of its own, returned the values under the wrong names, without an
+error ([#604](https://github.com/formosa-ventures/arneb/pull/604)):
+
+```sql
+-- data.parquet has the columns a, b, c
+SELECT c, a, b FROM 'data.parquet';   -- returned a, b, c under the names c, a, b
+```
+
+A query that leaves out a column, or keeps the file's order, was not affected.
+What such a query wrote (a file from `COPY (query) TO`, or an export by a
+client) holds the wrong values and has to be written again.
+
+Other queries that returned wrong rows or values and now return the right ones:
+
+- `IN` lists of 16 or more literals on a `REAL`, `DOUBLE`, `DECIMAL`,
+  `TIMESTAMP` or `BOOLEAN` column, which matched nothing
+  ([#606](https://github.com/formosa-ventures/arneb/pull/606)).
+- `IN` and `EXISTS` subqueries whose keys have different types
+  ([#597](https://github.com/formosa-ventures/arneb/pull/597)).
+- Joins under subqueries combined with `OR`
+  ([#595](https://github.com/formosa-ventures/arneb/pull/595)).
+- Two expressions that look alike in one query, such as
+  `sum(x.v), sum(y.v)` over a join or `sum((a + b) * c), sum(a + b * c)`: both
+  could return the first one's value
+  ([#596](https://github.com/formosa-ventures/arneb/pull/596)).
+- Window calls whose `ORDER BY` mixes types, such as
+  `rank() OVER (ORDER BY coalesce(b, 1.5))` with an integer `b`
+  ([#607](https://github.com/formosa-ventures/arneb/pull/607)).
+- Scalar subqueries that return no value inside a long `NOT IN` list, or an
+  array on a cluster ([#609](https://github.com/formosa-ventures/arneb/pull/609)).
+
+**Some ambiguous queries are refused now**, as in Trino
+([#596](https://github.com/formosa-ventures/arneb/pull/596)): a selected column
+that is not grouped although another table's column of that name is
+(`SELECT y.v ... GROUP BY x.v`), and a bare name in `ORDER BY` that two
+different output columns have (`SELECT y.v, x.v ... ORDER BY v`). Qualify the
+name, or give the columns aliases.
+
+**`MOD(a, b)` is now exactly `a % b`**
+([#611](https://github.com/formosa-ventures/arneb/pull/611)). A zero divisor is
+a `Division by zero` error for integers and decimals and `NaN` for `REAL` and
+`DOUBLE`, where it was `NULL`; use `TRY(MOD(a, b))` to keep the `NULL`. The
+result has the type of `a % b`, so `MOD(int_col, 3)` is `BIGINT`.

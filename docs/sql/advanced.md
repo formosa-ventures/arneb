@@ -241,6 +241,12 @@ GROUP BY region
 ORDER BY COUNT(*) DESC;
 ```
 
+A name without its table, alone or inside an expression, means the output
+column of that name before a column of `FROM`. If two output columns have the
+name and compute different values, it is an error (`ambiguous column
+reference`): give one of them another name, or write `x.v`, or its position
+(`ORDER BY 1`).
+
 ## GROUP BY ROLLUP
 
 `GROUP BY ROLLUP(a, b)` adds subtotal rows: it groups by `(a, b)`, then by

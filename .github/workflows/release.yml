@@ -78,6 +78,17 @@ jobs:
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
 
+  # Helm chart to GHCR (OCI), after the image its default values point to.
+  chart:
+    name: Publish chart
+    needs: [release-please, image]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/chart.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+
   # CLI archives, checksums, install.sh and the Homebrew formula on the
   # release just created.
   cli:

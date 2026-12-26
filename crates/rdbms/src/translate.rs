@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 
+use arneb_common::stack::with_room;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::{BinaryOp, UnaryOp};
@@ -246,6 +247,10 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// A boolean-valued expression.
     fn predicate(&self, expr: &PlanExpr) -> Option<String> {
+        with_room(|| self.predicate_node(expr))
+    }
+
+    fn predicate_node(&self, expr: &PlanExpr) -> Option<String> {
         match expr {
             PlanExpr::BinaryOp {
                 left,
@@ -351,7 +356,7 @@ impl Ctx<'_> {
             ..
         } = expr
         {
-            let col = self.column(inner)?;
+            let col = with_room(|| self.column(inner))?;
             if !widens_losslessly(&col.data_type, data_type) {
                 return None;
             }
@@ -531,6 +536,17 @@ mod tests {
                 "(\"n_name\" LIKE 'A%')".to_string()
             ]
         );
+    }
+
+    /// On the 2 MiB of a test thread, like those of a server.
+    #[test]
+    fn a_deep_condition_is_translated_with_room() {
+        let term = |key: i32| bin(col(2), BinaryOp::Eq, lit(ScalarValue::Int32(key)));
+        let deep = (1..3000).fold(term(0), |chain, key| bin(chain, BinaryOp::Or, term(key)));
+        let t = translate(&[deep]);
+        assert!(t.complete);
+        assert_eq!(t.conjuncts.len(), 1);
+        assert_eq!(t.conjuncts[0].matches(" OR ").count(), 2999);
     }
 
     #[test]

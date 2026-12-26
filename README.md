@@ -209,8 +209,8 @@ database in one statement*.
 - **A read-only MySQL connector** on the same framework, with Trino's type
   mapping and collation-aware filter pushdown (string filters reach MySQL only
   where its collation compares exactly as Arneb does), plus aggregate and TopN
-  pushdown. With dimensions in
-  MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
+  pushdown and, off by default, joins between tables of one catalog. With
+  dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection; S3, GCS and Azure through one storage layer.
@@ -226,7 +226,9 @@ database in one statement*.
 - **Observability.** Prometheus `/metrics`, a slow-query log, a Grafana
   dashboard, and the query history as `system.runtime.queries`.
 - **Kubernetes.** Multi-arch images on `ghcr.io/formosa-ventures/arneb` and a
-  Helm chart, checked on kind with TPC-H in CI.
+  Helm chart published with each release
+  (`oci://ghcr.io/formosa-ventures/charts/arneb`), checked on kind with TPC-H
+  in CI.
 
 ### Path to production — clients, and a headless cluster
 
@@ -252,6 +254,9 @@ The last chapter of Phase 3 removes "first, run a server":
 - **The `arneb` crate** — embed the engine in a Rust program: `Connection`,
   `sql()`, register Arrow batches, Parquet or CSV, prepared `$1` statements,
   memory limits with spill, file-path roots, and a `blocking` feature.
+- **Databases on disk** — `Connection::open(dir)`, `arneb.connect(database=dir)`
+  in Python and `arneb sql --db DIR` keep tables in a directory of Parquet
+  files plus a manifest. Each statement commits as a whole.
 - **Query files directly** — `read_parquet`, `read_csv`, `read_json` and
   `FROM 'path'`, local or on S3/GCS/Azure, with globs, `union_by_name`,
   row-group pruning and pushdown. **`COPY (query) TO`** writes Parquet, CSV
@@ -276,11 +281,15 @@ The last chapter of Phase 3 removes "first, run a server":
 - **Guardrails for agents** — statements on `/api/v2` and `/mcp` can run
   read-only, under a scan-byte budget checked before they are admitted, and
   with tags (`agent=…`) shown in `system.runtime.queries`.
-  `/api/v2/openapi.json` describes every `/api/v2` route as OpenAPI 3.1.
+- **An OpenAPI 3.1 document** of every `/api/v2` route at
+  `/api/v2/openapi.json`. The Python remote client and a TypeScript client
+  ([`clients/typescript`](clients/typescript), not on npm yet) are checked
+  against it in CI.
+- **Prebuilt binaries** for macOS and Linux with each release, through an
+  install script, Homebrew or `cargo binstall`.
 
-What is left — publishing the Python package to PyPI, prebuilt binaries,
-typed clients generated from the OpenAPI document and read-only API tokens —
-is on the [roadmap](https://arneb.io/story/roadmap).
+What is left — publishing the Python package to PyPI and the TypeScript client
+to npm, read-only API tokens and an Arrow Flight SQL endpoint — is on the [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server
 
@@ -395,14 +404,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.5** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.6** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
-[`CHANGELOG.md`](CHANGELOG.md). Releases from v0.3.6 on carry prebuilt `arneb`
+[`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.5 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.6 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 
@@ -423,4 +432,4 @@ See [Contributing](docs/contributing.md).
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

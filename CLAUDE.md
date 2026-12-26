@@ -51,6 +51,7 @@ cd benchmarks/tpch && cargo run --release -- --engine arneb --port 5432
 docker compose up -d                                        # start HMS + RustFS + Trino
 docker compose run --rm tpch-seed                           # seed TPC-H SF1 data
 docker compose run --rm iceberg-seed                        # seed Iceberg tables (<hive catalog>.ice.*)
+docker compose up -d iceberg-rest && docker compose run --rm iceberg-rest-seed  # the same tables in an Iceberg REST catalog on :8181
 docker compose up -d postgres                               # PostgreSQL on :5433 for the postgresql connector
 docker compose run --rm pg-tpch-seed                        # TPC-H dims into postgresql.tpch_mixed (mixed layout; same TPCH_SF as tpch-seed)
 cargo run --bin arneb -- serve --config benchmarks/tpch/tpch-hive.toml  # start Arneb with hive catalog
@@ -189,7 +190,8 @@ crates/
 │                  # Parquet + ORC (orc-rust, git-pinned until orc-rust#91
 │                  # ships), partitions (values + locations) from HMS, ACID rejected.
 ├── iceberg/       # Read-only Iceberg reader; hive catalogs redirect
-│                  # table_type=ICEBERG tables here. Metadata JSON (v1/v2),
+│                  # table_type=ICEBERG tables here; `type = "iceberg"` is a REST
+│                  # catalog (rest.rs, rest_catalog.rs). Metadata JSON (v1/v2),
 │                  # manifest list/manifests (Avro via apache-avro), field-ID
 │                  # column resolution over the shared connectors::parquet_scan.
 │                  # Delete files → clear unsupported error. See docs/connectors/iceberg.md.

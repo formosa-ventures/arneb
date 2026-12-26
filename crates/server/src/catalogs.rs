@@ -451,13 +451,13 @@ impl LiveCatalogs {
             .is_some()
     }
 
-    /// The storage a hive catalog of `spec` reads through: its own
+    /// The storage a hive or iceberg catalog of `spec` reads through: its own
     /// `storage` merged over this node's global `[storage]`.
     fn storage_for(&self, spec: &CatalogConfig) -> StorageConfig {
         StorageConfig::merge(&self.global_storage, spec.storage.as_ref())
     }
 
-    /// `spec` as a worker must build it (Ruling R12): a hive spec carries
+    /// `spec` as a worker must build it (Ruling R12): a hive or iceberg spec carries
     /// the global `[storage]` merged in, so the worker needs none of its
     /// own. Other types read no object storage and are unchanged.
     fn effective_spec(&self, spec: &CatalogConfig) -> CatalogConfig {
@@ -592,6 +592,7 @@ impl LiveCatalogs {
     async fn build_inner(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
         match spec.catalog_type.as_str() {
             "hive" => self.build_hive(spec).await,
+            "iceberg" => self.build_iceberg(spec).await,
             "postgresql" => build_postgresql(spec).await,
             "mysql" => build_mysql(spec).await,
             other => Err(CatalogBuildError::Invalid(format!(
@@ -627,6 +628,42 @@ impl LiveCatalogs {
         Ok(BuiltCatalog {
             provider,
             connector,
+        })
+    }
+
+    /// An Iceberg REST catalog. A bad config is `Invalid`; a failed
+    /// connection `Unreachable` (the client's errors never carry the
+    /// credential).
+    async fn build_iceberg(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+        let config = spec
+            .iceberg_config()
+            .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+        let storage = Arc::new(StorageRegistry::with_config(
+            self.storage_for(spec).to_cloud_config(),
+        ));
+        let auth = match (&config.client_id, &config.secret) {
+            (Some(_), _) => "oauth2",
+            (None, Some(_)) => "token",
+            (None, None) => "none",
+        };
+        tracing::debug!(catalog = %spec.name, ?config, "connecting to iceberg rest catalog");
+        let uri = config.uri.clone();
+        let client = arneb_iceberg::RestClient::connect(config)
+            .await
+            .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+        tracing::info!(
+            catalog = %spec.name,
+            %uri,
+            warehouse = spec.warehouse.as_deref().unwrap_or_default(),
+            auth,
+            "connected to iceberg rest catalog"
+        );
+        Ok(BuiltCatalog {
+            provider: Arc::new(arneb_iceberg::IcebergRestCatalog::new(
+                client,
+                storage.clone(),
+            )),
+            connector: Arc::new(arneb_iceberg::IcebergConnectorFactory::new(storage)),
         })
     }
 
@@ -1243,7 +1280,7 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
-/// (with `metastore_uri`), `postgresql` or `mysql` (with a valid `connection_url`
+/// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql` or `mysql` (with a valid `connection_url`
 /// and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
@@ -1276,6 +1313,9 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
                 return Err(format!("hive catalog '{name}' requires metastore_uri"));
             }
         }
+        "iceberg" => {
+            spec.iceberg_config().map_err(|e| e.to_string())?;
+        }
         "postgresql" => {
             let pg = spec.postgres_config().map_err(|e| e.to_string())?;
             // Also refuses a `password` parameter set twice (only the last
@@ -1291,7 +1331,7 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
         }
         other => {
             return Err(format!(
-                "unsupported catalog type '{other}' (expected hive, postgresql or mysql)"
+                "unsupported catalog type '{other}' (expected hive, iceberg, postgresql or mysql)"
             ))
         }
     }
@@ -1299,7 +1339,8 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
 }
 
 /// The spec as JSON with every secret replaced by `"<redacted>"`: the
-/// `password`, the password inside `connection_url` (all of it after a
+/// `password`, an Iceberg `uri` or `oauth2_server_uri` with credentials in it
+/// (such a spec is refused), the password inside `connection_url` (all of it after a
 /// leading `postgresql://` when the URL fails validation, or the whole
 /// value when it starts with no such scheme), and the storage
 /// `secret_access_key`, `service_account_path` and Azure `access_key`.
@@ -1349,6 +1390,13 @@ pub fn redacted_spec(spec: &CatalogConfig) -> serde_json::Value {
         ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
         for range in ranges {
             url.0.replace_range(range, REDACTED);
+        }
+    }
+    // Validation refuses credentials in these, but a config file may hold
+    // one that is only refused when the catalog is built.
+    for url in [&mut spec.uri, &mut spec.oauth2_server_uri] {
+        if url.as_ref().is_some_and(|u| u.contains('@')) {
+            redact(url);
         }
     }
     if let Some(storage) = &mut spec.storage {
@@ -1462,6 +1510,9 @@ pub fn redacted_secrets(spec: &CatalogConfig) -> Vec<&'static str> {
             found.push("connection_url password");
         }
     }
+    if is_redacted(&spec.uri) || is_redacted(&spec.oauth2_server_uri) {
+        found.push("uri credentials");
+    }
     if let Some(storage) = &spec.storage {
         if storage
             .s3
@@ -1489,10 +1540,10 @@ pub fn redacted_secrets(spec: &CatalogConfig) -> Vec<&'static str> {
 }
 
 /// `spec` as a node whose global `[storage]` is `global` serves it (Ruling
-/// R12): a hive spec with the global storage merged in.
+/// R12): a hive or iceberg spec with the global storage merged in.
 fn effective_spec(global: &StorageConfig, spec: &CatalogConfig) -> CatalogConfig {
     let mut effective = spec.clone();
-    if spec.catalog_type == "hive" {
+    if matches!(spec.catalog_type.as_str(), "hive" | "iceberg") {
         let storage = StorageConfig::merge(global, spec.storage.as_ref());
         let empty = storage.s3.is_none() && storage.gcs.is_none() && storage.azure.is_none();
         effective.storage = (!empty).then_some(storage);
@@ -1502,7 +1553,7 @@ fn effective_spec(global: &StorageConfig, spec: &CatalogConfig) -> CatalogConfig
 
 /// The secrets `specs` would serve from a node whose global `[storage]` is
 /// `global`, as `catalog 'x': field` (effective specs, so the global keys
-/// merged into a hive spec count).
+/// merged into a hive or iceberg spec count).
 pub fn effective_secrets(global: &StorageConfig, specs: &[CatalogConfig]) -> Vec<String> {
     specs
         .iter()
@@ -1517,6 +1568,7 @@ pub fn effective_secrets(global: &StorageConfig, specs: &[CatalogConfig]) -> Vec
 /// The secrets `spec` carries, by field: `password`, a password in
 /// `connection_url` (userinfo or query parameter; for a URL that fails
 /// validation, anything that may be one, see [`refused_url_may_hold_password`]),
+/// credentials in an Iceberg `uri` or `oauth2_server_uri`,
 /// `storage.s3.secret_access_key` and `storage.azure.access_key`. A GCS
 /// `service_account_path` is a path on the node, not the key itself, so it
 /// is not listed. A refused URL with no password is not a secret: its
@@ -1544,6 +1596,13 @@ pub fn secret_fields(spec: &CatalogConfig) -> Vec<&'static str> {
         if holds {
             found.push("connection_url password");
         }
+    }
+    if [&spec.uri, &spec.oauth2_server_uri]
+        .into_iter()
+        .flatten()
+        .any(|u| u.contains('@'))
+    {
+        found.push("uri credentials");
     }
     if let Some(storage) = &spec.storage {
         if storage
@@ -1699,8 +1758,8 @@ fn at_in_query_value(rest: &str, at: usize) -> bool {
 
 /// Whether `a` and `b` send their secrets to the same places (Ruling R10):
 /// the same `connection_url` apart from its passwords (host, port,
-/// database, user, parameters), `metastore_uri`, S3 `endpoint` and
-/// `region`, and Azure `storage_account`.
+/// database, user, parameters), `metastore_uri`, `uri`, the OAuth2 token
+/// endpoint, S3 `endpoint` and `region`, and Azure `storage_account`.
 pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     fn destinations(spec: &CatalogConfig) -> serde_json::Value {
         let redacted = redacted_spec(spec);
@@ -1709,6 +1768,8 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
         serde_json::json!({
             "connection_url": redacted["connection_url"],
             "metastore_uri": spec.metastore_uri,
+            "uri": spec.uri,
+            "oauth2_server_uri": spec.oauth2_server_uri,
             "s3_endpoint": s3.and_then(|s| s.endpoint.as_deref()),
             "s3_region": s3.and_then(|s| s.region.as_deref()),
             "azure_account": storage
@@ -3317,5 +3378,72 @@ mod tests {
         assert!(validate_spec(&no_url)
             .unwrap_err()
             .contains("requires connection_url"));
+    }
+
+    /// An `iceberg` spec: the OAuth2 secret (or token) is the `password`,
+    /// and the places it is sent to are its destination.
+    #[test]
+    fn iceberg_specs_validate_and_redact() {
+        let with = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "name": "ice", "type": "iceberg", "uri": "https://catalog.example.com/api",
+                "warehouse": "w", "user": "arneb", "password": "hunter2",
+                "oauth2_server_uri": "https://auth.example.com/token"
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            spec(v)
+        };
+        let ok = with(serde_json::json!({}));
+        assert_eq!(validate_spec(&ok), Ok(()));
+        let shown = redacted_spec(&ok);
+        assert_eq!(shown["uri"], "https://catalog.example.com/api");
+        assert_eq!(shown["password"], REDACTED);
+        assert_eq!(secret_fields(&ok), vec!["password"]);
+        for moved in [
+            serde_json::json!({"uri": "https://evil.example.com/api"}),
+            serde_json::json!({"oauth2_server_uri": "https://evil.example.com/token"}),
+        ] {
+            assert!(!same_destination(&ok, &with(moved)));
+        }
+        assert!(same_destination(
+            &ok,
+            &with(serde_json::json!({"warehouse": "x"}))
+        ));
+
+        for bad in [
+            serde_json::json!({"uri": null}),
+            serde_json::json!({"uri": "thrift://h:9083"}),
+            serde_json::json!({"password": null}),
+        ] {
+            assert!(validate_spec(&with(bad.clone())).is_err(), "{bad}");
+        }
+        for field in ["uri", "oauth2_server_uri"] {
+            let s = with(serde_json::json!({field: "https://u:pw-31337@h/api"}));
+            let e = validate_spec(&s).unwrap_err();
+            let shown = redacted_spec(&s);
+            assert!(!e.contains("pw-31337") && !shown.to_string().contains("pw-31337"));
+            assert!(secret_fields(&s).contains(&"uri credentials"));
+            let back: CatalogConfig = serde_json::from_value(shown).unwrap();
+            assert!(redacted_secrets(&back).contains(&"uri credentials"));
+        }
+    }
+
+    /// A worker has no `[storage]` of its own: the coordinator's goes with
+    /// every catalog that reads object storage.
+    #[test]
+    fn served_iceberg_specs_carry_the_global_storage() {
+        let global: StorageConfig = serde_json::from_value(serde_json::json!({
+            "s3": {"region": "eu-west-1", "secret_access_key": "k"}
+        }))
+        .unwrap();
+        let of = |v| effective_spec(&global, &spec(v)).storage;
+        let ice = of(serde_json::json!({"name": "i", "type": "iceberg", "uri": "https://h"}));
+        assert_eq!(
+            ice.unwrap().s3.unwrap().region.as_deref(),
+            Some("eu-west-1")
+        );
+        assert!(of(serde_json::json!({"name": "m", "type": "mysql"})).is_none());
     }
 }

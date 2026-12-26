@@ -548,6 +548,12 @@ pub enum CatalogError {
     #[error("catalog unavailable: {0}")]
     Unavailable(String),
 
+    /// The table exists, but what describes it cannot be read (its metadata
+    /// file, say). Unlike [`Unavailable`](Self::Unavailable) it concerns
+    /// this table only, so a listing leaves the table out and goes on.
+    #[error("cannot read table {0}")]
+    TableUnreadable(String),
+
     /// Files a query reads directly could not be resolved (see
     /// [`PlanError::Files`]), or a `COPY ... TO` asked for a file that
     /// cannot be written as asked (its format, options or path).

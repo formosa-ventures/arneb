@@ -221,7 +221,7 @@ pub(super) fn catalogs(value: &Value) -> Rendered {
                 .map(|c| {
                     let spec = c.get("spec");
                     let at = |k: &str| cell(spec.and_then(|s| s.get(k)));
-                    let location = [at("connection_url"), at("metastore_uri")]
+                    let location = [at("connection_url"), at("metastore_uri"), at("uri")]
                         .into_iter()
                         .find(|s| !s.is_empty())
                         .unwrap_or_default();

@@ -34,7 +34,8 @@ Start here: [Quickstart](/guide/quickstart), [Configuration](/guide/configuratio
 - **Trino's client protocol** — the `trino` CLI, Trino JDBC,
   `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino.
 - **Measured against Trino** on the same hardware: TPC-H 2.3× faster at SF10
-  at 0.14× the memory, and 3.5× faster at SF30 cold.
+  at 0.14× the memory, and 4.3× faster at SF30 cold; TPC-DS 6.1× faster at
+  SF30 cold.
 
 Read: [Distributed Mode](/guide/distributed), [SQL Reference](/sql/overview),
 [Trino Clients](/guide/trino-clients), [Performance](/guide/performance).

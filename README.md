@@ -149,15 +149,16 @@ Trino**, single-node and distributed. Then the work turned to speed, on the
 same hardware as Trino, reading the same Parquet through the same Hive
 Metastore:
 
-| TPC-H | Arneb vs Trino |
+| | Arneb vs Trino |
 |---|---|
-| **SF10, warm** | **2.3× faster** (geomean), faster on **all 22** |
-| **SF10, peak memory** | **0.14×** on average — about a seventh — lower on all 22 |
-| **SF30, cold** | **3.5× faster** at **0.22×** the memory, faster on all 22 |
+| **TPC-H SF10, warm** | **2.3× faster** (geomean), faster on **all 22** |
+| **TPC-H SF10, peak memory** | **0.14×** on average — about a seventh — lower on all 22 |
+| **TPC-H SF30, cold** | **4.3× faster** at **0.20×** the memory, faster on all 22 |
+| **TPC-DS SF30, cold** | **6.1× faster** at **0.16×** the memory, faster on all 103 |
 | **Idle cluster** | 0.07 GB vs Trino's 1.99 GB of committed heap |
 | **Footprint** | One self-contained binary. No JVM, no heap tuning, no GC pauses |
 
-![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](docs/public/perf/tpch-sf30-cold-2026-10-18.svg)
+![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](docs/public/perf/tpch-sf30-cold-2026-12-26.svg)
 
 Per-query numbers, both protocols, the benchmark method and what is *not*
 claimed are on the [Performance](https://arneb.io/guide/performance) page.
@@ -240,7 +241,7 @@ database in one statement*.
   `/mcp`, with API tokens or OAuth. An agent given a URL and a credential can
   run the cluster.
 - **TPC-DS.** All 103 queries run as written and are cell-identical to Trino
-  at SF1.
+  at SF1 and SF30, and all of them take less time and memory there.
 - A [production checklist](https://arneb.io/guide/production-checklist) for
   sharing a cluster.
 

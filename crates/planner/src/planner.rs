@@ -157,7 +157,10 @@ struct PlanningContext {
     group_by: Vec<PlanExpr>,
     /// The marker column of the first key of a `ROLLUP`; those of the others
     /// follow it.
-    rollup_markers: Option<usize>,
+    grouping_markers: Option<usize>,
+    /// The grouping sets of a GROUP BY with markers, as positions in
+    /// `group_by`.
+    grouping_sets: Vec<Vec<usize>>,
     /// The window functions of the SELECT list, each with its result column.
     windows: Vec<(usize, WindowFunctionDef)>,
     /// The set-returning functions of the SELECT list, each with its result
@@ -1861,7 +1864,7 @@ impl<'a> QueryPlanner<'a> {
 
     /// `GROUPING(k1, ..., kn)`, as in Trino: a BIGINT bit set with one bit per
     /// argument, the first argument the most significant, set when that key
-    /// is rolled up (not part of the row's grouping). Under `ROLLUP` each
+    /// is not part of the row's grouping set. With several grouping sets each
     /// key's bit is its `GROUPING(key)` marker column; under a plain
     /// `GROUP BY` every key is always grouped, so its bit is 0. An argument
     /// that is not a grouping key is an error.
@@ -1892,7 +1895,7 @@ impl<'a> QueryPlanner<'a> {
                     format_ast_unqualified(key)
                 )));
             };
-            bits.push(ctx.rollup_markers.map(|first| PlanExpr::Column {
+            bits.push(ctx.grouping_markers.map(|first| PlanExpr::Column {
                 index: first + position,
                 name: ctx.columns[first + position].1.name.clone(),
                 span,
@@ -5058,9 +5061,15 @@ fn is_computed(key: &ast::Expr) -> bool {
     }
 }
 
-/// Replace `GROUP BY <ordinal>` items with the SELECT-list expression they
-/// name, leaving every other GROUP BY expression untouched.
-fn resolve_group_by_ordinals(body: &ast::SelectBody) -> Result<Vec<ast::Expr>, PlanError> {
+/// `key`, an expression of GROUP BY, or the SELECT-list expression it names if
+/// it is a position.
+fn resolve_group_by_ordinal<'a>(
+    key: &'a ast::Expr,
+    body: &'a ast::SelectBody,
+) -> Result<&'a ast::Expr, PlanError> {
+    let Some(index) = select_ordinal(key, body.projection.len(), "GROUP BY")? else {
+        return Ok(key);
+    };
     // A wildcard expands to an unknown number of columns, so positions
     // after it can't be mapped from the AST select list.
     let has_wildcard = body.projection.iter().any(|item| {
@@ -5069,55 +5078,68 @@ fn resolve_group_by_ordinals(body: &ast::SelectBody) -> Result<Vec<ast::Expr>, P
             ast::SelectItem::Wildcard | ast::SelectItem::QualifiedWildcard(_)
         )
     });
-    let mut out = Vec::with_capacity(body.group_by.len());
-    for e in &body.group_by {
-        let Some(index) = select_ordinal(e, body.projection.len(), "GROUP BY")? else {
-            out.push(e.clone());
-            continue;
-        };
-        match &body.projection[index] {
-            ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. }
-                if !has_wildcard =>
-            {
-                out.push(expr.clone())
-            }
-            _ => {
-                return Err(PlanError::invalid_expression(
-                    "GROUP BY position with SELECT * is not supported",
-                ))
-            }
+    match &body.projection[index] {
+        ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. }
+            if !has_wildcard =>
+        {
+            Ok(expr)
         }
+        _ => Err(PlanError::invalid_expression(
+            "GROUP BY position with SELECT * is not supported",
+        )),
     }
-    Ok(out)
 }
 
-/// The most grouping sets one `ROLLUP` may have. Each set is an aggregation
+/// The most grouping sets one GROUP BY may have. Each set is an aggregation
 /// of its own that carries its keys, their types and their output columns,
-/// so the plan grows with the square of the number of keys: about 30 MB
-/// here, but over 1 GB at 2000 keys, none of it on the memory pool.
+/// so the plan of a ROLLUP grows with the square of the number of keys: about
+/// 30 MB here, but over 1 GB at 2000 keys, none of it on the memory pool.
 const MAX_GROUPING_SETS: usize = 256;
 
-fn rollup_group_by_keys(group_by: &[ast::Expr]) -> Result<Option<Vec<ast::Expr>>, PlanError> {
-    let [ast::Expr::Function { name, args, .. }] = group_by else {
-        return Ok(None);
-    };
-    if !name.eq_ignore_ascii_case("ROLLUP") {
-        return Ok(None);
-    }
-    let grouping_sets = args.len() + 1;
-    if grouping_sets > MAX_GROUPING_SETS {
+/// The grouping sets of a GROUP BY clause: every combination of the sets of
+/// its elements, duplicates included, as in Trino. Each set lists the elements
+/// it takes as (element, composite element) positions.
+fn expand_grouping_sets(
+    group_by: &[ast::GroupingElement],
+) -> Result<Vec<Vec<(usize, usize)>>, PlanError> {
+    use ast::GroupingElement as G;
+    let counts = group_by.iter().map(|element| match element {
+        G::Expr(_) => 1,
+        G::Rollup(lists) => lists.len() + 1,
+        G::Cube(lists) => 1usize.checked_shl(lists.len() as u32).unwrap_or(usize::MAX),
+        G::GroupingSets(sets) => sets.len(),
+    });
+    let count = counts.fold(1usize, usize::saturating_mul);
+    if count > MAX_GROUPING_SETS {
         return Err(PlanError::invalid_expression(format!(
-            "ROLLUP over {} keys has {grouping_sets} grouping sets, the limit is {MAX_GROUPING_SETS}",
-            args.len()
+            "GROUP BY may have at most {MAX_GROUPING_SETS} grouping sets"
         )));
     }
-    args.iter()
-        .map(|arg| match arg {
-            ast::FunctionArg::Unnamed(expr) => Ok(expr.clone()),
-            _ => Err(PlanError::invalid_expression("ROLLUP requires expressions")),
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+    let mut sets: Vec<Vec<(usize, usize)>> = vec![vec![]];
+    for (e, element) in group_by.iter().enumerate() {
+        let element_sets: Vec<Vec<usize>> = match element {
+            G::Expr(_) => vec![vec![0]],
+            G::Rollup(lists) => (0..=lists.len()).rev().map(|n| (0..n).collect()).collect(),
+            // The first element is the highest bit, so that `(a)` comes
+            // before `(b)`.
+            G::Cube(lists) => {
+                let n = lists.len();
+                let taken = |mask: usize| (0..n).filter(move |i| mask >> (n - 1 - i) & 1 == 1);
+                (0..1usize << n).rev().map(|m| taken(m).collect()).collect()
+            }
+            G::GroupingSets(sets) => (0..sets.len()).map(|i| vec![i]).collect(),
+        };
+        sets = sets
+            .iter()
+            .flat_map(|set| {
+                element_sets.iter().map(move |taken| {
+                    let taken = taken.iter().map(|&i| (e, i));
+                    set.iter().copied().chain(taken).collect()
+                })
+            })
+            .collect();
+    }
+    Ok(sets)
 }
 
 /// A table reference's parts as written, outermost first.
@@ -6041,7 +6063,7 @@ mod tests {
         let error = plan_sql(&rollup(MAX_GROUPING_SETS)).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "invalid expression: ROLLUP over 256 keys has 257 grouping sets, the limit is 256"
+            "invalid expression: GROUP BY may have at most 256 grouping sets"
         );
     }
 

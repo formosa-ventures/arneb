@@ -980,11 +980,18 @@ pub enum LogicalPlan {
         /// Output schema.
         schema: Vec<ColumnInfo>,
     },
-    /// Aggregates all ROLLUP grouping levels from one input stream.
+    /// Aggregates every grouping set of a ROLLUP, CUBE or GROUPING SETS from
+    /// one input stream.
     RollupAggregate {
         input: Box<LogicalPlan>,
+        /// The keys of all grouping sets.
         group_by: Vec<PlanExpr>,
+        /// The keys of each grouping set, as ascending positions in
+        /// `group_by`. The keys a set lacks are NULL in its rows.
+        grouping_sets: Vec<Vec<usize>>,
         aggr_exprs: Vec<PlanExpr>,
+        /// The keys, the aggregates, then one marker per key: 1 in the rows
+        /// of the sets that lack it, else 0.
         schema: Vec<ColumnInfo>,
     },
     /// Orders rows.
@@ -1809,9 +1816,17 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             fmt_plan(input, f, indent + 1)
         }
         LogicalPlan::RollupAggregate {
-            input, group_by, ..
+            input,
+            group_by,
+            grouping_sets,
+            ..
         } => {
-            writeln!(f, "{pad}RollupAggregate: {} keys", group_by.len())?;
+            writeln!(
+                f,
+                "{pad}RollupAggregate: {} keys, {} grouping sets",
+                group_by.len(),
+                grouping_sets.len()
+            )?;
             fmt_plan(input, f, indent + 1)
         }
         LogicalPlan::Sort { input, order_by } => {

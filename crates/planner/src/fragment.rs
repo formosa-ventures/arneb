@@ -1101,11 +1101,13 @@ fn remove_dynamic_filter_consumers_for_join(
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(remove_dynamic_filter_consumers_for_join(*input, producers)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -3690,6 +3692,7 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
         let LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } = plan
@@ -3697,6 +3700,8 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             unreachable!("split_rollup_aggregate is only called on a RollupAggregate")
         };
         let pre_aggregated = rollup_partial_agg_enabled()
+            // `GROUP BY ()` has nothing to group by at the finest level.
+            && !group_by.is_empty()
             && (aggr_exprs.is_empty() || is_decomposable_for_split(&aggr_exprs));
         let (root, schema, input_frags) = if pre_aggregated {
             // Aggregate once at the finest level (all keys). That
@@ -3704,7 +3709,8 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             // workers reduce the rows before the exchange. Every
             // rollup level is then computed from those groups
             // instead of from the raw rows (#232).
-            let (inner, rollup) = pre_aggregate_rollup(*input, group_by, aggr_exprs, schema);
+            let (inner, rollup) =
+                pre_aggregate_rollup(*input, group_by, grouping_sets, aggr_exprs, schema);
             let previous = std::mem::replace(&mut self.join_child, false);
             let (inner_plan, input_frags) = self.split(inner);
             self.join_child = previous;
@@ -3716,6 +3722,7 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
             let root = LogicalPlan::RollupAggregate {
                 input: Box::new(input_plan),
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema: schema.clone(),
             };
@@ -3888,16 +3895,17 @@ fn rewrite_avg_for_split(plan: LogicalPlan) -> LogicalPlan {
             group_by,
             aggr_exprs,
             schema,
-        } => rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema, false),
+        } => rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema, None),
         // A rollup that will be pre-aggregated takes the same rewrite, so an
         // AVG does not keep it on the raw-row path.
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } if rollup_partial_agg_enabled() => {
-            rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema, true)
+            rewrite_avg_aggregate(*input, group_by, aggr_exprs, schema, Some(grouping_sets))
         }
         other => other,
     }
@@ -3971,11 +3979,13 @@ fn recurse_avg_children(plan: LogicalPlan) -> LogicalPlan {
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(rewrite_avg_for_split(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -4134,7 +4144,7 @@ fn rewrite_avg_aggregate(
     group_by: Vec<PlanExpr>,
     aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
-    rollup: bool,
+    grouping_sets: Option<Vec<Vec<usize>>>,
 ) -> LogicalPlan {
     let n_group = group_by.len();
     let n_aggr = aggr_exprs.len();
@@ -4149,19 +4159,19 @@ fn rewrite_avg_aggregate(
             Some(arg) => {
                 let output = schema.get(n_group + j).map(|c| &c.data_type);
                 if !avg_splits_exactly(arg, &input_schema, output) {
-                    return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
+                    return rebuild_aggregate(input, group_by, aggr_exprs, schema, grouping_sets);
                 }
                 has_rewritable_avg = true;
             }
             None => {
                 if !is_decomposable_for_split(std::slice::from_ref(agg)) {
-                    return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
+                    return rebuild_aggregate(input, group_by, aggr_exprs, schema, grouping_sets);
                 }
             }
         }
     }
     if !has_rewritable_avg {
-        return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
+        return rebuild_aggregate(input, group_by, aggr_exprs, schema, grouping_sets);
     }
 
     // Build the inner aggregate (SUM/COUNT only) and the projection that
@@ -4225,7 +4235,7 @@ fn rewrite_avg_aggregate(
                     data_type: DataType::Int64,
                     // A pre-aggregated rollup sums the counts, which is
                     // NULL over no rows (see `pre_aggregate_rollup`).
-                    nullable: rollup,
+                    nullable: grouping_sets.is_some(),
                 });
                 let sum = PlanExpr::Column {
                     index: sum_idx,
@@ -4291,8 +4301,13 @@ fn rewrite_avg_aggregate(
         inner_schema.push(column.clone());
     }
 
-    let inner_aggregate =
-        rebuild_aggregate(input, group_by, inner_aggr_exprs, inner_schema, rollup);
+    let inner_aggregate = rebuild_aggregate(
+        input,
+        group_by,
+        inner_aggr_exprs,
+        inner_schema,
+        grouping_sets,
+    );
 
     LogicalPlan::Projection {
         input: Box::new(inner_aggregate),
@@ -4307,13 +4322,14 @@ fn rebuild_aggregate(
     group_by: Vec<PlanExpr>,
     aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
-    rollup: bool,
+    grouping_sets: Option<Vec<Vec<usize>>>,
 ) -> LogicalPlan {
     let input = Box::new(input);
-    if rollup {
+    if let Some(grouping_sets) = grouping_sets {
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         }
@@ -4640,6 +4656,7 @@ fn replace_first_exchange(
 fn pre_aggregate_rollup(
     input: LogicalPlan,
     group_by: Vec<PlanExpr>,
+    grouping_sets: Vec<Vec<usize>>,
     aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
 ) -> (LogicalPlan, impl FnOnce(LogicalPlan) -> LogicalPlan) {
@@ -4682,6 +4699,7 @@ fn pre_aggregate_rollup(
         let rollup = LogicalPlan::RollupAggregate {
             input: Box::new(inner_plan),
             group_by: rollup_group_by,
+            grouping_sets,
             aggr_exprs: rollup_aggr_exprs,
             schema: rollup_schema,
         };
@@ -6389,6 +6407,7 @@ mod tests {
         LogicalPlan::RollupAggregate {
             input: Box::new(scan_with_columns("t", &["a", "b", "v"])),
             group_by: vec![column(0, "a"), column(1, "b")],
+            grouping_sets: vec![vec![0, 1], vec![0], vec![]],
             aggr_exprs,
             schema,
         }
@@ -6445,6 +6464,7 @@ mod tests {
         let LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets: _,
             aggr_exprs,
             schema,
         } = input.as_ref()

@@ -797,7 +797,7 @@ fn query_clause_exprs(query: &ast::Query) -> Vec<&ast::Expr> {
             }
         }
         out.extend(body.selection.as_deref());
-        out.extend(&body.group_by);
+        out.extend(body.group_by.iter().flat_map(ast::GroupingElement::exprs));
         out.extend(body.having.as_deref());
     }
     out.extend(query.order_by.iter().map(|o| &o.expr));

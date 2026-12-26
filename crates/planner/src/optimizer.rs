@@ -235,11 +235,13 @@ impl SimplifyFilters {
             LogicalPlan::RollupAggregate {
                 input,
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             } => Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(self.rewrite(*input)?),
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             }),
@@ -347,11 +349,13 @@ impl ConstantFolding {
             LogicalPlan::RollupAggregate {
                 input,
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             } => Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(self.rewrite(*input)?),
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             }),

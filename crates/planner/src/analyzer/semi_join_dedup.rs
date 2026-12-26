@@ -128,11 +128,13 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(rewrite(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },

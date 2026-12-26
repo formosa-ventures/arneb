@@ -1,5 +1,6 @@
 //! GROUP BY ROLLUP(...) and GROUPING(...), as TPC-DS q05 q14a q18 q22 q27
-//! q36 q67 q70 q77 q80 q86 use them. Expected rows were taken from Trino 484.
+//! q36 q67 q70 q77 q80 q86 use them. Expected rows were taken from Trino 484,
+//! but those of CUBE and GROUPING SETS at the end were worked out by hand.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -586,5 +587,163 @@ async fn a_distinct_aggregate_keeps_the_rollup_over_the_raw_rows() {
             &["2", "NULL", "2", "1"],
             &["NULL", "NULL", "5", "3"],
         ])
+    );
+}
+
+// CUBE and GROUPING SETS. `rows` also checks each query split into stages.
+
+#[tokio::test]
+async fn cube_has_every_subset_of_its_keys() {
+    assert_eq!(
+        rows(&format!(
+            "SELECT a, b, sum(v), count(*), {LVL} FROM s GROUP BY CUBE(a, b) {ORDER}"
+        ))
+        .await,
+        table(&[
+            &["NULL", "30", "1", "1", "0"],
+            &["1", "10", "5", "1", "0"],
+            &["1", "20", "7", "1", "0"],
+            &["2", "NULL", "4", "1", "0"],
+            &["2", "10", "3", "1", "0"],
+            &["NULL", "NULL", "1", "1", "1"],
+            &["1", "NULL", "12", "2", "1"],
+            &["2", "NULL", "7", "2", "1"],
+            &["NULL", "NULL", "4", "1", "2"],
+            &["NULL", "10", "8", "2", "2"],
+            &["NULL", "20", "7", "1", "2"],
+            &["NULL", "30", "1", "1", "2"],
+            &["NULL", "NULL", "20", "5", "3"],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn grouping_sets_are_those_written() {
+    let expected = table(&[
+        &["NULL", "NULL", "1", "1"],
+        &["1", "NULL", "12", "1"],
+        &["2", "NULL", "7", "1"],
+        &["NULL", "NULL", "4", "2"],
+        &["NULL", "10", "8", "2"],
+        &["NULL", "20", "7", "2"],
+        &["NULL", "30", "1", "2"],
+    ]);
+    for sets in ["(a), (b)", "a, b"] {
+        let sql = format!("SELECT a, b, sum(v), {LVL} FROM s GROUP BY GROUPING SETS ({sets})");
+        assert_eq!(rows(&format!("{sql} {ORDER}")).await, expected);
+    }
+}
+
+/// A set written twice gives its rows twice, as in Trino.
+#[tokio::test]
+async fn a_repeated_grouping_set_repeats_its_rows() {
+    assert_eq!(
+        rows("SELECT sum(v) FROM s GROUP BY GROUPING SETS ((), (a), ()) ORDER BY 1").await,
+        table(&[&["1"], &["7"], &["12"], &["20"], &["20"]])
+    );
+}
+
+#[tokio::test]
+async fn elements_combine_and_composite_keys_go_together() {
+    for (group_by, levels) in [
+        ("a, ROLLUP(b), v", "0 2"),
+        ("a, CUBE(b), GROUPING SETS (v, ())", "0 1 2 3"),
+        ("ROLLUP((a, b), v)", "0 1 7"),
+        ("CUBE((a, b), v)", "0 1 6 7"),
+        ("GROUPING SETS ((a, b), (b, v))", "1 4"),
+        ("ROLLUP(a), a, b, v", "0"),
+        ("(a, b), v", "0"),
+        ("v, (), a, b", "0"),
+    ] {
+        let sql = format!(
+            "SELECT DISTINCT grouping(a, b, v) FROM s WHERE a = 1 GROUP BY {group_by} ORDER BY 1"
+        );
+        let found: Vec<String> = rows(&sql).await.into_iter().flatten().collect();
+        assert_eq!(found.join(" "), levels, "{group_by}");
+    }
+}
+
+#[tokio::test]
+async fn a_position_in_a_grouping_set_names_a_select_item() {
+    assert_eq!(
+        rows("SELECT a + 1, sum(v) FROM s WHERE a > 0 GROUP BY CUBE(1) ORDER BY 1").await,
+        table(&[&["2", "12"], &["3", "7"], &["NULL", "19"]])
+    );
+}
+
+/// `()` is one group whatever the input; the other sets need rows.
+#[tokio::test]
+async fn the_empty_grouping_set_over_no_rows() {
+    for (sql, expected) in [
+        (
+            "SELECT count(*), sum(v) FROM s WHERE v > 100 GROUP BY ()",
+            vec![vec!["0", "NULL"]],
+        ),
+        ("SELECT 1 FROM s WHERE v > 100 GROUP BY ()", vec![vec!["1"]]),
+        ("SELECT 1 FROM s GROUP BY (), ()", vec![vec!["1"]]),
+        (
+            "SELECT a, count(*) FROM s WHERE v > 100 GROUP BY CUBE(a)",
+            vec![vec!["NULL", "0"]],
+        ),
+        (
+            "SELECT a, count(*) FROM s WHERE v > 100 GROUP BY GROUPING SETS (a, b)",
+            vec![],
+        ),
+        (
+            "SELECT a, count(*) FROM s WHERE v > 100 GROUP BY a, CUBE(b)",
+            vec![],
+        ),
+    ] {
+        assert_eq!(rows(sql).await, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn distinct_and_avg_per_grouping_set() {
+    assert_eq!(
+        rows(
+            "SELECT b, count(DISTINCT a), avg(v), grouping(b) FROM s \
+             GROUP BY GROUPING SETS ((b), ()) ORDER BY 4, 1"
+        )
+        .await,
+        table(&[
+            &["10", "2", "4.0", "0"],
+            &["20", "1", "7.0", "0"],
+            &["30", "0", "1.0", "0"],
+            &["NULL", "1", "4.0", "0"],
+            &["NULL", "2", "4.0", "1"],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn too_many_or_unsupported_grouping_sets_are_errors() {
+    let keys = |n: usize| {
+        (0..n)
+            .map(|i| format!("v + {i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (group_by, message) in [
+        (format!("CUBE({})", keys(9)), "at most 256 grouping sets"),
+        (format!("CUBE({})", keys(70)), "at most 256 grouping sets"),
+        (
+            "CUBE(a, b, v), CUBE(a, b, v), CUBE(a, b, v)".into(),
+            "at most 256 grouping sets",
+        ),
+        ("CUBE(3)".into(), "position 3 is not in select list"),
+        ("a WITH ROLLUP".into(), "WITH ROLLUP"),
+    ] {
+        let err = query_error(&format!("SELECT count(*) FROM s GROUP BY {group_by}")).await;
+        assert!(err.contains(message), "{group_by}: {err}");
+    }
+    assert_eq!(
+        rows(&format!(
+            "SELECT count(*) FROM s GROUP BY CUBE({})",
+            keys(8)
+        ))
+        .await
+        .len(),
+        1276
     );
 }

@@ -2427,6 +2427,7 @@ mod tests {
             LogicalPlan::RollupAggregate {
                 input,
                 group_by,
+                grouping_sets: _,
                 aggr_exprs,
                 schema,
             } => {

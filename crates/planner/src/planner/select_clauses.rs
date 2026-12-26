@@ -19,9 +19,9 @@ use std::borrow::Cow;
 use super::select_subquery::{children_mut, SelectSubquery};
 use super::*;
 
-/// Planning-context qualifier of the marker columns of a `ROLLUP`, which
+/// Planning-context qualifier of the marker columns of the grouping sets, which
 /// `GROUPING` reads.
-const ROLLUP_QUALIFIER: &str = "\u{0}rollup";
+const GROUPING_QUALIFIER: &str = "\u{0}grouping";
 
 /// Planning-context qualifier of the output columns, which only ORDER BY
 /// reads. Each goes by its position: two of them may have one name.
@@ -128,30 +128,70 @@ impl QueryPlanner<'_> {
         })
     }
 
-    /// Plans the GROUP BY keys, and gives each key of a `ROLLUP` its marker
-    /// column.
+    /// Plans the GROUP BY keys. With several grouping sets each key gets its
+    /// marker column.
     async fn plan_group_by(
         &self,
         body: &ast::SelectBody,
         ctx: &mut PlanningContext,
     ) -> Result<(), PlanError> {
-        let written = resolve_group_by_ordinals(body)?;
-        let rollup = rollup_group_by_keys(&written)?;
-        let mut keys = Vec::new();
-        for key in rollup.as_ref().unwrap_or(&written) {
-            keys.push(self.plan_expr(key, ctx).await?);
+        use ast::GroupingElement as G;
+        let sets = expand_grouping_sets(&body.group_by)?;
+        let plain = body.group_by.iter().all(|e| matches!(e, G::Expr(_)));
+        let mut keys: Vec<PlanExpr> = Vec::new();
+        let mut names = Vec::new();
+        // The keys of each composite element of each element.
+        let mut positions: Vec<Vec<Vec<usize>>> = Vec::with_capacity(body.group_by.len());
+        for element in &body.group_by {
+            let lists: Vec<&[ast::Expr]> = match element {
+                G::Expr(expr) => vec![std::slice::from_ref(expr)],
+                G::Rollup(lists) | G::Cube(lists) | G::GroupingSets(lists) => {
+                    lists.iter().map(Vec::as_slice).collect()
+                }
+            };
+            let mut element_positions = Vec::with_capacity(lists.len());
+            for list in lists {
+                let mut list_positions = Vec::with_capacity(list.len());
+                for written in list {
+                    let written = resolve_group_by_ordinal(written, body)?;
+                    let key = self.plan_expr(written, ctx).await?;
+                    // The same key in several sets is one key.
+                    let known = keys.iter().position(|k| ctx.same(k, &key));
+                    list_positions.push(match known.filter(|_| !plain) {
+                        Some(position) => position,
+                        None => {
+                            keys.push(key);
+                            names.push(format!("GROUPING({})", format_ast_unqualified(written)));
+                            keys.len() - 1
+                        }
+                    });
+                }
+                element_positions.push(list_positions);
+            }
+            positions.push(element_positions);
         }
         ctx.group_by = keys;
-        if let Some(keys) = &rollup {
-            ctx.rollup_markers = Some(ctx.columns.len());
-            for key in keys {
-                let marker = ColumnInfo {
-                    name: format!("GROUPING({})", format_ast_unqualified(key)),
-                    data_type: DataType::Int64,
-                    nullable: false,
-                };
-                ctx.columns.push((Some(ROLLUP_QUALIFIER.into()), marker));
-            }
+        // A single set, such as `GROUP BY (a, b)`, is a plain GROUP BY, except
+        // for `()`, which groups with no key.
+        if plain || (sets.len() == 1 && !ctx.group_by.is_empty()) {
+            return Ok(());
+        }
+        ctx.grouping_sets = sets
+            .into_iter()
+            .map(|set| {
+                let keys = set.iter().flat_map(|&(e, i)| &positions[e][i]);
+                let keys: std::collections::BTreeSet<usize> = keys.copied().collect();
+                keys.into_iter().collect()
+            })
+            .collect();
+        ctx.grouping_markers = Some(ctx.columns.len());
+        for name in names {
+            let marker = ColumnInfo {
+                name,
+                data_type: DataType::Int64,
+                nullable: false,
+            };
+            ctx.columns.push((Some(GROUPING_QUALIFIER.into()), marker));
         }
         Ok(())
     }
@@ -353,7 +393,8 @@ impl QueryPlanner<'_> {
             });
         }
 
-        let aggregating = !ctx.group_by.is_empty() || !aggregates.is_empty();
+        let aggregating =
+            !ctx.group_by.is_empty() || ctx.grouping_markers.is_some() || !aggregates.is_empty();
         let mut columns = Vec::new();
         if aggregating {
             (plan, columns) = self.build_aggregate(plan, &ctx, &aggregates);
@@ -485,7 +526,7 @@ impl QueryPlanner<'_> {
             .chain(aggregates)
             .map(|expr| self.expr_to_column_info(expr, ctx))
             .collect();
-        let Some(first_marker) = ctx.rollup_markers else {
+        let Some(first_marker) = ctx.grouping_markers else {
             let plan = LogicalPlan::Aggregate {
                 input,
                 group_by,
@@ -494,14 +535,16 @@ impl QueryPlanner<'_> {
             };
             return (plan, columns);
         };
-        for key in columns.iter_mut().take(group_by.len()) {
-            key.nullable = true;
+        // NULL in the rows of the grouping sets that lack it.
+        for (position, key) in columns.iter_mut().take(group_by.len()).enumerate() {
+            key.nullable |= ctx.grouping_sets.iter().any(|set| !set.contains(&position));
         }
         let markers = &ctx.columns[first_marker..first_marker + group_by.len()];
         let markers = markers.iter().map(|(_, column)| column);
         let plan = LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets: ctx.grouping_sets.clone(),
             aggr_exprs,
             schema: columns.iter().chain(markers).cloned().collect(),
         };

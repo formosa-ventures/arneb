@@ -2162,7 +2162,8 @@ pub(crate) struct HashAggregateExec {
     pub(crate) memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
 }
 
-/// Runs every ROLLUP level over the same input stream. The channels hold at
+/// Runs every grouping set of a ROLLUP, CUBE or GROUPING SETS, a level each,
+/// over the same input stream. The channels hold at
 /// most one batch per level, so only aggregate group state grows with input.
 /// The output is built one batch at a time, level by level: together the
 /// levels' outputs grow with the square of the number of keys (#603).
@@ -2170,6 +2171,8 @@ pub(crate) struct HashAggregateExec {
 pub(crate) struct RollupAggregateExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
     pub(crate) group_by: Vec<PlanExpr>,
+    /// The keys of each level, as ascending positions in `group_by`.
+    pub(crate) grouping_sets: Vec<Vec<usize>>,
     pub(crate) aggr_exprs: Vec<PlanExpr>,
     pub(crate) output_schema: Vec<ColumnInfo>,
     pub(crate) memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
@@ -2192,24 +2195,27 @@ impl ExecutionPlan for RollupAggregateExec {
         let started = Instant::now();
         let key_count = self.group_by.len();
         let input_schema = self.input.schema();
-        let mut senders = Vec::with_capacity(key_count + 1);
-        let mut levels = Vec::with_capacity(key_count + 1);
-        // With no aggregates the grand total level has nothing to compute:
+        let mut senders = Vec::with_capacity(self.grouping_sets.len());
+        let mut levels = Vec::with_capacity(self.grouping_sets.len());
+        // With no aggregates a grand total level has nothing to compute:
         // it is one row, whatever the input (added below).
-        let grand_total_only_row = self.aggr_exprs.is_empty();
-        for keep in (0..=key_count).rev() {
-            if keep == 0 && grand_total_only_row {
+        let is_only_row = |set: &[usize]| set.is_empty() && self.aggr_exprs.is_empty();
+        for set in &self.grouping_sets {
+            if is_only_row(set) {
                 continue;
             }
             let (sender, receiver) = tokio::sync::mpsc::channel(1);
             senders.push(sender);
-            let mut level_schema = self.output_schema[..keep].to_vec();
+            let mut level_schema: Vec<ColumnInfo> = set
+                .iter()
+                .map(|&key| self.output_schema[key].clone())
+                .collect();
             level_schema.extend_from_slice(
                 &self.output_schema[key_count..key_count + self.aggr_exprs.len()],
             );
             let aggregate = HashAggregateExec {
                 input: self.input.clone(),
-                group_by: self.group_by[..keep].to_vec(),
+                group_by: set.iter().map(|&key| self.group_by[key].clone()).collect(),
                 aggr_exprs: self.aggr_exprs.clone(),
                 output_schema: level_schema,
                 output_order: None,
@@ -2222,7 +2228,7 @@ impl ExecutionPlan for RollupAggregateExec {
             });
             levels.push(async move {
                 let source = aggregate.execute_streaming_batch_aware(stream).await?;
-                Ok::<_, ExecutionError>((keep, source))
+                Ok::<_, ExecutionError>(source)
             });
         }
 
@@ -2241,15 +2247,21 @@ impl ExecutionPlan for RollupAggregateExec {
         let (produced, levels) =
             futures::future::join(producer, futures::future::join_all(levels)).await;
         // A level's own error comes first: it is why the producer stopped.
-        let mut levels = levels.into_iter().collect::<Result<VecDeque<_>, _>>()?;
+        let mut computed = levels
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
         produced?;
-        if grand_total_only_row {
-            let one_row = RecordBatch::try_new_with_options(
-                Arc::new(arrow::datatypes::Schema::empty()),
-                Vec::new(),
-                &arrow::array::RecordBatchOptions::new().with_row_count(Some(1)),
-            )?;
-            levels.push_back((0, ReadyOutput::boxed(vec![one_row])));
+        let mut levels = VecDeque::with_capacity(self.grouping_sets.len());
+        for set in &self.grouping_sets {
+            let source = if is_only_row(set) {
+                let schema = Arc::new(arrow::datatypes::Schema::empty());
+                let one_row = batch_with_row_count(schema, Vec::new(), 1)?;
+                ReadyOutput::boxed(vec![one_row])
+            } else {
+                computed.next().expect("an output per computed level")
+            };
+            levels.push_back((set.clone(), source));
         }
         let schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
         Ok(AggregateOutputStream::boxed(
@@ -2274,36 +2286,43 @@ impl ExecutionPlan for RollupAggregateExec {
     }
 }
 
-/// The outputs of a ROLLUP's levels, finest first, each with the number of
-/// keys it groups by. A level's state is dropped with its last batch.
+/// The outputs of the levels, in order, each with the keys it groups by. A
+/// level's state is dropped with its last batch.
 struct RollupOutput {
     schema: arrow::datatypes::SchemaRef,
     key_count: usize,
-    levels: VecDeque<(usize, Box<dyn OutputSource>)>,
+    levels: VecDeque<(Vec<usize>, Box<dyn OutputSource>)>,
 }
 
 impl OutputSource for RollupOutput {
     fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
-        while let Some((keep, source)) = self.levels.front_mut() {
-            let keep = *keep;
+        while let Some((set, source)) = self.levels.front_mut() {
             let Some(batch) = source.next_batch()? else {
                 self.levels.pop_front();
                 continue;
             };
             let rows = batch.num_rows();
             let mut columns = Vec::with_capacity(self.schema.fields().len());
-            columns.extend_from_slice(&batch.columns()[..keep]);
-            // The rolled-up keys are NULL.
-            for field in &self.schema.fields()[keep..self.key_count] {
-                columns.push(arrow::array::new_null_array(field.data_type(), rows));
+            // The keys the level lacks are NULL.
+            let mut level_keys = batch.columns()[..set.len()].iter();
+            for (key, field) in self.schema.fields()[..self.key_count].iter().enumerate() {
+                columns.push(if set.contains(&key) {
+                    level_keys.next().expect("a column per key").clone()
+                } else {
+                    arrow::array::new_null_array(field.data_type(), rows)
+                });
             }
-            columns.extend_from_slice(&batch.columns()[keep..]);
+            columns.extend_from_slice(&batch.columns()[set.len()..]);
             // The GROUPING marker of each key.
-            for index in 0..self.key_count {
-                let marker = Int64Array::from_value(i64::from(index >= keep), rows);
+            for key in 0..self.key_count {
+                let marker = Int64Array::from_value(i64::from(!set.contains(&key)), rows);
                 columns.push(Arc::new(marker) as ArrayRef);
             }
-            return Ok(Some(RecordBatch::try_new(self.schema.clone(), columns)?));
+            return Ok(Some(batch_with_row_count(
+                self.schema.clone(),
+                columns,
+                rows,
+            )?));
         }
         Ok(None)
     }
@@ -8060,6 +8079,7 @@ mod tests {
                 name: "k".to_string(),
                 span: None,
             }],
+            grouping_sets: vec![vec![0], vec![]],
             aggr_exprs: vec![PlanExpr::Function {
                 order_by: None,
                 name: "COUNT".to_string(),
@@ -8123,6 +8143,7 @@ mod tests {
                     value: ScalarValue::Int64(1),
                     span: None,
                 }],
+                grouping_sets: vec![vec![0], vec![]],
                 aggr_exprs: vec![PlanExpr::Function {
                     order_by: None,
                     name: "MAX".to_string(),
@@ -8184,6 +8205,7 @@ mod tests {
         let rollup = RollupAggregateExec {
             input,
             group_by: vec![column(0), column(1)],
+            grouping_sets: vec![vec![0, 1], vec![0], vec![]],
             aggr_exprs: vec![PlanExpr::Function {
                 order_by: None,
                 name: "SUM".to_string(),

@@ -149,6 +149,97 @@ async fn try_cast_turns_the_failing_rows_into_null() {
     );
 }
 
+/// When the expression under TRY fails for every row of a batch, the NULLs
+/// still have its type, which what is around the TRY was planned with.
+#[tokio::test]
+async fn a_try_that_fails_for_every_row_is_a_null_of_its_type() {
+    let abc = "(SELECT s, big FROM n WHERE s = 'abc') AS x";
+    for (sql, expected) in [
+        (
+            format!("SELECT TRY_CAST(s AS BIGINT) + 1 FROM {abc}"),
+            "NULL",
+        ),
+        (
+            format!("SELECT TRY_CAST(s AS BIGINT) % 3 FROM {abc}"),
+            "NULL",
+        ),
+        (format!("SELECT TRY(big / 0) * 2 FROM {abc}"), "NULL"),
+        (format!("SELECT -TRY_CAST(s AS DOUBLE) FROM {abc}"), "NULL"),
+        (
+            format!("SELECT TRY_CAST(s AS DECIMAL(10, 2)) + 0.5 FROM {abc}"),
+            "NULL",
+        ),
+        (
+            format!("SELECT coalesce(TRY_CAST(s AS BIGINT), 0) + 1 FROM {abc}"),
+            "1",
+        ),
+        (
+            format!("SELECT sum(TRY_CAST(s AS BIGINT)) FROM {abc}"),
+            "NULL",
+        ),
+        (
+            format!("SELECT avg(TRY_CAST(s AS BIGINT)) FROM {abc}"),
+            "NULL",
+        ),
+        (
+            format!("SELECT max(TRY_CAST(s AS DATE)) FROM {abc}"),
+            "NULL",
+        ),
+        (
+            format!("SELECT count(TRY_CAST(s AS INTEGER)) FROM {abc}"),
+            "0",
+        ),
+        (
+            format!("SELECT count(*) FROM {abc} WHERE TRY_CAST(s AS BIGINT) > 3"),
+            "0",
+        ),
+        (
+            format!("SELECT count(*) FROM {abc} WHERE TRY_CAST(s AS BIGINT) IN (1, 2)"),
+            "0",
+        ),
+        (
+            format!("SELECT count(*) FROM {abc} JOIN n ON TRY_CAST(x.s AS BIGINT) = n.big"),
+            "0",
+        ),
+        (
+            format!("SELECT sum(TRY_CAST(s AS BIGINT)) OVER () FROM {abc}"),
+            "NULL",
+        ),
+        (
+            "SELECT sum(TRY_CAST(s AS BIGINT) + 1) FROM (VALUES ('a'), ('5')) AS v(s)".to_string(),
+            "6",
+        ),
+        // A cast that fails even without a row.
+        (
+            format!(
+                "SELECT count(*) FROM {abc} WHERE TRY(CAST(big > 0 AS DATE)) < DATE '2020-01-01'"
+            ),
+            "0",
+        ),
+        // Beside an array column.
+        (
+            format!(
+                "SELECT count(*) FROM (SELECT s, array_agg(big) AS a FROM {abc} GROUP BY s) AS y \
+                 WHERE TRY(CAST(s AS BIGINT) = ANY(a)) IS NULL"
+            ),
+            "1",
+        ),
+    ] {
+        match run(&sql).await {
+            Ok(_) => assert_eq!(rows(&sql).await.0, [row(&[expected])], "{sql}"),
+            Err(e) => panic!("{sql}\n{e}"),
+        }
+    }
+    // The key of a group and of a sort.
+    let (got, types) = rows(&format!(
+        "SELECT TRY_CAST(s AS BIGINT), count(*) FROM {abc} GROUP BY TRY_CAST(s AS BIGINT) \
+         ORDER BY TRY_CAST(s AS BIGINT)"
+    ))
+    .await;
+    assert_eq!(got, [row(&["NULL", "1"])]);
+    assert_eq!(types, [ArrowDataType::Int64, ArrowDataType::Int64]);
+}
+
 // A cast guarded by the other side of AND/OR, or by an earlier COALESCE
 // argument, sees only the rows the result depends on, as in Trino.
 

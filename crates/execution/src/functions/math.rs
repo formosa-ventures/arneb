@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
-use arneb_planner::analyzer::integral_decimal_type;
+use arneb_planner::analyzer::{integral_decimal_type, modulo_type};
+use arneb_sql_parser::ast::BinaryOp;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
 };
@@ -12,6 +13,8 @@ use arrow::datatypes::{DataType as ArrowDataType, Decimal128Type, Float64Type, I
 
 use super::args::{check_arity, float64, int64, invalid};
 use super::registry::ScalarFunction;
+use crate::aggregate::div_round_half_up;
+use crate::expression::evaluate_binary_op;
 
 /// Return all built-in math functions.
 pub(crate) fn all_math_functions() -> Vec<Arc<dyn ScalarFunction>> {
@@ -53,6 +56,7 @@ pub(crate) fn all_math_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(SignFunction),
         Arc::new(TruncateFunction),
         Arc::new(RandomFunction),
+        Arc::new(DecimalAvgFunction),
     ]
 }
 
@@ -534,6 +538,47 @@ impl ScalarFunction for RandomFunction {
     }
 }
 
+/// `__decimal_avg(sum, count)`: internal, planted by the fragmenter when it
+/// splits an AVG over a DECIMAL into a SUM and a COUNT. It divides and rounds
+/// as the AVG accumulator does, at the sum's scale; NULL when there was
+/// nothing to average.
+#[derive(Debug)]
+struct DecimalAvgFunction;
+
+impl ScalarFunction for DecimalAvgFunction {
+    fn name(&self) -> &str {
+        "__DECIMAL_AVG"
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        match arg_types {
+            [sum @ DataType::Decimal128 { .. }, _] => Ok(sum.clone()),
+            _ => Err(invalid("__decimal_avg requires a DECIMAL sum and a count")),
+        }
+    }
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("__decimal_avg", args, 2, 2)?;
+        let ArrowDataType::Decimal128(precision, scale) = *args[0].data_type() else {
+            return Err(invalid(format!(
+                "__decimal_avg requires a DECIMAL sum, got {}",
+                args[0].data_type()
+            )));
+        };
+        let counts = int64(&args[1], "__decimal_avg")?;
+        let averages: Decimal128Array = args[0]
+            .as_primitive::<Decimal128Type>()
+            .iter()
+            .zip(counts.iter())
+            .map(|(sum, count)| {
+                let count = count.filter(|&n| n > 0)?;
+                Some(div_round_half_up(sum?, i128::from(count)))
+            })
+            .collect();
+        Ok(Arc::new(
+            averages.with_precision_and_scale(precision, scale)?,
+        ))
+    }
+}
+
 // -- ABS --
 
 #[derive(Debug)]
@@ -765,6 +810,8 @@ impl ScalarFunction for FloorFunction {
 
 // -- MOD --
 
+/// `mod(a, b)` is `a % b`, evaluated by the operator's own kernel. Type
+/// coercion gives the arguments the types of that operator's operands.
 #[derive(Debug)]
 struct ModFunction;
 
@@ -772,30 +819,18 @@ impl ScalarFunction for ModFunction {
     fn name(&self) -> &str {
         "MOD"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Float64)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        let [a, b] = arg_types else {
+            return Err(invalid("MOD requires 2 arguments"));
+        };
+        modulo_type(a, b)
+            .ok_or_else(|| invalid(format!("MOD does not take arguments of types {a} and {b}")))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
-        if args.len() < 2 {
-            return Err(ExecutionError::InvalidOperation(
-                "MOD requires 2 arguments".to_string(),
-            ));
-        }
-        let a = as_f64_array(&args[0])?;
-        let b = as_f64_array(&args[1])?;
-        let result: Float64Array = (0..a.len())
-            .map(|i| {
-                if a.is_null(i) || b.is_null(i) {
-                    return None;
-                }
-                let divisor = b.value(i);
-                if divisor == 0.0 {
-                    return None; // NULL on division by zero
-                }
-                Some(a.value(i) % divisor)
-            })
-            .collect();
-        Ok(Arc::new(result))
+        let [a, b] = args else {
+            return Err(invalid("MOD requires 2 arguments"));
+        };
+        evaluate_binary_op(a, &BinaryOp::Modulo, b)
     }
 }
 
@@ -844,6 +879,119 @@ mod tests {
 
     fn make_i64(vals: &[Option<i64>]) -> ArrayRef {
         Arc::new(Int64Array::from(vals.to_vec()))
+    }
+
+    /// Every average equals the one the AVG accumulators compute from the
+    /// rows, however the rows were spread over tasks that sum and count.
+    #[test]
+    fn decimal_avg_of_partial_sums_equals_the_avg_accumulators() {
+        use crate::aggregate::{
+            Accumulator, AvgAccumulator, CountAccumulator, GroupedAccumulator,
+            GroupedAvgAccumulator, SumAccumulator,
+        };
+        use arneb_common::types::ScalarValue;
+
+        const PRECISION: u8 = 20;
+        const SCALE: i8 = 2;
+        let decimals = |values: Vec<Option<i128>>, precision: u8| -> ArrayRef {
+            Arc::new(
+                Decimal128Array::from(values)
+                    .with_precision_and_scale(precision, SCALE)
+                    .unwrap(),
+            )
+        };
+        let unscaled = |value: ScalarValue, expected_precision: u8| match value {
+            ScalarValue::Null => None,
+            ScalarValue::Decimal128 {
+                value,
+                precision,
+                scale: SCALE,
+            } if precision == expected_precision => Some(value),
+            other => panic!("unexpected decimal {other:?}"),
+        };
+        let evaluate = |acc: &mut dyn Accumulator, values: &ArrayRef| {
+            acc.update_batch(values).unwrap();
+            acc.evaluate().unwrap()
+        };
+
+        let widest = 10i128.pow(u32::from(PRECISION)) - 1;
+        // 12499 / 25000 = 0.49996 rounds to 0, but to 1 when it is rounded
+        // to four digits (0.5000) on the way.
+        let mut below_half = vec![Some(0); 24_999];
+        below_half.push(Some(12_499));
+        let cases: Vec<Vec<Vec<Option<i128>>>> = vec![
+            vec![vec![Some(1)], vec![Some(2)]],
+            vec![vec![Some(-1)], vec![Some(-2)]],
+            vec![vec![Some(1), None], vec![Some(0), Some(0)]],
+            vec![vec![Some(-4), Some(-1)], vec![Some(0)]],
+            vec![vec![Some(5)], vec![Some(-5)]],
+            // A task without a value, a task without rows, no value at all.
+            vec![vec![None, None], vec![Some(7), Some(8)]],
+            vec![vec![], vec![Some(-7), Some(-8)]],
+            vec![vec![None], vec![None, None]],
+            vec![vec![], vec![]],
+            vec![vec![Some(widest); 3], vec![Some(widest - 1)]],
+            vec![vec![Some(-widest); 2], vec![Some(1 - widest)]],
+            vec![below_half.clone(), vec![]],
+            vec![below_half.iter().map(|v| v.map(|v| -v)).collect()],
+        ];
+        for tasks in cases {
+            let rows = decimals(tasks.concat(), PRECISION);
+            let expected = evaluate(&mut AvgAccumulator::new(), &rows);
+            let mut grouped = GroupedAvgAccumulator::new();
+            grouped.ensure_capacity(1);
+            grouped.add_input(&vec![0; rows.len()], &rows).unwrap();
+            assert_eq!(grouped.evaluate(0).unwrap(), expected);
+
+            // Each task's partial row, then the final SUM of both columns.
+            let (mut sums, mut counts) = (Vec::new(), Vec::new());
+            for rows in &tasks {
+                let rows = decimals(rows.clone(), PRECISION);
+                sums.push(unscaled(evaluate(&mut SumAccumulator::new(), &rows), 38));
+                match evaluate(&mut CountAccumulator::new(), &rows) {
+                    ScalarValue::Int64(count) => counts.push(Some(count)),
+                    other => panic!("unexpected count {other:?}"),
+                }
+            }
+            let sum = evaluate(&mut SumAccumulator::new(), &decimals(sums, 38));
+            let ScalarValue::Int64(count) =
+                evaluate(&mut SumAccumulator::new(), &make_i64(&counts))
+            else {
+                panic!("the final count is a BIGINT");
+            };
+            let average = DecimalAvgFunction
+                .evaluate(&[
+                    decimals(vec![unscaled(sum, 38)], 38),
+                    make_i64(&[Some(count)]),
+                ])
+                .unwrap();
+            assert_eq!(average.data_type(), &ArrowDataType::Decimal128(38, SCALE));
+            let average = average.as_primitive::<Decimal128Type>();
+            assert_eq!(
+                average.iter().next().unwrap(),
+                unscaled(expected, PRECISION)
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_avg_of_no_rows_is_null_and_needs_a_decimal_sum() {
+        let sums: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![None, Some(0), Some(5), None, Some(-5)])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let counts = make_i64(&[Some(0), Some(0), None, None, Some(2)]);
+        let out = DecimalAvgFunction.evaluate(&[sums, counts]).unwrap();
+        assert_eq!(
+            out.as_primitive::<Decimal128Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![None, None, None, None, Some(-3)]
+        );
+        assert!(DecimalAvgFunction
+            .evaluate(&[make_f64(&[Some(1.0)]), make_i64(&[Some(1)])])
+            .is_err());
     }
 
     #[test]
@@ -1109,14 +1257,58 @@ mod tests {
         let f = ModFunction;
         let result = f
             .evaluate(&[
-                make_f64(&[Some(10.0), Some(7.0), Some(5.0)]),
-                make_f64(&[Some(3.0), Some(0.0), Some(2.0)]),
+                make_f64(&[Some(10.0), Some(7.0), Some(-5.5), None]),
+                make_f64(&[Some(3.0), Some(0.0), Some(2.0), Some(0.0)]),
             ])
             .unwrap();
         let arr = result.as_any().downcast_ref::<Float64Array>().unwrap();
-        assert!((arr.value(0) - 1.0).abs() < f64::EPSILON);
-        assert!(arr.is_null(1)); // div by zero → NULL
-        assert!((arr.value(2) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(arr.value(0), 1.0);
+        // By zero: NaN, as Trino's mod(double, double).
+        assert!(arr.is_valid(1) && arr.value(1).is_nan());
+        assert_eq!(arr.value(2), -1.5);
+        assert!(arr.is_null(3));
+    }
+
+    /// BIGINT and DECIMAL stay exact: a DOUBLE does not hold every value of
+    /// either (#591).
+    #[test]
+    fn mod_of_integers_and_decimals_is_exact() {
+        let f = ModFunction;
+        let result = f
+            .evaluate(&[
+                make_i64(&[
+                    Some(i64::MAX),
+                    Some(-9_007_199_254_740_993),
+                    Some(i64::MIN),
+                    None,
+                ]),
+                make_i64(&[Some(10), Some(2), Some(-1), Some(0)]),
+            ])
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Int64);
+        assert_eq!(
+            result
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(7), Some(-1), Some(0), None]
+        );
+
+        let decimal = |value: i128| -> ArrayRef {
+            Arc::new(
+                Decimal128Array::from(vec![value])
+                    .with_precision_and_scale(19, 2)
+                    .unwrap(),
+            )
+        };
+        let result = f
+            .evaluate(&[decimal(1_234_567_890_123_456_701), decimal(100)])
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Decimal128(19, 2));
+        assert_eq!(result.as_primitive::<Decimal128Type>().value(0), 1);
+
+        let by_zero = f.evaluate(&[make_i64(&[Some(5)]), make_i64(&[Some(0)])]);
+        assert!(by_zero.is_err(), "{by_zero:?}");
     }
 
     #[test]

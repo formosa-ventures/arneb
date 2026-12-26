@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::inflight_budget::InflightBudget;
+use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_planner::{
     estimated_cardinality, pushdown::rewrite_column_indices, simple_column_projection_indices,
     CatalogStats, LogicalPlan, PlanExpr,
 };
 
 use crate::datasource::{AggregatePushdown, DataSource};
+use crate::deep_plan::{nests_deep, DeepPlanExec, SHALLOW_LEVELS};
 use crate::dynamic_filter_collector::DynamicFilterCollector;
 use crate::dynamic_filter_publisher::DynamicFilterPublisherRef;
 use crate::functions::{default_registry, FunctionRegistry};
@@ -23,6 +25,7 @@ use crate::operator::{
     NestedLoopJoinExec, ProjectionExec, RemoteAggregateExec, RollupAggregateExec, ScanExec,
     SortExec, TopKExec,
 };
+use crate::scalar_subquery::{scalar_subquery_expr, scalar_subquery_value};
 use crate::scan_context::ScanContext;
 
 /// Default wait timeout for cross-fragment dynamic filters at the
@@ -669,7 +672,10 @@ impl ExecutionContext {
             });
         }
         // Innermost filter first, as the stack would evaluate them.
-        for p in predicates.into_iter().rev() {
+        for (filters_below, p) in predicates.into_iter().rev().enumerate() {
+            if filters_below >= SHALLOW_LEVELS {
+                plan = Arc::new(DeepPlanExec::new(plan));
+            }
             plan = Arc::new(FilterExec {
                 input: plan,
                 predicate: p.clone(),
@@ -805,8 +811,16 @@ impl ExecutionContext {
         Ok(resolved)
     }
 
-    /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with Literal values.
+    /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with their
+    /// values ([`scalar_subquery_expr`]).
     pub async fn resolve_scalar_subqueries(
+        &self,
+        expr: &PlanExpr,
+    ) -> Result<PlanExpr, ExecutionError> {
+        step_with_room(Box::pin(self.resolve_scalar_subqueries_of_node(expr))).await
+    }
+
+    async fn resolve_scalar_subqueries_of_node(
         &self,
         expr: &PlanExpr,
     ) -> Result<PlanExpr, ExecutionError> {
@@ -818,43 +832,8 @@ impl ExecutionContext {
                 let batches = arneb_common::stream::collect_stream(stream)
                     .await
                     .map_err(|e| ExecutionError::upstream("scalar subquery failed", e))?;
-                let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-                if total_rows > 1 {
-                    return Err(ExecutionError::InvalidOperation(
-                        "scalar subquery must return at most one row".to_string(),
-                    ));
-                }
-                if total_rows == 0 || batches.is_empty() {
-                    return Ok(PlanExpr::Literal {
-                        value: arneb_common::types::ScalarValue::Null,
-                        span: *span,
-                    });
-                }
-                let col = batches[0].column(0);
-                if col.is_null(0) {
-                    return Ok(PlanExpr::Literal {
-                        value: arneb_common::types::ScalarValue::Null,
-                        span: *span,
-                    });
-                }
-                let val = crate::operator::extract_scalar(col, 0)?;
-                let literal = PlanExpr::Literal {
-                    value: val,
-                    span: *span,
-                };
-                // `ScalarValue` has no 8/16-bit integer: a TINYINT or
-                // SMALLINT result comes back as Int32, so cast it back to
-                // the type the analyzer planned the comparison with.
-                let narrow = match col.data_type() {
-                    arrow::datatypes::DataType::Int8 => arneb_common::types::DataType::Int8,
-                    arrow::datatypes::DataType::Int16 => arneb_common::types::DataType::Int16,
-                    _ => return Ok(literal),
-                };
-                Ok(PlanExpr::Cast {
-                    expr: Box::new(literal),
-                    data_type: narrow,
-                    span: *span,
-                })
+                let value = scalar_subquery_value(&batches)?;
+                Ok(scalar_subquery_expr(value, subplan, *span))
             }
             PlanExpr::BinaryOp {
                 left,
@@ -1019,13 +998,26 @@ impl ExecutionContext {
         // — lineitem's 16 cols typically reduce to 3-5 actually
         // used. Non-INNER joins and unsupported variants bail out
         // (return original subtree + identity mapping).
-        let needed_at_root: std::collections::BTreeSet<usize> =
-            (0..logical.schema().len()).collect();
-        let (pruned, _) = prune_for_columns(logical, &needed_at_root);
-        self.convert(&pruned)
+        with_planning_stack(|| {
+            let needed_at_root: std::collections::BTreeSet<usize> = (0..logical.width()).collect();
+            let (pruned, _) = prune_for_columns(logical, &needed_at_root);
+            self.convert(&pruned)
+        })
     }
 
     fn convert(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
+        let plan = self.convert_node(logical)?;
+        Ok(if nests_deep(logical) {
+            Arc::new(DeepPlanExec::new(plan))
+        } else {
+            plan
+        })
+    }
+
+    fn convert_node(
+        &self,
+        logical: &LogicalPlan,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         // (`wrap_multipartition_scan` lives at module scope — see below.)
         match logical {
             LogicalPlan::TableScan {
@@ -1260,21 +1252,15 @@ impl ExecutionContext {
                         }
                         left_plan = append_join_keys(left_plan, left_exprs, left_schema);
                         right_plan = append_join_keys(right_plan, right_exprs, right_schema);
-                        let residual = residual
-                            .into_iter()
-                            .chain(demoted)
-                            .reduce(|left, right| PlanExpr::BinaryOp {
-                                left: Box::new(left),
-                                op: arneb_sql_parser::ast::BinaryOp::And,
-                                right: Box::new(right),
-                                span: None,
-                            })
-                            .map(|expr| {
-                                let mapping = (left_col_count..left_col_count + right_col_count)
-                                    .map(|index| (index, index + key_pairs.len()))
-                                    .collect();
-                                rewrite_column_indices(&expr, &mapping)
-                            });
+                        let residual =
+                            PlanExpr::conjunction(residual.into_iter().chain(demoted).collect())
+                                .map(|expr| {
+                                    let mapping = (left_col_count
+                                        ..left_col_count + right_col_count)
+                                        .map(|index| (index, index + key_pairs.len()))
+                                        .collect();
+                                    rewrite_column_indices(&expr, &mapping)
+                                });
                         split = Some((key_pairs, residual));
                         expression_keys = true;
                     }
@@ -1553,8 +1539,6 @@ impl ExecutionContext {
                 }))
             }
 
-            // PartialAggregate and FinalAggregate are treated as regular Aggregate
-            // in single-node mode (no distribution).
             LogicalPlan::PartialAggregate {
                 input,
                 group_by,
@@ -1567,25 +1551,28 @@ impl ExecutionContext {
                 aggr_exprs,
                 schema,
             } => {
-                if matches!(logical, LogicalPlan::PartialAggregate { .. }) {
+                let partial = matches!(logical, LogicalPlan::PartialAggregate { .. });
+                if partial {
                     if let Some(remote) =
                         self.try_pushdown_aggregate(input, group_by, aggr_exprs, schema, true)
                     {
                         return Ok(remote);
                     }
                 }
-                let estimated_groups = self.estimated_groups_for(logical);
-                // Same multi-partition handling as `Aggregate` above.
-                let input_plan = self.convert(input)?;
-                Ok(Arc::new(HashAggregateExec {
-                    input: input_plan,
+                let aggregate = HashAggregateExec {
+                    input: self.convert(input)?,
                     group_by: group_by.clone(),
                     aggr_exprs: aggr_exprs.clone(),
                     output_schema: schema.clone(),
                     output_order: None,
-                    estimated_groups,
+                    estimated_groups: self.estimated_groups_for(logical),
                     memory_pool: self.memory_pool.clone(),
-                }))
+                };
+                if partial {
+                    Ok(aggregate.into_partial())
+                } else {
+                    Ok(Arc::new(aggregate))
+                }
             }
 
             LogicalPlan::ExchangeNode { stage_id, schema } => {
@@ -2255,7 +2242,7 @@ pub fn prune_for_columns_with_exchange_fallback(
     use arneb_sql_parser::ast;
     use std::collections::BTreeSet;
 
-    let n_out = plan.schema().len();
+    let n_out = plan.width();
 
     match plan {
         L::Distinct { input } => {
@@ -2594,7 +2581,7 @@ pub fn prune_for_columns_with_exchange_fallback(
                     *expr = rewrite_column_indices(expr, &mapping);
                 }
             }
-            let new_input_width = new_input.schema().len();
+            let new_input_width = new_input.width();
             for (new, &old) in kept.iter().enumerate() {
                 mapping.insert(input_width + old, new_input_width + new);
             }
@@ -2663,8 +2650,8 @@ pub fn prune_for_columns_with_exchange_fallback(
             ) {
                 return (plan.clone(), identity_map(n_out));
             }
-            let left_n = left.schema().len();
-            let _right_n = right.schema().len();
+            let left_n = left.width();
+            let _right_n = right.width();
 
             // Collect cols used by the join condition. These MUST stay
             // alive in their respective sides regardless of `needed`.
@@ -2697,7 +2684,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             let (new_right, right_mapping) =
                 prune_for_columns_with_exchange_fallback(right, &right_needed, exchange_fallback);
 
-            let new_left_n = new_left.schema().len();
+            let new_left_n = new_left.width();
             let mut combined: HashMap<usize, usize> = HashMap::new();
             for (&old, &new) in &left_mapping {
                 combined.insert(old, new);
@@ -2765,7 +2752,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             // residual predicate's right half. Prune right down to those.
             // Without this, lineitem's 16 cols stay in the build side
             // (Q21: 1 GB build vs ~100 MB needed — kills container bench).
-            let left_width = left.schema().len();
+            let left_width = left.width();
 
             // Parent's `needed` indices refer to SemiJoin output ==
             // left schema, so they map straight into left_needed.
@@ -2792,7 +2779,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             let (new_right, right_mapping) =
                 prune_for_columns_with_exchange_fallback(right, &right_needed, exchange_fallback);
 
-            let new_left_width = new_left.schema().len();
+            let new_left_width = new_left.width();
             let new_left_key = rewrite_column_indices(left_key, &left_mapping);
             let new_right_key = rewrite_column_indices(right_key, &right_mapping);
 
@@ -3127,15 +3114,7 @@ fn extract_expression_join_keys(
     if keys.is_empty() {
         return None;
     }
-    let residual = residuals
-        .into_iter()
-        .reduce(|left, right| PlanExpr::BinaryOp {
-            left: Box::new(left),
-            op: arneb_sql_parser::ast::BinaryOp::And,
-            right: Box::new(right),
-            span: None,
-        });
-    Some((keys, residual))
+    Some((keys, PlanExpr::conjunction(residuals)))
 }
 
 /// Target number of partitions for hash-repartitioned joins. Hardware-
@@ -6371,3 +6350,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "partial_agg_bound_tests.rs"]
+mod partial_agg_bound_tests;

@@ -1,55 +1,50 @@
-//! Limits the files a connection's queries may read directly
-//! (`read_parquet('...')`, `FROM 'path'`) to those under a set of roots.
+//! Limits the files a connection's statements may read or write directly
+//! (`read_parquet('...')`, `FROM 'path'`, `COPY ... TO`) to those under a
+//! set of roots.
 
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-
-use arneb_catalog::{FileResolver, FileScanRequest, FileSink, FileWriteRequest, TableProvider};
 use arneb_common::error::CatalogError;
-use arneb_common::types::TableReference;
-use async_trait::async_trait;
+use arneb_connectors::files::file_uri;
+use arneb_connectors::StorageUri;
 
-/// Where direct file access may reach.
-#[derive(Debug, Clone)]
-enum Root {
-    /// A local file or directory, canonical.
-    Local(PathBuf),
-    /// An object-store URI prefix (`s3://bucket/data`), without a trailing
-    /// `/`.
-    Uri(String),
-}
-
-/// The places direct file access may reach.
+/// The places direct file access may reach: local files and directories, by
+/// where their paths lead, and object-store prefixes.
 #[derive(Debug)]
-pub(crate) struct Roots(Vec<Root>);
+pub(crate) struct Roots(Vec<StorageUri>);
 
 impl Roots {
     /// `roots`: local paths, which must exist, or object-store URIs. Fails
-    /// naming a local root that cannot be opened.
+    /// naming a root that cannot be opened.
     pub(crate) fn new(roots: &[String]) -> Result<Self, String> {
+        let open = |root: &String| {
+            let uri = StorageUri::parse(root)
+                .and_then(StorageUri::follow_symlinks)
+                .map_err(|e| e.to_string())?;
+            if let Some(file) = uri.local_file() {
+                std::fs::metadata(file).map_err(|e| e.to_string())?;
+            }
+            Ok(uri)
+        };
         roots
             .iter()
-            .map(|r| match local_path(r) {
-                Some(path) => std::fs::canonicalize(path)
-                    .map(Root::Local)
-                    .map_err(|e| format!("cannot open {r}: {e}")),
-                None => Ok(Root::Uri(r.trim_end_matches('/').to_string())),
-            })
+            .map(|r| open(r).map_err(|e: String| format!("cannot open {r}: {e}")))
             .collect::<Result<_, _>>()
             .map(Self)
     }
 
-    pub(crate) fn check(&self, path: &str, verb: &str) -> Result<(), CatalogError> {
-        if self.allows(path) {
-            return Ok(());
+    /// Where `path` leads, symlinks followed, if that is under a root: the
+    /// caller opens that, so a symlink on the way to it no longer matters.
+    /// Any other path is refused in the same words, whether or not there is
+    /// something there.
+    pub(crate) fn check(&self, path: &str, verb: &str) -> Result<StorageUri, CatalogError> {
+        if let Ok(uri) = StorageUri::parse(path).and_then(StorageUri::follow_symlinks) {
+            if self.0.iter().any(|root| uri.is_under(root)) {
+                return Ok(uri);
+            }
         }
         let roots: Vec<String> = self
             .0
             .iter()
-            .map(|r| match r {
-                Root::Local(p) => p.display().to_string(),
-                Root::Uri(u) => u.clone(),
-            })
+            .map(|root| file_uri(root, &root.object_path()))
             .collect();
         Err(CatalogError::AccessDenied(format!(
             "Cannot {verb} {path}: files may be {} directly only under {}",
@@ -62,105 +57,9 @@ impl Roots {
         )))
     }
 
+    #[cfg(test)]
     fn allows(&self, path: &str) -> bool {
-        match local_path(path) {
-            None => self.0.iter().any(|r| match r {
-                Root::Uri(prefix) => {
-                    path == prefix
-                        || path
-                            .strip_prefix(prefix.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
-                }
-                Root::Local(_) => false,
-            }),
-            Some(local) => {
-                let Some(resolved) = resolve_local(local) else {
-                    return false;
-                };
-                self.0.iter().any(|r| match r {
-                    Root::Local(root) => resolved.starts_with(root),
-                    Root::Uri(_) => false,
-                })
-            }
-        }
-    }
-}
-
-/// A [`FileResolver`] that refuses paths outside its roots. The path a
-/// statement names is checked here; the files its wildcards match are
-/// checked by the inner resolver, given [`Roots::check`] (see
-/// `FilesResolver::with_file_check`).
-#[derive(Debug)]
-pub(crate) struct RootedResolver {
-    inner: Arc<dyn FileResolver>,
-    roots: Arc<Roots>,
-}
-
-impl RootedResolver {
-    pub(crate) fn new(inner: Arc<dyn FileResolver>, roots: Arc<Roots>) -> Self {
-        Self { inner, roots }
-    }
-}
-
-/// The local path `path` names, or `None` for an object-store URI.
-fn local_path(path: &str) -> Option<&str> {
-    match path.strip_prefix("file://") {
-        Some(local) => Some(local),
-        None if path.contains("://") => None,
-        None => Some(path),
-    }
-}
-
-/// Where a local path (perhaps with wildcards, perhaps not existing yet)
-/// lands once symlinks are followed: the deepest existing directory
-/// before any wildcard, canonical, joined with the rest. `None` when the
-/// rest climbs with `..`, which canonicalizing cannot check.
-fn resolve_local(path: &str) -> Option<PathBuf> {
-    let absolute = std::path::absolute(path).ok()?;
-    let text = absolute.to_string_lossy();
-    // Up to the directory holding the first wildcard: wildcards never
-    // match `/`, so everything they match is under it.
-    let fixed = match text.find(['*', '?', '[']) {
-        Some(at) => PathBuf::from(&text[..text[..at].rfind('/').map_or(0, |s| s + 1)]),
-        None => absolute.clone(),
-    };
-    let mut existing = fixed.as_path();
-    let mut rest = Vec::new();
-    let canonical = loop {
-        match std::fs::canonicalize(existing) {
-            Ok(canonical) => break canonical,
-            Err(_) => {
-                rest.push(existing.file_name()?.to_owned());
-                existing = existing.parent()?;
-            }
-        }
-    };
-    let tail = absolute.strip_prefix(&fixed).unwrap_or(Path::new(""));
-    if tail
-        .components()
-        .chain(rest.iter().map(|c| Component::Normal(c)))
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let mut resolved = canonical;
-    resolved.extend(rest.iter().rev());
-    Some(resolved)
-}
-
-#[async_trait]
-impl FileResolver for RootedResolver {
-    async fn resolve(
-        &self,
-        request: &FileScanRequest,
-    ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
-        self.roots.check(&request.path, "read")?;
-        self.inner.resolve(request).await
-    }
-
-    async fn create(&self, request: &FileWriteRequest) -> Result<Box<dyn FileSink>, CatalogError> {
-        self.roots.check(&request.path, "write")?;
-        self.inner.create(request).await
+        self.check(path, "read").is_ok()
     }
 }
 
@@ -222,5 +121,151 @@ mod tests {
             err.contains(&data.canonicalize().unwrap().display().to_string()),
             "{err}"
         );
+    }
+
+    /// A directory with `root/a.csv` and `outside/s.csv`, its canonical
+    /// path, and a connection that may use the files under `root`.
+    #[cfg(unix)]
+    fn rooted() -> (tempfile::TempDir, std::path::PathBuf, crate::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(base.join("root")).unwrap();
+        std::fs::create_dir(base.join("outside")).unwrap();
+        std::fs::write(base.join("root/a.csv"), "x\n1\n").unwrap();
+        std::fs::write(base.join("outside/s.csv"), "x\n42\n").unwrap();
+        let options =
+            crate::OpenOptions::default().with_file_roots([base.join("root").to_str().unwrap()]);
+        let conn = crate::Connection::open_in_memory_with(options).unwrap();
+        (dir, base, conn)
+    }
+
+    /// The file the check allowed is the one opened: a symlink that is
+    /// pointed out of the root as soon as the check has answered changes
+    /// nothing, for a scan or for COPY.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_file_opened_is_the_one_the_check_allowed() {
+        use arneb_catalog::{FileResolver, FileScanRequest, FileWriteRequest};
+        use std::sync::Arc;
+        let (_dir, base, _) = rooted();
+        std::fs::write(base.join("outside/a.csv"), "secret\n42\n").unwrap();
+        let roots = Roots::new(&[base.join("root").display().to_string()]).unwrap();
+        let link = base.join("link");
+        let lead_to = {
+            let (base, link) = (base.clone(), link.clone());
+            move |dir: &str| {
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(base.join(dir), &link).unwrap();
+            }
+        };
+        let files = arneb_connectors::files::FilesResolver::new(Default::default())
+            .with_file_check(Arc::new(move |path: &str, verb: &str| {
+                lead_to("root");
+                let allowed = roots.check(path, verb);
+                lead_to("outside");
+                allowed
+            }));
+
+        let (_, table) = files
+            .resolve(&FileScanRequest {
+                path: link.join("a.csv").display().to_string(),
+                format: None,
+                options: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(table.schema()[0].name, "x");
+
+        let schema = Arc::new(arrow::datatypes::Schema::empty());
+        let sink = files
+            .create(&FileWriteRequest {
+                path: link.join("new.csv").display().to_string(),
+                format: None,
+                header: None,
+                delimiter: None,
+                schema: Arc::clone(&schema),
+            })
+            .await
+            .unwrap();
+        sink.finish(schema).await.unwrap();
+        assert!(base.join("root/new.csv").exists());
+        assert!(!base.join("outside/new.csv").exists());
+    }
+
+    /// COPY writes where a symlink leads, if that is under a root, and
+    /// leaves nothing outside: no file, no replaced symlink, no temporary
+    /// file beside the root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_writes_only_under_the_roots() {
+        use std::os::unix::fs::symlink;
+        let (_dir, base, conn) = rooted();
+        let at = |path: &str| base.join(path);
+        symlink(at("root/new.csv"), at("outside/in.csv")).unwrap();
+        symlink(at("outside/new.csv"), at("root/out.csv")).unwrap();
+        symlink(at("outside"), at("root/out")).unwrap();
+        let copy = |path: &str| {
+            let to = at(path).display().to_string();
+            let conn = conn.clone();
+            async move {
+                conn.sql(&format!("COPY (SELECT 7 AS x) TO '{to}' (FORMAT csv)"))
+                    .await
+            }
+        };
+
+        copy("outside/in.csv").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(at("root/new.csv")).unwrap(),
+            "x\n7\n"
+        );
+        for (path, expected) in [
+            ("root/out.csv", "only under"),
+            ("root/out/x.csv", "only under"),
+            ("root/out/../x.csv", "only under"),
+            ("root/../outside/x.csv", "only under"),
+            ("root/missing/../x.csv", "only under"),
+            ("root", "names a directory"),
+        ] {
+            let err = copy(path).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{path}: {err}");
+        }
+
+        assert!(at("outside/in.csv").is_symlink());
+        let names = |path: &str| {
+            let mut names: Vec<_> = std::fs::read_dir(at(path))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(""), ["outside", "root"]);
+        assert_eq!(names("outside"), ["in.csv", "s.csv"]);
+    }
+
+    /// A wildcard's match is checked by its own name, and the directory it
+    /// searches as well: a symlink named with wildcard characters hides
+    /// neither.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_named_like_a_wildcard_is_checked() {
+        use std::os::unix::fs::symlink;
+        let (_dir, base, conn) = rooted();
+        symlink(base.join("outside/s.csv"), base.join("root/[b].csv")).unwrap();
+        symlink(base.join("root/a.csv"), base.join("outside/[s].csv")).unwrap();
+        for (path, refused) in [
+            ("root/*.csv", "root/[b].csv"),
+            ("outside/[s].csv", "outside/"),
+            ("outside/*.csv", "outside/*.csv"),
+        ] {
+            let path = base.join(path).display().to_string();
+            let err = conn
+                .sql(&format!("SELECT x FROM '{path}'"))
+                .await
+                .unwrap_err()
+                .to_string();
+            let refused = format!("Cannot read {}: ", base.join(refused).display());
+            assert!(err.contains(&refused), "{path}: {err}");
+        }
     }
 }

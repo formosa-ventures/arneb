@@ -878,25 +878,6 @@ impl JoinType {
     }
 }
 
-#[cfg(test)]
-mod join_type_tests {
-    use super::JoinType;
-
-    #[test]
-    fn null_extension_per_join_type() {
-        for (join_type, left, right) in [
-            (JoinType::Inner, false, false),
-            (JoinType::Cross, false, false),
-            (JoinType::Left, false, true),
-            (JoinType::Right, true, false),
-            (JoinType::Full, true, true),
-        ] {
-            assert_eq!(join_type.null_extends_left(), left, "{join_type:?}");
-            assert_eq!(join_type.null_extends_right(), right, "{join_type:?}");
-        }
-    }
-}
-
 /// A JOIN condition.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JoinCondition {
@@ -1179,6 +1160,25 @@ impl fmt::Display for FunctionArg {
         match self {
             FunctionArg::Unnamed(expr) => write!(f, "{expr}"),
             FunctionArg::Wildcard => write!(f, "*"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod join_type_tests {
+    use super::JoinType;
+
+    #[test]
+    fn null_extension_per_join_type() {
+        for (join_type, left, right) in [
+            (JoinType::Inner, false, false),
+            (JoinType::Cross, false, false),
+            (JoinType::Left, false, true),
+            (JoinType::Right, true, false),
+            (JoinType::Full, true, true),
+        ] {
+            assert_eq!(join_type.null_extends_left(), left, "{join_type:?}");
+            assert_eq!(join_type.null_extends_right(), right, "{join_type:?}");
         }
     }
 }

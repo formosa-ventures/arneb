@@ -409,15 +409,19 @@ SELECT TRUNCATE(3.14159, 2);   -- 3.14
 
 ### MOD
 
-Returns the remainder of a division.
+Returns the remainder of a division, with the sign of the dividend. `MOD(a, b)` is the operator `a % b`: it has the same type, and the same exact result for integers and decimals.
 
 ```sql
-MOD(dividend, divisor) → NUMBER
+MOD(dividend, divisor) → type of dividend % divisor
 ```
 
 ```sql
-SELECT MOD(10, 3);  -- 1
+SELECT MOD(10, 3);     -- 1
+SELECT MOD(-7, 4);     -- -3
+SELECT MOD(7.25, 3);   -- 1.25
 ```
+
+A divisor of zero is an error for integers and decimals, and gives `NaN` for `REAL` and `DOUBLE`.
 
 ### POWER / POW
 

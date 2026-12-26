@@ -289,7 +289,7 @@ The last chapter of Phase 3 removes "first, run a server":
   install script, Homebrew or `cargo binstall`.
 
 What is left — publishing the Python package to PyPI and the TypeScript client
-to npm, read-only API tokens and an Arrow Flight SQL endpoint — is on the [roadmap](https://arneb.io/story/roadmap).
+to npm, and an Arrow Flight SQL endpoint — is on the [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server
 

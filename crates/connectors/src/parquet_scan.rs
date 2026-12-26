@@ -35,6 +35,7 @@ use arneb_common::memory_pool::MemoryPool;
 use arneb_common::stream::RecordBatchStream;
 use arneb_execution::scan_admission::{scan_backpressure_enabled, ScanAdmission, ScanReservation};
 use arneb_planner::PlanExpr;
+use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 
 /// `TableScan` property carrying the scan-parallelism target the planning
@@ -102,14 +103,23 @@ pub async fn open_parquet_builder(
     store: &Arc<dyn ObjectStore>,
     file_path: &ObjectPath,
 ) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
+    open_named_parquet_builder(store, file_path, file_path.as_ref()).await
+}
+
+/// [`open_parquet_builder`], with errors that call the file `name`.
+pub async fn open_named_parquet_builder(
+    store: &Arc<dyn ObjectStore>,
+    file_path: &ObjectPath,
+    name: &str,
+) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
     let meta = store.head(file_path).await.map_err(|e| {
-        ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{file_path}': {e}"))
+        ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{name}': {e}"))
     })?;
     let reader = ParquetObjectReader::new(store.clone(), meta.location).with_file_size(meta.size);
     ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .map_err(|e| {
-            ExecutionError::InvalidOperation(format!("Parquet reader error for '{file_path}': {e}"))
+            ExecutionError::InvalidOperation(format!("Parquet reader error for '{name}': {e}"))
         })
 }
 
@@ -121,7 +131,8 @@ pub async fn open_parquet_builder(
 ///   Iceberg remaps by field ID). They are mapped to the leaf indices the
 ///   Parquet pushdown works on here; one on a nested root is not pushed
 ///   (see [`roots_to_leaves`]).
-/// - `projection_roots`: file root columns to read (`None` = all).
+/// - `projection_roots`: file root columns to return, in this order and as
+///   often as listed (`None` = all, in the file's order).
 /// - `batch_size`: `None` uses [`crate::file::scan_default_batch_size`].
 ///
 /// When `splits_per_file == 1` no row-range slicing is applied. Otherwise
@@ -138,7 +149,7 @@ pub fn build_split_stream(
     batch_size: Option<usize>,
     split_idx: usize,
     splits_per_file: usize,
-) -> Result<ParquetRecordBatchStream<ParquetObjectReader>, ExecutionError> {
+) -> Result<SplitStream, ExecutionError> {
     let (filters, dynamic_domains) =
         roots_to_leaves(builder.parquet_schema(), filters, dynamic_domains);
     let (filters, dynamic_domains) = (&filters[..], &dynamic_domains[..]);
@@ -207,7 +218,8 @@ pub fn build_split_stream(
         }
     }
 
-    // Column projection pushdown.
+    // Column projection pushdown. The mask only says which columns to read;
+    // `SplitStream` puts them in the order asked for.
     if let Some(roots) = projection_roots {
         let mask =
             parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), roots.iter().copied());
@@ -220,11 +232,85 @@ pub fn build_split_stream(
     let batch_size = batch_size.unwrap_or_else(crate::file::scan_default_batch_size);
     builder = builder.with_batch_size(batch_size);
 
-    builder.build().map_err(|e| {
-        ExecutionError::InvalidOperation(format!(
-            "Parquet reader build error for '{file_path}': {e}"
-        ))
-    })
+    builder
+        .build()
+        .and_then(|reader| SplitStream::new(reader, projection_roots))
+        .map_err(|e| {
+            ExecutionError::InvalidOperation(format!(
+                "Parquet reader build error for '{file_path}': {e}"
+            ))
+        })
+}
+
+/// The batches of one split, as [`build_split_stream`] opens it: the
+/// projected columns in the order, and as often, as the projection lists
+/// them.
+pub struct SplitStream {
+    reader: ParquetRecordBatchStream<ParquetObjectReader>,
+    /// `None` when the reader's batches are what was asked for as they are.
+    order: Option<ColumnOrder>,
+}
+
+/// How to get a projection from the reader's batches when they do not have
+/// it already: the reader returns the columns it reads in the file's order,
+/// each once.
+struct ColumnOrder {
+    /// The projected columns, in the order asked for.
+    schema: SchemaRef,
+    /// Where each of them is in the reader's batches.
+    positions: Vec<usize>,
+}
+
+impl SplitStream {
+    fn new(
+        reader: ParquetRecordBatchStream<ParquetObjectReader>,
+        projection_roots: Option<&[usize]>,
+    ) -> Result<Self, ParquetError> {
+        let order = match projection_roots {
+            // By position, since a file can have two columns of one name.
+            Some(roots) if !roots.is_sorted_by(|a, b| a < b) => {
+                let mut read = roots.to_vec();
+                read.sort_unstable();
+                read.dedup();
+                let positions: Vec<usize> = roots
+                    .iter()
+                    .map(|root| read.partition_point(|r| r < root))
+                    .collect();
+                let schema = Arc::new(reader.schema().project(&positions)?);
+                Some(ColumnOrder { schema, positions })
+            }
+            _ => None,
+        };
+        Ok(Self { reader, order })
+    }
+
+    /// The schema of the batches.
+    pub fn schema(&self) -> &SchemaRef {
+        match &self.order {
+            Some(order) => &order.schema,
+            None => self.reader.schema(),
+        }
+    }
+}
+
+impl Stream for SplitStream {
+    type Item = Result<RecordBatch, ParquetError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = Pin::new(&mut self.reader).poll_next(cx);
+        match (&self.order, polled) {
+            (Some(order), Poll::Ready(Some(Ok(batch)))) => {
+                let columns = order
+                    .positions
+                    .iter()
+                    .map(|&i| batch.column(i).clone())
+                    .collect();
+                let batch = RecordBatch::try_new(order.schema.clone(), columns)?;
+                Poll::Ready(Some(Ok(batch)))
+            }
+            (_, polled) => polled,
+        }
+    }
 }
 
 /// Map filters and dynamic-filter domains from file root column indices to
@@ -413,13 +499,13 @@ pub fn build_row_selection(
 /// Per-batch transformation applied by [`ParquetBatchStream`].
 pub type BatchAdapter = Box<dyn Fn(RecordBatch) -> Result<RecordBatch, ArnebError> + Send + Sync>;
 
-/// Adapts a [`ParquetRecordBatchStream`] into a
+/// Adapts a [`SplitStream`] into a
 /// [`arneb_common::stream::SendableRecordBatchStream`] without
 /// materialising the partition's batches up front. Errors are converted to
 /// [`ExecutionError::InvalidOperation`] with file-path context.
 pub struct ParquetBatchStream {
     schema: SchemaRef,
-    inner: Pin<Box<ParquetRecordBatchStream<ParquetObjectReader>>>,
+    inner: Pin<Box<SplitStream>>,
     file_path: String,
     adapter: Option<BatchAdapter>,
     memory: Option<ScanReservation>,
@@ -427,11 +513,7 @@ pub struct ParquetBatchStream {
 
 impl ParquetBatchStream {
     /// Stream `inner`'s batches as-is; `schema` is the output schema.
-    pub fn new(
-        schema: SchemaRef,
-        inner: ParquetRecordBatchStream<ParquetObjectReader>,
-        file_path: String,
-    ) -> Self {
+    pub fn new(schema: SchemaRef, inner: SplitStream, file_path: String) -> Self {
         Self {
             schema,
             inner: Box::pin(inner),

@@ -415,7 +415,7 @@ poll, fetch, cancel.
 | `reset_admission_limits` | `dry_run?` | manage envelope | `DELETE /admission` |
 | `list_audit_log` | `limit?`, `cursor?`, `user?`, `action?` | `{entries, next_cursor, truncated, scope, ...}` (default 50, at most 500; without manage, only your own actions) | `GET /audit` |
 | `list_tokens` | none | your live tokens, never the secret | `GET /tokens` |
-| `create_token` | `name?`, `expires_in_days?` | the new token, shown once | `POST /tokens` |
+| `create_token` | `name?`, `expires_in_days?`, `read_only?` | the new token, shown once | `POST /tokens` |
 | `revoke_token` | `id` | `{revoked: id}` | `DELETE /tokens/{id}` |
 | `get_access_rules` | none | `{rules, from_config}` | `GET /access-rules` |
 | `set_access_rules` | `rules`, `dry_run?` | manage envelope | `PUT /access-rules` |
@@ -425,7 +425,7 @@ poll, fetch, cancel.
 | `set_user_password` | `name`, `password`, `dry_run?` | manage envelope | `PATCH /users/{name}` |
 | `delete_user` | `name`, `dry_run?` | manage envelope | `DELETE /users/{name}` |
 | `list_user_tokens` | `name`, `limit?` | `{user, tokens, truncated}` | `GET /users/{name}/tokens` |
-| `issue_user_token` | `name`, `token_name?`, `expires_in_days?`, `dry_run?` | manage envelope; the token is shown once | `POST /users/{name}/tokens` |
+| `issue_user_token` | `name`, `token_name?`, `expires_in_days?`, `read_only?`, `dry_run?` | manage envelope; the token is shown once | `POST /users/{name}/tokens` |
 | `revoke_user_token` | `name`, `id`, `dry_run?` | manage envelope | `DELETE /users/{name}/tokens/{id}` |
 | `list_catalog_configs` | `limit?` | `{generation, catalogs, truncated}`, secrets redacted | `GET /catalog-configs` |
 | `get_catalog_config` | `name` | one definition, secrets redacted | `GET /catalog-configs/{name}` |
@@ -642,7 +642,8 @@ stdio the name is the `clientInfo.name` of the client's `initialize`;
 `/mcp` over HTTP is stateless, so it reads the `X-Arneb-Agent` request
 header instead, which `arneb mcp --url` sets from its own client's
 `initialize`. A server with `[agent_api] read_only = true` runs every
-`submit_query` read-only.
+`submit_query` read-only, and one with `audit_statements` records them in the
+[audit log](/guide/configuration#agent-guardrails).
 
 The tool descriptions, their argument descriptions and the server
 instructions quote the configured numbers: they are filled from
@@ -702,6 +703,11 @@ Differences from the HTTP routes:
   `revoke_token` answer `auth_disabled` under `type = "none"`. A token that
   mints a token cannot outlive its parent: the expiry is clamped and the
   result's `hint` says so.
+- **Read-only tokens.** Give an agent that only needs to read a
+  [read-only token](/guide/http-api#read-only-tokens)
+  (`arneb admin tokens create --read-only`): every `submit_query` runs
+  read-only, and the manage tools, `create_token` and cancelling another
+  user's query answer `forbidden`.
 
 ## Errors
 

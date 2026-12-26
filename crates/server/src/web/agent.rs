@@ -5,11 +5,12 @@
 //! as the shared error envelope. A statement that fails after submission is
 //! a `200` status body with `state: "failed"`, not an HTTP error.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use arneb_protocol::agent::{
     AgentQueryService, ExplainRequest, Explanation, ListRequest, Listing, ResultPage,
-    StatementStatus, SubmitRequest, TableDescription, TableProfile,
+    StatementAudit, StatementStatus, SubmitRequest, TableDescription, TableProfile,
 };
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
@@ -20,6 +21,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::Deserialize;
 
+use super::audit::AgentAudit;
 use super::auth::Identity;
 use super::error::{ApiError, ErrorCode};
 use super::v2::{bad_body, bad_query};
@@ -53,11 +55,17 @@ pub fn routes() -> Router<WebState> {
 }
 
 /// The service, or `not_found` where it is not served (workers).
-pub(super) fn service(state: &WebState) -> Result<&AgentQueryService, ApiError> {
-    state
+/// Its statements are audited as `who`'s (`[agent_api] audit_statements`).
+pub(super) fn service(state: &WebState, who: &Identity) -> Result<AgentQueryService, ApiError> {
+    let service = state
         .agent
         .as_ref()
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "no such endpoint"))
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "no such endpoint"))?;
+    // Nothing is audited under `[auth] type = "none"`.
+    let audit = state.credentials.is_some().then(|| {
+        Arc::new(AgentAudit::new(Arc::clone(&state.audit), who)) as Arc<dyn StatementAudit>
+    });
+    Ok(service.clone().with_audit(audit))
 }
 
 fn json_body<T: serde::de::DeserializeOwned>(
@@ -128,7 +136,11 @@ async fn list_catalogs(
     params: Result<Query<ListRequest>, QueryRejection>,
 ) -> Result<Json<Listing>, ApiError> {
     let req = query(params)?;
-    Ok(Json(service(&state)?.list_catalogs(&who.user, &req).await?))
+    Ok(Json(
+        service(&state, &who)?
+            .list_catalogs(&who.user, &req)
+            .await?,
+    ))
 }
 
 async fn list_schemas(
@@ -139,7 +151,7 @@ async fn list_schemas(
 ) -> Result<Json<Listing>, ApiError> {
     let req = query(params)?;
     Ok(Json(
-        service(&state)?
+        service(&state, &who)?
             .list_schemas(&who.user, &catalog, &req)
             .await?,
     ))
@@ -153,7 +165,7 @@ async fn list_tables(
 ) -> Result<Json<Listing>, ApiError> {
     let req = query(params)?;
     Ok(Json(
-        service(&state)?
+        service(&state, &who)?
             .list_tables(&who.user, &catalog, &schema, &req)
             .await?,
     ))
@@ -167,7 +179,7 @@ async fn describe_table(
 ) -> Result<Json<TableDescription>, ApiError> {
     let DescribeParams { limit } = query(params)?;
     Ok(Json(
-        service(&state)?
+        service(&state, &who)?
             .describe_table(&who.user, &catalog, &schema, &table, limit)
             .await?,
     ))
@@ -181,7 +193,7 @@ async fn sample_table(
 ) -> Result<Json<StatementStatus>, ApiError> {
     let SampleParams { rows } = query(params)?;
     Ok(Json(
-        service(&state)?
+        service(&state, &who)?
             .sample(&who.user, &catalog, &schema, &table, rows, None)
             .await?,
     ))
@@ -195,7 +207,7 @@ async fn profile_table(
 ) -> Result<Json<TableProfile>, ApiError> {
     let ProfileParams { rows, limit } = query(params)?;
     Ok(Json(
-        service(&state)?
+        service(&state, &who)?
             .profile_table(&who.user, &catalog, &schema, &table, rows, limit)
             .await?,
     ))
@@ -206,7 +218,7 @@ async fn explain(
     Extension(who): Extension<Identity>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Explanation>, ApiError> {
-    let service = service(&state)?;
+    let service = &service(&state, &who)?;
     let req: ExplainRequest = json_body(body)?;
     Ok(Json(service.explain(&who.user, &req, None).await?))
 }
@@ -217,9 +229,10 @@ async fn submit(
     params: Result<Query<WaitParams>, QueryRejection>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
-    let service = service(&state)?;
+    let service = &service(&state, &who)?;
     let wait = wait(service, query(params)?.wait_ms)?;
-    let req: SubmitRequest = json_body(body)?;
+    let mut req: SubmitRequest = json_body(body)?;
+    req.read_only |= who.read_only();
     let status = service.submit(&who.user, req, wait, None).await?;
     let location = format!("/api/v2/statements/{}", status.id);
     let mut resp = (StatusCode::CREATED, Json(status)).into_response();
@@ -235,7 +248,7 @@ async fn status(
     Path(id): Path<String>,
     params: Result<Query<WaitParams>, QueryRejection>,
 ) -> Result<Json<StatementStatus>, ApiError> {
-    let service = service(&state)?;
+    let service = &service(&state, &who)?;
     let wait = wait(service, query(params)?.wait_ms)?;
     Ok(Json(service.status(&who.user, &id, wait, None).await?))
 }
@@ -248,7 +261,7 @@ async fn results(
 ) -> Result<Json<ResultPage>, ApiError> {
     let ResultsParams { cursor, max_bytes } = query(params)?;
     Ok(Json(
-        service(&state)?.results(&who.user, &id, cursor, max_bytes)?,
+        service(&state, &who)?.results(&who.user, &id, cursor, max_bytes)?,
     ))
 }
 
@@ -257,7 +270,7 @@ async fn cancel(
     Extension(who): Extension<Identity>,
     Path(id): Path<String>,
 ) -> Result<Json<StatementStatus>, ApiError> {
-    Ok(Json(service(&state)?.cancel(&who.user, &id).await?))
+    Ok(Json(service(&state, &who)?.cancel(&who.user, &id).await?))
 }
 
 #[cfg(test)]
@@ -836,5 +849,189 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(q["source"], "api");
         assert_eq!(q["user"], "alice");
+    }
+
+    /// The token decides, whatever the request's own `read_only` says.
+    #[tokio::test]
+    async fn statements_with_a_read_only_token_cannot_write() {
+        let state = web_state(true, true);
+        let password = format!("Basic {}", STANDARD.encode("alice:secret"));
+        let submit = |auth: String, sql: &'static str| {
+            let state = state.clone();
+            async move {
+                let (status, _, body) = call(
+                    &state,
+                    Method::POST,
+                    "/api/v2/statements?wait_ms=5000",
+                    &[("authorization", auth)],
+                    Some(json!({"sql": sql, "read_only": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                body
+            }
+        };
+        const CREATE: &str = "CREATE TABLE memory.default.t AS SELECT 1 AS x";
+        let (_, _, issued) = call(
+            &state,
+            Method::POST,
+            "/api/v2/tokens",
+            &[("authorization", password.clone())],
+            Some(json!({"read_only": true})),
+        )
+        .await;
+        let token = issued["token"].as_str().unwrap();
+        let as_password = format!("Basic {}", STANDARD.encode(format!("alice:{token}")));
+        for auth in [format!("Bearer {token}"), as_password] {
+            let body = submit(auth.clone(), CREATE).await;
+            assert_eq!(body["state"], "failed", "{body}");
+            assert_eq!(body["error"]["code"], "forbidden", "{body}");
+            let body = submit(auth, "SELECT count(*) FROM lineitem").await;
+            assert_eq!(body["state"], "finished", "{body}");
+        }
+        let body = submit(password, CREATE).await;
+        assert_eq!(body["state"], "finished", "{body}");
+    }
+
+    fn audited_state(policy: arneb_protocol::agent::AuditStatements) -> WebState {
+        let mut state = web_state(true, false);
+        let (cm, registry) = engine_state();
+        let limits = AgentLimits {
+            audit_statements: policy,
+            ..AgentLimits::default()
+        };
+        let tracker = state.query_tracker.clone();
+        state.agent = Some(AgentQueryService::new(cm, registry, tracker, limits));
+        state
+    }
+
+    async fn run_as_alice(state: &WebState, body: Value) -> Value {
+        let auth = format!("Basic {}", STANDARD.encode("alice:secret"));
+        let (status, _, body) = call(
+            state,
+            Method::POST,
+            "/api/v2/statements?wait_ms=5000",
+            &[("authorization", auth)],
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body
+    }
+
+    /// The audit entries once `n` are complete, oldest first: an end is
+    /// recorded right after the statement ends, not before it is reported.
+    async fn audit_entries(state: &WebState, n: usize) -> Vec<Value> {
+        for _ in 0..500 {
+            let page = state.audit.query(&arneb_state::AuditQuery {
+                limit: 100,
+                ..Default::default()
+            });
+            let done = |e: &arneb_state::AuditEntry| {
+                e.record.outcome != arneb_state::AuditOutcome::Pending
+            };
+            if page.entries.len() >= n && page.entries.iter().all(done) {
+                let entries = page.entries.iter().rev();
+                return entries.map(|e| serde_json::to_value(e).unwrap()).collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{n} completed audit entries never appeared");
+    }
+
+    #[tokio::test]
+    async fn statements_are_audited_as_configured() {
+        use arneb_protocol::agent::AuditStatements as Audit;
+        const CREATE: &str = "CREATE TABLE memory.default.t AS SELECT 1 AS x";
+        for (policy, expected) in [
+            (Audit::Off, vec![]),
+            (Audit::Writes, vec![CREATE, "SELEC nonsense"]),
+            (
+                Audit::All,
+                vec!["SELECT * FROM lineitem", CREATE, "SELEC nonsense"],
+            ),
+        ] {
+            let state = audited_state(policy);
+            for sql in ["SELECT * FROM lineitem", CREATE, "SELEC nonsense"] {
+                let body = json!({"sql": sql, "schema": "default", "tags": {"agent": "a"}});
+                let status = run_as_alice(&state, body).await;
+                assert_ne!(status["error"]["code"], "audit_unavailable", "{status}");
+            }
+            let entries = audit_entries(&state, expected.len()).await;
+            let mut sql: Vec<&str> = entries
+                .iter()
+                .map(|e| e["parameters"]["sql"].as_str().unwrap())
+                .collect();
+            sql.sort_by_key(|s| expected.iter().position(|e| e == s));
+            assert_eq!(sql, expected, "{policy:?}");
+            for e in &entries {
+                assert_eq!(e["action"], "statement.run", "{e}");
+                assert_eq!((&e["user"], &e["via"]), (&json!("alice"), &json!("basic")));
+                assert_eq!(e["parameters"]["tags"], json!({"agent": "a"}), "{e}");
+                assert_eq!(e["parameters"]["schema"], "default", "{e}");
+                let outcome = match e["parameters"]["sql"].as_str().unwrap() {
+                    "SELEC nonsense" => json!({"error": "syntax_error"}),
+                    _ => json!("ok"),
+                };
+                assert_eq!(e["outcome"], outcome, "{e}");
+                if e["parameters"]["sql"] == "SELECT * FROM lineitem" {
+                    assert_eq!(e["parameters"]["rows"], 2, "{e}");
+                }
+            }
+        }
+    }
+
+    /// A sample reads rows, so `all` covers it.
+    #[tokio::test]
+    async fn table_samples_are_audited() {
+        let state = audited_state(arneb_protocol::agent::AuditStatements::All);
+        let auth = format!("Basic {}", STANDARD.encode("alice:secret"));
+        let (status, _, body) = call(
+            &state,
+            Method::GET,
+            "/api/v2/catalogs/memory/schemas/default/tables/lineitem/sample",
+            &[("authorization", auth)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries = audit_entries(&state, 1).await;
+        let sql = entries[0]["parameters"]["sql"].as_str().unwrap();
+        assert!(sql.contains("lineitem"), "{sql}");
+    }
+
+    /// A statement that must be audited does not run while the log cannot
+    /// be written; one that need not be still does.
+    #[tokio::test]
+    async fn an_unwritable_audit_log_refuses_audited_statements() {
+        let state = audited_state(arneb_protocol::agent::AuditStatements::Writes);
+        state.audit.set_fail_appends(true);
+        const CREATE: &str = "CREATE TABLE memory.default.t AS SELECT 1 AS x";
+        let refused = run_as_alice(&state, json!({"sql": CREATE})).await;
+        assert_eq!(refused["state"], "failed", "{refused}");
+        assert_eq!(refused["error"]["code"], "audit_unavailable", "{refused}");
+        let read = run_as_alice(&state, json!({"sql": "SELECT * FROM lineitem"})).await;
+        assert_eq!(read["state"], "finished", "{read}");
+        // The table was not created, so creating it now works.
+        state.audit.set_fail_appends(false);
+        let created = run_as_alice(&state, json!({"sql": CREATE})).await;
+        assert_eq!(created["state"], "finished", "{created}");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_audited_without_auth() {
+        let mut state = audited_state(arneb_protocol::agent::AuditStatements::All);
+        state.credentials = None;
+        let (status, _, body) = call(
+            &state,
+            Method::POST,
+            "/api/v2/statements?wait_ms=5000",
+            &user("alice"),
+            Some(json!({"sql": "SELECT 1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["state"], "finished", "{body}");
+        assert!(state.audit.is_empty());
     }
 }

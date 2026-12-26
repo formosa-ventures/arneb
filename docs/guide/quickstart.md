@@ -4,7 +4,7 @@ Get Arneb running and execute your first query.
 
 ## Install
 
-Releases from v0.3.6 on ship prebuilt binaries for macOS and Linux (x86_64 and
+Each release ships prebuilt binaries for macOS and Linux (x86_64 and
 arm64). Any of these puts `arneb` on your machine; [Install](./install.md)
 has the details:
 
@@ -42,7 +42,7 @@ cargo build --release
 `main` moves faster than releases. To build the latest release instead, check out its tag ([all releases](https://github.com/formosa-ventures/arneb/releases)):
 
 ```bash
-git clone --branch v0.3.5 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.6 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb
 cargo build --release
 ```

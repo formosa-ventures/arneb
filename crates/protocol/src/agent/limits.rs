@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use super::audit::AuditStatements;
+
 /// Runtime limits of the agent query API (`[agent_api]` / `ARNEB_AGENT_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLimits {
@@ -41,6 +43,9 @@ pub struct AgentLimits {
     /// Run every statement read-only: writes are refused whatever the
     /// access rules allow. A request can ask for read-only on its own.
     pub read_only: bool,
+    /// Which statements are recorded in the audit log, for callers that have
+    /// one (see [`AgentQueryService::with_audit`](super::AgentQueryService::with_audit)).
+    pub audit_statements: AuditStatements,
 }
 
 impl Default for AgentLimits {
@@ -58,6 +63,7 @@ impl Default for AgentLimits {
             idle_timeout: Duration::from_secs(600),
             max_scan_bytes: None,
             read_only: false,
+            audit_statements: AuditStatements::Off,
         }
     }
 }

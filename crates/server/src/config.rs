@@ -689,6 +689,7 @@ pub fn resolve_admission_limits(
 /// idle_timeout_secs  = 600       # ARNEB_AGENT_IDLE_TIMEOUT_SECS
 /// max_scan_bytes     = 0         # ARNEB_AGENT_MAX_SCAN_BYTES; 0 = no budget
 /// read_only          = false     # ARNEB_AGENT_READ_ONLY
+/// audit_statements   = "off"     # ARNEB_AGENT_AUDIT_STATEMENTS; "writes", "all"
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -725,6 +726,10 @@ pub struct AgentApiConfig {
     pub max_scan_bytes: u64,
     /// Run every agent statement (`/api/v2/statements`, `/mcp`) read-only.
     pub read_only: bool,
+    /// Which agent statements are recorded in the audit log: `off`, `writes`
+    /// or `all`.
+    #[serde(deserialize_with = "audit_statements")]
+    pub audit_statements: arneb_protocol::agent::AuditStatements,
     /// The configured `max_user_retained_bytes` when it was below
     /// `max_retained_bytes` and raised to it; logged as a warning once
     /// tracing is up.
@@ -748,9 +753,18 @@ impl Default for AgentApiConfig {
             idle_timeout_secs: d.idle_timeout.as_secs(),
             max_scan_bytes: d.max_scan_bytes.unwrap_or(0),
             read_only: d.read_only,
+            audit_statements: d.audit_statements,
             user_share_raised_from: None,
         }
     }
+}
+
+fn audit_statements<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<arneb_protocol::agent::AuditStatements, D::Error> {
+    String::deserialize(d)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 impl AgentApiConfig {
@@ -769,6 +783,7 @@ impl AgentApiConfig {
             idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
             max_scan_bytes: (self.max_scan_bytes > 0).then_some(self.max_scan_bytes),
             read_only: self.read_only,
+            audit_statements: self.audit_statements,
         }
     }
 
@@ -824,6 +839,12 @@ impl AgentApiConfig {
         set(&env, "ARNEB_AGENT_MAX_SCAN_BYTES", &mut self.max_scan_bytes)?;
         if let Some(v) = env("ARNEB_AGENT_READ_ONLY") {
             self.read_only = parse_env_bool("ARNEB_AGENT_READ_ONLY", &v)?;
+        }
+        if let Some(v) = env("ARNEB_AGENT_AUDIT_STATEMENTS") {
+            self.audit_statements = v
+                .trim()
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid ARNEB_AGENT_AUDIT_STATEMENTS: {e}"))?;
         }
 
         // Only the per-statement cap was raised (say to 512 MiB, with a
@@ -1845,8 +1866,8 @@ pub struct CatalogConfig {
     /// true; postgresql and mysql).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
-    /// Run eligible joins between the catalog's tables in PostgreSQL
-    /// (default true; postgresql only).
+    /// Run eligible joins between the catalog's tables in the remote
+    /// database (postgresql, default true; mysql, default false).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_pushdown_enabled: Option<bool>,
     /// Scale for unconstrained `numeric` columns (default 10; postgresql
@@ -1973,22 +1994,11 @@ impl CatalogConfig {
         let url = self.connection_url.as_ref().ok_or_else(|| {
             anyhow::anyhow!("mysql catalog '{}' requires connection_url", self.name)
         })?;
-        for (set, field) in [
-            (
-                self.join_pushdown_enabled.is_some(),
-                "join_pushdown_enabled",
-            ),
-            (
-                self.unconstrained_numeric_scale.is_some(),
-                "unconstrained_numeric_scale",
-            ),
-        ] {
-            anyhow::ensure!(
-                !set,
-                "catalog '{}': {field} is not supported for mysql catalogs",
-                self.name
-            );
-        }
+        anyhow::ensure!(
+            self.unconstrained_numeric_scale.is_none(),
+            "catalog '{}': unconstrained_numeric_scale is not supported for mysql catalogs",
+            self.name
+        );
         let mut c = arneb_mysql::MysqlConfig::new(url.0.clone());
         c.user = self.user.clone();
         c.password = self.password.as_ref().map(|p| p.0.clone());
@@ -1997,6 +2007,9 @@ impl CatalogConfig {
         }
         if let Some(enabled) = self.topn_pushdown_enabled {
             c.topn_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.join_pushdown_enabled {
+            c.join_pushdown_enabled = enabled;
         }
         let positive = |v: u64, field: &str| -> Result<()> {
             anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
@@ -3097,6 +3110,18 @@ port = 18080
         .unwrap();
         assert_eq!(c.limits().max_scan_bytes, None);
         assert!(!c.limits().read_only);
+        use arneb_protocol::agent::AuditStatements as Audit;
+        assert_eq!(c.limits().audit_statements, Audit::Off);
+        let audited = "[agent_api]\naudit_statements = \"writes\"\n";
+        let c = agent_api(audited, &[]).unwrap();
+        assert_eq!(c.limits().audit_statements, Audit::Writes);
+        let var = "ARNEB_AGENT_AUDIT_STATEMENTS";
+        let c = agent_api(audited, &[(var, "all")]).unwrap();
+        assert_eq!(c.limits().audit_statements, Audit::All);
+        let err = agent_api(audited, &[(var, "some")]).unwrap_err();
+        assert!(err.to_string().contains(var), "{err}");
+        let bad = toml::from_str::<AppConfig>("[agent_api]\naudit_statements = \"x\"\n");
+        assert!(bad.unwrap_err().to_string().contains("off, writes, all"));
         let err = agent_api(file, &[("ARNEB_AGENT_READ_ONLY", "maybe")])
             .unwrap_err()
             .to_string();
@@ -3983,6 +4008,7 @@ domain_compaction_threshold = 250
         assert_eq!(c.split_min_rows, arneb_mysql::DEFAULT_SPLIT_MIN_ROWS);
         assert_eq!(c.display_target(), "db.internal:3306/sales");
         assert!(c.aggregation_pushdown_enabled && c.topn_pushdown_enabled);
+        assert!(!c.join_pushdown_enabled);
         for (field, check) in [
             (
                 "aggregation_pushdown_enabled",
@@ -3998,6 +4024,14 @@ domain_compaction_threshold = 250
                 serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
             assert!(!check(&restored.mysql_config().unwrap()), "{field}");
         }
+        // Off by default, so the round trip must keep `true`.
+        let catalog: CatalogConfig = toml::from_str(
+            "name = \"m\"\ntype = \"mysql\"\nconnection_url = \"mysql://h/db\"\njoin_pushdown_enabled = true\n",
+        )
+        .unwrap();
+        let restored: CatalogConfig =
+            serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
+        assert!(restored.mysql_config().unwrap().join_pushdown_enabled);
 
         my.apply_env(env_from(&[(
             "ARNEB_CATALOG_MY_PROD_PASSWORD",
@@ -4010,7 +4044,6 @@ domain_compaction_threshold = 250
 
         // PostgreSQL-only settings and zero sizes are refused.
         for (field, value) in [
-            ("join_pushdown_enabled", "true"),
             ("unconstrained_numeric_scale", "4"),
             ("max_connections", "0"),
         ] {

@@ -31,7 +31,7 @@ use super::error::{ApiError, ErrorCode};
 use super::manage::{
     run_manage, Applied, ChangeLock, DryRun, ManageAction, ManageOutcome, Preview,
 };
-use super::privilege::{Authorizer, Layer};
+use super::privilege::{read_only_token, Authorizer, Layer};
 use super::session::{SESSION_PREFIX, SESSION_TTL};
 use super::WebState;
 
@@ -192,7 +192,8 @@ async fn create_session(
         return Err(invalid_login());
     }
     match basic.check(&login.user, &login.password).await {
-        arneb_protocol::BasicVerdict::Valid => {}
+        // Never a token, so never read-only (checked above).
+        arneb_protocol::BasicVerdict::Valid { .. } => {}
         arneb_protocol::BasicVerdict::Invalid => return Err(invalid_login()),
         arneb_protocol::BasicVerdict::Overloaded => return Err(overloaded()),
     }
@@ -387,12 +388,16 @@ pub(super) struct IssueTokenRequest {
     pub(super) name: Option<String>,
     /// Kept untyped so a non-integer gets the range hint too.
     pub(super) expires_in_days: Option<serde_json::Value>,
+    /// The token may read, and change nothing.
+    #[serde(default)]
+    pub(super) read_only: bool,
 }
 
 /// A validated [`IssueTokenRequest`].
 pub(super) struct TokenSpec {
     pub(super) name: Option<String>,
     pub(super) expires_at_ms: Option<u64>,
+    pub(super) read_only: bool,
 }
 
 impl IssueTokenRequest {
@@ -431,6 +436,7 @@ impl IssueTokenRequest {
         Ok(TokenSpec {
             name,
             expires_at_ms,
+            read_only: self.read_only,
         })
     }
 }
@@ -444,6 +450,7 @@ pub(super) struct IssuedTokenResponse {
     name: Option<String>,
     created_ms: u64,
     expires_ms: Option<u64>,
+    read_only: bool,
     /// Present (`false`) only when the state is in memory.
     #[serde(skip_serializing_if = "Option::is_none")]
     persistent: Option<bool>,
@@ -483,10 +490,14 @@ pub(super) async fn issue_token_for(
     req: IssueTokenRequest,
 ) -> Result<IssuedTokenResponse, ApiError> {
     let store = token_store(state)?;
+    if who.read_only() {
+        return Err(read_only_token("issue tokens"));
+    }
     let user = target.user(who).to_owned();
     let TokenSpec {
         name,
         expires_at_ms,
+        read_only,
     } = req.validate()?;
     // A token cannot mint a child that outlives it.
     let mut hints = Vec::new();
@@ -520,7 +531,11 @@ pub(super) async fn issue_token_for(
     let (state, who) = (state.clone(), who.clone());
     let issued = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let parameters = serde_json::json!({"name": name, "expires_ms": expires_at_ms});
+        let parameters = serde_json::json!({
+            "name": name,
+            "expires_ms": expires_at_ms,
+            "read_only": read_only,
+        });
         // The id is chosen before the intent, so the intent names the token
         // that a crash between issuing and completing would leave behind.
         // The id only: never the token itself. Dropping `target` (releasing
@@ -535,7 +550,7 @@ pub(super) async fn issue_token_for(
             intent,
             || {
                 store
-                    .issue_token_as(id, &user, name, expires_at_ms)
+                    .issue_token_as(id, &user, name, expires_at_ms, read_only)
                     .map_err(|e| target.error(e))
             },
             // A failed issue names no token: the id never became one.
@@ -555,6 +570,7 @@ pub(super) async fn issue_token_for(
         name: issued.info.name,
         created_ms: issued.info.created_ms,
         expires_ms: issued.info.expires_ms,
+        read_only: issued.info.read_only,
         persistent: (!persistent).then_some(false),
         hint: (!hints.is_empty()).then(|| hints.join("; ")),
     })
@@ -609,6 +625,7 @@ pub(super) struct TokenView {
     name: Option<String>,
     created_ms: u64,
     expires_ms: Option<u64>,
+    read_only: bool,
 }
 
 /// The caller's live tokens.
@@ -637,6 +654,7 @@ pub(super) fn list_tokens_for(state: &WebState, user: &str) -> Result<TokensResp
             name: t.name,
             created_ms: t.created_ms,
             expires_ms: t.expires_ms,
+            read_only: t.read_only,
         })
         .collect();
     Ok(TokensResponse { tokens })
@@ -661,6 +679,10 @@ pub(super) async fn revoke_token_for(
     id: String,
 ) -> Result<(), ApiError> {
     let store = token_store(state)?;
+    // Revoking itself only takes rights away; `arneb login` relies on it.
+    if who.read_only_token.as_ref().is_some_and(|own| *own != id) {
+        return Err(read_only_token("revoke other tokens"));
+    }
     // A malformed id is refused before it is audited: the id is the audit
     // target, and a pasted token must never land in the audit log.
     if !arneb_protocol::is_token_id(&id) {
@@ -1118,6 +1140,7 @@ pub(super) mod tests {
             user: "alice".into(),
             via: super::AuthVia::Token,
             oauth_expires_ms: None,
+            read_only_token: None,
         };
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
@@ -1141,6 +1164,7 @@ pub(super) mod tests {
             user: "alice".into(),
             via: super::AuthVia::Basic,
             oauth_expires_ms: None,
+            read_only_token: None,
         };
         headers.insert(
             header::AUTHORIZATION,
@@ -2389,5 +2413,93 @@ pub(super) mod tests {
             query_state(&state, &id),
             arneb_scheduler::QueryState::Running
         );
+    }
+
+    /// Issue a token to `user`; its id and the `Authorization` value.
+    async fn token_of(state: &WebState, user: &str, read_only: bool) -> (String, String, String) {
+        let body = json!({"name": "t", "read_only": read_only});
+        let (status, issued) = issue(state, &creds(user), body).await;
+        assert_eq!(status, StatusCode::CREATED, "{issued}");
+        assert_eq!(issued["read_only"], read_only, "{issued}");
+        let token = issued["token"].as_str().unwrap().to_owned();
+        let id = issued["id"].as_str().unwrap().to_owned();
+        (id, format!("Bearer {token}"), token)
+    }
+
+    /// A read-only token of an admin user keeps what the user may observe
+    /// and loses every change, as a bearer and as the Basic password.
+    #[tokio::test]
+    async fn a_read_only_token_observes_and_manages_nothing() {
+        let state = kill_state();
+        let (_, bearer, token) = token_of(&state, "root", true).await;
+        let (id, killed_by) = running(&state, "alice");
+        for auth in [bearer, basic("root", &token)] {
+            let auth = Some(auth.as_str());
+            let (_, me) = call(&state, Method::GET, "/api/v2/whoami", auth, None).await;
+            assert_eq!(
+                me["privileges"],
+                json!({"observe": true, "manage": false}),
+                "{me}"
+            );
+            let (status, _) = call(&state, Method::GET, "/api/v2/queries", auth, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = call(&state, Method::GET, "/api/v2/cluster", auth, None).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let kill = format!("/api/v2/queries/{id}");
+            let user = json!({"name": "eve", "password": "evepass12"});
+            let limits = json!({"max_running_queries": 1});
+            for (method, path, body) in [
+                (Method::DELETE, kill.as_str(), None),
+                (Method::POST, "/api/v2/users", Some(user)),
+                (Method::PUT, "/api/v2/admission", Some(limits)),
+                (Method::POST, "/api/v2/users/bob/tokens", Some(json!({}))),
+                (Method::POST, "/api/v2/tokens", Some(json!({}))),
+            ] {
+                let (status, body) = call(&state, method, path, auth, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+                assert_eq!(body["error"]["code"], "forbidden", "{path}: {body}");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains("read-only token"), "{path}: {message}");
+            }
+        }
+        assert!(killed_by.lock().unwrap().is_empty());
+
+        // The user's own password and full tokens still manage.
+        let (_, full, _) = token_of(&state, "root", false).await;
+        let path = format!("/api/v2/queries/{id}");
+        let (status, body) = call(&state, Method::DELETE, &path, Some(&full), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// `arneb login` replaces a token by revoking it with itself, so that is
+    /// the one change a read-only token may make.
+    #[tokio::test]
+    async fn a_read_only_token_revokes_only_itself() {
+        let state = kill_state();
+        let (other, _, _) = token_of(&state, "alice", false).await;
+        let (own, bearer, token) = token_of(&state, "alice", true).await;
+        let (_, list) = call(&state, Method::GET, "/api/v2/tokens", Some(&bearer), None).await;
+        let flags: Vec<(&str, bool)> = list["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["id"].as_str().unwrap(), t["read_only"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(flags.len(), 2);
+        assert!(flags.contains(&(other.as_str(), false)), "{list}");
+        assert!(flags.contains(&(own.as_str(), true)), "{list}");
+
+        let path = format!("/api/v2/tokens/{other}");
+        for auth in [&bearer, &basic("alice", &token)] {
+            let (status, body) = call(&state, Method::DELETE, &path, Some(auth), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+        let path = format!("/api/v2/tokens/{own}");
+        let (status, body) = call(&state, Method::DELETE, &path, Some(&bearer), None).await;
+        assert!(status.is_success(), "{status} {body}");
+        let (status, _) = call(&state, Method::GET, "/api/v2/tokens", Some(&bearer), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(state.state.as_ref().unwrap().list_tokens("alice").len(), 1);
     }
 }

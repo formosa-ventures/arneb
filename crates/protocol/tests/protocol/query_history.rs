@@ -125,3 +125,83 @@ async fn statements_from_both_protocols_appear_in_system_runtime_queries() {
     .await;
     assert_eq!(running, vec![vec![Value::from(1)]]);
 }
+
+/// A client's name and tags are recorded with its statements, over both
+/// protocols and both pgwire query modes.
+#[tokio::test]
+async fn client_tags_are_recorded_with_the_query() {
+    let tracker = Arc::new(QueryTracker::with_history_limit(50));
+    let port = support::pg_server(empty_state(), {
+        let tracker = Arc::clone(&tracker);
+        |s| s.with_query_tracker(tracker)
+    })
+    .await;
+    let client = pg_connect(port, "user=ann application_name=etl").await;
+    let tags_of = |sql: &str| {
+        let queries = tracker.list_queries(None);
+        let info = queries.iter().find(|q| q.sql == sql).expect(sql);
+        arneb_scheduler::format_query_tags(&info.tags)
+    };
+
+    client.simple_query("SELECT 1").await.unwrap();
+    assert_eq!(tags_of("SELECT 1").as_deref(), Some("application_name=etl"));
+
+    // Set with either query mode, read by either.
+    client
+        .execute(
+            "SET arneb.query_tags = 'agent=claude-code,task=report'",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .simple_query("SET application_name = 'nightly'")
+        .await
+        .unwrap();
+    client.query("SELECT 2", &[]).await.unwrap();
+    assert_eq!(
+        tags_of("SELECT 2").as_deref(),
+        Some("agent=claude-code,application_name=nightly,task=report")
+    );
+    let shown: String = client
+        .query_one("SHOW arneb.query_tags", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(shown, "agent=claude-code,task=report");
+    let shown = pg_rows(&client.simple_query("SHOW application_name").await.unwrap());
+    assert_eq!(shown, vec![vec![Some("nightly".to_string())]]);
+
+    // A bad value is refused and changes nothing.
+    let bad = "SET arneb.query_tags = 'a b=1'";
+    for error in [
+        client.simple_query(bad).await.unwrap_err(),
+        client.execute(bad, &[]).await.unwrap_err(),
+    ] {
+        assert_eq!(error.code().unwrap().code(), "22023", "{error}");
+    }
+    client.simple_query("SELECT 3").await.unwrap();
+    assert_eq!(tags_of("SELECT 3"), tags_of("SELECT 2"));
+    client.simple_query("RESET ALL").await.unwrap();
+    client.simple_query("SELECT 4").await.unwrap();
+    assert_eq!(tags_of("SELECT 4"), tags_of("SELECT 1"));
+
+    let base = trino(Arc::clone(&tracker)).await;
+    let http = reqwest::Client::new();
+    for (prefix, sql) in [("X-Trino", "SELECT 5"), ("X-Presto", "SELECT 6")] {
+        let response = http
+            .post(format!("{base}/v1/statement"))
+            .header(format!("{prefix}-User"), "bob")
+            .header(format!("{prefix}-Source"), "trino-cli")
+            .header(format!("{prefix}-Client-Tags"), "agent=claude-code,etl")
+            .body(sql)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(
+            tags_of(sql).as_deref(),
+            Some("agent=claude-code,etl=true,source=trino-cli")
+        );
+    }
+}

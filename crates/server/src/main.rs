@@ -97,6 +97,7 @@ mod mcp_cli;
 pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
+mod plan_json;
 mod sql;
 pub mod task_manager;
 mod web;
@@ -1614,6 +1615,7 @@ async fn run(
                 .max_scan_bytes
                 .map_or_else(|| "off".to_owned(), |b| b.to_string()),
             read_only = agent_limits.read_only,
+            audit_statements = agent_limits.audit_statements.as_str(),
             "agent_api effective settings ([agent_api] / ARNEB_AGENT_*)"
 
         );

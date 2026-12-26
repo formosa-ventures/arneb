@@ -286,6 +286,8 @@ struct CreateTokenArgs {
     name: Option<String>,
     /// Days until it expires (1 to 3650); omit for no expiry.
     expires_in_days: Option<i64>,
+    /// The token may read, and change nothing (default false).
+    read_only: Option<bool>,
 }
 
 /// Arguments of `revoke_token`.
@@ -415,6 +417,8 @@ struct IssueUserTokenArgs {
     token_name: Option<String>,
     /// Days until the token expires, 1 to 3650; omit for no expiry.
     expires_in_days: Option<i64>,
+    /// The token may read, and change nothing (default false).
+    read_only: Option<bool>,
     /// Preview only: report what the change would do and change nothing
     /// (default false).
     dry_run: Option<bool>,
@@ -604,7 +608,9 @@ impl ArnebMcp {
                     prefix: a.prefix,
                     limit: a.limit,
                 };
-                Ok(service(&self.state)?.list_catalogs(&who.user, &req).await?)
+                Ok(service(&self.state, &who)?
+                    .list_catalogs(&who.user, &req)
+                    .await?)
             }
             .await,
         )
@@ -629,7 +635,7 @@ impl ArnebMcp {
                     prefix: a.prefix,
                     limit: a.limit,
                 };
-                Ok(service(&self.state)?
+                Ok(service(&self.state, &who)?
                     .list_schemas(&who.user, &a.catalog, &req)
                     .await?)
             }
@@ -656,7 +662,7 @@ impl ArnebMcp {
                     prefix: a.prefix,
                     limit: a.limit,
                 };
-                Ok(service(&self.state)?
+                Ok(service(&self.state, &who)?
                     .list_tables(&who.user, &a.catalog, &a.schema, &req)
                     .await?)
             }
@@ -678,7 +684,7 @@ impl ArnebMcp {
         let who = self.identity(&ctx)?;
         respond(
             async {
-                Ok(service(&self.state)?
+                Ok(service(&self.state, &who)?
                     .describe_table(&who.user, &a.catalog, &a.schema, &a.table, a.limit)
                     .await?)
             }
@@ -702,7 +708,7 @@ impl ArnebMcp {
         let who = self.identity(&ctx)?;
         respond_rows(
             async {
-                let svc = service(&self.state)?;
+                let svc = &service(&self.state, &who)?;
                 let page_bytes = Some(self.page_bytes(svc));
                 let status = svc
                     .sample(
@@ -732,7 +738,7 @@ impl ArnebMcp {
         let who = self.identity(&ctx)?;
         respond(
             async {
-                Ok(service(&self.state)?
+                Ok(service(&self.state, &who)?
                     .profile_table(&who.user, &a.catalog, &a.schema, &a.table, a.rows, a.limit)
                     .await?)
             }
@@ -758,7 +764,7 @@ impl ArnebMcp {
         // the MCP page budget bounds both copies.
         respond(
             async {
-                let svc = service(&self.state)?;
+                let svc = &service(&self.state, &who)?;
                 let req = ExplainRequest {
                     sql: a.sql,
                     catalog: a.catalog,
@@ -794,7 +800,7 @@ impl ArnebMcp {
         let who = self.identity(&ctx)?;
         respond_rows(
             async {
-                let svc = service(&self.state)?;
+                let svc = &service(&self.state, &who)?;
                 let wait: Duration = wait(svc, a.wait_ms)?;
                 let mut tags = a.tags.unwrap_or_default();
                 if !tags.contains_key("agent") {
@@ -808,7 +814,7 @@ impl ArnebMcp {
                     schema: a.schema,
                     max_rows: a.max_rows,
                     max_scan_bytes: a.max_scan_bytes,
-                    read_only: a.read_only.unwrap_or(false),
+                    read_only: a.read_only.unwrap_or(false) || who.read_only(),
                     tags,
                 };
 
@@ -836,7 +842,7 @@ impl ArnebMcp {
         let who = self.identity(&ctx)?;
         respond_rows(
             async {
-                let svc = service(&self.state)?;
+                let svc = &service(&self.state, &who)?;
                 let wait: Duration = wait(svc, a.wait_ms)?;
                 let page_bytes = Some(self.page_bytes(svc));
                 Ok((svc.status(&who.user, &a.id, wait, page_bytes).await?, None))
@@ -861,7 +867,7 @@ impl ArnebMcp {
         let who = self.identity(&ctx)?;
         respond_rows(
             async {
-                let svc = service(&self.state)?;
+                let svc = &service(&self.state, &who)?;
                 let max_bytes = a.max_bytes.or_else(|| Some(self.page_bytes(svc)));
                 let page = svc.results(&who.user, &a.id, a.cursor.unwrap_or(0), max_bytes)?;
                 // The page has no columns: name them from the statement.
@@ -1213,6 +1219,7 @@ impl ArnebMcp {
         let req = v2::IssueTokenRequest {
             name: a.name,
             expires_in_days: a.expires_in_days.map(serde_json::Value::from),
+            read_only: a.read_only.unwrap_or(false),
         };
         respond(v2::issue_token_for(&self.state, &who, v2::TokenTarget::Own, &headers, req).await)
     }
@@ -1438,6 +1445,7 @@ impl ArnebMcp {
         let req = v2::IssueTokenRequest {
             name: a.token_name,
             expires_in_days: a.expires_in_days.map(serde_json::Value::from),
+            read_only: a.read_only.unwrap_or(false),
         };
         respond(
             users::issue_user_token_for(

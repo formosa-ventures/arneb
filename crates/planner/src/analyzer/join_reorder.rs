@@ -22,6 +22,7 @@ use crate::cost::{
     selective_dim_first_enabled, selinger_cost, CatalogStats, Cost, SELECTIVE_DIM_CHAIN_SMALL_ROWS,
     SELECTIVE_DIM_TINY_FILTER_ROWS,
 };
+use crate::depth::MAX_SINGLE_FILTERS;
 use crate::plan::{JoinCondition, LogicalPlan, PlanExpr};
 use crate::pushdown::{resolve_scan_path, ScanPath};
 
@@ -131,12 +132,11 @@ impl AnalysisPass for JoinReorder {
 // Core walker
 // ---------------------------------------------------------------------------
 
+/// [`transform_remap`] for an input whose reader does not remap its own
+/// references: the output columns keep their original order.
 fn transform(plan: LogicalPlan, stats: &CatalogStats, config: &ReorderConfig) -> LogicalPlan {
-    // Thin wrapper for call sites that don't need the permutation table
-    // (nested-leaf reorder, subquery reorder): the table is meaningful only
-    // to the operator that DIRECTLY consumes the reordered chain's output,
-    // and those call sites re-establish a fresh column space anyway.
-    transform_remap(plan, stats, config).0
+    let (plan, table) = transform_remap(plan, stats, config);
+    restore_column_order(plan, table)
 }
 
 /// `orig_index -> new_index` lookup for a subtree whose output columns are a
@@ -152,16 +152,82 @@ type RemapTable = Vec<usize>;
 /// remap table: `Some` when THIS subtree's output is a permuted reordered-chain
 /// output (a parent that references these columns must remap through it),
 /// `None` when no permutation escapes (e.g. a Projection/Aggregate re-emits a
-/// fresh column space and seals the permutation).
+/// fresh column space and seals the permutation) or the chain kept its order.
 fn transform_remap(
     plan: LogicalPlan,
     stats: &CatalogStats,
     config: &ReorderConfig,
 ) -> (LogicalPlan, Option<RemapTable>) {
     if let Some((rewritten, table)) = try_reorder_chain(&plan, stats, config) {
-        return (rewritten, Some(table));
+        let moved = table.iter().enumerate().any(|(old, new)| old != *new);
+        return (rewritten, moved.then_some(table));
     }
     recurse_remap(plan, stats, config)
+}
+
+/// Puts a reordered input's columns back in their original order with a
+/// projection. An input whose columns did not move is returned as it is: a
+/// projection hides the join below it from later passes.
+fn restore_column_order(plan: LogicalPlan, table: Option<RemapTable>) -> LogicalPlan {
+    let Some(table) = table else {
+        return plan;
+    };
+    let moved = plan.schema();
+    let (exprs, schema) = (0..moved.len())
+        .map(|old| {
+            let index = table.get(old).copied().unwrap_or(old);
+            let column = moved[index].clone();
+            let expr = PlanExpr::Column {
+                index,
+                name: column.name.clone(),
+                span: None,
+            };
+            (expr, column)
+        })
+        .unzip();
+    LogicalPlan::Projection {
+        input: Box::new(plan),
+        exprs,
+        schema,
+    }
+}
+
+/// Transforms the inputs of a set operation, which reads them by position:
+/// column `n` has to stay the same column in every input. Inputs whose
+/// columns all moved the same way keep the new order and the set operation
+/// hands it up; otherwise every input that moved gets its old order back.
+fn transform_set_inputs(
+    inputs: Vec<LogicalPlan>,
+    stats: &CatalogStats,
+    config: &ReorderConfig,
+) -> (Vec<LogicalPlan>, Option<RemapTable>) {
+    let (inputs, mut tables): (Vec<LogicalPlan>, Vec<Option<RemapTable>>) = inputs
+        .into_iter()
+        .map(|input| transform_remap(input, stats, config))
+        .unzip();
+    if tables.windows(2).all(|pair| pair[0] == pair[1]) {
+        return (inputs, tables.pop().flatten());
+    }
+    let inputs = inputs
+        .into_iter()
+        .zip(tables)
+        .map(|(input, table)| restore_column_order(input, table))
+        .collect();
+    (inputs, None)
+}
+
+/// [`transform_set_inputs`] for a set operation of two inputs.
+fn transform_set_pair(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    stats: &CatalogStats,
+    config: &ReorderConfig,
+) -> (Box<LogicalPlan>, Box<LogicalPlan>, Option<RemapTable>) {
+    let (inputs, table) = transform_set_inputs(vec![left, right], stats, config);
+    let mut inputs = inputs.into_iter().map(Box::new);
+    let left = inputs.next().expect("two inputs");
+    let right = inputs.next().expect("two inputs");
+    (left, right, table)
 }
 
 /// A membership test on one input of an inner equijoin filters that input
@@ -442,17 +508,19 @@ fn compose_join_table(
 /// Single-step recursion that threads remap tables. Mirrors `recurse_children`
 /// but, when a child returns a permutation, remaps THIS node's own column refs
 /// through it and decides what to expose upward:
-///   - schema-preserving (Filter/Sort/Limit/Distinct/Explain/Window/
-///     AssignUniqueId): remap own refs, PROPAGATE the child's table (output
-///     columns stay permuted; appended columns keep their index);
+///   - schema-preserving (Filter/Sort/Limit/Distinct/Window/AssignUniqueId):
+///     remap own refs, PROPAGATE the child's table (output columns stay
+///     permuted; appended columns keep their index);
 ///   - schema-producing (Projection/Aggregate/*Aggregate): remap own refs,
 ///     SEAL with `None` (output is a fresh column space);
 ///   - Join: compose left/right tables, remap the condition, expose the
 ///     composed table;
 ///   - Semi/Anti join: remap keys/residual, expose the LEFT table (output is
 ///     the left schema);
-///   - set ops / subquery / DML wrappers: seal each branch (valid SQL projects
-///     every arm, so no permutation escapes a stacking operator).
+///   - set ops: read their inputs by position, so the inputs stay in step;
+///     expose the table all of them share, if any (`transform_set_inputs`);
+///   - Explain/subquery/DML wrappers: hand on their input's columns as they
+///     are, so the input gets its original order back (`transform`).
 fn recurse_remap(
     plan: LogicalPlan,
     stats: &CatalogStats,
@@ -533,16 +601,13 @@ fn recurse_remap(
             )
         }
 
-        L::Explain { input, analyze } => {
-            let (input, t) = tr(*input);
-            (
-                L::Explain {
-                    input: Box::new(input),
-                    analyze,
-                },
-                t,
-            )
-        }
+        L::Explain { input, analyze } => (
+            L::Explain {
+                input: Box::new(transform(*input, stats, config)),
+                analyze,
+            },
+            None,
+        ),
 
         L::Distinct { input } => {
             let (input, t) = tr(*input);
@@ -771,38 +836,30 @@ fn recurse_remap(
 
         L::ScalarSubquery { subplan } => (
             L::ScalarSubquery {
-                subplan: Box::new(tr(*subplan).0),
+                subplan: Box::new(transform(*subplan, stats, config)),
             },
             None,
         ),
 
-        L::UnionAll { inputs } => (
-            L::UnionAll {
-                inputs: inputs.into_iter().map(|i| tr(i).0).collect(),
-            },
-            None,
-        ),
+        L::UnionAll { inputs } => {
+            let (inputs, t) = transform_set_inputs(inputs, stats, config);
+            (L::UnionAll { inputs }, t)
+        }
 
-        L::Intersect { left, right } => (
-            L::Intersect {
-                left: Box::new(tr(*left).0),
-                right: Box::new(tr(*right).0),
-            },
-            None,
-        ),
+        L::Intersect { left, right } => {
+            let (left, right, t) = transform_set_pair(*left, *right, stats, config);
+            (L::Intersect { left, right }, t)
+        }
 
-        L::Except { left, right } => (
-            L::Except {
-                left: Box::new(tr(*left).0),
-                right: Box::new(tr(*right).0),
-            },
-            None,
-        ),
+        L::Except { left, right } => {
+            let (left, right, t) = transform_set_pair(*left, *right, stats, config);
+            (L::Except { left, right }, t)
+        }
 
         L::CreateTableAsSelect { name, source } => (
             L::CreateTableAsSelect {
                 name,
-                source: Box::new(tr(*source).0),
+                source: Box::new(transform(*source, stats, config)),
             },
             None,
         ),
@@ -810,7 +867,7 @@ fn recurse_remap(
         L::InsertInto { table, source } => (
             L::InsertInto {
                 table,
-                source: Box::new(tr(*source).0),
+                source: Box::new(transform(*source, stats, config)),
             },
             None,
         ),
@@ -819,7 +876,7 @@ fn recurse_remap(
             L::CreateView {
                 name,
                 sql,
-                plan: Box::new(tr(*plan).0),
+                plan: Box::new(transform(*plan, stats, config)),
             },
             None,
         ),
@@ -1075,6 +1132,9 @@ fn try_reorder_chain(
         return None;
     }
 
+    if chain_leaves(plan) > MAX_REORDERED_LEAVES {
+        return None;
+    }
     let mut leaves: Vec<LogicalPlan> = Vec::new();
     let mut edges: Vec<PlanExpr> = Vec::new();
     if !flatten_inner_chain(plan, 0, &mut leaves, &mut edges) {
@@ -1108,7 +1168,7 @@ fn try_reorder_chain(
                 let (leaf, pos) = leaf_of_orig_index(idx, &orig_off, &widths)?;
                 let mapped = leaf_remaps[leaf]
                     .as_ref()
-                    .map(|table| table[pos])
+                    .and_then(|table| table.get(pos).copied())
                     .unwrap_or(pos);
                 Some(orig_off[leaf] + mapped)
             })
@@ -1118,7 +1178,7 @@ fn try_reorder_chain(
     let original_cost = estimated_cardinality(plan, stats);
 
     // Selinger DP for small chains; greedy fallback for big ones.
-    let mut order = if leaves.len() <= config.dp_max_tables {
+    let mut order = if leaves.len() <= config.dp_max_tables && edges.len() <= MAX_SINGLE_FILTERS {
         selinger_order(&leaves, &edges, stats)
             .unwrap_or_else(|| greedy_order(&leaves, &edges, stats))
     } else {
@@ -1205,7 +1265,7 @@ fn try_reorder_chain(
             new_off[leaf]
                 + leaf_remaps[leaf]
                     .as_ref()
-                    .map(|remap| remap[pos])
+                    .and_then(|remap| remap.get(pos).copied())
                     .unwrap_or(pos)
         })
         .collect();
@@ -1616,6 +1676,8 @@ fn connected_to_prefix(edge_refs: &[Vec<usize>], prefix: &[usize], candidate: us
 /// `emit_left_deep` refuses any order that would leave a step without
 /// one. Returns `false` if an Inner join without a condition is
 /// encountered, signalling to caller that no rewrite should be attempted.
+///
+/// [`chain_leaves`] counts the leaves it returns.
 fn flatten_inner_chain(
     plan: &LogicalPlan,
     offset: usize,
@@ -1672,6 +1734,35 @@ fn flatten_inner_chain(
             leaves.push(plan.clone());
             true
         }
+    }
+}
+
+/// The longest join chain that is reordered. Of a longer chain only the part
+/// below, up to this many tables, is: those after it join in the order of
+/// the text.
+const MAX_REORDERED_LEAVES: usize = 150;
+
+/// How many leaves [`flatten_inner_chain`] finds under `plan`.
+fn chain_leaves(plan: &LogicalPlan) -> usize {
+    match plan {
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type: JoinType::Inner | JoinType::Cross,
+            ..
+        } => chain_leaves(left) + chain_leaves(right),
+        LogicalPlan::Filter { input, .. }
+            if matches!(
+                **input,
+                LogicalPlan::Join {
+                    join_type: JoinType::Inner,
+                    ..
+                }
+            ) =>
+        {
+            chain_leaves(input)
+        }
+        _ => 1,
     }
 }
 
@@ -1841,16 +1932,24 @@ fn greedy_order(leaves: &[LogicalPlan], edges: &[PlanExpr], stats: &CatalogStats
         let remaining = (0..n).filter(|i| !chosen[*i]);
         let connected = |i| connected_to_prefix(&edge_refs, &order, i);
         let has_connected = remaining.clone().any(connected);
-        let next = remaining
+        let candidates: Vec<usize> = remaining
             .filter(|&i| !has_connected || connected(i))
-            .min_by(|&a, &b| {
-                let cost_a = candidate_cost(leaves, edges, stats, &order, a);
-                let cost_b = candidate_cost(leaves, edges, stats, &order, b);
-                cost_a
-                    .partial_cmp(&cost_b)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .expect("at least one unchosen leaf");
+            .collect();
+        let next = match candidates[..] {
+            [only] => only,
+            _ => {
+                candidates
+                    .into_iter()
+                    .map(|i| (i, candidate_cost(leaves, edges, stats, &order, i)))
+                    .min_by(|(_, cost_a), (_, cost_b)| {
+                        cost_a
+                            .partial_cmp(cost_b)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .expect("at least one unchosen leaf")
+                    .0
+            }
+        };
         order.push(next);
         chosen[next] = true;
     }
@@ -1979,7 +2078,9 @@ fn emit_left_deep(
         }
         edges_left = still_left;
 
-        let condition = if atoms.is_empty() {
+        let condition = if let Some(on) = PlanExpr::conjunction(atoms) {
+            JoinCondition::On(on)
+        } else {
             // No atoms attach here. For partial-prefix Selinger DP
             // calls this is acceptable IFF an upstream future call
             // (with more leaves) will pick this edge up. We emit a
@@ -1995,8 +2096,6 @@ fn emit_left_deep(
                 return None;
             }
             JoinCondition::None
-        } else {
-            JoinCondition::On(combine_with_and(atoms))
         };
 
         let joined_schema = {
@@ -2027,20 +2126,6 @@ fn emit_left_deep(
     }
 
     Some(current)
-}
-
-fn combine_with_and(mut atoms: Vec<PlanExpr>) -> PlanExpr {
-    if atoms.len() == 1 {
-        return atoms.pop().unwrap();
-    }
-    let mut iter = atoms.into_iter();
-    let first = iter.next().unwrap();
-    iter.fold(first, |acc, e| PlanExpr::BinaryOp {
-        left: Box::new(acc),
-        op: BinaryOp::And,
-        right: Box::new(e),
-        span: None,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2323,6 +2408,9 @@ where
 /// result means `transform_remap` left a stale reference, and
 /// `JoinReorder::analyze` falls back to the pristine input plan rather than
 /// shipping an inconsistent tree.
+///
+/// The inputs of a set operation may name their columns differently, so those
+/// are compared by type: `TypeCoercion` gave every input the same types.
 fn indices_consistent(plan: &LogicalPlan) -> bool {
     use LogicalPlan as L;
 
@@ -2340,6 +2428,10 @@ fn indices_consistent(plan: &LogicalPlan) -> bool {
     }
     fn all_ok(exprs: &[PlanExpr], schema: &[ColumnInfo]) -> bool {
         exprs.iter().all(|e| refs_ok(e, schema))
+    }
+    fn same_types(a: &LogicalPlan, b: &LogicalPlan) -> bool {
+        let (a, b) = (a.schema(), b.schema());
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.data_type == b.data_type)
     }
 
     match plan {
@@ -2451,9 +2543,12 @@ fn indices_consistent(plan: &LogicalPlan) -> bool {
                 && indices_consistent(right)
         }
         L::ScalarSubquery { subplan } => indices_consistent(subplan),
-        L::UnionAll { inputs } => inputs.iter().all(indices_consistent),
+        L::UnionAll { inputs } => {
+            inputs.iter().all(indices_consistent)
+                && inputs.windows(2).all(|pair| same_types(&pair[0], &pair[1]))
+        }
         L::Intersect { left, right } | L::Except { left, right } => {
-            indices_consistent(left) && indices_consistent(right)
+            indices_consistent(left) && indices_consistent(right) && same_types(left, right)
         }
         L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => {
             indices_consistent(source)
@@ -2466,6 +2561,7 @@ fn indices_consistent(plan: &LogicalPlan) -> bool {
 mod tests {
     use super::*;
     use arneb_catalog::TableStatistics;
+    use arneb_common::stack::with_planning_stack;
     use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
     use std::collections::HashMap;
 
@@ -3513,6 +3609,48 @@ mod tests {
         assert_join_column_indices_consistent(&after);
     }
 
+    #[test]
+    fn a_chain_past_the_limit_is_reordered_in_its_lower_part() {
+        // Each table joins the one before it. The large one is inside the
+        // part that is reordered, which puts it first.
+        let tables = MAX_REORDERED_LEAVES + 50;
+        let large = MAX_REORDERED_LEAVES - 5;
+        let name = |i: usize| format!("t{i}");
+        let mut stats = CatalogStats::new();
+        for i in 0..tables {
+            let rows = if i == large { 1_000_000 } else { 10 };
+            stats.insert(
+                TableReference::table(name(i)),
+                stats_for(&name(i), rows, &[("k", 10)]),
+            );
+        }
+        let mut plan = scan(&name(0), &["k"]);
+        for i in 1..tables {
+            plan = LogicalPlan::Join {
+                left: Box::new(plan),
+                right: Box::new(scan(&name(i), &["k"])),
+                join_type: JoinType::Inner,
+                condition: JoinCondition::On(eq(col_expr(i - 1, "k"), col_expr(i, "k"))),
+                dynamic_filter_ids: Vec::new(),
+            };
+        }
+        let mut ctx = AnalyzerContext::with_stats(std::sync::Arc::new(stats));
+        with_planning_stack(|| {
+            let after = JoinReorder::new().analyze(plan, &mut ctx).unwrap();
+            let spine = collect_join_leaves_left_deep(&after);
+            assert_eq!(spine.len(), tables);
+            assert_eq!(spine[0], name(large));
+            let mut lower = spine[..MAX_REORDERED_LEAVES].to_vec();
+            lower.sort();
+            let mut expected: Vec<String> = (0..MAX_REORDERED_LEAVES).map(name).collect();
+            expected.sort();
+            assert_eq!(lower, expected);
+            let upper: Vec<String> = (MAX_REORDERED_LEAVES..tables).map(name).collect();
+            assert_eq!(spine[MAX_REORDERED_LEAVES..], upper);
+            assert_join_column_indices_consistent(&after);
+        });
+    }
+
     // -- Robustness ---------------------------------------------------
 
     #[test]
@@ -4422,5 +4560,228 @@ mod tests {
             }
         }
         assert!(filter_over_left_join(&after), "{after}");
+    }
+
+    /// The table and column that output column `index` of `plan` reads.
+    fn origin(plan: &LogicalPlan, index: usize) -> (String, String) {
+        match plan {
+            LogicalPlan::TableScan { table, schema, .. } => {
+                (table.table.clone(), schema[index].name.clone())
+            }
+            LogicalPlan::Projection { input, exprs, .. } => match &exprs[index] {
+                PlanExpr::Column { index, .. } => origin(input, *index),
+                other => panic!("not a plain column: {other}"),
+            },
+            LogicalPlan::Filter { input, .. } => origin(input, index),
+            LogicalPlan::Join { left, right, .. } => match index.checked_sub(left.schema().len()) {
+                None => origin(left, index),
+                Some(index) => origin(right, index),
+            },
+            other => panic!("unexpected node {other}"),
+        }
+    }
+
+    /// Both inputs of a set operation join a small and a big table, one
+    /// input in the order the pass prefers and the other the wrong way
+    /// round. Rows of the two are read (and compared) column by column, so
+    /// one input must not change its columns' order on its own.
+    #[test]
+    fn inputs_of_a_set_operation_keep_their_columns_in_step() {
+        // (columns of the first table of each join, of the second table)
+        let namings = [
+            (["id", "k"], ["id", "k"]),
+            (["l_id", "l_k"], ["o_id", "o_k"]),
+        ];
+        let set_operations: [fn(LogicalPlan, LogicalPlan) -> LogicalPlan; 3] = [
+            |a, b| LogicalPlan::UnionAll { inputs: vec![a, b] },
+            |a, b| LogicalPlan::Intersect {
+                left: Box::new(a),
+                right: Box::new(b),
+            },
+            |a, b| LogicalPlan::Except {
+                left: Box::new(a),
+                right: Box::new(b),
+            },
+        ];
+        let mut stats = CatalogStats::new();
+        for (table, rows) in [("small", 25), ("big", 6_000_000)] {
+            stats.insert(
+                TableReference::table(table),
+                stats_for(table, rows, &[("k", 25), ("l_k", 25), ("o_k", 25)]),
+            );
+        }
+        let stats = std::sync::Arc::new(stats);
+        for (first, second) in namings {
+            let join = |tables: [&str; 2]| {
+                inner(
+                    scan(tables[0], &first),
+                    scan(tables[1], &second),
+                    eq(col_expr(1, first[1]), col_expr(3, second[1])),
+                )
+            };
+            // The first and the second table of each input's join.
+            for order in [
+                [["small", "big"], ["big", "small"]],
+                [["big", "small"], ["small", "big"]],
+                [["small", "big"], ["small", "big"]],
+            ] {
+                for set_operation in &set_operations {
+                    let columns = [(0, first[0]), (2, second[0]), (3, second[1])];
+                    let plan = LogicalPlan::Projection {
+                        input: Box::new(set_operation(join(order[0]), join(order[1]))),
+                        exprs: columns.iter().map(|(i, n)| col_expr(*i, n)).collect(),
+                        schema: columns.iter().map(|(_, n)| col_info(n)).collect(),
+                    };
+                    let mut ctx = AnalyzerContext::with_stats(stats.clone());
+                    let after = JoinReorder::new().analyze(plan, &mut ctx).unwrap();
+
+                    let LogicalPlan::Projection { input, exprs, .. } = &after else {
+                        panic!("the projection stays on top:\n{after}");
+                    };
+                    let inputs: Vec<&LogicalPlan> = match input.as_ref() {
+                        LogicalPlan::UnionAll { inputs } => inputs.iter().collect(),
+                        LogicalPlan::Intersect { left, right }
+                        | LogicalPlan::Except { left, right } => vec![left, right],
+                        other => panic!("the set operation stays below it:\n{other}"),
+                    };
+                    for (input, tables) in inputs.iter().zip(order) {
+                        for (expr, (old_index, name)) in exprs.iter().zip(columns) {
+                            let PlanExpr::Column { index, .. } = expr else {
+                                panic!("not a plain column: {expr}");
+                            };
+                            assert_eq!(
+                                origin(input, *index),
+                                (tables[old_index / 2].to_string(), name.to_string()),
+                                "column {old_index} of the input over {tables:?} in\n{after}"
+                            );
+                        }
+                        // A set operation compares or appends whole rows.
+                        let layout =
+                            |plan: &LogicalPlan, tables: [&str; 2]| -> Vec<(usize, String)> {
+                                (0..4)
+                                    .map(|i| origin(plan, i))
+                                    .map(|(table, column)| {
+                                        (tables.iter().position(|t| *t == table).unwrap(), column)
+                                    })
+                                    .collect()
+                            };
+                        assert_eq!(
+                            layout(input, tables),
+                            layout(inputs[0], order[0]),
+                            "columns of the inputs in\n{after}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A statement around a query (and a scalar subquery) hands the query's
+    /// columns on by position, so a reordered join below it keeps them in
+    /// their original order.
+    #[test]
+    fn a_statement_gets_the_columns_of_its_query_in_order() {
+        let name = || TableReference::table("target");
+        let statements: [Box<dyn Fn(LogicalPlan) -> LogicalPlan>; 5] = [
+            Box::new(|query| LogicalPlan::Explain {
+                input: Box::new(query),
+                analyze: false,
+            }),
+            Box::new(|query| LogicalPlan::CreateTableAsSelect {
+                name: name(),
+                source: Box::new(query),
+            }),
+            Box::new(|query| LogicalPlan::InsertInto {
+                table: name(),
+                source: Box::new(query),
+            }),
+            Box::new(|query| LogicalPlan::CreateView {
+                name: name(),
+                sql: String::new(),
+                plan: Box::new(query),
+            }),
+            Box::new(|query| LogicalPlan::ScalarSubquery {
+                subplan: Box::new(query),
+            }),
+        ];
+        let mut stats = CatalogStats::new();
+        for (table, rows) in [("small", 25), ("big", 6_000_000)] {
+            stats.insert(
+                TableReference::table(table),
+                stats_for(table, rows, &[("k", 25)]),
+            );
+        }
+        let stats = std::sync::Arc::new(stats);
+        let mut moved = 0;
+        for tables in [["small", "big"], ["big", "small"]] {
+            let query = inner(
+                scan(tables[0], &["id", "k"]),
+                scan(tables[1], &["id", "k"]),
+                eq(col_expr(1, "k"), col_expr(3, "k")),
+            );
+            for statement in &statements {
+                let mut ctx = AnalyzerContext::with_stats(stats.clone());
+                let after = JoinReorder::new()
+                    .analyze(statement(query.clone()), &mut ctx)
+                    .unwrap();
+                let (LogicalPlan::Explain { input: query, .. }
+                | LogicalPlan::CreateTableAsSelect { source: query, .. }
+                | LogicalPlan::InsertInto { source: query, .. }
+                | LogicalPlan::CreateView { plan: query, .. }
+                | LogicalPlan::ScalarSubquery { subplan: query }) = &after
+                else {
+                    panic!("the statement stays on top:\n{after}");
+                };
+                moved += usize::from(matches!(query.as_ref(), LogicalPlan::Projection { .. }));
+                for (i, (table, column)) in [(0, "id"), (0, "k"), (1, "id"), (1, "k")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_eq!(
+                        origin(query, i),
+                        (tables[table].to_string(), column.to_string()),
+                        "column {i} over {tables:?} in\n{after}"
+                    );
+                }
+            }
+        }
+        // One of the two orders was not the one the pass prefers.
+        assert_eq!(moved, statements.len());
+    }
+
+    /// The check that keeps an inconsistent plan from being used compares
+    /// the inputs of a set operation by type; their names may differ.
+    #[test]
+    fn inputs_of_a_set_operation_are_checked_by_type() {
+        let with_type = |table: &str, column: &str, data_type: arneb_common::types::DataType| {
+            let mut plan = scan(table, &["id", column]);
+            let LogicalPlan::TableScan { schema, .. } = &mut plan else {
+                unreachable!()
+            };
+            schema[1].data_type = data_type;
+            plan
+        };
+        use arneb_common::types::DataType::{Int64, Utf8};
+        for (data_type, consistent) in [(Int64, true), (Utf8, false)] {
+            let (a, b) = (
+                with_type("a", "k", Int64),
+                with_type("b", "other_name", data_type),
+            );
+            for plan in [
+                LogicalPlan::UnionAll {
+                    inputs: vec![a.clone(), a.clone(), b.clone()],
+                },
+                LogicalPlan::Intersect {
+                    left: Box::new(a.clone()),
+                    right: Box::new(b.clone()),
+                },
+                LogicalPlan::Except {
+                    left: Box::new(a),
+                    right: Box::new(b),
+                },
+            ] {
+                assert_eq!(indices_consistent(&plan), consistent, "{plan}");
+            }
+        }
     }
 }

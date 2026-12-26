@@ -41,11 +41,17 @@ use arneb_sql_parser::ast::{BinaryOp, JoinType};
 use crate::analyzer::predicate_pushdown::is_spanning_equality;
 use crate::analyzer::{AnalysisPass, AnalyzerContext};
 use crate::cost::{estimated_cardinality, CatalogStats};
+use crate::depth::MAX_SINGLE_FILTERS;
 use crate::plan::{simple_column_projection_indices, JoinCondition, LogicalPlan, PlanExpr};
 use crate::remote_join::{
     parse_key_columns, PushedJoin, PushedJoinKind, JOIN_GROUP_PROPERTY, JOIN_KEY_COLUMNS_PROPERTY,
     PUSHED_JOIN_PROPERTY,
 };
+
+/// The most tables one remote scan joins; the tables after them join in
+/// Arneb. The scan carries its join as JSON, where a join nests two levels,
+/// and serde_json reads no more than 127.
+const MAX_JOINED_TABLES: usize = 60;
 
 /// Analysis pass that pushes joins of same-database scans into one remote
 /// scan; see the module documentation.
@@ -204,6 +210,9 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
     if l.group != r.group {
         return None;
     }
+    if l.join.relations.len() + r.join.relations.len() > MAX_JOINED_TABLES {
+        return None;
+    }
     if kind == PushedJoinKind::Left && !r.filters.is_empty() {
         return None;
     }
@@ -279,7 +288,11 @@ fn try_push(plan: &LogicalPlan, stats: &CatalogStats) -> Option<Pushed> {
     for f in r.filters {
         filters.push(lift(f, true)?);
     }
-    filters.extend(residual);
+    if residual.len() > MAX_SINGLE_FILTERS {
+        filters.extend(PlanExpr::conjunction(residual));
+    } else {
+        filters.extend(residual);
+    }
 
     let schema: Vec<ColumnInfo> = origins
         .iter()
@@ -819,6 +832,11 @@ mod tests {
         (out, ctx)
     }
 
+    /// [`run`] on the stack the analyzer gives its passes.
+    fn run_deep(plan: LogicalPlan) -> (LogicalPlan, AnalyzerContext) {
+        arneb_common::stack::with_planning_stack(|| run(plan))
+    }
+
     fn unchanged(plan: LogicalPlan) {
         let expected = format!("{plan:?}");
         assert_eq!(format!("{:?}", run(plan).0), expected);
@@ -934,6 +952,53 @@ mod tests {
             });
         }
         unchanged(join(nation("pg"), consuming, JoinType::Inner, eq(2, 3)));
+    }
+
+    #[test]
+    fn a_long_join_chain_is_pushed_in_part() {
+        let chain = |tables: usize| {
+            (1..tables).fold(nation("pg"), |left, i| {
+                join(left, nation("pg"), JoinType::Left, eq(0, 3 * i))
+            })
+        };
+        let (out, _) = run_deep(chain(MAX_JOINED_TABLES));
+        assert_eq!(pushed(&out).0.relations.len(), MAX_JOINED_TABLES);
+
+        let plan = chain(MAX_JOINED_TABLES + 20);
+        let schema = plan.schema();
+        let (out, _) = run_deep(plan);
+        assert_eq!(out.schema(), schema);
+        let mut node = &out;
+        let mut local = 0;
+        while let LogicalPlan::Join { left, .. } = node {
+            local += 1;
+            node = left;
+        }
+        assert_eq!(local, 20);
+        assert_eq!(pushed(node).0.relations.len(), MAX_JOINED_TABLES);
+    }
+
+    #[test]
+    fn many_residuals_are_lifted_as_one_filter() {
+        let residual = |i: i64| {
+            let value = ScalarValue::Int64(i);
+            let shifted = binary(
+                col(3),
+                BinaryOp::Plus,
+                PlanExpr::Literal { value, span: None },
+            );
+            binary(col(0), BinaryOp::Lt, shifted)
+        };
+        let lifted = |residuals: usize| {
+            let on = std::iter::once(eq(2, 3)).chain((0..residuals as i64).map(residual));
+            let on = PlanExpr::conjunction(on.collect()).unwrap();
+            let (out, _) = run_deep(join(nation("pg"), region("pg"), JoinType::Inner, on));
+            pushed(&out).1
+        };
+        assert_eq!(lifted(MAX_SINGLE_FILTERS).len(), MAX_SINGLE_FILTERS);
+        let all = lifted(5000);
+        assert_eq!(all.len(), 1);
+        assert_eq!(conjuncts(&all[0]).len(), 5000);
     }
 
     #[test]

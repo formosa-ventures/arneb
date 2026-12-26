@@ -6,7 +6,7 @@
 #
 # Downloads the release archive for this OS and CPU, checks it against the
 # release's .sha256 file, and puts `arneb` in ~/.local/bin (or --dir).
-# Supported: macOS and Linux (glibc 2.35 or newer), on x86_64 and arm64.
+# Supported: macOS and Linux (glibc 2.28 or newer), on x86_64 and arm64.
 #
 # Options (or environment variables):
 #   --version TAG   ARNEB_VERSION       release to install, e.g. v0.3.5 (default: latest)
@@ -121,7 +121,7 @@ case "$os" in
         if (ldd --version 2>&1 || true) | grep -qi musl; then
             die "musl-based Linux (e.g. Alpine) is not supported by the release builds; use the container image ghcr.io/$repo or build from source"
         fi
-        # The Linux builds need glibc 2.35 or newer (built on Ubuntu 22.04).
+        # The Linux builds need glibc 2.28 or newer (built in manylinux_2_28).
         glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc \([0-9][0-9.]*\).*/\1/p')
         if [ -z "$glibc" ]; then
             glibc=$( (ldd --version 2>&1 || true) | head -n 1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
@@ -131,11 +131,11 @@ case "$os" in
             glibc_minor=${glibc#*.}
             glibc_minor=${glibc_minor%%.*}
             if [ "$glibc_major" -lt 2 ] ||
-                { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt 35 ]; }; then
-                die "glibc $glibc is too old: the release builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, RHEL 10); use the container image ghcr.io/$repo or build from source"
+                { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt 28 ]; }; then
+                die "glibc $glibc is too old: the release builds need glibc 2.28 or newer (RHEL 8, Debian 11, Ubuntu 20.04); use the container image ghcr.io/$repo or build from source"
             fi
         else
-            say "warning: could not determine the glibc version; the release builds need glibc 2.35 or newer"
+            say "warning: could not determine the glibc version; the release builds need glibc 2.28 or newer"
         fi
         target="$arch-unknown-linux-gnu"
         ;;

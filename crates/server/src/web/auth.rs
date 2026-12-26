@@ -70,6 +70,22 @@ pub struct Identity {
     /// For [`AuthVia::OAuth`]: the access token's `exp` in epoch ms, which
     /// bounds any API token this request mints. `None` otherwise.
     pub oauth_expires_ms: Option<u64>,
+    /// The id of the read-only API token the request used, as a bearer or as
+    /// the Basic password: it may change nothing, whatever its user may do,
+    /// except revoke itself.
+    pub read_only_token: Option<String>,
+}
+
+impl Identity {
+    /// Whether the request used a read-only API token.
+    pub fn read_only(&self) -> bool {
+        self.read_only_token.is_some()
+    }
+}
+
+/// The id of `token` when `read_only`; it was verified, so it has one.
+fn read_only_token(token: &str, read_only: bool) -> Option<String> {
+    read_only.then(|| token["arneb_".len()..][..16].to_owned())
 }
 
 /// Routes under `/api/` reachable without credentials: `(method, path)`,
@@ -122,6 +138,7 @@ pub async fn authenticate(State(state): State<WebState>, mut req: Request, next:
             user,
             via: AuthVia::Unauthenticated,
             oauth_expires_ms: None,
+            read_only_token: None,
         });
         return next.run(req).await;
     };
@@ -162,6 +179,7 @@ pub async fn authenticate(State(state): State<WebState>, mut req: Request, next:
                 user,
                 via: AuthVia::Session,
                 oauth_expires_ms: None,
+                read_only_token: None,
             })
         } else if let Some(oauth) = state
             .oauth
@@ -173,10 +191,11 @@ pub async fn authenticate(State(state): State<WebState>, mut req: Request, next:
                 Err(resp) => return *resp,
             }
         } else {
-            creds.verify_token(value).map(|user| Identity {
-                user,
+            creds.verify_token(value).map(|token| Identity {
+                user: token.user,
                 via: AuthVia::Token,
                 oauth_expires_ms: None,
+                read_only_token: read_only_token(value, token.read_only),
             })
         }
     } else if scheme.eq_ignore_ascii_case("basic") {
@@ -184,10 +203,11 @@ pub async fn authenticate(State(state): State<WebState>, mut req: Request, next:
             return unauthenticated(challenge);
         };
         match basic.check(&user, &password).await {
-            BasicVerdict::Valid => Some(Identity {
+            BasicVerdict::Valid { read_only } => Some(Identity {
                 user,
                 via: AuthVia::Basic,
                 oauth_expires_ms: None,
+                read_only_token: read_only_token(&password, read_only),
             }),
             BasicVerdict::Invalid => None,
             BasicVerdict::Overloaded => {
@@ -242,6 +262,7 @@ async fn oauth_identity(
                     user: principal.user,
                     via: AuthVia::OAuth,
                     oauth_expires_ms: Some(principal.expires_at_ms),
+                    read_only_token: None,
                 })
             } else {
                 Err(Box::new(
@@ -335,7 +356,7 @@ fn claimed_user(headers: &HeaderMap) -> Option<String> {
 mod tests {
     use std::sync::Arc;
 
-    use arneb_protocol::{CredentialSource, ScramVerifier};
+    use arneb_protocol::{CredentialSource, ScramCredential, TokenGrant};
     use axum::body::Body;
     use axum::http::{HeaderValue, StatusCode};
     use tower::ServiceExt as _;
@@ -353,14 +374,17 @@ mod tests {
     struct TestCreds;
 
     impl CredentialSource for TestCreds {
-        fn scram_verifiers(&self, _user: &str) -> Vec<ScramVerifier> {
+        fn scram_verifiers(&self, _user: &str) -> Vec<ScramCredential> {
             Vec::new()
         }
         fn verify_password(&self, user: &str, password: &str) -> bool {
             matches!((user, password), ("alice", "secret") | ("bob", "hunter2"))
         }
-        fn verify_token(&self, token: &str) -> Option<String> {
-            (token == ALICE_TOKEN).then(|| "alice".to_owned())
+        fn verify_token(&self, token: &str) -> Option<TokenGrant> {
+            (token == ALICE_TOKEN).then(|| TokenGrant {
+                user: "alice".to_owned(),
+                read_only: false,
+            })
         }
         fn user_count(&self) -> usize {
             2

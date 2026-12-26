@@ -32,7 +32,8 @@ the coordinator lists the files once, and the workers split them between them.
 A path is a local path or an `s3://`, `gs://` or `az://` URI. Object stores
 use the [`[storage]` settings](/guide/configuration#object-store-configuration),
 the same ones `[[tables]]` use. A relative local path is resolved against the
-server's working directory.
+server's working directory, and `.` and `..` work as they do for the system. Other
+characters stand for themselves: `%2F` in a path is those three characters.
 
 | Wildcard | Matches |
 |---|---|
@@ -42,7 +43,8 @@ server's working directory.
 | `[!abc]`, `[^a-z]` | One character not listed or not in the range |
 | `**` | Any number of segments, including none |
 
-Files are read in path order. A glob that matches no file is an error.
+Files are read in path order. A glob that matches no file is an error, and
+`..` may come before a wildcard but not after one.
 
 In a cluster, the coordinator lists the files and each worker opens the ones
 it is given on its own. A local path must therefore name the same files at
@@ -178,7 +180,7 @@ large result takes little memory. The destination is replaced only once the
 whole result is written: a query that fails leaves it as it was. A replaced
 file keeps its permissions; a new one gets the usual mode for a new file
 (`0666` less the server's umask). A local file's directory must exist. The
-path names one file, so it may not have wildcards or `%`. CSV holds no
+path names one file, so it may not have wildcards. CSV holds no
 arrays or rows: a query with such a column fails before it runs.
 
 A path or option COPY cannot use fails with SQLSTATE `22023`; a write that

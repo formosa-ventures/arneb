@@ -105,7 +105,7 @@ runs the in-binary defaults.
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
 | Partial aggregate over a join | on | `ARNEB_PARTIAL_AGG_OVER_JOIN=0` | Runs the partial aggregate inside the join's fragment, so each join task sends its aggregated partials instead of every joined row through the exchange (`SELECT count(*)` over a lineitem self-join at SF1: 1.8 billion rows → 1 per task; worker memory 2.7 GB → 0.2 GB). |
 | Flight connection runtime | on | `ARNEB_FLIGHT_IO_THREADS=0` | Outbound Flight connections (exchange reads, task submission, heartbeats) live on a small runtime of their own, so a busy execution runtime cannot make an h2 keep-alive fail a healthy exchange (#512, #530). `0` opens and drives them on the caller's (execution) runtime with no hand-off, as before #530, so both paths can be compared on one image (#557: TPC-H q18 at SF30). It is a switch for A/B runs, not a tuning knob. A value that is not a number keeps the default and logs a warning on `arneb::config`, where the effective value is logged at startup. |
-| ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (DOUBLE)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
+| ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (not of a DECIMAL wider than 20 digits)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
 | Aggregate pre-size | on | `ARNEB_AGG_PRESIZE=0` | Sizes hash-aggregate tables from the planner's group estimate (capped) to avoid rehash cascades. |
 | Adaptive aggregate pre-size | on | `ARNEB_AGG_PRESIZE_ADAPTIVE=0` | Exact final-from-partials sizing plus data-driven partial growth for high-cardinality `GROUP BY`. |
 | Data-parallel scan | on | `ARNEB_DATA_PARALLEL_SCAN=0` | Splits a fact-table scan across all workers (M×N fan-out) instead of one worker per table. |
@@ -203,6 +203,7 @@ read_only          = true
 | `idle_timeout_secs` | `ARNEB_AGENT_IDLE_TIMEOUT_SECS` | 600 | Idle time before a statement is reaped |
 | `max_scan_bytes` | `ARNEB_AGENT_MAX_SCAN_BYTES` | 0 (off) | Scan-byte budget of every statement: one whose table scans are estimated (from table statistics, as `explain` reports `estimated_scan_bytes`) to read more is refused with `exceeded_scan_budget` before it is admitted. Also the ceiling for a request's own `max_scan_bytes` |
 | `read_only` | `ARNEB_AGENT_READ_ONLY` | `false` | Run every agent statement (`/api/v2/statements` and `/mcp`) read-only: writes fail with `forbidden`, whatever the access rules allow. A request can also ask for `read_only` on its own |
+| `audit_statements` | `ARNEB_AGENT_AUDIT_STATEMENTS` | `off` | Record agent statements in the [audit log](#audit-log): `off`, `writes` or `all`. See [Agent guardrails](#agent-guardrails) |
 
 All values must be greater than 0, `default_max_rows <= max_rows`,
 `default_page_bytes <= max_page_bytes`,
@@ -234,6 +235,23 @@ for the request fields:
   `agent=<client name>` unless the call names an `agent`) are shown in
   `system.runtime.queries`, the queries API and `query.cancel` audit
   entries.
+- **Audited statements.** With `audit_statements`, agent statements are
+  recorded in the [audit log](#audit-log) as `statement.run`: who ran which
+  SQL, with which tags, and how it ended. `writes` records every statement
+  that does not only read (SQL that does not parse included), `all` also
+  records queries, table samples and profiles. Statements over pgwire and
+  Trino are not recorded.
+  - The record is synced to disk before the statement runs. If it cannot be
+    written, the statement fails with `audit_unavailable` and does not run.
+  - The outcome is added right after the statement ends, so a client may see
+    the result a moment before the log does. A statement still running when
+    the server stops is `interrupted`.
+  - Each audited statement costs two synced writes and one of the log's
+    `max_entries`. Raise that before using `all` on a busy server, or
+    statements push out the entries of manage actions.
+  - The SQL is kept as sent (cut at 16 KiB), literals included. Managers can
+    read it, and users their own.
+  - Nothing is recorded under `[auth] type = "none"`.
 
 A catalog, schema or table listing returns `default_max_rows` names unless
 the request passes `limit`, which must be in `1..=max_rows`.
@@ -362,7 +380,7 @@ channel can hold one uncounted batch past it (see `ARNEB_CHANNEL_BACKPRESSURE`).
 S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
 moves them to a separate runtime, so a response body keeps arriving while
 the query's execution is busy. It is a switch for one known problem (S3
-reads failing because execution stalled for a minute or more, #542) and
+reads failing because execution stalled for a minute or more, #542, fixed in v0.3.5) and
 for A/B runs, not a tuning knob: on 2-CPU SF30 nodes the separate runtime
 made execution stalls about five times as frequent and q23a about 7%
 slower, with 1, 2 or 4 threads alike. With it on, a body the scan has not read yet is
@@ -467,11 +485,37 @@ ORDER BY created DESC;
 | `rows` | Rows returned, once finished |
 | `created`, `started`, `end` | Timestamps (UTC) |
 | `error_message` | Why it failed, including statement timeouts and admission refusals |
-| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. Agent API statements and MCP tool calls set them (see [Agent Query API](#agent-query-api)) |
+| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. See [Query tags](#query-tags) |
 
 The Web UI's query list (`/api/v1/queries`) shows the same history.
 `system.runtime.queries` is a snapshot taken when the statement starts, and
 it cannot be joined with other catalogs' tables.
+
+### Query tags
+
+A client can say who it is and what a query is for. The tags are shown in
+`system.runtime.queries`, the queries API and the audit entry of a kill
+(`query.cancel`):
+
+| Client | How it sets tags |
+|---|---|
+| `/api/v2/statements` | The request's [`tags`](/guide/http-api#submit-and-poll) |
+| MCP | `submit_query`'s `tags`; `agent=<client name>` unless the call names an `agent` |
+| pgwire | `SET arneb.query_tags = 'agent=claude-code,task=report'`. The connection's `application_name` (also with `SET`) is the tag `application_name` |
+| Trino | `X-Trino-Client-Tags` (`trino --client-tags agent=claude-code,etl`); an entry without `=` gets the value `true`. `X-Trino-Source` is the tag `source` |
+
+```sql
+SELECT query_id, "user", tags FROM system.runtime.queries WHERE tags LIKE '%agent=claude-code%';
+```
+
+- At most 16 tags; keys of 1 to 64 ASCII letters, digits, `_`, `-` or `.`;
+  values of 1 to 256 bytes. `SET arneb.query_tags` and the agent API refuse
+  anything else. Trino headers and startup parameters never make a query
+  fail: other characters become `_`, and what is too long or too many is cut.
+- A pgwire session keeps its tags until it sets or resets them (`RESET ALL`
+  included).
+- Clients choose their own tags, so use them to find queries, not to decide
+  who may do what.
 
 ## Table Registration
 
@@ -586,8 +630,9 @@ password = "arneb"
 ```
 
 A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
-and `join_pushdown_enabled` (see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
-[TopN pushdown](/connectors/mysql#topn-pushdown) for its two switches). Its
+(see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown),
+[TopN pushdown](/connectors/mysql#topn-pushdown) and
+[join pushdown](/connectors/mysql#join-pushdown) for its three switches; join pushdown is off by default). Its
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See
 [MySQL](/connectors/mysql).
@@ -1205,7 +1250,8 @@ retention_days = 90      # ARNEB_AUDIT_RETENTION_DAYS; 0 = no age limit
 ```
 
 Under `[auth] type = "password"`, the coordinator records every audited
-action (token issue and revoke, and the manage actions) as JSON lines in
+action (token issue and revoke, the manage actions and, with
+[`audit_statements`](#agent-guardrails), agent statements) as JSON lines in
 `<state file name>.audit.jsonl`, in the directory of [`[state] path`](#state)
 and named after its full file name (`/var/lib/arneb/prod.json` →
 `/var/lib/arneb/prod.json.audit.jsonl`), mode `0600`. A log under the

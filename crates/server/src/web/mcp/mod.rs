@@ -118,7 +118,7 @@ impl ServerHandler for ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         let who = self.identity(&ctx)?;
-        let svc = agent::service(&self.state).map_err(resources::to_error)?;
+        let svc = &agent::service(&self.state, &who).map_err(resources::to_error)?;
         let cursor = request.as_ref().and_then(|r| r.cursor.as_deref());
         resources::list(svc, &who.user, cursor, resources::PAGE_SIZE).await
     }
@@ -137,7 +137,7 @@ impl ServerHandler for ArnebMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let who = self.identity(&ctx)?;
-        let svc = agent::service(&self.state).map_err(resources::to_error)?;
+        let svc = &agent::service(&self.state, &who).map_err(resources::to_error)?;
         Ok(resources::read(svc, &who.user, &request.uri).await?.into())
     }
 
@@ -924,5 +924,25 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_token_cannot_change_anything_over_mcp() {
+        let router = build_router(mcp_state(true, default_settings()));
+        let alice = basic("alice", "secret");
+        let args = json!({"name": "ro", "read_only": true});
+        let r = call_tool(router.clone(), &alice, "create_token", args).await;
+        let issued = &r["structuredContent"];
+        assert_eq!(issued["read_only"], true, "{r}");
+        let bearer = format!("Bearer {}", issued["token"].as_str().unwrap());
+
+        let r = call_tool(router.clone(), &bearer, "create_token", json!({})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(r["structuredContent"]["error"]["code"], "forbidden");
+        let r = call_tool(router, &bearer, "list_tokens", json!({})).await;
+        assert_eq!(
+            r["structuredContent"]["tokens"][0]["read_only"], true,
+            "{r}"
+        );
     }
 }

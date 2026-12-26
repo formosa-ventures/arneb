@@ -2077,7 +2077,7 @@ impl ExecutionPlan for HashJoinExec {
         // remapping the target index into that child's schema. This routes by
         // provenance, not by name, so a same-named twin on the other side (or
         // elsewhere in the subtree) is never reached.
-        let left_width = self.left.schema().len();
+        let left_width = self.left.width();
         if target_index < left_width {
             self.left.inject_dynamic_filter(filter, target_index);
         } else {
@@ -6947,15 +6947,7 @@ pub(crate) fn extract_equi_join_keys(
             if keys.is_empty() {
                 return None;
             }
-            let residual = residual_parts
-                .into_iter()
-                .reduce(|acc, e| PlanExpr::BinaryOp {
-                    left: Box::new(acc),
-                    op: ast::BinaryOp::And,
-                    right: Box::new(e),
-                    span: None,
-                });
-            Some((keys, residual))
+            Some((keys, PlanExpr::conjunction(residual_parts)))
         }
     }
 }

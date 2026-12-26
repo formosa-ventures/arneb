@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::identifiers::{QueryId, StageId, TaskId};
+use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::DynamicFilterId;
 use arneb_planner::LogicalPlan;
@@ -19,6 +20,7 @@ use async_trait::async_trait;
 use arneb_execution::ExecutionContext;
 
 use crate::fragment_pruning::prune_fragment_tree;
+use crate::plan_json;
 
 /// The first task failure of each running distributed query, as its
 /// workers report it (`report_task_failure`). Without it the coordinator
@@ -174,15 +176,17 @@ impl QueryCoordinator {
         exec_ctx: &ExecutionContext,
     ) -> Result<String, ExecutionError> {
         let (workers, _in_flight, mut fragmenter) = self.schedule_attempt(exec_ctx)?;
-        let mut root = fragmenter.fragment(plan);
-        prune_fragment_tree(&mut root);
-        let mut out = format!(
-            "Distributed plan: {} stage(s) on {} worker(s)\n",
-            count_fragments(&root),
-            workers.len()
-        );
-        write_stage(&root, &mut out);
-        Ok(out)
+        Ok(with_planning_stack(|| {
+            let mut root = fragmenter.fragment(plan);
+            prune_fragment_tree(&mut root);
+            let mut out = format!(
+                "Distributed plan: {} stage(s) on {} worker(s)\n",
+                count_fragments(&root),
+                workers.len()
+            );
+            write_stage(&root, &mut out);
+            out
+        }))
     }
 
     /// Check if distributed execution is available (workers registered).
@@ -310,7 +314,7 @@ impl QueryCoordinator {
         // ends, so a drain sees when they are done (manage-api D8); a retry
         // is a new attempt and schedules again.
         let (workers, _in_flight, mut fragmenter) = self.schedule_attempt(exec_ctx)?;
-        let mut root_fragment = fragmenter.fragment(plan.clone());
+        let mut root_fragment = with_planning_stack(|| fragmenter.fragment(plan.clone()));
 
         // Cross-fragment column pruning (2026-05-26): for each
         // ExchangeNode in the parent plan, push a Projection into the
@@ -325,7 +329,7 @@ impl QueryCoordinator {
         // dist-mxn-nested-joins T2 (2026-06-05): env-gated fragment-tree dump.
         if fragments_traced() {
             eprintln!("[FRAGTRACE] === query {query_id} fragment tree (post-prune) ===");
-            trace_fragment_tree(&root_fragment);
+            with_planning_stack(|| trace_fragment_tree(&root_fragment));
             eprintln!("[FRAGTRACE] === end fragment tree ===");
         }
 
@@ -340,7 +344,7 @@ impl QueryCoordinator {
             workers.iter().map(|w| flight_address(&w.address)).collect(),
         );
 
-        let num_fragments = count_fragments(&root_fragment);
+        let num_fragments = with_planning_stack(|| count_fragments(&root_fragment));
         tracing::info!(
             query_id = %query_id,
             workers = workers.len(),
@@ -860,15 +864,17 @@ fn serialize_fragment_plan(
     let failed = |e: serde_json::Error| {
         ExecutionError::InvalidOperation(format!("plan serialization failed: {e}"))
     };
-    let plan_json = serde_json::to_string(root).map_err(failed)?;
-    let version = match version {
-        Some(v) => {
-            let plan: serde_json::Value = serde_json::from_str(&plan_json).map_err(failed)?;
-            Some(scanned_catalog_version(v, &plan))
-        }
-        None => None,
-    };
-    Ok((plan_json, version))
+    with_planning_stack(|| {
+        let plan_json = plan_json::to_json(root).map_err(failed)?;
+        let version = match version {
+            Some(v) => {
+                let plan: serde_json::Value = plan_json::from_json(&plan_json).map_err(failed)?;
+                Some(scanned_catalog_version(v, &plan))
+            }
+            None => None,
+        };
+        Ok((plan_json, version))
+    })
 }
 
 /// A worker's Flight address with its scheme.
@@ -1011,7 +1017,7 @@ async fn execute_child_on_worker(
     // early-stop (a Limit-rooted consumer); every other operator drains fully.
     let child_must_drain = !fragment.root.may_stop_input_early();
     for child in &fragment.source_fragments {
-        Box::pin(execute_child_on_worker(
+        step_with_room(Box::pin(execute_child_on_worker(
             child,
             workers,
             registry,
@@ -1020,7 +1026,7 @@ async fn execute_child_on_worker(
             child_must_drain,
             task_count,
             catalog_version.clone(),
-        ))
+        )))
         .await?;
     }
 
@@ -1321,10 +1327,13 @@ fn collect_df_producers(
     worker_count: usize,
 ) -> Vec<DfProducer> {
     let mut out = Vec::new();
-    visit_fragments(root, &mut |f| {
-        let tc = effective_task_count_for_fragment(f, worker_count, data_parallel_scan_enabled());
-        let join_tc = join_df_task_count_for_fragment(f, tc);
-        collect_producers_from_plan(&f.root, f.id, tc, join_tc, &mut out);
+    with_planning_stack(|| {
+        visit_fragments(root, &mut |f| {
+            let tc =
+                effective_task_count_for_fragment(f, worker_count, data_parallel_scan_enabled());
+            let join_tc = join_df_task_count_for_fragment(f, tc);
+            collect_producers_from_plan(&f.root, f.id, tc, join_tc, &mut out);
+        })
     });
     out
 }
@@ -1343,8 +1352,10 @@ fn join_df_task_count_for_fragment(fragment: &arneb_planner::PlanFragment, task_
 /// containing the scan.
 fn collect_df_consumers(root: &arneb_planner::PlanFragment) -> Vec<DfConsumer> {
     let mut out = Vec::new();
-    visit_fragments(root, &mut |f| {
-        collect_consumers_from_plan(&f.root, f.id, &mut out);
+    with_planning_stack(|| {
+        visit_fragments(root, &mut |f| {
+            collect_consumers_from_plan(&f.root, f.id, &mut out);
+        })
     });
     out
 }

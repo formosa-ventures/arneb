@@ -196,10 +196,10 @@ pub(super) fn tokens(value: &Value) -> Rendered {
         notes.insert(0, format!("(tokens of {user})"));
     }
     Rendered {
-        columns: vec!["id", "name", "created", "expires"],
+        columns: vec!["id", "name", "created", "expires", "read only"],
         rows: rows(
             value.get("tokens"),
-            &["id", "name", "created_ms", "expires_ms"],
+            &["id", "name", "created_ms", "expires_ms", "read_only"],
             |key, v| match key {
                 "created_ms" => time(v),
                 "expires_ms" if v.is_none_or(Value::is_null) => "never".to_string(),
@@ -363,11 +363,18 @@ mod tests {
     #[test]
     fn listings_become_rows() {
         let t = tokens(&json!({"tokens": [
-            {"id": "0123456789abcdef", "name": "ci", "created_ms": 0, "expires_ms": null}
+            {"id": "0123456789abcdef", "name": "ci", "created_ms": 0, "expires_ms": null,
+             "read_only": true}
         ]}));
         assert_eq!(
             t.rows[0],
-            vec!["0123456789abcdef", "ci", "1970-01-01 00:00:00Z", "never"]
+            vec![
+                "0123456789abcdef",
+                "ci",
+                "1970-01-01 00:00:00Z",
+                "never",
+                "true"
+            ]
         );
         let q = queries(&json!({"queries": [
             {"query_id": "q", "state": "running", "user": "bob", "source": "pgwire",

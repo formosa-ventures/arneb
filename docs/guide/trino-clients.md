@@ -134,7 +134,8 @@ the final page still succeeds. Trino queries appear in the Web UI query list.
 |---|---|
 | `X-Trino-User` | The query's user. Under password auth it must match the Basic-auth user (otherwise `403`) and may be omitted. |
 | `X-Trino-Catalog`, `X-Trino-Schema` | Session defaults for unqualified table names. |
-| `X-Trino-Source`, `X-Trino-Client-Info` | Recorded, shown in `/v1/query/{id}`. |
+| `X-Trino-Source`, `X-Trino-Client-Info` | Recorded, shown in `/v1/query/{id}`. The source is also the query tag `source`. |
+| `X-Trino-Client-Tags` | Recorded as [query tags](/guide/configuration#query-tags): `agent=claude-code` as it is, a plain `etl` as `etl=true`. |
 | `X-Trino-Session` | Accepted and listed by `SHOW SESSION`; properties are not interpreted. |
 | `X-Trino-Prepared-Statement` | Prepared statements the client holds, used by `EXECUTE`. |
 

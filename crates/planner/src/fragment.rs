@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use arneb_common::identifiers::StageId;
+use arneb_common::stack::with_planning_stack;
 use arneb_common::types::{ColumnInfo, DataType};
 
 use crate::analyzer::assign_dynamic_filter_ids::{assign_for_join, tag_probe_side_consumer};
@@ -1977,6 +1978,10 @@ build_bytes={build_bytes} probe_bytes={probe_bytes} build_root={} probe_root={}"
 
     /// Fragments the given logical plan into a tree of [`PlanFragment`]s.
     pub fn fragment(&mut self, plan: LogicalPlan) -> PlanFragment {
+        with_planning_stack(|| self.fragment_plan(plan))
+    }
+
+    fn fragment_plan(&mut self, plan: LogicalPlan) -> PlanFragment {
         // Pre-fragmentation: decompose AVG into SUM/COUNT so AVG-bearing
         // aggregates become decomposable and split into Partial+Final
         // (workers emit O(groups) partial rows, not O(input) raw rows).
@@ -3865,6 +3870,7 @@ fn apply_chain_count(frag: &mut PlanFragment, n: usize) {
 /// Each qualifying `Aggregate` is replaced by:
 ///   `Projection( …, AVG = SUM(x) / COUNT(x), … )`
 ///     over `Aggregate( …, SUM(x), COUNT(x), … )`
+/// (a DECIMAL AVG divides with [`DECIMAL_AVG`] instead of `/`).
 /// The inner aggregate is then SUM/COUNT-only (decomposable); the AVG
 /// division lives in the projection above the FinalAggregate. The
 /// projection OUTPUTs the original aggregate's schema, so upstream column
@@ -4088,12 +4094,41 @@ fn rewritable_avg_arg(expr: &PlanExpr) -> Option<&PlanExpr> {
     }
 }
 
+/// Internal scalar function `__decimal_avg(sum, count)`: the division of a
+/// split DECIMAL AVG, rounded once, as the AVG accumulator rounds. `/` cannot
+/// do it: its result has at least six fractional digits, so casting that to
+/// the column's scale would round a second time.
+const DECIMAL_AVG: &str = "__decimal_avg";
+
+/// Widest DECIMAL input whose AVG is split. SUM fails once it needs a 39th
+/// digit, while the single-phase AVG goes on to `i128::MAX` (about 1.7 times
+/// as far), so the split gives the same answers only where neither limit can
+/// be reached: it takes more than 10^18 rows of DECIMAL(20) values.
+const SPLIT_AVG_MAX_DECIMAL_PRECISION: u8 = 20;
+
+/// Whether an AVG over `arg`, typed `output`, has the same value computed as
+/// a SUM and a COUNT.
+fn avg_splits_exactly(
+    arg: &PlanExpr,
+    input_schema: &[ColumnInfo],
+    output: Option<&DataType>,
+) -> bool {
+    match output {
+        Some(DataType::Float64) => true,
+        Some(output @ DataType::Decimal128 { precision, .. }) => {
+            *precision <= SPLIT_AVG_MAX_DECIMAL_PRECISION
+                && crate::analyzer::plan_expr_type(arg, input_schema).as_ref() == Some(output)
+        }
+        _ => false,
+    }
+}
+
 /// Replace an `Aggregate` containing AVG with `Projection(SUM/COUNT division)`
 /// over an `Aggregate(SUM, COUNT)` so the inner aggregate is decomposable.
 /// Returns the original `Aggregate` unchanged when the rewrite does not
-/// apply (no AVG, an AVG we can't rewrite, a non-Float64 AVG output type,
-/// or some other non-decomposable aggregate that would keep the split
-/// blocked anyway).
+/// apply (no AVG, an AVG we can't rewrite, a DECIMAL AVG too wide to split
+/// exactly, or some other non-decomposable aggregate that would keep the
+/// split blocked anyway).
 fn rewrite_avg_aggregate(
     input: LogicalPlan,
     group_by: Vec<PlanExpr>,
@@ -4104,16 +4139,16 @@ fn rewrite_avg_aggregate(
     let n_group = group_by.len();
     let n_aggr = aggr_exprs.len();
 
-    // Gate: at least one rewritable AVG, every AVG output typed Float64,
-    // and every non-AVG aggregate already decomposable — otherwise the
-    // split stays blocked, so rewriting would only churn the plan.
+    // Gate: at least one rewritable AVG, every AVG exact when split, and
+    // every non-AVG aggregate already decomposable — otherwise the split
+    // stays blocked, so rewriting would only churn the plan.
+    let input_schema = input.schema();
     let mut has_rewritable_avg = false;
     for (j, agg) in aggr_exprs.iter().enumerate() {
         match rewritable_avg_arg(agg) {
-            Some(_) => {
-                // AVG(decimal) is typed DECIMAL; only a DOUBLE AVG matches
-                // the projection's Float64 division.
-                if schema.get(n_group + j).map(|c| &c.data_type) != Some(&DataType::Float64) {
+            Some(arg) => {
+                let output = schema.get(n_group + j).map(|c| &c.data_type);
+                if !avg_splits_exactly(arg, &input_schema, output) {
                     return rebuild_aggregate(input, group_by, aggr_exprs, schema, rollup);
                 }
                 has_rewritable_avg = true;
@@ -4144,12 +4179,12 @@ fn rewrite_avg_aggregate(
         });
     }
 
-    let input_schema = input.schema();
     for (j, agg) in aggr_exprs.into_iter().enumerate() {
         let orig_col = schema[n_group + j].clone();
         match rewritable_avg_arg(&agg) {
             Some(arg) => {
-                // SUM(x) — BIGINT for a narrower integer x, DOUBLE otherwise.
+                // SUM(x) — BIGINT for a narrower integer x, DECIMAL(38, s)
+                // for a DECIMAL x, DOUBLE otherwise.
                 // A BIGINT x sums as DOUBLE, like Trino's `avg(bigint)` and
                 // the single-node AVG accumulator: a BIGINT sum of BIGINTs
                 // can leave the 64-bit range even when the average fits
@@ -4192,21 +4227,38 @@ fn rewrite_avg_aggregate(
                     // NULL over no rows (see `pre_aggregate_rollup`).
                     nullable: rollup,
                 });
-                // AVG = SUM / COUNT. Both casts to Float64 are required —
-                // `arithmetic_op` rejects mismatched operand types.
-                proj_exprs.push(PlanExpr::BinaryOp {
-                    left: Box::new(cast_f64(PlanExpr::Column {
-                        index: sum_idx,
-                        name: inner_agg_cols[sum_idx - n_group].name.clone(),
-                        span: None,
-                    })),
-                    op: BinaryOp::Divide,
-                    right: Box::new(cast_f64(PlanExpr::Column {
-                        index: count_idx,
-                        name: inner_agg_cols[count_idx - n_group].name.clone(),
-                        span: None,
-                    })),
+                let sum = PlanExpr::Column {
+                    index: sum_idx,
+                    name: inner_agg_cols[sum_idx - n_group].name.clone(),
                     span: None,
+                };
+                let count = PlanExpr::Column {
+                    index: count_idx,
+                    name: inner_agg_cols[count_idx - n_group].name.clone(),
+                    span: None,
+                };
+                proj_exprs.push(match orig_col.data_type {
+                    // The quotient has the sum's 38 digits; the average
+                    // always fits the column's own precision.
+                    DataType::Decimal128 { .. } => PlanExpr::Cast {
+                        expr: Box::new(PlanExpr::Function {
+                            order_by: None,
+                            name: DECIMAL_AVG.into(),
+                            args: vec![sum, count],
+                            distinct: false,
+                            span: None,
+                        }),
+                        data_type: orig_col.data_type,
+                        span: None,
+                    },
+                    // AVG = SUM / COUNT. Both casts to Float64 are required —
+                    // `arithmetic_op` rejects mismatched operand types.
+                    _ => PlanExpr::BinaryOp {
+                        left: Box::new(cast_f64(sum)),
+                        op: BinaryOp::Divide,
+                        right: Box::new(cast_f64(count)),
+                        span: None,
+                    },
                 });
             }
             None => {
@@ -7234,6 +7286,171 @@ mod tests {
                 "{input_type:?}: {:?}",
                 args[0]
             );
+        }
+    }
+
+    /// `SELECT [key,] count(*), avg(d), min(d), sum(d)` over a scan with a
+    /// DECIMAL(`precision`, 2) column `d`; `avg(DISTINCT d)` if `distinct`.
+    fn decimal_avg_plan(precision: u8, grouped: bool, distinct: bool) -> LogicalPlan {
+        let decimal = |precision| DataType::Decimal128 {
+            precision,
+            scale: 2,
+        };
+        let input = LogicalPlan::TableScan {
+            table: TableReference::table("t"),
+            schema: vec![
+                ColumnInfo {
+                    name: "key".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                },
+                ColumnInfo {
+                    name: "d".into(),
+                    data_type: decimal(precision),
+                    nullable: true,
+                },
+            ],
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        let key = grouped.then(|| input.schema()[0].clone());
+        let output = [
+            ("n", DataType::Int64),
+            ("a", decimal(precision)),
+            ("lo", decimal(precision)),
+            ("s", decimal(38)),
+        ]
+        .map(|(name, data_type)| ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+        });
+        LogicalPlan::Aggregate {
+            input: Box::new(input),
+            group_by: key.iter().map(|_| decimal_avg_column(0, "key")).collect(),
+            aggr_exprs: vec![
+                decimal_avg_call("COUNT", PlanExpr::Wildcard, false),
+                decimal_avg_call("AVG", decimal_avg_column(1, "d"), distinct),
+                decimal_avg_call("MIN", decimal_avg_column(1, "d"), false),
+                decimal_avg_call("SUM", decimal_avg_column(1, "d"), false),
+            ],
+            schema: key.into_iter().chain(output).collect(),
+        }
+    }
+
+    fn decimal_avg_column(index: usize, name: &str) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        }
+    }
+
+    fn decimal_avg_call(name: &str, arg: PlanExpr, distinct: bool) -> PlanExpr {
+        PlanExpr::Function {
+            order_by: None,
+            name: name.into(),
+            args: vec![arg],
+            distinct,
+            span: None,
+        }
+    }
+
+    #[test]
+    fn fragment_avg_of_decimal_splits_into_sum_and_count() {
+        let _pfa = set_parallel_final_agg_for_test(false);
+        for grouped in [false, true] {
+            for precision in [7, SPLIT_AVG_MAX_DECIMAL_PRECISION] {
+                let plan = decimal_avg_plan(precision, grouped, false);
+                let original_schema = plan.schema();
+                let result = PlanFragmenter::new().fragment(plan);
+                let keys = usize::from(grouped);
+
+                // Root: the original columns, the average divided from the
+                // sum and count of the FinalAggregate below.
+                let LogicalPlan::Projection {
+                    input,
+                    exprs,
+                    schema,
+                } = &result.root
+                else {
+                    panic!("expected a projection at the root: {result}");
+                };
+                assert_eq!(schema, &original_schema);
+                let PlanExpr::Cast {
+                    expr, data_type, ..
+                } = &exprs[keys + 1]
+                else {
+                    panic!("expected a cast to the column's type: {exprs:?}");
+                };
+                assert_eq!(data_type, &original_schema[keys + 1].data_type);
+                let PlanExpr::Function { name, args, .. } = expr.as_ref() else {
+                    panic!("expected the exact division: {expr:?}");
+                };
+                assert_eq!(name, DECIMAL_AVG);
+                let column = |expr: &PlanExpr| match expr {
+                    PlanExpr::Column { index, .. } => *index,
+                    other => panic!("expected a column, got {other:?}"),
+                };
+                assert_eq!(
+                    args.iter().map(column).collect::<Vec<_>>(),
+                    [keys + 1, keys + 2]
+                );
+                // The others pass through, shifted past the extra column.
+                assert_eq!(column(&exprs[keys]), keys);
+                assert_eq!(column(&exprs[keys + 2]), keys + 3);
+                assert_eq!(column(&exprs[keys + 3]), keys + 4);
+                let LogicalPlan::FinalAggregate { aggr_exprs, .. } = input.as_ref() else {
+                    panic!("expected the final aggregate: {result}");
+                };
+                assert_eq!(
+                    function_names(aggr_exprs),
+                    ["SUM", "SUM", "SUM", "MIN", "SUM"]
+                );
+
+                // The scan's fragment sums and counts.
+                assert_eq!(result.source_fragments.len(), 1);
+                let LogicalPlan::PartialAggregate {
+                    input,
+                    aggr_exprs,
+                    schema,
+                    ..
+                } = &result.source_fragments[0].root
+                else {
+                    panic!("expected the partial aggregate on the scan: {result}");
+                };
+                assert!(matches!(input.as_ref(), LogicalPlan::TableScan { .. }));
+                assert_eq!(
+                    function_names(aggr_exprs),
+                    ["COUNT", "SUM", "COUNT", "MIN", "SUM"]
+                );
+                let sum = DataType::Decimal128 {
+                    precision: 38,
+                    scale: 2,
+                };
+                assert_eq!(schema[keys + 1].data_type, sum);
+                assert_eq!(schema[keys + 2].data_type, DataType::Int64);
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_avg_of_decimal_that_cannot_split_exactly_stays_single_phase() {
+        for (precision, distinct) in [
+            // A SUM can fail here where the average has a value.
+            (SPLIT_AVG_MAX_DECIMAL_PRECISION + 1, false),
+            (38, false),
+            (7, true),
+        ] {
+            for grouped in [false, true] {
+                let plan = decimal_avg_plan(precision, grouped, distinct);
+                let result = PlanFragmenter::new().fragment(plan);
+                let LogicalPlan::Aggregate { aggr_exprs, .. } = &result.root else {
+                    panic!("expected a single-phase aggregate: {result}");
+                };
+                assert_eq!(function_names(aggr_exprs), ["COUNT", "AVG", "MIN", "SUM"]);
+            }
         }
     }
 

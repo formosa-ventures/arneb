@@ -19,11 +19,14 @@
 
 pub mod ast;
 mod convert;
+mod nesting;
 
 use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
+use arneb_common::stack::with_parser_stack;
 
 pub use ast::*;
 /// Re-export of sqlparser's [`Span`] and [`Location`] so downstream
@@ -40,11 +43,28 @@ pub use sqlparser::tokenizer::{Location, Span};
 ///
 /// Returns [`ParseError::InvalidSyntax`] for syntax errors and
 /// [`ParseError::UnsupportedFeature`] for valid SQL that arneb
-/// does not yet support.
+/// does not yet support, and for a statement that nests too deeply.
 pub fn parse(sql: &str) -> Result<Statement, ParseError> {
-    let dialect = GenericDialect {};
-    let statements =
-        Parser::parse_sql(&dialect, sql).map_err(|e| ParseError::InvalidSyntax(e.to_string()))?;
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize_with_location()
+        .map_err(|e| syntax_error(e.into()))?;
+    let depth = nesting::check_tokens(&tokens)?;
+    with_parser_stack(depth, || parse_tokens(tokens))
+}
+
+fn syntax_error(e: ParserError) -> ParseError {
+    match e {
+        ParserError::RecursionLimitExceeded => nesting::brackets_too_deep(),
+        e => ParseError::InvalidSyntax(e.to_string()),
+    }
+}
+
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
+    let statements = Parser::new(&GenericDialect {})
+        .with_recursion_limit(nesting::PARSER_RECURSION)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(syntax_error)?;
 
     if statements.is_empty() {
         return Err(ParseError::InvalidSyntax("empty SQL statement".to_string()));
@@ -56,6 +76,7 @@ pub fn parse(sql: &str) -> Result<Statement, ParseError> {
         ));
     }
 
+    nesting::start_statement();
     convert::convert_statement(statements.into_iter().next().unwrap())
 }
 
@@ -77,7 +98,7 @@ pub struct DollarPlaceholder {
 /// Returns [`ParseError::InvalidSyntax`] when `sql` does not tokenize, for
 /// example an unterminated string literal.
 pub fn dollar_placeholders(sql: &str) -> Result<Vec<DollarPlaceholder>, ParseError> {
-    use sqlparser::tokenizer::{Token, Tokenizer};
+    use sqlparser::tokenizer::Token;
 
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()

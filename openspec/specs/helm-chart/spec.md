@@ -46,3 +46,18 @@ only if the replacement registers and a query succeeds.
 - **WHEN** the kind workflow runs on a pull request
 - **THEN** it reports 22/22 TPC-H queries matching DuckDB, and a query succeeds after a worker pod is replaced
 
+
+### Requirement: Chart publication
+Every release SHALL publish the chart as an OCI artifact at
+`oci://ghcr.io/formosa-ventures/charts/arneb`, with the release's version as
+its version and its `appVersion`, after the image of that release is
+published. The publication SHALL fail if the chart's version differs from
+the release tag. The chart SHALL install with its default values alone.
+
+#### Scenario: Install from the registry
+- **WHEN** `helm install arneb oci://ghcr.io/formosa-ventures/charts/arneb --version <release>` runs after a release
+- **THEN** the release's chart is installed and its pods run the image `ghcr.io/formosa-ventures/arneb:<release>`
+
+#### Scenario: Version mismatch
+- **WHEN** the chart workflow runs for a tag whose `charts/arneb/Chart.yaml` has another version
+- **THEN** the workflow fails before anything is pushed

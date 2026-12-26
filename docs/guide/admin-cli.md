@@ -62,7 +62,7 @@ dry run, before anything is asked.
 | `users rm NAME` | `DELETE /api/v2/users/{name}` |
 | `tokens ls` | `GET /api/v2/tokens` (yours) |
 | `tokens ls --for-user USER [--limit N]` | `GET /api/v2/users/{name}/tokens` |
-| `tokens create [--for-user USER] [--name N] [--expires-in-days D] --show-token\|--save-to PATH` | `POST /api/v2/tokens`, or `POST /api/v2/users/{name}/tokens` |
+| `tokens create [--for-user USER] [--name N] [--expires-in-days D] [--read-only] --show-token\|--save-to PATH` | `POST /api/v2/tokens`, or `POST /api/v2/users/{name}/tokens` |
 | `tokens revoke ID [--for-user USER]` | `DELETE /api/v2/tokens/{id}`, or `DELETE /api/v2/users/{name}/tokens/{id}` |
 | `catalogs ls [--limit N]` | `GET /api/v2/catalog-configs` |
 | `catalogs get NAME` | `GET /api/v2/catalog-configs/{name}` |
@@ -150,12 +150,18 @@ of:
   path or one that cannot be created is refused first; if the token is
   then not issued, the empty file is removed again.
 
+`--read-only` issues a [read-only token](/guide/http-api#read-only-tokens).
+A server too old to support it issues one with all of the user's rights
+instead: the command then fails, does not show or save the token, and prints
+the command that revokes it.
+
 With `--output json` the token is in `result.token` only with
 `--show-token`.
 
 ```bash
 arneb admin tokens create --name ci --expires-in-days 30 --save-to ci.token --yes
 arneb admin tokens create --for-user etl --name nightly --show-token
+arneb admin tokens create --name agent --read-only --save-to agent.token --yes
 arneb admin tokens revoke 0123456789abcdef
 ```
 

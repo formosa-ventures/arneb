@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use arneb_common::stack::{join_chain, with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
 use arneb_common::DynamicFilterId;
 use arneb_sql_parser::ast;
@@ -68,7 +69,7 @@ pub struct DynamicFilterConsumer {
 /// user-visible descendant. The span field is excluded from `serde`
 /// serialization so `EXPLAIN (FORMAT JSON)` output stays
 /// position-independent.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum PlanExpr {
     /// A column reference resolved to its index in the input schema.
     Column {
@@ -257,6 +258,44 @@ pub enum PlanExpr {
         #[serde(skip)]
         span: Option<Span>,
     },
+}
+
+/// Not derived, to ask for room at every level: operators copy their
+/// expressions while a query runs, on threads with little stack.
+impl Clone for PlanExpr {
+    fn clone(&self) -> Self {
+        macro_rules! clone_variant {
+            ($($variant:ident { $($field:ident),+ })+) => {
+                match self {
+                    $(PlanExpr::$variant { $($field),+ } => PlanExpr::$variant {
+                        $($field: Clone::clone($field)),+
+                    },)+
+                    PlanExpr::ArrayElement(pair) => PlanExpr::ArrayElement(pair.clone()),
+                    PlanExpr::GetField(pair) => PlanExpr::GetField(pair.clone()),
+                    PlanExpr::Wildcard => PlanExpr::Wildcard,
+                }
+            };
+        }
+        with_room(|| {
+            clone_variant! {
+                Column { index, name, span }
+                Literal { value, span }
+                BinaryOp { left, op, right, span }
+                UnaryOp { op, expr, span }
+                Function { name, args, distinct, order_by, span }
+                IsNull { expr, span }
+                IsNotNull { expr, span }
+                Between { expr, negated, low, high, span }
+                InList { expr, list, negated, span }
+                Cast { expr, data_type, span }
+                ScalarSubquery { subplan, span }
+                CaseExpr { operand, when_clauses, else_result, span }
+                Array { elements, element_type, span }
+                ArrayContains { expr, array, negated, span }
+                Parameter { index, type_hint, span }
+            }
+        })
+    }
 }
 
 /// Rebuilds `expr = ANY (array)` with `f` applied to both operands.
@@ -454,6 +493,26 @@ impl PlanExpr {
         }
     }
 
+    /// Joins `conditions` with `AND`, in order. `None` without one. A long
+    /// list nests only a few levels, see [`join_chain`].
+    pub fn conjunction(conditions: Vec<PlanExpr>) -> Option<PlanExpr> {
+        Self::chain(conditions, ast::BinaryOp::And)
+    }
+
+    /// Joins `conditions` with `OR`, like [`Self::conjunction`].
+    pub fn disjunction(conditions: Vec<PlanExpr>) -> Option<PlanExpr> {
+        Self::chain(conditions, ast::BinaryOp::Or)
+    }
+
+    fn chain(operands: Vec<PlanExpr>, op: ast::BinaryOp) -> Option<PlanExpr> {
+        join_chain(operands, |left, right| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span: None,
+        })
+    }
+
     /// Returns this node's own span if present, otherwise walks the
     /// children to find the nearest descendant span. This lets error
     /// reporters point at the nearest user-visible construct even when
@@ -510,17 +569,250 @@ impl PlanExpr {
     }
 }
 
+/// Two expressions are equal when they compute the same thing: the same
+/// operators on the same operands, the same input columns (by index and name),
+/// the same literals of the same type. Spans do not count, nor does the case
+/// of a function's name. The printed text is no substitute: it names a column
+/// without its table and has no parentheses.
 impl PartialEq for PlanExpr {
     fn eq(&self, other: &Self) -> bool {
-        // Compare by display string — sufficient for optimizer tests and dedup.
-        // Spans are explicitly excluded so equality is position-independent
-        // (two parses of whitespace-different SQL compare equal).
-        format!("{self}") == format!("{other}")
+        self.eq_by(other, &|a, b| a == b)
+    }
+}
+
+/// Whether two input columns, given by index and name, are one.
+type SameColumn<'a> = &'a dyn Fn((usize, &str), (usize, &str)) -> bool;
+
+impl PlanExpr {
+    /// `==` with the caller's test for the columns.
+    pub(crate) fn eq_by(&self, other: &Self, same_column: SameColumn<'_>) -> bool {
+        use PlanExpr as E;
+        let same = |a: &Self, b: &Self| a.eq_by(b, same_column);
+        match (self, other) {
+            (
+                E::Column { index, name, .. },
+                E::Column {
+                    index: index_b,
+                    name: name_b,
+                    ..
+                },
+            ) => same_column((*index, name), (*index_b, name_b)),
+            (E::Literal { value: a, .. }, E::Literal { value: b, .. }) => same_literal(a, b),
+            (E::BinaryOp { .. }, E::BinaryOp { .. }) => same_binary_ops(self, other, same_column),
+            (
+                E::UnaryOp { op, expr, .. },
+                E::UnaryOp {
+                    op: op_b,
+                    expr: expr_b,
+                    ..
+                },
+            ) => op == op_b && same(expr, expr_b),
+            (
+                E::Function {
+                    name,
+                    args,
+                    distinct,
+                    order_by,
+                    ..
+                },
+                E::Function {
+                    name: name_b,
+                    args: args_b,
+                    distinct: distinct_b,
+                    order_by: order_by_b,
+                    ..
+                },
+            ) => {
+                name.eq_ignore_ascii_case(name_b)
+                    && distinct == distinct_b
+                    && same_exprs(args, args_b, same_column)
+                    && SortExpr::eq_by(
+                        order_by.as_deref().map_or(&[], Vec::as_slice),
+                        order_by_b.as_deref().map_or(&[], Vec::as_slice),
+                        same_column,
+                    )
+            }
+            (E::IsNull { expr: a, .. }, E::IsNull { expr: b, .. })
+            | (E::IsNotNull { expr: a, .. }, E::IsNotNull { expr: b, .. }) => same(a, b),
+            (
+                E::Between {
+                    expr,
+                    negated,
+                    low,
+                    high,
+                    ..
+                },
+                E::Between {
+                    expr: expr_b,
+                    negated: negated_b,
+                    low: low_b,
+                    high: high_b,
+                    ..
+                },
+            ) => {
+                negated == negated_b && same(expr, expr_b) && same(low, low_b) && same(high, high_b)
+            }
+            (
+                E::InList {
+                    expr,
+                    list,
+                    negated,
+                    ..
+                },
+                E::InList {
+                    expr: expr_b,
+                    list: list_b,
+                    negated: negated_b,
+                    ..
+                },
+            ) => {
+                negated == negated_b && same(expr, expr_b) && same_exprs(list, list_b, same_column)
+            }
+            (
+                E::Cast {
+                    expr, data_type, ..
+                },
+                E::Cast {
+                    expr: expr_b,
+                    data_type: data_type_b,
+                    ..
+                },
+            ) => data_type == data_type_b && same(expr, expr_b),
+            (E::Wildcard, E::Wildcard) => true,
+            // A subquery's plan reads its own inputs, never `same_column`'s.
+            (E::ScalarSubquery { subplan: a, .. }, E::ScalarSubquery { subplan: b, .. }) => a == b,
+            (E::CaseExpr { .. }, E::CaseExpr { .. }) => same_cases(self, other, same_column),
+            (
+                E::Array {
+                    elements,
+                    element_type,
+                    ..
+                },
+                E::Array {
+                    elements: elements_b,
+                    element_type: element_type_b,
+                    ..
+                },
+            ) => element_type == element_type_b && same_exprs(elements, elements_b, same_column),
+            (
+                E::ArrayContains {
+                    expr,
+                    array,
+                    negated,
+                    ..
+                },
+                E::ArrayContains {
+                    expr: expr_b,
+                    array: array_b,
+                    negated: negated_b,
+                    ..
+                },
+            ) => negated == negated_b && same(expr, expr_b) && same(array, array_b),
+            (E::ArrayElement(a), E::ArrayElement(b)) => same(&a.0, &b.0) && same(&a.1, &b.1),
+            (E::GetField(a), E::GetField(b)) => a.1.eq_ignore_ascii_case(&b.1) && same(&a.0, &b.0),
+            (
+                E::Parameter {
+                    index, type_hint, ..
+                },
+                E::Parameter {
+                    index: index_b,
+                    type_hint: type_hint_b,
+                    ..
+                },
+            ) => index == index_b && type_hint == type_hint_b,
+            _ => false,
+        }
+    }
+}
+
+/// [`PlanExpr::eq_by`] over two lists.
+fn same_exprs(a: &[PlanExpr], b: &[PlanExpr], same_column: SameColumn<'_>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.eq_by(b, same_column))
+}
+
+/// [`PlanExpr::eq_by`] for two binary operations. The parser nests a chain of
+/// operators in the left operand, so that side is a loop, not a recursion.
+#[inline(never)]
+fn same_binary_ops(mut a: &PlanExpr, mut b: &PlanExpr, same_column: SameColumn<'_>) -> bool {
+    while let (
+        PlanExpr::BinaryOp {
+            left, op, right, ..
+        },
+        PlanExpr::BinaryOp {
+            left: left_b,
+            op: op_b,
+            right: right_b,
+            ..
+        },
+    ) = (a, b)
+    {
+        if op != op_b || !right.eq_by(right_b, same_column) {
+            return false;
+        }
+        (a, b) = (left, left_b);
+    }
+    a.eq_by(b, same_column)
+}
+
+/// [`PlanExpr::eq_by`] for two CASE expressions.
+#[inline(never)]
+fn same_cases(a: &PlanExpr, b: &PlanExpr, same_column: SameColumn<'_>) -> bool {
+    let (
+        PlanExpr::CaseExpr {
+            operand,
+            when_clauses,
+            else_result,
+            ..
+        },
+        PlanExpr::CaseExpr {
+            operand: operand_b,
+            when_clauses: when_clauses_b,
+            else_result: else_result_b,
+            ..
+        },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    let same = |a: &Option<Box<PlanExpr>>, b: &Option<Box<PlanExpr>>| match (a, b) {
+        (Some(a), Some(b)) => a.eq_by(b, same_column),
+        (None, None) => true,
+        _ => false,
+    };
+    same(operand, operand_b)
+        && same(else_result, else_result_b)
+        && when_clauses.len() == when_clauses_b.len()
+        && when_clauses
+            .iter()
+            .zip(when_clauses_b)
+            .all(|((when, then), (when_b, then_b))| {
+                when.eq_by(when_b, same_column) && then.eq_by(then_b, same_column)
+            })
+}
+
+/// The same value of the same type. Floats by their bits: `0.0 = -0.0`, but
+/// the two do not compute the same.
+fn same_literal(a: &ScalarValue, b: &ScalarValue) -> bool {
+    match (a, b) {
+        (ScalarValue::Float32(a), ScalarValue::Float32(b)) => a.to_bits() == b.to_bits(),
+        (ScalarValue::Float64(a), ScalarValue::Float64(b)) => a.to_bits() == b.to_bits(),
+        (
+            ScalarValue::List { element, values },
+            ScalarValue::List {
+                element: element_b,
+                values: values_b,
+            },
+        ) => {
+            element == element_b
+                && values.len() == values_b.len()
+                && values.iter().zip(values_b).all(|(a, b)| same_literal(a, b))
+        }
+        _ => a == b,
     }
 }
 
 /// An expression in an ORDER BY clause with sort direction.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SortExpr {
     /// The expression to sort by.
     pub expr: PlanExpr,
@@ -531,6 +823,17 @@ pub struct SortExpr {
 }
 
 impl SortExpr {
+    /// Whether two lists of sort keys order rows the same way, with the
+    /// caller's test for the columns ([`PlanExpr::eq_by`]).
+    pub(crate) fn eq_by(a: &[Self], b: &[Self], same_column: SameColumn<'_>) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.asc == b.asc
+                    && a.nulls_first == b.nulls_first
+                    && a.expr.eq_by(&b.expr, same_column)
+            })
+    }
+
     /// Rewrites every sort key of an aggregate call's `ORDER BY`.
     /// Out-of-line so the recursive expression rewriters that call it keep
     /// small stack frames.
@@ -611,8 +914,9 @@ impl SortExpr {
 /// A logical query plan node.
 ///
 /// Each node represents a relational algebra operation and carries
-/// enough information to determine its output schema.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// enough information to determine its output schema. Two plans are equal when
+/// they are the same nodes over the same tables; see [`PlanExpr`]'s `==`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LogicalPlan {
     /// Reads all rows from a table.
     TableScan {
@@ -991,7 +1295,7 @@ impl SrfKind {
 }
 
 /// A window function definition within a Window plan node.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowFunctionDef {
     /// Function name (e.g., ROW_NUMBER, SUM).
     pub name: String,
@@ -1026,7 +1330,7 @@ impl WindowFunctionDef {
 }
 
 /// A join condition in a logical plan.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum JoinCondition {
     /// ON expression.
     On(PlanExpr),
@@ -1157,6 +1461,34 @@ impl LogicalPlan {
 
     /// Returns the output schema of this plan node.
     pub fn schema(&self) -> Vec<ColumnInfo> {
+        with_room(|| self.node_schema())
+    }
+
+    /// How many columns [`Self::schema`] has. It copies none of them, where
+    /// asking a chain of joins for its schema copies those of every table.
+    pub fn width(&self) -> usize {
+        match self {
+            LogicalPlan::TableScan { schema, .. }
+            | LogicalPlan::Projection { schema, .. }
+            | LogicalPlan::ProjectSet { schema, .. }
+            | LogicalPlan::Aggregate { schema, .. }
+            | LogicalPlan::RollupAggregate { schema, .. }
+            | LogicalPlan::PartialAggregate { schema, .. }
+            | LogicalPlan::FinalAggregate { schema, .. }
+            | LogicalPlan::ExchangeNode { schema, .. } => schema.len(),
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Distinct { input }
+            | LogicalPlan::SemiJoin { left: input, .. }
+            | LogicalPlan::AntiJoin { left: input, .. } => input.width(),
+            LogicalPlan::Join { left, right, .. } => left.width() + right.width(),
+            LogicalPlan::Window { input, functions } => input.width() + functions.len(),
+            _ => self.schema().len(),
+        }
+    }
+
+    fn node_schema(&self) -> Vec<ColumnInfo> {
         match self {
             LogicalPlan::TableScan { schema, .. } | LogicalPlan::EmptyRelation { schema } => {
                 schema.clone()
@@ -1259,6 +1591,12 @@ impl LogicalPlan {
 
 impl fmt::Display for PlanExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        with_room(|| self.fmt_node(f))
+    }
+}
+
+impl PlanExpr {
+    fn fmt_node(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PlanExpr::Column { name, .. } => write!(f, "{name}"),
             PlanExpr::Literal { value, .. } => write!(f, "{value}"),
@@ -1391,7 +1729,7 @@ impl fmt::Display for PlanExpr {
 
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_plan(self, f, 0)
+        with_planning_stack(|| fmt_plan(self, f, 0))
     }
 }
 
@@ -1672,6 +2010,83 @@ mod tests {
             assert_eq!(left[0].nullable, left_nullable, "{join_type:?} left");
             assert_eq!(right[0].nullable, right_nullable, "{join_type:?} right");
         }
+    }
+
+    fn int(value: i64) -> PlanExpr {
+        PlanExpr::Literal {
+            value: ScalarValue::Int64(value),
+            span: None,
+        }
+    }
+
+    #[test]
+    fn a_long_chain_keeps_the_order_of_its_terms() {
+        assert_eq!(PlanExpr::conjunction(vec![]), None);
+        assert_eq!(PlanExpr::disjunction(vec![int(7)]), Some(int(7)));
+        for terms in [2, 64, 65, 5000] {
+            let text = |op: &str| {
+                (0..terms)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(op)
+            };
+            let chain = PlanExpr::conjunction((0..terms).map(int).collect()).unwrap();
+            assert_eq!(chain.to_string(), text(" AND "));
+            let chain = PlanExpr::disjunction((0..terms).map(int).collect()).unwrap();
+            assert_eq!(chain.to_string(), text(" OR "));
+        }
+    }
+
+    #[test]
+    fn a_deep_expression_is_copied_and_printed_on_a_small_stack() {
+        let deep = (0..3000).fold(int(0), |left, _| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op: ast::BinaryOp::Minus,
+            right: Box::new(int(1)),
+            span: None,
+        });
+        let text = deep.clone().to_string();
+        assert_eq!(text.matches(" - 1").count(), 3000);
+    }
+
+    #[test]
+    fn the_width_of_a_plan_is_that_of_its_schema() {
+        let scan = |columns: &[&str]| LogicalPlan::TableScan {
+            table: arneb_common::types::TableReference::table("t"),
+            schema: columns
+                .iter()
+                .map(|name| ColumnInfo {
+                    name: name.to_string(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                })
+                .collect(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: vec![],
+        };
+        let filter = LogicalPlan::Filter {
+            input: Box::new(scan(&["a", "b"])),
+            predicate: int(1),
+        };
+        let numbered = LogicalPlan::AssignUniqueId {
+            input: Box::new(scan(&["c"])),
+            id_column: "id".to_string(),
+        };
+        let join = |left, right, join_type| LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type,
+            condition: JoinCondition::None,
+            dynamic_filter_ids: vec![],
+        };
+        let plan = join(
+            join(filter, numbered, ast::JoinType::Left),
+            scan(&["d", "e", "f"]),
+            ast::JoinType::Cross,
+        );
+        assert_eq!(plan.schema().len(), 7);
+        assert_eq!(plan.width(), 7);
     }
 
     #[test]

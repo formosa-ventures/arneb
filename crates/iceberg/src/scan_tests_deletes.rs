@@ -52,22 +52,23 @@ const MANIFEST_SCHEMA: &str = r#"{
 
 /// A file of the table and how its manifest describes it.
 #[derive(Clone, Default)]
-struct File {
+pub(crate) struct File {
     /// 0 data, 1 position deletes, 2 equality deletes.
-    content: i32,
-    name: &'static str,
-    sequence_number: i64,
+    pub(crate) content: i32,
+    pub(crate) name: &'static str,
+    pub(crate) sequence_number: i64,
     /// Partition of spec 1; `None` = written with spec 0.
-    region: Option<i64>,
-    equality_ids: Vec<i32>,
-    referenced: Option<String>,
-    bounds: Option<(String, String)>,
-    format: Option<&'static str>,
+    pub(crate) region: Option<i64>,
+    pub(crate) equality_ids: Vec<i32>,
+    pub(crate) referenced: Option<String>,
+    /// Bounds of a position delete file's paths or a data file's `id`.
+    pub(crate) bounds: Option<(Vec<u8>, Vec<u8>)>,
+    pub(crate) format: Option<&'static str>,
     /// `None`: the file does not exist, so reading it fails.
-    bytes: Option<Vec<u8>>,
+    pub(crate) bytes: Option<Vec<u8>>,
 }
 
-fn uri(name: &str) -> String {
+pub(crate) fn uri(name: &str) -> String {
     format!("{BASE}/data/{name}")
 }
 
@@ -94,7 +95,7 @@ fn longs(v: impl IntoIterator<Item = i64>) -> ArrayRef {
 }
 
 /// Rows `(id, name)`.
-fn data(name: &'static str, sequence_number: i64, rows: &[(i64, Option<&str>)]) -> File {
+pub(crate) fn data(name: &'static str, sequence_number: i64, rows: &[(i64, Option<&str>)]) -> File {
     let names: StringArray = rows.iter().map(|(_, n)| *n).collect();
     File {
         name,
@@ -108,7 +109,7 @@ fn data(name: &'static str, sequence_number: i64, rows: &[(i64, Option<&str>)]) 
 }
 
 /// Deletes of `(data file, position)`.
-fn positions(name: &'static str, sequence_number: i64, rows: &[(&str, i64)]) -> File {
+pub(crate) fn positions(name: &'static str, sequence_number: i64, rows: &[(&str, i64)]) -> File {
     let paths = StringArray::from_iter_values(rows.iter().map(|(f, _)| uri(f)));
     File {
         content: 1,
@@ -138,7 +139,7 @@ fn equality(name: &'static str, sequence_number: i64, columns: Vec<(&str, i32, A
 }
 
 impl File {
-    fn in_region(mut self, region: i64) -> Self {
+    pub(crate) fn in_region(mut self, region: i64) -> Self {
         self.region = Some(region);
         self
     }
@@ -148,11 +149,16 @@ impl File {
             Some(v) => Value::Union(1, Box::new(v)),
             None => Value::Union(0, Box::new(Value::Null)),
         };
-        let bound = |b: Option<&String>| {
+        let bounded = if self.content == 1 {
+            DELETE_FILE_PATH_ID
+        } else {
+            1
+        };
+        let bound = |b: Option<&Vec<u8>>| {
             some(b.map(|b| {
                 Value::Array(vec![Value::Record(vec![
-                    ("key".into(), Value::Int(DELETE_FILE_PATH_ID)),
-                    ("value".into(), Value::Bytes(b.clone().into_bytes())),
+                    ("key".into(), Value::Int(bounded)),
+                    ("value".into(), Value::Bytes(b.clone())),
                 ])])
             }))
         };
@@ -196,14 +202,14 @@ impl File {
     }
 }
 
-struct Table {
+pub(crate) struct Table {
     store: Arc<dyn ObjectStore>,
     storage: Arc<StorageRegistry>,
 }
 
 impl Table {
     /// A table of `files`, each in a manifest of its own.
-    async fn new(files: &[File]) -> Self {
+    pub(crate) async fn new(files: &[File]) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let storage = Arc::new(StorageRegistry::new());
         storage.register_store("s3://warehouse", store.clone());
@@ -249,7 +255,7 @@ impl Table {
                   {{"id": 4, "name": "note", "type": "string"}}]}}],
               "partition-specs": [
                 {{"spec-id": 0, "fields": [{{"name": "x", "transform": "void"}}]}},
-                {{"spec-id": 1, "fields": [{{"name": "region", "transform": "identity"}}]}}],
+                {{"spec-id": 1, "fields": [{{"name": "region", "source-id": 3, "transform": "identity"}}]}}],
               "current-snapshot-id": 7,
               "snapshots": [{{"snapshot-id": 7, "manifest-list": "{snapshot}"}}]}}"#
         );
@@ -269,7 +275,7 @@ impl Table {
     }
 
     /// The table, split for `parallelism` readers.
-    async fn source(&self, parallelism: usize) -> Result<Arc<dyn DataSource>, String> {
+    pub(crate) async fn source(&self, parallelism: usize) -> Result<Arc<dyn DataSource>, String> {
         let properties = HashMap::from([
             (
                 "metadata_location".to_string(),
@@ -296,7 +302,7 @@ async fn rows(files: &[File]) -> Vec<String> {
     one
 }
 
-const ABC: [(i64, Option<&str>); 3] = [(1, Some("a")), (2, Some("b")), (3, Some("c"))];
+pub(crate) const ABC: [(i64, Option<&str>); 3] = [(1, Some("a")), (2, Some("b")), (3, Some("c"))];
 
 #[tokio::test]
 async fn position_deletes_of_several_files_add_up() {
@@ -385,7 +391,7 @@ async fn a_position_delete_file_can_name_its_data_file() {
     };
     assert_eq!(deletes(named).await, 5);
     let bounds = |lower: &str, upper: &str| File {
-        bounds: Some((lower.to_string(), upper.to_string())),
+        bounds: Some((lower.into(), upper.into())),
         ..p.clone()
     };
     assert_eq!(deletes(bounds(&uri("a"), &uri("a"))).await, 5);

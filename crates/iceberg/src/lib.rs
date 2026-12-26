@@ -18,6 +18,7 @@ pub mod datasource;
 pub(crate) mod deletes;
 pub mod manifest;
 pub mod metadata;
+pub(crate) mod prune;
 pub mod rest;
 pub mod rest_catalog;
 
@@ -33,3 +34,5 @@ mod rest_tests;
 mod scan_tests;
 #[cfg(test)]
 mod scan_tests_deletes;
+#[cfg(test)]
+mod scan_tests_pruning;

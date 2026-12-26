@@ -260,8 +260,8 @@ pub struct TableMetadata {
     /// the current schema has them if it still does. An equality delete file
     /// can compare a column that was dropped since.
     pub all_fields: HashMap<i32, IcebergField>,
-    /// Whether each partition spec partitions at all, by spec ID.
-    pub partitioned_specs: HashMap<i32, bool>,
+    /// The fields of every partition spec the table has had, by spec ID.
+    pub partition_specs: HashMap<i32, Vec<PartitionField>>,
 }
 
 /// The metadata JSON as written; unknown fields are ignored.
@@ -289,13 +289,19 @@ struct RawMetadata {
 struct RawPartitionSpec {
     spec_id: i32,
     #[serde(default)]
-    fields: Vec<RawPartitionField>,
+    fields: Vec<PartitionField>,
 }
 
-#[derive(Deserialize)]
-struct RawPartitionField {
+/// One field of a partition spec.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PartitionField {
+    /// Field ID of the column it is computed from (0 for a transform of
+    /// several columns, which Arneb does not know).
+    #[serde(rename = "source-id", default)]
+    pub source_id: i32,
+    /// Transform, as the metadata writes it (`identity`, `bucket[16]`, ...).
     #[serde(default)]
-    transform: String,
+    pub transform: String,
 }
 
 /// One entry of the `schema.name-mapping.default` property.
@@ -360,17 +366,23 @@ impl TableMetadata {
         Ok(Self {
             current_schema,
             all_fields,
-            // A dropped partition field stays in a v1 spec as `void`.
-            partitioned_specs: raw
+            partition_specs: raw
                 .partition_specs
                 .into_iter()
-                .map(|s| (s.spec_id, s.fields.iter().any(|f| f.transform != "void")))
+                .map(|s| (s.spec_id, s.fields))
                 .collect(),
             snapshots: raw.snapshots,
             // `-1` (v1 convention) and `null` both mean "no current snapshot".
             current_snapshot_id: raw.current_snapshot_id.filter(|id| *id != -1),
             properties: raw.properties,
         })
+    }
+
+    /// Whether the partition spec partitions at all, `None` for an unknown
+    /// one. A dropped partition field stays in a v1 spec as `void`.
+    pub fn is_partitioned(&self, spec_id: i32) -> Option<bool> {
+        let fields = self.partition_specs.get(&spec_id)?;
+        Some(fields.iter().any(|f| f.transform != "void"))
     }
 
     /// The snapshot with the given ID.

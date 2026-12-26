@@ -10,6 +10,7 @@ arneb-catalog = { path = "../catalog" }
 arneb-connectors = { path = "../connectors" }
 arneb-execution = { path = "../execution" }
 arneb-planner = { path = "../planner" }
+arneb-sql-parser = { path = "../sql-parser" }
 arrow.workspace = true
 parquet.workspace = true
 object_store.workspace = true
@@ -31,5 +32,4 @@ flate2 = "1"
 
 [dev-dependencies]
 axum = { workspace = true }
-arneb-sql-parser = { path = "../sql-parser" }
 tokio = { workspace = true, features = ["rt", "macros", "net"] }

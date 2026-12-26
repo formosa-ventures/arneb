@@ -612,14 +612,22 @@ impl ConnectionHandler {
             });
         }
 
-        // Reuse the unbound description for both parameter decoding and
-        // results. Keep the planner future off the Execute stack.
-        let needs_inference = (0..portal.parameter_len()).any(|i| {
-            portal.parameter_format.is_binary(i)
-                && matches!(portal.parameters.get(i), Some(Some(_)))
-                && declared_type(&portal.statement, i).is_none()
+        // In $1 + $2 a declared float can determine the other input's
+        // precision, including for text and NULL parameters.
+        let has_declared_float = portal
+            .statement
+            .parameter_types
+            .iter()
+            .any(|ty: &Option<Type>| matches!(ty, Some(Type::FLOAT4 | Type::FLOAT8)));
+
+        let needs_inference = (0..portal.parameter_len()).any(|i: usize| {
+            declared_type(&portal.statement, i).is_none()
+                && (has_declared_float
+                    || (portal.parameter_format.is_binary(i) && portal.parameters[i].is_some()))
         });
 
+        // Reuse the description for input and result types. Keep the
+        // planner future off the Execute stack.
         let description = if needs_inference {
             Some(Box::pin(self.describe_statement(client, &portal.statement)).await?)
         } else {
@@ -832,21 +840,24 @@ fn extract_params(
     inferred: &[Type],
 ) -> PgWireResult<Vec<String>> {
     (0..portal.parameter_len())
-        .map(|i| {
-            let declared = declared_type(&portal.statement, i);
-            let input = declared
+        .map(|i: usize| {
+            let input = declared_type(&portal.statement, i)
                 .or_else(|| {
-                    if portal.parameter_format.is_binary(i) {
-                        inferred.get(i)
-                    } else {
-                        None
-                    }
+                    inferred.get(i).filter(|ty: &&Type| {
+                        portal.parameter_format.is_binary(i)
+                            || matches!(**ty, Type::FLOAT4 | Type::FLOAT8)
+                    })
                 })
                 .unwrap_or(&Type::UNKNOWN);
 
-            // ROUND and generate_subscripts require a literal argument.
-            // The result encoder applies the width reported by Describe.
-            Ok(param_literal(portal, i, input)?.unwrap_or_else(|| "NULL".to_string()))
+            let literal = param_literal(portal, i, input)?;
+
+            // Preserve the float width when the bound expression is replanned.
+            Ok(literal.unwrap_or_else(|| match *input {
+                Type::FLOAT4 => "CAST(NULL AS REAL)".to_string(),
+                Type::FLOAT8 => "CAST(NULL AS DOUBLE PRECISION)".to_string(),
+                _ => "NULL".to_string(),
+            }))
         })
         .collect()
 }
@@ -879,7 +890,7 @@ fn param_literal(
             Type::INT2 => get!(i16, declared).map(|v| signed_literal(v.to_string())),
             Type::INT4 => get!(i32, declared).map(|v| signed_literal(v.to_string())),
             Type::INT8 => get!(i64, declared).map(|v| signed_literal(v.to_string())),
-            Type::FLOAT4 => get!(f32, declared).map(|v| float_literal(v as f64)),
+            Type::FLOAT4 => get!(f32, declared).map(float4_literal),
             Type::FLOAT8 => get!(f64, declared).map(float_literal),
             Type::NUMERIC => portal.parameters[i]
                 .as_deref()
@@ -915,56 +926,54 @@ fn param_literal(
 
     let text = value.trim();
 
-    let invalid = || {
-        parameter_error(
-            "22P02",
-            format!("invalid input syntax for type {}", declared.name()),
-        )
-    };
-
-    let overflow = || {
-        parameter_error(
-            "22003",
-            format!("value out of range for type {}", declared.name()),
-        )
-    };
-
     Ok(Some(match *declared {
         Type::BOOL => match text.to_ascii_lowercase().as_str() {
             "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => bool_literal(true),
             "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => {
                 bool_literal(false)
             }
-            _ => return Err(invalid()),
+            _ => return Err(invalid_parameter_text(declared)),
         },
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => quoted(value),
         Type::INT2 | Type::INT4 | Type::INT8 => {
-            let number = text.parse::<i64>().map_err(|e| match e.kind() {
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                    overflow()
-                }
-                _ => invalid(),
-            })?;
+            let number =
+                text.parse::<i64>()
+                    .map_err(|e: std::num::ParseIntError| match e.kind() {
+                        std::num::IntErrorKind::PosOverflow
+                        | std::num::IntErrorKind::NegOverflow => parameter_out_of_range(declared),
+                        _ => invalid_parameter_text(declared),
+                    })?;
 
             if (*declared == Type::INT2 && i16::try_from(number).is_err())
                 || (*declared == Type::INT4 && i32::try_from(number).is_err())
             {
-                return Err(overflow());
+                return Err(parameter_out_of_range(declared));
             }
 
             signed_literal(number.to_string())
         }
-        // NaN and infinities need SQL function calls instead of quoted strings.
-        Type::FLOAT4 | Type::FLOAT8 => match value.parse::<f64>() {
-            Ok(v) if !v.is_finite() => float_literal(v),
-            _ => numeric_literal(&value).unwrap_or_else(|| quoted(value)),
-        },
+        Type::FLOAT4 => float4_literal(parse_float(text, declared)?),
+        Type::FLOAT8 => float_literal(parse_float(text, declared)?),
         Type::NUMERIC => decimal_literal(arneb_common::pg_numeric::parse_parameter(text), "22P02")?,
         Type::DATE => format!("CAST({} AS DATE)", quoted(value)),
         Type::TIMESTAMP => format!("CAST({} AS TIMESTAMP)", quoted(value)),
         Type::TIMESTAMPTZ => format!("CAST({} AS TIMESTAMP WITH TIME ZONE)", quoted(value)),
         _ => numeric_literal(&value).unwrap_or_else(|| quoted(value)),
     }))
+}
+
+fn invalid_parameter_text(ty: &Type) -> PgWireError {
+    parameter_error(
+        "22P02",
+        format!("invalid input syntax for type {}", ty.name()),
+    )
+}
+
+fn parameter_out_of_range(ty: &Type) -> PgWireError {
+    parameter_error(
+        "22003",
+        format!("value out of range for type {}", ty.name()),
+    )
 }
 
 fn parameter_error(code: &str, message: String) -> PgWireError {
@@ -1216,7 +1225,43 @@ fn signed_literal(text: String) -> String {
     }
 }
 
-/// A float as SQL: NaN and ±Infinity become `nan()` / `infinity()` calls.
+/// Parse at the declared precision so rounding happens once, including
+/// near the smallest subnormal and the largest finite value.
+fn parse_float<T: std::str::FromStr + Copy + Into<f64>>(text: &str, ty: &Type) -> PgWireResult<T> {
+    let value = text
+        .parse::<T>()
+        .map_err(|_: T::Err| invalid_parameter_text(ty))?;
+
+    // Rust rounds out-of-range numbers to infinity or signed zero.
+    // Explicit infinities and zeros with nonzero exponents are valid.
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let number = value.into();
+
+    let overflow = number.is_infinite()
+        && !unsigned.eq_ignore_ascii_case("inf")
+        && !unsigned.eq_ignore_ascii_case("infinity");
+
+    let underflow = number == 0.0
+        && unsigned
+            .bytes()
+            .take_while(|b: &u8| !matches!(b, b'e' | b'E'))
+            .any(|b: u8| matches!(b, b'1'..=b'9'));
+
+    if overflow || underflow {
+        return Err(parameter_out_of_range(ty));
+    }
+
+    Ok(value)
+}
+
+/// SQL exponent literals are doubles. Widen exactly before printing, then
+/// restore the parameter's width in the bound expression.
+fn float4_literal(value: f32) -> String {
+    format!("CAST({} AS REAL)", float_literal(f64::from(value)))
+}
+
+/// Exponent notation forces a DOUBLE literal even for whole numbers,
+/// avoiding integer overflow and preserving the sign of negative zero.
 fn float_literal(value: f64) -> String {
     if value.is_nan() {
         "nan()".to_string()
@@ -1228,7 +1273,7 @@ fn float_literal(value: f64) -> String {
         }
         .to_string()
     } else {
-        signed_literal(value.to_string())
+        signed_literal(format!("{value:e}"))
     }
 }
 
@@ -1254,17 +1299,33 @@ async fn plan_for_schema(
     Ok(column_info_to_field_info(&plan.schema()))
 }
 
-/// Plan a placeholder-bearing SQL string for the describe path and
-/// return both the output schema and the parameter-type map inferred
-/// by the analyzer. Called by `do_describe_statement` to report
-/// concrete `ParameterDescription` OIDs instead of the legacy TEXT
-/// fallback.
+/// Plan the unbound statement for Describe and Bind, returning its result
+/// fields and the parameter types known to the analyzer.
 async fn plan_for_describe(
     statement: &StoredStatement<Arc<ParameterTemplate>>,
     catalog_manager: &CatalogManager,
 ) -> Result<(Vec<pgwire::api::results::FieldInfo>, InferredTypes), ArnebError> {
+    use arneb_common::types::DataType;
+
     let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
-    let planner = QueryPlanner::new(catalog_manager).for_describe();
+
+    // Float widths affect expressions and the types of other parameters,
+    // so the planner needs them before computing the projection schema.
+    let mut declared_floats = InferredTypes::new();
+
+    for (i, ty) in statement.parameter_types.iter().enumerate() {
+        let ty = match ty {
+            Some(Type::FLOAT4) => DataType::Float32,
+            Some(Type::FLOAT8) => DataType::Float64,
+            _ => continue,
+        };
+
+        declared_floats.insert(i + 1, ty);
+    }
+
+    let planner = QueryPlanner::new(catalog_manager)
+        .for_describe()
+        .with_parameter_types(declared_floats);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;
 
@@ -1810,7 +1871,16 @@ mod tests {
             assert_eq!(numeric_literal(text), None, "{text}");
         }
         assert_eq!(signed_literal("-7".to_string()), "(-7)");
-        assert_eq!(float_literal(-2.5), "(-2.5)");
+    }
+
+    #[test]
+    fn float_literals_preserve_width_and_negative_zero() {
+        assert_eq!(float_literal(-2.5), "(-2.5e0)");
+        assert_eq!(float_literal(-0.0), "(-0e0)");
+
+        assert_eq!(float4_literal(-0.0), "CAST((-0e0) AS REAL)");
+        assert_eq!(float4_literal(1.25), "CAST(1.25e0 AS REAL)");
+
         assert_eq!(float_literal(f64::NAN), "nan()");
         assert_eq!(float_literal(f64::INFINITY), "infinity()");
         assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");

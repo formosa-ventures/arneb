@@ -198,6 +198,18 @@ subscripts, field access, untyped literals) and
 - **Binary parameters** support integers, floats, booleans, text, dates,
   timestamps and finite `numeric` values. Send unsupported binary types
   such as `bytea` and `uuid` as text.
+- **Float parameters.** For a parameter declared as `float4` or `float8`,
+  `SELECT $1` returns the same type. In `SELECT $1 + $2`, a single declared
+  float type determines the other parameter's type and the result type.
+  Bind uses that precision for both text and binary operands.
+  An explicit cast leaves the parameter's input type unchanged.
+  Text and binary inputs preserve negative zero and accept `NaN`,
+  `Infinity` and `-Infinity`. A finite text
+  value that rounds to infinity or a nonzero value that rounds to zero
+  returns SQLSTATE `22003`. Invalid float text returns `22P02`.
+  When comparing a `float8` parameter with a `decimal` column or inserting
+  it into one, the input is a double-precision value. For example, `0.1`
+  has already been rounded to binary floating point before conversion.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
   format per column. pgJDBC switches a statement to binary results from its

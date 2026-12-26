@@ -50,6 +50,7 @@ fn cte_self_agg_window_enabled() -> bool {
 pub struct QueryPlanner<'a> {
     catalog: &'a CatalogManager,
     describing: bool,
+    declared_param_types: std::collections::HashMap<usize, DataType>,
     /// CTE registry, populated as each `WITH name AS (...)` is encountered
     /// in [`Self::plan_query`] and consulted by [`Self::plan_table_factor`]
     /// when resolving an unqualified table name. Single-part names beat
@@ -450,6 +451,7 @@ impl<'a> QueryPlanner<'a> {
         Self {
             catalog,
             describing: false,
+            declared_param_types: Default::default(),
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
             copied_nodes: AtomicUsize::new(0),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -465,6 +467,16 @@ impl<'a> QueryPlanner<'a> {
     /// Execution must replan the bound statement to validate literal arguments.
     pub fn for_describe(mut self) -> Self {
         self.describing = true;
+        self
+    }
+
+    /// Seed planning with client-declared types keyed by 1-based placeholder
+    /// index. The analyzer can infer missing types from these declarations.
+    pub fn with_parameter_types(
+        mut self,
+        types: std::collections::HashMap<usize, DataType>,
+    ) -> Self {
+        self.declared_param_types = types;
         self
     }
 
@@ -539,6 +551,11 @@ impl<'a> QueryPlanner<'a> {
             ctx.param_types
                 .extend(params.iter().map(|(&i, ty)| (i, ty.clone())));
         }
+
+        for (&index, ty) in &self.declared_param_types {
+            ctx.param_types.insert(index, ty.clone());
+        }
+
         // Populate per-query statistics for cost-based passes. Walks
         // every `TableScan` in the plan, asks each `TableProvider` for
         // its statistics, and seeds `AnalyzerContext::catalog_stats`.
@@ -3117,7 +3134,7 @@ impl<'a> QueryPlanner<'a> {
             } => Box::pin(self.plan_any_all(expr, *op, array, node_span, ctx)).await,
             ast::Expr::Parameter { index, .. } => Ok(PlanExpr::Parameter {
                 index: *index,
-                type_hint: None,
+                type_hint: self.declared_param_types.get(index).cloned(),
                 span: node_span,
             }),
             ast::Expr::Interval { .. } => Err(interval_outside_arithmetic(node_span)),
@@ -7892,6 +7909,23 @@ mod tests {
             };
             Ok((reference, Arc::new(SizedFiles)))
         }
+    }
+
+    #[tokio::test]
+    async fn declared_parameter_types_guide_inference_for_other_parameters() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog)
+            .for_describe()
+            .with_parameter_types([(1, DataType::Float32)].into());
+
+        let stmt = arneb_sql_parser::parse("SELECT $1 AS x, $1 = $2 AS same LIMIT $3").unwrap();
+
+        let (plan, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+
+        assert_eq!(plan.schema()[0].data_type, DataType::Float32);
+        assert_eq!(ctx.param_types[&1], DataType::Float32);
+        assert_eq!(ctx.param_types[&2], DataType::Float32);
+        assert_eq!(ctx.param_types[&3], DataType::Int64);
     }
 
     /// File scans are not tables of a registered catalog, so their

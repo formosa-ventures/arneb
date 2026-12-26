@@ -176,7 +176,7 @@ already finished. The task table costs little more than a stage table.
 |---|---|
 | `plan.writes_data()` | Run once, no retry (as today under `query`). |
 | Read-only distributed query | Eligible. All edges spooled except D11's. |
-| Edge whose consumer `may_stop_input_early()` (a finite `LIMIT` over a non-blocking chain) | Streaming; producer and consumer stages form a streaming group (D11). |
+| Edge that its consumer `may_stop_exchange_early()` (a finite `LIMIT` over a non-blocking chain) | Streaming; producer and consumer stages form a streaming group (D11). |
 | Standalone, or a plan with no worker stage | No retry (nothing to retry). |
 | Scalar subqueries | Each runs through the same executor, so each is its own run with its own spool prefix, as under `query`. |
 
@@ -453,9 +453,8 @@ worker-local read cache is a later optimisation.
 ### D11. TopN, LIMIT and early termination
 
 - `TopN` (`Limit` over `Sort`) and a `Limit` over any blocking operator read
-  their input to the end (`LogicalPlan::drains_input_to_eof`), so their
-  edges are spooled like any other.
-- An edge whose consumer root `may_stop_input_early()` (the same check that
+  their input to the end, so their edges are spooled like any other.
+- An edge that its consumer `may_stop_exchange_early()` (the same check that
   sets `must_drain` today) is **streaming**. Spooling it would make the
   producer write its whole output before a `LIMIT 10` could read a row. In
   practice this is almost always the coordinator root of `SELECT … LIMIT n`

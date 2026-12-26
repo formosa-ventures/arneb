@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use arneb_common::identifiers::StageId;
 use arneb_common::stack::{join_chain, with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
 use arneb_common::DynamicFilterId;
@@ -1352,17 +1353,33 @@ pub fn null_extend<'a>(
     }
 }
 
-impl LogicalPlan {
-    /// Whether the consumer may stop before EOF. The coordinator uses this
-    /// to distinguish a legitimate early stop from a truncated exchange.
-    /// A positive TopK consumes its whole input, as do blocking operators
-    /// below a finite limit. A zero-row TopK never opens its input.
-    pub fn may_stop_input_early(&self) -> bool {
-        self.is_zero_topk()
-            || matches!(self, Self::Limit { input, limit: Some(_), .. }
-                if !input.drains_input_to_eof())
-    }
+/// How far the operators above a plan node read its output.
+#[derive(Debug, Clone, Copy)]
+enum ReadUntil {
+    /// To the end.
+    End,
+    /// Until a `LIMIT` above, in this fragment or a later one, has enough rows.
+    /// An operator that reads its whole input before it returns the first row
+    /// still does so.
+    Enough,
+    /// Perhaps not at all: the node may never run, or not to the end, whatever
+    /// operators stand below it.
+    Anywhere,
+}
 
+impl ReadUntil {
+    /// How far an operator that reads its whole input before it returns the
+    /// first row reads that input, when its own output is read `self`.
+    fn below_blocking(self) -> Self {
+        match self {
+            ReadUntil::End | ReadUntil::Enough => ReadUntil::End,
+            ReadUntil::Anywhere => ReadUntil::Anywhere,
+        }
+    }
+}
+
+impl LogicalPlan {
+    /// ORDER BY ... LIMIT 0: the sort never opens its input.
     fn is_zero_topk(&self) -> bool {
         // TopN normalization can move the output projection above the limit.
         let mut root = self;
@@ -1375,43 +1392,101 @@ impl LogicalPlan {
             if matches!(input.as_ref(), Self::Sort { .. }))
     }
 
-    /// True if executing this plan reads its leaf input stream(s) to EOF
-    /// regardless of a downstream `Limit` short-circuit — i.e. a
-    /// pipeline-breaking (blocking) operator lies on the chain from this node
-    /// to the source. Used by [`Self::may_stop_input_early`] to tell a genuine
-    /// `LIMIT` early-stop (`must_drain=false`) from a `Limit` whose input is
-    /// fully consumed anyway (`must_drain=true`). See the q21/q02 SF30
-    /// silent-truncation fix.
-    fn drains_input_to_eof(&self) -> bool {
+    /// Whether the fragment with this root plan may stop reading the exchange
+    /// of `stage` before its end. Only then may the producers of `stage` take
+    /// a reader that goes away for a finished one; for any other exchange rows
+    /// would be missing without a trace, so they fail the query.
+    ///
+    /// A finite `LIMIT` stops what it reads from, wherever it stands in the
+    /// plan. `output_may_stop` tells that the reader of the fragment's own
+    /// output may stop before its end, as if a `LIMIT` stood above this plan.
+    /// Neither reaches the input of an operator that reads all of it before it
+    /// returns a row. An exchange read more than once may stop when one of its
+    /// readers may. An exchange that is not in the plan may not.
+    pub fn may_stop_exchange_early(&self, stage: StageId, output_may_stop: bool) -> bool {
+        let until = if output_may_stop {
+            ReadUntil::Enough
+        } else {
+            ReadUntil::End
+        };
+        self.stops_exchange(stage, until)
+    }
+
+    /// [`Self::may_stop_exchange_early`] for a node whose output is read
+    /// `until`. The match lists every variant, so a new one must be classified
+    /// here.
+    fn stops_exchange(&self, stage: StageId, until: ReadUntil) -> bool {
         match self {
-            // Blocking: consume the whole input before/while emitting, so a
-            // downstream LIMIT cannot stop the input early. The zero-row
-            // TopK exception is handled by may_stop_input_early.
-            LogicalPlan::Sort { .. }
-            | LogicalPlan::Aggregate { .. }
-            | LogicalPlan::RollupAggregate { .. }
-            | LogicalPlan::PartialAggregate { .. }
-            | LogicalPlan::FinalAggregate { .. }
-            | LogicalPlan::Join { .. }
-            | LogicalPlan::SemiJoin { .. }
-            | LogicalPlan::AntiJoin { .. }
-            | LogicalPlan::Window { .. } => true,
-            // INTERSECT and EXCEPT build the right set first, but a LIMIT
-            // can stop them while they stream the left input.
-            LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => false,
-            // Pass-through operators such as DISTINCT stream batches lazily.
-            // Recurse to check for a blocking operator below them.
+            LogicalPlan::ExchangeNode { stage_id, .. } => {
+                *stage_id == stage && !matches!(until, ReadUntil::End)
+            }
+
+            LogicalPlan::Limit { input, limit, .. } => {
+                let until = if self.is_zero_topk() {
+                    // The sort does not run.
+                    ReadUntil::Anywhere
+                } else {
+                    match (limit, until) {
+                        (Some(_), ReadUntil::End) => ReadUntil::Enough,
+                        _ => until,
+                    }
+                };
+                input.stops_exchange(stage, until)
+            }
+
+            // The branches run one after the other. The first one always does;
+            // with enough rows from it, the later ones do not.
+            LogicalPlan::UnionAll { inputs } => {
+                let later = match until {
+                    ReadUntil::End => ReadUntil::End,
+                    ReadUntil::Enough | ReadUntil::Anywhere => ReadUntil::Anywhere,
+                };
+                inputs.iter().enumerate().any(|(i, input)| {
+                    input.stops_exchange(stage, if i == 0 { until } else { later })
+                })
+            }
+
+            // Pass each batch on as it arrives.
             LogicalPlan::Projection { input, .. }
             | LogicalPlan::ProjectSet { input, .. }
             | LogicalPlan::Filter { input, .. }
             | LogicalPlan::Distinct { input }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::AssignUniqueId { input, .. }
-            | LogicalPlan::Explain { input, .. } => input.drains_input_to_eof(),
-            // Leaves, lazy sources (TableScan / ExchangeNode / OneRow), and
-            // lazy multi-input (UnionAll): do not drain on their own — an outer
-            // LIMIT short-circuits the stream.
-            _ => false,
+            | LogicalPlan::AssignUniqueId { input, .. } => input.stops_exchange(stage, until),
+
+            // Read the whole right side before they return the first row, and
+            // the left side while they return rows.
+            LogicalPlan::Join { left, right, .. }
+            | LogicalPlan::SemiJoin { left, right, .. }
+            | LogicalPlan::AntiJoin { left, right, .. }
+            | LogicalPlan::Intersect { left, right }
+            | LogicalPlan::Except { left, right } => {
+                left.stops_exchange(stage, until)
+                    || right.stops_exchange(stage, until.below_blocking())
+            }
+
+            // Read their whole input before they return the first row.
+            LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::RollupAggregate { input, .. }
+            | LogicalPlan::PartialAggregate { input, .. }
+            | LogicalPlan::FinalAggregate { input, .. }
+            | LogicalPlan::Window { input, .. }
+            | LogicalPlan::Explain { input, .. }
+            | LogicalPlan::ScalarSubquery { subplan: input }
+            | LogicalPlan::CreateTableAsSelect { source: input, .. }
+            | LogicalPlan::InsertInto { source: input, .. }
+            | LogicalPlan::CreateView { plan: input, .. } => {
+                input.stops_exchange(stage, until.below_blocking())
+            }
+            LogicalPlan::DeleteFrom { keep, .. } => keep
+                .as_ref()
+                .is_some_and(|keep| keep.stops_exchange(stage, until.below_blocking())),
+
+            LogicalPlan::TableScan { .. }
+            | LogicalPlan::OneRow
+            | LogicalPlan::CreateTable { .. }
+            | LogicalPlan::DropTable { .. }
+            | LogicalPlan::DropView { .. } => false,
         }
     }
 
@@ -2081,40 +2156,11 @@ mod tests {
     }
 
     #[test]
-    fn only_limit_may_stop_input_early() {
-        // Limit (LIMIT n / OFFSET) is the ONE operator that legitimately stops
-        // reading its input before EOF — its producers tolerate a mid-stream
-        // consumer drop (a real LIMIT short-circuit).
-        let limit = LogicalPlan::Limit {
-            input: Box::new(LogicalPlan::OneRow),
-            limit: Some(10),
-            offset: None,
-        };
-        assert!(limit.may_stop_input_early());
-
-        // Must-drain consumers: a mid-stream dropped receiver here means the
-        // partition was SILENTLY truncated by an upstream stall (q21), so they
-        // must NOT be treated as early-stoppers (the producer must fail loud).
-        let sort = LogicalPlan::Sort {
-            input: Box::new(LogicalPlan::OneRow),
-            order_by: vec![],
-        };
-        let projection = LogicalPlan::Projection {
-            input: Box::new(LogicalPlan::OneRow),
-            exprs: vec![],
-            schema: vec![],
-        };
-        assert!(!sort.may_stop_input_early());
-        assert!(!projection.may_stop_input_early());
-        assert!(!LogicalPlan::OneRow.may_stop_input_early());
-    }
-
-    #[test]
     fn only_zero_row_topk_can_skip_its_exchange() {
         let topk = |k| LogicalPlan::Limit {
             input: Box::new(LogicalPlan::Sort {
                 input: Box::new(LogicalPlan::ExchangeNode {
-                    stage_id: arneb_common::identifiers::StageId(7),
+                    stage_id: StageId(7),
                     schema: vec![],
                 }),
                 order_by: vec![],
@@ -2123,8 +2169,8 @@ mod tests {
             offset: None,
         };
 
-        assert!(topk(0).may_stop_input_early());
-        assert!(!topk(1).may_stop_input_early());
+        assert!(topk(0).may_stop_exchange_early(StageId(7), false));
+        assert!(!topk(1).may_stop_exchange_early(StageId(7), false));
 
         let projected = LogicalPlan::Projection {
             input: Box::new(topk(0)),
@@ -2132,7 +2178,7 @@ mod tests {
             schema: vec![],
         };
 
-        assert!(projected.may_stop_input_early());
+        assert!(projected.may_stop_exchange_early(StageId(7), false));
     }
 
     #[test]
@@ -2143,8 +2189,6 @@ mod tests {
         // and `Limit` over any blocking op (aggregate / join / window)
         // likewise reads the producer to EOF — so those producers
         // must_drain (a mid-stream drop = silent truncation, not early-stop).
-        use arneb_common::identifiers::StageId;
-
         let exchange = || LogicalPlan::ExchangeNode {
             stage_id: StageId(7),
             schema: vec![],
@@ -2156,7 +2200,7 @@ mod tests {
         };
 
         // Finite LIMIT directly over a lazy exchange — a real short-circuit.
-        assert!(finite_limit(exchange()).may_stop_input_early());
+        assert!(finite_limit(exchange()).may_stop_exchange_early(StageId(7), false));
 
         // Through pass-through operators (Projection / Filter) it still
         // short-circuits the producer.
@@ -2165,7 +2209,7 @@ mod tests {
             exprs: vec![],
             schema: vec![],
         };
-        assert!(finite_limit(projection).may_stop_input_early());
+        assert!(finite_limit(projection).may_stop_exchange_early(StageId(7), false));
         let filter = LogicalPlan::Filter {
             input: Box::new(exchange()),
             predicate: PlanExpr::Literal {
@@ -2173,7 +2217,7 @@ mod tests {
                 span: None,
             },
         };
-        assert!(finite_limit(filter).may_stop_input_early());
+        assert!(finite_limit(filter).may_stop_exchange_early(StageId(7), false));
 
         // Over a BLOCKING operator the producer is drained to EOF regardless of
         // the limit → NOT an early-stopper (must_drain).
@@ -2181,14 +2225,14 @@ mod tests {
             input: Box::new(exchange()),
             order_by: vec![],
         };
-        assert!(!finite_limit(sort).may_stop_input_early());
+        assert!(!finite_limit(sort).may_stop_exchange_early(StageId(7), false));
         let aggregate = LogicalPlan::Aggregate {
             input: Box::new(exchange()),
             group_by: vec![],
             aggr_exprs: vec![],
             schema: vec![],
         };
-        assert!(!finite_limit(aggregate).may_stop_input_early());
+        assert!(!finite_limit(aggregate).may_stop_exchange_early(StageId(7), false));
 
         // A blocking operator below a pass-through chain still drains.
         let proj_over_sort = LogicalPlan::Projection {
@@ -2199,7 +2243,7 @@ mod tests {
             exprs: vec![],
             schema: vec![],
         };
-        assert!(!finite_limit(proj_over_sort).may_stop_input_early());
+        assert!(!finite_limit(proj_over_sort).may_stop_exchange_early(StageId(7), false));
 
         // Offset-only / unbounded LIMIT reads to EOF — not an early-stopper.
         let offset_only = LogicalPlan::Limit {
@@ -2207,7 +2251,7 @@ mod tests {
             limit: None,
             offset: Some(5),
         };
-        assert!(!offset_only.may_stop_input_early());
+        assert!(!offset_only.may_stop_exchange_early(StageId(7), false));
     }
 
     #[test]
@@ -2215,8 +2259,6 @@ mod tests {
         // DISTINCT, INTERSECT and EXCEPT stream their output: a LIMIT above
         // them stops pulling once it has its rows, so their producers stop
         // early on purpose and must not be told to drain.
-        use arneb_common::identifiers::StageId;
-
         let exchange = || LogicalPlan::ExchangeNode {
             stage_id: StageId(7),
             schema: vec![],
@@ -2230,17 +2272,17 @@ mod tests {
         let distinct = LogicalPlan::Distinct {
             input: Box::new(exchange()),
         };
-        assert!(finite_limit(distinct).may_stop_input_early());
+        assert!(finite_limit(distinct).may_stop_exchange_early(StageId(7), false));
         let intersect = LogicalPlan::Intersect {
             left: Box::new(exchange()),
             right: Box::new(exchange()),
         };
-        assert!(finite_limit(intersect).may_stop_input_early());
+        assert!(finite_limit(intersect).may_stop_exchange_early(StageId(7), false));
         let except = LogicalPlan::Except {
             left: Box::new(exchange()),
             right: Box::new(exchange()),
         };
-        assert!(finite_limit(except).may_stop_input_early());
+        assert!(finite_limit(except).may_stop_exchange_early(StageId(7), false));
 
         // Through a pass-through operator it still stops early.
         let proj_over_distinct = LogicalPlan::Projection {
@@ -2250,7 +2292,7 @@ mod tests {
             exprs: vec![],
             schema: vec![],
         };
-        assert!(finite_limit(proj_over_distinct).may_stop_input_early());
+        assert!(finite_limit(proj_over_distinct).may_stop_exchange_early(StageId(7), false));
 
         // DISTINCT passes through: over a blocking input the producer is
         // still read to EOF, so it must drain.
@@ -2260,7 +2302,7 @@ mod tests {
                 order_by: vec![],
             }),
         };
-        assert!(!finite_limit(distinct_over_sort).may_stop_input_early());
+        assert!(!finite_limit(distinct_over_sort).may_stop_exchange_early(StageId(7), false));
         let distinct_over_aggregate = LogicalPlan::Distinct {
             input: Box::new(LogicalPlan::Aggregate {
                 input: Box::new(exchange()),
@@ -2269,7 +2311,7 @@ mod tests {
                 schema: vec![],
             }),
         };
-        assert!(!finite_limit(distinct_over_aggregate).may_stop_input_early());
+        assert!(!finite_limit(distinct_over_aggregate).may_stop_exchange_early(StageId(7), false));
 
         // An offset-only LIMIT over a set operation still reads to EOF.
         let offset_only = LogicalPlan::Limit {
@@ -2279,7 +2321,7 @@ mod tests {
             limit: None,
             offset: Some(5),
         };
-        assert!(!offset_only.may_stop_input_early());
+        assert!(!offset_only.may_stop_exchange_early(StageId(7), false));
     }
 }
 

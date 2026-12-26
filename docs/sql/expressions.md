@@ -103,6 +103,10 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
 - A `DATE` compared with a `TIMESTAMP` (`=`, `<`, `BETWEEN`, `IN`, ...)
   compares as a `TIMESTAMP` at midnight, and a `DATE` widens to `TIMESTAMP`
   where the two meet in `CASE`, `COALESCE` or a `UNION`.
+- A `TIMESTAMP` that meets a `TIMESTAMP WITH TIME ZONE` in the same places is
+  taken as UTC. `TIMESTAMP '2026-01-01 08:00:00 +08:00'` and
+  `TIMESTAMP '2026-01-01 00:00:00 UTC'` are the same `TIMESTAMP WITH TIME
+  ZONE` value; it is held, and shown, in UTC.
 
 ## Logical Operators
 

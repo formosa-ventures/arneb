@@ -26,7 +26,7 @@
 //! - [`Safety::PrecisionLoss`]: allowed column-to-column but may lose
 //!   precision (e.g., `Int64 → Float64`). Trino allows these; we match.
 
-use arneb_common::types::{DataType, CHAR_MAX_LENGTH};
+use arneb_common::types::{DataType, TimeUnit, CHAR_MAX_LENGTH};
 
 /// How dangerous an implicit coercion is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +229,14 @@ const MATRIX: &[CoercionRule] = &[
         to: TypePattern::AnyTimestamp,
         safety: Safety::AlwaysSafe,
     },
+    // --- Timestamp → timestamp ---
+    // `timestamp_supertype` picks the finer unit, and the one with a time
+    // zone.
+    CoercionRule {
+        from: TypePattern::AnyTimestamp,
+        to: TypePattern::AnyTimestamp,
+        safety: Safety::AlwaysSafe,
+    },
     // --- String → date/time (LITERAL ONLY) ---
     CoercionRule {
         from: TypePattern::Utf8,
@@ -374,6 +382,20 @@ pub fn common_supertype(a: &DataType, b: &DataType, site: CoercionSite) -> Optio
         _ => {}
     }
 
+    if let (
+        DataType::Timestamp {
+            unit: ua,
+            timezone: za,
+        },
+        DataType::Timestamp {
+            unit: ub,
+            timezone: zb,
+        },
+    ) = (a, b)
+    {
+        return Some(timestamp_supertype((ua, za), (ub, zb)));
+    }
+
     // Decimal ↔ Decimal has its own precision/scale reconciliation.
     if let (
         DataType::Decimal128 {
@@ -448,6 +470,29 @@ pub fn common_supertype(a: &DataType, b: &DataType, site: CoercionSite) -> Optio
     }
 
     None
+}
+
+/// The finer unit, with a time zone if either side has one. As in Trino, a
+/// timestamp without a zone is taken in the session's, which is always UTC.
+/// Two zones compare as instants, so the result can be in UTC.
+fn timestamp_supertype(
+    (ua, za): (&TimeUnit, &Option<String>),
+    (ub, zb): (&TimeUnit, &Option<String>),
+) -> DataType {
+    let digits = |unit: &TimeUnit| match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    };
+    DataType::Timestamp {
+        unit: if digits(ua) >= digits(ub) { *ua } else { *ub },
+        timezone: if za == zb {
+            za.clone()
+        } else {
+            Some("UTC".to_string())
+        },
+    }
 }
 
 /// Trino's decimal supertype formula.
@@ -533,7 +578,6 @@ fn safety_allowed(safety: Safety, source_is_literal: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arneb_common::types::TimeUnit;
 
     fn dec(p: u8, s: i8) -> DataType {
         DataType::Decimal128 {
@@ -631,6 +675,50 @@ mod tests {
             common_supertype(&ts_us(), &DataType::Date32, CoercionSite::UnionColumn),
             Some(ts_us())
         );
+    }
+
+    #[test]
+    fn timestamps_take_the_finer_unit_and_a_zone() {
+        use TimeUnit::*;
+        let ts = |unit, zone: Option<&str>| DataType::Timestamp {
+            unit,
+            timezone: zone.map(str::to_string),
+        };
+        let utc = Some("UTC");
+        for (a, b, expected) in [
+            (
+                ts(Microsecond, utc),
+                ts(Microsecond, None),
+                ts(Microsecond, utc),
+            ),
+            (
+                ts(Millisecond, utc),
+                ts(Nanosecond, None),
+                ts(Nanosecond, utc),
+            ),
+            (
+                ts(Second, None),
+                ts(Millisecond, None),
+                ts(Millisecond, None),
+            ),
+            (
+                ts(Microsecond, Some("Asia/Taipei")),
+                ts(Microsecond, Some("+00:00")),
+                ts(Microsecond, utc),
+            ),
+            // No side is in UTC, so both are converted.
+            (
+                ts(Microsecond, Some("Asia/Taipei")),
+                ts(Microsecond, None),
+                ts(Microsecond, utc),
+            ),
+        ] {
+            for (x, y) in [(&a, &b), (&b, &a)] {
+                let got = common_supertype(x, y, CoercionSite::UnionColumn);
+                assert_eq!(got.as_ref(), Some(&expected), "{x} and {y}");
+            }
+            assert_eq!(lookup_cast(&a, &expected), Some(Safety::AlwaysSafe));
+        }
     }
 
     #[test]

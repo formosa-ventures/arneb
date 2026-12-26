@@ -27,11 +27,13 @@ The script picks the archive for your OS and CPU, checks it against the
 release's `.sha256` file, and puts `arneb` in `~/.local/bin`. Options go
 after `sh -s --`:
 
+<!-- x-release-please-start-version -->
 ```bash
 # A given release, into another directory
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
   | sh -s -- --version v0.3.6 --dir /usr/local/bin
 ```
+<!-- x-release-please-end -->
 
 | Option | Variable | Default |
 |---|---|---|
@@ -70,6 +72,7 @@ and what a service needs around it: a system user `arneb`, the config file
 `/etc/arneb/arneb.toml`, the data directory `/var/lib/arneb` and a systemd
 unit. They need the same glibc as the archives above.
 
+<!-- x-release-please-start-version -->
 ```bash
 # Debian, Ubuntu
 v=0.3.6 arch=$(dpkg --print-architecture)      # amd64 or arm64
@@ -80,6 +83,7 @@ sudo apt install "./arneb_$v-1_$arch.deb"
 v=0.3.6 arch=$(uname -m)                       # x86_64 or aarch64
 sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
 ```
+<!-- x-release-please-end -->
 
 Installing does not start anything. The config listens on `127.0.0.1`
 without authentication: before other machines connect, go through the
@@ -137,6 +141,7 @@ Every [release](https://github.com/formosa-ventures/arneb/releases) has
 `arneb-<tag>-<target>.tar.gz` for each target in the table above, a
 `.sha256` file next to each, and `SHA256SUMS` for all of them:
 
+<!-- x-release-please-start-version -->
 ```bash
 tag=v0.3.6 target=aarch64-apple-darwin
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
@@ -145,6 +150,7 @@ shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux
 tar -xzf "arneb-$tag-$target.tar.gz"
 ./arneb-$tag-$target/arneb --version
 ```
+<!-- x-release-please-end -->
 
 ## Check it works
 

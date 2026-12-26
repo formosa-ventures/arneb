@@ -53,6 +53,18 @@ contents:
     packager: deb
     file_info:
       mode: 0644
+  # Debian systems have the license text; copyright above points to it.
+  - dst: /usr/share/licenses/arneb
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - src: ../../LICENSE
+    dst: /usr/share/licenses/arneb/LICENSE
+    type: license
+    packager: rpm
+    file_info:
+      mode: 0644
 
 scripts:
   preinstall: preinstall.sh

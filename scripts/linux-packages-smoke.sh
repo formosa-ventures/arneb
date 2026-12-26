@@ -259,11 +259,12 @@ for arch in x86_64 aarch64; do
     # edited file and writes the new one beside it.
     rpm -qp --qf '[%{FILENAMES} %{FILEFLAGS:fflags}\n]' "$f" | grep -qx '/etc/arneb/arneb.toml cn' ||
         fail "$f: arneb.toml must be %config(noreplace)"
+    [ "$(rpm -qpL "$f")" = /usr/share/licenses/arneb/LICENSE ] || fail "$f: license files '$(rpm -qpL "$f")'"
     rpm -qpl "$f" >/tmp/list
     for want in /usr/bin/arneb /usr/lib/systemd/system/arneb.service /etc/arneb/arneb.toml; do
         grep -qx "$want" /tmp/list || fail "$f: no $want"
     done
-    extra=$(grep -vxE '/usr/bin/arneb|/usr/lib/systemd/system/arneb\.service|/etc/arneb(/arneb\.toml)?|/var/lib/arneb|/usr/share/doc/arneb(/[A-Za-z0-9._-]+)?' /tmp/list || true)
+    extra=$(grep -vxE '/usr/bin/arneb|/usr/lib/systemd/system/arneb\.service|/etc/arneb(/arneb\.toml)?|/var/lib/arneb|/usr/share/licenses/arneb(/LICENSE)?' /tmp/list || true)
     [ -z "$extra" ] || fail "$f: unexpected files: $extra"
 done
 echo "rpm metadata ok"

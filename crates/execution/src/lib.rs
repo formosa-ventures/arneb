@@ -15,6 +15,7 @@ mod agg_state_grace;
 mod aggregate;
 pub mod channel_memory;
 pub mod coalesce;
+mod constant_columns;
 mod coop;
 mod datasource;
 mod deep_plan;
@@ -63,6 +64,7 @@ pub use aggregate::{
     MaxAccumulator, MinAccumulator, SumAccumulator,
 };
 pub use coalesce::CoalescePartitionsExec;
+pub use constant_columns::ConstantColumns;
 pub use datasource::{
     column_info_to_arrow_schema, AggregatePushdown, DataSource, InMemoryDataSource, TopNPushdown,
 };

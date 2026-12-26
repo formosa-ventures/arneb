@@ -73,6 +73,16 @@ pub trait DataSource: Send + Sync + Debug {
         false
     }
 
+    /// Whether the planner should pass the predicates above this scan in
+    /// [`ScanContext::skip_filters`], for a source that can tell from them
+    /// that a file has no row to return. Unlike
+    /// [`pushdown_stacked_filters`](Self::pushdown_stacked_filters) it does
+    /// not change [`ScanContext::filters`], which file connectors evaluate on
+    /// the rows they read.
+    fn uses_skip_filters(&self) -> bool {
+        false
+    }
+
     /// Return a source of aggregate results only if every requested operation
     /// can be performed exactly. A partial source keeps the original split
     /// count and ordering. A complete source has a single partition.

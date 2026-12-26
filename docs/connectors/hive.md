@@ -91,7 +91,15 @@ registered in HMS, each at its own location:
 - `__HIVE_DEFAULT_PARTITION__` reads as NULL. A partition without a location in
   HMS uses Hive's default `key=value` layout under the table location.
 
-Filters on partition columns do not yet prune partitions.
+Files of a partition that the query's filters rule out are not opened. This
+covers conditions on partition columns alone (comparisons, `IN`, `BETWEEN`,
+`IS NULL`, casts and functions, combined with `AND` / `OR`) and the filters a
+join builds at run time, for example from a small table of dates, when they are
+ready before the file is opened. That is usual in distributed mode; a single
+process reads two plain tables at the same time, so there the filter comes too
+late. A condition that also needs a data column does not skip files. The files of every partition
+are still listed when the scan is set up, so a table with very many partitions
+takes time to start even when most of them are skipped.
 
 ## Unsupported Tables
 

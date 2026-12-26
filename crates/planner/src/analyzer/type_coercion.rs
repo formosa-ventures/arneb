@@ -2672,7 +2672,7 @@ mod tests {
     fn timestamp_tz() -> DataType {
         DataType::Timestamp {
             unit: arneb_common::types::TimeUnit::Microsecond,
-            timezone: Some("+00:00".into()),
+            timezone: Some("UTC".into()),
         }
     }
 

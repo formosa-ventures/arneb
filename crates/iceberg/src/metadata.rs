@@ -151,7 +151,8 @@ impl IcebergType {
                 } else {
                     TimeUnit::Microsecond
                 },
-                timezone: Some("+00:00".to_string()),
+                // As the rest of the engine spells it.
+                timezone: Some("UTC".to_string()),
             },
             IcebergType::String => DataType::Utf8,
             IcebergType::Uuid | IcebergType::Fixed(_) | IcebergType::Binary => DataType::Binary,
@@ -472,7 +473,7 @@ pub(crate) mod tests {
             cols[4].1.data_type,
             DataType::Timestamp {
                 unit: TimeUnit::Microsecond,
-                timezone: Some("+00:00".into())
+                timezone: Some("UTC".into())
             }
         );
         assert_eq!(

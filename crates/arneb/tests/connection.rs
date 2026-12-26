@@ -346,6 +346,51 @@ async fn string_literals_take_the_other_operand_type() {
     assert_eq!(first_column(&result), ["1"]);
 }
 
+#[tokio::test]
+async fn timestamps_with_and_without_a_zone_meet_in_utc() {
+    let conn = Connection::open_in_memory().unwrap();
+    // `z` has a zone, `p` does not; they are equal in row 1 only.
+    let rows = "(VALUES
+        (1, TIMESTAMP '1992-01-05 08:00:00+08:00', TIMESTAMP '1992-01-05 00:00:00'),
+        (2, TIMESTAMP '2020-01-05 03:00:00 UTC', TIMESTAMP '2020-01-05 00:00:00')
+        ) AS t(id, z, p)";
+    for (condition, count) in [
+        ("z < TIMESTAMP '1992-01-06 00:00:00 UTC'", 1),
+        ("z = TIMESTAMP '1992-01-05 00:00:00'", 1),
+        ("z = TIMESTAMP '1992-01-05 08:00:00 Asia/Taipei'", 1),
+        ("z = CAST('1992-01-05' AS TIMESTAMP WITH TIME ZONE)", 1),
+        ("p > TIMESTAMP '2000-01-01 00:00:00Z'", 1),
+        ("z < now()", 2),
+        ("z = p", 1),
+        (
+            "z BETWEEN DATE '2020-01-01' AND TIMESTAMP '2020-02-01 00:00:00'",
+            1,
+        ),
+        (
+            "z IN (TIMESTAMP '1992-01-05 00:00:00', TIMESTAMP '2020-01-05 03:00:00Z')",
+            2,
+        ),
+        ("coalesce(z, p) >= p", 2),
+    ] {
+        let sql = format!("SELECT count(*) FROM {rows} WHERE {condition}");
+        let result = conn.sql(&sql).await.unwrap();
+        assert_eq!(first_column(&result), [count.to_string()], "{condition}");
+    }
+    for (sql, count) in [
+        (
+            format!("SELECT count(*) FROM {rows} JOIN (SELECT p AS q FROM {rows}) AS u ON z = q"),
+            1,
+        ),
+        (
+            format!("SELECT count(*) FROM (SELECT z FROM {rows} UNION SELECT p FROM {rows}) AS u"),
+            3,
+        ),
+    ] {
+        let result = conn.sql(&sql).await.unwrap();
+        assert_eq!(first_column(&result), [count.to_string()], "{sql}");
+    }
+}
+
 /// Parameters become typed literals: a string with quotes stays one value,
 /// and numbers, NULL and dates bind as their types.
 #[tokio::test]

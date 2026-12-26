@@ -1020,6 +1020,32 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamp_literal_with_a_zone_has_one() {
+        for (text, zoned) in [
+            ("2026-01-01 00:00:00", false),
+            ("2026-01-01", false),
+            ("2026-01-01T00:00:00.5", false),
+            ("2026-01-01 00:00:00 UTC", true),
+            ("2026-01-01T00:00:00Z", true),
+            ("2026-01-01 00:00:00+08:00", true),
+            ("2026-01-01 00:00:00 -05:00", true),
+            ("2026-01-01 00:00:00 Asia/Taipei", true),
+        ] {
+            let stmt = parse(&format!("SELECT TIMESTAMP '{text}'")).unwrap();
+            let Statement::Query { query, .. } = stmt else {
+                panic!("expected Query");
+            };
+            match &select_body(&query).projection[0] {
+                SelectItem::UnnamedExpr(Expr::Cast {
+                    data_type: DataType::Timestamp { timezone, .. },
+                    ..
+                }) => assert_eq!(timezone.as_deref(), zoned.then_some("UTC"), "{text}"),
+                other => panic!("expected cast, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn parse_cast_timestamp() {
         let stmt = parse("SELECT CAST(x AS TIMESTAMP) FROM t").unwrap();
         let Statement::Query { query, .. } = stmt else {

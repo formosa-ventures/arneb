@@ -1036,7 +1036,12 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 }
                 return Ok(ast::Expr::Literal { value, span });
             }
-            let dt = convert_data_type(ts.data_type)?;
+            let mut dt = convert_data_type(ts.data_type)?;
+            if let DataType::Timestamp { timezone, .. } = &mut dt {
+                if timezone.is_none() && names_time_zone(&text) {
+                    *timezone = Some("UTC".to_string());
+                }
+            }
             Ok(ast::Expr::Cast {
                 expr: Box::new(ast::Expr::Literal {
                     value: ScalarValue::Utf8(text),
@@ -1436,6 +1441,18 @@ fn interval_parts(iv: &sp::Interval) -> Result<(i64, ast::IntervalUnit), ParseEr
 fn convert_interval(interval: sp::Interval, span: Span) -> Result<ast::Expr, ParseError> {
     let (value, unit) = interval_parts(&interval)?;
     Ok(ast::Expr::Interval { value, unit, span })
+}
+
+/// Whether the text of a `TIMESTAMP '...'` literal ends in a time zone or an
+/// offset (`2026-01-01 00:00:00 UTC`, `...+08:00`), which makes it a
+/// `TIMESTAMP WITH TIME ZONE`, as in Trino.
+fn names_time_zone(text: &str) -> bool {
+    // The time follows the date after a blank or a `T`.
+    text.trim()
+        .split_once([' ', 'T', 't'])
+        .is_some_and(|(_, time)| {
+            time.contains(|c: char| c == '+' || c == '-' || c.is_ascii_alphabetic())
+        })
 }
 
 /// Constant-fold `DATE 'YYYY-MM-DD' ± INTERVAL 'N' UNIT` to a single

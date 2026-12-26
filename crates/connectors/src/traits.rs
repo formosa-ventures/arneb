@@ -10,6 +10,8 @@ use arneb_common::CatalogVersion;
 use arneb_execution::DataSource;
 use async_trait::async_trait;
 
+use crate::write::TableWriteProvider;
+
 /// A provider for DDL/DML operations (create, drop, insert, delete).
 ///
 /// Connectors that support write operations implement this trait.
@@ -121,6 +123,12 @@ pub trait ConnectorFactory: Send + Sync + Debug {
 
     /// Returns the DDL provider for this connector, if it supports write operations.
     fn ddl_provider(&self) -> Option<Arc<dyn DDLProvider>> {
+        None
+    }
+
+    /// Returns the two-phase write provider for this connector, if its
+    /// tables are written as files and then committed.
+    fn write_provider(&self) -> Option<Arc<dyn TableWriteProvider>> {
         None
     }
 }
@@ -292,7 +300,11 @@ mod tests {
         registry.register("dummy", factory);
         let retrieved = registry.get("dummy");
         assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().name(), "dummy");
+        let factory = retrieved.unwrap();
+        assert_eq!(factory.name(), "dummy");
+        // A connector is read-only unless it says otherwise.
+        assert!(factory.ddl_provider().is_none());
+        assert!(factory.write_provider().is_none());
     }
 
     #[test]

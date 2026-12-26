@@ -13,12 +13,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use futures::Stream;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::async_reader::{ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder};
+use parquet::basic::Type as PhysicalType;
+use parquet::errors::ParquetError;
 
 /// The object-store-backed Parquet reader used by every scan path.
 ///
@@ -35,7 +39,6 @@ use arneb_common::memory_pool::MemoryPool;
 use arneb_common::stream::RecordBatchStream;
 use arneb_execution::scan_admission::{scan_backpressure_enabled, ScanAdmission, ScanReservation};
 use arneb_planner::PlanExpr;
-use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 
 /// `TableScan` property carrying the scan-parallelism target the planning
@@ -115,12 +118,89 @@ pub async fn open_named_parquet_builder(
     let meta = store.head(file_path).await.map_err(|e| {
         ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{name}': {e}"))
     })?;
-    let reader = ParquetObjectReader::new(store.clone(), meta.location).with_file_size(meta.size);
-    ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(|e| {
-            ExecutionError::InvalidOperation(format!("Parquet reader error for '{name}': {e}"))
-        })
+    parquet_builder(store, meta).await.map_err(|e| {
+        ExecutionError::InvalidOperation(format!("Parquet reader error for '{name}': {e}"))
+    })
+}
+
+/// Read the footer of the file `meta` describes and set up its reader.
+///
+/// Everything that needs a file's Arrow types opens it here, so that they
+/// agree on them. They are the types the parquet crate derives, except that
+/// an INT96 timestamp is read as microseconds: as nanoseconds, the crate's
+/// choice, a date outside 1677 to 2262 wraps around to another date.
+pub(crate) async fn parquet_builder(
+    store: &Arc<dyn ObjectStore>,
+    meta: ObjectMeta,
+) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ParquetError> {
+    let mut reader =
+        ParquetObjectReader::new(store.clone(), meta.location).with_file_size(meta.size);
+    let mut metadata = ArrowReaderMetadata::load_async(&mut reader, Default::default()).await?;
+    if let Some(schema) = int96_as_micros(&metadata) {
+        // From the footer already read, not from the file.
+        metadata = ArrowReaderMetadata::try_new(
+            metadata.metadata().clone(),
+            ArrowReaderOptions::new().with_schema(schema),
+        )?;
+    }
+    Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
+        reader, metadata,
+    ))
+}
+
+/// The file's Arrow schema with its INT96 columns, nested ones included, as
+/// microseconds, or `None` when the file has no INT96 column.
+fn int96_as_micros(metadata: &ArrowReaderMetadata) -> Option<SchemaRef> {
+    let columns = metadata.parquet_schema().columns();
+    if !columns
+        .iter()
+        .any(|c| c.physical_type() == PhysicalType::INT96)
+    {
+        return None;
+    }
+    let schema = metadata.schema();
+    let mut leaves = columns.iter().map(|c| c.physical_type());
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .map(|f| int96_field_as_micros(f, &mut leaves))
+        .collect();
+    Some(Arc::new(Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
+}
+
+/// [`int96_as_micros`] for one field. `leaves` holds the physical types of
+/// the Parquet columns from this field on: a nested Arrow type has one leaf
+/// for each of its Parquet columns, in the same order.
+fn int96_field_as_micros(
+    field: &FieldRef,
+    leaves: &mut impl Iterator<Item = PhysicalType>,
+) -> FieldRef {
+    let data_type = match field.data_type() {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| int96_field_as_micros(f, leaves))
+                .collect(),
+        ),
+        DataType::List(f) => DataType::List(int96_field_as_micros(f, leaves)),
+        DataType::LargeList(f) => DataType::LargeList(int96_field_as_micros(f, leaves)),
+        DataType::ListView(f) => DataType::ListView(int96_field_as_micros(f, leaves)),
+        DataType::LargeListView(f) => DataType::LargeListView(int96_field_as_micros(f, leaves)),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(int96_field_as_micros(f, leaves), *n)
+        }
+        DataType::Map(f, sorted) => DataType::Map(int96_field_as_micros(f, leaves), *sorted),
+        leaf => match (leaves.next(), leaf) {
+            (Some(PhysicalType::INT96), DataType::Timestamp(TimeUnit::Nanosecond, tz)) => {
+                DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+            }
+            _ => return field.clone(),
+        },
+    };
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
 }
 
 /// Configure an opened file for one `(split_idx, splits_per_file)`

@@ -175,10 +175,7 @@ impl ParquetDataSource {
             ConnectorError::ReadError(format!("failed to stat Parquet file '{}': {}", path, e))
         })?;
 
-        let reader = crate::parquet_scan::ParquetObjectReader::new(store.clone(), meta.location)
-            .with_file_size(meta.size);
-
-        let builder = parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder::new(reader)
+        let builder = crate::parquet_scan::parquet_builder(&store, meta)
             .await
             .map_err(|e| ConnectorError::ReadError(format!("Parquet metadata error: {e}")))?;
 
@@ -225,11 +222,7 @@ impl DataSource for ParquetDataSource {
             ))
         })?;
 
-        let reader =
-            crate::parquet_scan::ParquetObjectReader::new(self.store.clone(), meta.location)
-                .with_file_size(meta.size);
-
-        let builder = parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder::new(reader)
+        let builder = crate::parquet_scan::parquet_builder(&self.store, meta)
             .await
             .map_err(|e| ExecutionError::InvalidOperation(format!("Parquet reader error: {e}")))?;
 

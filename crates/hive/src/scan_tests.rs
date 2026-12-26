@@ -815,3 +815,94 @@ async fn trino_written_orc_all_types() {
         ]
     );
 }
+
+/// `(id, ts)` with the timestamps as INT96 and no Arrow schema in the file,
+/// the way Hive, Spark and Trino write Parquet: `9999-12-31` for even ids,
+/// `0001-01-01` for odd ones.
+fn int96_parquet(ids: &[i32]) -> Vec<u8> {
+    use parquet::data_type::{Int32Type, Int96, Int96Type};
+    let schema = parquet::schema::parser::parse_message_type(
+        "message hive_schema { OPTIONAL INT32 id; OPTIONAL INT96 ts; }",
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    let mut file = parquet::file::writer::SerializedFileWriter::new(
+        &mut buf,
+        Arc::new(schema),
+        Default::default(),
+    )
+    .unwrap();
+    let mut group = file.next_row_group().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int32Type>()
+        .write_batch(ids, Some(&vec![1; ids.len()]), None)
+        .unwrap();
+    column.close().unwrap();
+    let days: Vec<Int96> = ids
+        .iter()
+        .map(|id| {
+            // Julian day numbers, at midnight.
+            let mut value = Int96::new();
+            value.set_data(0, 0, if id % 2 == 0 { 5_373_484 } else { 1_721_426 });
+            value
+        })
+        .collect();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int96Type>()
+        .write_batch(&days, Some(&vec![1; ids.len()]), None)
+        .unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    file.close().unwrap();
+    buf
+}
+
+#[tokio::test]
+async fn parquet_int96_timestamps_outside_the_range_of_nanoseconds() {
+    let micros = DataType::Timestamp {
+        unit: arneb_common::types::TimeUnit::Microsecond,
+        timezone: None,
+    };
+    let columns = vec![col("id", DataType::Int32), col("ts", micros)];
+    let last_day = ScalarValue::Timestamp {
+        value: 253_402_214_400_000_000, // 9999-12-31
+        unit: arneb_common::types::TimeUnit::Microsecond,
+        timezone: None,
+    };
+
+    let t = Table::new();
+    t.put("w/plain/f0", int96_parquet(&[1, 2])).await;
+    let plain = HiveTableProvider::new(
+        columns.clone(),
+        "s3://lake/w/plain".to_string(),
+        PARQUET_INPUT.to_string(),
+    );
+    t.put("w/parts/p=1/f0", int96_parquet(&[1, 2])).await;
+    let parts = HiveTableProvider::new(
+        columns,
+        "s3://lake/w/parts".to_string(),
+        PARQUET_INPUT.to_string(),
+    )
+    .with_partition_columns(vec![col("p", DataType::Int32)])
+    .with_partitions(vec![partition(&["1"], "s3://lake/w/parts/p=1")]);
+    for (name, provider) in [("plain", plain), ("parts", parts)] {
+        let ds = t.open(name, provider).await;
+        let all = ScanContext::default().with_projection(vec![0, 1]);
+        assert_eq!(
+            scan_rows(&ds, all.clone()).await,
+            ["1|0001-01-01T00:00:00", "2|9999-12-31T00:00:00"],
+            "{name}"
+        );
+        // A pushed filter may leave rows to the filter above the scan, but
+        // must not drop the row it asks for.
+        let filtered = all.with_filters(vec![eq(1, "ts", last_day.clone())]);
+        assert!(
+            scan_rows(&ds, filtered)
+                .await
+                .contains(&"2|9999-12-31T00:00:00".to_string()),
+            "{name}"
+        );
+    }
+}

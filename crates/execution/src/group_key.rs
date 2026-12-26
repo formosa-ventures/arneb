@@ -41,6 +41,33 @@ impl GroupKey {
     }
 }
 
+/// One value of a `DISTINCT` aggregate, compared like a [`GroupKey`] of that
+/// value but without its `Vec`: there is one per distinct value.
+#[derive(Debug, Clone)]
+pub(crate) struct DistinctKey(pub(crate) ScalarValue);
+
+impl DistinctKey {
+    /// Like [`GroupKey::entry_bytes`]. A hash set has between 8/7 and 16/7
+    /// slots per entry, so count 3/2.
+    pub(crate) fn entry_bytes(&self) -> usize {
+        (std::mem::size_of::<DistinctKey>() + 1) * 3 / 2 + scalar_heap_bytes(&self.0)
+    }
+}
+
+impl Hash for DistinctKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_scalar(&self.0, state);
+    }
+}
+
+impl PartialEq for DistinctKey {
+    fn eq(&self, other: &Self) -> bool {
+        scalar_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DistinctKey {}
+
 /// Heap bytes a [`ScalarValue`] owns beyond its inline size.
 pub(crate) use crate::aggregate::scalar_heap_bytes;
 

@@ -168,6 +168,15 @@ pub trait MemoryPool: fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    /// The most bytes [`try_grow`](Self::try_grow) can ever grant here: the
+    /// tightest of the node budget and the per-query cap. `None` when there
+    /// is no limit or the pool does not say. For sizing something up front
+    /// (a hash table from an estimate); what is granted still depends on
+    /// what others hold.
+    fn byte_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Optional read-only diagnostic snapshot for gated memory profiling.
     fn memory_profile_snapshot(&self) -> Option<MemoryProfileSnapshot> {
         None
@@ -336,6 +345,10 @@ impl GreedyMemoryPool {
 impl MemoryPool for GreedyMemoryPool {
     fn register(&self, _consumer: &MemoryConsumer) {}
     fn unregister(&self, _consumer: &MemoryConsumer) {}
+
+    fn byte_limit(&self) -> Option<usize> {
+        Some(self.limit)
+    }
 
     fn try_grow(&self, consumer: &MemoryConsumer, additional: usize) -> Result<(), ExecutionError> {
         let mut used = self.used.lock().expect("memory pool mutex poisoned");
@@ -508,6 +521,11 @@ impl MemoryPool for QueryMemoryPool {
         self.global.unregister(consumer);
     }
 
+    fn byte_limit(&self) -> Option<usize> {
+        let node = self.global.byte_limit().unwrap_or(usize::MAX);
+        Some(self.query_limit.min(node))
+    }
+
     fn try_grow(&self, consumer: &MemoryConsumer, additional: usize) -> Result<(), ExecutionError> {
         let mut used = self.used.lock().expect("memory pool mutex poisoned");
         let new_total = used.saturating_add(additional);
@@ -655,6 +673,10 @@ impl MemoryPool for TrackConsumersPool {
 
     fn is_unbounded(&self) -> bool {
         self.inner.is_unbounded()
+    }
+
+    fn byte_limit(&self) -> Option<usize> {
+        self.inner.byte_limit()
     }
 }
 
@@ -1004,5 +1026,20 @@ mod tests {
         assert!(r1.try_grow(200).is_err());
         // Q2 still has room of its own.
         assert!(r2.try_grow(80).is_ok());
+    }
+
+    #[test]
+    fn byte_limit_is_the_tightest_limit() {
+        let greedy = |n| Arc::new(GreedyMemoryPool::new(n)) as Arc<dyn MemoryPool>;
+        assert_eq!(UnboundedMemoryPool::default().byte_limit(), None);
+        let node: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(greedy(100), 3));
+        assert_eq!(node.byte_limit(), Some(100));
+        assert_eq!(
+            QueryMemoryPool::new(Arc::clone(&node), 40).byte_limit(),
+            Some(40)
+        );
+        assert_eq!(QueryMemoryPool::new(node, 400).byte_limit(), Some(100));
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        assert_eq!(QueryMemoryPool::new(unbounded, 40).byte_limit(), Some(40));
     }
 }

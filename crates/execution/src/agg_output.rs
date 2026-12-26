@@ -62,14 +62,6 @@ impl OutputShape {
         }
     }
 
-    pub(crate) fn n_keys(&self) -> usize {
-        self.n_keys
-    }
-
-    pub(crate) fn n_aggrs(&self) -> usize {
-        self.n_aggrs
-    }
-
     /// Build the output columns in `output_order` (natural group-then-
     /// aggregate order when `None`). Each column is materialized by
     /// `group_col(i, ty)` / `aggr_col(i, ty)` with `ty` taken from the

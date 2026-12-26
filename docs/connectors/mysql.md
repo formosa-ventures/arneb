@@ -178,7 +178,7 @@ What is pushed:
 
 | Arneb | MySQL statement | Notes |
 |---|---|---|
-| `COUNT(*)`, `COUNT(col)` | `COUNT(*)`, `COUNT(col)` | not `COUNT(DISTINCT …)` |
+| `COUNT(*)`, `COUNT(col)` | `COUNT(*)`, `COUNT(col)` | for `COUNT(DISTINCT col)` alone, only `GROUP BY col` runs in MySQL |
 | `SUM` of `tinyint` … `int` (and `tinyint`/`smallint`/`mediumint unsigned`) | `SUM(col)` | MySQL returns `DECIMAL`; Arneb reads it as BIGINT and fails on overflow, like its own `SUM` |
 | `SUM` of `decimal(p,s)`, p < 38 | `SUM(col)` | exact, DECIMAL(38,s) |
 | `AVG` of the same integers, standalone only | `AVG(CAST(col AS DOUBLE))` | MySQL's own `AVG` returns `DECIMAL` with four more digits; averaging as DOUBLE matches Arneb. `CAST(… AS DOUBLE)` needs MySQL 8.0.17 or newer: on an older server (the version is read when the catalog connects) `AVG` runs in Arneb |

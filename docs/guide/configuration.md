@@ -398,13 +398,15 @@ rather than failed. So a very small limit no longer fails a spilling
 `GROUP BY` or `ORDER BY`; a global aggregate such as `SELECT array_agg(x)`,
 which has no spill path, still does.
 
-**Aggregate state.** DISTINCT aggregates, and other aggregates that cannot
-take the batch-aware path, reserve their state (the groups and every
-distinct value) against the node's memory pool, and this state cannot spill.
+**Aggregate state.** Aggregates reserve their state (the groups, and every
+distinct value of a `DISTINCT` aggregate) against the node's memory pool.
+With `GROUP BY` the state spills. Without it, `COUNT`/`SUM`/`AVG(DISTINCT x)`
+spill when all aggregates of the query are over the same `x`; any other
+single group must fit.
 The pool is bounded whenever a spill budget is resolved: from
 `[memory] spill_budget_bytes`, or, with no explicit value, from the
 container's cgroup memory limit × `cgroup_ratio`. That makes it bounded by
-default in Docker and Kubernetes. There a large `COUNT(DISTINCT ..)` whose
+default in Docker and Kubernetes. There a single group whose
 state outgrows the budget fails with SQLSTATE `53200`
 (`EXCEEDED_LOCAL_MEMORY_LIMIT`), instead of growing until the container is
 OOM-killed. Raise the budget (or the container limit) if such queries need

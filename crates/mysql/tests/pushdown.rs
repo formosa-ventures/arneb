@@ -223,6 +223,8 @@ async fn aggregates_match_local_results_and_push_only_exact_ones() {
         "SELECT COUNT(*), MAX(amount) FROM $t WHERE id > 3 AND d >= DATE '2010-01-01'",
         "SELECT COUNT(*) FROM $t WHERE grp = 99",
         "SELECT SUM(tiny), BOOL_AND(flag), MAX(s_bin) FROM $t WHERE grp = 5",
+        // The values come from a remote GROUP BY and are counted locally.
+        "SELECT COUNT(DISTINCT grp) FROM $t",
     ];
     for sql in pushed {
         let events = e.check(sql, false, "remote aggregate").await;
@@ -239,7 +241,8 @@ async fn aggregates_match_local_results_and_push_only_exact_ones() {
         "SELECT COUNT(*) FROM $t WHERE s_ci = 'b'",
         "SELECT grp, COUNT(*) FROM $t WHERE dbl > 0 GROUP BY grp",
         // Aggregates whose MySQL result differs from Arneb's.
-        "SELECT COUNT(DISTINCT grp) FROM $t",
+        "SELECT COUNT(DISTINCT s_ci) FROM $t",
+        "SELECT COUNT(DISTINCT grp), COUNT(*) FROM $t",
         "SELECT AVG(amount) FROM $t",
         "SELECT SUM(big) FROM $t",
         "SELECT MIN(dbl), SUM(dbl) FROM $t",

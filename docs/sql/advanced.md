@@ -53,9 +53,10 @@ Window functions compute values across a set of rows related to the current row 
 ### Syntax
 
 ```sql
-function_name() OVER (
+function_name(...) [IGNORE NULLS] OVER (
     [PARTITION BY column1, column2, ...]
     [ORDER BY column3, column4, ...]
+    [frame]
 )
 ```
 
@@ -100,6 +101,72 @@ FROM students;
 -- Scores: 95, 90, 90, 85 → Ranks: 1, 2, 2, 3
 ```
 
+#### NTILE
+
+`NTILE(n)` cuts each partition into `n` buckets, numbered from 1, whose sizes
+differ by at most one row; the larger ones come first.
+
+```sql
+SELECT
+    name,
+    score,
+    NTILE(4) OVER (ORDER BY score DESC) AS quartile
+FROM students;
+```
+
+### Values from Other Rows
+
+#### LAG and LEAD
+
+`LAG(x [, offset [, default]])` is the value of `x` in the row `offset` rows
+before the current one in its partition, and `LEAD` in the row that many rows
+after. `offset` is 1 if omitted. If there is no such row, the result is
+`default`, or NULL without one.
+
+```sql
+SELECT
+    month,
+    revenue,
+    revenue - LAG(revenue) OVER (ORDER BY month) AS change,
+    LEAD(revenue, 1, 0) OVER (ORDER BY month) AS next_month
+FROM monthly_revenue;
+```
+
+As in Trino, both need an `ORDER BY` and take no frame clause, `offset` must
+be at least 0, and a NULL `offset` gives NULL. Unlike in Trino, `offset` must
+be a constant, not a column.
+
+#### FIRST_VALUE and LAST_VALUE
+
+The value in the first or the last row of the [frame](#frames). The default
+frame ends at the current row and its ties, so for the last value of the
+partition, write the frame out:
+
+```sql
+SELECT
+    order_date,
+    amount,
+    FIRST_VALUE(amount) OVER (ORDER BY order_date) AS first_amount,
+    LAST_VALUE(amount) OVER (
+        ORDER BY order_date
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS last_amount
+FROM orders;
+```
+
+#### IGNORE NULLS
+
+`LAG`, `LEAD`, `FIRST_VALUE` and `LAST_VALUE` skip rows where the value is
+NULL with `IGNORE NULLS` after the arguments. This fills gaps with the last
+known value:
+
+```sql
+SELECT
+    ts,
+    LAST_VALUE(reading) IGNORE NULLS OVER (ORDER BY ts) AS reading
+FROM sensor;
+```
+
 ### Aggregate Window Functions
 
 Standard aggregate functions can be used as window functions:
@@ -129,11 +196,20 @@ SELECT
 FROM orders;
 ```
 
-### ROWS Frame
+### Frames
 
-The default frame above is a RANGE frame: rows that tie on the ORDER BY key
-all get the same running total. A ROWS frame stops at the current row
-instead, even when later rows tie:
+Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame, which
+starts at the start of the partition. Three frames are supported; others are
+rejected:
+
+| Frame | Ends at |
+|-------|---------|
+| `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | The last row that ties with the current one on the `ORDER BY` key |
+| `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | The current row, even when later rows tie |
+| `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The end of the partition |
+
+With the default frame, rows that tie all get the same running total. A
+`ROWS` frame gives each its own:
 
 ```sql
 SELECT
@@ -143,8 +219,7 @@ SELECT
 FROM orders;
 ```
 
-`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` is the same frame. This is
-the only ROWS frame supported; other frame bounds are rejected.
+`ROWS UNBOUNDED PRECEDING` is short for the second frame.
 
 ## Set Operations
 

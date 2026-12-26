@@ -408,8 +408,10 @@ pub enum Expr {
         partition_by: Vec<Expr>,
         /// ORDER BY expressions.
         order_by: Vec<OrderByExpr>,
-        /// Whether the frame ends at the current physical row.
-        rows_frame: bool,
+        /// `IGNORE NULLS` after the arguments (`RESPECT NULLS` is the default).
+        ignore_nulls: bool,
+        /// The frame clause, if one is written.
+        frame: Option<WindowFrame>,
         /// Source span.
         span: Span,
     },
@@ -849,6 +851,32 @@ pub struct Join {
     pub condition: JoinCondition,
 }
 
+/// The rows of its partition that a window function reads for one row. Every
+/// frame starts at the start of the partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum WindowFrame {
+    /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, the default: up
+    /// to the last row that ties with the current one on ORDER BY, so the
+    /// whole partition without an ORDER BY.
+    Range,
+    /// `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: up to the current
+    /// row, even when later rows tie with it.
+    Rows,
+    /// `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`, in any unit:
+    /// the whole partition.
+    Partition,
+}
+
+impl fmt::Display for WindowFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            WindowFrame::Range => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            WindowFrame::Rows => "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            WindowFrame::Partition => "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        })
+    }
+}
+
 /// The type of a JOIN operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum JoinType {
@@ -1072,7 +1100,8 @@ impl fmt::Display for Expr {
                 args,
                 partition_by,
                 order_by,
-                rows_frame,
+                ignore_nulls,
+                frame,
                 ..
             } => {
                 write!(f, "{name}(")?;
@@ -1082,7 +1111,11 @@ impl fmt::Display for Expr {
                     }
                     write!(f, "{arg}")?;
                 }
-                write!(f, ") OVER (")?;
+                write!(f, ")")?;
+                if *ignore_nulls {
+                    write!(f, " IGNORE NULLS")?;
+                }
+                write!(f, " OVER (")?;
                 if !partition_by.is_empty() {
                     write!(f, "PARTITION BY ")?;
                     for (i, p) in partition_by.iter().enumerate() {
@@ -1114,8 +1147,8 @@ impl fmt::Display for Expr {
                         }
                     }
                 }
-                if *rows_frame {
-                    write!(f, " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")?;
+                if let Some(frame) = frame {
+                    write!(f, " {frame}")?;
                 }
                 write!(f, ")")
             }

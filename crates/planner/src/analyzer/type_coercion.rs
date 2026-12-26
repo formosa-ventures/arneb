@@ -485,11 +485,65 @@ fn analyze_window(
         {
             *expr = coerce_expr(expr.clone(), &input_schema, ctx)?;
         }
+        coerce_navigation_args(function, &input_schema, ctx)?;
     }
     Ok(LogicalPlan::Window {
         input: Box::new(input),
         functions,
     })
+}
+
+/// The bucket count of NTILE and the offset of LAG / LEAD are BIGINT, and the
+/// default of LAG / LEAD is unified with the value like two arms of a CASE.
+fn coerce_navigation_args(
+    function: &mut crate::plan::WindowFunctionDef,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<(), PlanError> {
+    let args = std::mem::take(&mut function.args);
+    let mut args = args.into_iter();
+    match function.name.as_str() {
+        "NTILE" => {
+            for buckets in args {
+                let buckets = record_and_annotate_parameter(buckets, &DataType::Int64, None, ctx)?;
+                function.args.push(buckets);
+            }
+        }
+        "LAG" | "LEAD" => {
+            let value = args.next();
+            let offset = args
+                .next()
+                .map(|o| record_and_annotate_parameter(o, &DataType::Int64, None, ctx))
+                .transpose()?;
+            let (value, default) = match (value, args.next()) {
+                (Some(value), Some(default)) => {
+                    let default = match plan_expr_type(&value, schema) {
+                        Some(ty) => record_and_annotate_parameter(default, &ty, None, ctx)?,
+                        None => default,
+                    };
+                    let PlanExpr::CaseExpr {
+                        operand,
+                        when_clauses,
+                        else_result,
+                        ..
+                    } = super::lag_case(value, default)
+                    else {
+                        unreachable!("lag_case returns a CASE");
+                    };
+                    let (_, arms, default) =
+                        unify_case(operand, when_clauses, else_result, schema, None)?;
+                    let value = arms.into_iter().next().map(|(_, value)| value);
+                    (value, default.map(|d| *d))
+                }
+                other => other,
+            };
+            function
+                .args
+                .extend(value.into_iter().chain(offset).chain(default));
+        }
+        _ => function.args.extend(args),
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3086,7 +3140,8 @@ mod tests {
                 args: vec![param(2)],
                 partition_by: vec![],
                 order_by: vec![],
-                rows_frame: false,
+                frame: arneb_sql_parser::ast::WindowFrame::Range,
+                ignore_nulls: false,
                 output_name: "s".into(),
             }],
         };
@@ -3147,7 +3202,8 @@ mod tests {
                     asc: true,
                     nulls_first: false,
                 }],
-                rows_frame: false,
+                frame: arneb_sql_parser::ast::WindowFrame::Range,
+                ignore_nulls: false,
                 output_name: "s".into(),
             }],
         };

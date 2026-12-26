@@ -1249,7 +1249,8 @@ impl<'a> QueryPlanner<'a> {
             args,
             partition_by,
             order_by,
-            rows_frame,
+            ignore_nulls,
+            frame,
             ..
         } = call
         else {
@@ -1259,12 +1260,16 @@ impl<'a> QueryPlanner<'a> {
         let arity_ok = match upper.as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" => args.is_empty(),
             "COUNT" => args.len() <= 1,
-            "SUM" | "AVG" | "MIN" | "MAX" => args.len() == 1,
+            "SUM" | "AVG" | "MIN" | "MAX" | "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => {
+                args.len() == 1
+            }
+            "LAG" | "LEAD" => (1..=3).contains(&args.len()),
             _ => {
                 return Err(PlanError::UnsupportedExpression {
                     message: format!(
                         "window function {name} is not supported (supported: ROW_NUMBER, \
-                         RANK, DENSE_RANK, SUM, AVG, COUNT, MIN, MAX)"
+                         RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, \
+                         AVG, COUNT, MIN, MAX)"
                     ),
                     location: None,
                 })
@@ -1275,11 +1280,29 @@ impl<'a> QueryPlanner<'a> {
                 "wrong number of arguments to window function {name}"
             )));
         }
+        let lag = matches!(upper.as_str(), "LAG" | "LEAD");
+        if *ignore_nulls && !lag && !matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE") {
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} does not take IGNORE NULLS"
+            )));
+        }
+        // As in Trino.
+        if lag && order_by.is_empty() {
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} requires an ORDER BY in its OVER clause"
+            )));
+        }
+        if lag && frame.is_some() {
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} does not take a frame clause (ROWS/RANGE/GROUPS ...)"
+            )));
+        }
 
         let mut fn_args = Vec::with_capacity(args.len());
         for a in args {
             fn_args.push(self.plan_expr(a, ctx).await?);
         }
+        check_navigation_args(&upper, &fn_args, ctx)?;
         let mut fn_partition = Vec::with_capacity(partition_by.len());
         for p in partition_by {
             fn_partition.push(self.plan_expr(p, ctx).await?);
@@ -1297,7 +1320,8 @@ impl<'a> QueryPlanner<'a> {
             args: fn_args,
             partition_by: fn_partition,
             order_by: fn_order,
-            rows_frame: *rows_frame,
+            frame: frame.unwrap_or(ast::WindowFrame::Range),
+            ignore_nulls: *ignore_nulls,
             output_name: call.to_string(),
         })
     }
@@ -4040,7 +4064,8 @@ fn wrap_matching_cte_with_window(
                     args: vec![spec.cte_col.clone()],
                     partition_by: Vec::new(),
                     order_by: Vec::new(),
-                    rows_frame: false,
+                    frame: ast::WindowFrame::Range,
+                    ignore_nulls: false,
                     output_name: "__cte_max".to_string(),
                 }],
             },
@@ -4840,6 +4865,42 @@ fn srf_not_supported_here(name: &str, span: Option<arneb_sql_parser::Span>) -> P
         ),
         location: span.map(|s| s.start),
     }
+}
+
+/// Checks the bucket count of NTILE and the offset of LAG / LEAD: integers,
+/// and the offset the same for every row, which bounds how far from the
+/// current row the operator has to look.
+fn check_navigation_args(
+    name: &str,
+    args: &[PlanExpr],
+    ctx: &PlanningContext,
+) -> Result<(), PlanError> {
+    let (what, arg) = match (name, args) {
+        ("NTILE", [buckets]) => ("the bucket count", buckets),
+        ("LAG" | "LEAD", [_, offset, ..]) => ("the offset", offset),
+        _ => return Ok(()),
+    };
+    let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+    let ty = crate::analyzer::plan_expr_type(arg, &schema);
+    if ty.as_ref().is_some_and(|t| {
+        !matches!(
+            t,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Null
+        )
+    }) {
+        return Err(PlanError::invalid_expression(format!(
+            "{what} of window function {name} must be an integer"
+        )));
+    }
+    let mut has_column = false;
+    crate::cost::visit_columns(arg, &mut |_, _| has_column = true);
+    if name != "NTILE" && has_column {
+        return Err(PlanError::UnsupportedExpression {
+            message: format!("{what} of window function {name} must be a constant, not a column"),
+            location: None,
+        });
+    }
+    Ok(())
 }
 
 /// Collects the window-function calls in `expr`.

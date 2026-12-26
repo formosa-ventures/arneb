@@ -475,6 +475,33 @@ pub fn is_volatile_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("random") || name.eq_ignore_ascii_case("rand")
 }
 
+/// Result type of `LAG` / `LEAD` over `args` (value, offset, default): the
+/// value's type, or the type a CASE with the value and the default as its
+/// arms has.
+pub(crate) fn lag_type(args: &[PlanExpr], schema: &[ColumnInfo]) -> DataType {
+    let ty = match args {
+        [value, _, default] => plan_expr_type(&lag_case(value.clone(), default.clone()), schema),
+        [value, ..] => plan_expr_type(value, schema),
+        [] => None,
+    };
+    ty.unwrap_or(DataType::Null)
+}
+
+/// A CASE whose arms are the value and the default of a `LAG` / `LEAD`; only
+/// its type matters.
+fn lag_case(value: PlanExpr, default: PlanExpr) -> PlanExpr {
+    let condition = PlanExpr::Literal {
+        value: ScalarValue::Boolean(true),
+        span: None,
+    };
+    PlanExpr::CaseExpr {
+        operand: None,
+        when_clauses: vec![(condition, value)],
+        else_result: Some(Box::new(default)),
+        span: None,
+    }
+}
+
 /// Minimal function return-type rules, mirroring
 /// `QueryPlanner::expr_to_column_info`. Only covers aggregates whose
 /// return type differs from the argument; scalar built-ins either

@@ -5091,12 +5091,25 @@ fn resolve_group_by_ordinals(body: &ast::SelectBody) -> Result<Vec<ast::Expr>, P
     Ok(out)
 }
 
+/// The most grouping sets one `ROLLUP` may have. Each set is an aggregation
+/// of its own that carries its keys, their types and their output columns,
+/// so the plan grows with the square of the number of keys: about 30 MB
+/// here, but over 1 GB at 2000 keys, none of it on the memory pool.
+const MAX_GROUPING_SETS: usize = 256;
+
 fn rollup_group_by_keys(group_by: &[ast::Expr]) -> Result<Option<Vec<ast::Expr>>, PlanError> {
     let [ast::Expr::Function { name, args, .. }] = group_by else {
         return Ok(None);
     };
     if !name.eq_ignore_ascii_case("ROLLUP") {
         return Ok(None);
+    }
+    let grouping_sets = args.len() + 1;
+    if grouping_sets > MAX_GROUPING_SETS {
+        return Err(PlanError::invalid_expression(format!(
+            "ROLLUP over {} keys has {grouping_sets} grouping sets, the limit is {MAX_GROUPING_SETS}",
+            args.len()
+        )));
     }
     args.iter()
         .map(|arg| match arg {
@@ -6012,6 +6025,24 @@ mod tests {
 
             assert!(!root.source_fragments.is_empty(), "{sql}");
         }
+    }
+
+    /// #603: a ROLLUP's plan grows with the square of its keys.
+    #[tokio::test]
+    async fn a_rollup_has_a_grouping_set_limit() {
+        let rollup = |keys: usize| {
+            let keys: Vec<String> = (0..keys).map(|i| format!("k + {i}")).collect();
+            format!(
+                "SELECT count(*) FROM (VALUES (1), (2)) t(k) GROUP BY ROLLUP ({})",
+                keys.join(", ")
+            )
+        };
+        assert!(plan_sql(&rollup(MAX_GROUPING_SETS - 1)).await.is_ok());
+        let error = plan_sql(&rollup(MAX_GROUPING_SETS)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid expression: ROLLUP over 256 keys has 257 grouping sets, the limit is 256"
+        );
     }
 
     async fn plan_q15_with_cte_window_gate(enabled: bool) -> LogicalPlan {

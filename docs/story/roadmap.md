@@ -9,7 +9,7 @@ the v0.3.x work.
 
 | Item | Status |
 |---|---|
-| Memory accounting | Under a per-query limit, aggregates, sorts, joins and window functions spill instead of failing, and since v0.3.6 set operations and the batches between operators count against it. The SF30 queries that used to run out of memory or fail under a limit now pass and match Trino. Left: spilling `DISTINCT` aggregates and set operations, counting the output of `GROUP BY ROLLUP`, and the SF100 spill smoke. See the [known limitations](/guide/production-checklist#_10-known-limitations). |
+| Memory accounting | Under a per-query limit, aggregates, sorts, joins and window functions spill instead of failing, and since v0.3.6 set operations and the batches between operators count against it. The SF30 queries that used to run out of memory or fail under a limit now pass and match Trino. Left: spilling `DISTINCT` aggregates and set operations, and the SF100 spill smoke. See the [known limitations](/guide/production-checklist#_10-known-limitations). |
 | Production on a real deployment | The [production checklist](/guide/production-checklist) exists; walking it on a real team deployment remains. |
 | Join pushdown | Done for `INNER` and key-only `LEFT` joins within one PostgreSQL or MySQL catalog ([PostgreSQL](/connectors/postgresql#join-pushdown), [MySQL](/connectors/mysql#join-pushdown), off by default there). Left: TopN over a pushed join, `RIGHT`/`FULL` joins. |
 

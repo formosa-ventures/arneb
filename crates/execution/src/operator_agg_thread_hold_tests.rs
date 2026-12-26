@@ -422,6 +422,7 @@ async fn ticks_while_output_runs(
         Box::new(source),
         pool,
         crate::agg_output::ProfileInfo {
+            op: "HashAggregateExec",
             started: std::time::Instant::now(),
             partition: 0,
             n_input_partitions: 1,
@@ -539,6 +540,7 @@ fn polls_of_output(
         Box::new(source),
         pool,
         crate::agg_output::ProfileInfo {
+            op: "HashAggregateExec",
             started: std::time::Instant::now(),
             partition: 0,
             n_input_partitions: 1,

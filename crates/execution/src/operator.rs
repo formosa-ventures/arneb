@@ -5,6 +5,7 @@
 //! into a tree by the physical planner in [`super::planner`].
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -2165,6 +2166,8 @@ pub(crate) struct HashAggregateExec {
 
 /// Runs every ROLLUP level over the same input stream. The channels hold at
 /// most one batch per level, so only aggregate group state grows with input.
+/// The output is built one batch at a time, level by level: together the
+/// levels' outputs grow with the square of the number of keys (#603).
 #[derive(Debug)]
 pub(crate) struct RollupAggregateExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
@@ -2188,6 +2191,7 @@ impl ExecutionPlan for RollupAggregateExec {
         &self,
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let started = Instant::now();
         let key_count = self.group_by.len();
         let input_schema = self.input.schema();
         let mut senders = Vec::with_capacity(key_count + 1);
@@ -2219,13 +2223,12 @@ impl ExecutionPlan for RollupAggregateExec {
                 receiver,
             });
             levels.push(async move {
-                let batches = if aggregate.has_distinct() {
+                let source = if aggregate.has_distinct() {
                     aggregate.execute_streaming(stream).await
                 } else {
                     aggregate.execute_streaming_batch_aware(stream).await
-                }?
-                .drain()?;
-                Ok::<_, ExecutionError>((keep, batches))
+                }?;
+                Ok::<_, ExecutionError>((keep, source))
             });
         }
 
@@ -2241,11 +2244,10 @@ impl ExecutionPlan for RollupAggregateExec {
             }
             Ok::<_, ExecutionError>(())
         };
-        let (produced, mut results) =
+        let (produced, levels) =
             futures::future::join(producer, futures::future::join_all(levels)).await;
-        if let Some(index) = results.iter().position(Result::is_err) {
-            return Err(results.swap_remove(index).unwrap_err());
-        }
+        // A level's own error comes first: it is why the producer stopped.
+        let mut levels = levels.into_iter().collect::<Result<VecDeque<_>, _>>()?;
         produced?;
         if grand_total_only_row {
             let one_row = RecordBatch::try_new_with_options(
@@ -2253,42 +2255,63 @@ impl ExecutionPlan for RollupAggregateExec {
                 Vec::new(),
                 &arrow::array::RecordBatchOptions::new().with_row_count(Some(1)),
             )?;
-            results.push(Ok((0, vec![one_row])));
+            levels.push_back((0, ReadyOutput::boxed(vec![one_row])));
         }
-        let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
-        let mut output = Vec::new();
-        for result in results {
-            let (keep, batches) = result?;
-            for batch in batches {
-                let row_count = batch.num_rows();
-                let mut cols = Vec::with_capacity(self.output_schema.len());
-                for index in 0..key_count {
-                    if index < keep {
-                        cols.push(batch.column(index).clone());
-                    } else {
-                        cols.push(arrow::array::new_null_array(
-                            arrow_schema.field(index).data_type(),
-                            row_count,
-                        ));
-                    }
-                }
-                for index in keep..batch.num_columns() {
-                    cols.push(batch.column(index).clone());
-                }
-                for index in 0..key_count {
-                    cols.push(
-                        Arc::new(Int64Array::from_value(i64::from(index >= keep), row_count))
-                            as ArrayRef,
-                    );
-                }
-                output.push(RecordBatch::try_new(arrow_schema.clone(), cols)?);
-            }
-        }
-        Ok(stream_from_batches(arrow_schema, output))
+        let schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
+        Ok(AggregateOutputStream::boxed(
+            schema.clone(),
+            Box::new(RollupOutput {
+                schema,
+                key_count,
+                levels,
+            }),
+            self.memory_pool.clone(),
+            ProfileInfo {
+                op: "RollupAggregateExec",
+                started,
+                partition: 0,
+                n_input_partitions: 1,
+            },
+        ))
     }
 
     fn display_name(&self) -> &str {
         "RollupAggregateExec"
+    }
+}
+
+/// The outputs of a ROLLUP's levels, finest first, each with the number of
+/// keys it groups by. A level's state is dropped with its last batch.
+struct RollupOutput {
+    schema: arrow::datatypes::SchemaRef,
+    key_count: usize,
+    levels: VecDeque<(usize, Box<dyn OutputSource>)>,
+}
+
+impl OutputSource for RollupOutput {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
+        while let Some((keep, source)) = self.levels.front_mut() {
+            let keep = *keep;
+            let Some(batch) = source.next_batch()? else {
+                self.levels.pop_front();
+                continue;
+            };
+            let rows = batch.num_rows();
+            let mut columns = Vec::with_capacity(self.schema.fields().len());
+            columns.extend_from_slice(&batch.columns()[..keep]);
+            // The rolled-up keys are NULL.
+            for field in &self.schema.fields()[keep..self.key_count] {
+                columns.push(arrow::array::new_null_array(field.data_type(), rows));
+            }
+            columns.extend_from_slice(&batch.columns()[keep..]);
+            // The GROUPING marker of each key.
+            for index in 0..self.key_count {
+                let marker = Int64Array::from_value(i64::from(index >= keep), rows);
+                columns.push(Arc::new(marker) as ArrayRef);
+            }
+            return Ok(Some(RecordBatch::try_new(self.schema.clone(), columns)?));
+        }
+        Ok(None)
     }
 }
 
@@ -2367,6 +2390,7 @@ impl ExecutionPlan for HashAggregateExec {
             source,
             self.memory_pool.clone(),
             ProfileInfo {
+                op: "HashAggregateExec",
                 started,
                 partition: _partition,
                 n_input_partitions: n,
@@ -2682,6 +2706,24 @@ fn group_state_heap_bytes(accs: &[Box<dyn Accumulator>]) -> usize {
 /// Total [`GroupedAccumulator::heap_bytes`] of an operator's accumulators.
 fn grouped_heap_bytes(accs: &[Box<dyn GroupedAccumulator>]) -> usize {
     accs.iter().map(|acc| acc.heap_bytes(0)).sum()
+}
+
+/// Reserves the state of an aggregate without `GROUP BY`. A state of a few
+/// numbers is recorded even when the pool is full: the spilling operator
+/// below it may hold the whole limit for a moment, and a query must not fail
+/// for the 8 bytes of a `count(*)`.
+fn reserve_single_group(
+    reservation: &mut crate::memory_pool::MemoryReservation,
+    bytes: usize,
+) -> Result<(), ExecutionError> {
+    const ALWAYS_GRANTED: usize = 4 << 10;
+    match reservation.try_resize(bytes) {
+        Err(ExecutionError::ResourceExhausted(_)) if bytes <= ALWAYS_GRANTED => {
+            reservation.grow(bytes.saturating_sub(reservation.size()));
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// Assigns the group ids of one batch while checking the pool: every 1024
@@ -3345,7 +3387,7 @@ impl HashAggregateExec {
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reservation.try_resize(grouped_heap_bytes(&accs))?;
+            reserve_single_group(&mut reservation, grouped_heap_bytes(&accs))?;
         }
 
         let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
@@ -4315,7 +4357,7 @@ async fn build_partial_groups_batch_aware(
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reservation.try_resize(grouped_heap_bytes(&accs))?;
+            reserve_single_group(&mut reservation, grouped_heap_bytes(&accs))?;
         }
         return Ok(PartialGroups {
             gbh,
@@ -8516,6 +8558,156 @@ mod tests {
             Err(other) => panic!("expected ResourceExhausted, got {other:?}"),
             Ok(_) => panic!("expected ResourceExhausted under a tight pool, got Ok"),
         }
+    }
+
+    /// The levels keep their state until their output, so together they can
+    /// fill the pool. The grand total cannot spill and still gets its few
+    /// bytes; one that is not small fails.
+    #[tokio::test]
+    async fn rollup_grand_total_fits_in_a_full_pool() {
+        use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        let run = |value: String| async move {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                ArrowDataType::Utf8,
+                false,
+            )]));
+            let values: ArrayRef = Arc::new(StringArray::from(vec![value]));
+            let column = PlanExpr::Column {
+                index: 0,
+                name: "a".to_string(),
+                span: None,
+            };
+            let info = |name: &str, data_type| ColumnInfo {
+                name: name.to_string(),
+                data_type,
+                nullable: true,
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let mut others = MemoryConsumer::new("others").register(pool.clone());
+            others.grow(1 << 20);
+            let rollup = RollupAggregateExec {
+                input: Arc::new(crate::test_support::CountingSource {
+                    batches: vec![RecordBatch::try_new(schema, vec![values]).unwrap()],
+                    execute_count: Default::default(),
+                }),
+                group_by: vec![PlanExpr::Literal {
+                    value: ScalarValue::Int64(1),
+                    span: None,
+                }],
+                aggr_exprs: vec![PlanExpr::Function {
+                    order_by: None,
+                    name: "MAX".to_string(),
+                    args: vec![column],
+                    distinct: false,
+                    span: None,
+                }],
+                output_schema: vec![
+                    info("k", DataType::Int64),
+                    info("m", DataType::Utf8),
+                    info("g", DataType::Int64),
+                ],
+                memory_pool: pool,
+            };
+            let batches = collect_stream(rollup.execute(0).await?).await;
+            Ok::<_, ExecutionError>(batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>())
+        };
+        assert_eq!(run("x".to_string()).await.unwrap(), 2);
+        assert!(matches!(
+            run("x".repeat(1 << 20)).await,
+            Err(ExecutionError::ResourceExhausted(_))
+        ));
+    }
+
+    /// The output is built as the consumer pulls: before its first batch the
+    /// pool holds the levels' state only, each level's state is released
+    /// with its last batch, and every level has its rows (#603).
+    #[tokio::test]
+    async fn rollup_streams_its_output_level_by_level() {
+        use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
+        const ROWS: i64 = 20_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", ArrowDataType::Int64, false),
+            Field::new("b", ArrowDataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..ROWS).map(|i| i % 10))) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(0..ROWS)),
+            ],
+        )
+        .unwrap();
+        let input: Arc<dyn ExecutionPlan> = Arc::new(crate::test_support::CountingSource {
+            batches: vec![batch],
+            execute_count: Default::default(),
+        });
+        let column = |index: usize| PlanExpr::Column {
+            index,
+            name: String::new(),
+            span: None,
+        };
+        let info = |name: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: DataType::Int64,
+            nullable: true,
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let rollup = RollupAggregateExec {
+            input,
+            group_by: vec![column(0), column(1)],
+            aggr_exprs: vec![PlanExpr::Function {
+                order_by: None,
+                name: "SUM".to_string(),
+                args: vec![column(1)],
+                distinct: false,
+                span: None,
+            }],
+            output_schema: ["a", "b", "s", "ga", "gb"].map(info).to_vec(),
+            memory_pool: pool.clone(),
+        };
+        let mut stream = rollup.execute(0).await.unwrap();
+        let state = pool.reserved();
+        assert!(state > 0);
+        // (level's grouping markers, rows, sum of the sums)
+        let mut levels: Vec<((i64, i64), usize, i64)> = Vec::new();
+        let mut finest_done = None;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            let col = |i: usize| {
+                batch
+                    .column(i)
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+            };
+            let level = (col(3).value(0), col(4).value(0));
+            assert!(col(3).values().iter().all(|&g| g == level.0));
+            assert!(col(4).values().iter().all(|&g| g == level.1));
+            assert_eq!(col(0).null_count() > 0, level.0 == 1);
+            assert_eq!(col(1).null_count() > 0, level.1 == 1);
+            let sum: i64 = col(2).values().iter().sum();
+            match levels.last_mut() {
+                Some(last) if last.0 == level => {
+                    last.1 += batch.num_rows();
+                    last.2 += sum;
+                }
+                _ => levels.push((level, batch.num_rows(), sum)),
+            }
+            if level.0 + level.1 == 1 {
+                finest_done.get_or_insert(pool.reserved());
+            }
+        }
+        let total = ROWS * (ROWS - 1) / 2;
+        assert_eq!(
+            levels,
+            [
+                ((0, 0), ROWS as usize, total),
+                ((0, 1), 10, total),
+                ((1, 1), 1, total)
+            ]
+        );
+        // The finest level holds nearly all of the state.
+        assert!(finest_done.unwrap() < state / 10);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

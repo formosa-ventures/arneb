@@ -32,14 +32,6 @@ async fn declared_float_widths_survive_describe_and_bind() {
     assert_eq!(stmt.columns()[1].type_(), &Type::FLOAT8);
 
     let row = client
-        .query_one(&stmt, &[&1.25f32, &1.25f64])
-        .await
-        .unwrap();
-
-    assert_eq!(row.get::<_, f32>(0), 1.25);
-    assert_eq!(row.get::<_, f64>(1), 1.25);
-
-    let row = client
         .query_one(&stmt, &[&None::<f32>, &None::<f64>])
         .await
         .unwrap();
@@ -74,6 +66,7 @@ async fn float_limits_round_trip_in_both_formats() {
             (-0.0, -0.0, "-0e-60", "-0.0e500"),
         ] {
             let binary = client.query_one(&stmt, &[&x, &y]).await.unwrap();
+
             let text = client
                 .query_one(&stmt, &[&TextParam(text_x), &TextParam(text_y)])
                 .await
@@ -173,6 +166,32 @@ async fn text_float_and_inferred_binary_operand_share_the_declared_width() {
 }
 
 #[tokio::test]
+async fn inferred_float_text_uses_the_described_range() {
+    let client = client().await;
+
+    let stmt = client
+        .prepare_typed("SELECT $1 + $2", &[Type::FLOAT4, unspecified()])
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[Type::FLOAT4, Type::FLOAT4]);
+
+    let row = client
+        .query_one(&stmt, &[&1.25f32, &TextParam("2.5")])
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, f32>(0), 3.75);
+
+    let err = client
+        .query_one(&stmt, &[&1.25f32, &TextParam("1e40")])
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), Some(&SqlState::NUMERIC_VALUE_OUT_OF_RANGE));
+}
+
+#[tokio::test]
 async fn unspecified_and_integer_parameters_keep_their_inferred_types() {
     let client = client().await;
 
@@ -226,20 +245,34 @@ async fn explicit_infinity_and_nan_are_valid_float_inputs() {
         .unwrap();
 
     for (text, value) in [("Infinity", f32::INFINITY), ("-inf", f32::NEG_INFINITY)] {
-        let row = client
+        let binary = client
+            .query_one(&stmt, &[&value, &f64::from(value)])
+            .await
+            .unwrap();
+
+        let text = client
             .query_one(&stmt, &[&TextParam(text), &TextParam(text)])
             .await
             .unwrap();
 
-        assert_eq!(row.get::<_, f32>(0), value);
-        assert_eq!(row.get::<_, f64>(1), f64::from(value));
+        for row in [binary, text] {
+            assert_eq!(row.get::<_, f32>(0), value);
+            assert_eq!(row.get::<_, f64>(1), f64::from(value));
+        }
     }
 
-    let row = client
+    let binary = client
+        .query_one(&stmt, &[&f32::NAN, &f64::NAN])
+        .await
+        .unwrap();
+
+    let text = client
         .query_one(&stmt, &[&TextParam("NaN"), &TextParam("NaN")])
         .await
         .unwrap();
 
-    assert!(row.get::<_, f32>(0).is_nan());
-    assert!(row.get::<_, f64>(1).is_nan());
+    for row in [binary, text] {
+        assert!(row.get::<_, f32>(0).is_nan());
+        assert!(row.get::<_, f64>(1).is_nan());
+    }
 }

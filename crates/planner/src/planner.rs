@@ -470,7 +470,8 @@ impl<'a> QueryPlanner<'a> {
         self
     }
 
-    /// Set client-declared parameter types by 1-based placeholder index.
+    /// Seed planning with client-declared types keyed by 1-based placeholder
+    /// index. The analyzer can infer missing types from these declarations.
     pub fn with_parameter_types(
         mut self,
         types: std::collections::HashMap<usize, DataType>,
@@ -550,7 +551,11 @@ impl<'a> QueryPlanner<'a> {
             ctx.param_types
                 .extend(params.iter().map(|(&i, ty)| (i, ty.clone())));
         }
-        ctx.param_types.extend(self.declared_param_types.clone());
+
+        for (&index, ty) in &self.declared_param_types {
+            ctx.param_types.insert(index, ty.clone());
+        }
+
         // Populate per-query statistics for cost-based passes. Walks
         // every `TableScan` in the plan, asks each `TableProvider` for
         // its statistics, and seeds `AnalyzerContext::catalog_stats`.
@@ -7912,6 +7917,7 @@ mod tests {
         let planner = QueryPlanner::new(&catalog)
             .for_describe()
             .with_parameter_types([(1, DataType::Float32)].into());
+
         let stmt = arneb_sql_parser::parse("SELECT $1 AS x, $1 = $2 AS same LIMIT $3").unwrap();
 
         let (plan, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();

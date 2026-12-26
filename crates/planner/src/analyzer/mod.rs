@@ -158,19 +158,25 @@ fn plan_node_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
             if is_boolean_result_op(op) {
                 Some(DataType::Boolean)
             } else {
-                // Projection types are computed before infer_parameter_pair.
+                // The projection schema is built before infer_parameter_pair.
                 // In $1 + $2 a declared float supplies the missing operand type.
-                let (lt, rt) = match (plan_expr_type(left, schema), plan_expr_type(right, schema)) {
-                    (Some(lt), Some(rt)) => (lt, rt),
-                    (Some(ty @ (DataType::Float32 | DataType::Float64)), None)
-                    | (None, Some(ty @ (DataType::Float32 | DataType::Float64)))
-                        if matches!(left.as_ref(), PlanExpr::Parameter { .. })
-                            && matches!(right.as_ref(), PlanExpr::Parameter { .. }) =>
-                    {
-                        (ty.clone(), ty)
+                if let (
+                    PlanExpr::Parameter { type_hint: lt, .. },
+                    PlanExpr::Parameter { type_hint: rt, .. },
+                ) = (left.as_ref(), right.as_ref())
+                {
+                    match (lt, rt) {
+                        (Some(ty @ (DataType::Float32 | DataType::Float64)), None)
+                        | (None, Some(ty @ (DataType::Float32 | DataType::Float64))) => {
+                            return Some(ty.clone());
+                        }
+                        _ => {}
                     }
-                    _ => return None,
-                };
+                }
+
+                let lt = plan_expr_type(left, schema)?;
+                let rt = plan_expr_type(right, schema)?;
+
                 arithmetic_type(op, left, lt, right, rt)
             }
         }

@@ -201,8 +201,10 @@ subscripts, field access, untyped literals) and
 - **Float parameters.** For a parameter declared as `float4` or `float8`,
   `SELECT $1` returns the same type. In `SELECT $1 + $2`, a single declared
   float type determines the other parameter's type and the result type.
+  Bind uses that precision for both text and binary operands.
   An explicit cast leaves the parameter's input type unchanged.
-  Text and binary inputs preserve negative zero. A finite text
+  Text and binary inputs preserve negative zero and accept `NaN`,
+  `Infinity` and `-Infinity`. A finite text
   value that rounds to infinity or a nonzero value that rounds to zero
   returns SQLSTATE `22003`. Invalid float text returns `22P02`.
   When comparing a `float8` parameter with a `decimal` column or inserting

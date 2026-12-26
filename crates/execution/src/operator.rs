@@ -2708,6 +2708,24 @@ fn grouped_heap_bytes(accs: &[Box<dyn GroupedAccumulator>]) -> usize {
     accs.iter().map(|acc| acc.heap_bytes(0)).sum()
 }
 
+/// Reserves the state of an aggregate without `GROUP BY`. A state of a few
+/// numbers is recorded even when the pool is full: the spilling operator
+/// below it may hold the whole limit for a moment, and a query must not fail
+/// for the 8 bytes of a `count(*)`.
+fn reserve_single_group(
+    reservation: &mut crate::memory_pool::MemoryReservation,
+    bytes: usize,
+) -> Result<(), ExecutionError> {
+    const ALWAYS_GRANTED: usize = 4 << 10;
+    match reservation.try_resize(bytes) {
+        Err(ExecutionError::ResourceExhausted(_)) if bytes <= ALWAYS_GRANTED => {
+            reservation.grow(bytes.saturating_sub(reservation.size()));
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// Assigns the group ids of one batch while checking the pool: every 1024
 /// rows as the key table grows, so a large batch cannot allocate its whole
 /// table before the limit is noticed, then for the batch's projected
@@ -2766,21 +2784,6 @@ fn settle_admitted(
         }
         other => other,
     }
-}
-
-/// Reserves the state of an aggregate without GROUP BY. It is one group, so
-/// it cannot spill, and most of the time it is a few bytes: like a grace
-/// partition it goes past a full pool up to a small bound, or whatever else
-/// fills the pool (the other levels of a ROLLUP, a join) would fail it.
-fn reserve_global_state(
-    reservation: &mut crate::memory_pool::MemoryReservation,
-    accs: &[Box<dyn GroupedAccumulator>],
-) -> Result<(), ExecutionError> {
-    crate::agg_state_grace::reserve_partition(
-        reservation,
-        grouped_heap_bytes(accs),
-        crate::agg_state_grace::partition_bound(0),
-    )
 }
 
 /// A table of the first `admitted` groups of `gbh`, with the same ids
@@ -3384,7 +3387,7 @@ impl HashAggregateExec {
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reserve_global_state(&mut reservation, &accs)?;
+            reserve_single_group(&mut reservation, grouped_heap_bytes(&accs))?;
         }
 
         let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
@@ -4354,7 +4357,7 @@ async fn build_partial_groups_batch_aware(
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reserve_global_state(&mut reservation, &accs)?;
+            reserve_single_group(&mut reservation, grouped_heap_bytes(&accs))?;
         }
         return Ok(PartialGroups {
             gbh,

@@ -3109,6 +3109,9 @@ fn a_join_on_the_returns_side_stays_above_a_filtered_left_join() {
 // of 13.4, and TPC-H q21 ran a worker out of memory (it peaked at 19.9 GB and
 // died mid-stream, so the query failed with a body error; no planner or
 // execution error). So only a build that reads a join is reduced.
+//
+// q95's builds no longer read a join: both of its joins keep one side only and
+// are planned as semi joins (`semi_join_build_keeps_one_side.rs`).
 
 /// The optimized logical plan of each named benchmark query.
 fn benchmark_logical_plans(
@@ -3207,7 +3210,7 @@ fn distinct_steps(plan: &LogicalPlan) -> usize {
 
 #[test]
 fn a_semi_or_anti_join_build_that_reads_a_join_starts_with_its_distinct_rows() {
-    for (name, plan) in benchmark_logical_plans("tpcds", &["q10", "q35", "q69", "q95"]) {
+    for (name, plan) in benchmark_logical_plans("tpcds", &["q10", "q35", "q69"]) {
         let builds: Vec<_> = semi_and_anti_builds(&plan)
             .into_iter()
             .filter(|build| reads_a_join(build))

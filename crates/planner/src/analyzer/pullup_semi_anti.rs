@@ -472,7 +472,7 @@ fn join_is_many_to_one(
     ok
 }
 
-fn split_and_atoms(expr: &PlanExpr) -> Vec<PlanExpr> {
+pub(super) fn split_and_atoms(expr: &PlanExpr) -> Vec<PlanExpr> {
     match expr {
         PlanExpr::BinaryOp {
             left,

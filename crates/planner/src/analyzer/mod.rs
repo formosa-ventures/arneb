@@ -42,6 +42,7 @@ pub mod narrow_keys;
 pub mod predicate_pushdown;
 pub mod pullup_semi_anti;
 pub mod remote_join_pushdown;
+pub mod semi_join_build_one_side;
 pub mod semi_join_dedup;
 pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
@@ -59,6 +60,7 @@ pub use narrow_keys::{narrow_keys_enabled, NarrowKeys};
 pub use predicate_pushdown::PredicatePushdown;
 pub use pullup_semi_anti::PullupSemiAnti;
 pub use remote_join_pushdown::RemoteJoinPushdown;
+pub use semi_join_build_one_side::SemiJoinBuildOneSide;
 pub use semi_join_dedup::SemiJoinDedupBuild;
 pub use semi_join_reduction::SemiJoinReduction;
 pub use semi_join_to_inner::SemiJoinToInnerJoin;
@@ -985,9 +987,11 @@ impl Analyzer {
     /// JoinReorder so the cost-based DP sees post-pushdown leaf
     /// cardinalities (e.g., `WHERE r_name = 'AMERICA'` collapses
     /// `region` from 5 rows to 1 before the reorder picks an order).
-    /// Later passes include [`SemiJoinDedupBuild`], which runs after
+    /// Later passes include [`SemiJoinBuildOneSide`], which turns an inner
+    /// join in a semi or anti join build into a semi join when only one of
+    /// its sides is read, and then [`SemiJoinDedupBuild`], which runs after
     /// [`MinimalJoinCarry`] and reduces semi and anti join builds that
-    /// read a join to distinct rows.
+    /// still read a join to distinct rows.
     pub fn default_pipeline() -> Self {
         // Pipeline ordering:
         //   1. TypeCoercion              — align operand types
@@ -1002,7 +1006,10 @@ impl Analyzer {
         //   4. JoinReorder               — cost-based Selinger DP on the
         //                                   (now possibly enlarged) inner-
         //                                   join chain
-        //   5. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
+        //   5. SemiJoinBuildOneSide      — after JoinReorder: an inner join
+        //                                   in a semi or anti join build with
+        //                                   one side read becomes a semi join
+        //   6. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
         //                                   or anti join build that reads a
         //                                   join becomes the distinct rows
         //                                   of the columns the join reads
@@ -1029,6 +1036,8 @@ impl Analyzer {
             Box::new(PullupSemiAnti::new()),
             Box::new(DecorrelateExists::new()),
             Box::new(MinimalJoinCarry::new()),
+            // Runs after JoinReorder so the joins keep its order.
+            Box::new(SemiJoinBuildOneSide::new()),
             Box::new(SemiJoinDedupBuild::new()),
             // Runs after JoinReorder (it merges the same-database pairs the
             // reorder made adjacent) and before AssignDynamicFilterIds (a

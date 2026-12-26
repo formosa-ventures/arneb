@@ -21,6 +21,7 @@ use futures::StreamExt;
 use crate::coop::TimeSlice;
 use crate::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use crate::operator::ExecutionPlan;
+use crate::spill::{PartitionedSpillWriter, SpillFile};
 
 fn build_schema(cols: &[ColumnInfo]) -> Arc<Schema> {
     let fields: Vec<arrow::datatypes::Field> = cols
@@ -72,13 +73,50 @@ impl BitSet {
 /// counted by allocated capacity, not length, and each growth is reserved
 /// before it is made. While a `Vec` or the table reallocates, the old and
 /// the new allocation are both live, so the reservation briefly holds both.
-/// A refused growth fails with the pool's `ResourceExhausted` error
-/// (SQLSTATE `53200`); the set does not spill. The reservation is released
-/// when the set is dropped, i.e. when the operator's stream ends or is
-/// dropped.
+/// A refused growth leaves the set as it is and makes it `full`: from then on
+/// it only answers which rows it has, and [`Pass`] writes the others to disk.
+/// The reservation is released when the set is dropped, i.e. when the
+/// operator's stream ends or is dropped.
 struct RowSet {
     storage: RowSetStorage,
+    budget: Budget,
+    /// The pool refused to let the set grow.
+    full: bool,
+}
+
+/// Bytes a set may take even when the pool is full, so that every pass over
+/// spilled rows makes progress.
+const MIN_SET_BYTES: usize = 256 << 10;
+
+/// A set's reservation, with what it may take past a refusal.
+struct Budget {
     reservation: MemoryReservation,
+    /// Growth up to this total is recorded even if the pool refuses it.
+    floor: usize,
+}
+
+impl Budget {
+    fn try_grow(&mut self, bytes: usize) -> Result<(), ExecutionError> {
+        match self.reservation.try_grow(bytes) {
+            Err(ExecutionError::ResourceExhausted(_))
+                if self.reservation.size().saturating_add(bytes) <= self.floor =>
+            {
+                self.reservation.grow(bytes);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+
+/// What [`RowSet::process`] found about one input row.
+enum Outcome {
+    /// Not seen before; it is in the set now.
+    New,
+    /// Equal to the row with this id.
+    Found(u32),
+    /// Not in the set, and not added to it. Carries the row's hash.
+    Missing(u64),
 }
 
 /// Smallest allocation, in bytes, a reserved `Vec` growth asks for, so a
@@ -86,7 +124,7 @@ struct RowSet {
 const MIN_RESERVED_GROWTH_BYTES: usize = 1024;
 
 /// Grows `v` to hold `additional` more elements, reserving the new
-/// allocation in `reservation` before making it.
+/// allocation in `budget` before making it.
 ///
 /// Doubles like `Vec` does, but explicitly, so the reserved bytes equal the
 /// capacity. During the reallocation the old and the new buffer coexist, so
@@ -94,7 +132,7 @@ const MIN_RESERVED_GROWTH_BYTES: usize = 1024;
 fn grow_vec_reserved<T>(
     v: &mut Vec<T>,
     additional: usize,
-    reservation: &mut MemoryReservation,
+    budget: &mut Budget,
 ) -> Result<(), ExecutionError> {
     if v.capacity() - v.len() >= additional {
         return Ok(());
@@ -104,12 +142,12 @@ fn grow_vec_reserved<T>(
     let new_cap = (v.len() + additional)
         .max(old_cap.saturating_mul(2))
         .max(MIN_RESERVED_GROWTH_BYTES / elem);
-    reservation.try_grow(new_cap * elem)?;
+    budget.try_grow(new_cap * elem)?;
     v.reserve_exact(new_cap - v.len());
-    reservation.shrink(old_cap * elem);
+    budget.reservation.shrink(old_cap * elem);
     // `reserve_exact` may round up; the memory already exists, so count it.
     if v.capacity() > new_cap {
-        reservation.grow((v.capacity() - new_cap) * elem);
+        budget.reservation.grow((v.capacity() - new_cap) * elem);
     }
     Ok(())
 }
@@ -123,14 +161,15 @@ fn grow_vec_reserved<T>(
 fn grow_table_reserved(
     table: &mut hashbrown::HashTable<u32>,
     hashes: &[u64],
-    reservation: &mut MemoryReservation,
+    budget: &mut Budget,
 ) -> Result<(), ExecutionError> {
     if table.len() < table.capacity() {
         return Ok(());
     }
     let old = table.allocation_size();
     let estimate = old.saturating_mul(2).max(MIN_RESERVED_GROWTH_BYTES);
-    reservation.try_grow(estimate)?;
+    budget.try_grow(estimate)?;
+    let reservation = &mut budget.reservation;
     table.reserve(1, |&id| hashes[id as usize]);
     let new = table.allocation_size();
     reservation.shrink(old);
@@ -168,30 +207,35 @@ enum RowSetStorage {
 
 /// Re-counts the encoder (`converter` + `scratch`) after `scratch` was
 /// filled. The encoding is already done by then: its size is only known
-/// afterwards, and it is bounded by one input batch.
+/// afterwards, and it is bounded by one input batch. So it is recorded even
+/// if the pool is full.
 fn sync_encoder_bytes(
     converter: &RowConverter,
     scratch: &Rows,
     encoder_bytes: &mut usize,
     reservation: &mut MemoryReservation,
-) -> Result<(), ExecutionError> {
+) {
     let now = converter.size() + scratch.size();
     if now > *encoder_bytes {
-        reservation.try_grow(now - *encoder_bytes)?;
+        reservation.grow(now - *encoder_bytes);
     } else {
         reservation.shrink(*encoder_bytes - now);
     }
     *encoder_bytes = now;
-    Ok(())
 }
 
 impl RowSet {
     /// Creates an empty set whose memory is reserved in `reservation`.
     fn new(schema: &Schema, reservation: MemoryReservation) -> Result<Self, ExecutionError> {
+        let mut budget = Budget {
+            reservation,
+            floor: MIN_SET_BYTES,
+        };
         if schema.fields().is_empty() {
             return Ok(Self {
                 storage: RowSetStorage::ZeroCol { present: false },
-                reservation,
+                budget,
+                full: false,
             });
         }
         let state = RandomState::with_seeds(
@@ -207,11 +251,15 @@ impl RowSet {
             .collect();
         let converter = RowConverter::new(fields)?;
         let scratch = converter.empty_rows(0, 0);
-        let mut reservation = reservation;
         let mut encoder_bytes = 0;
-        sync_encoder_bytes(&converter, &scratch, &mut encoder_bytes, &mut reservation)?;
+        sync_encoder_bytes(
+            &converter,
+            &scratch,
+            &mut encoder_bytes,
+            &mut budget.reservation,
+        );
         let mut offsets = Vec::new();
-        grow_vec_reserved(&mut offsets, 1, &mut reservation)?;
+        grow_vec_reserved(&mut offsets, 1, &mut budget)?;
         offsets.push(0);
         Ok(Self {
             storage: RowSetStorage::Flat {
@@ -224,19 +272,25 @@ impl RowSet {
                 state,
                 encoder_bytes,
             },
-            reservation,
+            budget,
+            full: false,
         })
     }
 
-    /// Reserves `bytes` the caller is about to allocate for state that lives
-    /// as long as the set (INTERSECT's emitted bitset).
-    fn try_reserve_extra(&mut self, bytes: usize) -> Result<(), ExecutionError> {
-        self.reservation.try_grow(bytes)
+    /// Counts `bytes` of state that lives as long as the set (INTERSECT's
+    /// emitted bitset: one bit per row). Recorded even if the pool is full.
+    fn reserve_extra(&mut self, bytes: usize) {
+        self.budget.reservation.grow(bytes);
     }
 
     #[cfg(test)]
     fn reserved_bytes(&self) -> usize {
-        self.reservation.size()
+        self.budget.reservation.size()
+    }
+
+    #[cfg(test)]
+    fn insert_batch(&mut self, cols: &[ArrayRef], num_rows: usize) -> Result<(), ExecutionError> {
+        self.process(cols, num_rows, true, |_, _| {})
     }
 
     fn len(&self) -> usize {
@@ -246,42 +300,36 @@ impl RowSet {
         }
     }
 
-    /// Inserts all rows from `cols` into the set without recording indices.
-    fn insert_batch(&mut self, cols: &[ArrayRef], num_rows: usize) -> Result<(), ExecutionError> {
-        self.insert_batch_with(cols, num_rows, |_| {})
-    }
-
-    /// Inserts all rows from `cols` and pushes the row index of each newly
-    /// inserted row into `out_indices`.
-    fn insert_batch_collecting_new(
+    /// Looks every row of `cols` up and tells `on_row` what it found, in row
+    /// order. With `insert`, unknown rows are added until the pool refuses.
+    fn process<F>(
         &mut self,
         cols: &[ArrayRef],
         num_rows: usize,
-        out_indices: &mut Vec<u32>,
-    ) -> Result<(), ExecutionError> {
-        out_indices.clear();
-        self.insert_batch_with(cols, num_rows, |row| out_indices.push(row))
-    }
-
-    fn insert_batch_with<F>(
-        &mut self,
-        cols: &[ArrayRef],
-        num_rows: usize,
-        mut on_new: F,
+        insert: bool,
+        mut on_row: F,
     ) -> Result<(), ExecutionError>
     where
-        F: FnMut(u32),
+        F: FnMut(u32, Outcome),
     {
         if num_rows == 0 {
             return Ok(());
         }
-        let reservation = &mut self.reservation;
-        match &mut self.storage {
+        let Self {
+            storage,
+            budget,
+            full,
+        } = self;
+        match storage {
+            // All rows are equal: the first one speaks for the batch.
             RowSetStorage::ZeroCol { present } => {
-                if !*present {
-                    *present = true;
-                    on_new(0);
-                }
+                let outcome = match (*present, insert) {
+                    (true, _) => Outcome::Found(0),
+                    (false, true) => Outcome::New,
+                    (false, false) => Outcome::Missing(0),
+                };
+                *present |= insert;
+                on_row(0, outcome);
                 Ok(())
             }
             RowSetStorage::Flat {
@@ -298,103 +346,371 @@ impl RowSet {
                 converter.append(scratch, cols).map_err(|e| {
                     ExecutionError::InvalidOperation(format!("RowConverter encode: {e}"))
                 })?;
-                sync_encoder_bytes(converter, scratch, encoder_bytes, reservation)?;
+                sync_encoder_bytes(converter, scratch, encoder_bytes, &mut budget.reservation);
                 for i in 0..num_rows {
                     let row = scratch.row(i);
                     let row_bytes: &[u8] = row.as_ref();
                     let hash = state.hash_one(row_bytes);
-                    grow_table_reserved(table, hashes, reservation)?;
-                    let offsets_ref = &*offsets;
-                    let buffer_ref = &*buffer;
-                    let hashes_ref = &*hashes;
-                    if let hashbrown::hash_table::Entry::Vacant(v) = table.entry(
-                        hash,
-                        |&id| {
+                    let found = table
+                        .find(hash, |&id| {
                             let idx = id as usize;
-                            &buffer_ref[offsets_ref[idx]..offsets_ref[idx + 1]] == row_bytes
-                        },
-                        |&id| hashes_ref[id as usize],
-                    ) {
-                        let id = u32::try_from(hashes.len()).map_err(|_| {
-                            ExecutionError::InvalidOperation(
-                                "set operation distinct row count exceeded u32::MAX".to_string(),
-                            )
-                        })?;
-                        grow_vec_reserved(buffer, row_bytes.len(), reservation)?;
-                        grow_vec_reserved(offsets, 1, reservation)?;
-                        grow_vec_reserved(hashes, 1, reservation)?;
-                        buffer.extend_from_slice(row_bytes);
-                        offsets.push(buffer.len());
-                        hashes.push(hash);
-                        v.insert(id);
-                        on_new(i as u32);
+                            &buffer[offsets[idx]..offsets[idx + 1]] == row_bytes
+                        })
+                        .copied();
+                    if let Some(id) = found {
+                        on_row(i as u32, Outcome::Found(id));
+                        continue;
                     }
+                    if !insert || *full {
+                        on_row(i as u32, Outcome::Missing(hash));
+                        continue;
+                    }
+                    let id = u32::try_from(hashes.len()).map_err(|_| {
+                        ExecutionError::InvalidOperation(
+                            "set operation distinct row count exceeded u32::MAX".to_string(),
+                        )
+                    })?;
+                    // An empty set takes one row of any size, or spilling a
+                    // row larger than the floor would never end.
+                    budget.floor = if id == 0 { usize::MAX } else { MIN_SET_BYTES };
+                    let room = grow_table_reserved(table, hashes, budget)
+                        .and_then(|()| grow_vec_reserved(buffer, row_bytes.len(), budget))
+                        .and_then(|()| grow_vec_reserved(offsets, 1, budget))
+                        .and_then(|()| grow_vec_reserved(hashes, 1, budget));
+                    match room {
+                        Ok(()) => {}
+                        Err(ExecutionError::ResourceExhausted(_)) => {
+                            *full = true;
+                            on_row(i as u32, Outcome::Missing(hash));
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    buffer.extend_from_slice(row_bytes);
+                    offsets.push(buffer.len());
+                    hashes.push(hash);
+                    table.insert_unique(hash, id, |&id| hashes[id as usize]);
+                    on_row(i as u32, Outcome::New);
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+/// Partitions a pass writes the rows it cannot hold to.
+const SPILL_PARTITIONS: usize = 16;
+
+/// The partition of a row at spill `level`. Each level mixes the hash
+/// differently, so the rows of one partition spread again when it spills.
+fn spill_partition(hash: u64, level: u32) -> usize {
+    let mut x = hash ^ u64::from(level + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) % SPILL_PARTITIONS as u64) as usize
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOp {
+    /// Only has a left side.
+    Distinct,
+    Intersect,
+    Except,
+}
+
+/// What stays the same over all passes of one operator.
+struct SetOpContext {
+    op: SetOp,
+    /// Name of the memory consumer.
+    consumer: &'static str,
+    schema: Arc<Schema>,
+    /// `schema` with every column nullable: the right side may hold NULLs in
+    /// a column that is not nullable on the left.
+    spill_schema: Arc<Schema>,
+    memory_pool: Arc<dyn MemoryPool>,
+}
+
+impl SetOpContext {
+    fn new(
+        op: SetOp,
+        consumer: &'static str,
+        schema: Arc<Schema>,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Self {
+        let nullable: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect();
+        Self {
+            op,
+            consumer,
+            schema,
+            spill_schema: Arc::new(Schema::new(nullable)),
+            memory_pool,
+        }
+    }
+}
+
+/// Rows of both sides that a pass wrote to one partition.
+struct SpilledPartition {
+    right: Option<SpillFile>,
+    left: SpillFile,
+    level: u32,
+}
+
+/// One pass of a set operation: all of its right rows, then its left rows.
+///
+/// The right rows go into the set. DISTINCT and EXCEPT add the left rows to
+/// it as well and return those that were new; INTERSECT returns the first
+/// left row that matches each right row.
+///
+/// When the pool refuses to let the set grow, it stays as it is and still
+/// settles the rows it holds. Every other row is written to one of
+/// [`SPILL_PARTITIONS`] files by hash, left rows and right rows apart, and
+/// each pair of files is a pass of its own afterwards. A row in the set is
+/// in no file, so no row is returned twice.
+struct Pass {
+    context: Arc<SetOpContext>,
+    level: u32,
+    set: RowSet,
+    right: Option<PartitionedSpillWriter>,
+    left: Option<PartitionedSpillWriter>,
+    /// INTERSECT: the rows of the set returned so far, and how many are not.
+    emitted: BitSet,
+    remaining: usize,
+}
+
+impl Pass {
+    fn new(context: &Arc<SetOpContext>, level: u32) -> Result<Self, ExecutionError> {
+        let reservation = MemoryConsumer::new(context.consumer)
+            .with_can_spill(true)
+            .register(context.memory_pool.clone());
+        Ok(Self {
+            context: Arc::clone(context),
+            level,
+            set: RowSet::new(&context.schema, reservation)?,
+            right: None,
+            left: None,
+            emitted: BitSet::new(0),
+            remaining: 0,
+        })
+    }
+
+    fn add_right(&mut self, batch: &RecordBatch) -> Result<(), ExecutionError> {
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            return Ok(());
+        }
+        let cols = normalize_columns(batch, &self.context.schema)?;
+        let mut spilled = SpilledRows::default();
+        self.set.process(&cols, num_rows, true, |row, outcome| {
+            if let Outcome::Missing(hash) = outcome {
+                spilled.push(row, hash, self.level);
+            }
+        })?;
+        spilled.write(
+            &mut self.right,
+            &self.context,
+            "set_op_right",
+            &cols,
+            num_rows,
+        )
+    }
+
+    /// Call between the last right row and the first left row.
+    fn finish_right(&mut self) {
+        if self.context.op == SetOp::Intersect {
+            self.remaining = self.set.len();
+            self.set.reserve_extra(BitSet::bytes_for(self.remaining));
+            self.emitted = BitSet::new(self.remaining);
         }
     }
 
-    /// Probes `cols` against this set, pushing the row index of each row that
-    /// matches an entry not yet marked in `emitted` (marking it as emitted and
-    /// decrementing `remaining`).
-    fn probe_batch_first_matches(
-        &mut self,
-        cols: &[ArrayRef],
-        num_rows: usize,
-        emitted: &mut BitSet,
-        remaining: &mut usize,
-        out_indices: &mut Vec<u32>,
-    ) -> Result<(), ExecutionError> {
-        out_indices.clear();
-        if num_rows == 0 || *remaining == 0 {
-            return Ok(());
+    /// Returns the rows of `batch` that are in the result, unless there are
+    /// none (or it is not known yet).
+    fn add_left(&mut self, batch: &RecordBatch) -> Result<Option<RecordBatch>, ExecutionError> {
+        let num_rows = batch.num_rows();
+        let intersect = self.context.op == SetOp::Intersect;
+        // A right row on disk may equal any left row that is not in the set.
+        let right_spilled = self.right.is_some();
+        if num_rows == 0 || (intersect && self.remaining == 0 && !right_spilled) {
+            return Ok(None);
         }
-        let reservation = &mut self.reservation;
-        match &mut self.storage {
-            RowSetStorage::ZeroCol { present } => {
-                if *present && emitted.test_and_set(0) {
-                    *remaining -= 1;
-                    out_indices.push(0);
-                }
-                Ok(())
-            }
-            RowSetStorage::Flat {
-                converter,
-                scratch,
-                buffer,
-                offsets,
-                table,
-                state,
-                encoder_bytes,
-                ..
-            } => {
-                scratch.clear();
-                converter.append(scratch, cols).map_err(|e| {
-                    ExecutionError::InvalidOperation(format!("RowConverter encode: {e}"))
-                })?;
-                sync_encoder_bytes(converter, scratch, encoder_bytes, reservation)?;
-                for i in 0..num_rows {
-                    let row = scratch.row(i);
-                    let row_bytes: &[u8] = row.as_ref();
-                    let hash = state.hash_one(row_bytes);
-                    if let Some(&id) = table.find(hash, |&id| {
-                        let idx = id as usize;
-                        &buffer[offsets[idx]..offsets[idx + 1]] == row_bytes
-                    }) {
-                        if emitted.test_and_set(id as usize) {
-                            out_indices.push(i as u32);
-                            *remaining -= 1;
-                            if *remaining == 0 {
-                                break;
-                            }
-                        }
+        let cols = normalize_columns(batch, &self.context.schema)?;
+        let mut selected = Vec::new();
+        let mut spilled = SpilledRows::default();
+        let insert = !intersect && !right_spilled;
+        self.set
+            .process(&cols, num_rows, insert, |row, outcome| match outcome {
+                Outcome::New => selected.push(row),
+                Outcome::Found(id) => {
+                    if intersect && self.emitted.test_and_set(id as usize) {
+                        self.remaining -= 1;
+                        selected.push(row);
                     }
                 }
-                Ok(())
+                Outcome::Missing(hash) => {
+                    if !intersect || right_spilled {
+                        spilled.push(row, hash, self.level);
+                    }
+                }
+            })?;
+        spilled.write(
+            &mut self.left,
+            &self.context,
+            "set_op_left",
+            &cols,
+            num_rows,
+        )?;
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        take_selected_rows(&cols, num_rows, &selected, &self.context.schema).map(Some)
+    }
+
+    /// Frees the set and returns the partitions left to do.
+    fn finish(self) -> Result<Vec<SpilledPartition>, ExecutionError> {
+        let Self {
+            context,
+            level,
+            set,
+            right,
+            left,
+            ..
+        } = self;
+        // Without left rows on disk nothing more can be returned.
+        let Some(left) = left else {
+            return Ok(Vec::new());
+        };
+        tracing::info!(
+            target: "arneb::mem",
+            operator = context.consumer,
+            level,
+            rows_in_memory = set.len(),
+            right_bytes = right.as_ref().map_or(0, PartitionedSpillWriter::bytes_written),
+            left_bytes = left.bytes_written(),
+            "set-op-spill: reading spilled partitions"
+        );
+        drop(set);
+        let mut right = right.map(PartitionedSpillWriter::finish).transpose()?;
+        let mut left = left.finish()?;
+        let mut partitions = Vec::new();
+        for p in 0..SPILL_PARTITIONS {
+            let right = right.as_mut().and_then(|r| r.take_partition(p));
+            let Some(left) = left.take_partition(p) else {
+                continue;
+            };
+            if context.op == SetOp::Intersect && right.is_none() {
+                continue;
+            }
+            partitions.push(SpilledPartition {
+                right,
+                left,
+                level: level + 1,
+            });
+        }
+        Ok(partitions)
+    }
+}
+
+/// Row indices of one batch to write to each partition.
+#[derive(Default)]
+struct SpilledRows {
+    /// Empty until a row is pushed.
+    partitions: Vec<Vec<u32>>,
+}
+
+impl SpilledRows {
+    fn push(&mut self, row: u32, hash: u64, level: u32) {
+        if self.partitions.is_empty() {
+            self.partitions = vec![Vec::new(); SPILL_PARTITIONS];
+        }
+        self.partitions[spill_partition(hash, level)].push(row);
+    }
+
+    fn write(
+        &self,
+        writer: &mut Option<PartitionedSpillWriter>,
+        context: &SetOpContext,
+        prefix: &str,
+        cols: &[ArrayRef],
+        num_rows: usize,
+    ) -> Result<(), ExecutionError> {
+        if self.partitions.is_empty() {
+            return Ok(());
+        }
+        let schema = &context.spill_schema;
+        let writer = writer.get_or_insert_with(|| {
+            PartitionedSpillWriter::new(schema.clone(), SPILL_PARTITIONS, prefix)
+        });
+        for (p, rows) in self.partitions.iter().enumerate() {
+            if !rows.is_empty() {
+                writer.write_partition(p, &take_selected_rows(cols, num_rows, rows, schema)?)?;
             }
         }
+        Ok(())
     }
+}
+
+/// Reads the whole right side, then streams the result while reading the
+/// left one. `inputs` names the two sides in errors, right first.
+async fn execute_set_op(
+    context: SetOpContext,
+    right: Option<&Arc<dyn ExecutionPlan>>,
+    left: &Arc<dyn ExecutionPlan>,
+    inputs: [&'static str; 2],
+) -> Result<SendableRecordBatchStream, ExecutionError> {
+    let context = Arc::new(context);
+    let schema = context.schema.clone();
+    let mut slice = TimeSlice::new();
+    let mut pass = Pass::new(&context, 0)?;
+    if let Some(right) = right {
+        let mut input = right.execute(0).await?;
+        while let Some(batch) = input.next().await {
+            pass.add_right(&batch.map_err(|e| ExecutionError::upstream(inputs[0], e))?)?;
+            slice.tick().await;
+        }
+    }
+    pass.finish_right();
+
+    // Always drain the left side to EOF, even when nothing more can match: in
+    // distributed mode an un-drained `ExchangeExec` triggers upstream
+    // `consumer_gone` truncation.
+    let mut input = left.execute(0).await?;
+    let stream = async_stream::try_stream! {
+        while let Some(batch) = input.next().await {
+            let batch = batch.map_err(|e| ExecutionError::upstream(inputs[1], e))?;
+            if let Some(out) = pass.add_left(&batch)? {
+                yield out;
+            }
+            slice.tick().await;
+        }
+        drop(input);
+        let mut pending = pass.finish()?;
+        while let Some(partition) = pending.pop() {
+            let mut pass = Pass::new(&context, partition.level)?;
+            if let Some(file) = &partition.right {
+                for batch in file.open_reader()? {
+                    pass.add_right(&batch?)?;
+                    slice.tick().await;
+                }
+            }
+            pass.finish_right();
+            for batch in partition.left.open_reader()? {
+                if let Some(out) = pass.add_left(&batch?)? {
+                    yield out;
+                }
+                slice.tick().await;
+            }
+            drop(partition);
+            pending.extend(pass.finish()?);
+        }
+    };
+    Ok(Box::pin(SetOpStream {
+        schema,
+        inner: Box::pin(stream),
+    }))
 }
 
 /// Ensures `batch`'s columns match `target_schema`'s data types (materializing
@@ -638,34 +954,13 @@ impl ExecutionPlan for DistinctExec {
         &self,
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let mut input = self.child.execute(0).await?;
-        let output_schema = build_schema(&self.child.schema());
-        let stream_schema = output_schema.clone();
-        let reservation = MemoryConsumer::new("DistinctExec").register(self.memory_pool.clone());
-        let stream = async_stream::try_stream! {
-            let mut seen = RowSet::new(&stream_schema, reservation)?;
-            let mut indices = Vec::new();
-            let mut slice = TimeSlice::new();
-            while let Some(batch_res) = input.next().await {
-                let batch = batch_res
-                    .map_err(|e| ExecutionError::upstream("distinct input", e))?;
-                let num_rows = batch.num_rows();
-                if num_rows == 0 {
-                    continue;
-                }
-                let cols = normalize_columns(&batch, &stream_schema)?;
-                seen.insert_batch_collecting_new(&cols, num_rows, &mut indices)?;
-                if !indices.is_empty() {
-                    yield take_selected_rows(&cols, num_rows, &indices, &stream_schema)?;
-                }
-                slice.tick().await;
-            }
-        };
-        let out: SendableRecordBatchStream = Box::pin(SetOpStream {
-            schema: output_schema,
-            inner: Box::pin(stream),
-        });
-        Ok(out)
+        let context = SetOpContext::new(
+            SetOp::Distinct,
+            "DistinctExec",
+            build_schema(&self.schema()),
+            self.memory_pool.clone(),
+        );
+        execute_set_op(context, None, &self.child, ["", "distinct input"]).await
     }
 
     fn display_name(&self) -> &str {
@@ -717,64 +1012,19 @@ impl ExecutionPlan for IntersectExec {
         &self,
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let output_schema = build_schema(&self.left.schema());
-        let mut right_stream = self.right.execute(0).await?;
-        let reservation =
-            MemoryConsumer::new("IntersectExec.right").register(self.memory_pool.clone());
-        let mut right_set = RowSet::new(&output_schema, reservation)?;
-        let mut slice = TimeSlice::new();
-
-        while let Some(batch_res) = right_stream.next().await {
-            let batch = batch_res.map_err(|e| ExecutionError::upstream("intersect right", e))?;
-            let num_rows = batch.num_rows();
-            if num_rows == 0 {
-                continue;
-            }
-            let cols = normalize_columns(&batch, &output_schema)?;
-            right_set.insert_batch(&cols, num_rows)?;
-            slice.tick().await;
-        }
-
-        let mut left_stream = self.left.execute(0).await?;
-        let stream_schema = output_schema.clone();
-        // Always drain `left_stream` to EOF even when `right_set` is empty or
-        // every right row has already matched: in distributed mode an un-drained
-        // `ExchangeExec` triggers upstream `consumer_gone` truncation.
-        let stream = async_stream::try_stream! {
-            let mut remaining = right_set.len();
-            right_set.try_reserve_extra(BitSet::bytes_for(remaining))?;
-            let mut emitted = BitSet::new(remaining);
-            let mut indices = Vec::new();
-            while let Some(batch_res) = left_stream.next().await {
-                let batch =
-                    batch_res.map_err(|e| ExecutionError::upstream("intersect left", e))?;
-                if remaining == 0 {
-                    slice.tick().await;
-                    continue;
-                }
-                let num_rows = batch.num_rows();
-                if num_rows == 0 {
-                    continue;
-                }
-                let cols = normalize_columns(&batch, &stream_schema)?;
-                right_set.probe_batch_first_matches(
-                    &cols,
-                    num_rows,
-                    &mut emitted,
-                    &mut remaining,
-                    &mut indices,
-                )?;
-                if !indices.is_empty() {
-                    yield take_selected_rows(&cols, num_rows, &indices, &stream_schema)?;
-                }
-                slice.tick().await;
-            }
-        };
-        let out: SendableRecordBatchStream = Box::pin(SetOpStream {
-            schema: output_schema,
-            inner: Box::pin(stream),
-        });
-        Ok(out)
+        let context = SetOpContext::new(
+            SetOp::Intersect,
+            "IntersectExec.right",
+            build_schema(&self.schema()),
+            self.memory_pool.clone(),
+        );
+        execute_set_op(
+            context,
+            Some(&self.right),
+            &self.left,
+            ["intersect right", "intersect left"],
+        )
+        .await
     }
 
     fn display_name(&self) -> &str {
@@ -826,47 +1076,19 @@ impl ExecutionPlan for ExceptExec {
         &self,
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let output_schema = build_schema(&self.left.schema());
-        let mut right_stream = self.right.execute(0).await?;
-        // One set for both sides: the right rows, then each left row emitted.
-        let reservation = MemoryConsumer::new("ExceptExec").register(self.memory_pool.clone());
-        let mut seen = RowSet::new(&output_schema, reservation)?;
-        let mut slice = TimeSlice::new();
-
-        while let Some(batch_res) = right_stream.next().await {
-            let batch = batch_res.map_err(|e| ExecutionError::upstream("except right", e))?;
-            let num_rows = batch.num_rows();
-            if num_rows == 0 {
-                continue;
-            }
-            let cols = normalize_columns(&batch, &output_schema)?;
-            seen.insert_batch(&cols, num_rows)?;
-            slice.tick().await;
-        }
-
-        let mut left_stream = self.left.execute(0).await?;
-        let stream_schema = output_schema.clone();
-        let stream = async_stream::try_stream! {
-            let mut indices = Vec::new();
-            while let Some(batch_res) = left_stream.next().await {
-                let batch = batch_res.map_err(|e| ExecutionError::upstream("except left", e))?;
-                let num_rows = batch.num_rows();
-                if num_rows == 0 {
-                    continue;
-                }
-                let cols = normalize_columns(&batch, &stream_schema)?;
-                seen.insert_batch_collecting_new(&cols, num_rows, &mut indices)?;
-                if !indices.is_empty() {
-                    yield take_selected_rows(&cols, num_rows, &indices, &stream_schema)?;
-                }
-                slice.tick().await;
-            }
-        };
-        let out: SendableRecordBatchStream = Box::pin(SetOpStream {
-            schema: output_schema,
-            inner: Box::pin(stream),
-        });
-        Ok(out)
+        let context = SetOpContext::new(
+            SetOp::Except,
+            "ExceptExec",
+            build_schema(&self.schema()),
+            self.memory_pool.clone(),
+        );
+        execute_set_op(
+            context,
+            Some(&self.right),
+            &self.left,
+            ["except right", "except left"],
+        )
+        .await
     }
 
     fn display_name(&self) -> &str {

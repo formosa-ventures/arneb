@@ -219,7 +219,8 @@ async fn submit(
 ) -> Result<Response, ApiError> {
     let service = service(&state)?;
     let wait = wait(service, query(params)?.wait_ms)?;
-    let req: SubmitRequest = json_body(body)?;
+    let mut req: SubmitRequest = json_body(body)?;
+    req.read_only |= who.read_only();
     let status = service.submit(&who.user, req, wait, None).await?;
     let location = format!("/api/v2/statements/{}", status.id);
     let mut resp = (StatusCode::CREATED, Json(status)).into_response();
@@ -836,5 +837,47 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(q["source"], "api");
         assert_eq!(q["user"], "alice");
+    }
+
+    /// The token decides, whatever the request's own `read_only` says.
+    #[tokio::test]
+    async fn statements_with_a_read_only_token_cannot_write() {
+        let state = web_state(true, true);
+        let password = format!("Basic {}", STANDARD.encode("alice:secret"));
+        let submit = |auth: String, sql: &'static str| {
+            let state = state.clone();
+            async move {
+                let (status, _, body) = call(
+                    &state,
+                    Method::POST,
+                    "/api/v2/statements?wait_ms=5000",
+                    &[("authorization", auth)],
+                    Some(json!({"sql": sql, "read_only": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                body
+            }
+        };
+        const CREATE: &str = "CREATE TABLE memory.default.t AS SELECT 1 AS x";
+        let (_, _, issued) = call(
+            &state,
+            Method::POST,
+            "/api/v2/tokens",
+            &[("authorization", password.clone())],
+            Some(json!({"read_only": true})),
+        )
+        .await;
+        let token = issued["token"].as_str().unwrap();
+        let as_password = format!("Basic {}", STANDARD.encode(format!("alice:{token}")));
+        for auth in [format!("Bearer {token}"), as_password] {
+            let body = submit(auth.clone(), CREATE).await;
+            assert_eq!(body["state"], "failed", "{body}");
+            assert_eq!(body["error"]["code"], "forbidden", "{body}");
+            let body = submit(auth, "SELECT count(*) FROM lineitem").await;
+            assert_eq!(body["state"], "finished", "{body}");
+        }
+        let body = submit(password, CREATE).await;
+        assert_eq!(body["state"], "finished", "{body}");
     }
 }

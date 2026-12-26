@@ -872,6 +872,8 @@ export interface components {
             expires_in_days?: number | null;
             /** @description At most 128 characters. */
             name?: string | null;
+            /** @description The token may read what its user may, and change nothing, on every protocol (default false). */
+            read_only?: boolean;
         };
         IssuedToken: {
             created_ms: number;
@@ -882,6 +884,7 @@ export interface components {
             name: string | null;
             /** @description Present (false) only when the state is in memory. */
             persistent?: boolean;
+            read_only: boolean;
             /** @description The plaintext token, shown once. */
             token: string;
         };
@@ -1171,6 +1174,7 @@ export interface components {
             expires_ms: number | null;
             id: string;
             name: string | null;
+            read_only: boolean;
         };
         TokenList: {
             tokens: components["schemas"]["Token"][];

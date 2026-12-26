@@ -976,6 +976,7 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             } else {
                 ast::Expr::Cast {
                     expr: Box::new(e),
+                    length: varchar_length(&data_type),
                     data_type: convert_data_type(data_type)?,
                     span,
                 }
@@ -1036,13 +1037,27 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 }
                 return Ok(ast::Expr::Literal { value, span });
             }
-            let dt = convert_data_type(ts.data_type)?;
+            let length = varchar_length(&ts.data_type);
+            let dt = match ts.data_type {
+                // As long as its text, unlike `CAST(x AS CHAR)`.
+                sp::DataType::Char(None) | sp::DataType::Character(None) => {
+                    let characters = text.chars().count();
+                    if characters > CHAR_MAX_LENGTH as usize {
+                        return Err(ParseError::UnsupportedFeature(format!(
+                            "CHAR length: {characters}"
+                        )));
+                    }
+                    DataType::Char(characters as u32)
+                }
+                data_type => convert_data_type(data_type)?,
+            };
             Ok(ast::Expr::Cast {
                 expr: Box::new(ast::Expr::Literal {
                     value: ScalarValue::Utf8(text),
                     span,
                 }),
                 data_type: dt,
+                length,
                 span,
             })
         }
@@ -2330,6 +2345,23 @@ fn array_in_list(
         negated,
         span,
     })
+}
+
+/// The `n` of `VARCHAR(n)`, or of the elements of `VARCHAR(n)[]`, which
+/// [`convert_data_type`] leaves out: only a cast applies it. No string is
+/// longer than a length that does not fit in `u32`.
+fn varchar_length(dt: &sp::DataType) -> Option<u32> {
+    match dt {
+        sp::DataType::Varchar(Some(sp::CharacterLength::IntegerLength { length, .. }))
+        | sp::DataType::CharacterVarying(Some(sp::CharacterLength::IntegerLength {
+            length, ..
+        })) => u32::try_from(*length).ok(),
+        sp::DataType::Array(
+            sp::ArrayElemTypeDef::SquareBracket(element, None)
+            | sp::ArrayElemTypeDef::Qualified(element, None),
+        ) => varchar_length(element),
+        _ => None,
+    }
 }
 
 /// Convert a `sqlparser` [`sp::DataType`] into a arneb [`DataType`].

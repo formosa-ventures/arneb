@@ -530,3 +530,37 @@ async fn a_negative_parameter_after_a_minus_cannot_comment_out_the_rest() {
     let rows = c.query(&stmt, &[&-1i64, &"secret"]).await.unwrap();
     assert_eq!(rows.len(), 1);
 }
+
+/// The length in `$1::varchar(3)` cuts the value. The types that the client is
+/// told, of the parameters and of the columns, are those without a length.
+#[tokio::test]
+async fn a_varchar_length_cuts_a_parameter_and_leaves_its_type() {
+    let client = connect(start_server().await).await;
+    let mut types = Vec::new();
+    for (scalar, array, expected) in [
+        ("varchar", "varchar[]", ("abcdef", vec!["xyz", "x"])),
+        ("varchar(3)", "varchar(2)[]", ("abc", vec!["xy", "x"])),
+    ] {
+        let sql = format!("SELECT $1::{scalar} AS a, $2::{array} AS b FROM t");
+        let stmt = client.prepare(&sql).await.unwrap();
+        let columns: Vec<_> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+        types.push((stmt.params().to_vec(), columns));
+        let row = client
+            .query_one(&stmt, &[&"abcdef", &vec!["xyz", "x"]])
+            .await
+            .unwrap();
+        let got: (&str, Vec<&str>) = (row.get(0), row.get(1));
+        assert_eq!(got, expected, "{sql}");
+    }
+    assert_eq!(types[0], types[1]);
+
+    let row = client
+        .query_one("SELECT CHAR 'ab' FROM t", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        row.columns()[0].type_(),
+        &tokio_postgres::types::Type::BPCHAR
+    );
+    assert_eq!(row.get::<_, &str>(0), "ab");
+}

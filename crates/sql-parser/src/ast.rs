@@ -359,8 +359,10 @@ pub enum Expr {
     Cast {
         /// The expression to cast.
         expr: Box<Expr>,
-        /// The target data type.
+        /// The target data type, without the length of a `VARCHAR(n)`.
         data_type: DataType,
+        /// The `n` of `VARCHAR(n)`, or of the elements of `VARCHAR(n)[]`.
+        length: Option<u32>,
         /// Source span.
         span: Span,
     },
@@ -1056,8 +1058,15 @@ impl fmt::Display for Expr {
                 write!(f, ")")
             }
             Expr::Cast {
-                expr, data_type, ..
-            } => write!(f, "CAST({expr} AS {data_type})"),
+                expr,
+                data_type,
+                length,
+                ..
+            } => write!(
+                f,
+                "CAST({expr} AS {})",
+                data_type.with_varchar_length(*length)
+            ),
             Expr::Nested { expr, .. } => write!(f, "({expr})"),
             Expr::Subquery { .. } => write!(f, "(subquery)"),
             Expr::InSubquery { expr, negated, .. } => {

@@ -173,7 +173,7 @@ fn plan_node_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
         PlanExpr::Between { .. } | PlanExpr::InList { .. } | PlanExpr::ArrayContains { .. } => {
             Some(DataType::Boolean)
         }
-        PlanExpr::Cast { data_type, .. } => Some(data_type.clone()),
+        PlanExpr::Cast { data_type, .. } => Some(data_type.cast_result_type()),
         PlanExpr::Function { name, args, .. } => function_return_type(name, args, schema),
         PlanExpr::CaseExpr {
             when_clauses,

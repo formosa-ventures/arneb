@@ -118,6 +118,11 @@ pub enum DataType {
     /// Arrow as Utf8 holding the value without trailing blanks; the
     /// blank padding to `n` is applied only when results leave the engine.
     Char(u32),
+    /// SQL VARCHAR(n), only as the target of a cast in a plan: the cast
+    /// applies the length (see [`crate::varchar_length`]) and its result is
+    /// [`DataType::Utf8`] (see [`DataType::cast_result_type`]), so no column
+    /// has this type.
+    Varchar(u32),
     /// SQL VARCHAR for large strings.
     LargeUtf8,
     /// SQL VARBINARY.
@@ -139,6 +144,30 @@ pub enum DataType {
     Struct(Vec<(String, DataType)>),
 }
 
+impl DataType {
+    /// The type of the values that a cast to this type gives: itself, but
+    /// for `VARCHAR(n)`, whose length counts in the cast alone.
+    pub fn cast_result_type(&self) -> DataType {
+        match self {
+            DataType::Varchar(_) => DataType::Utf8,
+            DataType::List(element) => DataType::List(Box::new(element.cast_result_type())),
+            other => other.clone(),
+        }
+    }
+
+    /// The cast target for this type with the length `n` of `VARCHAR(n)`, or
+    /// of the elements of `VARCHAR(n)[]`.
+    pub fn with_varchar_length(&self, length: Option<u32>) -> DataType {
+        match (self, length) {
+            (DataType::Utf8, Some(n)) => DataType::Varchar(n),
+            (DataType::List(element), Some(_)) => {
+                DataType::List(Box::new(element.with_varchar_length(length)))
+            }
+            _ => self.clone(),
+        }
+    }
+}
+
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -158,6 +187,7 @@ impl fmt::Display for DataType {
             }
             DataType::Utf8 => write!(f, "Utf8"),
             DataType::Char(length) => write!(f, "Char({length})"),
+            DataType::Varchar(length) => write!(f, "Varchar({length})"),
             DataType::LargeUtf8 => write!(f, "LargeUtf8"),
             DataType::Binary => write!(f, "Binary"),
             DataType::Date32 => write!(f, "Date32"),
@@ -198,7 +228,9 @@ impl From<DataType> for arrow::datatypes::DataType {
             DataType::Decimal64 { precision, scale } => {
                 arrow::datatypes::DataType::Decimal64(precision, scale)
             }
-            DataType::Utf8 | DataType::Char(_) => arrow::datatypes::DataType::Utf8,
+            DataType::Utf8 | DataType::Char(_) | DataType::Varchar(_) => {
+                arrow::datatypes::DataType::Utf8
+            }
             DataType::LargeUtf8 => arrow::datatypes::DataType::LargeUtf8,
             DataType::Binary => arrow::datatypes::DataType::Binary,
             DataType::Date32 => arrow::datatypes::DataType::Date32,

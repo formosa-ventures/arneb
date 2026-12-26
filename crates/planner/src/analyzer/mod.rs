@@ -39,6 +39,7 @@ pub mod join_reorder;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
 pub mod narrow_keys;
+pub mod outer_to_inner_join;
 pub mod predicate_pushdown;
 pub mod pullup_semi_anti;
 pub mod remote_join_pushdown;
@@ -56,6 +57,7 @@ pub use join_reorder::{JoinReorder, ReorderAnnotation, ReorderConfig};
 pub use minimal_join_carry::{minimal_join_carry_enabled, MinimalJoinCarry};
 pub use narrow_decimals::{narrow_decimals_enabled, NarrowDecimals};
 pub use narrow_keys::{narrow_keys_enabled, NarrowKeys};
+pub use outer_to_inner_join::OuterToInnerJoin;
 pub use predicate_pushdown::PredicatePushdown;
 pub use pullup_semi_anti::PullupSemiAnti;
 pub use remote_join_pushdown::RemoteJoinPushdown;
@@ -965,7 +967,9 @@ impl Analyzer {
     }
 
     /// Build the production pipeline. Runs [`TypeCoercion`] →
-    /// [`PredicatePushdown`] → [`JoinReorder`]. Pushdown precedes
+    /// [`OuterToInnerJoin`] → [`PredicatePushdown`] → [`JoinReorder`].
+    /// [`OuterToInnerJoin`] comes before every pass that treats inner
+    /// joins in a way of its own. Pushdown precedes
     /// JoinReorder so the cost-based DP sees post-pushdown leaf
     /// cardinalities (e.g., `WHERE r_name = 'AMERICA'` collapses
     /// `region` from 5 rows to 1 before the reorder picks an order).
@@ -975,18 +979,21 @@ impl Analyzer {
     pub fn default_pipeline() -> Self {
         // Pipeline ordering:
         //   1. TypeCoercion              — align operand types
-        //   2. PredicatePushdown         — push filters down so
+        //   2. OuterToInnerJoin          — an outer join whose NULL-filled
+        //                                   rows are dropped above it is an
+        //                                   inner join for all later passes
+        //   3. PredicatePushdown         — push filters down so
         //                                   JoinReorder sees post-pushdown
         //                                   leaf cardinalities
-        //   3. SemiJoinToInnerJoin       — when right side is unique on
+        //   4. SemiJoinToInnerJoin       — when right side is unique on
         //                                   right_key (Q18 GROUP BY),
         //                                   collapse SemiJoin → InnerJoin
         //                                   so the new Inner can join the
-        //                                   reorder chain in step 4
-        //   4. JoinReorder               — cost-based Selinger DP on the
+        //                                   reorder chain in step 5
+        //   5. JoinReorder               — cost-based Selinger DP on the
         //                                   (now possibly enlarged) inner-
         //                                   join chain
-        //   5. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
+        //   6. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
         //                                   or anti join build that reads a
         //                                   join becomes the distinct rows
         //                                   of the columns the join reads
@@ -1003,6 +1010,7 @@ impl Analyzer {
         // residual probe gets a separate optimisation.
         let mut passes: Vec<Box<dyn AnalysisPass>> = vec![
             Box::new(TypeCoercion::new()),
+            Box::new(OuterToInnerJoin::new()),
             Box::new(PredicatePushdown::new()),
             Box::new(SemiJoinReduction::new()),
             Box::new(EagerAggregation::new()),
@@ -1026,12 +1034,12 @@ impl Analyzer {
             Box::new(AssignDynamicFilterIds::new()),
         ];
         if narrow_keys_enabled() {
-            passes.insert(1, Box::new(NarrowKeys::new()));
+            passes.insert(2, Box::new(NarrowKeys::new()));
             if narrow_decimals_enabled() {
-                passes.insert(2, Box::new(NarrowDecimals::new()));
+                passes.insert(3, Box::new(NarrowDecimals::new()));
             }
         } else if narrow_decimals_enabled() {
-            passes.insert(1, Box::new(NarrowDecimals::new()));
+            passes.insert(2, Box::new(NarrowDecimals::new()));
         }
         Self::new(passes)
     }

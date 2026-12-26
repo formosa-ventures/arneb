@@ -103,6 +103,11 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
 - A `DATE` compared with a `TIMESTAMP` (`=`, `<`, `BETWEEN`, `IN`, ...)
   compares as a `TIMESTAMP` at midnight, and a `DATE` widens to `TIMESTAMP`
   where the two meet in `CASE`, `COALESCE` or a `UNION`.
+- Timestamps read from files keep their unit: milliseconds, microseconds or
+  nanoseconds. Different units compare exactly, and the finer unit is used
+  where two meet in `CASE`, `COALESCE` or a `UNION`. Nanoseconds reach only
+  from 1677 to 2262: a column value outside that range next to a nanosecond
+  column is an error, a literal is just an earlier or later date.
 
 ## Logical Operators
 

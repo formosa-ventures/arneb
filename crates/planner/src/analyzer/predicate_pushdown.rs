@@ -29,7 +29,7 @@
 //! Runs BEFORE `JoinReorder` in the analyzer pipeline so the cost-based
 //! reorderer sees post-pushdown cardinalities.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use arneb_common::error::PlanError;
 use arneb_common::types::ScalarValue;
@@ -37,6 +37,7 @@ use arneb_common::types::{ColumnInfo, DataType};
 use arneb_sql_parser::ast::{BinaryOp, JoinType};
 
 use crate::analyzer::{AnalysisPass, AnalyzerContext};
+use crate::depth::{PlanSize, MAX_PLAN_LEVELS, MAX_SINGLE_FILTERS};
 use crate::plan::{JoinCondition, LogicalPlan, PlanExpr};
 
 /// Splits AND conjuncts and pushes each to the deepest node whose
@@ -86,7 +87,7 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         L::Filter { input, predicate } => {
             let new_input = push_down(*input);
-            let conjuncts = split_and(predicate);
+            let (conjuncts, kept) = conjuncts_to_push(split_and(predicate), &new_input);
             let mut current = new_input;
             let mut remaining: Vec<PlanExpr> = Vec::new();
             // Set once a spanning conjunct turned a CROSS join into an
@@ -130,6 +131,7 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
                     }
                 }
             }
+            remaining.extend(kept);
             if remaining.is_empty() {
                 current
             } else {
@@ -317,6 +319,67 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
         | L::DropView { .. }
         | L::OneRow) => leaf,
     }
+}
+
+/// Splits the conjuncts of a filter over `input` into those to push down one
+/// by one, and those that stay in the filter.
+///
+/// A list of up to [`MAX_SINGLE_FILTERS`] is pushed as it is. Every pushed
+/// conjunct can stack one more filter on a scan, and is moved past all those
+/// already there, so a longer list is joined first: what reads the same
+/// columns moves to the same place. A conjunct that can fail on a row is
+/// joined to the one before it only, and comes after all that cannot fail,
+/// which is the order [`try_push_into`] gives them on a scan.
+fn conjuncts_to_push(
+    conjuncts: Vec<PlanExpr>,
+    input: &LogicalPlan,
+) -> (Vec<PlanExpr>, Vec<PlanExpr>) {
+    let levels = PlanSize::of(input).levels;
+    let room = MAX_SINGLE_FILTERS.min((2 * MAX_PLAN_LEVELS).saturating_sub(levels));
+    if conjuncts.len() <= room {
+        return (conjuncts, Vec::new());
+    }
+    let schema = input.schema();
+    let mut cannot_fail: Vec<Vec<PlanExpr>> = Vec::new();
+    let mut by_columns: HashMap<BTreeSet<usize>, usize> = HashMap::new();
+    let mut can_fail: Vec<(BTreeSet<usize>, Vec<PlanExpr>)> = Vec::new();
+    for conjunct in conjuncts {
+        let columns = collect_column_indices(&conjunct).into_iter().collect();
+        if can_fail_on_a_row(&conjunct, &schema) {
+            match can_fail.last_mut() {
+                Some((last, group)) if *last == columns => group.push(conjunct),
+                _ => can_fail.push((columns, vec![conjunct])),
+            }
+        } else if equates_columns(&conjunct) {
+            // The key of a join when the columns are of its two sides.
+            cannot_fail.push(vec![conjunct]);
+        } else {
+            let group = *by_columns.entry(columns).or_insert_with(|| {
+                cannot_fail.push(Vec::new());
+                cannot_fail.len() - 1
+            });
+            cannot_fail[group].push(conjunct);
+        }
+    }
+    let mut groups: Vec<PlanExpr> = cannot_fail
+        .into_iter()
+        .chain(can_fail.into_iter().map(|(_, group)| group))
+        .map(combine_and)
+        .collect();
+    let kept = groups.split_off(room.min(groups.len()));
+    (groups, kept)
+}
+
+fn equates_columns(expr: &PlanExpr) -> bool {
+    matches!(
+        expr,
+        PlanExpr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } if references_a_column(left) && references_a_column(right)
+    )
 }
 
 /// AND a conjunct spanning both sides of an Inner join into its ON.
@@ -1137,19 +1200,9 @@ fn walk_or(e: PlanExpr, out: &mut Vec<PlanExpr>) {
     }
 }
 
-/// Right-fold `disjuncts` into `d0 OR d1 OR … OR dN`.
+/// Joins `disjuncts` into `d0 OR d1 OR … OR dN`.
 fn combine_or(disjuncts: Vec<PlanExpr>) -> PlanExpr {
-    let mut iter = disjuncts.into_iter();
-    let mut acc = iter.next().expect("combine_or: empty disjuncts");
-    for d in iter {
-        acc = PlanExpr::BinaryOp {
-            left: Box::new(acc),
-            op: BinaryOp::Or,
-            right: Box::new(d),
-            span: None,
-        };
-    }
-    acc
+    PlanExpr::disjunction(disjuncts).expect("combine_or: empty disjuncts")
 }
 
 /// Attempt to factor common AND-conjuncts out of an OR's disjuncts.
@@ -1530,21 +1583,11 @@ fn expr_struct_eq(a: &PlanExpr, b: &PlanExpr) -> bool {
     }
 }
 
-/// Right-fold `conjuncts` into `c0 AND c1 AND … AND cN`. Panics if
+/// Joins `conjuncts` into `c0 AND c1 AND … AND cN`. Panics if
 /// `conjuncts` is empty (caller's invariant: only invoked when at
 /// least one conjunct survived).
 pub(super) fn combine_and(conjuncts: Vec<PlanExpr>) -> PlanExpr {
-    let mut iter = conjuncts.into_iter();
-    let mut acc = iter.next().expect("combine_and: empty conjuncts");
-    for c in iter {
-        acc = PlanExpr::BinaryOp {
-            left: Box::new(acc),
-            op: BinaryOp::And,
-            right: Box::new(c),
-            span: None,
-        };
-    }
-    acc
+    PlanExpr::conjunction(conjuncts).expect("combine_and: empty conjuncts")
 }
 
 // ---------------------------------------------------------------------------
@@ -1956,6 +1999,96 @@ mod tests {
             properties: Default::default(),
             dynamic_filters_consumed: Vec::new(),
         }
+    }
+
+    fn differs(l: PlanExpr, r: PlanExpr) -> PlanExpr {
+        PlanExpr::BinaryOp {
+            left: Box::new(l),
+            op: BinaryOp::NotEq,
+            right: Box::new(r),
+            span: None,
+        }
+    }
+
+    /// `12 / column = i`, which fails where the column is zero.
+    fn divided(column: PlanExpr, i: i32) -> PlanExpr {
+        let quotient = PlanExpr::BinaryOp {
+            left: Box::new(lit_i32(12)),
+            op: BinaryOp::Divide,
+            right: Box::new(column),
+            span: None,
+        };
+        eq(quotient, lit_i32(i))
+    }
+
+    fn texts(conjuncts: &[PlanExpr]) -> Vec<String> {
+        conjuncts.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn a_list_up_to_the_limit_is_pushed_one_by_one() {
+        let table = scan("t", &["a", "b"]);
+        let conjuncts: Vec<PlanExpr> = (0..MAX_SINGLE_FILTERS)
+            .map(|i| match i % 2 {
+                0 => differs(col("a", 0), lit_i32(i as i32)),
+                _ => divided(col("b", 1), i as i32),
+            })
+            .collect();
+        let (pushed, kept) = conjuncts_to_push(conjuncts.clone(), &table);
+        assert_eq!(pushed, conjuncts);
+        assert_eq!(kept, vec![]);
+    }
+
+    /// What cannot fail comes first, joined by the columns it reads. What can
+    /// fail keeps the order of the text, so its guards are still before it.
+    #[test]
+    fn a_longer_list_is_joined_before_it_is_pushed() {
+        let table = scan("t", &["a", "b"]);
+        let (a, b) = (|| col("a", 0), || col("b", 1));
+        let mut conjuncts = vec![
+            divided(b(), 1),
+            divided(b(), 2),
+            divided(a(), 3),
+            divided(b(), 4),
+            eq(a(), b()),
+        ];
+        let numbers = 0..MAX_SINGLE_FILTERS as i32;
+        for i in numbers.clone() {
+            conjuncts.push(differs(b(), lit_i32(i)));
+            conjuncts.push(differs(a(), lit_i32(i)));
+        }
+        let (pushed, kept) = conjuncts_to_push(conjuncts, &table);
+        let list = |column: &str| {
+            let terms: Vec<String> = numbers
+                .clone()
+                .map(|i| format!("{column} != {i}"))
+                .collect();
+            terms.join(" AND ")
+        };
+        assert_eq!(
+            texts(&pushed),
+            [
+                "a = b".to_string(),
+                list("b"),
+                list("a"),
+                "12 / b = 1 AND 12 / b = 2".to_string(),
+                "12 / a = 3".to_string(),
+                "12 / b = 4".to_string(),
+            ]
+        );
+        assert_eq!(kept, vec![]);
+    }
+
+    #[test]
+    fn what_is_still_too_many_stays_in_the_filter() {
+        let names: Vec<String> = (0..500).map(|i| format!("c{i}")).collect();
+        let table = scan("t", &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let conjuncts: Vec<PlanExpr> = (0..500)
+            .map(|i| divided(col(&names[i], i), i as i32))
+            .collect();
+        let (pushed, kept) = conjuncts_to_push(conjuncts.clone(), &table);
+        assert_eq!(pushed, conjuncts[..MAX_SINGLE_FILTERS]);
+        assert_eq!(kept, conjuncts[MAX_SINGLE_FILTERS..]);
     }
 
     /// A conjunct that can fail on a row (a narrowing cast) runs after the

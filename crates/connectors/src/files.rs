@@ -26,7 +26,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::parquet_scan::{self, ParquetBatchStream};
 use crate::scan_adapter::{adapt_batch, literal_types_match, remap_filter, ColumnSource};
-use crate::storage::{StorageRegistry, StorageScheme, StorageUri};
+use crate::storage::{split_uri, StorageRegistry, StorageScheme, StorageUri};
 use crate::ConnectorFactory;
 
 /// The catalog name a file scan's [`TableReference`] carries. Only the
@@ -35,8 +35,11 @@ use crate::ConnectorFactory;
 pub const FILES_CATALOG: &str = "$files";
 
 /// Table property: the files to read, as a JSON array of URIs (any
-/// character, a newline included, may be in a path).
+/// character but a control character may be in a path).
 const PATHS_PROPERTY: &str = "files.paths";
+/// Table property: what errors call each of those files, as a JSON array:
+/// its path as the statement wrote it. Left out when that is its URI.
+const NAMES_PROPERTY: &str = "files.names";
 /// Table property: the files' format.
 const FORMAT_PROPERTY: &str = "files.format";
 /// Table property: `true` when the files' columns are matched by name
@@ -333,9 +336,11 @@ fn requested_format(request: &FileScanRequest) -> Result<FilesFormat, CatalogErr
     FilesFormat::with_options(&named, request)
 }
 
-/// Checks one file a scan would read (its URI, or local path); an error
-/// refuses the whole scan.
-pub type FileCheck = Arc<dyn Fn(&str) -> Result<(), CatalogError> + Send + Sync>;
+/// Decides whether a statement may `read` or `write` (the second argument)
+/// the file at a path, taken literally. Answers with where the path leads
+/// ([`StorageUri::follow_symlinks`]): that is opened, not the path, so what
+/// is opened is what was allowed. An error refuses the whole statement.
+pub type FileCheck = Arc<dyn Fn(&str, &str) -> Result<StorageUri, CatalogError> + Send + Sync>;
 
 /// Resolves file scans on the planning node.
 pub struct FilesResolver {
@@ -360,9 +365,10 @@ impl FilesResolver {
         }
     }
 
-    /// Runs `check` on every file a scan names or its wildcards match,
-    /// once the listing is known, so a match a wildcard reaches (through a
-    /// symlinked file or directory, say) is checked like a named file.
+    /// Runs `check` on the path of every scan and `COPY ... TO`, before
+    /// anything is looked for there, and on every file a wildcard matches,
+    /// so a match reached through a symlinked file or directory is checked
+    /// like a named file.
     pub fn with_file_check(mut self, check: FileCheck) -> Self {
         self.check = Some(check);
         self
@@ -375,6 +381,15 @@ impl FileResolver for FilesResolver {
         &self,
         request: &FileScanRequest,
     ) -> Result<(TableReference, Arc<dyn TableProvider>), CatalogError> {
+        if let Some(check) = &self.check {
+            check(&request.path, "read")?;
+            // The directory its wildcards search may be refused even if a
+            // symlink with the name of the whole path leads to a file that
+            // is allowed.
+            if let Some((directory, _)) = split_wildcards(&request.path) {
+                check(&absolute(directory), "read")?;
+            }
+        }
         let (union_by_name, rest) = split_union_option(request)?;
         let format = requested_format(&rest)?;
         if union_by_name {
@@ -386,10 +401,11 @@ impl FileResolver for FilesResolver {
                 )));
             }
         }
-        let files = list_files(&self.storage, &request.path).await?;
+        let mut files = list_files(&self.storage, &request.path).await?;
         if let Some(check) = &self.check {
-            for file in &files {
-                check(&file.uri)?;
+            for file in &mut files {
+                let allowed = check(&file.name, "read")?;
+                file.uri = file_uri(&allowed, &allowed.object_path());
             }
         }
         let mut table = match &format {
@@ -430,11 +446,7 @@ impl FileResolver for FilesResolver {
         &self,
         request: &arneb_catalog::FileWriteRequest,
     ) -> Result<Box<dyn arneb_catalog::FileSink>, CatalogError> {
-        let request = arneb_catalog::FileWriteRequest {
-            path: absolute(&request.path),
-            ..request.clone()
-        };
-        crate::copy::create(&self.storage, &request)
+        crate::copy::create(&self.storage, request, self.check.as_ref())
     }
 }
 
@@ -593,10 +605,12 @@ fn request_name(request: &FileScanRequest) -> String {
     }
 }
 
-/// A file found for a scan: its URI and size.
+/// A file found for a scan: its URI, its path as the statement wrote it
+/// (for errors) and its size.
 #[derive(Debug, Clone)]
 struct FoundFile {
     uri: String,
+    name: String,
     size: u64,
 }
 
@@ -604,38 +618,45 @@ struct FoundFile {
 /// match, in path order. Relative local paths are taken from the current
 /// directory.
 async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFile>, CatalogError> {
-    let uri = StorageUri::parse(&absolute(path)).map_err(files_error)?;
-    let store = storage.get_store(&uri).map_err(files_error)?;
-    // Wildcards are matched on the raw path: `ObjectPath` percent-encodes
-    // them. Listed locations carry no leading `/`, so neither does the
-    // pattern.
-    let pattern = uri.path.trim_start_matches('/').to_string();
-    let Some(wildcard) = pattern.find(['*', '?', '[']) else {
-        let location = uri.object_path();
+    let Some((directory, pattern)) = split_wildcards(path) else {
+        let uri = StorageUri::parse(path).map_err(files_error)?;
+        let store = storage.get_store(&uri).map_err(files_error)?;
         let meta = store
-            .head(&location)
+            .head(&uri.object_path())
             .await
             .map_err(|e| CatalogError::Files(format!("cannot read '{path}': {e}")))?;
         return Ok(vec![FoundFile {
             uri: file_uri(&uri, &meta.location),
+            name: path.to_string(),
             size: meta.size,
         }]);
     };
-    // List from the last directory before the first wildcard.
-    let prefix = pattern[..wildcard]
-        .rfind('/')
-        .map(|slash| ObjectPath::from(&pattern[..slash]));
+    let uri = StorageUri::parse(&absolute(directory))
+        .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
+    let pattern = clean_pattern(&uri.scheme, pattern)
+        .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
+    let store = storage.get_store(&uri).map_err(files_error)?;
+    let prefix = uri.object_path();
     let listed: Vec<object_store::ObjectMeta> = store
-        .list(prefix.as_ref())
+        .list(Some(&prefix))
         .try_collect()
         .await
         .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
     let mut found: Vec<FoundFile> = listed
-        .into_iter()
-        .filter(|meta| glob_matches(&pattern, meta.location.as_ref()))
-        .map(|meta| FoundFile {
-            uri: file_uri(&uri, &meta.location),
-            size: meta.size,
+        .iter()
+        .filter_map(|meta| {
+            // Only what is under the directory is matched: its own path is
+            // literal, and may hold the characters of a wildcard.
+            let location = meta.location.as_ref();
+            let under = match prefix.as_ref() {
+                "" => location,
+                prefix => location.strip_prefix(prefix)?.strip_prefix('/')?,
+            };
+            glob_matches(&pattern, under).then(|| FoundFile {
+                uri: file_uri(&uri, &meta.location),
+                name: format!("{directory}{under}"),
+                size: meta.size,
+            })
         })
         .collect();
     if found.is_empty() {
@@ -645,8 +666,31 @@ async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFi
     Ok(found)
 }
 
+/// Splits `path` before its first name with a wildcard: the directory to
+/// search, with its `/` (nothing for the current directory), and the pattern
+/// for what is under it. `None` when `path` has no wildcard.
+fn split_wildcards(path: &str) -> Option<(&str, &str)> {
+    let (_, _, within) = split_uri(path);
+    let wildcard = within.find(['*', '?', '['])?;
+    let start = within[..wildcard].rfind('/').map_or(0, |slash| slash + 1);
+    Some(path.split_at(path.len() - within.len() + start))
+}
+
+/// `pattern` as listed files are named: without the empty segments, and in a
+/// local path the `.` segments, before its last name.
+fn clean_pattern(scheme: &StorageScheme, pattern: &str) -> Result<String, &'static str> {
+    let mut segments: Vec<&str> = pattern.split('/').collect();
+    if segments.contains(&"..") {
+        return Err("'..' cannot follow a wildcard");
+    }
+    let file = segments.pop();
+    segments.retain(|s| !s.is_empty() && (*s != "." || *scheme != StorageScheme::Local));
+    segments.extend(file);
+    Ok(segments.join("/"))
+}
+
 /// `path` with a relative local path made absolute against the current
-/// directory; URIs and absolute paths are unchanged.
+/// directory, which an empty path is; URIs and absolute paths are unchanged.
 fn absolute(path: &str) -> String {
     if path.contains("://") || path.starts_with('/') {
         return path.to_string();
@@ -658,7 +702,7 @@ fn absolute(path: &str) -> String {
 }
 
 /// The URI of `location` in the store `uri` points into.
-fn file_uri(uri: &StorageUri, location: &ObjectPath) -> String {
+pub fn file_uri(uri: &StorageUri, location: &ObjectPath) -> String {
     match uri.scheme {
         StorageScheme::Local => format!("/{location}"),
         StorageScheme::S3 => format!("s3://{}/{location}", uri.bucket),
@@ -822,7 +866,7 @@ async fn parquet_table(
 ) -> Result<FilesTable, CatalogError> {
     let opened = files
         .iter()
-        .map(|file| open(storage, &file.uri).map_err(files_error))
+        .map(|file| ScanFile::open(storage, &file.uri, &file.name).map_err(files_error))
         .collect::<Result<Vec<_>, _>>()?;
     let mut footers: Vec<(Vec<ColumnInfo>, u64)> = Vec::with_capacity(opened.len());
     for chunk in opened.chunks(FOOTER_CONCURRENCY) {
@@ -837,7 +881,7 @@ async fn parquet_table(
         let per_file: Vec<(&str, Vec<ColumnInfo>)> = files
             .iter()
             .zip(&footers)
-            .map(|(f, (columns, _))| (f.uri.as_str(), columns.clone()))
+            .map(|(f, (columns, _))| (f.name.as_str(), columns.clone()))
             .collect();
         merge_columns(
             &per_file,
@@ -857,9 +901,9 @@ async fn parquet_table(
         return Err(CatalogError::Files(format!(
             "the files '{path}' matches do not share one schema: {} has ({}), {} has ({}); \
              union_by_name => true reads them by column name",
-            files[0].uri,
+            files[0].name,
             describe(&schema),
-            files[i].uri,
+            files[i].name,
             describe(other)
         )));
     }
@@ -868,16 +912,15 @@ async fn parquet_table(
         format: FilesFormat::Parquet,
         union_by_name,
         row_count: Some(footers.iter().map(|(_, rows)| rows).sum()),
-        size_bytes: files.iter().map(|f| f.size).sum(),
-        paths: files.into_iter().map(|f| f.uri).collect(),
+        files,
     })
 }
 
 type FooterResult = Result<(Vec<ColumnInfo>, u64), CatalogError>;
 
 /// A Parquet file's columns and row count, from its footer.
-async fn parquet_footer((store, location): (Arc<dyn ObjectStore>, ObjectPath)) -> FooterResult {
-    let builder = parquet_scan::open_parquet_builder(&store, &location)
+async fn parquet_footer(file: ScanFile) -> FooterResult {
+    let builder = parquet_scan::open_named_parquet_builder(&file.store, &file.path, &file.name)
         .await
         .map_err(|e| CatalogError::Files(e.to_string()))?;
     let schema = crate::file::arrow_schema_to_column_info(builder.schema()).map_err(files_error)?;
@@ -922,10 +965,9 @@ struct FilesTable {
     format: FilesFormat,
     /// Each file's columns are matched to the table's by name.
     union_by_name: bool,
-    paths: Vec<String>,
+    files: Vec<FoundFile>,
     /// Known for Parquet (from the footers), not for CSV.
     row_count: Option<u64>,
-    size_bytes: u64,
 }
 
 impl TableProvider for FilesTable {
@@ -934,14 +976,19 @@ impl TableProvider for FilesTable {
     }
 
     fn properties(&self) -> HashMap<String, String> {
+        let uris: Vec<String> = self.files.iter().map(|f| f.uri.clone()).collect();
+        let names: Vec<String> = self.files.iter().map(|f| f.name.clone()).collect();
         let mut properties = HashMap::from([
-            (PATHS_PROPERTY.to_string(), encode_paths(&self.paths)),
+            (PATHS_PROPERTY.to_string(), encode_paths(&uris)),
             (
                 parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
                 parquet_scan::local_scan_parallelism().to_string(),
             ),
         ]);
         properties.extend(self.format.properties());
+        if names != uris {
+            properties.insert(NAMES_PROPERTY.to_string(), encode_paths(&names));
+        }
         if self.union_by_name {
             properties.insert(UNION_PROPERTY.to_string(), "true".to_string());
         }
@@ -951,7 +998,7 @@ impl TableProvider for FilesTable {
     fn statistics(&self) -> Option<TableStatistics> {
         Some(TableStatistics {
             row_count: self.row_count,
-            size_bytes: Some(self.size_bytes),
+            size_bytes: Some(self.files.iter().map(|f| f.size).sum()),
             columns: Default::default(),
         })
     }
@@ -997,17 +1044,22 @@ impl ConnectorFactory for FilesConnectorFactory {
         };
         let format =
             FilesFormat::from_properties(properties).ok_or_else(|| missing(FORMAT_PROPERTY))?;
-        let paths = properties
-            .get(PATHS_PROPERTY)
-            .ok_or_else(|| missing(PATHS_PROPERTY))?;
-        let paths: Vec<String> = serde_json::from_str(paths).map_err(|e| {
-            ConnectorError::ReadError(format!(
-                "file scan {table}: {PATHS_PROPERTY} is not a JSON array of paths: {e}"
-            ))
-        })?;
-        let files = paths
+        let decode = |property: &str| -> Result<Option<Vec<String>>, ConnectorError> {
+            let Some(paths) = properties.get(property) else {
+                return Ok(None);
+            };
+            serde_json::from_str(paths).map(Some).map_err(|e| {
+                ConnectorError::ReadError(format!(
+                    "file scan {table}: {property} is not a JSON array of paths: {e}"
+                ))
+            })
+        };
+        let uris = decode(PATHS_PROPERTY)?.ok_or_else(|| missing(PATHS_PROPERTY))?;
+        let names = decode(NAMES_PROPERTY)?.unwrap_or_default();
+        let files = uris
             .iter()
-            .map(|uri| open(&self.storage, uri))
+            .enumerate()
+            .map(|(i, uri)| ScanFile::open(&self.storage, uri, names.get(i).unwrap_or(uri)))
             .collect::<Result<Vec<_>, _>>()?;
         let union_by_name = properties.get(UNION_PROPERTY).is_some_and(|v| v == "true");
         match format {
@@ -1035,11 +1087,27 @@ impl ConnectorFactory for FilesConnectorFactory {
     }
 }
 
+/// A file a scan reads, and what errors call it.
+#[derive(Clone)]
+struct ScanFile {
+    store: Arc<dyn ObjectStore>,
+    path: ObjectPath,
+    name: String,
+}
+
+impl ScanFile {
+    fn open(storage: &StorageRegistry, uri: &str, name: &str) -> Result<Self, ConnectorError> {
+        let (store, path) = open(storage, uri)?;
+        let name = name.to_string();
+        Ok(Self { store, path, name })
+    }
+}
+
 /// Reads Parquet files with one schema, each as `splits_per_file`
 /// partitions.
 struct ParquetFilesDataSource {
     schema: Vec<ColumnInfo>,
-    files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
+    files: Vec<ScanFile>,
     splits_per_file: usize,
     /// Match each file's columns to the table's by name.
     union_by_name: bool,
@@ -1085,11 +1153,11 @@ impl DataSource for ParquetFilesDataSource {
             self.files.len(),
             self.splits_per_file,
         )?;
-        let (store, path) = &self.files[file_idx];
-        let builder = parquet_scan::open_parquet_builder(store, path).await?;
+        let ScanFile { store, path, name } = &self.files[file_idx];
+        let builder = parquet_scan::open_named_parquet_builder(store, path, name).await?;
         if self.union_by_name {
             return self
-                .scan_by_name(ctx, builder, path, output_schema, split_idx)
+                .scan_by_name(ctx, builder, name, output_schema, split_idx)
                 .await;
         }
         let buffer_bytes = parquet_scan::split_buffer_bytes(
@@ -1100,7 +1168,7 @@ impl DataSource for ParquetFilesDataSource {
         ) + crate::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
         let stream = parquet_scan::build_split_stream(
             builder,
-            path,
+            name,
             &ctx.filters,
             &ctx.dynamic_filter_domains,
             ctx.projection.as_deref(),
@@ -1108,7 +1176,7 @@ impl DataSource for ParquetFilesDataSource {
             split_idx,
             self.splits_per_file,
         )?;
-        let stream = ParquetBatchStream::new(output_schema, stream, path.to_string());
+        let stream = ParquetBatchStream::new(output_schema, stream, name.clone());
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
 }
@@ -1122,7 +1190,7 @@ impl ParquetFilesDataSource {
         &self,
         ctx: &ScanContext,
         builder: parquet::arrow::ParquetRecordBatchStreamBuilder<parquet_scan::ParquetObjectReader>,
-        path: &ObjectPath,
+        name: &str,
         output_schema: arrow::datatypes::SchemaRef,
         split_idx: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
@@ -1172,7 +1240,7 @@ impl ParquetFilesDataSource {
         ) + crate::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
-            path,
+            &name,
             &filters,
             // Domains are indexed by table column; not applied here.
             &[],
@@ -1182,7 +1250,7 @@ impl ParquetFilesDataSource {
             self.splits_per_file,
         )?;
         let schema = output_schema.clone();
-        let file = path.to_string();
+        let file = name.to_string();
         let stream = ParquetBatchStream::new(output_schema, stream, file.clone()).with_adapter(
             Box::new(move |batch| adapt_batch(&schema, &sources, &file, batch)),
         );
@@ -1217,7 +1285,7 @@ async fn csv_table(
             .zip(&files)
             .map(|(schema, file)| {
                 crate::file::arrow_schema_to_column_info(schema)
-                    .map(|columns| (file.uri.as_str(), columns))
+                    .map(|columns| (file.name.as_str(), columns))
                     .map_err(files_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1233,8 +1301,7 @@ async fn csv_table(
             format: FilesFormat::Csv(options.clone()),
             union_by_name: true,
             row_count: None,
-            size_bytes: files.iter().map(|f| f.size).sum(),
-            paths: files.into_iter().map(|f| f.uri).collect(),
+            files,
         });
     }
     let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
@@ -1242,7 +1309,7 @@ async fn csv_table(
     if schema.is_empty() {
         return Err(CatalogError::Files(format!(
             "'{}' has no columns",
-            first.uri
+            first.name
         )));
     }
     // Every file is decoded by position against the first file's columns,
@@ -1266,9 +1333,9 @@ async fn csv_table(
             return Err(CatalogError::Files(format!(
                 "the CSV files do not share one header: {} has ({}), {} has ({}); \
                  union_by_name => true reads them by column name",
-                first.uri,
+                first.name,
                 names.join(", "),
-                files[i + 1].uri,
+                files[i + 1].name,
                 other.join(", ")
             )));
         }
@@ -1278,8 +1345,7 @@ async fn csv_table(
         format: FilesFormat::Csv(options.clone()),
         union_by_name: false,
         row_count: None,
-        size_bytes: files.iter().map(|f| f.size).sum(),
-        paths: files.into_iter().map(|f| f.uri).collect(),
+        files,
     })
 }
 
@@ -1293,7 +1359,7 @@ async fn csv_inferred(
     let (inferred, _) = options
         .format()
         .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
-        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.uri)))?;
+        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))?;
     Ok(inferred)
 }
 
@@ -1305,7 +1371,7 @@ async fn sample_lines(
 ) -> Result<bytes::Bytes, CatalogError> {
     let (store, location) = open(storage, &file.uri).map_err(files_error)?;
     let read =
-        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.uri));
+        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.name));
     if file.size <= TEXT_SAMPLE_BYTES {
         return store
             .get(&location)
@@ -1367,7 +1433,7 @@ async fn json_table(
             .iter()
             .zip(per_file)
             .filter(|(_, keys)| !keys.is_empty())
-            .map(|(file, keys)| (file.uri.as_str(), keys))
+            .map(|(file, keys)| (file.name.as_str(), keys))
             .collect();
         merge_columns(
             &with_keys,
@@ -1397,7 +1463,7 @@ async fn json_table(
     };
     if schema.is_empty() {
         let which = match files.len() {
-            1 => format!("'{}' has", files[0].uri),
+            1 => format!("'{}' has", files[0].name),
             n => format!("none of the {n} files has"),
         };
         return Err(CatalogError::Files(format!(
@@ -1410,8 +1476,7 @@ async fn json_table(
         format: FilesFormat::Json(options.clone()),
         union_by_name: false,
         row_count: None,
-        size_bytes: files.iter().map(|f| f.size).sum(),
-        paths: files.into_iter().map(|f| f.uri).collect(),
+        files,
     })
 }
 
@@ -1423,7 +1488,7 @@ async fn json_keys(
     file: &FoundFile,
 ) -> Result<Vec<ColumnInfo>, CatalogError> {
     let failed = |e: &dyn std::fmt::Display| {
-        CatalogError::Files(format!("cannot read JSON '{}': {e}", file.uri))
+        CatalogError::Files(format!("cannot read JSON '{}': {e}", file.name))
     };
     let sample = sample_lines(storage, file).await?;
     let (inferred, _) = arrow_json::reader::infer_json_schema(
@@ -1487,7 +1552,7 @@ async fn csv_header(
     options: &CsvOptions,
 ) -> Result<Vec<String>, CatalogError> {
     let read =
-        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.uri));
+        |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.name));
     let mut want = 64 * 1024;
     loop {
         let end = want.min(file.size);
@@ -1498,7 +1563,7 @@ async fn csv_header(
             None if want >= CSV_HEADER_MAX_BYTES => {
                 return Err(CatalogError::Files(format!(
                     "the header line of '{}' is longer than {CSV_HEADER_MAX_BYTES} bytes",
-                    file.uri
+                    file.name
                 )))
             }
             None => {
@@ -1509,7 +1574,7 @@ async fn csv_header(
         let (header, _) = options
             .format()
             .infer_schema(std::io::Cursor::new(line), Some(0))
-            .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.uri)))?;
+            .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))?;
         return Ok(header.fields().iter().map(|f| f.name().clone()).collect());
     }
 }
@@ -1518,7 +1583,7 @@ async fn csv_header(
 /// partition, each streamed through its format's decoder.
 struct TextFilesDataSource {
     schema: Vec<ColumnInfo>,
-    files: Vec<(Arc<dyn ObjectStore>, ObjectPath)>,
+    files: Vec<ScanFile>,
     format: FilesFormat,
     /// CSV only: match each file's header to the table's columns by name.
     union_by_name: bool,
@@ -1555,7 +1620,7 @@ impl DataSource for TextFilesDataSource {
             })?),
             None => full_schema.clone(),
         };
-        let Some((store, path)) = self.files.get(partition) else {
+        let Some(file) = self.files.get(partition) else {
             if self.files.is_empty() {
                 return Ok(stream_from_batches(output_schema, vec![]));
             }
@@ -1568,13 +1633,12 @@ impl DataSource for TextFilesDataSource {
             .unwrap_or_else(crate::file::scan_default_batch_size);
         let decoder_error =
             |e: arrow::error::ArrowError| ExecutionError::InvalidOperation(e.to_string());
-        // CSV read by name: how each output column comes from the file.
+        // CSV read by name, and JSON with a column projected more than once:
+        // how each output column comes from the file.
         let mut adapter: Option<Vec<ColumnSource>> = None;
         let (label, decoder) = match &self.format {
             FilesFormat::Csv(options) if self.union_by_name => {
-                let (decoder, sources) = self
-                    .csv_by_name(store, path, options, ctx, batch_size)
-                    .await?;
+                let (decoder, sources) = self.csv_by_name(file, options, ctx, batch_size).await?;
                 adapter = Some(sources);
                 ("CSV", decoder)
             }
@@ -1600,7 +1664,25 @@ impl DataSource for TextFilesDataSource {
                 // schema reads only those keys, and others are skipped.
                 // A key inferred as text because its values mix numbers,
                 // booleans and strings reads them all as text (`1` as '1').
-                let decoder = arrow_json::ReaderBuilder::new(output_schema.clone())
+                let mut read_schema = output_schema.clone();
+                if let Some(projection) = &ctx.projection {
+                    let mut read = projection.clone();
+                    read.sort_unstable();
+                    read.dedup();
+                    // The decoder fills only the first field of a name, so a
+                    // column projected more than once is decoded once and
+                    // repeated from there.
+                    if read.len() < projection.len() {
+                        read_schema = Arc::new(full_schema.project(&read).map_err(decoder_error)?);
+                        adapter = Some(
+                            projection
+                                .iter()
+                                .map(|i| ColumnSource::File(read.partition_point(|r| r < i)))
+                                .collect(),
+                        );
+                    }
+                }
+                let decoder = arrow_json::ReaderBuilder::new(read_schema)
                     .with_batch_size(batch_size)
                     .with_strict_mode(false)
                     .with_coerce_primitive(true)
@@ -1614,9 +1696,10 @@ impl DataSource for TextFilesDataSource {
                 ))
             }
         };
-        let path_name = path.to_string();
-        let bytes = store
-            .get(path)
+        let path_name = file.name.clone();
+        let bytes = file
+            .store
+            .get(&file.path)
             .await
             .map_err(|e| {
                 ExecutionError::InvalidOperation(format!(
@@ -1646,7 +1729,7 @@ impl DataSource for TextFilesDataSource {
         );
         let inner = match adapter {
             Some(sources) => {
-                let (schema, file) = (output_schema.clone(), path.to_string());
+                let (schema, file) = (output_schema.clone(), file.name.clone());
                 batches
                     .and_then(move |batch| {
                         futures::future::ready(adapt_batch(&schema, &sources, &file, batch))
@@ -1669,13 +1752,13 @@ impl TextFilesDataSource {
     /// batch (a column the file lacks is NULL).
     async fn csv_by_name(
         &self,
-        store: &Arc<dyn ObjectStore>,
-        path: &ObjectPath,
+        file: &ScanFile,
         options: &CsvOptions,
         ctx: &ScanContext,
         batch_size: usize,
     ) -> Result<(TextDecoder, Vec<ColumnSource>), ExecutionError> {
-        let failed = |e: String| ExecutionError::InvalidOperation(format!("CSV '{path}': {e}"));
+        let ScanFile { store, path, name } = file;
+        let failed = |e: String| ExecutionError::InvalidOperation(format!("CSV '{name}': {e}"));
         let size = store
             .head(path)
             .await
@@ -1683,6 +1766,7 @@ impl TextFilesDataSource {
             .size;
         let file = FoundFile {
             uri: path.to_string(),
+            name: name.clone(),
             size,
         };
         let header = csv_header((Arc::clone(store), path.clone()), &file, options)
@@ -2225,5 +2309,37 @@ mod tests {
         );
         assert!(absolute("data/a.parquet").starts_with('/'));
         assert_eq!(absolute("s3://b/a"), "s3://b/a");
+    }
+
+    /// Wildcards search the directory literally named before them: the `%`
+    /// of a Hive partition directory is part of its name.
+    #[tokio::test]
+    async fn wildcards_search_a_directory_by_its_literal_name() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let storage = StorageRegistry::new();
+        storage.register_store("s3://b", Arc::clone(&store));
+        for key in [
+            "t/ts=2026-12-24 10%3A00/a.csv",
+            "t/ts=2026-12-24 10%3A00/b.csv",
+            "t/ts=2026-12-24 11%3A00/c.csv",
+        ] {
+            let key = ObjectPath::parse(key).unwrap();
+            store.put(&key, "x\n1\n".into()).await.unwrap();
+        }
+        let found = list_files(&storage, "s3://b/t/ts=2026-12-24 10%3A00/*.csv")
+            .await
+            .unwrap();
+        let uris: Vec<&str> = found.iter().map(|f| f.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            [
+                "s3://b/t/ts=2026-12-24 10%3A00/a.csv",
+                "s3://b/t/ts=2026-12-24 10%3A00/b.csv",
+            ]
+        );
+        for file in &found {
+            let (store, path) = open(&storage, &file.uri).unwrap();
+            assert_eq!(store.head(&path).await.unwrap().size, 4, "{}", file.uri);
+        }
     }
 }

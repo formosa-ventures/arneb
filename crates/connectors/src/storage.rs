@@ -4,6 +4,8 @@
 //! and [`StorageUri`] for parsing storage URIs.
 
 use std::collections::HashMap;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use object_store::aws::AmazonS3Builder;
@@ -114,8 +116,10 @@ pub struct StorageUri {
     pub scheme: StorageScheme,
     /// Bucket or container name (empty for local filesystem)
     pub bucket: String,
-    /// Object path within the bucket (or local filesystem path)
+    /// Object path within the bucket (or local filesystem path), as written
     pub path: String,
+    /// What `path` names in the store: see [`Self::object_path`].
+    object: ObjectPath,
 }
 
 /// Supported storage schemes.
@@ -153,79 +157,67 @@ impl StorageUri {
     /// - `az://container/path` → Azure
     /// - `file:///path/to/file` → Local
     /// - `/path/to/file` or `relative/path` → Local
+    ///
+    /// This is the one place that decides what a path opens. In an object
+    /// store, the path is the object's key, literally: `%2F` in it is those
+    /// three characters. Empty segments do not count. A local path is the
+    /// file the system finds by it: a relative one starts in the current
+    /// directory, and `..` after a symlink goes up from where that leads. A
+    /// path that names nothing (`..` after a missing directory, or in a key)
+    /// is an error.
     pub fn parse(uri: &str) -> Result<Self, ConnectorError> {
-        if let Some(rest) = uri
-            .strip_prefix("s3://")
-            .or_else(|| uri.strip_prefix("s3a://"))
-        {
-            let (bucket, path) = split_bucket_path(rest)?;
-            Ok(StorageUri {
-                scheme: StorageScheme::S3,
-                bucket,
-                path,
-            })
-        } else if let Some(rest) = uri.strip_prefix("gs://") {
-            let (bucket, path) = split_bucket_path(rest)?;
-            Ok(StorageUri {
-                scheme: StorageScheme::Gcs,
-                bucket,
-                path,
-            })
-        } else if let Some(rest) = uri.strip_prefix("abfss://") {
-            // abfss://container@account.dfs.core.windows.net/path
-            let (container, path) = if let Some(at_pos) = rest.find('@') {
-                let container = rest[..at_pos].to_string();
-                let after_at = &rest[at_pos + 1..];
-                let path = after_at
-                    .find('/')
-                    .map(|i| after_at[i + 1..].to_string())
-                    .unwrap_or_default();
-                (container, path)
-            } else {
-                split_bucket_path(rest)?
-            };
-            Ok(StorageUri {
-                scheme: StorageScheme::Azure,
-                bucket: container,
-                path,
-            })
-        } else if let Some(rest) = uri.strip_prefix("az://") {
-            let (container, path) = split_bucket_path(rest)?;
-            Ok(StorageUri {
-                scheme: StorageScheme::Azure,
-                bucket: container,
-                path,
-            })
-        } else if let Some(rest) = uri.strip_prefix("file://") {
-            Ok(StorageUri {
-                scheme: StorageScheme::Local,
-                bucket: String::new(),
-                path: rest.to_string(),
-            })
-        } else {
-            // Plain local path
-            Ok(StorageUri {
-                scheme: StorageScheme::Local,
-                bucket: String::new(),
-                path: uri.to_string(),
-            })
+        let (scheme, bucket, path) = split_uri(uri);
+        let object = match scheme {
+            StorageScheme::Local => resolve_local(path)
+                .map_err(|e| e.to_string())
+                .and_then(|file| local_object(&file)),
+            _ => literal_object(path),
+        }
+        .map_err(|e| cannot_resolve(uri, e))?;
+        Ok(StorageUri {
+            scheme,
+            bucket: bucket.to_string(),
+            path: path.to_string(),
+            object,
+        })
+    }
+
+    /// Get the object store path for this URI. The local store is rooted at
+    /// `/`.
+    pub fn object_path(&self) -> ObjectPath {
+        self.object.clone()
+    }
+
+    /// The local file this URI names, as an absolute path; `None` in an
+    /// object store.
+    pub fn local_file(&self) -> Option<PathBuf> {
+        match self.scheme {
+            StorageScheme::Local => Some(PathBuf::from(format!("/{}", self.object))),
+            _ => None,
         }
     }
 
-    /// Get the object store path for this URI.
-    ///
-    /// A local path is taken as it is (`ObjectPath::parse`): the local
-    /// store maps it back to the same file name, where `ObjectPath::from`
-    /// would percent-encode `#`, `%`, non-ASCII letters and the like, and
-    /// name a file that is not there. A local path `parse` refuses (one
-    /// with a control character) falls back to `from`.
-    pub fn object_path(&self) -> ObjectPath {
-        if self.scheme == StorageScheme::Local {
-            if let Ok(path) = ObjectPath::parse(&self.path) {
-                return path;
-            }
+    /// The same file or object, by where its path leads: with every symlink
+    /// followed, the last one too. A name that is not there yet stays.
+    /// [`Self::parse`] leaves these symlinks to the system, which follows
+    /// them when it opens the file; this is for a caller that renames
+    /// another file over it, or that checks which directory it is in. An
+    /// object store has no symlinks.
+    pub fn follow_symlinks(mut self) -> Result<Self, ConnectorError> {
+        if let Some(file) = self.local_file() {
+            self.object = where_symlinks_lead(file)
+                .map_err(|e| e.to_string())
+                .and_then(|file| local_object(&file))
+                .map_err(|e| cannot_resolve(&self.path, e))?;
         }
-        ObjectPath::from(self.path.as_str())
+        Ok(self)
+    }
+
+    /// Whether this is `root` or something under it.
+    pub fn is_under(&self, root: &StorageUri) -> bool {
+        self.scheme == root.scheme
+            && self.bucket == root.bucket
+            && self.object.prefix_matches(&root.object)
     }
 
     /// Get the cache key for StorageRegistry (scheme + bucket).
@@ -237,10 +229,119 @@ impl StorageUri {
     }
 }
 
-fn split_bucket_path(s: &str) -> Result<(String, String), ConnectorError> {
-    match s.find('/') {
-        Some(i) => Ok((s[..i].to_string(), s[i + 1..].to_string())),
-        None => Ok((s.to_string(), String::new())),
+/// The scheme, the bucket and the path of `uri`. The path is the end of
+/// `uri`, as written.
+pub(crate) fn split_uri(uri: &str) -> (StorageScheme, &str, &str) {
+    if let Some(rest) = uri
+        .strip_prefix("s3://")
+        .or_else(|| uri.strip_prefix("s3a://"))
+    {
+        let (bucket, path) = split_bucket_path(rest);
+        (StorageScheme::S3, bucket, path)
+    } else if let Some(rest) = uri.strip_prefix("gs://") {
+        let (bucket, path) = split_bucket_path(rest);
+        (StorageScheme::Gcs, bucket, path)
+    } else if let Some(rest) = uri.strip_prefix("abfss://") {
+        // abfss://container@account.dfs.core.windows.net/path
+        let (container, path) = match rest.split_once('@') {
+            Some((container, after_at)) => (container, split_bucket_path(after_at).1),
+            None => split_bucket_path(rest),
+        };
+        (StorageScheme::Azure, container, path)
+    } else if let Some(rest) = uri.strip_prefix("az://") {
+        let (container, path) = split_bucket_path(rest);
+        (StorageScheme::Azure, container, path)
+    } else {
+        // A local path, with or without `file://`.
+        let path = uri.strip_prefix("file://").unwrap_or(uri);
+        (StorageScheme::Local, "", path)
+    }
+}
+
+fn split_bucket_path(s: &str) -> (&str, &str) {
+    s.split_once('/').unwrap_or((s, ""))
+}
+
+fn cannot_resolve(path: &str, e: String) -> ConnectorError {
+    ConnectorError::ReadError(format!("cannot resolve '{path}': {e}"))
+}
+
+/// The object whose key is `key` as it is, without its empty segments.
+/// (`ObjectPath::from` would percent-encode `%`, `~`, `#`, non-ASCII letters
+/// and the like, and so name another object.)
+fn literal_object(key: &str) -> Result<ObjectPath, String> {
+    let segments: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
+    ObjectPath::parse(segments.join("/")).map_err(|e| e.to_string())
+}
+
+/// The object that `file`, absolute and without `..`, is in the local store.
+fn local_object(file: &Path) -> Result<ObjectPath, String> {
+    match file.to_str() {
+        Some(path) => literal_object(path),
+        None => Err(format!("{} is not valid UTF-8", file.display())),
+    }
+}
+
+/// The file that the system finds by the local path `path`, absolute and
+/// without `..`: a relative path starts in the current directory, and `..`
+/// goes up from where the path before it leads, through symlinks. Symlinks
+/// after the last `..` are left for the system to follow when it opens the
+/// file.
+fn resolve_local(path: &str) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if path.ends_with(['/', '.']) {
+        // The system finds no file by `file/` or `file/.`.
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(e),
+            _ => {}
+        }
+    }
+    let parts: Vec<Component> = absolute.components().collect();
+    let Some(last) = parts.iter().rposition(|p| *p == Component::ParentDir) else {
+        return Ok(absolute);
+    };
+    let (climb, rest) = parts.split_at(last + 1);
+    let mut file = canonicalize(&climb.iter().collect::<PathBuf>())?;
+    file.extend(rest);
+    Ok(file)
+}
+
+/// `std::fs::canonicalize`, for a path the system finds: on macOS alone, it
+/// also takes `file/..`.
+fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    std::fs::metadata(path)?;
+    std::fs::canonicalize(path)
+}
+
+/// Where the absolute path `path` leads once every symlink is followed. A
+/// name the system cannot find, or may not look up, is kept, under where the
+/// path before it leads; a symlink to such a name leads to it, as it does for
+/// the system.
+fn where_symlinks_lead(mut path: PathBuf) -> io::Result<PathBuf> {
+    use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    let mut kept = Vec::new();
+    loop {
+        let error = match canonicalize(&path) {
+            Ok(mut found) => {
+                found.extend(kept.iter().rev());
+                return Ok(found);
+            }
+            Err(e) => e,
+        };
+        if !matches!(error.kind(), NotFound | NotADirectory | PermissionDenied) {
+            // Symlinks that go round, a path that is too long.
+            return Err(error);
+        }
+        if let Ok(target) = std::fs::read_link(&path) {
+            path.pop();
+            path.push(target);
+        } else if let Some(name) = path.file_name() {
+            kept.push(name.to_owned());
+            path.pop();
+        } else {
+            // `..` after a name that is not there.
+            return Err(error);
+        }
     }
 }
 
@@ -527,6 +628,36 @@ mod tests {
         let uri = StorageUri::parse("data/local.parquet").unwrap();
         assert_eq!(uri.scheme, StorageScheme::Local);
         assert_eq!(uri.path, "data/local.parquet");
+    }
+
+    /// A URI names its object literally. `%2F` in it is part of the key, as
+    /// in the partition directories Hive and Iceberg write, and so are the
+    /// characters `ObjectPath::from` would escape.
+    #[test]
+    fn a_uri_names_its_object_literally() {
+        for path in [
+            "t/city=%E5%8F%B0%E5%8C%97/k=a%2Fb/part-0.parquet",
+            "t/a~b/{x}/c#d/100%/e.parquet",
+            "t/\u{53f0}\u{5317}/\u{e9}t\u{e9} 1.parquet",
+        ] {
+            for uri in [
+                format!("s3://b/{path}"),
+                format!("s3a://b/{path}"),
+                format!("gs://b/{path}"),
+                format!("az://b/{path}"),
+                format!("abfss://b@account.dfs.core.windows.net/{path}"),
+                format!("file:///{path}"),
+                format!("/{path}"),
+            ] {
+                let parsed = StorageUri::parse(&uri).unwrap();
+                assert_eq!(parsed.object_path().as_ref(), path, "{uri}");
+            }
+        }
+        // Empty segments still do not count.
+        for uri in ["s3://b/t//a.parquet", "//t///a.parquet"] {
+            let parsed = StorageUri::parse(uri).unwrap();
+            assert_eq!(parsed.object_path().as_ref(), "t/a.parquet", "{uri}");
+        }
     }
 
     #[test]

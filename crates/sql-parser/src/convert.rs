@@ -10,12 +10,16 @@
 //! degrades error quality, even if the compiler does not catch it.
 
 use arneb_common::error::ParseError;
+use arneb_common::stack::{chain_depth, join_chain};
 use arneb_common::types::{DataType, ScalarValue, TableReference, TimeUnit, CHAR_MAX_LENGTH};
 use sqlparser::ast as sp;
 use sqlparser::ast::Spanned;
 use sqlparser::tokenizer::Span;
 
 use crate::ast;
+use crate::nesting::{
+    check_depth, check_links, copy_nodes, count_nodes, Level, MAX_EXPRESSION_DEPTH,
+};
 
 /// Convert a `sqlparser` [`sp::Statement`] into a arneb [`ast::Statement`].
 pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, ParseError> {
@@ -316,16 +320,51 @@ fn convert_set_expr(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
         spine.push((convert_set_operator(op, set_quantifier)?, right));
         expr = *left;
     }
-    let mut body = convert_set_operand(expr)?;
+    let nested = spine
+        .iter()
+        .filter(|(op, _)| *op != ast::SetOperator::UnionAll)
+        .count();
+    let _levels = Level::enter_set_operations(nested)?;
+    // The branches of the UNION ALL chain that ends here.
+    let mut branches = vec![convert_set_operand(expr)?];
     for (op, right) in spine.into_iter().rev() {
         let right = convert_set_expr(*right)?;
-        body = ast::QueryBody::SetOperation {
-            op,
-            left: Box::new(body),
-            right: Box::new(right),
-        };
+        if op != ast::SetOperator::UnionAll {
+            let left = union_all(branches);
+            branches = vec![set_operation(op, left, right)];
+        } else {
+            branches.push(right);
+        }
     }
-    Ok(body)
+    Ok(union_all(branches))
+}
+
+fn set_operation(
+    op: ast::SetOperator,
+    left: ast::QueryBody,
+    right: ast::QueryBody,
+) -> ast::QueryBody {
+    ast::QueryBody::SetOperation {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+/// How many branches a chain of `UNION ALL` may have as a left-deep tree,
+/// the one its text means. Dropping one level takes about 200 bytes of
+/// stack, so a longer chain becomes a balanced tree.
+const LEFT_DEEP_BRANCHES: usize = 5000;
+
+/// A chain of `UNION ALL` over at least one branch.
+fn union_all(branches: Vec<ast::QueryBody>) -> ast::QueryBody {
+    if branches.len() > LEFT_DEEP_BRANCHES {
+        return union_all_balanced(branches);
+    }
+    branches
+        .into_iter()
+        .reduce(|left, right| set_operation(ast::SetOperator::UnionAll, left, right))
+        .expect("a branch")
 }
 
 /// A set operation's operator, or the error for one Arneb does not run.
@@ -427,11 +466,11 @@ fn union_all_balanced(mut rows: Vec<ast::QueryBody>) -> ast::QueryBody {
         return rows.pop().expect("one row");
     }
     let right = rows.split_off(rows.len() / 2);
-    ast::QueryBody::SetOperation {
-        op: ast::SetOperator::UnionAll,
-        left: Box::new(union_all_balanced(rows)),
-        right: Box::new(union_all_balanced(right)),
-    }
+    set_operation(
+        ast::SetOperator::UnionAll,
+        union_all_balanced(rows),
+        union_all_balanced(right),
+    )
 }
 
 /// Convert a `sqlparser` [`sp::Select`] into a arneb [`ast::SelectBody`].
@@ -562,8 +601,89 @@ fn niladic_session_function(ident: &sp::Ident, span: Span) -> Option<ast::Expr> 
     })
 }
 
+/// Converts a chain of `AND` or of `OR`. sqlparser returns `a AND b AND c`
+/// as a left-deep tree, one level per operator, so the operands are taken
+/// off it in a loop: a filter with thousands of terms must not recurse once
+/// per term. For the same reason [`join_chain`] builds the converted tree.
+fn convert_condition(
+    left: sp::Expr,
+    op: sp::BinaryOperator,
+    right: sp::Expr,
+) -> Result<ast::Expr, ParseError> {
+    // The operands, last first.
+    let mut operands = vec![right];
+    let mut expr = left;
+    loop {
+        match expr {
+            sp::Expr::BinaryOp {
+                left,
+                op: inner,
+                right,
+            } if inner == op => {
+                operands.push(*right);
+                expr = *left;
+            }
+            first => {
+                operands.push(first);
+                break;
+            }
+        }
+    }
+    check_links(operands.len() - 1)?;
+    let op = convert_binary_op(op)?;
+    let _levels = Level::enter(chain_depth(operands.len()))?;
+    let operands = operands
+        .into_iter()
+        .rev()
+        .map(convert_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let chain = join_chain(operands, |left, right| {
+        let span = left.span().union(&right.span());
+        ast::Expr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span,
+        }
+    });
+    Ok(chain.expect("two operands or more"))
+}
+
+/// How many operators nest on the left of `expr`, as in `a + b + c` or
+/// `a::int::text`, counted up to one past the limit.
+fn operators_on_the_left(mut expr: &sp::Expr) -> usize {
+    let mut operators = 0;
+    while operators <= MAX_EXPRESSION_DEPTH {
+        expr = match expr {
+            sp::Expr::BinaryOp { left, .. } => left,
+            sp::Expr::Cast { expr, .. }
+            | sp::Expr::IsNull(expr)
+            | sp::Expr::IsNotNull(expr)
+            | sp::Expr::IsTrue(expr)
+            | sp::Expr::IsFalse(expr)
+            | sp::Expr::In { expr, .. }
+            | sp::Expr::Between { expr, .. }
+            | sp::Expr::Like { expr, .. } => expr,
+            _ => break,
+        };
+        operators += 1;
+    }
+    operators
+}
+
 /// Convert a `sqlparser` [`sp::Expr`] into a arneb [`ast::Expr`].
 pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
+    let expr = match expr {
+        sp::Expr::BinaryOp {
+            left,
+            op: op @ (sp::BinaryOperator::And | sp::BinaryOperator::Or),
+            right,
+        } => return convert_condition(*left, op, *right),
+        expr => expr,
+    };
+    let _level = Level::enter(1)?;
+    // Before `span`, which walks all of the chain, at every level of it.
+    check_depth(operators_on_the_left(&expr))?;
     let span = expr.span();
     match expr {
         sp::Expr::Identifier(ident) => {
@@ -1147,6 +1267,8 @@ fn convert_compound_access(
     access_chain: Vec<sp::AccessExpr>,
     span: Span,
 ) -> Result<ast::Expr, ParseError> {
+    // The caller has counted one of them.
+    let _levels = Level::enter(access_chain.len().saturating_sub(1))?;
     let mut expr = convert_expr(root)?;
     for access in access_chain {
         expr = match access {
@@ -1428,7 +1550,9 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
                 .args
                 .into_iter()
                 .map(|a| match a {
-                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => convert_expr(e),
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => {
+                        count_nodes(|| convert_expr(e))
+                    }
                     _ => Err(ParseError::UnsupportedFeature(
                         "non-expression COALESCE argument".to_string(),
                     )),
@@ -1446,12 +1570,13 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
             ));
         }
         if raw_args.len() == 1 {
-            return Ok(raw_args.into_iter().next().unwrap());
+            return Ok(raw_args.into_iter().next().unwrap().0);
         }
         let last = raw_args.len() - 1;
         let mut conditions = Vec::new();
         let mut results = Vec::new();
-        for arg in &raw_args[..last] {
+        for (arg, nodes) in &raw_args[..last] {
+            copy_nodes(*nodes)?;
             let arg_span = arg.span();
             conditions.push(ast::Expr::IsNotNull {
                 expr: Box::new(arg.clone()),
@@ -1463,7 +1588,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
             operand: None,
             conditions,
             results,
-            else_result: Some(Box::new(raw_args.into_iter().last().unwrap())),
+            else_result: Some(Box::new(raw_args.into_iter().last().unwrap().0)),
             span,
         });
     }
@@ -1516,7 +1641,9 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
                 .args
                 .into_iter()
                 .map(|a| match a {
-                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => convert_expr(e),
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => {
+                        count_nodes(|| convert_expr(e))
+                    }
                     _ => Err(ParseError::UnsupportedFeature(
                         "non-expression NULLIF argument".to_string(),
                     )),
@@ -1534,8 +1661,9 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
             ));
         }
         let mut args_iter = raw_args.into_iter();
-        let a = args_iter.next().unwrap();
-        let b = args_iter.next().unwrap();
+        let (a, nodes) = args_iter.next().unwrap();
+        let (b, _) = args_iter.next().unwrap();
+        copy_nodes(nodes)?;
         let a_span = a.span();
         let cmp_span = a_span.union(&b.span());
         return Ok(ast::Expr::Case {
@@ -1717,7 +1845,9 @@ fn convert_ordered_set_aggregate(
             "{name} requires WITHIN GROUP (ORDER BY x) with exactly one sort key"
         )));
     }
-    let key = convert_order_by_expr(within_group.into_iter().next().unwrap())?;
+    let (key, nodes) =
+        count_nodes(|| convert_order_by_expr(within_group.into_iter().next().unwrap()))?;
+    copy_nodes(nodes)?;
     Ok(ast::Expr::Function {
         name,
         args: vec![

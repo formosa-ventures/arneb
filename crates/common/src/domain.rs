@@ -374,11 +374,11 @@ fn scalar_canonical_bytes(value: &ScalarValue) -> Vec<u8> {
         }
         ScalarValue::Float32(v) => {
             out.push(4);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            out.extend_from_slice(&crate::float_zero::f32_key_bits(*v).to_le_bytes());
         }
         ScalarValue::Float64(v) => {
             out.push(5);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            out.extend_from_slice(&crate::float_zero::f64_key_bits(*v).to_le_bytes());
         }
         ScalarValue::Utf8(v) => {
             out.push(6);

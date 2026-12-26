@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use arneb_common::float_zero::{positive_zero_f64, unify_zeros};
 use arneb_common::types::ScalarValue;
 use arneb_common::Domain;
 use arneb_execution::DynamicFilterDomain;
@@ -697,7 +698,8 @@ fn build_comparison_predicate(
 > {
     Some(
         move |batch: arrow::record_batch::RecordBatch| -> Result<BooleanArray, arrow::error::ArrowError> {
-            let column = batch.column(0);
+            // The kernels tell `-0.0` from `0.0`.
+            let column = &unify_zeros(batch.column(0));
             let num_rows = column.len();
 
             // Create a scalar array from the literal
@@ -709,7 +711,7 @@ fn build_comparison_predicate(
                     Arc::new(arrow::array::Int64Array::new_scalar(*v)) as Arc<dyn arrow::array::Datum>
                 }
                 ScalarValue::Float64(v) => {
-                    Arc::new(arrow::array::Float64Array::new_scalar(*v)) as Arc<dyn arrow::array::Datum>
+                    Arc::new(arrow::array::Float64Array::new_scalar(positive_zero_f64(*v))) as Arc<dyn arrow::array::Datum>
                 }
                 ScalarValue::Date32(v) => {
                     Arc::new(arrow::array::Date32Array::new_scalar(*v)) as Arc<dyn arrow::array::Datum>

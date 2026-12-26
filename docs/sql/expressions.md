@@ -23,6 +23,10 @@ Arneb supports a wide range of SQL expressions for filtering, transforming, and 
 | `<=` | Less than or equal | `age <= 65` |
 | `>=` | Greater than or equal | `score >= 90` |
 
+The floating-point values `-0.0` and `0.0` are equal, also in joins,
+`GROUP BY`, `DISTINCT`, set operations and `ORDER BY`. A group of both is
+returned with either of them.
+
 ## Regular Expression Match Operators
 
 PostgreSQL's POSIX match operators. Each is the same as a

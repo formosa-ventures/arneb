@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits};
 use arneb_common::inflight_budget::InflightBudget;
 use arneb_common::memory_profile::{record_live_alloc, record_live_free};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
@@ -591,20 +592,20 @@ fn hash_one_cell_ahash<H: std::hash::Hasher>(
             .unwrap()
             .value(row)
             .hash(hasher),
-        ArrowDataType::Float32 => col
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .unwrap()
-            .value(row)
-            .to_bits()
-            .hash(hasher),
-        ArrowDataType::Float64 => col
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap()
-            .value(row)
-            .to_bits()
-            .hash(hasher),
+        ArrowDataType::Float32 => f32_key_bits(
+            col.as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .value(row),
+        )
+        .hash(hasher),
+        ArrowDataType::Float64 => f64_key_bits(
+            col.as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(row),
+        )
+        .hash(hasher),
         ArrowDataType::Utf8 => col
             .as_any()
             .downcast_ref::<StringArray>()
@@ -713,6 +714,26 @@ mod tests {
         assert_eq!(hash(Arc::new(Int8Array::from(vec![100]))), wide);
         assert_eq!(hash(Arc::new(Int16Array::from(vec![100]))), wide);
         assert_eq!(hash(Arc::new(Int32Array::from(vec![100]))), wide);
+    }
+
+    /// `-0.0` equals `0.0`, so both go to one partition.
+    #[test]
+    fn both_zeros_hash_alike() {
+        use arrow::array::{Float32Array, Float64Array};
+        use std::hash::{BuildHasher, Hasher};
+        let hash = |array: ArrayRef| {
+            let mut hasher = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
+            hash_one_cell_ahash(&array, 0, &mut hasher).unwrap();
+            hasher.finish()
+        };
+        assert_eq!(
+            hash(Arc::new(Float64Array::from(vec![-0.0]))),
+            hash(Arc::new(Float64Array::from(vec![0.0])))
+        );
+        assert_eq!(
+            hash(Arc::new(Float32Array::from(vec![-0.0]))),
+            hash(Arc::new(Float32Array::from(vec![0.0])))
+        );
     }
 
     fn three_rows() -> RecordBatch {

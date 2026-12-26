@@ -4,6 +4,7 @@
 //! scalar result. Used by [`super::operator::HashAggregateExec`].
 
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::{positive_zero_f32, positive_zero_f64};
 use arneb_common::types::{ScalarValue, TimeUnit};
 use std::sync::Arc;
 
@@ -1580,15 +1581,16 @@ fn cmp_array_agg_keys(
     Ordering::Equal
 }
 
-/// Total order over two non-NULL scalars of the same type.
+/// Total order over two non-NULL scalars of the same type. `-0.0` and `0.0`
+/// are equal.
 fn cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
     use ScalarValue as S;
     match (a, b) {
         (S::Boolean(x), S::Boolean(y)) => x.cmp(y),
         (S::Int32(x), S::Int32(y)) | (S::Date32(x), S::Date32(y)) => x.cmp(y),
         (S::Int64(x), S::Int64(y)) => x.cmp(y),
-        (S::Float32(x), S::Float32(y)) => x.total_cmp(y),
-        (S::Float64(x), S::Float64(y)) => x.total_cmp(y),
+        (S::Float32(x), S::Float32(y)) => positive_zero_f32(*x).total_cmp(&positive_zero_f32(*y)),
+        (S::Float64(x), S::Float64(y)) => positive_zero_f64(*x).total_cmp(&positive_zero_f64(*y)),
         (S::Utf8(x), S::Utf8(y)) => x.cmp(y),
         (S::Binary(x), S::Binary(y)) => x.cmp(y),
         (S::Decimal128 { value: x, .. }, S::Decimal128 { value: y, .. }) => x.cmp(y),

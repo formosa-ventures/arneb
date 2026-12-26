@@ -26,6 +26,11 @@ pub struct ManifestFile {
     pub manifest_path: String,
     /// Data or deletes.
     pub content: ManifestContent,
+    /// Partition spec its files were written with.
+    pub partition_spec_id: i32,
+    /// Sequence number of the snapshot that added the manifest; 0 for one
+    /// written by format v1.
+    pub sequence_number: i64,
     /// Number of `ADDED` entries, when recorded.
     pub added_files_count: Option<i64>,
     /// Number of `EXISTING` entries, when recorded.
@@ -65,6 +70,73 @@ pub enum EntryStatus {
     Deleted,
 }
 
+/// One partition value, in a form that compares equal whatever type the
+/// manifest wrote it with (`int` before a promotion, `long` after it).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PartitionValue {
+    /// NULL, or a dropped partition field.
+    Null,
+    /// Booleans, integers, dates, times and timestamps.
+    Integer(i64),
+    /// The bits of a floating point value, as `f64`.
+    Float(u64),
+    /// Strings.
+    String(String),
+    /// Binary, fixed and UUID values, and decimals without sign extension.
+    Bytes(Vec<u8>),
+    /// Anything else, as printed.
+    Other(String),
+}
+
+impl PartitionValue {
+    fn from_avro(v: &Value) -> Self {
+        match unwrap_union(v) {
+            Value::Null => Self::Null,
+            Value::Boolean(b) => Self::Integer((*b).into()),
+            Value::Int(i) | Value::Date(i) | Value::TimeMillis(i) => Self::Integer((*i).into()),
+            Value::Long(i)
+            | Value::TimeMicros(i)
+            | Value::TimestampMillis(i)
+            | Value::TimestampMicros(i)
+            | Value::TimestampNanos(i)
+            | Value::LocalTimestampMillis(i)
+            | Value::LocalTimestampMicros(i)
+            | Value::LocalTimestampNanos(i) => Self::Integer(*i),
+            Value::Float(f) => Self::Float(f64::from(*f).to_bits()),
+            Value::Double(f) => Self::Float(f.to_bits()),
+            Value::String(s) | Value::Enum(_, s) => Self::String(s.clone()),
+            Value::Bytes(b) | Value::Fixed(_, b) => Self::Bytes(b.clone()),
+            Value::Uuid(u) => Self::Bytes(u.as_bytes().to_vec()),
+            v @ Value::Decimal(d) => match Vec::<u8>::try_from(d) {
+                Ok(bytes) => Self::Bytes(minimal_twos_complement(&bytes).to_vec()),
+                Err(_) => Self::Other(format!("{v:?}")),
+            },
+            other => Self::Other(format!("{other:?}")),
+        }
+    }
+}
+
+/// `bytes` (big-endian two's complement) without the leading bytes that only
+/// repeat the sign.
+fn minimal_twos_complement(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        let repeats = match rest.first() {
+            Some(next) => (*first == 0 && *next < 0x80) || (*first == 0xFF && *next >= 0x80),
+            None => false,
+        };
+        if !repeats {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Field ID of `file_path` in a position delete file.
+pub const DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
+/// Field ID of `pos` in a position delete file.
+pub const DELETE_FILE_POS_ID: i32 = 2_147_483_545;
+
 /// A data (or delete) file described by a manifest entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DataFile {
@@ -72,8 +144,20 @@ pub struct DataFile {
     pub content: DataFileContent,
     /// Full URI of the file.
     pub file_path: String,
-    /// File format (`PARQUET`, `ORC`, `AVRO`), upper-cased.
+    /// File format (`PARQUET`, `ORC`, `AVRO`; `PUFFIN` for a deletion
+    /// vector), upper-cased.
     pub file_format: String,
+    /// Partition values, in the order of the partition spec's fields.
+    pub partition: Vec<PartitionValue>,
+    /// Field IDs an equality delete file compares.
+    pub equality_ids: Vec<i32>,
+    /// First and last data file path a position delete file names, as far
+    /// as the manifest tells. The bounds may be cut short (the last one is
+    /// then rounded up), so they only rule files out.
+    pub delete_path_bounds: (Option<Vec<u8>>, Option<Vec<u8>>),
+    /// The one data file a position delete file is about, if the manifest
+    /// says so.
+    pub referenced_data_file: Option<String>,
 }
 
 /// One manifest entry.
@@ -81,8 +165,23 @@ pub struct DataFile {
 pub struct ManifestEntry {
     /// Entry status.
     pub status: EntryStatus,
+    /// Data sequence number, if the entry has its own; see
+    /// [`Self::sequence_number_in`].
+    pub sequence_number: Option<i64>,
     /// The file.
     pub data_file: DataFile,
+}
+
+impl ManifestEntry {
+    /// The file's data sequence number. An added file's entry leaves it out
+    /// (it is not known while the manifest is written) and takes the one of
+    /// its manifest, as does every entry of a manifest from format v1.
+    /// `None` for an invalid entry.
+    pub fn sequence_number_in(&self, manifest: &ManifestFile) -> Option<i64> {
+        let inherits = self.status == EntryStatus::Added || manifest.sequence_number == 0;
+        self.sequence_number
+            .or(inherits.then_some(manifest.sequence_number))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -126,6 +225,26 @@ fn as_string(v: &Value) -> Option<String> {
     }
 }
 
+/// The value of `id` in a map with integer keys, which Avro writes as an
+/// array of key/value records.
+fn map_bytes(record: &[(String, Value)], name: &str, id: i32) -> Option<Vec<u8>> {
+    let Value::Array(entries) = field(record, name)? else {
+        return None;
+    };
+    entries.iter().find_map(|e| {
+        let Value::Record(kv) = unwrap_union(e) else {
+            return None;
+        };
+        if field(kv, "key").and_then(as_i64) != Some(id.into()) {
+            return None;
+        }
+        match field(kv, "value")? {
+            Value::Bytes(b) => Some(b.clone()),
+            _ => None,
+        }
+    })
+}
+
 fn read_records(bytes: &[u8], what: &str) -> Result<Vec<Vec<(String, Value)>>, ConnectorError> {
     let reader = Reader::new(bytes).map_err(|e| bad(what, e))?;
     let mut out = Vec::new();
@@ -160,9 +279,14 @@ pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFile>, ConnectorEr
             let existing_files_count = field(&r, "existing_files_count")
                 .or_else(|| field(&r, "existing_data_files_count"))
                 .and_then(as_i64);
+            let partition_spec_id =
+                field(&r, "partition_spec_id").and_then(as_i64).unwrap_or(0) as i32;
+            let sequence_number = field(&r, "sequence_number").and_then(as_i64).unwrap_or(0);
             Ok(ManifestFile {
                 manifest_path,
                 content,
+                partition_spec_id,
+                sequence_number,
                 added_files_count,
                 existing_files_count,
             })
@@ -198,12 +322,40 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, ConnectorError>
                 .and_then(as_string)
                 .unwrap_or_else(|| "PARQUET".to_string())
                 .to_ascii_uppercase();
+            let partition = match field(df, "partition") {
+                Some(Value::Record(values)) => values
+                    .iter()
+                    .map(|(_, v)| PartitionValue::from_avro(v))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let equality_ids = match field(df, "equality_ids") {
+                Some(Value::Array(ids)) => ids
+                    .iter()
+                    .filter_map(|id| as_i64(unwrap_union(id)))
+                    .map(|id| id as i32)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let delete_path_bounds = if content == DataFileContent::PositionDeletes {
+                (
+                    map_bytes(df, "lower_bounds", DELETE_FILE_PATH_ID),
+                    map_bytes(df, "upper_bounds", DELETE_FILE_PATH_ID),
+                )
+            } else {
+                (None, None)
+            };
             Ok(ManifestEntry {
                 status,
+                sequence_number: field(&r, "sequence_number").and_then(as_i64),
                 data_file: DataFile {
                     content,
                     file_path,
                     file_format,
+                    partition,
+                    equality_ids,
+                    delete_path_bounds,
+                    referenced_data_file: field(df, "referenced_data_file").and_then(as_string),
                 },
             })
         })
@@ -404,5 +556,54 @@ mod tests {
     fn corrupt_avro_is_an_error() {
         let err = read_manifest(b"not avro").unwrap_err();
         assert!(err.to_string().contains("invalid Iceberg manifest"));
+    }
+
+    #[test]
+    fn partition_values_compare_by_value() {
+        use apache_avro::Decimal;
+        let v = |v: Value| PartitionValue::from_avro(&v);
+        assert_eq!(v(Value::Int(7)), v(Value::Long(7)));
+        assert_eq!(v(Value::Date(7)), v(Value::Int(7)));
+        assert_eq!(v(Value::Float(1.5)), v(Value::Double(1.5)));
+        assert_eq!(v(Value::Double(f64::NAN)), v(Value::Double(f64::NAN)));
+        assert_eq!(
+            v(Value::Union(1, Box::new(Value::String("a".into())))),
+            v(Value::String("a".into()))
+        );
+        assert_eq!(v(Value::Union(0, Box::new(Value::Null))), v(Value::Null));
+        assert_ne!(v(Value::Null), v(Value::Int(0)));
+        assert_ne!(v(Value::String("1".into())), v(Value::Int(1)));
+        let decimal = |b: &[u8]| v(Value::Decimal(Decimal::new(b).unwrap()));
+        assert_eq!(decimal(&[0, 0, 5]), decimal(&[5]));
+        assert_eq!(decimal(&[0xFF, 0x80]), decimal(&[0x80]));
+        assert_ne!(decimal(&[0, 0x80]), decimal(&[0x80]));
+        assert_eq!(minimal_twos_complement(&[0, 0]), [0]);
+    }
+
+    #[test]
+    fn an_added_file_takes_the_sequence_number_of_its_manifest() {
+        let entries = read_manifest(&manifest_bytes(&[
+            Entry {
+                status: 1,
+                content: 0,
+                path: "a",
+            },
+            Entry {
+                status: 0,
+                content: 0,
+                path: "b",
+            },
+        ]))
+        .unwrap();
+        let rows = vec![manifest_list_row("m", 0, 1, 1)];
+        let mut manifest = read_manifest_list(&avro_file(MANIFEST_LIST_SCHEMA, rows))
+            .unwrap()
+            .remove(0);
+        manifest.sequence_number = 9;
+        assert_eq!(entries[0].sequence_number_in(&manifest), Some(9));
+        assert_eq!(entries[1].sequence_number_in(&manifest), None);
+        // From format v1.
+        manifest.sequence_number = 0;
+        assert_eq!(entries[1].sequence_number_in(&manifest), Some(0));
     }
 }

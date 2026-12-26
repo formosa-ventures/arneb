@@ -141,6 +141,33 @@ pub async fn open_named_parquet_builder(
 /// `splits_per_file` parallel tasks.
 #[allow(clippy::too_many_arguments)]
 pub fn build_split_stream(
+    builder: ParquetRecordBatchStreamBuilder<ParquetObjectReader>,
+    file_path: &dyn fmt::Display,
+    filters: &[PlanExpr],
+    dynamic_domains: &[arneb_execution::DynamicFilterDomain],
+    projection_roots: Option<&[usize]>,
+    batch_size: Option<usize>,
+    split_idx: usize,
+    splits_per_file: usize,
+) -> Result<SplitStream, ExecutionError> {
+    build_split_stream_without_rows(
+        builder,
+        file_path,
+        filters,
+        dynamic_domains,
+        projection_roots,
+        batch_size,
+        split_idx,
+        splits_per_file,
+        &[],
+    )
+}
+
+/// [`build_split_stream`], leaving out the rows at the positions
+/// `deleted_rows` (ascending, without repeats). A position counts from the
+/// first row of the file, whatever row groups, filters and split are read.
+#[allow(clippy::too_many_arguments)]
+pub fn build_split_stream_without_rows(
     mut builder: ParquetRecordBatchStreamBuilder<ParquetObjectReader>,
     file_path: &dyn fmt::Display,
     filters: &[PlanExpr],
@@ -149,6 +176,7 @@ pub fn build_split_stream(
     batch_size: Option<usize>,
     split_idx: usize,
     splits_per_file: usize,
+    deleted_rows: &[u64],
 ) -> Result<SplitStream, ExecutionError> {
     let (filters, dynamic_domains) =
         roots_to_leaves(builder.parquet_schema(), filters, dynamic_domains);
@@ -160,13 +188,17 @@ pub fn build_split_stream(
         .map(|rg| rg.num_rows() as usize)
         .sum();
 
+    // The row groups to read (`None` = all) and the rows to read of those.
+    let mut row_groups: Option<Vec<usize>> = None;
+    let mut selection: Option<RowSelection> = None;
+
     // A file with at least as many row groups as splits is split by whole
     // row groups: a row range that ends inside a row group would make two
     // splits fetch and decode that row group's column chunks.
     if let Some(groups) =
         split_row_groups(builder.metadata().row_groups(), split_idx, splits_per_file)
     {
-        let groups = if filters.is_empty() {
+        row_groups = Some(if filters.is_empty() {
             groups
         } else {
             let pruned = crate::parquet_pushdown::prune_row_groups(
@@ -175,35 +207,44 @@ pub fn build_split_stream(
                 &[],
             );
             groups.into_iter().filter(|g| pruned.contains(g)).collect()
-        };
-        builder = builder.with_row_groups(groups);
+        });
     }
     // Otherwise apply row-group pruning (min/max) and predicate filters
     // BEFORE building the slice — the slice should reflect the
     // user-visible logical row count. Row-group pruning is OK because all
     // splits see the same min/max-pruned row groups.
-    else if !filters.is_empty() {
-        let file_meta = builder.metadata().clone();
-        let selected =
-            crate::parquet_pushdown::prune_row_groups(file_meta.row_groups(), filters, &[]);
-        if selected.len() < file_meta.row_groups().len() {
-            let selectors = build_row_selection(file_meta.row_groups(), &selected);
-            let pruning_selection = RowSelection::from(selectors);
-            // If we'll also slice, intersect; if not, apply directly.
-            if splits_per_file > 1 {
-                let slice = compute_split_selection(total_rows, split_idx, splits_per_file);
-                let combined = pruning_selection.intersection(&slice);
-                builder = builder.with_row_selection(combined);
-            } else {
-                builder = builder.with_row_selection(pruning_selection);
+    else {
+        if !filters.is_empty() {
+            let file_groups = builder.metadata().row_groups();
+            let selected = crate::parquet_pushdown::prune_row_groups(file_groups, filters, &[]);
+            if selected.len() < file_groups.len() {
+                selection = Some(build_row_selection(file_groups, &selected).into());
             }
-        } else if splits_per_file > 1 {
-            let slice = compute_split_selection(total_rows, split_idx, splits_per_file);
-            builder = builder.with_row_selection(slice);
         }
-    } else if splits_per_file > 1 {
-        let slice = compute_split_selection(total_rows, split_idx, splits_per_file);
-        builder = builder.with_row_selection(slice);
+        if splits_per_file > 1 {
+            let slice = compute_split_selection(total_rows, split_idx, splits_per_file);
+            selection = Some(match selection {
+                Some(pruning) => pruning.intersection(&slice),
+                None => slice,
+            });
+        }
+    }
+    if !deleted_rows.is_empty() {
+        let live = live_row_selection(
+            builder.metadata().row_groups(),
+            row_groups.as_deref(),
+            deleted_rows,
+        );
+        selection = Some(match selection {
+            Some(selection) => selection.intersection(&live),
+            None => live,
+        });
+    }
+    if let Some(groups) = row_groups {
+        builder = builder.with_row_groups(groups);
+    }
+    if let Some(selection) = selection {
+        builder = builder.with_row_selection(selection);
     }
 
     // Within-row-group predicate pushdown, including cross-fragment dynamic
@@ -494,6 +535,45 @@ pub fn build_row_selection(
         }
     }
     selectors
+}
+
+/// The rows of `read` (row group indices in the order they are read; `None`
+/// = all) that are not at one of the file positions `deleted`, which are
+/// ascending.
+fn live_row_selection(
+    row_groups: &[parquet::file::metadata::RowGroupMetaData],
+    read: Option<&[usize]>,
+    deleted: &[u64],
+) -> RowSelection {
+    let mut starts = Vec::with_capacity(row_groups.len());
+    let mut total = 0u64;
+    for rg in row_groups {
+        starts.push(total);
+        total += rg.num_rows() as u64;
+    }
+    let all: Vec<usize>;
+    let read = match read {
+        Some(read) => read,
+        None => {
+            all = (0..row_groups.len()).collect();
+            &all
+        }
+    };
+    let mut selectors = Vec::new();
+    for &group in read {
+        let start = starts[group];
+        let end = start + row_groups[group].num_rows() as u64;
+        let from = deleted.partition_point(|&p| p < start);
+        let to = deleted.partition_point(|&p| p < end);
+        let mut next = start;
+        for &position in &deleted[from..to] {
+            selectors.push(RowSelector::select((position - next) as usize));
+            selectors.push(RowSelector::skip(1));
+            next = position + 1;
+        }
+        selectors.push(RowSelector::select((end - next) as usize));
+    }
+    RowSelection::from(selectors)
 }
 
 /// Per-batch transformation applied by [`ParquetBatchStream`].
@@ -997,5 +1077,61 @@ mod tests {
         );
         drop(other);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Deleted positions count from the start of the file: whatever the
+    /// split, the row groups pruned and the rows filtered, the same rows go.
+    #[tokio::test]
+    async fn deleted_rows_go_with_any_split_and_filter() {
+        use arneb_common::types::ScalarValue;
+        let (store, path) = store_with_parquet(1000, 100).await;
+        let column = |index| PlanExpr::Column {
+            index,
+            name: String::new(),
+            span: None,
+        };
+        let from_250 = PlanExpr::BinaryOp {
+            left: Box::new(column(0)),
+            op: arneb_sql_parser::ast::BinaryOp::GtEq,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Int64(250),
+                span: None,
+            }),
+            span: None,
+        };
+        // Row group edges, runs, a whole row group, past the end.
+        let mut deleted: Vec<u64> = vec![0, 99, 100, 249, 250, 251, 999, 5000];
+        deleted.extend(400..500);
+        deleted.sort_unstable();
+        for (filters, first) in [(vec![], 0), (vec![from_250], 250)] {
+            for splits in [1, 3, 10, 14] {
+                let mut seen = Vec::new();
+                for split in 0..splits {
+                    let builder = open_parquet_builder(&store, &path).await.unwrap();
+                    let mut stream = build_split_stream_without_rows(
+                        builder,
+                        &path,
+                        &filters,
+                        &[],
+                        Some(&[0]),
+                        Some(64),
+                        split,
+                        splits,
+                        &deleted,
+                    )
+                    .unwrap();
+                    while let Some(batch) = stream.next().await {
+                        let batch = batch.unwrap();
+                        let a = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                        seen.extend(a.unwrap().values().iter().copied());
+                    }
+                }
+                seen.sort_unstable();
+                let expected: Vec<i64> = (first..1000)
+                    .filter(|v| !deleted.contains(&(*v as u64)))
+                    .collect();
+                assert_eq!(seen, expected, "{splits} splits, from {first}");
+            }
+        }
     }
 }

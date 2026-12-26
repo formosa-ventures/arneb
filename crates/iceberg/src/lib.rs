@@ -11,10 +11,11 @@
 //! ([`IcebergRestCatalog`]); its tables go through the same reader.
 //!
 //! Out of scope (fails clearly rather than returning wrong results):
-//! row-level delete files (merge-on-read), non-Parquet data files, writes.
+//! deletion vectors (format v3), files that are not Parquet, writes.
 
 pub mod catalog;
 pub mod datasource;
+pub(crate) mod deletes;
 pub mod manifest;
 pub mod metadata;
 pub mod rest;
@@ -30,3 +31,5 @@ pub use rest_catalog::{IcebergConnectorFactory, IcebergRestCatalog};
 mod rest_tests;
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod scan_tests_deletes;

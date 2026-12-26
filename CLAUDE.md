@@ -194,7 +194,8 @@ crates/
 │                  # catalog (rest.rs, rest_catalog.rs). Metadata JSON (v1/v2),
 │                  # manifest list/manifests (Avro via apache-avro), field-ID
 │                  # column resolution over the shared connectors::parquet_scan.
-│                  # Delete files → clear unsupported error. See docs/connectors/iceberg.md.
+│                  # v2 delete files applied in the scan (deletes.rs).
+│                  # See docs/connectors/iceberg.md.
 ├── rdbms/         # Remote-SQL connector framework: Dialect trait, conservative
 │                  # PlanExpr→SQL filter translation (unsafe conjuncts stay
 │                  # local), SELECT building, PK-range SplitPlan carried in

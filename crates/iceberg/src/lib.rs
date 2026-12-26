@@ -21,6 +21,6 @@ pub use datasource::{create_data_source, IcebergDataSource};
 pub use metadata::TableMetadata;
 
 #[cfg(test)]
-mod delete_tests;
-#[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod scan_tests_deletes;

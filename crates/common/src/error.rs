@@ -68,6 +68,7 @@ impl ArnebError {
                 PlanError::AccessDenied(_) => "42501",
                 PlanError::FunctionNotFound { .. } => "42883",
                 PlanError::TypeMismatch { .. } => "42804",
+                PlanError::ParameterTypeConflict { .. } => "42P08",
                 PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. } => {
                     "42601"
                 }

@@ -357,6 +357,239 @@ async fn raw_connect(port: u16) -> TcpStream {
     stream
 }
 
+fn parse_and_bind(sql: &str, oids: &[u32], formats: &[i16], params: &[&[u8]]) -> BytesMut {
+    let mut out = BytesMut::new();
+    frontend::parse("", sql, oids.iter().copied(), &mut out).unwrap();
+    frontend::bind(
+        "",
+        "",
+        formats.iter().copied(),
+        params.iter(),
+        |value, buf| {
+            buf.extend_from_slice(value);
+            Ok(postgres_protocol::IsNull::No)
+        },
+        std::iter::empty(),
+        &mut out,
+    )
+    .map_err(|_| "bind")
+    .unwrap();
+    out
+}
+
+// Send Bind without Execute to check that the server rejects invalid portals.
+async fn bind_only(
+    stream: &mut TcpStream,
+    sql: &str,
+    formats: &[i16],
+    params: &[&[u8]],
+) -> Vec<backend::Message> {
+    let mut out = parse_and_bind(sql, &[], formats, params);
+    frontend::sync(&mut out);
+
+    exchange(stream, out).await
+}
+
+#[tokio::test]
+async fn text_portals_preserve_declared_integer_widths() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+    let types = [Type::INT2, Type::INT4, Type::INT8];
+    let oids = types.map(|ty| ty.oid());
+    let mut out = parse_and_bind(
+        "SELECT $1 AS small, $2 AS medium, $3 AS large, $1 AS repeated, 1 AS literal",
+        &oids,
+        &[0],
+        &[b"-7", b"42", b"9000000000"],
+    );
+
+    frontend::describe(b'P', "", &mut out).unwrap();
+    frontend::execute("", 0, &mut out).unwrap();
+    frontend::sync(&mut out);
+
+    let messages = exchange(&mut stream, out).await;
+    let fields = messages.iter().find_map(|message| match message {
+        backend::Message::RowDescription(body) => Some(
+            body.fields()
+                .map(|field| Ok((field.type_oid(), field.format())))
+                .collect::<Vec<_>>()
+                .unwrap(),
+        ),
+        _ => None,
+    });
+
+    assert_eq!(
+        fields.unwrap(),
+        [
+            (oids[0], 0),
+            (oids[1], 0),
+            (oids[2], 0),
+            (oids[0], 0),
+            (oids[2], 0)
+        ]
+    );
+    assert!(messages
+        .iter()
+        .any(|m| matches!(m, backend::Message::DataRow(_))));
+}
+
+#[tokio::test]
+async fn text_portals_preserve_declared_float_special_values() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+    for (ty, input) in [
+        (Type::FLOAT8, "NaN"),
+        (Type::FLOAT8, "Infinity"),
+        (Type::FLOAT8, "-Infinity"),
+        (Type::FLOAT4, "NaN"),
+        (Type::VARCHAR, "NaN"),
+    ] {
+        let mut out = parse_and_bind("SELECT $1 AS x", &[ty.oid()], &[0], &[input.as_bytes()]);
+        frontend::describe(b'P', "", &mut out).unwrap();
+        frontend::execute("", 0, &mut out).unwrap();
+        frontend::sync(&mut out);
+
+        let messages = exchange(&mut stream, out).await;
+        let mut oid = None;
+        let mut value = None;
+        for message in &messages {
+            match message {
+                backend::Message::RowDescription(body) => {
+                    let field = body.fields().next().unwrap().unwrap();
+                    assert_eq!(field.format(), 0);
+                    oid = Some(field.type_oid());
+                }
+                backend::Message::DataRow(row) => {
+                    let range = row.ranges().next().unwrap().unwrap().unwrap();
+                    value = Some(std::str::from_utf8(&row.buffer()[range]).unwrap());
+                }
+                _ => {}
+            }
+        }
+
+        let oid = oid.expect("missing RowDescription");
+        let value = value.expect("missing DataRow");
+        if ty == Type::FLOAT4 {
+            assert!([Type::FLOAT4.oid(), Type::FLOAT8.oid()].contains(&oid));
+        } else {
+            assert_eq!(oid, ty.oid(), "{ty} input {input}");
+        }
+        if ty == Type::VARCHAR {
+            assert_eq!(value, input);
+        } else if input == "NaN" {
+            assert!(value.parse::<f64>().unwrap().is_nan());
+        } else {
+            assert_eq!(value.parse::<f64>().unwrap(), input.parse::<f64>().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn declared_text_inputs_are_checked_before_sql_coercion() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (ty, input, expected) in [
+        (Type::INT4, "1.5", Err("22P02")),
+        (Type::INT2, "32768", Err("22003")),
+        (Type::INT8, "9223372036854775808", Err("22003")),
+        (Type::BOOL, "foo", Err("22P02")),
+        (Type::NUMERIC, "foo", Err("22P02")),
+        (Type::NUMERIC, "1.2.3", Err("22P02")),
+        (Type::NUMERIC, "1e38", Err("22003")),
+        (
+            Type::NUMERIC,
+            "12345678901234567890123456789012345678",
+            Ok("12345678901234567890123456789012345678"),
+        ),
+        (Type::NUMERIC, "-001.2300", Ok("-1.2300")),
+        (Type::NUMERIC, "1e-20", Ok("0.00000000000000000001")),
+        (Type::NUMERIC, "1.2e+3", Ok("1200")),
+        (Type::INT4, " +42 ", Ok("42")),
+    ] {
+        let mut out = parse_and_bind("SELECT $1 AS v", &[ty.oid()], &[0], &[input.as_bytes()]);
+        frontend::execute("", 0, &mut out).unwrap();
+        frontend::sync(&mut out);
+
+        let messages = exchange(&mut stream, out).await;
+
+        let actual = messages.iter().find_map(|m| match m {
+            backend::Message::ErrorResponse(body) => {
+                let code = body
+                    .fields()
+                    .find(|f| Ok(f.type_() == b'C'))
+                    .unwrap()
+                    .unwrap();
+                Some(Err(std::str::from_utf8(code.value_bytes())
+                    .unwrap()
+                    .to_owned()))
+            }
+            backend::Message::DataRow(row) => {
+                let range = row.ranges().next().unwrap().unwrap().unwrap();
+                Some(Ok(std::str::from_utf8(&row.buffer()[range]).unwrap()))
+            }
+            _ => None,
+        });
+
+        assert_eq!(
+            actual,
+            Some(expected.map_err(str::to_owned)),
+            "{ty} input {input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bind_rejects_missing_and_extra_parameters_before_execution() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, formats, values) in [
+        ("SELECT $1", &[][..], &[][..]),
+        ("SELECT 1", &[], &[b"1".as_slice()][..]),
+        ("SELECT $1", &[], &[b"1".as_slice(), b"2".as_slice()]),
+        ("SELECT $1, $1, $2", &[0], &[b"1".as_slice()]),
+        ("SELECT $1", &[0, 1], &[b"1".as_slice()]),
+        ("", &[], &[b"1".as_slice()]),
+    ] {
+        let messages = bind_only(&mut stream, sql, formats, values).await;
+
+        assert!(!messages
+            .iter()
+            .any(|m| matches!(m, backend::Message::BindComplete)));
+
+        let error = messages
+            .iter()
+            .find_map(|m| match m {
+                backend::Message::ErrorResponse(body) => Some(body),
+                _ => None,
+            })
+            .expect("Bind must reject the request before Execute");
+
+        let code = error
+            .fields()
+            .find(|field| Ok(field.type_() == b'C'))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(code.value_bytes(), b"08P01", "{sql}");
+    }
+
+    let messages = bind_only(&mut stream, "SELECT $1, $1, '$2'", &[0], &[b"ok"]).await;
+
+    assert!(messages
+        .iter()
+        .any(|m| matches!(m, backend::Message::BindComplete)));
+
+    let (_, row) = bound_query(&mut stream, "SELECT 1", &[0]).await.unwrap();
+
+    assert_eq!(row, [Some(b"1".to_vec())]);
+}
+
 /// Parse + Bind (`result_formats`) + Describe portal + Execute + Sync of
 /// `sql`: the RowDescription format codes and the first DataRow's cells.
 async fn bound_query(

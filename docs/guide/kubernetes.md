@@ -3,7 +3,7 @@
 The Helm chart in `charts/arneb` runs one coordinator and a set of workers
 from the release image `ghcr.io/formosa-ventures/arneb`. Every release
 publishes the image for `linux/amd64` and `linux/arm64`, tagged with the
-full version (`0.3.6`), the minor version (`0.3`) and `latest`. <!-- x-release-please-version -->
+full version (`0.3.7`), the minor version (`0.3`) and `latest`. <!-- x-release-please-version -->
 
 ## Install
 
@@ -15,7 +15,7 @@ helm install arneb oci://ghcr.io/formosa-ventures/charts/arneb -f my-values.yaml
 ```
 
 Without `--version` Helm takes the newest release.
-Add `--version 0.3.6` to pin one. <!-- x-release-please-version -->
+Add `--version 0.3.7` to pin one. <!-- x-release-please-version -->
 `helm show values oci://ghcr.io/formosa-ventures/charts/arneb` prints every
 value. The chart can also be installed from a checkout of the repository
 (`helm install arneb ./charts/arneb`).

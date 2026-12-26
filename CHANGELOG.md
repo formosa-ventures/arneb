@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.7](https://github.com/formosa-ventures/arneb/compare/v0.3.6...v0.3.7) (2026-12-26)
+
+
+### Features
+
+* **agent:** record agent statements in the audit log ([#625](https://github.com/formosa-ventures/arneb/issues/625)) ([b8d951f](https://github.com/formosa-ventures/arneb/commit/b8d951f173150a68b041baa2c3ce9d8c62d1b958)), refs [#380](https://github.com/formosa-ventures/arneb/issues/380)
+* **auth:** issue API tokens that can only read ([#623](https://github.com/formosa-ventures/arneb/issues/623)) ([8490784](https://github.com/formosa-ventures/arneb/commit/8490784ae76267fb80874f24be5d99deac319c80)), refs [#380](https://github.com/formosa-ventures/arneb/issues/380)
+* **iceberg:** read tables from an Iceberg REST catalog ([#642](https://github.com/formosa-ventures/arneb/issues/642)) ([90b16a9](https://github.com/formosa-ventures/arneb/commit/90b16a904d120480f3bc17ee3598ecc2be903795)), refs [#630](https://github.com/formosa-ventures/arneb/issues/630)
+* **iceberg:** read tables with position and equality delete files ([#643](https://github.com/formosa-ventures/arneb/issues/643)) ([347c744](https://github.com/formosa-ventures/arneb/commit/347c74479f191d751338bfa246d11861ae91b956))
+* **protocol:** query tags from Trino and pgwire clients ([#624](https://github.com/formosa-ventures/arneb/issues/624)) ([37a0c35](https://github.com/formosa-ventures/arneb/commit/37a0c35f0f59e15cc2c8b3cd58474aa0466229f5)), refs [#380](https://github.com/formosa-ventures/arneb/issues/380)
+
+
+### Bug Fixes
+
+* **execution:** spill a GROUP BY with an untyped NULL key ([#622](https://github.com/formosa-ventures/arneb/issues/622)) ([3c128d3](https://github.com/formosa-ventures/arneb/commit/3c128d3fe041642fc958034c9b400b31f00c344b))
+* **execution:** stream ROLLUP output and limit its grouping sets ([#619](https://github.com/formosa-ventures/arneb/issues/619)) ([fb80b5a](https://github.com/formosa-ventures/arneb/commit/fb80b5aa887d46761e724d4d19ed63e2784ab6e3))
+* **pgwire:** preserve FLOAT4 and FLOAT8 parameter types and precision ([#582](https://github.com/formosa-ventures/arneb/issues/582)) ([18472f9](https://github.com/formosa-ventures/arneb/commit/18472f9a2ffe8d56abe242cb537f89d73ac76ffb))
+* **planner:** compare timestamps with and without a time zone ([#647](https://github.com/formosa-ventures/arneb/issues/647)) ([db190d7](https://github.com/formosa-ventures/arneb/commit/db190d78c88aeb9a3fb5532392bb12995f8ae5f5))
+* **planner:** fold LIMIT 0 into an empty relation ([#590](https://github.com/formosa-ventures/arneb/issues/590)) ([dd3795d](https://github.com/formosa-ventures/arneb/commit/dd3795dd2f5be363e0fffcb748c4c725e69c2211))
+
+
+### Performance Improvements
+
+* **execution:** keep only the best rows of ORDER BY with LIMIT ([#618](https://github.com/formosa-ventures/arneb/issues/618)) ([9449005](https://github.com/formosa-ventures/arneb/commit/9449005d43e400d2325555f1f78864b955f49e8c))
+* **execution:** spill UNION, INTERSECT and EXCEPT ([#621](https://github.com/formosa-ventures/arneb/issues/621)) ([7b32c81](https://github.com/formosa-ventures/arneb/commit/7b32c814ee736daf761d796841c8e335c064ef5a))
+* **hive:** skip files of partitions the filters rule out ([#641](https://github.com/formosa-ventures/arneb/issues/641)) ([15b40f8](https://github.com/formosa-ventures/arneb/commit/15b40f8ec7657dac35e13725eb2d062451fe800f)), refs [#638](https://github.com/formosa-ventures/arneb/issues/638)
+* **iceberg:** skip data files using partition values and column bounds ([#645](https://github.com/formosa-ventures/arneb/issues/645)) ([63838be](https://github.com/formosa-ventures/arneb/commit/63838bedc719c08ebf109a6ea2a713bb5fb6ae02)), refs [#639](https://github.com/formosa-ventures/arneb/issues/639)
+* **planner:** plan one-sided build joins as semi joins ([#585](https://github.com/formosa-ventures/arneb/issues/585)) ([c92109e](https://github.com/formosa-ventures/arneb/commit/c92109e9252ca38d5094098334e2263017fb13c0))
+
 ## [0.3.6](https://github.com/formosa-ventures/arneb/compare/v0.3.5...v0.3.6) (2026-12-25)
 
 

@@ -15,11 +15,13 @@ parquet.workspace = true
 object_store.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
+# REST catalog client.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 # Avro object-container reader for Iceberg manifest lists / manifests.
 # Deflate (Iceberg's default manifest codec) is built in; snappy and
 # zstandard cover the other codecs writers commonly pick.
@@ -28,5 +30,6 @@ apache-avro = { version = "0.23", default-features = false, features = ["snappy"
 flate2 = "1"
 
 [dev-dependencies]
+axum = { workspace = true }
 arneb-sql-parser = { path = "../sql-parser" }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "net"] }

@@ -1831,7 +1831,8 @@ pub struct CatalogConfig {
     /// Catalog name (used in SQL: `SELECT * FROM <name>.schema.table`).
     pub name: String,
     /// Catalog type: `"hive"` (Iceberg tables in the metastore are read
-    /// through it), `"postgresql"` or `"mysql"`.
+    /// through it), `"iceberg"` (an Iceberg REST catalog), `"postgresql"` or
+    /// `"mysql"`.
     #[serde(rename = "type")]
     pub catalog_type: String,
     /// Hive Metastore URI (e.g., "thrift://hms.internal:9083").
@@ -1843,6 +1844,22 @@ pub struct CatalogConfig {
     pub default_schema: Option<String>,
     /// Per-catalog storage configuration (overrides global [storage]).
     pub storage: Option<StorageConfig>,
+
+    // ---- iceberg ----
+    /// Base URL of the Iceberg REST catalog, without `/v1`. `user` and
+    /// `password` are its OAuth2 client ID and secret; a `password` alone
+    /// is a bearer token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Warehouse to ask the REST catalog for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warehouse: Option<String>,
+    /// OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth2_server_uri: Option<String>,
+    /// OAuth2 scope (default `catalog`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth2_scope: Option<String>,
 
     // ---- postgresql and mysql ----
     /// `postgresql://host:port/database` or `mysql://host:port[/database]`.
@@ -1988,6 +2005,24 @@ impl CatalogConfig {
 }
 
 impl CatalogConfig {
+    /// The Iceberg REST catalog settings, or an error naming the missing or
+    /// invalid field.
+    pub fn iceberg_config(&self) -> Result<arneb_iceberg::RestCatalogConfig> {
+        let uri = self
+            .uri
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("iceberg catalog '{}' requires uri", self.name))?;
+        let mut c = arneb_iceberg::RestCatalogConfig::new(uri);
+        c.warehouse = self.warehouse.clone();
+        c.client_id = self.user.clone();
+        c.secret = self.password.as_ref().map(|p| p.0.clone());
+        c.oauth2_server_uri = self.oauth2_server_uri.clone();
+        c.oauth2_scope = self.oauth2_scope.clone();
+        c.validate()
+            .map_err(|e| anyhow::anyhow!("catalog '{}': {e}", self.name))?;
+        Ok(c)
+    }
+
     /// The MySQL connector settings, or an error naming the missing or
     /// unsupported field.
     pub fn mysql_config(&self) -> Result<arneb_mysql::MysqlConfig> {
@@ -2043,14 +2078,14 @@ impl CatalogConfig {
     }
 }
 
-/// Refuse two PostgreSQL or MySQL catalogs whose names normalise to the same
+/// Refuse two catalogs with a password whose names normalise to the same
 /// `ARNEB_CATALOG_<NAME>_PASSWORD` (`pg-prod` and `pg_prod`): one variable
 /// would silently set both passwords.
 fn check_password_env_vars(catalogs: &[CatalogConfig]) -> Result<()> {
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     for c in catalogs
         .iter()
-        .filter(|c| matches!(c.catalog_type.as_str(), "postgresql" | "mysql"))
+        .filter(|c| matches!(c.catalog_type.as_str(), "postgresql" | "mysql" | "iceberg"))
     {
         if let Some(other) = seen.insert(c.password_env_var(), &c.name) {
             anyhow::bail!(

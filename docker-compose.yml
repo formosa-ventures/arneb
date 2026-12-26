@@ -194,6 +194,47 @@ services:
     profiles:
       - iceberg-seed
 
+  # Iceberg REST catalog, for `type = "iceberg"` catalogs. Trino writes to it
+  # through its `iceberg_rest` catalog. The catalog itself is a SQLite file in
+  # the container: seed again after it is recreated.
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    ports:
+      - "8181:8181"
+    environment:
+      CATALOG_WAREHOUSE: s3://warehouse/rest
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://s3:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: s3admin
+      AWS_SECRET_ACCESS_KEY: s3adminsecret
+      AWS_REGION: us-east-1
+    depends_on:
+      s3:
+        condition: service_healthy
+    profiles:
+      - iceberg-rest
+      - iceberg-rest-seed
+
+  # The tables of `iceberg-seed`, in the REST catalog.
+  iceberg-rest-seed:
+    image: trinodb/trino:484
+    volumes:
+      - ./docker/iceberg-seed:/seed
+    entrypoint: ["/bin/bash", "/seed/seed.sh"]
+    environment:
+      TPCH_SF: ${TPCH_SF:-tiny}
+      TRINO_SERVER: trino:8080
+      ICEBERG_CATALOG: iceberg_rest
+      ICEBERG_LOCATION: s3://warehouse/rest/ice
+    depends_on:
+      trino:
+        condition: service_healthy
+      iceberg-rest:
+        condition: service_started
+    profiles:
+      - iceberg-rest-seed
+
   tpcds-seed:
     image: trinodb/trino:484
     volumes:

@@ -1,14 +1,16 @@
 # Iceberg Tables
 
-Arneb reads [Apache Iceberg](https://iceberg.apache.org/) tables that are
-tracked by a Hive Metastore (HMS). This is the setup Trino calls
-`iceberg.catalog.type=hive_metastore`, and it's also what Spark and Flink use
-with a `hive` Iceberg catalog. If Trino, Spark, or Flink already write your
-Iceberg tables through HMS, Arneb can query them in place.
+Arneb reads [Apache Iceberg](https://iceberg.apache.org/) tables that another
+engine (Trino, Spark, Flink) writes, in place. It finds them through:
+
+- a **Hive Metastore** (HMS): what Trino calls
+  `iceberg.catalog.type=hive_metastore`, and Spark and Flink a `hive` catalog;
+- an **[Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)**:
+  `iceberg.catalog.type=rest` in Trino.
 
 Reads are **read-only** and use the table's **current snapshot**.
 
-## Configuration
+## Hive Metastore
 
 There's nothing Iceberg-specific to configure. A [Hive](/connectors/hive)
 catalog serves both kinds of table from its metastore: when HMS marks a table
@@ -35,6 +37,59 @@ SELECT count(*) FROM datalake.ice.orders;      -- Iceberg table, same catalog
 
 The catalog's storage settings are used for the metadata, manifest, and data
 files.
+
+## REST Catalog
+
+```toml
+[[catalogs]]
+name = "lake"
+type = "iceberg"
+uri = "https://catalog.example.com/api/catalog"   # without /v1
+warehouse = "analytics"
+user = "arneb"               # OAuth2 client ID
+password = "..."             # its secret, or ARNEB_CATALOG_LAKE_PASSWORD
+default_schema = "sales"
+
+[catalogs.storage.s3]        # merges with the global [storage]
+region = "us-east-1"
+```
+
+```sql
+SELECT count(*) FROM lake.sales.orders;
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `uri` | yes | Base URL of the catalog, without the `/v1` part |
+| `warehouse` | no | Warehouse to ask the server for, if it serves several |
+| `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
+| `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
+| `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
+
+`ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
+[PostgreSQL](/connectors/postgresql) connector.
+
+- **Schemas.** Each top-level namespace is a schema. Nested namespaces
+  (`a.b`) are not served, and neither are views. Names must be spelled as the
+  catalog lists them, letter case included.
+- **Files are read with Arneb's own storage settings**, on every node. Arneb
+  does not use credentials the catalog hands out (vended credentials, remote
+  signing), so give it access to the bucket.
+- **The metadata is read from its file.** The catalog names the current
+  metadata file and Arneb reads the table from it. The coordinator asks
+  while it plans a query, and the workers read the snapshot it chose. Workers
+  still connect to the catalog once when they receive its definition, so it
+  must be reachable from them too.
+- **Not supported:** AWS SigV4 request signing (so neither the Glue nor the
+  S3 Tables REST endpoint) and custom headers.
+- **Failures.** Connection failures and HTTP 429, 502, 503 and 504 are tried
+  three times. After that the query fails with an error that names the URL. A
+  namespace or table the catalog refuses (HTTP 403) reads as missing and logs
+  a WARN.
+- **Plain HTTP.** A credential sent over `http://` to another machine logs a
+  WARN at startup. Redirects are not followed, nor is a different `uri` in the
+  server's configuration answer, so the credential goes only where the
+  configuration says.
 
 ## Schema Evolution
 
@@ -73,6 +128,7 @@ property isn't set, it matches columns by their current names.
 | Feature | Status |
 |---------|--------|
 | Iceberg tables in a Hive Metastore (via a `hive` catalog) | ✅ |
+| Iceberg REST catalogs (via an `iceberg` catalog) | ✅ OAuth2 client credentials, bearer token or no authentication |
 | Format v1 and v2 metadata | ✅ |
 | Current-snapshot reads, pinned per query (consistent across workers) | ✅ |
 | Parquet data files | ✅ |
@@ -84,7 +140,7 @@ property isn't set, it matches columns by their current names.
 | ORC and Avro data files | ❌ The query fails with an error |
 | Writes (`INSERT`, `CTAS`, `DELETE`, `MERGE`) | ❌ Read-only |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
-| REST, Glue, Nessie, and JDBC catalogs | ❌ Planned follow-up |
+| Glue and JDBC catalogs | ❌ Planned follow-up |
 
 ### Row-level deletes
 
@@ -126,6 +182,29 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT * FROM datalake.ice.nation_evolved ORDER BY
 | `ice.orders` | Identity-partitioned on `o_orderpriority` |
 | `ice.nation_evolved` | Promoted `int`→`bigint`, a renamed column, an added column, and several snapshots |
 | `ice.orders_deletes` | Has position delete files. Arneb rejects it until it's compacted |
+
+The same tables can live in a REST catalog
+(`docker/trino/catalog/iceberg_rest.properties` on the Trino side):
+
+```bash
+docker compose up -d iceberg-rest
+docker compose run --rm iceberg-rest-seed
+```
+
+```toml
+[storage.s3]
+region = "us-east-1"
+endpoint = "http://localhost:9000"
+allow_http = true
+access_key_id = "s3admin"
+secret_access_key = "s3adminsecret"
+
+[[catalogs]]
+name = "lake"
+type = "iceberg"
+uri = "http://localhost:8181"
+default_schema = "ice"
+```
 
 Design notes (why a native reader instead of `iceberg-rust`, scan planning,
 field-ID resolution) are in `openspec/changes/iceberg-connector/design.md`.

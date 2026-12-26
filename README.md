@@ -212,7 +212,7 @@ database in one statement*.
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection; S3, GCS and Azure through one storage layer.
+  table redirection or in an Iceberg REST catalog; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -389,7 +389,7 @@ crates/
 ├── rpc/             Arrow Flight between coordinator and workers          Phase 2
 ├── hive/            Hive Metastore catalog (Parquet, ORC, partitions)     Phase 2–3
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
-├── iceberg/         Read-only Iceberg via table redirection               Phase 3
+├── iceberg/         Read-only Iceberg (from HMS or a REST catalog)        Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3

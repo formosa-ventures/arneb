@@ -587,7 +587,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), a PostgreSQL database or a MySQL server:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database or a MySQL server:
 
 ```toml
 [[catalogs]]
@@ -606,9 +606,14 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"postgresql"` or `"mysql"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"` or `"mysql"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
+
+An Iceberg REST catalog takes `uri` (required), `warehouse`,
+`oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
+(or a bearer token) in `user` and `password`, and a `storage` override like a
+Hive catalog. See [REST Catalog](/connectors/iceberg#rest-catalog).
 
 A PostgreSQL catalog takes `connection_url`, `user`, `password` and the pool/split
 knobs `max_connections`, `split_min_rows`, `max_splits`,
@@ -643,7 +648,7 @@ they are added, changed and dropped through
 [`/api/v2/catalog-configs`](/guide/http-api#catalogs) without a restart.
 Workers ignore `[[catalogs]]` and receive the catalogs from the coordinator,
 together with its default catalog and schema and with its global `[storage]`
-merged into each Hive catalog, so a worker needs no catalog or storage
+merged into each Hive and Iceberg catalog, so a worker needs no catalog or storage
 config of its own.
 
 **Default catalog.** Unqualified table names resolve in the default catalog
@@ -1065,7 +1070,7 @@ the source of truth from the config file to the [state store](#state):
   change, and a pull when its heartbeat shows it is behind (after it starts,
   after a missed push, after a coordinator restart). The set carries the
   coordinator's default catalog and schema, which the worker uses for a
-  table named without a catalog or schema, and each Hive catalog arrives
+  table named without a catalog or schema, and each Hive or Iceberg catalog arrives
   with the coordinator's global `[storage]` already merged in, so the
   worker reads object storage with the coordinator's settings and keys (a
   worker whose own `[storage]`, for example IAM-only, differed now uses the
@@ -1094,7 +1099,7 @@ the source of truth from the config file to the [state store](#state):
   shape; a mistyped URL with no password, such as `?sslmod=require`,
   does not stop the start, its catalog fails to build with a WARN),
   an S3 `secret_access_key` or an Azure `access_key`, including the global `[storage]` keys merged into
-  every Hive catalog. The error names each catalog and field (never the
+  every Hive and Iceberg catalog. The error names each catalog and field (never the
   value). The check runs before anything is stored, on every catalog that
   would be served (built or not): on a first start, removing the secret
   from `[[catalogs]]` and restarting is enough; a secret already in the
@@ -1131,7 +1136,8 @@ the source of truth from the config file to the [state store](#state):
   no rules**, not only after a runtime change.
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
-  database, user or parameters of `connection_url`, the `metastore_uri`, or
+  database, user or parameters of `connection_url`, the `metastore_uri`,
+  an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.
 - **Downgrading.** An older binary reads the new state file, but its next

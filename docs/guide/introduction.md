@@ -48,7 +48,7 @@ both client protocols and between nodes; per-user
 
 **Federated.** [Hive Metastore](/connectors/hive) catalogs (Parquet, ORC,
 partitions), [Iceberg](/connectors/iceberg) tables through the same
-metastore, [object stores](/connectors/object-store), and
+metastore or a REST catalog, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
 and join pushdown, and [MySQL](/connectors/mysql) catalogs with filter,
 aggregate, TopN and (off by default) join pushdown — joined in one statement.
@@ -83,7 +83,7 @@ under a scan-byte budget and with query tags
 | Local files | Parquet, CSV, NDJSON | Registered as tables, or read directly by path. See [File Connector](/connectors/file), [Reading Files](/sql/files) |
 | S3, GCS, Azure | Parquet, CSV, NDJSON | S3-compatible stores (MinIO, RustFS, LocalStack) included. See [Object Store](/connectors/object-store) |
 | Hive Metastore | Parquet, ORC | HMS 4.x; partitioned tables read the partitions registered in HMS. See [Hive](/connectors/hive) |
-| Iceberg (via HMS) | Parquet | Read-only, current snapshot. See [Iceberg](/connectors/iceberg) |
+| Iceberg (via HMS or a REST catalog) | Parquet | Read-only, current snapshot. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |

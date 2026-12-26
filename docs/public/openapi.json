@@ -455,6 +455,12 @@
             "description": "1-63 characters of `a-z 0-9 _`, starting with a letter (create).",
             "type": "string"
           },
+          "oauth2_scope": {
+            "type": "string"
+          },
+          "oauth2_server_uri": {
+            "type": "string"
+          },
           "password": {
             "type": "string"
           },
@@ -469,10 +475,17 @@
             "type": "boolean"
           },
           "type": {
-            "description": "`hive` (needs `metastore_uri`) or `postgresql` (needs `connection_url`).",
+            "description": "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql` or `mysql` (need `connection_url`).",
+            "type": "string"
+          },
+          "uri": {
+            "description": "`iceberg`: base URL of the REST catalog, without `/v1`.",
             "type": "string"
           },
           "user": {
+            "type": "string"
+          },
+          "warehouse": {
             "type": "string"
           }
         },

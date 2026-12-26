@@ -554,7 +554,8 @@ impl ExecutionContext {
 
     /// `Filter(p1) → … → Filter(pn) → [Projection(columns)] → TableScan` over
     /// a source that wants every stacked predicate
-    /// ([`DataSource::pushdown_stacked_filters`]): one scan carrying all
+    /// ([`DataSource::pushdown_stacked_filters`] or
+    /// [`DataSource::uses_skip_filters`]): one scan carrying all
     /// predicates, under the same FilterExecs (which keep results exact
     /// whatever the source applies). The optional column-only Projection is
     /// the one the column-pruning pre-pass inserts; the scan then also takes
@@ -626,10 +627,12 @@ impl ExecutionContext {
         else {
             return Ok(None);
         };
-        if !source.pushdown_stacked_filters() {
+        let stacked = source.pushdown_stacked_filters();
+        let skip = source.uses_skip_filters();
+        if !stacked && !skip {
             return Ok(None);
         }
-        let filters = match &projection {
+        let all: Vec<PlanExpr> = match &projection {
             Some((indices, ..)) => {
                 let to_table: HashMap<usize, usize> = indices.iter().copied().enumerate().collect();
                 predicates
@@ -639,8 +642,18 @@ impl ExecutionContext {
             }
             None => predicates.iter().map(|p| (*p).clone()).collect(),
         };
+        // For skipping files only, `filters` holds what the default paths
+        // pass: the predicate directly on the scan, if any.
+        let filters = if stacked {
+            all.clone()
+        } else if projection.is_none() {
+            all.last().cloned().into_iter().collect()
+        } else {
+            Vec::new()
+        };
         let scan_ctx = ScanContext {
             filters,
+            skip_filters: if skip { all.into() } else { Arc::new([]) },
             projection: projection.as_ref().map(|(indices, ..)| indices.clone()),
             ..Default::default()
         };
@@ -2007,7 +2020,10 @@ impl ExecutionContext {
         // therefore runs only at the FilterExec level above the
         // ScanExec — we still get the I/O win from reading fewer
         // columns, just not the row-group pruning.
-        let scan_ctx = ScanContext::default().with_projection(indices.clone());
+        let mut scan_ctx = ScanContext::default().with_projection(indices.clone());
+        if let Some(p) = filter_predicate.filter(|_| source.uses_skip_filters()) {
+            scan_ctx = scan_ctx.with_skip_filters([p.clone()]);
+        }
         let rewritten_predicate = filter_predicate.map(|p| rewrite_column_indices(p, &mapping));
         let scan: Arc<dyn ExecutionPlan> =
             Arc::new(self.build_scan_exec(source.clone(), key, scan_ctx, scan_consumed.clone()));
@@ -4352,6 +4368,126 @@ mod tests {
             let expected = if opt_in { 2 } else { 1 };
             assert_eq!(*source.seen.lock().unwrap(), vec![expected]);
         }
+    }
+
+    /// A source that skips files, and records the filters and skip filters
+    /// it was scanned with.
+    #[derive(Debug)]
+    struct SkippingSource {
+        inner: InMemoryDataSource,
+        seen: std::sync::Mutex<Vec<(Vec<String>, Vec<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for SkippingSource {
+        fn schema(&self) -> Vec<arneb_common::types::ColumnInfo> {
+            self.inner.schema()
+        }
+
+        fn uses_skip_filters(&self) -> bool {
+            true
+        }
+
+        async fn scan(
+            &self,
+            ctx: &ScanContext,
+            partition: usize,
+        ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
+            // The column's table index and the literal of each comparison.
+            let shown = |filters: &[PlanExpr]| -> Vec<String> {
+                filters
+                    .iter()
+                    .map(|f| match f {
+                        PlanExpr::BinaryOp { left, right, .. } => match &**left {
+                            PlanExpr::Column { index, .. } => format!("#{index} > {right}"),
+                            other => panic!("unexpected operand {other:?}"),
+                        },
+                        other => panic!("unexpected filter {other:?}"),
+                    })
+                    .collect()
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push((shown(&ctx.filters), shown(&ctx.skip_filters)));
+            self.inner.scan(ctx, partition).await
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_filters_hold_every_predicate_in_table_indices() {
+        let (ctx, schema) = test_context();
+        let users = ctx.data_sources.get("users").unwrap().clone();
+        let batches = collect_stream(users.scan(&ScanContext::default(), 0).await.unwrap())
+            .await
+            .unwrap();
+        let source = Arc::new(SkippingSource {
+            inner: InMemoryDataSource::new(users.schema(), batches),
+            seen: Default::default(),
+        });
+        let mut ctx = ctx;
+        ctx.register_data_source("users", source.clone());
+        let column = |index: usize, name: &str| PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        };
+        let filter = |input, column, value| LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate: PlanExpr::BinaryOp {
+                left: Box::new(column),
+                op: arneb_sql_parser::ast::BinaryOp::Gt,
+                right: Box::new(PlanExpr::Literal { value, span: None }),
+                span: None,
+            },
+        };
+        let scan = || LogicalPlan::TableScan {
+            table: TableReference::table("users"),
+            schema: schema.clone(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        // Four of the five users pass: id > 1 AND value > 150.
+        let over_projection = |input| LogicalPlan::Projection {
+            input: Box::new(input),
+            exprs: vec![column(2, "value"), column(0, "id")],
+            schema: vec![schema[2].clone(), schema[0].clone()],
+        };
+        let stacked = filter(
+            filter(scan(), column(0, "id"), ScalarValue::Int32(1)),
+            column(2, "value"),
+            ScalarValue::Int64(150),
+        );
+        let projected = filter(
+            filter(
+                over_projection(scan()),
+                column(1, "id"),
+                ScalarValue::Int32(1),
+            ),
+            column(0, "value"),
+            ScalarValue::Int64(150),
+        );
+        let aggregated = LogicalPlan::Aggregate {
+            input: Box::new(filter(scan(), column(0, "id"), ScalarValue::Int32(1))),
+            group_by: vec![column(0, "id")],
+            aggr_exprs: vec![],
+            schema: vec![schema[0].clone()],
+        };
+        for plan in [&stacked, &projected, &aggregated] {
+            let exec = ctx.create_physical_plan(plan).unwrap();
+            let out = collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        }
+        let ids = || vec!["#0 > 1".to_string()];
+        let both = || vec!["#2 > 150".to_string(), "#0 > 1".to_string()];
+        assert_eq!(
+            *source.seen.lock().unwrap(),
+            // `filters`, which run on rows, are what other sources get.
+            vec![(ids(), both()), (vec![], both()), (vec![], ids())]
+        );
     }
 
     /// A source that records the filters it was scanned with.

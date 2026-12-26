@@ -33,7 +33,7 @@ use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{adapt_batch, remap_filter, ColumnSource};
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{ConstantColumns, DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::orc;
@@ -331,7 +331,8 @@ impl HiveDataSource {
                 Some(p) => ColumnSource::Constant(file.partition_values[p].clone()),
             })
             .collect();
-        // Filters on partition columns stay above the scan.
+        // Filters on partition columns are not for the file: `scan` has
+        // checked them against its partition values.
         let data_filters: Vec<PlanExpr> = ctx
             .filters
             .iter()
@@ -389,6 +390,10 @@ impl DataSource for HiveDataSource {
         self.column_schema.clone()
     }
 
+    fn uses_skip_filters(&self) -> bool {
+        self.partition_column_count > 0
+    }
+
     fn partition_count(&self) -> usize {
         (self.files.len() * self.splits_per_file).max(1)
     }
@@ -430,6 +435,18 @@ impl DataSource for HiveDataSource {
             self.splits_per_file,
         )?;
         let file = &self.files[file_idx];
+
+        // Partition values the filters rule out: the file is not opened. The
+        // scan keeps the partition, empty, so every node numbers them alike.
+        if self.partition_column_count > 0 {
+            let first = self.column_schema.len() - self.partition_column_count;
+            let ruled_out = ConstantColumns::new(first, &file.partition_values)
+                .is_some_and(|values| values.rule_out(ctx));
+            if ruled_out {
+                debug!(path = %file.path, split_idx, "skipped file: partition values filtered out");
+                return Ok(stream_from_batches(output_schema, vec![]));
+            }
+        }
 
         match self.format {
             HiveFileFormat::Orc => {

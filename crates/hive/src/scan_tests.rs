@@ -443,7 +443,7 @@ async fn orc_partitioned_table_reads_values_from_paths() {
     let ctx = ScanContext::default()
         .with_projection(vec![3, 0])
         .with_filters(vec![eq(3, "region", ScalarValue::Utf8("us".into()))]);
-    assert_eq!(scan_rows(&ds, ctx).await, vec!["a/b|2", "eu|3", "us|1"]);
+    assert_eq!(scan_rows(&ds, ctx).await, vec!["us|1"]);
 }
 
 #[tokio::test]
@@ -473,11 +473,62 @@ async fn parquet_partitioned_table_reads_values_from_paths() {
         scan_rows(&ds, ScanContext::default()).await,
         vec!["10|1", "20|2"]
     );
-    // A filter on the partition column is not pushed into Parquet.
+    // A filter on the partition column picks the files.
     let ctx = ScanContext::default()
         .with_projection(vec![1, 0])
         .with_filters(vec![eq(1, "p", ScalarValue::Int32(2))]);
-    assert_eq!(scan_rows(&ds, ctx).await, vec!["1|10", "2|20"]);
+    assert_eq!(scan_rows(&ds, ctx).await, vec!["2|20"]);
+}
+
+/// Only the file of `p = 2` is readable, so a scan that opens another one
+/// fails.
+#[tokio::test]
+async fn files_of_partitions_the_filter_excludes_are_not_opened() {
+    for (input, serde, good) in [
+        (PARQUET_INPUT, "", parquet_bytes(&people(&[20, 21]))),
+        (ORC_INPUT, ORC_SERDE, orc_bytes(&[people(&[20, 21])])),
+    ] {
+        let t = Table::new();
+        for p in ["1", "3", "__HIVE_DEFAULT_PARTITION__"] {
+            t.put(&format!("w/x/p={p}/f"), b"not a data file".to_vec())
+                .await;
+        }
+        t.put("w/x/p=2/f", good).await;
+        let table = HiveTableProvider::new(
+            vec![col("ID", DataType::Int32)],
+            "s3://lake/w/x".to_string(),
+            input.to_string(),
+        )
+        .with_serde_lib(serde)
+        .with_partition_columns(vec![col("p", DataType::Int32)])
+        .with_partitions(
+            ["1", "2", "3", "__HIVE_DEFAULT_PARTITION__"]
+                .map(|p| partition(&[p], &format!("s3://lake/w/x/p={p}")))
+                .to_vec(),
+        );
+        let ds = t.open("x", table).await;
+        assert!(try_scan_rows(&ds, ScanContext::default()).await.is_err());
+
+        let partitions = ds.partition_count();
+        let filter = eq(1, "p", ScalarValue::Int32(2));
+        let ctx = ScanContext::default().with_filters(vec![filter.clone()]);
+        assert_eq!(scan_rows(&ds, ctx).await, vec!["20|2", "21|2"], "{input}");
+        // Excluded files still count: every node must see the same partitions.
+        assert_eq!(ds.partition_count(), partitions);
+
+        // Next to a filter on a data column, and without reading `p`.
+        let both = PlanExpr::BinaryOp {
+            left: Box::new(eq(0, "ID", ScalarValue::Int32(20))),
+            op: BinaryOp::And,
+            right: Box::new(filter),
+            span: None,
+        };
+        let ctx = ScanContext::default()
+            .with_projection(vec![0])
+            .with_filters(vec![both]);
+        let rows = scan_rows(&ds, ctx).await;
+        assert!(rows.contains(&"20".to_string()), "{input}: {rows:?}");
+    }
 }
 
 #[tokio::test]

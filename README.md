@@ -404,14 +404,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.6** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.7** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.6 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.7 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

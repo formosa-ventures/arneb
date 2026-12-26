@@ -45,6 +45,7 @@ pub mod remote_join_pushdown;
 pub mod semi_join_dedup;
 pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
+mod timestamp_units;
 pub mod type_coercion;
 
 pub use assign_dynamic_filter_ids::AssignDynamicFilterIds;

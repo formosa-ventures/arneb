@@ -1441,7 +1441,7 @@ fn data_error(err: arrow::error::ArrowError, kind: DataErrorKind) -> ExecutionEr
 }
 
 /// Casts that fail on overflow instead of yielding NULL.
-const CHECKED_CAST: arrow::compute::CastOptions<'static> = arrow::compute::CastOptions {
+pub(crate) const CHECKED_CAST: arrow::compute::CastOptions<'static> = arrow::compute::CastOptions {
     safe: false,
     format_options: arrow::util::display::FormatOptions::new(),
 };
@@ -2384,6 +2384,37 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    #[test]
+    fn long_in_list_of_a_type_without_a_hash_set() {
+        // Timestamps are not hashed, however long the list is.
+        let ts = |value| ScalarValue::Timestamp {
+            value,
+            unit: arneb_common::types::TimeUnit::Nanosecond,
+            timezone: None,
+        };
+        let column = arrow::array::TimestampNanosecondArray::from(vec![Some(3), Some(-3), None]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "x",
+            column.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap();
+        for negated in [false, true] {
+            let expr = PlanExpr::InList {
+                expr: Box::new(col_ref(0, "x")),
+                list: (0..2 * INLIST_HASHSET_THRESHOLD as i64)
+                    .map(|v| lit(ts(v)))
+                    .collect(),
+                negated,
+                span: None,
+            };
+            assert_eq!(
+                eval_bool(&expr, &batch),
+                vec![Some(!negated), Some(negated), None]
+            );
+        }
     }
 
     #[test]

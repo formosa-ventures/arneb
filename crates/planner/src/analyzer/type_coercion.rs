@@ -41,6 +41,9 @@ use arneb_common::types::{ColumnInfo, DataType, ScalarValue, CHAR_MAX_LENGTH};
 use arneb_sql_parser::ast;
 
 use super::coercion_matrix::{common_supertype, lookup_cast, CoercionSite, Safety};
+use super::timestamp_units::{
+    compare_with_literal, differ_in_unit, literal_in_unit_of, literal_value,
+};
 use super::{
     decimal_arithmetic_operands, is_boolean_result_op, is_literal_like, plan_expr_type,
     AnalysisPass, AnalyzerContext, SqlDialect,
@@ -418,14 +421,22 @@ fn coerce_semi_join_condition(
         .best_span()
         .or_else(|| right_key.best_span())
         .map(|s| s.start);
-    let (left_key, right_key) = unify_binary_operands(
-        left_key,
-        move_columns(right_key, &|index| index + left_width),
-        &ast::BinaryOp::Eq,
-        &schema,
-        location,
-        ctx,
-    )?;
+    let right_key = move_columns(right_key, &|index| index + left_width);
+    let left_key = literal_in_unit_of(&right_key, left_key, &schema);
+    let equal = ast::BinaryOp::Eq;
+    let (left_key, right_key) =
+        match compare_with_literal(&left_key, equal, &right_key, None, &schema) {
+            // `literal IN (SELECT ts ...)`, and no `ts` can equal the
+            // literal: the comparison itself, false or NULL, is the key.
+            Some(comparison) if is_literal_like(&left_key) => {
+                let holds = PlanExpr::Literal {
+                    value: ScalarValue::Boolean(true),
+                    span: None,
+                };
+                (holds, comparison)
+            }
+            _ => unify_binary_operands(left_key, right_key, &equal, &schema, location, ctx)?,
+        };
     let right_key = move_columns(right_key, &|index| index - left_width);
     let residual = residual.map(|r| coerce_expr(r, &schema, ctx)).transpose()?;
     Ok((left_key, right_key, residual))
@@ -550,14 +561,7 @@ fn coerce_expr(
         } => {
             let left = coerce_expr(*left, schema, ctx)?;
             let right = coerce_expr(*right, schema, ctx)?;
-            let (left, right) =
-                unify_binary_operands(left, right, &op, schema, span.map(|s| s.start), ctx)?;
-            Ok(PlanExpr::BinaryOp {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-                span,
-            })
+            coerce_binary(left, op, right, span, schema, ctx)
         }
         PlanExpr::UnaryOp { op, expr, span } => Ok(PlanExpr::UnaryOp {
             op,
@@ -582,14 +586,7 @@ fn coerce_expr(
             let expr = coerce_expr(*expr, schema, ctx)?;
             let low = coerce_expr(*low, schema, ctx)?;
             let high = coerce_expr(*high, schema, ctx)?;
-            let (expr, low, high) = unify_between(expr, low, high, schema, span.map(|s| s.start))?;
-            Ok(PlanExpr::Between {
-                expr: Box::new(expr),
-                negated,
-                low: Box::new(low),
-                high: Box::new(high),
-                span,
-            })
+            coerce_between(expr, negated, low, high, span, schema, ctx)
         }
         PlanExpr::InList {
             expr,
@@ -602,13 +599,7 @@ fn coerce_expr(
                 .into_iter()
                 .map(|e| coerce_expr(e, schema, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
-            let (expr, list) = unify_in_list(expr, list, schema, span.map(|s| s.start))?;
-            Ok(PlanExpr::InList {
-                expr: Box::new(expr),
-                list,
-                negated,
-                span,
-            })
+            coerce_in_list(expr, list, negated, span, schema, ctx)
         }
         PlanExpr::Array { elements, span, .. } => {
             let elements = elements
@@ -648,6 +639,8 @@ fn coerce_expr(
                 Some(e) => Some(Box::new(coerce_expr(*e, schema, ctx)?)),
                 None => None,
             };
+            let (operand, when_clauses) =
+                compare_case_timestamps(operand, when_clauses, schema, ctx)?;
             let (operand, when_clauses, else_result) = unify_case(
                 operand,
                 when_clauses,
@@ -741,6 +734,161 @@ fn coerce_expr(
 // ---------------------------------------------------------------------------
 // Site-specific unification
 // ---------------------------------------------------------------------------
+
+/// `left op right` over coerced operands. Out of line, as the functions
+/// below, so the recursive `coerce_expr` frame stays small.
+#[inline(never)]
+fn coerce_binary(
+    left: PlanExpr,
+    op: ast::BinaryOp,
+    right: PlanExpr,
+    span: Option<arneb_sql_parser::Span>,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<PlanExpr, PlanError> {
+    if let Some(comparison) = compare_with_literal(&left, op, &right, span, schema) {
+        return Ok(comparison);
+    }
+    let (left, right) =
+        unify_binary_operands(left, right, &op, schema, span.map(|s| s.start), ctx)?;
+    Ok(PlanExpr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+        span,
+    })
+}
+
+/// `expr [NOT] BETWEEN low AND high` over coerced operands. Timestamps of
+/// different units are compared one bound at a time: a literal that has no
+/// exact value in the unit of `expr` needs its own operator.
+#[inline(never)]
+fn coerce_between(
+    expr: PlanExpr,
+    negated: bool,
+    low: PlanExpr,
+    high: PlanExpr,
+    span: Option<arneb_sql_parser::Span>,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<PlanExpr, PlanError> {
+    let low = literal_in_unit_of(&expr, low, schema);
+    let high = literal_in_unit_of(&expr, high, schema);
+    if differ_in_unit(&expr, &low, schema) || differ_in_unit(&expr, &high, schema) {
+        use ast::BinaryOp::{And, Gt, GtEq, Lt, LtEq, Or};
+        let (above, both, below) = if negated {
+            (Lt, Or, Gt)
+        } else {
+            (GtEq, And, LtEq)
+        };
+        return Ok(PlanExpr::BinaryOp {
+            left: Box::new(coerce_binary(expr.clone(), above, low, span, schema, ctx)?),
+            op: both,
+            right: Box::new(coerce_binary(expr, below, high, span, schema, ctx)?),
+            span,
+        });
+    }
+    let (expr, low, high) = unify_between(expr, low, high, schema, span.map(|s| s.start))?;
+    Ok(PlanExpr::Between {
+        expr: Box::new(expr),
+        negated,
+        low: Box::new(low),
+        high: Box::new(high),
+        span,
+    })
+}
+
+/// `expr [NOT] IN (list)` over coerced operands. An item that is a timestamp
+/// of another unit is compared on its own. A literal that no value of the
+/// unit of `expr` equals is left out, unless there is nothing else.
+#[inline(never)]
+fn coerce_in_list(
+    expr: PlanExpr,
+    list: Vec<PlanExpr>,
+    negated: bool,
+    span: Option<arneb_sql_parser::Span>,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<PlanExpr, PlanError> {
+    let (equal, either) = if negated {
+        (ast::BinaryOp::NotEq, ast::BinaryOp::And)
+    } else {
+        (ast::BinaryOp::Eq, ast::BinaryOp::Or)
+    };
+    let mut same_unit = Vec::with_capacity(list.len());
+    let mut comparisons = Vec::new();
+    let mut equals_none = None;
+    for item in list {
+        let item = literal_in_unit_of(&expr, item, schema);
+        match compare_with_literal(&expr, equal, &item, span, schema) {
+            Some(comparison) if !is_literal_like(&expr) => equals_none = Some(comparison),
+            Some(comparison) => comparisons.push(comparison),
+            None if differ_in_unit(&expr, &item, schema) => {
+                comparisons.push(coerce_binary(expr.clone(), equal, item, span, schema, ctx)?);
+            }
+            None => same_unit.push(item),
+        }
+    }
+    if same_unit.is_empty() && comparisons.is_empty() {
+        if let Some(comparison) = equals_none {
+            return Ok(comparison);
+        }
+    }
+    if !same_unit.is_empty() || comparisons.is_empty() {
+        let (expr, list) = unify_in_list(expr, same_unit, schema, span.map(|s| s.start))?;
+        comparisons.push(PlanExpr::InList {
+            expr: Box::new(expr),
+            list,
+            negated,
+            span,
+        });
+    }
+    let mut comparisons = comparisons.into_iter();
+    let first = comparisons.next().expect("the list or a comparison");
+    Ok(
+        comparisons.fold(first, |all, comparison| PlanExpr::BinaryOp {
+            left: Box::new(all),
+            op: either,
+            right: Box::new(comparison),
+            span,
+        }),
+    )
+}
+
+/// The operand and the WHEN clauses of a CASE. `CASE ts WHEN x` becomes
+/// `CASE WHEN ts = x` when `ts` and some `x` are timestamps of different
+/// units.
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn compare_case_timestamps(
+    operand: Option<Box<PlanExpr>>,
+    when_clauses: Vec<(PlanExpr, PlanExpr)>,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<(Option<Box<PlanExpr>>, Vec<(PlanExpr, PlanExpr)>), PlanError> {
+    let Some(operand) = operand else {
+        return Ok((None, when_clauses));
+    };
+    let when_clauses: Vec<_> = when_clauses
+        .into_iter()
+        .map(|(value, result)| (literal_in_unit_of(&operand, value, schema), result))
+        .collect();
+    if !when_clauses
+        .iter()
+        .any(|(value, _)| differ_in_unit(&operand, value, schema))
+    {
+        return Ok((Some(operand), when_clauses));
+    }
+    let when_clauses = when_clauses
+        .into_iter()
+        .map(|(value, result)| {
+            let equal = ast::BinaryOp::Eq;
+            let condition = coerce_binary((*operand).clone(), equal, value, None, schema, ctx)?;
+            Ok((condition, result))
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
+    Ok((None, when_clauses))
+}
 
 fn unify_binary_operands(
     left: PlanExpr,
@@ -1133,6 +1281,19 @@ fn coerce_array_contains(
 ) -> Result<PlanExpr, PlanError> {
     let expr = coerce_expr(expr, schema, ctx)?;
     let array = coerce_expr(array, schema, ctx)?;
+    // `ts = ANY (ARRAY[...])` is `ts IN (...)`, which compares timestamps of
+    // different units.
+    if let (Some(ts @ DataType::Timestamp { .. }), Some(DataType::List(element))) = (
+        plan_expr_type(&expr, schema),
+        plan_expr_type(&array, schema),
+    ) {
+        if *element != ts {
+            let items = array_items(&array).unwrap_or_default();
+            if items.iter().any(|item| differ_in_unit(&expr, item, schema)) {
+                return coerce_in_list(expr, items, negated, span, schema, ctx);
+            }
+        }
+    }
     let (expr, array) = unify_array_contains(expr, array, schema, span.map(|s| s.start), ctx)?;
     Ok(PlanExpr::ArrayContains {
         expr: Box::new(expr),
@@ -1140,6 +1301,25 @@ fn coerce_array_contains(
         negated,
         span,
     })
+}
+
+/// The elements of an `ARRAY[...]` or of an array literal.
+fn array_items(array: &PlanExpr) -> Option<Vec<PlanExpr>> {
+    if let PlanExpr::Array { elements, .. } = array {
+        return Some(elements.clone());
+    }
+    match literal_value(array)? {
+        ScalarValue::List { values, .. } => Some(
+            values
+                .into_iter()
+                .map(|value| PlanExpr::Literal {
+                    value,
+                    span: array.best_span(),
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
 }
 
 /// `coerce_expr` for [`PlanExpr::ArrayElement`]: the operand must be an
@@ -3321,6 +3501,171 @@ mod tests {
         for (left_key, right_key, _) in coerced_semi_joins(dec(5, 2)) {
             assert_eq!(left_key, cast_to(&dec(12, 2), col(0, "a")));
             assert_eq!(right_key, cast_to(&dec(12, 2), col(1, "d")));
+        }
+    }
+
+    /// `predicate` over `t(ns, us, ms)`, timestamps of these units, coerced.
+    fn coerced_timestamps(predicate: PlanExpr) -> String {
+        use arneb_common::types::TimeUnit::*;
+        let columns = [("ns", Nanosecond), ("us", Microsecond), ("ms", Millisecond)];
+        let schema = columns.map(|(name, unit)| ColumnInfo {
+            name: name.into(),
+            data_type: DataType::Timestamp {
+                unit,
+                timezone: None,
+            },
+            nullable: true,
+        });
+        match run(filter(scan(schema.to_vec()), predicate)).unwrap() {
+            LogicalPlan::Filter { predicate, .. } => predicate.to_string(),
+            other => panic!("{other}"),
+        }
+    }
+
+    fn micros(value: i64) -> PlanExpr {
+        lit(ScalarValue::Timestamp {
+            value,
+            unit: arneb_common::types::TimeUnit::Microsecond,
+            timezone: None,
+        })
+    }
+
+    /// 9999-12-31, which nanoseconds cannot hold.
+    const FAR: i64 = 253_402_214_400_000_000;
+    const LAST: &str = "TIMESTAMP(9223372036854775807, Nanosecond)";
+
+    #[test]
+    fn between_with_timestamps_of_other_units() {
+        let between = |expr, low, high, negated| {
+            coerced_timestamps(PlanExpr::Between {
+                expr: Box::new(expr),
+                negated,
+                low: Box::new(low),
+                high: Box::new(high),
+                span: None,
+            })
+        };
+        // Bounds with an exact value in the unit of a column stay bounds.
+        assert_eq!(
+            between(col(0, "ns"), micros(1), micros(2), false),
+            "ns BETWEEN TIMESTAMP(1000, Nanosecond) AND TIMESTAMP(2000, Nanosecond)"
+        );
+        assert_eq!(
+            between(col(0, "ns"), micros(1), micros(FAR), false),
+            format!("ns >= TIMESTAMP(1000, Nanosecond) AND ns <= {LAST}")
+        );
+        assert_eq!(
+            between(col(0, "ns"), micros(1), micros(FAR), true),
+            format!("ns < TIMESTAMP(1000, Nanosecond) OR ns > {LAST}")
+        );
+        assert_eq!(
+            between(col(2, "ms"), micros(1_500), micros(2_500), false),
+            "ms > TIMESTAMP(1, Millisecond) AND ms <= TIMESTAMP(2, Millisecond)"
+        );
+        // Each bound gets the type of its own pair: `us` meets the far date
+        // in microseconds although the other bound is in nanoseconds.
+        assert_eq!(
+            between(col(1, "us"), col(0, "ns"), micros(FAR), false),
+            format!(
+                "CAST(us AS Timestamp(Nanosecond)) >= ns AND us <= TIMESTAMP({FAR}, Microsecond)"
+            )
+        );
+    }
+
+    #[test]
+    fn in_list_with_timestamps_of_other_units() {
+        let in_list = |expr, list, negated| {
+            coerced_timestamps(PlanExpr::InList {
+                expr: Box::new(expr),
+                list,
+                negated,
+                span: None,
+            })
+        };
+        // One list, whatever its length, without the date that equals nothing.
+        assert_eq!(
+            in_list(col(0, "ns"), vec![micros(1), micros(FAR), micros(2)], false),
+            "ns IN (TIMESTAMP(1000, Nanosecond), TIMESTAMP(2000, Nanosecond))"
+        );
+        // Nothing else in the list: false, or NULL for a NULL.
+        assert_eq!(
+            in_list(col(0, "ns"), vec![micros(FAR), micros(-FAR)], false),
+            format!("ns > {LAST}")
+        );
+        assert_eq!(
+            in_list(col(0, "ns"), vec![micros(FAR)], true),
+            format!("ns <= {LAST}")
+        );
+        // A NULL item stays: `NOT IN` is then never true.
+        let null = cast_to(
+            &plan_expr_type(&micros(0), &[]).unwrap(),
+            lit(ScalarValue::Null),
+        );
+        assert!(in_list(col(0, "ns"), vec![micros(FAR), null], true).contains("NULL"));
+        assert_eq!(
+            in_list(micros(FAR), vec![col(0, "ns"), col(1, "us")], false),
+            format!("ns > {LAST} OR TIMESTAMP({FAR}, Microsecond) IN (us)")
+        );
+    }
+
+    #[test]
+    fn simple_case_with_timestamps_of_other_units() {
+        let case = |values: Vec<PlanExpr>| {
+            coerced_timestamps(PlanExpr::CaseExpr {
+                operand: Some(Box::new(col(0, "ns"))),
+                when_clauses: values
+                    .into_iter()
+                    .map(|value| (value, lit(ScalarValue::Boolean(true))))
+                    .collect(),
+                else_result: None,
+                span: None,
+            })
+        };
+        assert_eq!(
+            case(vec![micros(1)]),
+            "CASE ns WHEN TIMESTAMP(1000, Nanosecond) THEN true END"
+        );
+        assert_eq!(
+            case(vec![micros(1), micros(FAR)]),
+            format!("CASE WHEN ns = TIMESTAMP(1000, Nanosecond) THEN true WHEN ns > {LAST} THEN true END")
+        );
+    }
+
+    #[test]
+    fn a_far_literal_as_a_semi_join_key() {
+        let right = scan(vec![ColumnInfo {
+            name: "ns".into(),
+            data_type: DataType::Timestamp {
+                unit: arneb_common::types::TimeUnit::Nanosecond,
+                timezone: None,
+            },
+            nullable: true,
+        }]);
+        for (literal, left, right_key) in [
+            (
+                micros(1),
+                "TIMESTAMP(1000, Nanosecond)".to_string(),
+                "ns".to_string(),
+            ),
+            (micros(FAR), "true".to_string(), format!("ns > {LAST}")),
+        ] {
+            let plan = LogicalPlan::AntiJoin {
+                left: Box::new(scan(date_schema())),
+                right: Box::new(right.clone()),
+                left_key: literal,
+                right_key: col(0, "ns"),
+                residual: None,
+                probe_side_filter_ids: Vec::new(),
+            };
+            let LogicalPlan::AntiJoin {
+                left_key,
+                right_key: key,
+                ..
+            } = run(plan).unwrap()
+            else {
+                panic!("still an anti join")
+            };
+            assert_eq!((left_key.to_string(), key.to_string()), (left, right_key));
         }
     }
 

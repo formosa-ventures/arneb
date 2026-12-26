@@ -26,7 +26,7 @@
 //! - [`Safety::PrecisionLoss`]: allowed column-to-column but may lose
 //!   precision (e.g., `Int64 → Float64`). Trino allows these; we match.
 
-use arneb_common::types::{DataType, CHAR_MAX_LENGTH};
+use arneb_common::types::{DataType, TimeUnit, CHAR_MAX_LENGTH};
 
 /// How dangerous an implicit coercion is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +77,20 @@ pub enum TypePattern {
     Date32,
     /// Any `Timestamp { unit, timezone }`.
     AnyTimestamp,
+    /// The `Timestamp` of this unit without time zone.
+    PlainTimestamp(TimeUnit),
 }
 
 impl TypePattern {
     /// Returns true if this pattern's tag matches `dt`.
     fn matches(self, dt: &DataType) -> bool {
+        if let TypePattern::PlainTimestamp(unit) = self {
+            return *dt
+                == DataType::Timestamp {
+                    unit,
+                    timezone: None,
+                };
+        }
         matches!(
             (self, dt),
             (TypePattern::Int8, DataType::Int8)
@@ -227,6 +236,40 @@ const MATRIX: &[CoercionRule] = &[
     CoercionRule {
         from: TypePattern::Date32,
         to: TypePattern::AnyTimestamp,
+        safety: Safety::AlwaysSafe,
+    },
+    // --- Timestamp → timestamp of a finer unit ---
+    // No digit is lost. A date that the finer unit cannot hold (9999-12-31
+    // in nanoseconds) fails the cast. With a time zone on either side there
+    // is no implicit cast.
+    CoercionRule {
+        from: TypePattern::PlainTimestamp(TimeUnit::Second),
+        to: TypePattern::PlainTimestamp(TimeUnit::Millisecond),
+        safety: Safety::AlwaysSafe,
+    },
+    CoercionRule {
+        from: TypePattern::PlainTimestamp(TimeUnit::Second),
+        to: TypePattern::PlainTimestamp(TimeUnit::Microsecond),
+        safety: Safety::AlwaysSafe,
+    },
+    CoercionRule {
+        from: TypePattern::PlainTimestamp(TimeUnit::Second),
+        to: TypePattern::PlainTimestamp(TimeUnit::Nanosecond),
+        safety: Safety::AlwaysSafe,
+    },
+    CoercionRule {
+        from: TypePattern::PlainTimestamp(TimeUnit::Millisecond),
+        to: TypePattern::PlainTimestamp(TimeUnit::Microsecond),
+        safety: Safety::AlwaysSafe,
+    },
+    CoercionRule {
+        from: TypePattern::PlainTimestamp(TimeUnit::Millisecond),
+        to: TypePattern::PlainTimestamp(TimeUnit::Nanosecond),
+        safety: Safety::AlwaysSafe,
+    },
+    CoercionRule {
+        from: TypePattern::PlainTimestamp(TimeUnit::Microsecond),
+        to: TypePattern::PlainTimestamp(TimeUnit::Nanosecond),
         safety: Safety::AlwaysSafe,
     },
     // --- String → date/time (LITERAL ONLY) ---
@@ -631,6 +674,36 @@ mod tests {
             common_supertype(&ts_us(), &DataType::Date32, CoercionSite::UnionColumn),
             Some(ts_us())
         );
+    }
+
+    #[test]
+    fn timestamps_widen_to_the_finer_unit() {
+        let ts = |unit, timezone: Option<&str>| DataType::Timestamp {
+            unit,
+            timezone: timezone.map(str::to_string),
+        };
+        let units = [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ];
+        for (i, a) in units.into_iter().enumerate() {
+            for (j, b) in units.into_iter().enumerate() {
+                assert_eq!(
+                    common_supertype(&ts(a, None), &ts(b, None), CoercionSite::UnionColumn),
+                    Some(ts(units[i.max(j)], None))
+                );
+                // Never to a coarser unit, and not with a time zone.
+                assert_eq!(
+                    lookup_cast(&ts(a, None), &ts(b, None)).is_some(),
+                    i <= j,
+                    "{a:?} {b:?}"
+                );
+                assert_eq!(lookup_cast(&ts(a, None), &ts(b, Some("UTC"))), None);
+                assert_eq!(lookup_cast(&ts(a, Some("UTC")), &ts(b, None)), None);
+            }
+        }
     }
 
     #[test]

@@ -129,4 +129,61 @@ grep -q 'builds may still be uploading' "$work/err" || {
     exit 1
 }
 
+echo "== install.sh accepts glibc 2.28 and newer, refuses older"
+# The Linux builds are made for glibc 2.28. Stand-ins for uname, getconf and
+# ldd make install.sh see a Linux system with a given glibc, on any host.
+shim="$work/shim"
+mkdir -p "$shim"
+cat >"$shim/uname" <<'SHIM'
+#!/bin/sh
+case "${1:-}" in
+    -m) echo x86_64 ;;
+    *) echo Linux ;;
+esac
+SHIM
+cat >"$shim/getconf" <<'SHIM'
+#!/bin/sh
+[ "${1:-}" = GNU_LIBC_VERSION ] || exit 1
+echo "glibc $FAKE_GLIBC"
+SHIM
+cat >"$shim/ldd" <<'SHIM'
+#!/bin/sh
+echo "ldd (GNU libc) $FAKE_GLIBC"
+SHIM
+chmod 755 "$shim/uname" "$shim/getconf" "$shim/ldd"
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+    x86_64-apple-darwin aarch64-apple-darwin; do
+    "$root/scripts/package-cli.sh" "$binary" v0.0.3 "$target" "$work/dist/v0.0.3" >/dev/null
+done
+for glibc in 2.28 2.31 2.35 2.40; do
+    rm -rf "$work/bin5"
+    if ! FAKE_GLIBC=$glibc PATH="$shim:$PATH" ARNEB_DOWNLOAD_URL="http://127.0.0.1:$port" \
+        sh "$root/scripts/install.sh" --version v0.0.3 --dir "$work/bin5" 2>"$work/err"; then
+        cat "$work/err" >&2
+        echo "error: install.sh refused glibc $glibc" >&2
+        exit 1
+    fi
+    [ -x "$work/bin5/arneb" ] || { echo "error: nothing installed with glibc $glibc" >&2; exit 1; }
+done
+for glibc in 2.27 2.17; do
+    if FAKE_GLIBC=$glibc PATH="$shim:$PATH" ARNEB_DOWNLOAD_URL="http://127.0.0.1:$port" \
+        sh "$root/scripts/install.sh" --version v0.0.3 --dir "$work/bin6" 2>"$work/err"; then
+        echo "error: install.sh accepted glibc $glibc" >&2
+        exit 1
+    fi
+    if ! grep -q "glibc $glibc is too old" "$work/err" || ! grep -q 'glibc 2\.28 or newer' "$work/err"; then
+        cat "$work/err" >&2
+        exit 1
+    fi
+    [ ! -e "$work/bin6/arneb" ] || { echo "error: installed on glibc $glibc" >&2; exit 1; }
+done
+
+echo "== install.sh and the install guide name one glibc requirement"
+floors=$(grep -ohE 'glibc 2\.[0-9]+ or newer' "$root/scripts/install.sh" "$root/docs/guide/install.md" | sort -u)
+if [ "$floors" != "glibc 2.28 or newer" ]; then
+    echo "error: expected only 'glibc 2.28 or newer', found:" >&2
+    echo "$floors" >&2
+    exit 1
+fi
+
 echo "ok"

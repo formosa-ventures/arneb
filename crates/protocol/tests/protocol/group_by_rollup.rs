@@ -516,6 +516,52 @@ async fn avg_over_a_rollup_is_summed_and_counted_per_level() {
     );
 }
 
+/// `rows` compares the split plan with the standalone one cell by cell: the
+/// averages of every level are rounded once, half away from zero, from the
+/// sums and counts of the finest level (3.5 is 4, -3.5 is -4, 19 / 4 is 5).
+#[tokio::test]
+async fn avg_of_decimals_over_a_rollup_is_exact_at_every_level() {
+    let sql = format!(
+        "SELECT a, b, avg(CAST(v AS DECIMAL(5, 0))), avg(CAST(-v AS DECIMAL(5, 0))), \
+         avg(CAST(nullif(v, 1) AS DECIMAL(20, 0))), {LVL} FROM s GROUP BY ROLLUP(a, b) {ORDER}"
+    );
+    assert!(fragmented_plans(&sql).await[0].contains(PRE_AGGREGATED));
+    assert_eq!(
+        rows(&sql).await,
+        table(&[
+            &["NULL", "30", "1", "-1", "NULL", "0"],
+            &["1", "10", "5", "-5", "5", "0"],
+            &["1", "20", "7", "-7", "7", "0"],
+            &["2", "NULL", "4", "-4", "4", "0"],
+            &["2", "10", "3", "-3", "3", "0"],
+            &["NULL", "NULL", "1", "-1", "NULL", "1"],
+            &["1", "NULL", "6", "-6", "6", "1"],
+            &["2", "NULL", "4", "-4", "4", "1"],
+            &["NULL", "NULL", "4", "-4", "5", "3"],
+        ])
+    );
+    let empty = "SELECT a, avg(CAST(v AS DECIMAL(5, 0))) FROM s WHERE v > 100 GROUP BY ROLLUP(a)";
+    assert!(fragmented_plans(empty).await[0].contains(PRE_AGGREGATED));
+    assert_eq!(rows(empty).await, table(&[&["NULL", "NULL"]]));
+}
+
+/// 6e37 + 6e37 has 39 digits, too many for a SUM but not for the average, so
+/// such a wide AVG keeps the plan that computes it whole.
+#[tokio::test]
+async fn avg_of_decimals_too_wide_to_sum_is_not_split() {
+    let wide = format!("CAST('6{}' AS DECIMAL(38, 0))", "0".repeat(37));
+    let average = format!("6{}", "0".repeat(37));
+    let global = format!("SELECT avg({wide}) FROM s WHERE a = 1");
+    assert!(!fragmented_plans(&global).await[0].contains(PRE_AGGREGATED));
+    assert_eq!(rows(&global).await, table(&[&[&average]]));
+    let rollup = format!("SELECT a, avg({wide}) FROM s WHERE a = 1 GROUP BY ROLLUP(a) ORDER BY a");
+    assert!(!fragmented_plans(&rollup).await[0].contains(PRE_AGGREGATED));
+    assert_eq!(
+        rows(&rollup).await,
+        table(&[&["1", &average], &["NULL", &average]])
+    );
+}
+
 #[tokio::test]
 async fn avg_and_count_over_no_rows_keep_their_grand_total() {
     let sql = "SELECT a, avg(v), count(v), count(*) FROM s WHERE v > 100 GROUP BY ROLLUP(a)";

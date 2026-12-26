@@ -687,6 +687,7 @@ mod tests {
             user: "root".into(),
             via: crate::web::auth::AuthVia::Basic,
             oauth_expires_ms: None,
+            read_only_token: None,
         };
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             audited(
@@ -800,6 +801,7 @@ mod tests {
                     user: "root".into(),
                     via: crate::web::auth::AuthVia::Basic,
                     oauth_expires_ms: None,
+                    read_only_token: None,
                 };
                 audited(
                     &state,
@@ -878,6 +880,7 @@ mod tests {
                         user: "root".into(),
                         via: crate::web::auth::AuthVia::Basic,
                         oauth_expires_ms: None,
+                        read_only_token: None,
                     };
                     let subject = || AuditSubject {
                         target: "q1".into(),

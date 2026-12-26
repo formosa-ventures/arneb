@@ -259,6 +259,7 @@ fn schemas() -> Value {
             "IssueTokenRequest": request(json!({
                 "name": doc(nullable(json!({"type": "string", "maxLength": 128})), "At most 128 characters."),
                 "expires_in_days": nullable(json!({"type": "integer", "minimum": 1, "maximum": 3650})),
+                "read_only": doc(boolean(), "The token may read what its user may, and change nothing, on every protocol (default false)."),
             }), &[], false),
             "IssuedToken": object(json!({
                 "token": doc(string(), "The plaintext token, shown once."),
@@ -266,6 +267,7 @@ fn schemas() -> Value {
                 "name": nullable(string()),
                 "created_ms": int(),
                 "expires_ms": nullable(int()),
+                "read_only": boolean(),
                 "persistent": doc(boolean(), "Present (false) only when the state is in memory."),
                 "hint": string(),
             }), &["persistent", "hint"]),
@@ -274,6 +276,7 @@ fn schemas() -> Value {
                 "name": nullable(string()),
                 "created_ms": int(),
                 "expires_ms": nullable(int()),
+                "read_only": boolean(),
             }), &[]),
             "TokenList": object(json!({"tokens": array(schema_ref("Token"))}), &[]),
         }),

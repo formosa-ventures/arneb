@@ -45,11 +45,17 @@ pub(crate) struct LoginArgs {
     #[arg(long, value_name = "DAYS",
           value_parser = clap::value_parser!(u32).range(1..=3650))]
     expires_in_days: Option<u32>,
+
+    /// Get a token that may read what the user may, and change nothing.
+    #[arg(long)]
+    read_only: bool,
 }
 
 #[derive(Deserialize)]
 struct Minted {
     token: String,
+    #[serde(default)]
+    read_only: bool,
     #[serde(default)]
     expires_ms: Option<i64>,
     #[serde(default)]
@@ -126,6 +132,19 @@ fn login(args: LoginArgs) -> Result<(), String> {
         .map_err(|e| format!("cannot start a runtime: {e}"))?;
     let client = crate::http_client::client(Duration::from_secs(60), ca_cert.as_deref())?;
     let minted = runtime.block_on(mint(&client, &server, &user, &password, &args))?;
+    // A server before 0.3.7 ignores `read_only` and grants full rights.
+    if args.read_only && !minted.read_only {
+        let revoked = revoke_old_token(&minted.token, Some(&server), ca_cert.as_deref());
+        let note = match runtime.block_on(revoked) {
+            Ok(_) => {
+                "The token it issued instead, with all of the user's rights, was revoked.".into()
+            }
+            Err(why) => why,
+        };
+        return Err(format!(
+            "{server} does not support read-only tokens; nothing was saved. {note}"
+        ));
+    }
 
     // The token this one replaces, wherever it was issued: the profile no
     // longer keeps it, so it is revoked below.
@@ -244,6 +263,9 @@ async fn mint(
     let mut body = serde_json::json!({ "name": args.token_name });
     if let Some(days) = args.expires_in_days {
         body["expires_in_days"] = serde_json::Value::from(days);
+    }
+    if args.read_only {
+        body["read_only"] = serde_json::Value::from(true);
     }
     let response = client
         .post(format!("{server}/api/v2/tokens"))

@@ -231,6 +231,39 @@ impl FromStr for ScramVerifier {
     }
 }
 
+/// What a live API token grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenGrant {
+    /// The user the token authenticates as.
+    pub user: String,
+    /// The token may read what its user may, and change nothing.
+    pub read_only: bool,
+}
+
+/// A verifier of one of a user's credentials, for the SCRAM exchange.
+#[derive(Debug, Clone)]
+pub struct ScramCredential {
+    /// The verifier of the password or token.
+    pub verifier: ScramVerifier,
+    /// Set for a read-only API token (see [`TokenGrant::read_only`]).
+    pub read_only: bool,
+}
+
+impl From<ScramVerifier> for ScramCredential {
+    /// A credential with all of its user's rights.
+    fn from(verifier: ScramVerifier) -> Self {
+        Self {
+            verifier,
+            read_only: false,
+        }
+    }
+}
+
+/// Marks a pgwire connection that authenticated with a read-only API token,
+/// in its session extensions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadOnlyConnection;
+
 /// Where password authentication looks up users and API tokens.
 ///
 /// Implemented by [`UserCredentials`] (the static `[[auth.users]]` list, no
@@ -239,15 +272,15 @@ impl FromStr for ScramVerifier {
 pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     /// Verifiers for `user` — the password first, then each live token — all
     /// sharing one salt and iteration count. Empty when the user is unknown.
-    fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier>;
+    fn scram_verifiers(&self, user: &str) -> Vec<ScramCredential>;
     /// HTTP Basic: the user's password, or one of the user's live API tokens.
     ///
     /// A [token-shaped](is_token_shaped) password is checked only as a token
     /// (a SHA-256 compare, no PBKDF2). Any other password costs one PBKDF2
     /// derivation, against a decoy verifier when the user is unknown.
     fn verify_password(&self, user: &str, password: &str) -> bool;
-    /// Bearer: the user owning this live token.
-    fn verify_token(&self, token: &str) -> Option<String>;
+    /// Bearer: what this live token grants.
+    fn verify_token(&self, token: &str) -> Option<TokenGrant>;
     /// Number of users, for the startup log.
     fn user_count(&self) -> usize;
 }
@@ -319,8 +352,13 @@ impl UserCredentials {
 }
 
 impl CredentialSource for UserCredentials {
-    fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier> {
-        self.users.get(user).cloned().into_iter().collect()
+    fn scram_verifiers(&self, user: &str) -> Vec<ScramCredential> {
+        self.users
+            .get(user)
+            .cloned()
+            .map(ScramCredential::from)
+            .into_iter()
+            .collect()
     }
 
     /// Config users have no API tokens, so a token-shaped password is
@@ -332,7 +370,7 @@ impl CredentialSource for UserCredentials {
         UserCredentials::verify_password(self, user, password)
     }
 
-    fn verify_token(&self, _token: &str) -> Option<String> {
+    fn verify_token(&self, _token: &str) -> Option<TokenGrant> {
         None
     }
 
@@ -448,7 +486,7 @@ struct ScramExchange {
     /// The user's verifiers (password first, then live tokens), all with
     /// the salt and iterations sent in server-first; a single decoy for an
     /// unknown user.
-    verifiers: Vec<ScramVerifier>,
+    verifiers: Vec<ScramCredential>,
     gs2_header: String,
     client_first_bare: String,
     server_first: String,
@@ -652,9 +690,9 @@ impl AuthStartupHandler {
                 let mut verifiers = creds.scram_verifiers(&user);
                 let known_user = !verifiers.is_empty();
                 if !known_user {
-                    verifiers.push(decoy_verifier(&user));
+                    verifiers.push(decoy_verifier(&user).into());
                 }
-                let first = &verifiers[0];
+                let first = &verifiers[0].verifier;
 
                 let mut server_nonce = [0u8; 18];
                 aws_lc_rs::rand::fill(&mut server_nonce)
@@ -696,7 +734,10 @@ impl AuthStartupHandler {
                 // that the server knows the credential the client used.
                 let mut matched = None;
                 for (i, v) in exchange.verifiers.iter().enumerate() {
-                    if v.verify_client_proof(auth_message.as_bytes(), &proof) && matched.is_none() {
+                    if v.verifier
+                        .verify_client_proof(auth_message.as_bytes(), &proof)
+                        && matched.is_none()
+                    {
                         matched = Some(i);
                     }
                 }
@@ -715,8 +756,13 @@ impl AuthStartupHandler {
                         ),
                     ));
                 };
-                let signature =
-                    exchange.verifiers[matched].server_signature(auth_message.as_bytes());
+                let credential = &exchange.verifiers[matched];
+                if credential.read_only {
+                    client.session_extensions().insert(ReadOnlyConnection);
+                }
+                let signature = credential
+                    .verifier
+                    .server_signature(auth_message.as_bytes());
                 let server_final = format!("v={}", STANDARD.encode(signature));
                 client
                     .send(PgWireBackendMessage::Authentication(

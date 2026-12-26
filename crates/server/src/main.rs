@@ -97,6 +97,7 @@ mod mcp_cli;
 pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
+mod plan_json;
 mod sql;
 pub mod task_manager;
 mod web;

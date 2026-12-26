@@ -261,21 +261,16 @@ impl Connection {
         // `FROM 'x.csv'`) and write them (`COPY ... TO`): embedded mode runs
         // in the caller's process with the caller's file access, so there
         // is no one else to gate. Read-only refuses the writes.
-        let resolver: Arc<dyn arneb_catalog::FileResolver> = match &options.file_roots {
-            None => Arc::new(FilesResolver::new(Arc::clone(&storage))),
-            Some(roots) => {
-                let roots = Arc::new(
-                    roots::Roots::new(roots)
-                        .map_err(|e| Error::Invalid(format!("file roots: {e}")))?,
-                );
-                let each = Arc::clone(&roots);
-                let files = FilesResolver::new(Arc::clone(&storage))
-                    .with_file_check(Arc::new(move |file: &str| each.check(file, "read")));
-                Arc::new(roots::RootedResolver::new(Arc::new(files), roots))
-            }
-        };
+        let mut files = FilesResolver::new(Arc::clone(&storage));
+        if let Some(roots) = &options.file_roots {
+            let roots =
+                roots::Roots::new(roots).map_err(|e| Error::Invalid(format!("file roots: {e}")))?;
+            files = files.with_file_check(Arc::new(move |path: &str, verb: &str| {
+                roots.check(path, verb)
+            }));
+        }
         let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
-            .with_file_resolver(resolver, None)
+            .with_file_resolver(Arc::new(files), None)
             .with_file_writes(true)
             .with_read_only(options.read_only);
         catalogs.register_catalog(local::CATALOG, tables.catalog());
@@ -490,9 +485,8 @@ impl Connection {
     /// Registers the CSV file at `path` as the table `name`. The first line
     /// names the columns; their types are inferred from the first 8 MiB.
     pub async fn register_csv(&self, name: &str, path: &str) -> Result<()> {
-        let uri = absolute(path);
         let columns = self
-            .csv_columns(&uri)
+            .csv_columns(path)
             .await
             .map_err(|e| Error::Invalid(format!("register_csv({name}, {path}): {e}")))?;
         self.register_file(name, path, FileFormat::Csv, Some(columns))
@@ -510,7 +504,7 @@ impl Connection {
         self.inner
             .tables
             .files
-            .register_table(name, &absolute(path), format, columns)
+            .register_table(name, path, format, columns)
             .await
             .map_err(|e| Error::Invalid(format!("cannot register {name} ({path}): {e}")))
     }
@@ -808,16 +802,4 @@ fn columns_of(schema: &arrow::datatypes::Schema) -> Result<Vec<ColumnInfo>, Stri
             })
         })
         .collect()
-}
-
-/// `path` with a relative local path made absolute against the current
-/// directory; URIs and absolute paths are unchanged.
-fn absolute(path: &str) -> String {
-    if path.contains("://") || path.starts_with('/') {
-        return path.to_string();
-    }
-    match std::env::current_dir() {
-        Ok(dir) => format!("{}/{path}", dir.display()),
-        Err(_) => path.to_string(),
-    }
 }

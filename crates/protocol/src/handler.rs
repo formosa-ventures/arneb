@@ -383,7 +383,13 @@ impl ConnectionHandler {
             .unzip();
         let session = arneb_engine::Session::new(user)
             .with_catalog(catalog)
-            .with_schema(schema);
+            .with_schema(schema)
+            .with_read_only(
+                client
+                    .session_extensions()
+                    .get::<crate::auth::ReadOnlyConnection>()
+                    .is_some(),
+            );
         self.engine
             .session_catalogs(&session)
             .map_err(|e| arneb_error_to_pg_error(&e))
@@ -997,7 +1003,7 @@ fn array_param_literal(
         )));
     };
     let text = if portal.parameter_format.is_binary(i) {
-        let elements = decode_binary_array(raw, element).map_err(&unsupported)?;
+        let elements = decode_binary_array(raw, element).map_err(unsupported)?;
         let mut text = String::from("{");
         for (n, item) in elements.iter().enumerate() {
             if n > 0 {

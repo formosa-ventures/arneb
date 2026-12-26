@@ -303,3 +303,41 @@ async fn pgwire_refuses_a_web_session_token_as_the_password() {
     assert_invalid_password(connect(port, "alice", Some(&session)).await);
     assert_can_query(port, "alice", "alice-pw").await;
 }
+
+/// A read-only token reads, and changes nothing, over both query protocols;
+/// its user's password is not affected.
+#[tokio::test]
+async fn pgwire_refuses_writes_with_a_read_only_token() {
+    let (port, source) = start_token_server().await;
+    let writer = connect(port, "alice", Some("alice-pw")).await.unwrap();
+    writer
+        .batch_execute("CREATE TABLE ro_t AS SELECT 1 AS x")
+        .await
+        .unwrap();
+
+    let token = source.issue_read_only("alice");
+    let reader = connect(port, "alice", Some(&token)).await.unwrap();
+    for sql in [
+        "CREATE TABLE ro_other AS SELECT 1 AS x",
+        "INSERT INTO ro_t VALUES (2)",
+        "DELETE FROM ro_t",
+        "DROP TABLE ro_t",
+    ] {
+        for err in [
+            reader.batch_execute(sql).await.unwrap_err(),
+            reader.execute(sql, &[]).await.unwrap_err(),
+        ] {
+            let err = err.as_db_error().unwrap();
+            assert_eq!(err.code().code(), "42501", "{sql}: {err}");
+            assert!(err.message().contains("read-only"), "{sql}: {err}");
+        }
+    }
+    let rows = reader.query("SELECT x FROM ro_t", &[]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // A full token of the same user still writes.
+    let full = connect(port, "alice", Some(&source.issue("alice")))
+        .await
+        .unwrap();
+    full.batch_execute("DROP TABLE ro_t").await.unwrap();
+}

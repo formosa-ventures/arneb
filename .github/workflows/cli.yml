@@ -7,6 +7,10 @@ name: CLI
 # `on: push: tags` trigger would never fire); run it by hand to (re)publish
 # an existing tag.
 #
+# With `dry_run` set, the builds and their smoke tests run in full but the
+# publish job does not: nothing is uploaded to the release or the Homebrew
+# tap, and the archives are only kept as artifacts of the workflow run.
+#
 # Homebrew: with a HOMEBREW_TAP_TOKEN secret (a token that can push to the tap
 # repository, formosa-ventures/homebrew-tap unless the HOMEBREW_TAP variable
 # names another), the formula is also pushed to the tap. Without it that step
@@ -23,6 +27,11 @@ on:
         description: Release tag, e.g. v0.3.5
         required: true
         type: string
+      dry_run:
+        description: Build and test only, publish nothing
+        required: false
+        default: false
+        type: boolean
     secrets:
       HOMEBREW_TAP_TOKEN:
         required: false
@@ -32,6 +41,11 @@ on:
         description: Release tag to build and publish, e.g. v0.3.5
         required: true
         type: string
+      dry_run:
+        description: Build and test only, publish nothing
+        required: false
+        default: false
+        type: boolean
   pull_request:
     paths:
       - .github/workflows/cli.yml
@@ -41,6 +55,7 @@ on:
       - scripts/package-cli.sh
       - scripts/homebrew-formula.sh
       - scripts/cli-packaging-smoke.sh
+      - scripts/linux-compat-smoke.sh
 
 permissions:
   contents: read
@@ -53,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: shellcheck
-        run: shellcheck -s sh scripts/install.sh scripts/package-cli.sh scripts/homebrew-formula.sh scripts/cli-packaging-smoke.sh
+        run: shellcheck -s sh scripts/install.sh scripts/package-cli.sh scripts/homebrew-formula.sh scripts/cli-packaging-smoke.sh scripts/linux-compat-smoke.sh
       - name: Package, render the formula and install from a local server
         run: scripts/cli-packaging-smoke.sh
 
@@ -64,8 +79,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux builds run on Ubuntu 22.04, so the binaries need glibc 2.35
-          # or newer (Debian 12, Ubuntu 22.04, RHEL 10).
+          # Linux builds compile in a manylinux_2_28 container (see the build
+          # step), so the binaries need glibc 2.28 or newer (RHEL 8,
+          # Debian 11, Ubuntu 20.04) whatever the runner's own glibc is.
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
@@ -88,11 +104,29 @@ jobs:
           ref: ${{ inputs.tag }}
           path: src
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ runner.os == 'macOS' }}
         with:
           targets: ${{ matrix.target }}
-      - name: Build
+      - name: Build (macOS)
+        if: ${{ runner.os == 'macOS' }}
         working-directory: src
         run: cargo build --release --locked --bin arneb --target "${{ matrix.target }}"
+      - name: Build (Linux)
+        # A binary can need any glibc version up to the one it was linked
+        # against, so link in an image that has 2.28 (the one for the runner's
+        # CPU; it has a C toolchain but no Rust). Only this step runs in the
+        # container: later ones need Docker, so they stay on the runner.
+        if: ${{ runner.os == 'Linux' }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          docker run --rm -e TARGET -v "$PWD/src:/src" -w /src \
+            "quay.io/pypa/manylinux_2_28_$(uname -m)" bash -euo pipefail -c '
+              curl --proto "=https" -sSf https://sh.rustup.rs |
+                sh -s -- -y --profile minimal --default-toolchain stable
+              . "$HOME/.cargo/env"
+              cargo build --release --locked --bin arneb --target "$TARGET"
+            '
       - name: Smoke test
         # The x86_64 macOS build cannot run on the arm64 runner.
         if: ${{ !matrix.cross }}
@@ -100,6 +134,9 @@ jobs:
           bin="src/target/${{ matrix.target }}/release/arneb"
           "$bin" --version
           "$bin" sql -c "SELECT 40 + 2 AS answer" | grep 42
+      - name: Run on the oldest supported Linux systems
+        if: ${{ runner.os == 'Linux' }}
+        run: scripts/linux-compat-smoke.sh "src/target/${{ matrix.target }}/release/arneb"
       - name: Package
         env:
           TAG: ${{ inputs.tag }}
@@ -116,6 +153,7 @@ jobs:
   publish:
     name: Publish to the release
     needs: build
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

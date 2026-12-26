@@ -21,8 +21,8 @@ Each file named on the command line becomes a table named after the file:
 `data/trips.parquet` is `trips`, and `Sales-2024.csv` is `sales_2024`.
 Two files that would get the same name (`a/sales.csv` and `b/sales.csv`) are
 an error (exit status 2): open one, and query the other with `read_csv(...)`.
-A path with `[` or `%` in its file name cannot be opened this way, since
-those characters are read as a glob or URL escape.
+A JSON file with `*`, `?` or `[` in its path cannot be opened this way,
+since those characters are read as a glob.
 
 | Extension | Read as |
 |---|---|
@@ -232,9 +232,11 @@ signing in with that token itself, also when the new login is to another
 server or as another user. When that fails (the old server cannot be
 reached, say), `arneb login` warns that the old token is still valid and
 names its id, so it can be revoked there by hand. `--token-name` names the token
-(`arneb-cli` by default) and `--expires-in-days N` gives it an expiry; the
-server says when it keeps tokens in memory only, so they are lost when it
-restarts. `arneb sql` warns when the file can be read by other users.
+(`arneb-cli` by default), `--expires-in-days N` gives it an expiry and
+`--read-only` makes it a [read-only token](/guide/http-api#read-only-tokens),
+which cannot write or manage anything. The server says when it keeps tokens
+in memory only, so they are lost when it restarts. `arneb sql` warns when the
+file can be read by other users.
 
 A profile may also be written by hand:
 

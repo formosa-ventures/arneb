@@ -75,15 +75,23 @@ impl Authorizer {
     /// Whether `who` would hold manage under `rules` (`None`: no rules) —
     /// the lockout check for a candidate rule set (runtime-config D3). A
     /// user in `admin_users` always would; nobody does under `none` auth.
+    /// A read-only token never manages.
     pub fn would_manage(&self, who: &Identity, rules: Option<&AccessRules>) -> bool {
         self.password_auth
+            && !who.read_only()
             && (self.admin_users.contains(&who.user)
                 || rules.is_some_and(|r| r.system_information_write(&who.user)))
     }
 
     fn observes(&self, who: &Identity, rules: Option<&AccessRules>) -> bool {
+        // A read-only token observes whenever its user does, also when that
+        // comes from being a manager.
+        let user = Identity {
+            read_only_token: None,
+            ..who.clone()
+        };
         !self.password_auth
-            || self.would_manage(who, rules)
+            || self.would_manage(&user, rules)
             || rules.is_none_or(|r| r.system_information_read(&who.user))
     }
 
@@ -106,6 +114,7 @@ impl Authorizer {
         let user = &who.user;
         Err(match layer {
             Layer::Manage if !self.password_auth => manage_requires_auth(),
+            Layer::Manage if who.read_only() => read_only_token("use the manage actions"),
             Layer::Manage => {
                 ApiError::new(ErrorCode::Forbidden, "you do not have the manage privilege")
                     .with_hint(format!(
@@ -140,6 +149,9 @@ impl Authorizer {
         if !self.password_auth {
             return Err(manage_requires_auth());
         }
+        if who.read_only() {
+            return Err(read_only_token("cancel another user's query"));
+        }
         let rules = self.rules.current();
         if rules
             .as_deref()
@@ -159,6 +171,15 @@ impl Authorizer {
              queryOwner {owner}, or the manage privilege"
         )))
     }
+}
+
+/// `forbidden` for a request made with a read-only API token.
+pub(super) fn read_only_token(action: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::Forbidden,
+        format!("a read-only token cannot {action}"),
+    )
+    .with_hint("use a password or a token issued without read_only")
 }
 
 fn manage_requires_auth() -> ApiError {
@@ -183,6 +204,7 @@ mod tests {
                 AuthVia::Unauthenticated
             },
             oauth_expires_ms: None,
+            read_only_token: None,
         }
     }
 

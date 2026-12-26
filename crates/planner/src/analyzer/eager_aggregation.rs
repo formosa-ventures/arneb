@@ -339,21 +339,12 @@ fn try_rewrite_aggregate(
 
     let rewritten = try_rewrite_join_aggregate(
         *input,
-        remapped_group_by.clone(),
-        remapped_aggr_exprs.clone(),
+        remapped_group_by,
+        remapped_aggr_exprs,
         schema.clone(),
         stats,
     )?;
-    rewrap_simple_projection_rewrite(
-        rewritten,
-        exprs,
-        projection_schema,
-        group_by,
-        aggr_exprs,
-        remapped_group_by,
-        remapped_aggr_exprs,
-        schema,
-    )
+    rewrap_simple_projection_rewrite(rewritten, projection_schema, group_by, aggr_exprs, schema)
 }
 
 /// Fold a shared measure once per fact key. Keep the dimension join and the
@@ -644,7 +635,7 @@ fn try_rewrite_semijoin_left_aggregate(
     };
     let semijoin_left_key = group_by
         .iter()
-        .position(|group_expr| expr_eq(group_expr, &left_key))
+        .position(|group_expr| group_expr == &left_key)
         .and_then(|index| {
             Some(PlanExpr::Column {
                 index,
@@ -758,15 +749,14 @@ fn try_rewrite_join_aggregate(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Puts the projection between the original aggregate and its join back over
+/// the rewritten join: each of its columns now holds the partial of the
+/// aggregate that reads it.
 fn rewrap_simple_projection_rewrite(
     rewritten: LogicalPlan,
-    projection_exprs: Vec<PlanExpr>,
     projection_schema: Vec<ColumnInfo>,
     original_group_by: Vec<PlanExpr>,
     original_aggr_exprs: Vec<PlanExpr>,
-    remapped_group_by: Vec<PlanExpr>,
-    remapped_aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
@@ -785,29 +775,42 @@ fn rewrap_simple_projection_rewrite(
     }
     let rewritten_input_schema = input.schema();
 
-    let mut projection_over_rewrite = Vec::with_capacity(projection_exprs.len());
-    for (projection_index, projection_expr) in projection_exprs.iter().enumerate() {
-        let rewritten_index = remapped_group_by
+    // The projected column that each column of the rewritten input is for.
+    let projected = original_group_by
+        .iter()
+        .map(column_index)
+        .chain(
+            original_aggr_exprs
+                .iter()
+                .map(aggregate_single_column_arg_index),
+        )
+        .collect::<Option<Vec<_>>>()?;
+    // One column cannot hold the partials of two aggregates.
+    if (original_group_by.len()..projected.len()).any(|i| projected[..i].contains(&projected[i])) {
+        return None;
+    }
+
+    let mut projection_over_rewrite = Vec::with_capacity(projection_schema.len());
+    let mut rewrapped_schema = Vec::with_capacity(projection_schema.len());
+    for (projection_index, original) in projection_schema.into_iter().enumerate() {
+        let rewritten_index = projected
             .iter()
-            .position(|group_expr| expr_eq(projection_expr, group_expr))
+            .position(|&index| index == projection_index)
             .or_else(|| {
-                remapped_aggr_exprs
-                    .iter()
-                    .position(|aggr_expr| {
-                        aggregate_single_column_arg_eq(aggr_expr, projection_expr)
-                    })
-                    .map(|aggr_index| remapped_group_by.len() + aggr_index)
-            })
-            .or_else(|| {
-                let projected_type = &projection_schema[projection_index].data_type;
+                // Nothing reads it.
                 rewritten_input_schema
                     .iter()
-                    .position(|col| &col.data_type == projected_type)
+                    .position(|col| col.data_type == original.data_type)
             })?;
         projection_over_rewrite.push(PlanExpr::Column {
             index: rewritten_index,
-            name: projection_schema[projection_index].name.clone(),
+            name: original.name.clone(),
             span: None,
+        });
+        // A partial has its own type: a count of strings is no string.
+        rewrapped_schema.push(ColumnInfo {
+            name: original.name,
+            ..rewritten_input_schema[rewritten_index].clone()
         });
     }
 
@@ -815,16 +818,10 @@ fn rewrap_simple_projection_rewrite(
         .into_iter()
         .map(|expr| {
             remap_expr_columns(&expr, &mut |index| {
-                let projection_index = if index < remapped_group_by.len() {
-                    original_group_by.get(index).and_then(column_index)
-                } else {
-                    let aggr_index = index - remapped_group_by.len();
-                    let arg = original_aggr_exprs.get(aggr_index)?;
-                    aggregate_single_column_arg_index(arg)
-                }?;
+                let projection_index = *projected.get(index)?;
                 Some(PlanExpr::Column {
                     index: projection_index,
-                    name: projection_schema[projection_index].name.clone(),
+                    name: rewrapped_schema[projection_index].name.clone(),
                     span: None,
                 })
             })
@@ -835,7 +832,7 @@ fn rewrap_simple_projection_rewrite(
         input: Box::new(LogicalPlan::Projection {
             input,
             exprs: projection_over_rewrite,
-            schema: projection_schema,
+            schema: rewrapped_schema,
         }),
         group_by: original_group_by,
         aggr_exprs: final_aggr_exprs,
@@ -917,7 +914,7 @@ fn build_rewrite(
         partial_aggr_kinds.push(kind);
     }
 
-    let preagg_filter_predicate = residuals
+    let preagg_filters = residuals
         .iter()
         .map(|predicate| {
             if expr_side(predicate, left_width, right_schema.len())? != preagg_side {
@@ -925,9 +922,8 @@ fn build_rewrite(
             }
             remap_expr_to_side(predicate, preagg_side, left_width)
         })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .reduce(and_expr);
+        .collect::<Option<Vec<_>>>()?;
+    let preagg_filter_predicate = PlanExpr::conjunction(preagg_filters);
 
     let preagg_key_col = preagg_schema.get(preagg_key_index)?.clone();
     let preagg_group_by = vec![PlanExpr::Column {
@@ -1248,18 +1244,7 @@ fn column_index(expr: &PlanExpr) -> Option<usize> {
     }
 }
 
-fn aggregate_single_column_arg_eq(aggr_expr: &PlanExpr, expr: &PlanExpr) -> bool {
-    let Some(arg) = aggregate_single_column_arg(aggr_expr) else {
-        return false;
-    };
-    expr_eq(arg, expr)
-}
-
 fn aggregate_single_column_arg_index(aggr_expr: &PlanExpr) -> Option<usize> {
-    aggregate_single_column_arg(aggr_expr).and_then(column_index)
-}
-
-fn aggregate_single_column_arg(aggr_expr: &PlanExpr) -> Option<&PlanExpr> {
     let PlanExpr::Function {
         args,
         order_by: None,
@@ -1271,11 +1256,7 @@ fn aggregate_single_column_arg(aggr_expr: &PlanExpr) -> Option<&PlanExpr> {
     let [arg] = args.as_slice() else {
         return None;
     };
-    if matches!(arg, PlanExpr::Column { .. }) {
-        Some(arg)
-    } else {
-        None
-    }
+    column_index(arg)
 }
 
 fn match_group_keys(
@@ -1286,11 +1267,11 @@ fn match_group_keys(
     left_width: usize,
     right_width: usize,
 ) -> Option<GroupKeyMatch> {
-    if group_by.len() == 1 && expr_eq(&group_by[0], preserved_key) {
+    if group_by.len() == 1 && &group_by[0] == preserved_key {
         return Some(GroupKeyMatch::Exact);
     }
     if group_by.is_empty()
-        || !group_by.iter().any(|expr| expr_eq(expr, preserved_key))
+        || !group_by.contains(preserved_key)
         || group_by.iter().any(|expr| {
             expr_side(expr, left_width, right_width) != Some(preserved_side)
                 || expr_side(expr, left_width, right_width) == Some(preagg_side)
@@ -1856,15 +1837,6 @@ fn eq_expr(left: PlanExpr, right: PlanExpr) -> PlanExpr {
     }
 }
 
-fn and_expr(left: PlanExpr, right: PlanExpr) -> PlanExpr {
-    PlanExpr::BinaryOp {
-        left: Box::new(left),
-        op: BinaryOp::And,
-        right: Box::new(right),
-        span: None,
-    }
-}
-
 fn zero_if_null(expr: PlanExpr) -> PlanExpr {
     PlanExpr::CaseExpr {
         operand: None,
@@ -1881,10 +1853,6 @@ fn zero_if_null(expr: PlanExpr) -> PlanExpr {
         else_result: Some(Box::new(expr)),
         span: None,
     }
-}
-
-fn expr_eq(left: &PlanExpr, right: &PlanExpr) -> bool {
-    format!("{left}") == format!("{right}")
 }
 
 #[cfg(test)]
@@ -2036,10 +2004,13 @@ mod tests {
             left: Box::new(customer),
             right: Box::new(orders),
             join_type: ast::JoinType::Left,
-            condition: JoinCondition::On(and_expr(
-                eq_expr(col(0, "c_custkey"), col(1, "o_custkey")),
-                predicate,
-            )),
+            condition: JoinCondition::On(
+                PlanExpr::conjunction(vec![
+                    eq_expr(col(0, "c_custkey"), col(1, "o_custkey")),
+                    predicate,
+                ])
+                .unwrap(),
+            ),
             dynamic_filter_ids: Vec::new(),
         };
         LogicalPlan::Aggregate {

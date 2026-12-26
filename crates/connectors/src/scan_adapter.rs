@@ -15,6 +15,7 @@ use arrow::compute::{cast_with_options, take, CastOptions};
 use arrow::datatypes::SchemaRef;
 
 use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::stack::with_room;
 use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
 
@@ -94,6 +95,10 @@ pub fn adapt_batch(
 /// physical type) or uses an expression shape the pushdown does not
 /// understand; the filter still runs above the scan.
 pub fn remap_filter(e: &PlanExpr, map: &dyn Fn(usize) -> Option<usize>) -> Option<PlanExpr> {
+    with_room(|| remap_node(e, map))
+}
+
+fn remap_node(e: &PlanExpr, map: &dyn Fn(usize) -> Option<usize>) -> Option<PlanExpr> {
     Some(match e {
         PlanExpr::Column { index, name, span } => PlanExpr::Column {
             index: map(*index)?,
@@ -148,8 +153,8 @@ pub fn literal_types_match(e: &PlanExpr, columns: &[ColumnInfo]) -> bool {
         PlanExpr::BinaryOp { left, right, .. } => {
             lit_ok(left, right)
                 && lit_ok(right, left)
-                && literal_types_match(left, columns)
-                && literal_types_match(right, columns)
+                && with_room(|| literal_types_match(left, columns))
+                && with_room(|| literal_types_match(right, columns))
         }
         PlanExpr::InList { expr, list, .. } => list.iter().all(|l| lit_ok(expr, l)),
         _ => true,
@@ -206,5 +211,53 @@ mod tests {
             err.to_string().contains("cannot read Int64 as Int32"),
             "{err}"
         );
+    }
+
+    /// On the 2 MiB of a test thread, like those of a server.
+    #[test]
+    fn a_deep_filter_is_remapped_with_room() {
+        use arneb_common::types::{DataType, ScalarValue};
+        use arneb_sql_parser::ast::BinaryOp;
+
+        let binary = |left, op, right| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span: None,
+        };
+        let filter = |index: usize| {
+            let term = |value: i64| {
+                let column = PlanExpr::Column {
+                    index,
+                    name: "k".to_string(),
+                    span: None,
+                };
+                let value = PlanExpr::Literal {
+                    value: ScalarValue::Int64(value),
+                    span: None,
+                };
+                binary(column, BinaryOp::NotEq, value)
+            };
+            (1..3000).fold(term(0), |chain, i| binary(chain, BinaryOp::Or, term(i)))
+        };
+        let columns =
+            [("a", DataType::Utf8), ("k", DataType::Int64)].map(|(name, data_type)| ColumnInfo {
+                name: name.to_string(),
+                data_type,
+                nullable: true,
+            });
+        assert!(literal_types_match(&filter(1), &columns));
+        assert!(!literal_types_match(&filter(0), &columns));
+        let remapped = remap_filter(&filter(1), &|index| (index == 1).then_some(0)).unwrap();
+        assert_eq!(remapped.to_string(), filter(0).to_string());
+        assert!(matches!(
+            &remapped,
+            PlanExpr::BinaryOp { right, .. } if matches!(
+                &**right,
+                PlanExpr::BinaryOp { left, .. }
+                    if matches!(&**left, PlanExpr::Column { index: 0, .. })
+            )
+        ));
+        assert!(remap_filter(&filter(0), &|index| (index == 1).then_some(0)).is_none());
     }
 }

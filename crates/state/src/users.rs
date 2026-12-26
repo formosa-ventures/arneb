@@ -740,12 +740,12 @@ mod tests {
         assert!(store.verify_password("dave", "davepass"));
         assert!(!store.verify_password("dave", "wrong"));
         let t = store.issue_token("dave", None, None).unwrap();
-        assert_eq!(store.verify_token(&t.token).as_deref(), Some("dave"));
+        assert_eq!(store.verify_token(&t.token).unwrap().user, "dave");
         assert!(store.verify_password("dave", &t.token));
         let verifiers = store.scram_verifiers("dave");
         assert_eq!(verifiers.len(), 2);
-        assert!(verifiers[0].verify_password("davepass"));
-        assert!(verifiers[1].verify_password(&t.token));
+        assert!(verifiers[0].verifier.verify_password("davepass"));
+        assert!(verifiers[1].verifier.verify_password(&t.token));
         assert_eq!(
             store
                 .list_users()

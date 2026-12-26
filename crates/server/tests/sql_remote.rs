@@ -977,3 +977,93 @@ fn tls_with_a_test_ca_and_a_stored_token() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "c\n10000\n");
 }
+
+#[test]
+fn login_read_only_gets_a_token_that_cannot_write() {
+    let server = Server::start();
+    let home = tempfile::tempdir().unwrap();
+    let url = server.url();
+    let args = ["--server", &url, "--profile", "ro", "--read-only"];
+    for _ in 0..2 {
+        // The second login revokes the first token, with itself.
+        let out = login(home.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let tokens = server.get("tokens")["tokens"].clone();
+        assert_eq!(tokens.as_array().unwrap().len(), 1, "{tokens}");
+        assert_eq!(tokens[0]["read_only"], true, "{tokens}");
+    }
+    let run = |sql: &str| {
+        let args = ["sql", "--profile", "ro", "--format", "csv", "-c", sql];
+        arneb(home.path(), &args, &[], None)
+    };
+    let out = run("SELECT count(*) AS c FROM file.default.t");
+    assert_eq!(text(&out.stdout), "c\n2\n", "{}", text(&out.stderr));
+    let out = run("CREATE TABLE file.default.nope AS SELECT 1 AS x");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("read-only"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// A server before read-only tokens ignores the field and issues a token
+/// with all of the user's rights: it is revoked and never saved.
+#[test]
+fn login_read_only_refuses_a_server_that_ignores_it() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let token = format!("arneb_0123456789abcdef_{}", "a".repeat(43));
+    let issued = format!(r#"{{"token":"{token}","id":"0123456789abcdef"}}"#);
+    let (seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let reply = if first.starts_with("POST") {
+                format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{issued}",
+                    issued.len()
+                )
+            } else {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+            };
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = seen.send(first);
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    let out = login(home.path(), &["--server", &url, "--read-only"]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("does not support read-only tokens") && stderr.contains("was revoked"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&token), "{stderr}");
+    assert!(!home.path().join(".config/arneb/config.toml").exists());
+    let wait = Duration::from_secs(5);
+    assert!(requests.recv_timeout(wait).unwrap().starts_with("POST"));
+    let revoke = requests.recv_timeout(wait).unwrap();
+    assert!(
+        revoke.starts_with("DELETE /api/v2/tokens/0123456789abcdef "),
+        "{revoke}"
+    );
+}

@@ -39,7 +39,7 @@ changes in the SQL when you move to the next.
 | | Start with | Read |
 |---|---|---|
 | **In your Rust program** | `arneb::Connection::open_in_memory()?.sql("...")` | [Embedding in Rust](/guide/embedding) |
-| **On your laptop** | `arneb sql 'data/*.parquet' zones.csv` | [SQL from the Command Line](/guide/sql-cli) |
+| **On your laptop** | `arneb sql 'data/*.parquet' zones.csv`, or `arneb sql --db ./analytics` to keep tables | [Install](/guide/install), [SQL from the Command Line](/guide/sql-cli) |
 | **For your AI agent** | `claude mcp add arneb -- arneb mcp --read-only ./data` | [MCP Server](/guide/mcp) |
 | **For your team** | `arneb serve --config arneb.toml`, then `psql` or `trino` | [Quickstart](/guide/quickstart), [Distributed Mode](/guide/distributed), [Kubernetes](/guide/kubernetes) |
 

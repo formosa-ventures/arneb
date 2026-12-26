@@ -230,8 +230,9 @@ Set `aggregation_pushdown_enabled = false` in a PostgreSQL catalog's
 Standalone pushdown runs one aggregate statement in PostgreSQL. Distributed
 pushdown runs one statement per primary-key range, and Arneb merges the partial
 results. Each statement reads its own snapshot, so concurrent writes can cause
-different ranges to reflect different snapshots. Distributed `smallint` and
-`integer` averages use `SUM` and `COUNT`.
+different ranges to reflect different snapshots. Distributed `smallint`,
+`integer` and `numeric(p,s)` averages, the last with `p <= 20`, use `SUM` and
+`COUNT`.
 
 For `BOOL_AND` and `BOOL_OR` on boolean columns, Arneb merges partial results
 with the same function. Global aggregation gathers the results into one

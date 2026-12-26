@@ -1,19 +1,20 @@
 # Performance
 
-Arneb is measured against Trino on the 22 TPC-H queries, with both engines run
-the same way: a coordinator plus two workers in containers with the same
-per-node CPU cap, reading the same Snappy Parquet from the same object store
-through the same Hive Metastore. Correctness is a separate gate: every query is
-compared cell by cell against Trino, and all 22 match at both scale factors
+Arneb is measured against Trino on the 22 TPC-H and the 103 TPC-DS queries,
+with both engines run the same way: a coordinator plus two workers in
+containers with the same per-node CPU cap, reading the same Snappy Parquet from
+the same object store through the same Hive Metastore. Correctness is a separate gate: every query is
+compared cell by cell against Trino, and all of them match at the scale factors
 below.
 
-| Scale | Protocol | Release | Latency (Trino ÷ Arneb, geomean) | Peak memory (Arneb ÷ Trino, mean) | Faster on |
+| Benchmark | Protocol | Release | Latency (Trino ÷ Arneb, geomean) | Peak memory (Arneb ÷ Trino, mean) | Faster on |
 |---|---|---|--:|--:|--:|
-| SF10 | warm | v0.1.2 | **2.3×** | **0.14×** | 22 / 22 |
-| SF10 | cold | v0.1.2 | **4.6×** | **0.14×** | 22 / 22 |
-| SF30 | cold | v0.1.3 | **3.5×** | **0.22×** | 22 / 22 |
+| TPC-H SF10 | warm | v0.1.2 | **2.3×** | **0.14×** | 22 / 22 |
+| TPC-H SF10 | cold | v0.1.2 | **4.6×** | **0.14×** | 22 / 22 |
+| TPC-H SF30 | cold | v0.3.6 | **4.3×** | **0.20×** | 22 / 22 |
+| TPC-DS SF30 | cold | v0.3.6 | **6.1×** | **0.16×** | 103 / 103 |
 
-![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](/perf/tpch-sf30-cold-2026-10-18.svg)
+![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](/perf/tpch-sf30-cold-2026-12-26.svg)
 
 Quote the warm SF10 column. A cold run recreates the cluster, so Trino's figure
 includes the JVM re-JITting its code, a start-up cost Arneb does not have:
@@ -72,46 +73,42 @@ committed heap (1.84–2.15 GB across 44 restarts); Arneb's holds 0.07 GB.
 
 ## SF30, cold
 
-Measured 2026-10-18 on a separate benchmark host, cold protocol only, one run
-per query, from the code released as v0.1.3. Latency is in seconds; memory is
-the simultaneous cluster peak in GB (KiB ÷ 10⁶), with Trino's derived from the
-recorded ratio, so it is good to about 2%. The oracle was 22/22 clean,
-deterministic over two runs. Numbers from this host are not comparable with the
-SF10 table.
+Measured 2026-12-26 on a separate benchmark host with the released v0.3.6 and
+Trino 484, cold protocol only, one run per query, 2 CPUs per node. Latency is
+in seconds; memory is the simultaneous cluster peak in GB (KiB ÷ 10⁶). The
+result of each timed run was compared with Trino's cell by cell: all 22 match.
+Numbers from this host are not comparable with the SF10 table.
 
-| Query | | Arneb (s) | Trino (s) | Latency | Arneb (GB) | Memory |
-|---|---|--:|--:|--:|--:|--:|
-| `q01` | Pricing Summary | 19.5 | 46.5 | 2.4× | 0.35 | 0.06× |
-| `q02` | Minimum Cost Supplier | 6.1 | 45.0 | 7.4× | 0.66 | 0.16× |
-| `q03` | Shipping Priority | 29.5 | 65.3 | 2.2× | 1.65 | 0.23× |
-| `q04` | Order Priority Checking | 14.1 | 55.3 | 3.9× | 0.61 | 0.07× |
-| `q05` | Local Supplier Volume | 24.5 | 75.9 | 3.1× | 2.19 | 0.35× |
-| `q06` | Forecasting Revenue | 7.0 | 31.6 | 4.5× | 0.34 | 0.06× |
-| `q07` | Volume Shipping | 28.7 | 69.4 | 2.4× | 1.36 | 0.26× |
-| `q08` | National Market Share | 21.8 | 77.3 | 3.5× | 1.14 | 0.17× |
-| `q09` | Product Type Profit | 49.1 | 130.9 | 2.7× | 1.94 | 0.17× |
-| `q10` | Returned Item Reporting | 20.3 | 94.2 | 4.6× | 2.08 | 0.39× |
-| `q11` | Important Stock ID | 8.4 | 37.5 | 4.5× | 1.09 | 0.26× |
-| `q12` | Shipping Modes | 13.5 | 45.2 | 3.3× | 0.86 | 0.17× |
-| `q13` | Customer Distribution | 16.5 | 70.2 | 4.3× | 0.99 | 0.14× |
-| `q14` | Promotion Effect | 12.1 | 43.9 | 3.6× | 1.48 | 0.25× |
-| `q15` | Top Supplier | 13.2 | 65.3 | 4.9× | 0.50 | 0.07× |
-| `q16` | Parts/Supplier Relationship | 10.7 | 53.4 | 5.0× | 1.06 | 0.19× |
-| `q17` | Small-Quantity-Order Revenue | 31.2 | 83.2 | 2.7× | 4.29 | 0.52× |
-| `q18` | Large Volume Customer | 49.1 | 86.0 | 1.8× | 5.33 | 0.48× |
-| `q19` | Discounted Revenue | 12.9 | 49.3 | 3.8× | 0.75 | 0.12× |
-| `q20` | Potential Part Promotion | 15.8 | 63.5 | 4.0× | 1.07 | 0.15× |
-| `q21` | Suppliers Who Kept Orders Waiting | 65.4 | 169.7 | 2.6× | 4.34 | 0.48× |
-| `q22` | Global Sales Opportunity | 7.8 | 37.4 | 4.8× | 0.50 | 0.09× |
-| | **aggregate** | | | **3.5×** | | **0.22×** |
+| Query | | Arneb (s) | Trino (s) | Latency | Arneb (GB) | Trino (GB) | Memory |
+|---|---|--:|--:|--:|--:|--:|--:|
+| `q01` | Pricing Summary | 14.5 | 49.0 | 3.4× | 0.47 | 5.94 | 0.08× |
+| `q02` | Minimum Cost Supplier | 4.4 | 41.5 | 9.5× | 0.90 | 4.90 | 0.18× |
+| `q03` | Shipping Priority | 21.5 | 65.5 | 3.1× | 1.96 | 8.21 | 0.24× |
+| `q04` | Order Priority Checking | 11.5 | 61.0 | 5.3× | 0.92 | 10.43 | 0.09× |
+| `q05` | Local Supplier Volume | 20.6 | 75.4 | 3.7× | 1.54 | 8.65 | 0.18× |
+| `q06` | Forecasting Revenue | 6.1 | 31.7 | 5.2× | 0.39 | 6.12 | 0.06× |
+| `q07` | Volume Shipping | 24.1 | 72.8 | 3.0× | 1.39 | 6.77 | 0.21× |
+| `q08` | National Market Share | 16.6 | 81.6 | 4.9× | 1.00 | 6.24 | 0.16× |
+| `q09` | Product Type Profit | 40.4 | 121.9 | 3.0× | 1.91 | 13.39 | 0.14× |
+| `q10` | Returned Item Reporting | 17.0 | 92.0 | 5.4× | 2.72 | 7.76 | 0.35× |
+| `q11` | Important Stock ID | 5.7 | 32.4 | 5.7× | 0.73 | 4.64 | 0.16× |
+| `q12` | Shipping Modes | 12.8 | 50.3 | 3.9× | 1.81 | 5.77 | 0.31× |
+| `q13` | Customer Distribution | 11.9 | 59.7 | 5.0× | 1.12 | 9.38 | 0.12× |
+| `q14` | Promotion Effect | 10.1 | 44.4 | 4.4× | 1.56 | 5.91 | 0.26× |
+| `q15` | Top Supplier | 10.9 | 67.3 | 6.2× | 0.54 | 7.80 | 0.07× |
+| `q16` | Parts/Supplier Relationship | 10.1 | 49.7 | 4.9× | 1.96 | 5.07 | 0.39× |
+| `q17` | Small-Quantity-Order Revenue | 26.4 | 91.9 | 3.5× | 1.69 | 10.61 | 0.16× |
+| `q18` | Large Volume Customer | 40.9 | 87.9 | 2.2× | 4.08 | 13.06 | 0.31× |
+| `q19` | Discounted Revenue | 10.3 | 51.3 | 5.0× | 0.82 | 9.25 | 0.09× |
+| `q20` | Potential Part Promotion | 12.4 | 65.9 | 5.3× | 1.34 | 9.31 | 0.14× |
+| `q21` | Suppliers Who Kept Orders Waiting | 64.4 | 156.2 | 2.4× | 4.86 | 8.96 | 0.54× |
+| `q22` | Global Sales Opportunity | 6.1 | 37.9 | 6.2× | 0.75 | 5.22 | 0.14× |
+| | **aggregate** | | | **4.3×** | | | **0.20×** |
 
-The v0.1.2 run on 2026-10-15 got 3.7× and 0.21×. This release adds no
-performance work, and the difference is inside run-to-run noise. The second
-half of that earlier run was also slowed for both engines by the host: Trino's
-own `q21` took 207 s, against 170 s here.
+The v0.1.3 run on 2026-10-18 got 3.5× and 0.22×.
 
 The chart is drawn from
-[the run's data](/perf/tpch-sf30-cold-2026-10-18.csv) by
+[the run's data](/perf/tpch-sf30-cold-2026-12-26.csv) by
 [`benchmarks/tpch/scripts/plot_comparison.py`](https://github.com/formosa-ventures/arneb/blob/main/benchmarks/tpch/scripts/plot_comparison.py),
 which reads any `run_memory_bench` CSV:
 
@@ -174,19 +171,46 @@ off for A/B comparisons; see
 
 Arneb runs all 103 TPC-DS query files (Trino 484's form of the 99 queries,
 with the `a`/`b` variants) as written, and every result is identical to
-Trino's cell by cell at SF1. The queries are in
+Trino's cell by cell at SF1 and SF30. The queries are in
 [`benchmarks/tpcds/queries`](https://github.com/formosa-ventures/arneb/tree/main/benchmarks/tpcds/queries)
 and the Hive config is `benchmarks/tpcds/tpcds-hive.toml`.
 
-On the local bench (a coordinator plus two workers, 2 CPUs each, cold), all
-103 used less time and memory than Trino when this landed in
-[#224](https://github.com/formosa-ventures/arneb/pull/224): the worst latency
-ratio was 0.30 (q64) and the worst memory ratio 0.38 (q11), Arneb ÷ Trino.
-That is SF1 on one host and one run, so treat it as a correctness milestone
-with a performance sanity check, not a benchmark result like the TPC-H tables
-above.
+### SF30, cold
 
-Check correctness against a running Trino with:
+Measured 2026-12-26 in the same session as the TPC-H SF30 table above: v0.3.6
+against Trino 484, one cold run per query.
+
+| | Arneb | Trino | |
+|---|--:|--:|--:|
+| Latency, geomean of the 103 ratios | | | **6.1× faster** |
+| Time for all 103 queries | 1,707 s | 6,774 s | **4.0× faster** |
+| Peak memory, mean of the 103 ratios | | | **0.16×** |
+
+Arneb is faster and uses less memory on all 103 queries, and at least twice as
+fast on 100 of them. Trino's JVM start-up cost weighs most on the short queries
+and so on the geomean; the total time depends on it less.
+
+The ten queries that take Trino longest (seconds and GB):
+
+| Query | Arneb (s) | Trino (s) | Latency | Arneb (GB) | Trino (GB) | Memory |
+|---|--:|--:|--:|--:|--:|--:|
+| `q14a` | 92.8 | 287.4 | 3.1× | 2.43 | 6.51 | 0.37× |
+| `q23b` | 114.9 | 261.2 | 2.3× | 5.72 | 12.40 | 0.46× |
+| `q23a` | 113.6 | 242.4 | 2.1× | 5.75 | 13.23 | 0.43× |
+| `q64` | 54.1 | 186.7 | 3.5× | 3.13 | 11.16 | 0.28× |
+| `q14b` | 65.1 | 184.1 | 2.8× | 1.73 | 6.67 | 0.26× |
+| `q67` | 84.7 | 169.3 | 2.0× | 4.03 | 12.03 | 0.33× |
+| `q04` | 67.2 | 158.8 | 2.4× | 3.59 | 9.89 | 0.36× |
+| `q47` | 48.5 | 154.4 | 3.2× | 1.40 | 6.01 | 0.23× |
+| `q78` | 58.7 | 139.3 | 2.4× | 4.39 | 12.17 | 0.36× |
+| `q75` | 63.6 | 129.7 | 2.0× | 5.02 | 8.42 | 0.60× |
+
+The smallest leads are `q95` (1.9×), `q72` (1.9×) and `q67` (2.0×) in latency,
+and `q93` (0.79×), `q75` (0.60×) and `q23b` (0.46×) in memory. [The run's data](/perf/tpcds-sf30-cold-2026-12-26.csv) has every query.
+
+### Check it
+
+Compare the results with a running Trino:
 
 ```bash
 scripts/trino-diff.sh --suite tpcds
@@ -218,10 +242,11 @@ the scripts.
   during the query as the maximum of the summed cgroup RSS across all three
   nodes — a footprint that actually existed at one instant. Summing each node's
   lifetime peak would report a cluster total that never simultaneously existed.
-- **Correctness is a separate gate.** Each query runs twice and is compared
-  run-to-run and against Trino as an order-independent, float-tolerant multiset
-  at 6 significant figures
-  (`benchmarks/tpch/scripts/blast_radius_oracle.py`, 22/22 clean). Row-count
+- **Correctness is a separate gate.** At SF10 each query runs twice and is
+  compared run-to-run and against Trino as an order-independent,
+  float-tolerant multiset at 6 significant figures
+  (`benchmarks/tpch/scripts/blast_radius_oracle.py`, 22/22 clean). At SF30 the
+  result of the timed run itself is compared with Trino's. Row-count
   agreement is not this guarantee — a query can return the right number of wrong
   rows, which is the failure this gate exists to catch.
 - **A scenario declares its host floors.** `--scenario=sf10` requires 15 GiB of

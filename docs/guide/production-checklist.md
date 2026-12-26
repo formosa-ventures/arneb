@@ -249,7 +249,7 @@ before relying on the cluster.
   - Under a small limit at SF30, grace join pass 2 and a spilling aggregate's merge used to hold an execution thread for up to minutes, long enough for an S3 read on that thread to fail the query (#542). Since v0.3.5 both give the thread back (#548, #554), and q04 under 256 MiB passed four of four cold runs; stalls of 10-15 s still occur there. `ARNEB_S3_IO_THREADS` is a switch for that case, off by default (see [Configuration](/guide/configuration)).
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`. v0.3.4 adds the crate that will spool exchange output for it (#527), but nothing uses it yet.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
-- **Large-scale validation.** TPC-H is cell-identical to Trino at SF10 and SF30, and TPC-DS at SF1 and, in one cold run, at SF30. Nothing larger than SF30 has been run.
+- **Large-scale validation.** TPC-H is cell-identical to Trino at SF10 and SF30, and TPC-DS at SF1 and SF30. Nothing larger than SF30 has been run.
 - **Results are materialized for Trino clients.** A Trino-protocol query's result is collected in full before the first page is served, so very large results cost coordinator memory.
 
 ## Before go-live

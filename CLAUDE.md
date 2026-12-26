@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Arneb** — A Trino alternative built in Rust. Distributed SQL query engine for federated queries across heterogeneous data sources.
 
-**Status**: Phases 1, 2 and 2.5 complete; Phase 3 (production readiness + federation) and v0.3.x (embedded engine, CLI, agent layer) in progress. TPC-H 22/22 cell-identical to Trino at SF10 and SF30; TPC-DS 103/103 cell-identical at SF1.
+**Status**: Phases 1, 2 and 2.5 complete; Phase 3 (production readiness + federation) and v0.3.x (embedded engine, CLI, agent layer) in progress. TPC-H 22/22 cell-identical to Trino at SF10 and SF30; TPC-DS 103/103 cell-identical at SF1 and SF30.
 
 ## Build & Development Commands
 

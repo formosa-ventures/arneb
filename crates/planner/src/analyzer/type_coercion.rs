@@ -716,7 +716,7 @@ fn coerce_expr(
             {
                 ctx.cast_hints
                     .entry(*index)
-                    .or_insert_with(|| data_type.clone());
+                    .or_insert_with(|| data_type.cast_result_type());
             }
 
             Ok(PlanExpr::Cast {

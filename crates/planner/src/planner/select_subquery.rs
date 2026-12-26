@@ -572,6 +572,7 @@ impl QueryPlanner<'_> {
                     ast::Expr::Cast {
                         expr: Box::new(col.clone()),
                         data_type: DataType::Int32,
+                        length: None,
                         span,
                     },
                     Some(info.data_type.clone()),
@@ -660,6 +661,7 @@ impl QueryPlanner<'_> {
                 Some(data_type) => ast::Expr::Cast {
                     expr: Box::new(carrier),
                     data_type: data_type.clone(),
+                    length: None,
                     span,
                 },
                 None => carrier,

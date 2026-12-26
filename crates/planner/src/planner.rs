@@ -3060,14 +3060,23 @@ impl<'a> QueryPlanner<'a> {
                 })
             }
             ast::Expr::Cast {
-                expr, data_type, ..
+                expr,
+                data_type,
+                length,
+                ..
             } => {
-                if is_regclass_to_text(expr, data_type) {
-                    return Box::pin(self.plan_regclass_name(expr, ctx, node_span)).await;
-                }
+                let operand = if is_regclass_to_text(expr, data_type) {
+                    let name = Box::pin(self.plan_regclass_name(expr, ctx, node_span)).await?;
+                    if length.is_none() {
+                        return Ok(name);
+                    }
+                    name
+                } else {
+                    self.plan_expr(expr, ctx).await?
+                };
                 Ok(PlanExpr::Cast {
-                    expr: Box::new(self.plan_expr(expr, ctx).await?),
-                    data_type: data_type.clone(),
+                    expr: Box::new(operand),
+                    data_type: data_type.with_varchar_length(*length),
                     span: node_span,
                 })
             }
@@ -3341,7 +3350,7 @@ impl<'a> QueryPlanner<'a> {
                 data_type, expr, ..
             } => ColumnInfo {
                 name: format!("CAST({expr} AS {data_type})"),
-                data_type: data_type.clone(),
+                data_type: data_type.cast_result_type(),
                 nullable: true,
             },
             PlanExpr::CaseExpr { .. } => ColumnInfo {
@@ -3737,10 +3746,12 @@ fn aggregate_projection_on_empty(expr: &ast::Expr) -> Option<ast::Expr> {
         ast::Expr::Cast {
             expr,
             data_type,
+            length,
             span,
         } => Some(ast::Expr::Cast {
             expr: Box::new(aggregate_projection_on_empty(expr)?),
             data_type: data_type.clone(),
+            length: *length,
             span: *span,
         }),
         ast::Expr::IsNull { expr, span } => Some(ast::Expr::IsNull {
@@ -5279,11 +5290,14 @@ fn write_ast_unqualified(out: &mut String, expr: &ast::Expr) {
             let _ = write!(out, "]");
         }
         ast::Expr::Cast {
-            expr, data_type, ..
+            expr,
+            data_type,
+            length,
+            ..
         } => {
             let _ = write!(out, "CAST(");
             write_ast_unqualified(out, expr);
-            let _ = write!(out, " AS {data_type})");
+            let _ = write!(out, " AS {})", data_type.with_varchar_length(*length));
         }
         ast::Expr::Case {
             operand,

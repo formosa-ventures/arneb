@@ -16,6 +16,7 @@ use std::sync::Arc;
 use arneb_common::error::{DataErrorKind, PlanError};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::types::{char_storage_value, DataType, ScalarValue, TimeUnit};
+use arneb_common::varchar_length::apply_varchar_length;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
     Int32Array, Int64Array, NullArray, StringArray, TimestampMicrosecondArray,
@@ -70,7 +71,7 @@ pub fn cast_scalar(value: &ScalarValue, target: &DataType) -> Result<ScalarValue
             }
         };
         return Ok(ScalarValue::List {
-            element: element.clone(),
+            element: Box::new(element.cast_result_type()),
             values,
         });
     }
@@ -103,7 +104,7 @@ pub fn check_cast(value: &ScalarValue, target: &DataType) -> Result<(), PlanErro
 
 /// Strict (`safe: false`) Arrow cast of a literal to a one-element array,
 /// so parse failures and out-of-range values become errors rather than
-/// silent nulls.
+/// silent nulls. The length of a VARCHAR(n) target applies.
 fn cast_to_array(value: &ScalarValue, target: &DataType) -> Result<ArrayRef, PlanError> {
     let source_array =
         scalar_to_single_element_array(value).map_err(|e| PlanError::InvalidLiteral {
@@ -115,7 +116,7 @@ fn cast_to_array(value: &ScalarValue, target: &DataType) -> Result<ArrayRef, Pla
         safe: false,
         ..Default::default()
     };
-    cast_fractional_to_integer(&source_array, &target_arrow, &options)
+    let cast = cast_fractional_to_integer(&source_array, &target_arrow, &options)
         .and_then(|result| match result {
             Some(result) => Ok(Some(result)),
             None => arneb_common::timestamp_text::cast_timestamp_to_text(
@@ -143,7 +144,14 @@ fn cast_to_array(value: &ScalarValue, target: &DataType) -> Result<ArrayRef, Pla
                     location: None,
                 }
             }
-        })
+        })?;
+    apply_varchar_length(source_array.data_type(), cast, target).map_err(|message| {
+        PlanError::Data {
+            kind: DataErrorKind::InvalidTextRepresentation,
+            message,
+            location: None,
+        }
+    })
 }
 
 /// Build a single-element Arrow array from a `ScalarValue`. Mirror
@@ -260,7 +268,7 @@ fn array_element_to_scalar(
                 .ok_or("expected Float64Array")?
                 .value(i),
         ),
-        DataType::Utf8 | DataType::LargeUtf8 => ScalarValue::Utf8(
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Varchar(_) => ScalarValue::Utf8(
             array
                 .as_any()
                 .downcast_ref::<StringArray>()

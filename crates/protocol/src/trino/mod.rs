@@ -780,7 +780,7 @@ async fn admit(
 /// `PREPARE`, …) write no data. SQL that does not parse, or whose
 /// parameters do not bind, counts as a write (fail closed: a cancel then
 /// never relabels the statement once it finished).
-fn only_reads(session: &ClientSession, sql: &str) -> bool {
+pub(crate) fn only_reads(session: &ClientSession, sql: &str) -> bool {
     use arneb_sql_parser::ast::Statement;
     fn reads(statement: &Statement) -> bool {
         match statement {

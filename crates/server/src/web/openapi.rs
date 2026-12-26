@@ -184,6 +184,7 @@ fn schemas() -> Value {
         "exceeded_scan_budget",
         "cancelled",
         "forbidden",
+        "audit_unavailable",
         "overloaded",
         "invalid_argument",
         "not_found",

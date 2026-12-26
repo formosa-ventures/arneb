@@ -1615,6 +1615,7 @@ async fn run(
                 .max_scan_bytes
                 .map_or_else(|| "off".to_owned(), |b| b.to_string()),
             read_only = agent_limits.read_only,
+            audit_statements = agent_limits.audit_statements.as_str(),
             "agent_api effective settings ([agent_api] / ARNEB_AGENT_*)"
 
         );

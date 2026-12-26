@@ -203,6 +203,7 @@ read_only          = true
 | `idle_timeout_secs` | `ARNEB_AGENT_IDLE_TIMEOUT_SECS` | 600 | Idle time before a statement is reaped |
 | `max_scan_bytes` | `ARNEB_AGENT_MAX_SCAN_BYTES` | 0 (off) | Scan-byte budget of every statement: one whose table scans are estimated (from table statistics, as `explain` reports `estimated_scan_bytes`) to read more is refused with `exceeded_scan_budget` before it is admitted. Also the ceiling for a request's own `max_scan_bytes` |
 | `read_only` | `ARNEB_AGENT_READ_ONLY` | `false` | Run every agent statement (`/api/v2/statements` and `/mcp`) read-only: writes fail with `forbidden`, whatever the access rules allow. A request can also ask for `read_only` on its own |
+| `audit_statements` | `ARNEB_AGENT_AUDIT_STATEMENTS` | `off` | Record agent statements in the [audit log](#audit-log): `off`, `writes` or `all`. See [Agent guardrails](#agent-guardrails) |
 
 All values must be greater than 0, `default_max_rows <= max_rows`,
 `default_page_bytes <= max_page_bytes`,
@@ -234,6 +235,23 @@ for the request fields:
   `agent=<client name>` unless the call names an `agent`) are shown in
   `system.runtime.queries`, the queries API and `query.cancel` audit
   entries.
+- **Audited statements.** With `audit_statements`, agent statements are
+  recorded in the [audit log](#audit-log) as `statement.run`: who ran which
+  SQL, with which tags, and how it ended. `writes` records every statement
+  that does not only read (SQL that does not parse included), `all` also
+  records queries, table samples and profiles. Statements over pgwire and
+  Trino are not recorded.
+  - The record is synced to disk before the statement runs. If it cannot be
+    written, the statement fails with `audit_unavailable` and does not run.
+  - The outcome is added right after the statement ends, so a client may see
+    the result a moment before the log does. A statement still running when
+    the server stops is `interrupted`.
+  - Each audited statement costs two synced writes and one of the log's
+    `max_entries`. Raise that before using `all` on a busy server, or
+    statements push out the entries of manage actions.
+  - The SQL is kept as sent (cut at 16 KiB), literals included. Managers can
+    read it, and users their own.
+  - Nothing is recorded under `[auth] type = "none"`.
 
 A catalog, schema or table listing returns `default_max_rows` names unless
 the request passes `limit`, which must be in `1..=max_rows`.
@@ -1232,7 +1250,8 @@ retention_days = 90      # ARNEB_AUDIT_RETENTION_DAYS; 0 = no age limit
 ```
 
 Under `[auth] type = "password"`, the coordinator records every audited
-action (token issue and revoke, and the manage actions) as JSON lines in
+action (token issue and revoke, the manage actions and, with
+[`audit_statements`](#agent-guardrails), agent statements) as JSON lines in
 `<state file name>.audit.jsonl`, in the directory of [`[state] path`](#state)
 and named after its full file name (`/var/lib/arneb/prod.json` →
 `/var/lib/arneb/prod.json.audit.jsonl`), mode `0600`. A log under the

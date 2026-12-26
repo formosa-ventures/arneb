@@ -466,6 +466,7 @@ fn error_codes_match_the_rust_enums() {
         A::ExceededScanBudget,
         A::Cancelled,
         A::Forbidden,
+        A::AuditUnavailable,
         A::Overloaded,
         A::InvalidArgument,
         A::NotFound,
@@ -487,6 +488,7 @@ fn error_codes_match_the_rust_enums() {
         | A::ExceededScanBudget
         | A::Cancelled
         | A::Forbidden
+        | A::AuditUnavailable
         | A::Overloaded
         | A::InvalidArgument
         | A::NotFound

@@ -642,7 +642,8 @@ stdio the name is the `clientInfo.name` of the client's `initialize`;
 `/mcp` over HTTP is stateless, so it reads the `X-Arneb-Agent` request
 header instead, which `arneb mcp --url` sets from its own client's
 `initialize`. A server with `[agent_api] read_only = true` runs every
-`submit_query` read-only.
+`submit_query` read-only, and one with `audit_statements` records them in the
+[audit log](/guide/configuration#agent-guardrails).
 
 The tool descriptions, their argument descriptions and the server
 instructions quote the configured numbers: they are filled from

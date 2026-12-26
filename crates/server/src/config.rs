@@ -689,6 +689,7 @@ pub fn resolve_admission_limits(
 /// idle_timeout_secs  = 600       # ARNEB_AGENT_IDLE_TIMEOUT_SECS
 /// max_scan_bytes     = 0         # ARNEB_AGENT_MAX_SCAN_BYTES; 0 = no budget
 /// read_only          = false     # ARNEB_AGENT_READ_ONLY
+/// audit_statements   = "off"     # ARNEB_AGENT_AUDIT_STATEMENTS; "writes", "all"
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -725,6 +726,10 @@ pub struct AgentApiConfig {
     pub max_scan_bytes: u64,
     /// Run every agent statement (`/api/v2/statements`, `/mcp`) read-only.
     pub read_only: bool,
+    /// Which agent statements are recorded in the audit log: `off`, `writes`
+    /// or `all`.
+    #[serde(deserialize_with = "audit_statements")]
+    pub audit_statements: arneb_protocol::agent::AuditStatements,
     /// The configured `max_user_retained_bytes` when it was below
     /// `max_retained_bytes` and raised to it; logged as a warning once
     /// tracing is up.
@@ -748,9 +753,18 @@ impl Default for AgentApiConfig {
             idle_timeout_secs: d.idle_timeout.as_secs(),
             max_scan_bytes: d.max_scan_bytes.unwrap_or(0),
             read_only: d.read_only,
+            audit_statements: d.audit_statements,
             user_share_raised_from: None,
         }
     }
+}
+
+fn audit_statements<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<arneb_protocol::agent::AuditStatements, D::Error> {
+    String::deserialize(d)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 impl AgentApiConfig {
@@ -769,6 +783,7 @@ impl AgentApiConfig {
             idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
             max_scan_bytes: (self.max_scan_bytes > 0).then_some(self.max_scan_bytes),
             read_only: self.read_only,
+            audit_statements: self.audit_statements,
         }
     }
 
@@ -824,6 +839,12 @@ impl AgentApiConfig {
         set(&env, "ARNEB_AGENT_MAX_SCAN_BYTES", &mut self.max_scan_bytes)?;
         if let Some(v) = env("ARNEB_AGENT_READ_ONLY") {
             self.read_only = parse_env_bool("ARNEB_AGENT_READ_ONLY", &v)?;
+        }
+        if let Some(v) = env("ARNEB_AGENT_AUDIT_STATEMENTS") {
+            self.audit_statements = v
+                .trim()
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid ARNEB_AGENT_AUDIT_STATEMENTS: {e}"))?;
         }
 
         // Only the per-statement cap was raised (say to 512 MiB, with a
@@ -3089,6 +3110,18 @@ port = 18080
         .unwrap();
         assert_eq!(c.limits().max_scan_bytes, None);
         assert!(!c.limits().read_only);
+        use arneb_protocol::agent::AuditStatements as Audit;
+        assert_eq!(c.limits().audit_statements, Audit::Off);
+        let audited = "[agent_api]\naudit_statements = \"writes\"\n";
+        let c = agent_api(audited, &[]).unwrap();
+        assert_eq!(c.limits().audit_statements, Audit::Writes);
+        let var = "ARNEB_AGENT_AUDIT_STATEMENTS";
+        let c = agent_api(audited, &[(var, "all")]).unwrap();
+        assert_eq!(c.limits().audit_statements, Audit::All);
+        let err = agent_api(audited, &[(var, "some")]).unwrap_err();
+        assert!(err.to_string().contains(var), "{err}");
+        let bad = toml::from_str::<AppConfig>("[agent_api]\naudit_statements = \"x\"\n");
+        assert!(bad.unwrap_err().to_string().contains("off, writes, all"));
         let err = agent_api(file, &[("ARNEB_AGENT_READ_ONLY", "maybe")])
             .unwrap_err()
             .to_string();

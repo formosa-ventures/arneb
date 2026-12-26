@@ -37,6 +37,9 @@ pub enum AgentErrorCode {
     Cancelled,
     /// The user may not run the statement.
     Forbidden,
+    /// The statement must be audited and the audit log cannot be written, so
+    /// it was not run.
+    AuditUnavailable,
     /// Too many statements; retry later.
     Overloaded,
     /// The request itself is invalid.
@@ -160,6 +163,7 @@ impl AgentError {
             "PERMISSION_DENIED" => C::Forbidden,
             "EXCEEDED_TIME_LIMIT" => C::ExceededTime,
             "EXCEEDED_SCAN_LIMIT" => C::ExceededScanBudget,
+            "AUDIT_UNAVAILABLE" => C::AuditUnavailable,
             "USER_CANCELED" => C::Cancelled,
             "QUERY_QUEUE_FULL" => C::Overloaded,
             name if name.starts_with("EXCEEDED_") && name.ends_with("_MEMORY_LIMIT") => {

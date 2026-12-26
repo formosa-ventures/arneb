@@ -102,3 +102,59 @@ jobs:
       tag: ${{ needs.release-please.outputs.tag_name }}
     secrets:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  # The `arneb` Python package: wheels and sdist on the release just created,
+  # and on PyPI once a maintainer has turned that on. To turn it on, once:
+  #   1. On PyPI, create the `arneb` project's trusted publisher: owner
+  #      `formosa-ventures`, repository `arneb`, workflow `release.yml`,
+  #      environment `pypi`.
+  #   2. Set the repository variable `PYPI_PUBLISH` to `true`.
+  # Until then the `pypi` job is skipped. The first release after that is the
+  # first one on PyPI: turning the variable on does not publish an earlier
+  # release.
+  python:
+    name: Build Python wheels
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    permissions:
+      # For the `attach` job: a called workflow cannot get more than its
+      # caller grants.
+      contents: write
+    uses: ./.github/workflows/python-wheels.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+      attach: true
+
+  # In this file and not in python-wheels.yml, because PyPI does not accept a
+  # reusable workflow as a trusted publisher. The id-token permission is what
+  # PyPI checks, so there is no token or password.
+  pypi:
+    name: Publish to PyPI
+    needs: [release-please, python]
+    if: ${{ needs.release-please.outputs.release_created && vars.PYPI_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
+      - name: Check that there is a wheel
+        # The sdist must not be published alone.
+        run: |
+          if ! ls -l dist/*.whl; then
+            echo "::error::No wheel was downloaded"
+            exit 1
+          fi
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          # A re-run after a partial upload finishes it instead of failing on the files already on PyPI.
+          skip-existing: true

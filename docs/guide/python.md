@@ -22,6 +22,20 @@ cells.
 
 ## Install
 
+The package is not on PyPI yet. Until it is, install a wheel from a
+[release](https://github.com/formosa-ventures/arneb/releases) that lists
+them (`arneb-<version>-cp311-abi3-<platform>.whl`; the Linux wheels need
+glibc 2.28 or newer), or build it from a checkout, which needs a Rust
+toolchain:
+
+```bash
+pip install https://github.com/formosa-ventures/arneb/releases/download/<tag>/<wheel file>
+pip install 'arneb[pandas] @ https://github.com/formosa-ventures/arneb/releases/download/<tag>/<wheel file>'
+pip install ./python            # builds the wheel with maturin, then installs it
+```
+
+Once it is on PyPI:
+
 ```bash
 pip install arneb               # the engine, DB-API and the remote client
 pip install 'arneb[pandas]'     # + pyarrow and pandas, for .df()
@@ -32,12 +46,7 @@ The package follows CPython's end of life: it supports every CPython that
 is not past it (3.11 to 3.15 today). A new version is added when it is
 released, and one is dropped in the next minor release after its end of
 life. One wheel per platform serves them all (`abi3`). Wheels are
-built for macOS (arm64, x86_64) and Linux (x86_64, aarch64). Until the
-package is on PyPI, build it from a checkout (it needs a Rust toolchain):
-
-```bash
-pip install ./python            # builds the wheel with maturin, then installs it
-```
+built for macOS (arm64, x86_64) and Linux (x86_64, aarch64).
 
 ## Querying
 

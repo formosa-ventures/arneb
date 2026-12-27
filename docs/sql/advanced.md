@@ -262,8 +262,9 @@ grouping set, and a key that a row's grouping set lacks is NULL in that row:
 tells a subtotal from a NULL in the data. With several arguments,
 `GROUPING(x, y)` is Trino's bit set: one bit per argument, the first
 argument the most significant, so it equals `GROUPING(x) * 2 + GROUPING(y)`.
-Under a plain `GROUP BY` every key is grouped and `GROUPING` is 0. Each
-argument must be a grouping key.
+Its type is INTEGER, or BIGINT with more than 31 arguments. Under a plain
+`GROUP BY` every key is grouped and `GROUPING` is 0. Each argument must be a
+grouping key.
 
 ```sql
 SELECT
@@ -281,7 +282,8 @@ ORDER BY level, region, category;
 - Several elements combine, each set of one with each set of the other:
   `GROUP BY region, ROLLUP(year, month)` groups by `(region, year, month)`,
   `(region, year)` and `(region)`.
-- A grouping set that occurs twice gives its rows twice.
+- A grouping set that occurs twice gives its rows twice. An element repeated
+  inside one `CUBE` counts once: `CUBE(a, a)` is `CUBE(a)`.
 - A number is the position of a SELECT item, as in a plain `GROUP BY`.
 - A `GROUP BY` may have at most 256 grouping sets, so a `CUBE` at most 8 keys.
 - `GROUPING SETS` cannot contain `ROLLUP` or `CUBE`.

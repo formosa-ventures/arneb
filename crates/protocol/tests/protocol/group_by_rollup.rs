@@ -634,6 +634,29 @@ async fn grouping_sets_are_those_written() {
     }
 }
 
+/// A CUBE is over a set of elements, so a repeated one adds nothing, unlike in
+/// a ROLLUP. Rows from Trino 484.
+#[tokio::test]
+async fn a_repeated_element_counts_once_in_a_cube() {
+    for (group_by, levels) in [
+        ("CUBE(a, a)", "0 1"),
+        ("CUBE((a, b), (b, a))", "0 3"),
+        ("CUBE(a, (a, b))", "0 0 1 3"),
+        ("CUBE(a), CUBE(a)", "0 0 0 1"),
+        ("ROLLUP(a, a)", "0 0 1"),
+    ] {
+        let arguments = if group_by.contains('b') { "a, b" } else { "a" };
+        let found: Vec<String> = rows(&format!(
+            "SELECT grouping({arguments}) FROM s WHERE v = 7 GROUP BY {group_by} ORDER BY 1"
+        ))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(found.join(" "), levels, "{group_by}");
+    }
+}
+
 /// A set written twice gives its rows twice, as in Trino.
 #[tokio::test]
 async fn a_repeated_grouping_set_repeats_its_rows() {

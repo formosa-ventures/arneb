@@ -136,12 +136,11 @@ impl QueryPlanner<'_> {
         ctx: &mut PlanningContext,
     ) -> Result<(), PlanError> {
         use ast::GroupingElement as G;
-        let sets = expand_grouping_sets(&body.group_by)?;
         let plain = body.group_by.iter().all(|e| matches!(e, G::Expr(_)));
         let mut keys: Vec<PlanExpr> = Vec::new();
         let mut names = Vec::new();
         // The keys of each composite element of each element.
-        let mut positions: Vec<Vec<Vec<usize>>> = Vec::with_capacity(body.group_by.len());
+        let mut positions: Vec<Vec<BTreeSet<usize>>> = Vec::with_capacity(body.group_by.len());
         for element in &body.group_by {
             let lists: Vec<&[ast::Expr]> = match element {
                 G::Expr(expr) => vec![std::slice::from_ref(expr)],
@@ -151,13 +150,13 @@ impl QueryPlanner<'_> {
             };
             let mut element_positions = Vec::with_capacity(lists.len());
             for list in lists {
-                let mut list_positions = Vec::with_capacity(list.len());
+                let mut list_positions = BTreeSet::new();
                 for written in list {
                     let written = resolve_group_by_ordinal(written, body)?;
                     let key = self.plan_expr(written, ctx).await?;
                     // The same key in several sets is one key.
                     let known = keys.iter().position(|k| ctx.same(k, &key));
-                    list_positions.push(match known.filter(|_| !plain) {
+                    list_positions.insert(match known.filter(|_| !plain) {
                         Some(position) => position,
                         None => {
                             keys.push(key);
@@ -170,20 +169,14 @@ impl QueryPlanner<'_> {
             }
             positions.push(element_positions);
         }
+        let sets = expand_grouping_sets(&body.group_by, positions)?;
         ctx.group_by = keys;
         // A single set, such as `GROUP BY (a, b)`, is a plain GROUP BY, except
         // for `()`, which groups with no key.
         if plain || (sets.len() == 1 && !ctx.group_by.is_empty()) {
             return Ok(());
         }
-        ctx.grouping_sets = sets
-            .into_iter()
-            .map(|set| {
-                let keys = set.iter().flat_map(|&(e, i)| &positions[e][i]);
-                let keys: std::collections::BTreeSet<usize> = keys.copied().collect();
-                keys.into_iter().collect()
-            })
-            .collect();
+        ctx.grouping_sets = sets;
         ctx.grouping_markers = Some(ctx.columns.len());
         for name in names {
             let marker = ColumnInfo {

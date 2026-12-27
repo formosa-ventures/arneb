@@ -1,6 +1,7 @@
 //! Query planner that converts a parsed SQL AST into a logical plan.
 
 use async_recursion::async_recursion;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -1862,8 +1863,8 @@ impl<'a> QueryPlanner<'a> {
         })
     }
 
-    /// `GROUPING(k1, ..., kn)`, as in Trino: a BIGINT bit set with one bit per
-    /// argument, the first argument the most significant, set when that key
+    /// `GROUPING(k1, ..., kn)`, as in Trino: a bit set with one bit per argument,
+    /// INTEGER up to 31 arguments and BIGINT beyond, the first argument the most significant, set when that key
     /// is not part of the row's grouping set. With several grouping sets each
     /// key's bit is its `GROUPING(key)` marker column; under a plain
     /// `GROUP BY` every key is always grouped, so its bit is 0. An argument
@@ -1930,7 +1931,16 @@ impl<'a> QueryPlanner<'a> {
                 },
             });
         }
-        Ok(result.unwrap_or_else(|| literal(0)))
+        let result = result.unwrap_or_else(|| literal(0));
+        Ok(if n <= 31 {
+            PlanExpr::Cast {
+                expr: Box::new(result),
+                data_type: DataType::Int32,
+                span,
+            }
+        } else {
+            result
+        })
     }
 
     /// Decorrelate `<expr> IN (subquery)` / `<expr> NOT IN (subquery)`.
@@ -5096,50 +5106,57 @@ fn resolve_group_by_ordinal<'a>(
 /// 30 MB here, but over 1 GB at 2000 keys, none of it on the memory pool.
 const MAX_GROUPING_SETS: usize = 256;
 
-/// The grouping sets of a GROUP BY clause: every combination of the sets of
-/// its elements, duplicates included, as in Trino. Each set lists the elements
-/// it takes as (element, composite element) positions.
+/// The grouping sets of a GROUP BY clause, as positions of keys: every
+/// combination of the sets of its elements, duplicates included, as in Trino.
+/// `positions` has the keys of each composite element of each element.
 fn expand_grouping_sets(
     group_by: &[ast::GroupingElement],
-) -> Result<Vec<Vec<(usize, usize)>>, PlanError> {
+    mut positions: Vec<Vec<BTreeSet<usize>>>,
+) -> Result<Vec<Vec<usize>>, PlanError> {
     use ast::GroupingElement as G;
-    let counts = group_by.iter().map(|element| match element {
-        G::Expr(_) => 1,
-        G::Rollup(lists) => lists.len() + 1,
-        G::Cube(lists) => 1usize.checked_shl(lists.len() as u32).unwrap_or(usize::MAX),
-        G::GroupingSets(sets) => sets.len(),
-    });
-    let count = counts.fold(1usize, usize::saturating_mul);
+    let mut count = 1usize;
+    for (element, lists) in group_by.iter().zip(&mut positions) {
+        count = count.saturating_mul(match element {
+            G::Expr(_) | G::GroupingSets(_) => lists.len(),
+            G::Rollup(_) => lists.len() + 1,
+            G::Cube(_) => {
+                // A CUBE is over a set of elements: `CUBE(a, a)` is `CUBE(a)`.
+                let mut seen = HashSet::new();
+                lists.retain(|keys| seen.insert(keys.clone()));
+                1usize.checked_shl(lists.len() as u32).unwrap_or(usize::MAX)
+            }
+        });
+    }
     if count > MAX_GROUPING_SETS {
         return Err(PlanError::invalid_expression(format!(
             "GROUP BY may have at most {MAX_GROUPING_SETS} grouping sets"
         )));
     }
-    let mut sets: Vec<Vec<(usize, usize)>> = vec![vec![]];
-    for (e, element) in group_by.iter().enumerate() {
-        let element_sets: Vec<Vec<usize>> = match element {
-            G::Expr(_) => vec![vec![0]],
-            G::Rollup(lists) => (0..=lists.len()).rev().map(|n| (0..n).collect()).collect(),
+    let mut sets = vec![BTreeSet::new()];
+    for (element, lists) in group_by.iter().zip(&positions) {
+        let n = lists.len();
+        let element_sets: Vec<BTreeSet<usize>> = match element {
+            G::Expr(_) | G::GroupingSets(_) => lists.clone(),
+            G::Rollup(_) => (0..=n)
+                .rev()
+                .map(|taken| lists[..taken].iter().flatten().copied().collect())
+                .collect(),
             // The first element is the highest bit, so that `(a)` comes
             // before `(b)`.
-            G::Cube(lists) => {
-                let n = lists.len();
-                let taken = |mask: usize| (0..n).filter(move |i| mask >> (n - 1 - i) & 1 == 1);
-                (0..1usize << n).rev().map(|m| taken(m).collect()).collect()
-            }
-            G::GroupingSets(sets) => (0..sets.len()).map(|i| vec![i]).collect(),
+            G::Cube(_) => (0..1usize << n)
+                .rev()
+                .map(|mask| {
+                    let taken = (0..n).filter(|i| mask >> (n - 1 - i) & 1 == 1);
+                    taken.flat_map(|i| &lists[i]).copied().collect()
+                })
+                .collect(),
         };
         sets = sets
             .iter()
-            .flat_map(|set| {
-                element_sets.iter().map(move |taken| {
-                    let taken = taken.iter().map(|&i| (e, i));
-                    set.iter().copied().chain(taken).collect()
-                })
-            })
+            .flat_map(|set| element_sets.iter().map(move |taken| set | taken))
             .collect();
     }
-    Ok(sets)
+    Ok(sets.into_iter().map(Vec::from_iter).collect())
 }
 
 /// A table reference's parts as written, outermost first.
@@ -6065,6 +6082,24 @@ mod tests {
             error.to_string(),
             "invalid expression: GROUP BY may have at most 256 grouping sets"
         );
+    }
+
+    #[tokio::test]
+    async fn grouping_is_an_integer_up_to_31_arguments() {
+        for (arguments, expected) in [
+            (1, DataType::Int32),
+            (31, DataType::Int32),
+            (32, DataType::Int64),
+        ] {
+            let arguments = vec!["k"; arguments].join(", ");
+            for group_by in ["k", "CUBE(k)"] {
+                let sql = format!(
+                    "SELECT grouping({arguments}) FROM (VALUES (1), (2)) t(k) GROUP BY {group_by}"
+                );
+                let plan = plan_sql(&sql).await.unwrap();
+                assert_eq!(plan.schema()[0].data_type, expected, "{sql}");
+            }
+        }
     }
 
     async fn plan_q15_with_cte_window_gate(enabled: bool) -> LogicalPlan {

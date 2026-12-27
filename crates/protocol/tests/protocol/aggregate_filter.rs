@@ -107,3 +107,24 @@ async fn window_aggregates_take_a_filter() {
         ])
     );
 }
+
+#[tokio::test]
+async fn approx_distinct_takes_a_filter() {
+    assert_eq!(
+        rows(
+            "SELECT approx_distinct(a) FILTER (WHERE b = 10), \
+             approx_distinct(b, 0.1) FILTER (WHERE v > 3), \
+             approx_distinct(v) FILTER (WHERE v > 9), approx_distinct(a) FROM s"
+        )
+        .await,
+        table(&[&["2", "2", "0", "2"]])
+    );
+    assert_eq!(
+        rows(
+            "SELECT a, approx_distinct(v, 0.01) FILTER (WHERE v > 4) FROM s \
+             GROUP BY ROLLUP(a) ORDER BY grouping(a), a"
+        )
+        .await,
+        table(&[&["1", "2"], &["2", "0"], &["NULL", "0"], &["NULL", "2"]])
+    );
+}

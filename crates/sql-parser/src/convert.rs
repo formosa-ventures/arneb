@@ -1889,6 +1889,7 @@ fn takes_filter(name_upper: &str) -> bool {
             | "BOOL_AND"
             | "BOOL_OR"
             | "ARRAY_AGG"
+            | "APPROX_DISTINCT"
             | "STDDEV"
             | "STDDEV_SAMP"
             | "STDDEV_POP"
@@ -1902,7 +1903,7 @@ fn takes_filter(name_upper: &str) -> bool {
 /// FILTER. The aggregates skip NULL, so `sum(x)` becomes
 /// `sum(CASE WHEN condition THEN x END)`, and `count(*)` counts a constant.
 /// `array_agg` keeps NULL: it gets the condition, never NULL itself, as a
-/// second argument.
+/// second argument. `approx_distinct` keeps its maximum error as it is.
 fn filtered_aggregate_args(
     name: &str,
     args: Vec<ast::FunctionArg>,
@@ -1927,6 +1928,15 @@ fn filtered_aggregate_args(
                 Some(literal(ScalarValue::Boolean(false))),
             );
             vec![value, keep]
+        }
+        (Some(ast::FunctionArg::Unnamed(value)), error)
+            if name.eq_ignore_ascii_case("APPROX_DISTINCT") =>
+        {
+            // The planner checks the error and refuses further arguments.
+            let mut filtered = vec![case(value, None)];
+            filtered.extend(error);
+            filtered.extend(args);
+            filtered
         }
         (Some(ast::FunctionArg::Unnamed(value)), None) => vec![case(value, None)],
         (Some(ast::FunctionArg::Wildcard) | None, None) if name.eq_ignore_ascii_case("COUNT") => {

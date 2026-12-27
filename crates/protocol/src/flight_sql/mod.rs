@@ -81,7 +81,27 @@ fn execution_status(error: ArnebError) -> Status {
         "x-arneb-sqlstate",
         tonic::metadata::MetadataValue::from_static(state),
     );
+    // Stays on the server: gRPC does not send a status's source.
+    status.set_source(Arc::new(WithoutValues(error.without_values())));
     status
+}
+
+/// An engine error's text for the history of a bound statement.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct WithoutValues(String);
+
+/// The text to record when a bound statement fails, free of its values.
+fn bound_failure(status: &Status) -> String {
+    let recorded = std::error::Error::source(status)
+        .and_then(|e: &(dyn std::error::Error + 'static)| e.downcast_ref::<WithoutValues>());
+
+    match (recorded, status.code()) {
+        (Some(error), _) => error.to_string(),
+        // The service's own limits and timeouts quote no value.
+        (None, Code::ResourceExhausted | Code::DeadlineExceeded) => status.message().to_owned(),
+        (None, code) => format!("bound query failed ({code})"),
+    }
 }
 
 type Requests = mpsc::Receiver<oneshot::Sender<FlightData>>;
@@ -649,7 +669,7 @@ impl Running {
         let outcome = match &result {
             Ok(rows) => Outcome::Finished(*rows),
             Err(s) if s.code() == Code::Cancelled => Outcome::Cancelled,
-            Err(s) if bound => Outcome::Failed(format!("bound query failed ({})", s.code())),
+            Err(s) if bound => Outcome::Failed(bound_failure(s)),
             Err(s) => Outcome::Failed(s.message().to_owned()),
         };
 
@@ -682,6 +702,23 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_failures_are_recorded_without_values() {
+        let bad = ExecutionError::Data {
+            kind: arneb_common::error::DataErrorKind::InvalidTextRepresentation,
+            message: "Cannot cast 'secret' to INTEGER".into(),
+        };
+        let status = execution_status(bad.into());
+
+        assert!(status.message().contains("secret"), "the client sees it");
+        assert!(bound_failure(&status).starts_with("invalid text for the target type"));
+        assert_eq!(
+            bound_failure(&Status::resource_exhausted("single row exceeds limit")),
+            "single row exceeds limit"
+        );
+        assert!(!bound_failure(&Status::internal("secret")).contains("secret"));
+    }
 
     #[test]
     fn execution_status_preserves_worker_and_memory_failures() {

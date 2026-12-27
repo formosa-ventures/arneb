@@ -208,6 +208,81 @@ async fn json_equality_is_by_value() {
 }
 
 #[tokio::test]
+async fn every_equality_compares_json_by_value() {
+    for (left, right) in [("1.0", "1"), (r#"{"a":1,"b":2}"#, r#"{"b":2, "a":1}"#)] {
+        let (l, r) = (
+            format!("json_parse('{left}')"),
+            format!("json_parse('{right}')"),
+        );
+        for (expr, expected) in [
+            (format!("CASE {l} WHEN {r} THEN 1 ELSE 0 END"), "1"),
+            (format!("CASE WHEN {l} = {r} THEN 1 ELSE 0 END"), "1"),
+            (format!("nullif({l}, {r}) IS NULL"), "true"),
+            (format!("{l} = ANY (ARRAY[{r}])"), "true"),
+            (format!("{l} <> ALL (ARRAY[{r}])"), "false"),
+        ] {
+            assert_eq!(value(&expr).await, expected, "{expr}");
+        }
+        let from = format!("FROM (VALUES ('{left}')) a(x)");
+        let keys = format!("(SELECT json_parse(y) FROM (VALUES ('{right}')) b(y))");
+        for (condition, expected) in [
+            (format!("json_parse(x) IN {keys}"), "1"),
+            (format!("json_parse(x) NOT IN {keys}"), "0"),
+            (format!("x = 'none' OR json_parse(x) IN {keys}"), "1"),
+            (format!("NOT (json_parse(x) IN {keys})"), "0"),
+        ] {
+            let sql = format!("SELECT count(*) {from} WHERE {condition}");
+            assert_eq!(rows(&sql).await, [[expected]], "{sql}");
+        }
+        let sql = format!(
+            "SELECT count(*) {from} JOIN (VALUES ('{right}')) b(y)
+             ON json_parse(x) = json_parse(y)"
+        );
+        assert_eq!(rows(&sql).await, [["1"]], "{sql}");
+    }
+    // A table on both sides; the key is written 1 and 1.0.
+    assert_eq!(
+        rows(
+            "SELECT count(*) FROM t WHERE json_extract(json_parse(j), '$.v') IN
+               (SELECT json_extract(json_parse(j), '$.v') FROM t WHERE id IN (1, 2002))"
+        )
+        .await,
+        // `$.v` is 1 or 2.
+        [["3000"]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT DISTINCT count(*) OVER (PARTITION BY json_extract(json_parse(j), '$.v'))
+             FROM t"
+        )
+        .await,
+        [["1500"]]
+    );
+}
+
+#[tokio::test]
+async fn json_values_have_no_order() {
+    let j = "json_parse(j)";
+    for sql in [
+        format!("SELECT {j} BETWEEN {j} AND {j} FROM t"),
+        format!("SELECT greatest({j}, {j}) FROM t"),
+        format!("SELECT least({j}, {j}) FROM t"),
+        format!("SELECT max({j}) FROM t"),
+        format!("SELECT min({j}) OVER () FROM t"),
+        format!("SELECT id FROM t ORDER BY {j}"),
+        format!("SELECT {j} AS k FROM t ORDER BY k LIMIT 1"),
+        format!("SELECT array_agg(id ORDER BY {j}) FROM t"),
+        format!("SELECT rank() OVER (ORDER BY {j}) FROM t"),
+    ] {
+        let error = run(&sql, None).await.expect_err(&sql);
+        assert!(
+            error.contains("json values have no order"),
+            "{sql}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn approx_distinct_is_exact_for_few_values_and_close_for_many() {
     assert_eq!(
         rows(

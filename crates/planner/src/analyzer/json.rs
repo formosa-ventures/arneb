@@ -7,8 +7,10 @@
 //! - `CAST(json AS T)` reads the value: the JSON string `"x"` is the varchar
 //!   `x`.
 //! - `=` and `<>` compare values: `1` equals `1.0`, and the order of an
-//!   object's keys does not count. So do `count(DISTINCT json)` and
-//!   `approx_distinct(json)`.
+//!   object's keys does not count. So do `IN`, `CASE json WHEN`,
+//!   `PARTITION BY`, `count(DISTINCT json)` and `approx_distinct(json)`.
+//! - `<`, `BETWEEN`, `ORDER BY`, `greatest` and `max` are errors: JSON values
+//!   have no order.
 //! - `json_extract` keeps the digits of numbers in a JSON argument.
 
 use arneb_common::error::{Location, PlanError};
@@ -75,7 +77,7 @@ pub(super) fn cast_from_json(
 }
 
 /// `expr`, or its comparison key when it is of type JSON.
-pub(super) fn comparable(expr: PlanExpr, schema: &[ColumnInfo]) -> PlanExpr {
+pub(crate) fn comparable(expr: PlanExpr, schema: &[ColumnInfo]) -> PlanExpr {
     if is_json(&expr, schema) {
         call("__json_key", vec![expr], None)
     } else {
@@ -97,14 +99,67 @@ pub(super) fn comparison_operands(
     }
     match op {
         BinaryOp::Eq | BinaryOp::NotEq => Ok((comparable(left, schema), comparable(right, schema))),
-        BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-            Err(PlanError::InvalidExpression {
-                message: "json values have no order; cast them to compare".to_string(),
-                location,
-            })
-        }
+        BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => Err(no_order(location)),
         _ => Ok((left, right)),
     }
+}
+
+fn no_order(location: Option<Location>) -> PlanError {
+    PlanError::InvalidExpression {
+        message: "json values have no order; cast them to compare".to_string(),
+        location,
+    }
+}
+
+/// Refuses to order by a JSON value among `exprs`.
+pub(super) fn check_ordered<'a>(
+    exprs: impl IntoIterator<Item = &'a PlanExpr>,
+    schema: &[ColumnInfo],
+    span: Option<Span>,
+) -> Result<(), PlanError> {
+    match exprs.into_iter().find(|expr| is_json(expr, schema)) {
+        Some(expr) => Err(no_order(
+            span.or_else(|| expr.best_span()).map(|span| span.start),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a call of a function that orders its arguments, over JSON.
+pub(super) fn check_function(
+    name: &str,
+    args: &[PlanExpr],
+    schema: &[ColumnInfo],
+    span: Option<Span>,
+) -> Result<(), PlanError> {
+    let orders = ["greatest", "least", "min", "max"]
+        .iter()
+        .any(|function| name.eq_ignore_ascii_case(function));
+    if orders {
+        check_ordered(args, schema, span)
+    } else {
+        Ok(())
+    }
+}
+
+type WhenClauses = Vec<(PlanExpr, PlanExpr)>;
+
+/// The operand and the WHEN values of `CASE json WHEN ...`, by their keys.
+/// The clauses of any other CASE are returned as they are.
+#[inline(never)]
+pub(super) fn case_operands(
+    operand: Option<Box<PlanExpr>>,
+    when_clauses: WhenClauses,
+    schema: &[ColumnInfo],
+) -> (Option<Box<PlanExpr>>, WhenClauses) {
+    let Some(operand) = operand else {
+        return (None, when_clauses);
+    };
+    let when_clauses = when_clauses
+        .into_iter()
+        .map(|(value, result)| (comparable(value, schema), result))
+        .collect();
+    (Some(Box::new(comparable(*operand, schema))), when_clauses)
 }
 
 /// A function call whose arguments may be JSON: `(name, args)` to plan.

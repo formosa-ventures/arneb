@@ -512,7 +512,8 @@ SELECT r, unnest(a), generate_subscripts(a, 1) FROM (SELECT 1 r, ARRAY[10, 20] a
 Rules and limits:
 - `array_agg` is the only aggregate that accepts `ORDER BY`, and the
   [percentiles](#ordered-set-aggregates) the only ones that accept
-  `WITHIN GROUP`. `FILTER` is refused on every function. `array_agg` runs in a single phase
+  `WITHIN GROUP`. Every aggregate but the percentiles takes
+  [`FILTER (WHERE ...)`](/sql/advanced#filter). `array_agg` runs in a single phase
   (no partial aggregation on workers), and fails at run time over `smallint`,
   `tinyint`, `bytea` and `decimal64` values.
 - `UNNEST` and `GENERATE_SUBSCRIPTS` are accepted only as whole `SELECT`
@@ -552,14 +553,18 @@ SELECT CAST(json_extract(payload, '$.items[0].price') AS DOUBLE) FROM events;
   `BIGINT` and `x` without quotes as `VARCHAR`. The targets are `VARCHAR`,
   the integer types, `REAL`, `DOUBLE`, `DECIMAL`, `BOOLEAN` and `DATE`. An
   object or array casts to none of them; use `JSON_FORMAT`.
-- `=`, `<>`, `IN` and `COUNT(DISTINCT ...)` compare values: `1` equals `1.0`,
-  and the order of an object's keys does not count. `<` and `>` are refused.
+- `=`, `<>`, `IN` (a list or a subquery), `CASE x WHEN`, joins, `PARTITION BY`
+  and `COUNT(DISTINCT ...)` compare values: `1` equals `1.0`, and the order of
+  an object's keys does not count.
+- `JSON` values have no order: `<`, `BETWEEN`, `ORDER BY`, `MIN`, `MAX`,
+  `GREATEST` and `LEAST` are refused. Cast them, or use `JSON_EXTRACT_SCALAR`.
 - PostgreSQL clients see the type `json`, and Trino clients `json`.
 
 Limits:
-- `GROUP BY`, `SELECT DISTINCT`, `UNION` and `ORDER BY` on a `JSON` value use its text, so
-  `1` and `1.0` are two groups. Group by `JSON_EXTRACT_SCALAR` or a cast
-  instead.
+- `GROUP BY`, `SELECT DISTINCT`, `UNION`, `INTERSECT` and `EXCEPT` on a `JSON`
+  value compare its text, unlike `=` and unlike Trino: `1` and `1.0` are two
+  groups, and `SELECT json_parse('1') EXCEPT SELECT json_parse('1.0')` returns
+  a row. Use `JSON_EXTRACT_SCALAR` or a cast there instead.
 - `CAST(x AS JSON)`, `JSON '...'` literals, casts to arrays, and `JSON`
   columns in `CREATE TABLE` are not available.
 

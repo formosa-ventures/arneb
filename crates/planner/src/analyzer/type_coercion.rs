@@ -249,8 +249,10 @@ fn analyze_plan(
             let order_by = order_by
                 .into_iter()
                 .map(|s| {
+                    let expr = coerce_expr(s.expr, &input_schema, ctx)?;
+                    json::check_ordered([&expr], &input_schema, None)?;
                     Ok::<_, PlanError>(SortExpr {
-                        expr: coerce_expr(s.expr, &input_schema, ctx)?,
+                        expr,
                         asc: s.asc,
                         nulls_first: s.nulls_first,
                     })
@@ -459,6 +461,8 @@ fn coerce_semi_join_condition(
         };
     let right_key = move_columns(right_key, &|index| index - left_width);
     let residual = residual.map(|r| coerce_expr(r, &schema, ctx)).transpose()?;
+    let left_key = json::comparable(left_key, &left.schema());
+    let right_key = json::comparable(right_key, &right.schema());
     Ok((left_key, right_key, residual))
 }
 
@@ -515,6 +519,12 @@ fn analyze_window(
         {
             *expr = coerce_expr(expr.clone(), &input_schema, ctx)?;
         }
+        json::check_ordered(
+            function.order_by.iter().map(|sort| &sort.expr),
+            &input_schema,
+            None,
+        )?;
+        json::check_function(&function.name, &function.args, &input_schema, None)?;
         coerce_navigation_args(function, &input_schema, ctx)?;
     }
     Ok(LogicalPlan::Window {
@@ -590,10 +600,9 @@ fn coerce_order_by(
     let Some(v) = order_by else { return Ok(None) };
     let mut out = Vec::with_capacity(v.len());
     for s in *v {
-        out.push(crate::plan::SortExpr {
-            expr: coerce_expr(s.expr, schema, ctx)?,
-            ..s
-        });
+        let expr = coerce_expr(s.expr, schema, ctx)?;
+        json::check_ordered([&expr], schema, None)?;
+        out.push(crate::plan::SortExpr { expr, ..s });
     }
     Ok(Some(Box::new(out)))
 }
@@ -722,6 +731,7 @@ fn coerce_expr(
                 schema,
                 span.map(|s| s.start),
             )?;
+            let (operand, when_clauses) = json::case_operands(operand, when_clauses, schema);
             Ok(PlanExpr::CaseExpr {
                 operand,
                 when_clauses,
@@ -769,6 +779,7 @@ fn coerce_expr(
             }
 
             let order_by = coerce_order_by(order_by, schema, ctx)?;
+            json::check_function(&name, &args, schema, span)?;
             let (name, args) = json::function_call(name, args, distinct, schema);
             Ok(PlanExpr::Function {
                 order_by,
@@ -858,6 +869,7 @@ fn coerce_between(
     schema: &[ColumnInfo],
     ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
+    json::check_ordered([&expr, &low, &high], schema, span)?;
     let low = literal_in_unit_of(&expr, low, schema);
     let high = literal_in_unit_of(&expr, high, schema);
     if differ_in_unit(&expr, &low, schema) || differ_in_unit(&expr, &high, schema) {
@@ -1385,6 +1397,17 @@ fn coerce_array_contains(
                 return coerce_in_list(expr, items, negated, span, schema, ctx);
             }
         }
+    }
+    // JSON is compared by value, so its elements have to be known here.
+    let json_array = DataType::List(Box::new(DataType::Json));
+    if plan_expr_type(&array, schema) == Some(json_array) {
+        let Some(items) = array_items(&array) else {
+            return Err(PlanError::UnsupportedExpression {
+                message: "= ANY over an array of json that is not an ARRAY[...]".to_string(),
+                location: span.map(|s| s.start),
+            });
+        };
+        return coerce_in_list(expr, items, negated, span, schema, ctx);
     }
     let (expr, array) = unify_array_contains(expr, array, schema, span.map(|s| s.start), ctx)?;
     Ok(PlanExpr::ArrayContains {

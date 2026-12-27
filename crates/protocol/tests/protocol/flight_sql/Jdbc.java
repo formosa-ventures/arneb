@@ -92,6 +92,19 @@ class Jdbc {
                     throw new AssertionError("expected only the arneb catalog");
                 }
             }
+
+            // The driver closes without ending its session. More connections
+            // than one user's session limit must not lock the user out, nor
+            // end the session of the connection that is still open.
+            if (ca != null) {
+                for (int i = 0; i < 70; i++) {
+                    try (var next = DriverManager.getConnection(url, options)) {
+                        next.getMetaData().getCatalogs().close();
+                    }
+                }
+
+                connection.getMetaData().getCatalogs().close();
+            }
         }
     }
 }

@@ -1420,10 +1420,12 @@ impl GroupedAccumulator for GroupedBoolAndAccumulator {
 // the `Accumulator`/`GroupedAccumulator` signatures and factories unchanged.
 
 /// Packs the value and ORDER BY keys of an `ARRAY_AGG` into one struct.
-/// `keys` holds `(array, ascending, nulls_first)`.
+/// `keys` holds `(array, ascending, nulls_first)`. Rows that `filter` rejects
+/// are NULL structs, which the accumulators skip.
 pub(crate) fn pack_array_agg_input(
     value: ArrayRef,
     keys: Vec<(ArrayRef, bool, bool)>,
+    filter: Option<ArrayRef>,
 ) -> Result<ArrayRef, ExecutionError> {
     use arrow::datatypes::Field;
     let materialize = |a: ArrayRef| crate::operator::materialize_dictionary_array(&a);
@@ -1440,7 +1442,14 @@ pub(crate) fn pack_array_agg_input(
         fields.push(Field::new(name, key.data_type().clone(), true));
         arrays.push(key);
     }
-    let packed = arrow::array::StructArray::try_new(fields.into(), arrays, None)?;
+    let kept = filter.map(|filter| {
+        let filter = filter.as_boolean_opt().ok_or_else(|| {
+            ExecutionError::InvalidOperation("FILTER requires a boolean condition".to_string())
+        })?;
+        let kept: arrow::buffer::BooleanBuffer = filter.iter().map(|f| f == Some(true)).collect();
+        Ok::<_, ExecutionError>(arrow::buffer::NullBuffer::new(kept))
+    });
+    let packed = arrow::array::StructArray::try_new(fields.into(), arrays, kept.transpose()?)?;
     Ok(Arc::new(packed))
 }
 
@@ -1516,7 +1525,7 @@ impl ArrayAggBuffer {
 
     fn push_batch(&mut self, packed: &arrow::array::StructArray) -> Result<(), ExecutionError> {
         let cols = packed.columns();
-        for i in 0..packed.len() {
+        for i in (0..packed.len()).filter(|&i| packed.is_valid(i)) {
             let scalar = |c: &ArrayRef| crate::operator::extract_scalar(c, i);
             self.push(ArrayAggRow {
                 value: scalar(&cols[0])?,
@@ -1684,7 +1693,8 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
         let (_, packed) = unpack_array_agg(values)?;
         let mut counts = std::collections::HashMap::<u32, usize>::new();
         let mut bytes = self.heap_bytes(groups);
-        for (i, &id) in ids.iter().enumerate() {
+        let kept = ids.iter().enumerate().filter(|(i, _)| packed.is_valid(*i));
+        for (i, &id) in kept {
             *counts.entry(id).or_default() += 1;
             bytes += (packed.num_columns() - 1) * size_of::<ScalarValue>();
             for col in packed.columns() {
@@ -1773,7 +1783,11 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
         let (shape, packed) = unpack_array_agg(values)?;
         self.shape.get_or_insert(shape);
         let cols = packed.columns();
-        for (i, &g) in group_ids.iter().enumerate() {
+        let kept = group_ids
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| packed.is_valid(*i));
+        for (i, &g) in kept {
             let scalar = |c: &ArrayRef| crate::operator::extract_scalar(c, i);
             self.push_row(
                 g as usize,
@@ -3800,13 +3814,14 @@ mod tests {
             Some(9),
             Some(1),
         ]));
-        let packed = pack_array_agg_input(strings.clone(), vec![(keys, false, true)]).unwrap();
+        let packed =
+            pack_array_agg_input(strings.clone(), vec![(keys, false, true)], None).unwrap();
         state_round_trips(
             Box::new(GroupedArrayAggAccumulator::default()),
             &ids,
             packed,
         );
-        let unordered = pack_array_agg_input(strings.clone(), vec![]).unwrap();
+        let unordered = pack_array_agg_input(strings.clone(), vec![], None).unwrap();
         state_round_trips(
             Box::new(GroupedArrayAggAccumulator::default()),
             &ids,
@@ -4163,7 +4178,7 @@ mod tests {
 
         let values: ArrayRef = Arc::new(Int64Array::from(vec![Some(3), None, Some(1)]));
         let keys: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
-        let packed = pack_array_agg_input(values, vec![(keys, false, false)]).unwrap();
+        let packed = pack_array_agg_input(values, vec![(keys, false, false)], None).unwrap();
         let want = ScalarValue::List {
             element: Box::new(DataType::Int64),
             values: vec![

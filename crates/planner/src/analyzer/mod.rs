@@ -37,7 +37,7 @@ pub mod decorrelate_exists;
 pub mod eager_aggregation;
 pub mod inner_join_below_left_join;
 pub mod join_reorder;
-mod json;
+pub(crate) mod json;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
 pub mod narrow_keys;

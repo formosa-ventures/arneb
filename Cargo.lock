@@ -218,6 +218,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb-clickhouse"
+version = "0.3.6"
+dependencies = [
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-engine",
+ "arneb-execution",
+ "arneb-planner",
+ "arneb-rdbms",
+ "arneb-sql-parser",
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "futures",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "arneb-common"
 version = "0.3.6"
 dependencies = [
@@ -523,6 +546,7 @@ dependencies = [
  "anyhow",
  "arneb",
  "arneb-catalog",
+ "arneb-clickhouse",
  "arneb-common",
  "arneb-connectors",
  "arneb-engine",

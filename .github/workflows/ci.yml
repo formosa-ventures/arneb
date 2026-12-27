@@ -105,6 +105,11 @@ jobs:
         run: |
           docker compose up -d --wait mysql
           echo "ARNEB_TEST_MYSQL_URL=mysql://arneb:arneb@127.0.0.1:3307" >> "$GITHUB_ENV"
+      # The same for the ClickHouse connector (fixture: docker/clickhouse/init).
+      - name: Start ClickHouse
+        run: |
+          docker compose up -d --wait clickhouse
+          echo "ARNEB_TEST_CLICKHOUSE_URL=http://127.0.0.1:8124" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
 

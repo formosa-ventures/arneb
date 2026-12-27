@@ -24,7 +24,7 @@ the v0.3.x work.
 
 Candidates for a later phase: Iceberg writes, Delta Lake, AWS Glue, writes to
 PostgreSQL catalogs, task-level retry with exchange spooling, and more
-connectors (ClickHouse, SQL Server, BigQuery, Snowflake). The
+connectors (SQL Server, BigQuery, Snowflake). The
 [connector tracking issue](https://github.com/formosa-ventures/arneb/issues/629)
 has the proposed order.
 

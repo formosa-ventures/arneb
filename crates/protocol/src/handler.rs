@@ -333,7 +333,7 @@ impl ConnectionHandler {
             user,
             session_tags(client).effective(client.metadata()),
         );
-        let span = tracked.span();
+        let (id, span) = (tracked.id, tracked.span());
 
         let work = self.with_timeout(client, async {
             let mut resources = self.admit(sql, label, &tracked).await?;
@@ -375,6 +375,7 @@ impl ConnectionHandler {
             Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
         });
 
+        let work = arneb_engine::with_query_id(id, work);
         let Some(result) = switch.guard(work).instrument(span).await else {
             tracked.complete_with_status(Outcome::Cancelled, Some("57014"), None);
             return Err(user_cancelled());

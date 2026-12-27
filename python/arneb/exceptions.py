@@ -71,7 +71,7 @@ def _class_for_sqlstate(sqlstate: str | None) -> type:
         return IntegrityError
     if klass in ("42", "3D", "3F"):
         return ProgrammingError
-    if klass in ("08", "25", "53", "54", "57", "58", "F0"):
+    if klass in ("08", "25", "40", "53", "54", "57", "58", "F0"):
         return OperationalError
     if klass == "XX":
         return InternalError

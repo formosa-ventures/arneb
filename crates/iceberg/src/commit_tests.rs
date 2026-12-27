@@ -42,6 +42,8 @@ enum Fault {
     Overtaken,
     /// The same, and it also changes this field of the metadata.
     Changed(&'static str),
+    /// The metadata changes in this field only.
+    Altered(&'static str),
     /// Applied, built upon this many times by another writer and expired
     /// with all but the last of those, all before a 504.
     Expired {
@@ -213,6 +215,9 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
                 "table-uuid" => json!("another"),
                 _ => json!(3),
             };
+        }
+        Fault::Altered(field) => {
+            catalog.metadata.lock().unwrap()[field] = json!(3);
         }
         Fault::Expired { after } => {
             assert_eq!(catalog.apply(&commit), 200);
@@ -445,7 +450,19 @@ fn committed(outcome: &CommitOutcome) -> bool {
 fn refused(outcome: CommitOutcome, reason: &str) {
     match outcome {
         CommitOutcome::NotCommitted(e) => {
+            assert!(!matches!(e, ConnectorError::WriteConflict(_)), "{e}");
             let message = e.to_string();
+            assert!(message.contains(reason), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Other writers were first: the statement can be run again.
+#[track_caller]
+fn lost(outcome: CommitOutcome, reason: &str) {
+    match outcome {
+        CommitOutcome::NotCommitted(ConnectorError::WriteConflict(message)) => {
             assert!(message.contains(reason), "{message}");
         }
         other => panic!("{other:?}"),
@@ -568,10 +585,29 @@ async fn files_that_no_longer_fit_are_not_committed() {
     ] {
         let env = Env::new().await;
         env.fail([Fault::Changed(field)]);
-        refused(env.append("a").await, reason);
+        lost(env.append("a").await, reason);
         assert_eq!(env.rows_of().await, names(&["seed"]));
         env.no_file_left_over().await;
     }
+}
+
+/// `ALTER TABLE` makes no snapshot.
+#[tokio::test]
+async fn an_altered_table_is_a_conflict() {
+    let env = Env::new().await;
+    env.fail([Fault::Altered("current-schema-id")]);
+    lost(env.append("a").await, "schema has changed");
+    assert_eq!(env.requests(), 1);
+    env.no_file_left_over().await;
+}
+
+#[tokio::test]
+async fn losing_to_other_writers_again_and_again_is_a_conflict() {
+    let env = Env::new().await;
+    env.fail([const { Fault::Overtaken }; 5]);
+    lost(env.append("a").await, "HTTP 409");
+    assert_eq!(env.requests(), 5);
+    env.no_file_left_over().await;
 }
 
 #[tokio::test]

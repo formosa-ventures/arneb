@@ -190,6 +190,9 @@ impl TrinoError {
             ArnebError::Connector(ConnectorError::UnsupportedOperation(_)) => {
                 (13, "NOT_SUPPORTED", USER_ERROR)
             }
+            ArnebError::Connector(ConnectorError::WriteConflict(_)) => {
+                (17, "TRANSACTION_CONFLICT", USER_ERROR)
+            }
             ArnebError::Connector(ConnectorError::WrongObjectType(_)) => {
                 (0, "GENERIC_USER_ERROR", USER_ERROR)
             }
@@ -257,6 +260,13 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_conflict_is_a_transaction_conflict() {
+        let err = ArnebError::Connector(ConnectorError::WriteConflict("altered".into()));
+        let e = TrinoError::from_arneb(&err, None);
+        assert_eq!((e.code, e.name), (17, "TRANSACTION_CONFLICT"));
+    }
 
     #[test]
     fn classifies_common_errors() {

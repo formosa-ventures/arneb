@@ -22,7 +22,7 @@ crates/
 ├── arneb/           Public embedding crate: Connection, sql(), register_*;
 │                    no network listeners
 ├── protocol/        PostgreSQL wire protocol (pgwire), pg_catalog, type encoding,
-│                    Trino client REST protocol
+│                    Trino client REST protocol and read-only Arrow Flight SQL
 ├── scheduler/       Query state machine, node registry, resource groups
 ├── rpc/             Arrow Flight RPC server/client, heartbeat, output buffers
 ├── state/           State store: query history, catalogs and settings changed at runtime

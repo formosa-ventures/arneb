@@ -836,6 +836,8 @@ pub struct AnalyzerContext {
     /// Declared and inferred parameter types, keyed by the 1-based
     /// placeholder index (`$1`, `$2`, …).
     pub param_types: HashMap<usize, DataType>,
+    /// Parameters with a provisional type until the client binds a value.
+    pub defaulted_params: HashSet<usize>,
     /// Statistics snapshot threaded through the analyzer for cost-based
     /// passes (notably `JoinReorder`). Defaults to empty.
     pub catalog_stats: Arc<CatalogStats>,

@@ -62,7 +62,7 @@ fn users_table_state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
 }
 
 /// Start a server with the given auth mode on an ephemeral port; returns the port.
-async fn start_server(auth: AuthMethod) -> u16 {
+pub(super) async fn start_server(auth: AuthMethod) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (cm, cr) = users_table_state();
@@ -94,7 +94,7 @@ fn password_auth() -> AuthMethod {
     ))
 }
 
-async fn connect(
+pub(super) async fn connect(
     port: u16,
     user: &str,
     password: Option<&str>,
@@ -115,7 +115,9 @@ async fn connect(
     Ok(client)
 }
 
-fn assert_invalid_password(result: Result<tokio_postgres::Client, tokio_postgres::Error>) {
+pub(super) fn assert_invalid_password(
+    result: Result<tokio_postgres::Client, tokio_postgres::Error>,
+) {
     let Err(err) = result else {
         panic!("authentication must fail");
     };

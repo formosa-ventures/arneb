@@ -219,21 +219,34 @@ async fn bound_errors_redact_values_and_report_sqlstate() {
     let logs = log.text();
     let metrics = arneb_common::metrics::render(&[]);
 
+    // An error that quotes the value keeps only its kind.
+    let quoting = "SELECT CAST(CAST($1 AS VARCHAR) AS INTEGER)";
+    let error = pg.query_one(quoting, &[&SECRET]).await.unwrap_err();
+    assert!(error.as_db_error().unwrap().message().contains(SECRET));
+    let recorded = tracker
+        .list_queries(Some(QueryState::Failed))
+        .into_iter()
+        .find(|q: &arneb_scheduler::QueryInfo| q.sql == quoting)
+        .and_then(|q: arneb_scheduler::QueryInfo| q.error)
+        .unwrap();
+    assert!(
+        recorded.starts_with("invalid text for the target type (SQLSTATE 22P02"),
+        "{recorded}"
+    );
+    assert!(!recorded.contains(SECRET), "{recorded}");
+
     for (name, protocol, tracker) in [
         ("PgwireQuery", "pgwire", &tracker),
         ("FlightSqlQuery", "flight_sql", &flight),
     ] {
-        let failed = tracker.list_queries(Some(QueryState::Failed));
+        let mut failed = tracker.list_queries(Some(QueryState::Failed));
+        failed.retain(|q: &arneb_scheduler::QueryInfo| q.sql == sql);
 
         assert_eq!(failed.len(), 1);
         let entry = &failed[0];
 
         assert_eq!(entry.sql, sql);
-        assert!(entry
-            .error
-            .as_deref()
-            .unwrap()
-            .starts_with("bound query failed ("));
+        assert_eq!(entry.error.as_deref(), Some("Division by zero"));
 
         let event = profile_event(&logs, name, entry.query_id);
 
@@ -358,13 +371,22 @@ async fn catalog_fallback_logs_only_the_template() {
         .unwrap();
 
     let logs = log.text();
-    let mut fallbacks = logs
+    let fallbacks: Vec<&str> = logs
         .lines()
         .filter(|l: &&str| l.contains("answered with the fixed result"))
-        .peekable();
-    assert!(fallbacks.peek().is_some(), "{logs}");
+        .collect();
+    assert!(!fallbacks.is_empty(), "{logs}");
     assert!(
-        fallbacks.all(|l: &str| l.contains("table_name ~~ $1") && !l.contains(SECRET)),
+        fallbacks
+            .iter()
+            .all(|l: &&str| l.contains("table_name ~~ $1") && !l.contains(SECRET)),
+        "{logs}"
+    );
+    // Describe has no values yet, so only the execution withholds the error.
+    assert!(
+        fallbacks
+            .iter()
+            .any(|l: &&str| l.contains("error=invalid syntax (SQLSTATE 42601")),
         "{logs}"
     );
 }

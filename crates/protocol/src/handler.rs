@@ -986,6 +986,18 @@ fn parameter_error(code: &str, message: String) -> PgWireError {
     )))
 }
 
+fn validate_formats(codes: &[i16], kind: &str) -> PgWireResult<()> {
+    for &code in codes {
+        if !matches!(code, 0 | 1) {
+            return Err(parameter_error(
+                "22023",
+                format!("unsupported {kind} format code: {code}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn binary_numeric_literal(bytes: &[u8]) -> PgWireResult<String> {
     decimal_literal(arneb_common::pg_numeric::decode_parameter(bytes), "22P03")
 }
@@ -1438,9 +1450,17 @@ impl ExtendedQueryHandler for ConnectionHandler {
             )));
         }
 
+        validate_formats(&message.parameter_format_codes, "parameter")?;
         match entry {
             Entry::Value(statement) => {
-                let portal = Portal::try_new(&message, statement)?;
+                let mut portal = Portal::try_new(&message, statement)?;
+                // pgwire normalizes a single unknown code to text. Preserve it
+                // until Execute, when PostgreSQL reports invalid output formats.
+                if let [code] = message.result_column_format_codes.as_slice() {
+                    if !matches!(*code, 0 | 1) {
+                        portal.result_column_format = Format::Individual(vec![*code]);
+                    }
+                }
 
                 client.portal_store().put_portal(Arc::new(portal));
             }
@@ -1470,6 +1490,9 @@ impl ExtendedQueryHandler for ConnectionHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        if let Format::Individual(codes) = &portal.result_column_format {
+            validate_formats(codes, "result")?;
+        }
         let catalog_manager = self.session_catalog(client)?;
 
         let bound = self.bind_portal(&*client, portal).await?;

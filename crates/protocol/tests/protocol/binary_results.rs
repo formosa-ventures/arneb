@@ -358,22 +358,34 @@ async fn raw_connect(port: u16) -> TcpStream {
 }
 
 fn parse_and_bind(sql: &str, oids: &[u32], formats: &[i16], params: &[&[u8]]) -> BytesMut {
+    parse_and_bind_with_formats(sql, oids, formats, params, &[])
+}
+
+fn parse_and_bind_with_formats(
+    sql: &str,
+    oids: &[u32],
+    formats: &[i16],
+    params: &[&[u8]],
+    result_formats: &[i16],
+) -> BytesMut {
     let mut out = BytesMut::new();
+
     frontend::parse("", sql, oids.iter().copied(), &mut out).unwrap();
     frontend::bind(
         "",
         "",
         formats.iter().copied(),
         params.iter(),
-        |value, buf| {
+        |value: &&[u8], buf: &mut BytesMut| {
             buf.extend_from_slice(value);
             Ok(postgres_protocol::IsNull::No)
         },
-        std::iter::empty(),
+        result_formats.iter().copied(),
         &mut out,
     )
-    .map_err(|_| "bind")
+    .map_err(|_: frontend::BindError| "bind")
     .unwrap();
+
     out
 }
 
@@ -544,61 +556,46 @@ async fn declared_text_inputs_are_checked_before_sql_coercion() {
 
 #[tokio::test]
 async fn unsupported_bind_formats_fail_at_the_expected_stage_and_recover() {
+    use backend::Message::*;
     use fallible_iterator::FallibleIterator;
+
     let mut stream = raw_connect(pg_server().await).await;
-    for (input, output) in [(2, 0), (0, 2), (-1, 0), (0, -1)] {
-        for (param, result) in [(input, output), (0, 0)] {
-            let mut out = BytesMut::new();
-            frontend::parse("", "SELECT $1", [Type::INT2.oid()], &mut out).unwrap();
-            frontend::bind(
-                "",
-                "",
-                [param],
-                [b"1".as_slice()],
-                |value: &[u8], buf: &mut BytesMut| {
-                    buf.extend_from_slice(value);
-                    Ok(postgres_protocol::IsNull::No)
-                },
-                [result],
-                &mut out,
-            )
-            .map_err(|_: frontend::BindError| "bind")
+
+    for (inputs, outputs) in [
+        (&[2][..], &[0][..]),
+        (&[0, -1], &[0]),
+        (&[0], &[2]),
+        (&[0], &[1, -1]),
+    ] {
+        let mut out =
+            parse_and_bind_with_formats("SELECT $1, $2", &[21, 21], inputs, &[b"1", b"2"], outputs);
+
+        frontend::describe(b'P', "", &mut out).unwrap();
+        frontend::execute("", 0, &mut out).unwrap();
+        frontend::sync(&mut out);
+
+        let messages = exchange(&mut stream, out).await;
+        let error = match messages.as_slice() {
+            [ParseComplete, ErrorResponse(error), ReadyForQuery(_)] if outputs == [0] => error,
+            [ParseComplete, BindComplete, RowDescription(_), ErrorResponse(error), ReadyForQuery(_)]
+                if inputs == [0] =>
+            {
+                error
+            }
+            _ => panic!("unexpected response for inputs {inputs:?}, outputs {outputs:?}"),
+        };
+
+        let code = error
+            .fields()
+            .find(|field: &backend::ErrorField<'_>| Ok(field.type_() == b'C'))
+            .unwrap()
             .unwrap();
-            frontend::describe(b'P', "", &mut out).unwrap();
-            frontend::execute("", 0, &mut out).unwrap();
-            frontend::sync(&mut out);
-            let mut events = Vec::new();
-            for message in exchange(&mut stream, out).await {
-                match message {
-                    backend::Message::BindComplete => events.push("bind"),
-                    backend::Message::RowDescription(_) => events.push("describe"),
-                    backend::Message::DataRow(row) => {
-                        assert_eq!(
-                            row.buffer()[row.ranges().next().unwrap().unwrap().unwrap()],
-                            *b"1"
-                        );
-                        events.push("row");
-                    }
-                    backend::Message::ErrorResponse(body) => {
-                        let code = body
-                            .fields()
-                            .find(|f: &backend::ErrorField<'_>| Ok(f.type_() == b'C'))
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(code.value_bytes(), b"22023");
-                        events.push("error");
-                    }
-                    _ => {}
-                }
-            }
-            if param != 0 {
-                assert_eq!(events, ["error"]);
-            } else if result != 0 {
-                assert_eq!(events, ["bind", "describe", "error"]);
-            } else {
-                assert_eq!(events, ["bind", "describe", "row"]);
-            }
-        }
+
+        assert_eq!(code.value_bytes(), b"22023");
+
+        let (_, row) = bound_query(&mut stream, "SELECT 1", &[0]).await.unwrap();
+
+        assert_eq!(row, [Some(b"1".to_vec())]);
     }
 }
 
@@ -659,23 +656,8 @@ async fn bound_query(
 ) -> Result<(Vec<i16>, Vec<Option<Vec<u8>>>), String> {
     use fallible_iterator::FallibleIterator;
 
-    let mut out = BytesMut::new();
-    frontend::parse("", sql, std::iter::empty(), &mut out).unwrap();
-    frontend::bind(
-        "",
-        "",
-        std::iter::empty::<i16>(),
-        std::iter::empty::<()>(),
-        |_: (),
-         _: &mut BytesMut|
-         -> Result<postgres_protocol::IsNull, Box<dyn Error + Sync + Send>> {
-            unreachable!()
-        },
-        result_formats.iter().copied(),
-        &mut out,
-    )
-    .map_err(|_| "bind")
-    .unwrap();
+    let mut out = parse_and_bind_with_formats(sql, &[], &[], &[], result_formats);
+
     frontend::describe(b'P', "", &mut out).unwrap();
     frontend::execute("", 0, &mut out).unwrap();
     frontend::sync(&mut out);

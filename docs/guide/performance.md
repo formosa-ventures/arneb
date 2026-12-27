@@ -134,7 +134,7 @@ v0.1.3 is about running Arneb safely next to other workloads, not about speed:
   [Admission Control](/guide/configuration#admission-control).
 - **Memory accounting**: Parquet scans now count their decode buffers in the
   memory pool, so the per-query limit and a join's spill decision see the real
-  usage. In the run above, no join spilled earlier because of it; arneb's
+  usage. In the v0.1.3 run, no join spilled earlier because of it; arneb's
   median peak was 0.97× that of the run before the change.
 - **Exchange resilience**: a worker-to-worker broadcast read that breaks on the
   transport (for example an h2 `BrokenPipe` under many concurrent queries) is

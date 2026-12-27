@@ -20,7 +20,7 @@ It got its answer in three phases.
 | | Phase 1 — **one node** | Phase 2 — **many nodes** | Phase 3 — **a team, and beyond** |
 |---|---|---|---|
 | **Goal** | A correct SQL engine in one process | Distribute it, finish the SQL, beat Trino | Make it safe to share, federate it, put it everywhere |
-| **Built** | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | Streaming execution, Flight RPC, coordinator/workers, joins, optimizer, 90 functions, subqueries, windows | Memory limits, auth, access control, PostgreSQL and MySQL federation, failure handling, Kubernetes, HTTP API + MCP, embedded crate, `arneb sql`, `arneb mcp` |
+| **Built** | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | Streaming execution, Flight RPC, coordinator/workers, joins, optimizer, 94 functions, subqueries, windows | Memory limits, auth, access control, PostgreSQL and MySQL federation, failure handling, Kubernetes, HTTP API + MCP, embedded crate, `arneb sql`, `arneb mcp` |
 | **Proof** | `psql` runs queries over Parquet and CSV | TPC-H 22/22 cell-identical to Trino, faster on all 22, ~⅐ the memory | TPC-H 22/22 with dimensions in PostgreSQL or MySQL; TPC-DS 103/103; agents query files with no server |
 
 The full story, phase by phase, is at **[arneb.io/story](https://arneb.io/story/)**.
@@ -141,7 +141,7 @@ they are shuffled.
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
 `GROUPING`, arrays, `CAST`/`TRY_CAST` with Trino's strictness, and
-[90 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
+[94 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
 
@@ -384,7 +384,7 @@ crates/
 ├── sql-parser/      SQL → AST via sqlparser-rs                            Phase 1
 ├── catalog/         Catalog / schema / table provider traits              Phase 1
 ├── planner/         AST → LogicalPlan, optimizer, plan fragmenter         Phase 1–2
-├── execution/       Physical operators, 90 scalar functions, spill        Phase 1–2
+├── execution/       Physical operators, 94 scalar functions, spill        Phase 1–2
 ├── connectors/      Memory + file connectors, object stores, read_* files Phase 1, 3
 ├── protocol/        pgwire, pg_catalog, Trino REST protocol, agent API    Phase 1–3
 ├── scheduler/       Query state machine, node registry, admission         Phase 2–3

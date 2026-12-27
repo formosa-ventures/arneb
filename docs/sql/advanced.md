@@ -385,8 +385,8 @@ arrays.
 
 COUNT, SUM, AVG, MIN and MAX; `BOOL_AND` and `BOOL_OR` (NULL inputs are
 skipped, and a group with none left is NULL); `ARRAY_AGG` (see
-[Array and JSON functions](/sql/functions#array-and-json-functions)); and
-Trino's variance family:
+[Array and JSON functions](/sql/functions#array-and-json-functions));
+[`APPROX_DISTINCT`](#approx_distinct); and Trino's variance family:
 
 | Function | Result |
 |----------|--------|
@@ -421,3 +421,27 @@ FILTER (WHERE ...) OVER (...)`), as in PostgreSQL; Trino has no FILTER there.
 The variance family returns DOUBLE and skips NULL inputs. It returns NULL
 when there are too few non-NULL values: none for the population forms,
 fewer than two for the sample forms.
+
+### APPROX_DISTINCT
+
+An estimate of `COUNT(DISTINCT x)`, as BIGINT, that needs little memory for
+each group however many values there are:
+
+```sql
+APPROX_DISTINCT(x)
+APPROX_DISTINCT(x, e)
+
+SELECT l_shipdate, approx_distinct(l_orderkey) FROM lineitem GROUP BY l_shipdate;
+```
+
+- `e` is the maximum standard error, a constant between 0.0040625 and 0.26.
+  The default is 0.023, as in Trino: about two thirds of the estimates are
+  within 2.3% of the true count, and almost all within three times that.
+- NULLs are not counted, and no values give 0.
+- Counts up to 256 are exact with the default error. Above that a group takes
+  2 KiB (64 KiB with the smallest error).
+- Workers send these sketches instead of the values, so unlike
+  `COUNT(DISTINCT x)` it runs partly on the workers in a cluster. The estimate
+  does not depend on how the rows were split. It is
+  usually close to Trino's estimate of the same data, but not equal to it.
+- `OVER (...)` is not supported.

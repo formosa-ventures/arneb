@@ -98,7 +98,7 @@ SELECT count(*) FROM memory.default.big_orders;
 Arneb supports the following query features:
 
 - **Joins**: INNER, LEFT, RIGHT, FULL OUTER, CROSS, and semi-joins
-- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
+- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` and `GENERATE_SUBSCRIPTS` in the SELECT list, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
 - **CTEs**: Common Table Expressions via `WITH` clauses
@@ -182,6 +182,6 @@ Arneb does.
 ## Further Reading
 
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
-- [Functions](/sql/functions) — all 90 built-in scalar functions (Trino-compatible)
+- [Functions](/sql/functions) — all 94 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
 - [Reading Files](/sql/files) — `read_parquet`, `read_csv` and `FROM 'path'`

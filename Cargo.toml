@@ -47,6 +47,9 @@ num_cpus = "1"
 # Non-cryptographic fast hashing for hot-path hash tables.
 # Used inside crates/execution; see openspec/changes/exec-ahash-hashtables/.
 ahash = "0.8"
+# XXH64: the same in every process and on every CPU, for hashes that nodes
+# exchange (approx_distinct sketches).
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 
 # SQL parsing
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }

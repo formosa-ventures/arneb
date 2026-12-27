@@ -107,7 +107,7 @@ pub fn default_registry() -> FunctionRegistry {
         reg.register(f);
     }
 
-    // json_build_object (text result; no JSON type).
+    // JSON functions.
     for f in super::json::all_json_functions() {
         reg.register(f);
     }
@@ -446,6 +446,20 @@ mod tests {
                 vec![s.clone(), s.clone(), s.clone(), s.clone()],
             ),
             ("__has_privilege", vec![s.clone(); 9]),
+            ("json_extract", vec![s.clone(), s.clone()]),
+            ("__json_extract", vec![DataType::Json, s.clone()]),
+            ("json_extract_scalar", vec![s.clone(), s.clone()]),
+            ("json_parse", vec![s.clone()]),
+            ("json_format", vec![DataType::Json]),
+            ("__json_key", vec![DataType::Json]),
+            ("__json_to_varchar", vec![DataType::Json]),
+            ("__json_to_varchar", vec![DataType::Json, i.clone()]),
+            ("__json_to_bigint", vec![DataType::Json]),
+            ("__json_to_double", vec![DataType::Json]),
+            ("__json_to_boolean", vec![DataType::Json]),
+            ("__json_to_decimal_text", vec![DataType::Json]),
+            ("__json_to_date_text", vec![DataType::Json]),
+            ("__approx_set_cardinality", vec![DataType::Binary]),
         ];
         let reg = default_registry();
         for (name, arg_types) in cases {

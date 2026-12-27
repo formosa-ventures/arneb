@@ -16,6 +16,8 @@
 
 use std::borrow::Cow;
 
+use crate::analyzer::json;
+
 use super::select_subquery::{children_mut, SelectSubquery};
 use super::*;
 
@@ -781,6 +783,7 @@ impl PlanningContext {
         let lower_all = |exprs: &[PlanExpr]| exprs.iter().map(lower).collect::<Result<_, _>>();
         for same_over in self.windows.chunk_by(|(_, a), (_, b)| self.same_over(a, b)) {
             let mut functions = Vec::with_capacity(same_over.len());
+            let schema = plan.schema();
             for (_, window) in same_over {
                 let mut order_by = Vec::with_capacity(window.order_by.len());
                 for key in &window.order_by {
@@ -789,10 +792,16 @@ impl PlanningContext {
                         ..*key
                     });
                 }
+                // The Sort below and the window have to agree on the keys, so
+                // JSON gets its comparison key here, not in type coercion.
+                let partition_by: Vec<PlanExpr> = lower_all(&window.partition_by)?;
                 functions.push(WindowFunctionDef {
                     name: window.name.clone(),
                     args: lower_all(&window.args)?,
-                    partition_by: lower_all(&window.partition_by)?,
+                    partition_by: partition_by
+                        .into_iter()
+                        .map(|key| json::comparable(key, &schema))
+                        .collect(),
                     order_by,
                     frame: window.frame,
                     ignore_nulls: window.ignore_nulls,

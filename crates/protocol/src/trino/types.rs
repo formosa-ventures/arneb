@@ -48,6 +48,8 @@ pub(crate) enum TrinoType {
     Double,
     Decimal(u8, i8),
     Varchar,
+    /// Sent as a string holding the value's text.
+    Json,
     Char(u32),
     Varbinary,
     Date,
@@ -128,6 +130,7 @@ impl TrinoType {
             Self::Double => "double",
             Self::Decimal(..) => "decimal",
             Self::Varchar => "varchar",
+            Self::Json => "json",
             Self::Char(_) => "char",
             Self::Varbinary => "varbinary",
             Self::Date => "date",
@@ -205,6 +208,7 @@ impl TrinoType {
             Self::Time(_) => 92,
             Self::Timestamp(_) => 93,
             Self::TimestampTz(_) => 2014,
+            Self::Json => 2000,
             Self::Array(_) => 2003,
             Self::Map(..) | Self::Row(_) => 2000,
         }
@@ -215,6 +219,7 @@ impl TrinoType {
 pub(crate) fn trino_type_of(dt: &arneb_common::types::DataType) -> TrinoType {
     match dt {
         arneb_common::types::DataType::Char(length) => TrinoType::Char(*length),
+        arneb_common::types::DataType::Json => TrinoType::Json,
         other => TrinoType::from_arrow(&ArrowType::from(other.clone())),
     }
 }

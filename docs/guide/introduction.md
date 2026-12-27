@@ -31,7 +31,7 @@ Start here: [Quickstart](/guide/quickstart), [Configuration](/guide/configuratio
 - **The SQL real workloads use** — joins of every kind, CTEs, set operations,
   window functions, correlated subqueries, `GROUP BY` with `ROLLUP`,
   `CUBE` and `GROUPING SETS`, arrays,
-  DDL/DML, and [90 scalar functions](/sql/functions) with Trino's semantics.
+  DDL/DML, and [94 scalar functions](/sql/functions) with Trino's semantics.
 - **Trino's client protocol** — the `trino` CLI, Trino JDBC,
   `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino.
 - **Measured against Trino** on the same hardware: TPC-H 2.3× faster at SF10

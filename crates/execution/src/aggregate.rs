@@ -10,11 +10,12 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::datatypes;
 
+use crate::approx_distinct::{self, ApproxDistinctAccumulator, GroupedApproxDistinctAccumulator};
 use crate::fast_hash::FastHashSet;
 use crate::group_key::{DistinctKey, GroupKey};
 
 // Vec::resize uses amortized growth when the requested length exceeds capacity.
-fn vec_bytes<T>(values: &Vec<T>, groups: usize) -> usize {
+pub(crate) fn vec_bytes<T>(values: &Vec<T>, groups: usize) -> usize {
     let size = size_of::<T>();
     let capacity = values.capacity();
     if groups <= capacity {
@@ -1118,6 +1119,10 @@ pub(crate) fn create_accumulator(
         return Err(ExecutionError::InvalidOperation(format!(
             "{upper}(DISTINCT) is not supported"
         )));
+    }
+    // DISTINCT changes nothing for a count of distinct values.
+    if let Some(step) = approx_distinct::Step::from_name(&upper) {
+        return Ok(Box::new(ApproxDistinctAccumulator::new(step)));
     }
     let inner: Box<dyn Accumulator> = match upper.as_str() {
         "COUNT" => {
@@ -3320,6 +3325,9 @@ pub(crate) fn create_grouped_accumulator(
 ) -> Result<Box<dyn GroupedAccumulator>, ExecutionError> {
     let upper = func_name.to_uppercase();
     // Like `create_accumulator`: DISTINCT changes nothing for these.
+    if let Some(step) = approx_distinct::Step::from_name(&upper) {
+        return Ok(Box::new(GroupedApproxDistinctAccumulator::new(step)));
+    }
     if distinct && !is_count_star && upper != "MIN" && upper != "MAX" {
         // Refuses the functions that have no DISTINCT form.
         create_accumulator(func_name, false, true)?;

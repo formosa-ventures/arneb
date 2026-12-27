@@ -38,6 +38,12 @@ use crate::scan_context::ScanContext;
 /// tuning.
 pub const DEFAULT_DYNAMIC_FILTERING_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Most rows, `LIMIT` and `OFFSET` together, for which [`limit_sort_below`]
+/// replaces a full sort. For an input of not many more rows than are wanted
+/// the full sort is the faster one, and how many rows come is not known here;
+/// up to this many the difference does not matter.
+const MAX_TOPK_ROWS: usize = 100_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortMode {
     Sort,
@@ -1537,6 +1543,9 @@ impl ExecutionContext {
                             memory_pool: self.memory_pool.clone(),
                         }));
                     }
+                }
+                if let Some(limited) = limit_sort_below(logical) {
+                    return self.convert(&limited);
                 }
                 let input_plan = coalesce_if_multi(self.convert(input)?, &self.memory_pool);
                 Ok(Arc::new(LimitExec {
@@ -3343,6 +3352,65 @@ fn is_scan_like(plan: &Arc<dyn ExecutionPlan>) -> bool {
         plan.display_name(),
         "ScanExec" | "RemoteJoinScanExec" | "FilterExec" | "ProjectionExec"
     )
+}
+
+/// Moves a limit down to the sort it reads through an `OFFSET` or through
+/// projections, which `ORDER BY` a column outside the output leaves above the
+/// sort: `Limit(Projection(Sort))` becomes `Projection(Limit(Sort))`. With an
+/// offset the limit below covers the skipped rows too, and what stays on top
+/// only skips them.
+///
+/// Only projections are crossed: they return one row for each they read.
+/// `None` for any other plan, for a limit straight on the sort, and when no
+/// rows are asked for: a TopK of zero rows does not read its input, while the
+/// coordinator expects this plan to (`LogicalPlan::may_stop_input_early`).
+fn limit_sort_below(plan: &LogicalPlan) -> Option<LogicalPlan> {
+    let LogicalPlan::Limit {
+        input,
+        limit: Some(limit),
+        offset,
+    } = plan
+    else {
+        return None;
+    };
+    let rows = limit
+        .checked_add(offset.unwrap_or(0))
+        .filter(|rows| (1..=MAX_TOPK_ROWS).contains(rows))?;
+    let mut projections = Vec::new();
+    let mut sort = input.as_ref();
+    while let LogicalPlan::Projection {
+        input,
+        exprs,
+        schema,
+    } = sort
+    {
+        projections.push((exprs, schema));
+        sort = input;
+    }
+    if !matches!(sort, LogicalPlan::Sort { .. }) || (projections.is_empty() && offset.is_none()) {
+        return None;
+    }
+    let limited = LogicalPlan::Limit {
+        input: Box::new(sort.clone()),
+        limit: Some(rows),
+        offset: None,
+    };
+    let input = projections
+        .into_iter()
+        .rev()
+        .fold(limited, |input, (exprs, schema)| LogicalPlan::Projection {
+            input: Box::new(input),
+            exprs: exprs.clone(),
+            schema: schema.clone(),
+        });
+    Some(match offset {
+        None | Some(0) => input,
+        Some(_) => LogicalPlan::Limit {
+            input: Box::new(input),
+            limit: None,
+            offset: *offset,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -5373,6 +5441,216 @@ mod tests {
         assert_eq!(stream.schema(), schema);
         assert!(collect_stream(stream).await.unwrap().is_empty());
         assert_eq!(pool.reserved_peak(), 0);
+    }
+
+    fn column(index: usize, name: &str) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        }
+    }
+
+    /// `SELECT <column index> FROM (<input>)`, with `input` as it is.
+    fn project(input: LogicalPlan, index: usize) -> LogicalPlan {
+        let schema = vec![input.schema()[index].clone()];
+        LogicalPlan::Projection {
+            exprs: vec![column(index, &schema[0].name)],
+            input: Box::new(input),
+            schema,
+        }
+    }
+
+    fn limit(input: LogicalPlan, limit: Option<usize>, offset: Option<usize>) -> LogicalPlan {
+        LogicalPlan::Limit {
+            input: Box::new(input),
+            limit,
+            offset,
+        }
+    }
+
+    #[test]
+    fn a_limit_moves_down_to_the_sort_through_projections_and_offset() {
+        let (_, sort) = partitioned_sort(column(1, "id"));
+        let top = |rows| limit(sort.clone(), Some(rows), None);
+        let below = limit_sort_below;
+
+        let one = project(sort.clone(), 1);
+        for offset in [None, Some(0)] {
+            assert_eq!(
+                below(&limit(one.clone(), Some(3), offset)),
+                Some(project(top(3), 1))
+            );
+        }
+        assert_eq!(
+            below(&limit(project(one.clone(), 0), Some(3), Some(2))),
+            Some(limit(project(project(top(5), 1), 0), None, Some(2)))
+        );
+        assert_eq!(
+            below(&limit(sort.clone(), Some(3), Some(2))),
+            Some(limit(top(5), None, Some(2)))
+        );
+        assert_eq!(
+            below(&limit(one.clone(), Some(0), Some(2))),
+            Some(limit(project(top(2), 1), None, Some(2)))
+        );
+
+        // Nothing to move, no rows asked for, too many rows, or a sum that
+        // overflows.
+        for (rows, offset) in [
+            (None, Some(2)),
+            (Some(0), None),
+            (Some(0), Some(0)),
+            (Some(MAX_TOPK_ROWS), Some(1)),
+            (Some(usize::MAX), Some(1)),
+        ] {
+            assert_eq!(below(&limit(one.clone(), rows, offset)), None);
+        }
+        assert_eq!(below(&top(3)), None);
+
+        // Operators that return more or fewer rows than they read.
+        let filter = LogicalPlan::Filter {
+            input: Box::new(sort.clone()),
+            predicate: PlanExpr::IsNotNull {
+                expr: Box::new(column(0, "key")),
+                span: None,
+            },
+        };
+        let project_set = LogicalPlan::ProjectSet {
+            schema: sort.schema(),
+            input: Box::new(sort.clone()),
+            srfs: vec![],
+        };
+        let distinct = LogicalPlan::Distinct {
+            input: Box::new(sort.clone()),
+        };
+        for between in [filter, project_set, distinct, top(4)] {
+            assert_eq!(below(&limit(project(between, 1), Some(3), Some(1))), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_that_takes_topn_gets_the_skipped_rows_too() {
+        let schema = vec![
+            ColumnInfo {
+                name: "k".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "id".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            },
+        ];
+        // What the source answers: its best three rows, in order.
+        let best = RecordBatch::try_new(
+            column_info_to_arrow_schema(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![30, 10, 20])),
+            ],
+        )
+        .unwrap();
+        let source = Arc::new(TopNRecordingSource {
+            schema: schema.clone(),
+            partitions: vec![best],
+            requests: Default::default(),
+        });
+        let mut ctx = ExecutionContext::new();
+        ctx.register_data_source("t", source.clone());
+        let sort = LogicalPlan::Sort {
+            input: Box::new(table_scan("t", schema)),
+            order_by: vec![SortExpr {
+                expr: column(0, "k"),
+                asc: true,
+                nulls_first: false,
+            }],
+        };
+        let plan = limit(project(sort, 1), Some(2), Some(1));
+        let plan = ctx.create_physical_plan(&plan).unwrap();
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            [RecordedTopNRequest {
+                projection: vec![0, 1],
+                order_by: vec![(0, true, false)],
+                filters: vec![],
+                limit: 3,
+                partial: false,
+            }]
+        );
+        let batches = collect_stream(plan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let ids = batches[0].column(0).as_any().downcast_ref::<Int32Array>();
+        assert_eq!(ids.unwrap().values(), &[10, 20]);
+    }
+
+    /// The best rows are the last ones of the input and do not fit into the
+    /// memory limit, after rows that did fit were dropped already.
+    #[tokio::test]
+    async fn limited_rows_past_the_memory_limit_are_sorted_on_disk() {
+        const ROWS: i32 = 60_000;
+        let schema = vec![
+            ColumnInfo {
+                name: "k".into(),
+                data_type: DataType::Int32,
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "s".into(),
+                data_type: DataType::Utf8,
+                nullable: false,
+            },
+        ];
+        // `k` counts down; the text is long in the second half.
+        let text = |k: i32| {
+            let width = if k < ROWS / 2 { 200 } else { 8 };
+            format!("{k:0width$}")
+        };
+        let keys: Vec<i32> = (0..ROWS).rev().collect();
+        let batches: Vec<RecordBatch> = keys
+            .chunks(1000)
+            .map(|keys| {
+                let texts: Vec<String> = keys.iter().map(|&k| text(k)).collect();
+                RecordBatch::try_new(
+                    column_info_to_arrow_schema(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(keys.to_vec())),
+                        Arc::new(StringArray::from(texts)),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let pool = Arc::new(crate::memory_pool::GreedyMemoryPool::new(2 << 20));
+        let mut ctx = ExecutionContext::new().with_memory_pool(pool.clone());
+        ctx.register_data_source(
+            "t",
+            Arc::new(InMemoryDataSource::new(schema.clone(), batches)),
+        );
+        let sort = LogicalPlan::Sort {
+            input: Box::new(table_scan("t", schema)),
+            order_by: vec![SortExpr {
+                expr: column(0, "k"),
+                asc: true,
+                nulls_first: false,
+            }],
+        };
+        let plan = limit(project(sort, 1), Some(9_000), Some(4_000));
+        let plan = ctx.create_physical_plan(&plan).unwrap();
+        let batches = collect_stream(plan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        for batch in &batches {
+            let texts = batch.column(0).as_any().downcast_ref::<StringArray>();
+            got.extend(texts.unwrap().iter().map(|s| s.unwrap().to_string()));
+        }
+        let expected: Vec<String> = (4_000..13_000).map(text).collect();
+        assert!(got == expected, "{} rows, or wrong ones", got.len());
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

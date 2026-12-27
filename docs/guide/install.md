@@ -180,6 +180,73 @@ tag.
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
 
+## Upgrading to v0.3.7
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**Check data written by earlier releases.** These queries returned wrong
+values without an error. A file or table written from one (`COPY (query) TO`,
+`CREATE TABLE AS`, an export by a client) holds the wrong values and has to be
+written again.
+
+- **Hive tables in Parquet whose files do not have exactly the table's
+  columns in the table's order**, for example after a column was dropped, or
+  when the table has a column of a type Arneb does not read. Columns were
+  matched by position, so a query could return another column's values
+  ([#627](https://github.com/formosa-ventures/arneb/pull/627)). They are matched by name now, as in Trino. A renamed column
+  therefore reads as `NULL` from files written before the rename.
+- **INT96 timestamps before 1677-09-21 or after 2262-04-11** in Parquet files,
+  such as `9999-12-31` for "no end", were read as another date. Hive writes
+  its timestamps as INT96, and so does Trino for Hive tables ([#650](https://github.com/formosa-ventures/arneb/pull/650)).
+  Digits below a microsecond are cut now.
+- **`CAST(x AS VARCHAR(n))`** kept the whole string, and a `CHAR 'ab'` literal
+  only its first character ([#648](https://github.com/formosa-ventures/arneb/pull/648)).
+
+Other queries that returned wrong rows and now return the right ones:
+
+- Conditions, joins and groups over `-0.0` and `0.0`, which are one value now
+  ([#654](https://github.com/formosa-ventures/arneb/pull/654)).
+- Conditions and join keys that meet `NaN`: it is not equal to, less or
+  greater than any value, itself included, so `x > 1` no longer keeps it
+  ([#674](https://github.com/formosa-ventures/arneb/pull/674)). `GROUP BY`, `DISTINCT` and `ORDER BY` treat it as before.
+- `GROUP BY` and `COUNT(DISTINCT ...)` with more than 4 GiB of keys in one hash
+  table ([#676](https://github.com/formosa-ventures/arneb/pull/676)).
+- `ORDER BY random()` when the sort spills, and window functions ordered or
+  partitioned by `random()` ([#691](https://github.com/formosa-ventures/arneb/pull/691)).
+
+**Some statements that ignored a part of the query are refused now:**
+
+- `GROUP BY a WITH ROLLUP`, `WITH CUBE` and `WITH TOTALS`
+  ([#658](https://github.com/formosa-ventures/arneb/pull/658)). Write `GROUP BY ROLLUP (a)`.
+- `IGNORE NULLS` on a function other than `LAG`, `LEAD`, `FIRST_VALUE` and
+  `LAST_VALUE` ([#657](https://github.com/formosa-ventures/arneb/pull/657)), and `array_agg` with more than one argument
+  ([#663](https://github.com/formosa-ventures/arneb/pull/663)).
+
+**Other changes that a query or a client can notice:**
+
+- `CAST(12345 AS VARCHAR(3))` is an error, as the text of a number, date or
+  boolean has to fit; `TRY_CAST` gives `NULL`. Without an alias, the name of
+  such a column has the length in it ([#648](https://github.com/formosa-ventures/arneb/pull/648)).
+- `GREATEST` and `LEAST` fail for a value that does not fit the common type,
+  where they returned `NULL` ([#649](https://github.com/formosa-ventures/arneb/pull/649)).
+- `TIMESTAMP '2026-01-01 00:00:00 UTC'`, a literal that names a zone or an
+  offset, is a `TIMESTAMP WITH TIME ZONE` ([#647](https://github.com/formosa-ventures/arneb/pull/647)).
+- A number in `ROLLUP (1, 2)` is a position in the `SELECT` list, and
+  `GROUPING(...)` is an `INTEGER` ([#658](https://github.com/formosa-ventures/arneb/pull/658)). A `ROLLUP` has at most 256
+  grouping sets ([#619](https://github.com/formosa-ventures/arneb/pull/619)).
+- Over pgwire, parameters are checked more strictly: `1.5` for an integer is
+  `22P02`, a missing or extra value `08P01`, and an unknown format code
+  `22023` ([#577](https://github.com/formosa-ventures/arneb/pull/577), [#679](https://github.com/formosa-ventures/arneb/pull/679), [#683](https://github.com/formosa-ventures/arneb/pull/683)). See
+  [Not supported yet](./clients.md#not-supported-yet).
+- The slow-query log line starts with `protocol` and `query_id`. Check rules
+  that parse it ([Observability](./observability.md)).
+
+**Before you go back to v0.3.6:** revoke the
+[read-only API tokens](./http-api.md#read-only-tokens), because v0.3.6 gives
+them all of their user's rights. It also refuses to open a
+[database on disk](./embedding.md#databases-on-disk) that has views.
+
 ## Upgrading to v0.3.6
 
 On a cluster, upgrade every node together: workers must run the

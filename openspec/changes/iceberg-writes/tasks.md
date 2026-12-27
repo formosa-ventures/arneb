@@ -15,10 +15,10 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 3. Data file writer
 
-- [ ] 3.1 Parquet with field IDs, rollover, streaming upload, abort of unfinished uploads
-- [ ] 3.2 Counts and bounds (D5)
-- [ ] 3.3 Memory reservation on the query pool
-- [ ] 3.4 Tests: bounds of every type; random data returns the same rows with file pruning on and off
+- [x] 3.1 Parquet with field IDs, rollover, streaming upload, abort of unfinished uploads
+- [x] 3.2 Counts and bounds (D5)
+- [x] 3.3 Memory reservation on the query pool
+- [x] 3.4 Tests: bounds of every type; random data returns the same rows with file pruning on and off
 
 ## 4. REST commit
 

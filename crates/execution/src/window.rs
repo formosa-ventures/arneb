@@ -1577,7 +1577,7 @@ impl SpilledWindow {
                 RunningState::Lag(queue) => {
                     let values = typed_argument(func, &batch, output_type)?;
                     let offset = lag_offset(func, &batch)?;
-                    if offset.is_some_and(|offset| offset > 0) {
+                    if offset > 0 {
                         queue.push_copy(&values, first_row, &partitions, func.ignore_nulls)?;
                     }
                     let column = lag_or_lead(
@@ -1590,16 +1590,14 @@ impl SpilledWindow {
                         &partitions,
                         offset,
                     )?;
-                    queue.keep_last(offset.unwrap_or(0));
+                    queue.keep_last(offset);
                     column
                 }
                 RunningState::Lead(cursor) => {
                     let values = typed_argument(func, &batch, output_type)?;
                     let offset = lag_offset(func, &batch)?;
                     let last_row = first_row + n as u64 - 1;
-                    if let Some(offset) = offset {
-                        cursor.advance(last_row, partitions[n - 1], offset)?;
-                    }
+                    cursor.advance(last_row, partitions[n - 1], offset)?;
                     let column = lag_or_lead(
                         func,
                         &batch,
@@ -1953,7 +1951,7 @@ mod tests {
             let out = reference(&functions, &input);
             let ids = partition_ids(&functions[0].partition_by, &input).unwrap();
             for (func, column) in functions.iter().zip(&out.columns()[NAMES.len()..]) {
-                let offset = lag_offset(func, &input).unwrap().unwrap();
+                let offset = lag_offset(func, &input).unwrap();
                 let step = if func.name == "LAG" { -1i64 } else { 1 };
                 let expected: Int64Array = (0..input.num_rows())
                     .map(|row| {

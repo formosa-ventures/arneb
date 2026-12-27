@@ -148,16 +148,6 @@ async fn the_default_widens_the_result() {
 }
 
 #[tokio::test]
-async fn a_null_offset_gives_null() {
-    assert_eq!(
-        run("SELECT id, lag(v, NULL, 0) OVER (ORDER BY id) FROM t WHERE id < 3 ORDER BY id")
-            .await
-            .unwrap(),
-        table(&[&["1", "NULL"], &["2", "NULL"]])
-    );
-}
-
-#[tokio::test]
 async fn invalid_calls_are_rejected() {
     for (call, message) in [
         ("lag(v) OVER (PARTITION BY p)", "requires an ORDER BY"),
@@ -169,6 +159,7 @@ async fn invalid_calls_are_rejected() {
         ("lag(v, id) OVER (ORDER BY id)", "must be a constant"),
         ("lag(v, 1.5) OVER (ORDER BY id)", "must be an integer"),
         ("lag(v, -1) OVER (ORDER BY id)", "must be at least 0"),
+        ("lag(v, NULL) OVER (ORDER BY id)", "must not be NULL"),
         ("ntile(0) OVER (ORDER BY id)", "greater than 0"),
         ("ntile('a') OVER (ORDER BY id)", "must be an integer"),
         (
@@ -183,5 +174,23 @@ async fn invalid_calls_are_rejected() {
     ] {
         let err = run(&format!("SELECT {call} FROM t")).await.unwrap_err();
         assert!(err.contains(message), "{call}: {err}");
+    }
+}
+
+/// As in Trino, a wrong argument value is the query's error, not an internal
+/// one.
+#[tokio::test]
+async fn wrong_argument_values_are_data_errors() {
+    use arneb_common::error::{ArnebError, DataErrorKind, ExecutionError};
+    let (cm, cr) = setup();
+    let pool: std::sync::Arc<dyn arneb_execution::memory_pool::MemoryPool> =
+        std::sync::Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
+    for call in ["ntile(0)", "ntile(-1)", "lag(v, -1)", "lead(v, NULL)"] {
+        let sql = format!("SELECT {call} OVER (ORDER BY id) FROM t");
+        let result = arneb_protocol::__private::execute_query(&sql, &cm, &cr, None, &pool).await;
+        let Err(ArnebError::Execution(ExecutionError::Data { kind, .. })) = result else {
+            panic!("{call}: expected a data error");
+        };
+        assert_eq!(kind, DataErrorKind::InvalidFunctionArgument, "{call}");
     }
 }

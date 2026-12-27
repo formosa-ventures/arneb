@@ -411,6 +411,9 @@ pub enum DataErrorKind {
     /// A floating-point NaN cast to an integer type. pgwire `22003`, as
     /// PostgreSQL reports `'NaN'::float8::int`; Trino `INVALID_CAST_ARGUMENT`.
     NanToInteger,
+    /// A function argument outside its domain, such as `NTILE(0)`. pgwire
+    /// `22023`, Trino `INVALID_FUNCTION_ARGUMENT`.
+    InvalidFunctionArgument,
 }
 
 impl DataErrorKind {
@@ -456,6 +459,7 @@ impl DataErrorKind {
             Self::InvalidDatetimeFormat => "22007",
             Self::DivisionByZero => "22012",
             Self::NotNullViolation => "23502",
+            Self::InvalidFunctionArgument => "22023",
         }
     }
 
@@ -468,6 +472,7 @@ impl DataErrorKind {
             Self::DivisionByZero => "division-by-zero",
             Self::NanToInteger => "nan-to-integer",
             Self::NotNullViolation => "not-null-violation",
+            Self::InvalidFunctionArgument => "invalid-function-argument",
         }
     }
 
@@ -480,6 +485,7 @@ impl DataErrorKind {
             Self::DivisionByZero,
             Self::NanToInteger,
             Self::NotNullViolation,
+            Self::InvalidFunctionArgument,
         ]
         .into_iter()
         .find(|kind| kind.tag() == tag)

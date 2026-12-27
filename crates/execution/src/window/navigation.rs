@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use arneb_common::error::ExecutionError;
+use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::types::ScalarValue;
 use arneb_planner::WindowFunctionDef;
 use arrow::array::{
@@ -122,7 +122,7 @@ pub(super) fn ntile_column(
                 return Ok(None);
             };
             if buckets <= 0 {
-                return Err(ExecutionError::InvalidOperation(
+                return Err(invalid_argument(
                     "the bucket count of NTILE must be greater than 0".to_string(),
                 ));
             }
@@ -142,27 +142,37 @@ pub(super) fn ntile_column(
     Ok(Arc::new(column))
 }
 
-/// The offset of a LAG or LEAD, 1 if it has none; `None` for a NULL offset.
-/// The planner allows only constants, so the first row of `batch` has it.
+/// The offset of a LAG or LEAD, 1 if it has none. The planner allows only
+/// constants, so the first row of `batch` has it.
 pub(super) fn lag_offset(
     func: &WindowFunctionDef,
     batch: &RecordBatch,
-) -> Result<Option<usize>, ExecutionError> {
+) -> Result<usize, ExecutionError> {
     let Some(offset) = func.args.get(1) else {
-        return Ok(Some(1));
+        return Ok(1);
     };
     let offset = expression::evaluate(offset, &batch.slice(0, 1), None)?;
     let offset = cast_strict(&offset, &ArrowDataType::Int64)?;
     if offset.is_null(0) {
-        return Ok(None);
+        return Err(invalid_argument(format!(
+            "the offset of {} must not be NULL",
+            func.name
+        )));
     }
     let offset = offset.as_primitive::<Int64Type>().value(0);
-    usize::try_from(offset).map(Some).map_err(|_| {
-        ExecutionError::InvalidOperation(format!(
+    usize::try_from(offset).map_err(|_| {
+        invalid_argument(format!(
             "the offset of {} must be at least 0, not {offset}",
             func.name
         ))
     })
+}
+
+fn invalid_argument(message: String) -> ExecutionError {
+    ExecutionError::Data {
+        kind: DataErrorKind::InvalidFunctionArgument,
+        message,
+    }
 }
 
 struct ValueChunk {
@@ -325,14 +335,11 @@ pub(super) fn lag_or_lead(
     queue: &ValueQueue,
     first_row: u64,
     partitions: &[u64],
-    offset: Option<usize>,
+    offset: usize,
 ) -> Result<ArrayRef, ExecutionError> {
-    let offset = match offset {
-        // As in Trino: NULL, not the default.
-        None => return Ok(new_null_array(output_type, batch.num_rows())),
-        Some(0) => return Ok(values.clone()),
-        Some(offset) => offset,
-    };
+    if offset == 0 {
+        return Ok(values.clone());
+    }
     let lead = func.name.eq_ignore_ascii_case("LEAD");
     let places = queue.locate(lead, offset, first_row, partitions);
     let null = new_null_array(output_type, 1);

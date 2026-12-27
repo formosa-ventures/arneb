@@ -138,6 +138,7 @@ evaluates it. [`TRY`](/sql/functions#try) turns any of these into `NULL`.
 | `22P02` | `INVALID_CAST_ARGUMENT` (9) | `CAST('abc' AS INTEGER)`, and a numeric string too large for the type, `CAST('99999999999' AS INTEGER)` (see below) |
 | `22007` | `INVALID_CAST_ARGUMENT` (9) | `CAST('2024-13-45' AS DATE)` |
 | `22012` | `DIVISION_BY_ZERO` (8) | `x / 0`, `x % 0` on integers |
+| `22023` | `INVALID_FUNCTION_ARGUMENT` (7) | `NTILE(0)`, a negative or NULL `offset` of `LAG` / `LEAD` |
 
 A string that is a number too large for the target type is `22P02` here,
 where PostgreSQL reports `22003`. The cast library gives the same error for a

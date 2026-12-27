@@ -133,8 +133,8 @@ FROM monthly_revenue;
 ```
 
 As in Trino, both need an `ORDER BY` and take no frame clause, `offset` must
-be at least 0, and a NULL `offset` gives NULL. Unlike in Trino, `offset` must
-be a constant, not a column.
+be at least 0 and not NULL. Unlike in Trino, `offset` must be a constant, not a
+column.
 
 #### FIRST_VALUE and LAST_VALUE
 

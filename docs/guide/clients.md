@@ -370,7 +370,10 @@ subscripts, field access, untyped literals) and
   has already been rounded to binary floating point before conversion.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
-  format per column. pgJDBC switches a statement to binary results from its
+  format per column. Only text (0) and binary (1) are supported. An invalid
+  parameter format fails at Bind and an invalid result format fails at
+  Execute. Both return SQLSTATE `22023`.
+  pgJDBC switches a statement to binary results from its
   5th execution on, and tokio-postgres asks for binary always. Binary
   encodings cover `bool`, `int2`/`int4`/`int8`, `float4`/`float8`,
   `numeric`, `text`/`varchar`/`bpchar`, `bytea`, `date`, `timestamp` and

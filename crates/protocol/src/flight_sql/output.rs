@@ -48,12 +48,14 @@ fn ipc_overhead(schema: &SchemaRef) -> usize {
     256 + fields * (16 + 3 * (16 + 64))
 }
 
-/// Encode normalized Arrow batches under the statement pool and frame limit.
+/// Encode normalized Arrow batches under the statement pool. A frame takes at
+/// most `limit` bytes, or `row_limit` when it holds a single row that is larger.
 pub fn encode(
     schema: SchemaRef,
     batches: impl Stream<Item = Result<RecordBatch, Status>> + Send + 'static,
     pool: Arc<dyn MemoryPool>,
     limit: usize,
+    row_limit: usize,
 ) -> stream::BoxStream<'static, Result<FlightData, Status>> {
     let output = Output {
         memory: MemoryConsumer::new("flight-sql-output").register(pool),
@@ -62,6 +64,7 @@ pub fn encode(
         input: batches.boxed(),
         pending: None,
         limit,
+        row_limit: row_limit.max(limit),
         profile: tracing::enabled!(target: "arneb::profile", tracing::Level::INFO)
             .then(OutputProfile::new),
     };
@@ -158,6 +161,7 @@ struct Output {
     input: stream::BoxStream<'static, Result<RecordBatch, Status>>,
     pending: Option<RecordBatch>,
     limit: usize,
+    row_limit: usize,
     profile: Option<OutputProfile>,
 }
 
@@ -236,6 +240,11 @@ impl Output {
 
         loop {
             let part = batch.slice(0, rows);
+            let limit = if rows == 1 {
+                self.row_limit
+            } else {
+                self.limit
+            };
             let bytes = part.columns().iter().try_fold(
                 0usize,
                 |sum: usize, array: &arrow::array::ArrayRef| {
@@ -243,7 +252,7 @@ impl Output {
                 },
             )?;
 
-            if bytes <= self.limit {
+            if bytes <= limit {
                 let budget = retained.saturating_add(bytes).saturating_add(self.overhead);
 
                 if let Err(err) = self.reserve(budget) {
@@ -269,7 +278,7 @@ impl Output {
 
                 let frame: FlightData = data.into();
 
-                if frame.encoded_len() <= self.limit {
+                if frame.encoded_len() <= limit {
                     self.reserve(retained.saturating_add(frame.encoded_len()))?;
                     self.pending = (rows < batch.num_rows())
                         .then(|| batch.slice(rows, batch.num_rows() - rows));
@@ -292,9 +301,10 @@ impl Output {
             }
 
             if rows == 1 {
-                return Err(Status::resource_exhausted(
-                    "single row exceeds Flight frame limit",
-                ));
+                return Err(Status::resource_exhausted(format!(
+                    "a result row is larger than {} bytes ([flight_sql] max_row_bytes)",
+                    self.row_limit
+                )));
             }
             rows /= 2;
         }

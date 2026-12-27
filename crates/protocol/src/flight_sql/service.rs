@@ -211,6 +211,12 @@ impl FlightSqlServer {
         }
     }
 
+    /// Replace the default query and message limits.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.queries.limits = limits;
+        self
+    }
+
     fn client_io<T>(&self, io: T) -> ClientIo<T> {
         ClientIo {
             io,
@@ -432,7 +438,7 @@ impl FlightService for FlightSqlServer {
                     &session,
                     cmd,
                     resources.pool,
-                    self.queries.limits.frame_bytes,
+                    self.queries.limits,
                 )
                 .await
                 .map(Response::new)

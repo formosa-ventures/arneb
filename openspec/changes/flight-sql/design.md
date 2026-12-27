@@ -67,13 +67,14 @@ The service maps worker loss to `UNAVAILABLE` and memory exhaustion to
 **D5. Bound the size of each Flight frame.**
 The [encoder](../../../crates/protocol/src/flight_sql/output.rs)
 holds one source batch and emits one frame at a time. The listener uses a
-2 MiB frame limit. Slices retain the source buffers, which are charged to the
+2 MiB frame limit, and sends a larger row alone in a frame of up to
+`max_row_bytes`. Slices retain the source buffers, which are charged to the
 statement pool alongside the encoded data. A frame limit does not cap total
 process memory or transport buffers. For List and LargeList slices, the
 encoder follows the first and last offsets recursively to size only the
 referenced child values. It checks the encoded Flight message size before
 sending and halves the row count when a frame is too large. A single row
-that cannot fit fails the stream with `RESOURCE_EXHAUSTED`.
+past `max_row_bytes` fails the stream with `RESOURCE_EXHAUSTED`.
 
 **D6. One ticket per execution.** A listener shares one
 [FlightQueries](../../../crates/protocol/src/flight_sql/mod.rs) across
@@ -97,12 +98,13 @@ Flight SQL template so bound values stay out of both.
 | `per_user` | 16 | Outstanding queries per authenticated user or anonymous connection |
 | `claim_timeout` | 30 s | From ticket creation to the first claim |
 | `idle_timeout` | 60 s | Waiting for the first or next poll of the claimed stream |
-| `frame_bytes` | 2 MiB | One encoded Flight message |
+| `frame_bytes` | 2 MiB | One encoded Flight message with several rows |
+| `row_bytes` | 16 MiB | One encoded Flight message with a single larger row |
 
 Both quotas include queued, unclaimed and active reads. The engine's
 statement timeout, when set, also applies while the task waits for admission
-or the client. These are library defaults. The server exposes only the
-listener switch and port in `[flight_sql]`.
+or the client. These are library defaults. The server exposes both quotas
+and the row limit in `[flight_sql]`. The timeouts are fixed.
 
 **D7. Finish the query once.** Each reader requests one frame at a time.
 The task waits for demand before polling the encoder. `CancelFlightInfo`,
@@ -323,7 +325,7 @@ cargo test --locked -p arneb-server --bin arneb -- \
   worker_loss_before_first_batch streaming_worker_loss streaming_scalar_subquery read_stream_resumes
 ```
 
-Linux CI runs both external tests with Python 3.12 and JDK 21. Each driver
+The `Flight SQL drivers` workflow runs both external tests with Python 3.12 and JDK 21. Each driver
 checks result values and column discovery with anonymous and authenticated
 connections. The tests verify query history, numeric comparisons, arithmetic,
 ROUND precision, empty results and reuse of prepared statements. For `WHERE false` and `LIMIT 0`, the native client checks that

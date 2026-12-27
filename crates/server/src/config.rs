@@ -1598,9 +1598,39 @@ pub struct FlightSqlConfig {
     pub enabled: bool,
     /// An explicit, dedicated port is required when enabled.
     pub port: Option<u16>,
+    /// Outstanding queries across all users.
+    pub max_queries: Option<usize>,
+    /// Outstanding queries per user, or per connection without authentication.
+    pub max_queries_per_user: Option<usize>,
+    /// Encoded size of the largest result row, in bytes.
+    pub max_row_bytes: Option<usize>,
 }
 
 impl FlightSqlConfig {
+    /// The listener's limits, with defaults for what is not set.
+    pub fn limits(&self) -> Result<arneb_protocol::flight_sql::Limits> {
+        let mut limits = arneb_protocol::flight_sql::Limits::default();
+        limits.max_queries = self.max_queries.unwrap_or(limits.max_queries);
+        limits.per_user = self.max_queries_per_user.unwrap_or(limits.per_user);
+        limits.row_bytes = self.max_row_bytes.unwrap_or(limits.row_bytes);
+
+        if limits.max_queries == 0 || limits.per_user == 0 {
+            bail!("[flight_sql] max_queries and max_queries_per_user must be at least 1");
+        }
+
+        // gRPC clients count message bytes in a signed 32-bit integer.
+        let range = limits.frame_bytes..=i32::MAX as usize;
+        if !range.contains(&limits.row_bytes) {
+            bail!(
+                "[flight_sql] max_row_bytes must be between {} and {}",
+                range.start(),
+                range.end()
+            );
+        }
+
+        Ok(limits)
+    }
+
     fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         if let Some(value) = get("ARNEB_FLIGHT_SQL_ENABLED") {
             self.enabled = parse_env_bool("ARNEB_FLIGHT_SQL_ENABLED", &value)?;
@@ -1615,6 +1645,24 @@ impl FlightSqlConfig {
                         .trim()
                         .parse()
                         .context("invalid ARNEB_FLIGHT_SQL_PORT")?,
+                );
+            }
+        }
+
+        for (key, field) in [
+            ("ARNEB_FLIGHT_SQL_MAX_QUERIES", &mut self.max_queries),
+            (
+                "ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER",
+                &mut self.max_queries_per_user,
+            ),
+            ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", &mut self.max_row_bytes),
+        ] {
+            if let Some(value) = get(key) {
+                *field = Some(
+                    value
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("invalid {key}"))?,
                 );
             }
         }
@@ -1652,6 +1700,8 @@ impl AppConfig {
         {
             bail!("flight_sql.port {port} conflicts with another listener");
         }
+
+        self.flight_sql.limits()?;
 
         Ok(Some(port))
     }
@@ -3076,6 +3126,44 @@ schema = [
         );
 
         assert_eq!(cfg.flight_sql_port(false, true, false).unwrap(), None);
+    }
+
+    #[test]
+    fn flight_sql_limits_have_defaults_and_bounds() {
+        let mut cfg: AppConfig = toml::from_str(
+            "port = 5432\n[flight_sql]\nenabled = true\nport = 32010\nmax_queries = 40",
+        )
+        .unwrap();
+        let limits = cfg.flight_sql.limits().unwrap();
+        assert_eq!(
+            (limits.max_queries, limits.per_user, limits.row_bytes),
+            (40, 16, 16 << 20)
+        );
+
+        cfg.flight_sql
+            .apply_env(env_from(&[
+                ("ARNEB_FLIGHT_SQL_MAX_QUERIES", "50"),
+                ("ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER", "5"),
+                ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", "33554432"),
+            ]))
+            .unwrap();
+        let limits = cfg.flight_sql.limits().unwrap();
+        assert_eq!(
+            (limits.max_queries, limits.per_user, limits.row_bytes),
+            (50, 5, 32 << 20)
+        );
+
+        for (key, bad) in [
+            ("ARNEB_FLIGHT_SQL_MAX_QUERIES", "0"),
+            ("ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER", "0"),
+            ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", "1024"),
+            ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", "2147483648"),
+        ] {
+            let mut flight = cfg.flight_sql.clone();
+            flight.apply_env(env_from(&[(key, bad)])).unwrap();
+            assert!(flight.limits().is_err(), "{key}={bad}");
+            assert!(flight.apply_env(env_from(&[(key, "many")])).is_err());
+        }
     }
 
     #[test]

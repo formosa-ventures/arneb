@@ -189,15 +189,22 @@ includes that wait and result delivery. Each execution returns one ticket
 that only the submitting session can use. Fetch it within 30 seconds. A stream
 idle for 60 seconds expires. Each service accepts up to 128 outstanding
 queries, including at most 16 per authenticated user or per anonymous
-connection. Password sessions and direct API tokens share the user's quota.
+connection ([configurable](/guide/configuration#arrow-flight-sql)). Password sessions and direct API tokens share the user's quota.
 A listener allows 1,024 password sessions, up to 64 per user. At a limit, a
 new login replaces the least recently used session with no open connection,
 because some drivers, such as JDBC, close without ending their session. The
-login is refused only when every session is in use. Prepared
+login is refused only when every session has an open connection. A connection
+that logs in several times without `CloseSession` keeps all those sessions
+until it closes. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
 4,096 per listener. TLS handshakes time out after 10 seconds. At 512 pending
 handshakes, one from the address with the most of them gives way to a new
 connection (an IPv6 /64 counts as one address).
+
+Results arrive in messages of up to 2 MiB. A larger row is sent in a message of
+its own, up to `max_row_bytes` (16 MiB by default). ADBC accepts messages of
+16 MiB unless `adbc.flight.sql.client_option.with_max_msg_size` is set. Other
+gRPC clients can have a lower limit: Rust's tonic stops at 4 MiB.
 
 If a worker fails midstream, discard
 partial results before resubmitting the query. See [metrics](/guide/observability#flight-sql).

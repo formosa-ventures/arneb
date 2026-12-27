@@ -1750,6 +1750,18 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
     };
 
+    // `f(x) IGNORE NULLS`; `f(x IGNORE NULLS)` is rejected with the other
+    // argument clauses above.
+    let ignore_nulls = match func.null_treatment {
+        None => false,
+        Some(_) if func.over.is_none() => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "IGNORE NULLS / RESPECT NULLS on {name}(...) without an OVER clause"
+            )));
+        }
+        Some(treatment) => treatment == sp::NullTreatment::IgnoreNulls,
+    };
+
     // Check for window function (OVER clause)
     if let Some(over) = func.over {
         if !agg_order_by.is_empty() {
@@ -1759,31 +1771,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
         match over {
             sp::WindowType::WindowSpec(spec) => {
-                let rows_frame = match spec.window_frame {
-                    None => false,
-                    Some(frame)
-                        if matches!(frame.start_bound, sp::WindowFrameBound::Preceding(None))
-                            && matches!(
-                                frame.end_bound,
-                                None | Some(sp::WindowFrameBound::CurrentRow)
-                            ) =>
-                    {
-                        match frame.units {
-                            sp::WindowFrameUnits::Rows => true,
-                            sp::WindowFrameUnits::Range => false,
-                            sp::WindowFrameUnits::Groups => {
-                                return Err(ParseError::UnsupportedFeature(
-                                    "window frame clause (ROWS/RANGE/GROUPS ...)".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    Some(_) => {
-                        return Err(ParseError::UnsupportedFeature(
-                            "window frame clause (ROWS/RANGE/GROUPS ...)".to_string(),
-                        ));
-                    }
-                };
+                let frame = spec.window_frame.map(convert_window_frame).transpose()?;
                 if spec.window_name.is_some() {
                     return Err(ParseError::UnsupportedFeature(
                         "named window references".to_string(),
@@ -1816,7 +1804,8 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
                     args: plain_args,
                     partition_by,
                     order_by,
-                    rows_frame,
+                    ignore_nulls,
+                    frame,
                     span,
                 });
             }
@@ -1835,6 +1824,23 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         order_by: agg_order_by,
         span,
     })
+}
+
+/// The window frames that start at the start of the partition and end at the
+/// current row or the end of the partition.
+fn convert_window_frame(frame: sp::WindowFrame) -> Result<ast::WindowFrame, ParseError> {
+    use sp::{WindowFrameBound as Bound, WindowFrameUnits as Units};
+    let from_start = matches!(frame.start_bound, Bound::Preceding(None));
+    match (frame.units, frame.end_bound) {
+        (Units::Rows, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Rows),
+        (Units::Range, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Range),
+        (_, Some(Bound::Following(None))) if from_start => Ok(ast::WindowFrame::Partition),
+        _ => Err(ParseError::UnsupportedFeature(
+            "this window frame clause (ROWS/RANGE/GROUPS ...); a frame must start at UNBOUNDED \
+             PRECEDING and end at CURRENT ROW (ROWS or RANGE) or UNBOUNDED FOLLOWING"
+                .to_string(),
+        )),
+    }
 }
 
 /// `percentile_cont`/`percentile_disc(f) WITHIN GROUP (ORDER BY x)` as

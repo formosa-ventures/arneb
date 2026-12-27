@@ -50,7 +50,7 @@ fn int_table(columns: &[(&str, Vec<Option<i32>>, bool)]) -> MemoryTable {
 /// | 1 | 4 | 5  | 7    |
 /// | 2 | 1 | 6  | 3    |
 /// | 2 | 1 | 7  | 4    |
-fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
+pub(crate) fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     let schema = Arc::new(MemorySchema::new());
     schema.register_table(
         "t",
@@ -103,7 +103,7 @@ async fn rows(sql: &str) -> Vec<Vec<String>> {
     out
 }
 
-fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
+pub(crate) fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
     rows.iter()
         .map(|r| r.iter().map(|s| s.to_string()).collect())
         .collect()

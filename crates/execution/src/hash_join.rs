@@ -4,8 +4,9 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use arneb_common::comparison::{compare, CompareOp};
 use arneb_common::error::ExecutionError;
-use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros};
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits};
 use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
@@ -15,7 +16,7 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::compute;
-use arrow::compute::kernels::{boolean, cmp};
+use arrow::compute::kernels::boolean;
 use arrow::datatypes::{self, DataType as ArrowDataType, Field, Schema, UInt32Type};
 use async_trait::async_trait;
 
@@ -89,8 +90,8 @@ impl JoinHashMap {
         // Typed-column hoist: downcast each key column once per batch.
         let typed = TypedKeys::new(batch, key_indices)?;
         for (row, next_slot) in next.iter_mut().enumerate() {
-            if typed.row_has_null(row) {
-                // A NULL key equi-matches nothing — leave it unlinked.
+            if typed.row_matches_nothing(row) {
+                // A NULL or NaN key equi-matches nothing — leave it unlinked.
                 continue;
             }
             let slot = (typed.hash_row(row) & mask) as usize;
@@ -316,7 +317,7 @@ impl MultiBatchBuild {
             let typed = TypedKeys::new(batch, key_indices)?;
             let base = offsets[b] as u32;
             for row in 0..batch.num_rows() {
-                if typed.row_has_null(row) {
+                if typed.row_matches_nothing(row) {
                     continue;
                 }
                 let g = base + row as u32;
@@ -457,7 +458,7 @@ fn probe_one_left_batch_multi_inner(
                     }
                 }
             }
-            if left_typed.row_has_null(l_row) {
+            if left_typed.row_matches_nothing(l_row) {
                 continue;
             }
             let hash = left_hashes
@@ -490,16 +491,13 @@ fn probe_one_left_batch_multi_inner(
         let cand_left_idx = UInt32Array::from(cand_left.clone());
         for (&left_key, &right_key) in left_keys.iter().zip(build.key_indices.iter()) {
             let left_key_values = compute::take(left_batch.column(left_key), &cand_left_idx, None)?;
-            let left_key_values = unify_zeros(&left_key_values);
             let right_arrays: Vec<&dyn Array> = build
                 .batches
                 .iter()
                 .map(|b| b.column(right_key).as_ref())
                 .collect();
-            let right_key_values = unify_zeros(&compute::interleave(&right_arrays, &cand_right)?);
-            let l: &dyn arrow::array::Datum = &left_key_values;
-            let r: &dyn arrow::array::Datum = &right_key_values;
-            let key_eq = cmp::eq(l, r)?;
+            let right_key_values = compute::interleave(&right_arrays, &cand_right)?;
+            let key_eq = compare(&left_key_values, &right_key_values, CompareOp::Eq)?;
             // Plain (non-Kleene) `and` is correct here: the mask is only
             // consumed as "is TRUE" below (NULL keys never match), and
             // `and`/`and_kleene` agree on which rows are TRUE.
@@ -530,7 +528,7 @@ fn probe_one_left_batch_multi_inner(
                     }
                 }
             }
-            if left_typed.row_has_null(l_row) {
+            if left_typed.row_matches_nothing(l_row) {
                 continue;
             }
             let hash = left_hashes
@@ -715,8 +713,9 @@ impl<'a> TypedCol<'a> {
         })
     }
 
+    /// Whether no key equals this one: it is NULL or NaN.
     #[inline]
-    fn is_null(&self, row: usize) -> bool {
+    fn matches_nothing(&self, row: usize) -> bool {
         match self {
             TypedCol::Int8(a) => a.is_null(row),
             TypedCol::Int16(a) => a.is_null(row),
@@ -725,8 +724,8 @@ impl<'a> TypedCol<'a> {
             TypedCol::Int64(a) => a.is_null(row),
             TypedCol::Utf8(a) => a.is_null(row),
             TypedCol::Boolean(a) => a.is_null(row),
-            TypedCol::Float32(a) => a.is_null(row),
-            TypedCol::Float64(a) => a.is_null(row),
+            TypedCol::Float32(a) => a.is_null(row) || a.value(row).is_nan(),
+            TypedCol::Float64(a) => a.is_null(row) || a.value(row).is_nan(),
             TypedCol::Date32(a) => a.is_null(row),
             TypedCol::Decimal128(a) => a.is_null(row),
         }
@@ -768,8 +767,8 @@ impl<'a> TypedKeys<'a> {
     }
 
     #[inline]
-    fn row_has_null(&self, row: usize) -> bool {
-        self.cols.iter().any(|c| c.is_null(row))
+    fn row_matches_nothing(&self, row: usize) -> bool {
+        self.cols.iter().any(|c| c.matches_nothing(row))
     }
 
     #[inline]
@@ -5622,7 +5621,7 @@ impl HashJoinExec {
         let left_hashes = vectorized_probe_enabled().then(|| left_keys_typed.hash_batch(left_rows));
 
         for l_row in 0..left_rows {
-            if left_keys_typed.row_has_null(l_row) {
+            if left_keys_typed.row_matches_nothing(l_row) {
                 continue;
             }
             let hash = left_hashes
@@ -6345,7 +6344,7 @@ fn multipass_collect_candidates(
     let right_typed = TypedKeys::new(right_batch, right_keys)?;
     let left_hashes = vectorized_probe_enabled().then(|| left_typed.hash_batch(left_rows));
     for l_row in 0..left_rows {
-        if left_typed.row_has_null(l_row) {
+        if left_typed.row_matches_nothing(l_row) {
             continue;
         }
         let hash = left_hashes
@@ -6392,7 +6391,7 @@ fn multipass_collect_candidates_subset_with_left(
     let right_typed = TypedKeys::new(right_batch, right_keys)?;
     for &l_row in left_subset {
         let l_row_usize = l_row as usize;
-        if left_typed.row_has_null(l_row_usize) {
+        if left_typed.row_matches_nothing(l_row_usize) {
             continue;
         }
         let hash = left_hashes
@@ -6599,7 +6598,7 @@ fn probe_match_pairs(
     let left_hashes = vectorized_probe_enabled().then(|| left_keys_typed.hash_batch(left_rows));
 
     for l_row in 0..left_rows {
-        if left_keys_typed.row_has_null(l_row) {
+        if left_keys_typed.row_matches_nothing(l_row) {
             continue;
         }
         let hash = left_hashes

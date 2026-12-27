@@ -232,7 +232,7 @@ impl SemiJoinExec {
             let typed_keys = TypedKey::from_array(&keys)?;
             let values = batch.column(spec.right_value_idx);
             for row in 0..batch.num_rows() {
-                if !typed_keys.is_null(row) {
+                if !typed_keys.matches_nothing(row) {
                     compact.insert(typed_keys.hash_row(row), values, row);
                 }
             }
@@ -294,7 +294,7 @@ impl SemiJoinExec {
                 let mut unmatched: Vec<u32> = Vec::new();
                 let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); COMPACT_SPILL_PARTITIONS];
                 for row in 0..batch.num_rows() {
-                    if typed_keys.is_null(row) {
+                    if typed_keys.matches_nothing(row) {
                         unmatched.push(row as u32);
                         continue;
                     }

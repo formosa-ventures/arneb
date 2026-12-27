@@ -530,19 +530,11 @@ impl ConnectionHandler {
 
         let param_count = parameter_slots(statement)?;
 
-        let describe = |fields, param_type_map: InferredTypes| {
+        let describe = |fields: Vec<FieldInfo>, inferred: InferredTypes| {
             let param_types = (0..param_count)
-                .map(|i| {
-                    declared_type(statement, i)
-                        .cloned()
-                        .or_else(|| {
-                            param_type_map
-                                .get(&(i + 1))
-                                .map(arneb_type_to_pg_param_type)
-                        })
-                        .unwrap_or(Type::TEXT)
-                })
+                .map(|i: usize| parameter_type(statement, &inferred, i))
                 .collect();
+
             DescribeStatementResponse::new(param_types, fields)
         };
 
@@ -636,7 +628,7 @@ impl ConnectionHandler {
         })
     }
 
-    /// Preserve described binary types and declared integer widths in text results.
+    /// Preserve described binary types and numeric parameter types in text results.
     async fn fields_as_described<C: ClientInfo + Sync>(
         &self,
         client: &C,
@@ -648,15 +640,13 @@ impl ConnectionHandler {
             return Ok(fields);
         }
 
-        let binary = fields.iter().any(|f| f.format() == FieldFormat::Binary);
-        let declared_integer = portal
-            .statement
-            .parameter_types
+        let binary = fields
             .iter()
-            .flatten()
-            .any(|ty| matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8));
+            .any(|f: &FieldInfo| f.format() == FieldFormat::Binary);
+        let needs_numeric_type = (0..portal.parameter_len())
+            .any(|i: usize| declared_type(&portal.statement, i).is_none_or(is_exact_numeric));
 
-        if !binary && !declared_integer {
+        if !binary && !needs_numeric_type {
             return Ok(fields);
         }
 
@@ -827,6 +817,21 @@ fn declared_type(
         .get(index)?
         .as_ref()
         .filter(|ty| **ty != Type::UNKNOWN)
+}
+
+fn parameter_type(
+    statement: &StoredStatement<Arc<ParameterTemplate>>,
+    inferred: &InferredTypes,
+    index: usize,
+) -> Type {
+    declared_type(statement, index)
+        .cloned()
+        .or_else(|| inferred.get(&(index + 1)).map(arneb_type_to_pg_param_type))
+        .unwrap_or(Type::TEXT)
+}
+
+fn is_exact_numeric(ty: &Type) -> bool {
+    matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC)
 }
 
 /// Portal values and described parameter types follow the same wire order.
@@ -1300,15 +1305,18 @@ async fn plan_for_describe(
 
     let mut fields = column_info_to_field_info(&plan.schema());
 
-    // Bare integer and NUMERIC literals can have a different width from
-    // their declared input. Explicit SQL casts keep their own result type.
-    if !statement.parameter_types.is_empty() {
+    // A later use of a parameter can determine its type. Only restore
+    // direct projections so explicit SQL casts keep their result types.
+    if !statement.parameter_types.is_empty() || !ctx.param_types.is_empty() {
         for (column, field) in fields.iter_mut().enumerate() {
-            if let Some(ty) = projected_parameter(&plan, column)
-                .and_then(|i| declared_type(statement, i))
-                .filter(|ty| matches!(**ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC))
-            {
-                *field = crate::encoding::rebuild_field(field, ty.clone(), FieldFormat::Text);
+            let Some(index) = projected_parameter(&plan, column) else {
+                continue;
+            };
+
+            let ty = parameter_type(statement, &ctx.param_types, index);
+
+            if is_exact_numeric(&ty) && field.datatype() != &ty {
+                *field = crate::encoding::rebuild_field(field, ty, FieldFormat::Text);
             }
         }
     }

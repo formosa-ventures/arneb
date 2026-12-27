@@ -432,6 +432,88 @@ async fn text_portals_preserve_declared_integer_widths() {
 }
 
 #[tokio::test]
+async fn projected_numeric_parameters_keep_statement_oids() {
+    use backend::Message::*;
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, oids, expected, input) in [
+        ("SELECT $1", &[1700][..], &[1700][..], None),
+        ("SELECT $1::BIGINT, $1", &[21], &[20, 21], None),
+        ("SELECT $1::SMALLINT, $1", &[], &[21, 21], None),
+        (
+            "SELECT $1::SMALLINT, $1",
+            &[],
+            &[21, 21],
+            Some(b"1".as_slice()),
+        ),
+    ] {
+        for format in [0, 1] {
+            let mut out = BytesMut::new();
+
+            frontend::parse("", sql, oids.iter().copied(), &mut out).unwrap();
+            frontend::describe(b'S', "", &mut out).unwrap();
+
+            frontend::bind(
+                "",
+                "",
+                [0],
+                [input],
+                |value: Option<&[u8]>, buf: &mut BytesMut| {
+                    if let Some(bytes) = value {
+                        buf.extend_from_slice(bytes);
+                        Ok(postgres_protocol::IsNull::No)
+                    } else {
+                        Ok(postgres_protocol::IsNull::Yes)
+                    }
+                },
+                [format],
+                &mut out,
+            )
+            .map_err(|_: frontend::BindError| "bind")
+            .unwrap();
+
+            frontend::describe(b'P', "", &mut out).unwrap();
+            frontend::execute("", 0, &mut out).unwrap();
+            frontend::sync(&mut out);
+
+            let messages = exchange(&mut stream, out).await;
+            let [ParseComplete, ParameterDescription(_), RowDescription(statement), BindComplete, RowDescription(portal), DataRow(row), CommandComplete(_), ReadyForQuery(_)] =
+                messages.as_slice()
+            else {
+                panic!("unexpected response for {sql}, format {format}");
+            };
+
+            for description in [statement, portal] {
+                let types = description
+                    .fields()
+                    .map(|f: backend::Field<'_>| Ok(f.type_oid()))
+                    .collect::<Vec<_>>()
+                    .unwrap();
+
+                assert_eq!(types, expected, "{sql}, format {format}");
+            }
+
+            let wanted = if format == 1 {
+                input.map(|_: &[u8]| &[0, 1][..])
+            } else {
+                input
+            };
+            let cells = row.ranges().collect::<Vec<_>>().unwrap();
+
+            assert_eq!(cells.len(), expected.len());
+
+            for cell in cells {
+                let bytes = cell.map(|r: std::ops::Range<usize>| &row.buffer()[r]);
+
+                assert_eq!(bytes, wanted, "{sql}, format {format}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn text_portals_preserve_declared_float_special_values() {
     use fallible_iterator::FallibleIterator;
 

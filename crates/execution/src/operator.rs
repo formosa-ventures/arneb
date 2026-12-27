@@ -4256,8 +4256,9 @@ impl RecordBatchStream for LimitOutputStream {
 /// [`crate::topk::TopK`]). Comparison goes through Arrow's `RowConverter`,
 /// which honours per-column asc/desc and nulls-first/last.
 ///
-/// Planner emits this in place of `LimitExec(SortExec)` whenever
-/// `limit.is_some()` and `offset.is_none()`.
+/// Planner emits this in place of `LimitExec(SortExec)` for a limit without
+/// an offset. When the rows to keep do not fit into the memory limit, they
+/// and the rest of the input go through a [`SortExec`], which can spill.
 #[derive(Debug)]
 pub(crate) struct TopKExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
@@ -4299,7 +4300,23 @@ impl ExecutionPlan for TopKExec {
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|e| ExecutionError::upstream("TopKExec: stream error", e))?;
             n_rows += batch.num_rows();
-            topk.push(batch)?;
+            match topk.push(batch) {
+                Err(ExecutionError::ResourceExhausted(_)) => {
+                    let sort = SortExec {
+                        input: Arc::new(crate::topk::RestOfInput::new(self.schema(), topk, stream)),
+                        order_by: self.order_by.clone(),
+                        memory_pool: Arc::clone(&self.memory_pool),
+                    };
+                    let best = LimitExec {
+                        input: Arc::new(sort),
+                        limit: Some(self.fetch),
+                        offset: None,
+                    };
+                    let best = best.execute(0).await?;
+                    return Ok(profile_stream("TopKExec", partition, best));
+                }
+                other => other?,
+            }
         }
         let collect_ms = started.elapsed().as_millis() as u64;
         let Some(result) = topk.finish()? else {

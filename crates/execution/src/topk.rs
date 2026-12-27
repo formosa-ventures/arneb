@@ -1,14 +1,23 @@
 //! The rows an `ORDER BY ... LIMIT k` still needs, kept while its input
 //! streams by (`TopKExec`).
 
-use arneb_common::error::ExecutionError;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+
+use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
+use arneb_common::types::ColumnInfo;
 use arneb_planner::SortExpr;
 use arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::compute;
+use arrow::datatypes::SchemaRef;
 use arrow::row::Rows;
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
 
 use crate::memory_pool::MemoryReservation;
-use crate::operator::record_batch_bytes;
+use crate::operator::{record_batch_bytes, ExecutionPlan};
 use crate::sort_comparator::{MergeComparator, RowComparator};
 
 /// Rows held beyond the best `k` before the rest is dropped, at least.
@@ -55,7 +64,9 @@ impl TopK {
         self.keys.as_ref().map_or(0, Rows::num_rows)
     }
 
-    /// Adds the rows of `batch` that can still be among the best `k`.
+    /// Adds the rows of `batch` that can still be among the best `k`. After
+    /// a `ResourceExhausted` error they are held all the same, for
+    /// [`RestOfInput`].
     pub(crate) fn push(&mut self, batch: RecordBatch) -> Result<(), ExecutionError> {
         if batch.num_rows() == 0 {
             return Ok(());
@@ -182,6 +193,84 @@ impl TopK {
     pub(crate) fn finish(mut self) -> Result<Option<RecordBatch>, ExecutionError> {
         self.select()?;
         Ok(self.batches.pop())
+    }
+}
+
+/// The rows a [`TopK`] held when the memory limit refused them, then the
+/// input it had not read yet: all rows that can still be among the best `k`,
+/// as the input of another operator. Read once.
+#[derive(Debug)]
+pub(crate) struct RestOfInput {
+    columns: Vec<ColumnInfo>,
+    rows: Mutex<Option<HeldThenRest>>,
+}
+
+impl RestOfInput {
+    /// Frees the reservation of `topk`.
+    pub(crate) fn new(
+        columns: Vec<ColumnInfo>,
+        topk: TopK,
+        rest: SendableRecordBatchStream,
+    ) -> Self {
+        Self {
+            columns,
+            rows: Mutex::new(Some(HeldThenRest {
+                held: topk.batches.into_iter(),
+                rest,
+            })),
+        }
+    }
+}
+
+#[async_trait]
+impl ExecutionPlan for RestOfInput {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.columns.clone()
+    }
+
+    async fn execute(
+        &self,
+        _partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let rows = self.rows.lock().ok().and_then(|mut rows| rows.take());
+        match rows {
+            Some(rows) => Ok(Box::pin(rows)),
+            None => Err(ExecutionError::InvalidOperation(
+                "rest of the TopK input read twice".into(),
+            )),
+        }
+    }
+
+    fn display_name(&self) -> &str {
+        "RestOfInput"
+    }
+}
+
+struct HeldThenRest {
+    held: std::vec::IntoIter<RecordBatch>,
+    rest: SendableRecordBatchStream,
+}
+
+impl std::fmt::Debug for HeldThenRest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldThenRest").finish_non_exhaustive()
+    }
+}
+
+impl Stream for HeldThenRest {
+    type Item = Result<RecordBatch, ArnebError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.held.next() {
+            Some(batch) => Poll::Ready(Some(Ok(batch))),
+            None => self.rest.poll_next_unpin(cx),
+        }
+    }
+}
+
+impl RecordBatchStream for HeldThenRest {
+    fn schema(&self) -> SchemaRef {
+        self.rest.schema()
     }
 }
 

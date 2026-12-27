@@ -2759,11 +2759,13 @@ fn retain_admitted(
     if admitted == 0 {
         return Ok(None);
     }
-    let keys = gbh.build_group_range(0..admitted)?;
+    let chunks = gbh.key_chunks(0..admitted).collect::<Result<Vec<_>, _>>()?;
     drop(gbh);
     // Sized for exactly these groups: a resident table does not grow.
     let mut table = GroupByHash::with_estimated_groups(Some(admitted));
-    table.get_group_ids(&keys)?;
+    for keys in chunks {
+        table.get_group_ids(&keys)?;
+    }
     Ok(Some(table))
 }
 
@@ -3404,9 +3406,7 @@ impl HashAggregateExec {
             // fast path the partial used, with zero `ScalarValue`
             // round-trip — replacing the old `insert_or_get(clone)`
             // loop that allocated a `GroupKey` per partial group.
-            let partial_arrays = partial_gbh.build_group_arrays()?;
-            let remap = global_gbh.get_group_ids(&partial_arrays)?;
-            drop(partial_arrays);
+            let remap = global_gbh.admit_groups_of(&partial_gbh)?;
             let n_global = global_gbh.num_groups();
             for (i, pa) in partial_accs.into_iter().enumerate() {
                 final_accs[i].ensure_capacity(n_global);
@@ -5168,6 +5168,27 @@ mod tests {
             let total: usize = (0..m).map(|t| strided_partition_count(n, t, m)).sum();
             assert_eq!(total, n, "stride coverage failed for n={n} m={m}");
         }
+    }
+
+    /// A refused batch's keys are dropped and the admitted ones keep their
+    /// ids, also when they are copied in more than one piece.
+    #[test]
+    fn retain_admitted_keeps_ids_of_keys_copied_in_pieces() {
+        let key = |i: usize| -> Vec<ArrayRef> {
+            let text = i.to_string().repeat(2 << 20);
+            vec![Arc::new(StringArray::from(vec![text]))]
+        };
+        let mut gbh = GroupByHash::new();
+        for i in 0..4 {
+            assert_eq!(gbh.get_group_ids(&key(i)).unwrap(), vec![i as u32]);
+        }
+        assert!(gbh.key_chunks(0..3).count() > 1);
+        let mut table = retain_admitted(gbh, 3).unwrap().unwrap();
+        assert_eq!(table.num_groups(), 3);
+        for i in 0..3 {
+            assert_eq!(table.get_group_ids(&key(i)).unwrap(), vec![i as u32]);
+        }
+        assert_eq!(table.lookup_group_ids(&key(3)).unwrap(), vec![None]);
     }
 
     fn make_test_source() -> Arc<dyn DataSource> {

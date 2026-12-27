@@ -1931,6 +1931,9 @@ pub struct CatalogConfig {
     /// OAuth2 scope (default `catalog`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth2_scope: Option<String>,
+    /// Allow writes to this catalog's tables (default false; iceberg only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writes_enabled: Option<bool>,
 
     // ---- postgresql and mysql ----
     /// `postgresql://host:port/database` or `mysql://host:port[/database]`.
@@ -1978,6 +1981,23 @@ impl CatalogConfig {
             (None, "postgresql") => "public",
             (None, _) => "default",
         }
+    }
+
+    /// Whether the catalog's tables may be written.
+    pub fn writes_enabled(&self) -> bool {
+        self.writes_enabled.unwrap_or(false)
+    }
+
+    /// Refuses `writes_enabled = true` on a catalog type that has no
+    /// writes, rather than ignoring it.
+    pub fn check_writes_enabled(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.writes_enabled() || self.catalog_type == "iceberg",
+            "catalog '{}': writes_enabled is not supported for {} catalogs",
+            self.name,
+            self.catalog_type
+        );
+        Ok(())
     }
 
     /// The environment variable that overrides this catalog's password:
@@ -4231,6 +4251,36 @@ domain_compaction_threshold = 250
             .unwrap_err()
             .to_string()
             .contains("requires connection_url"));
+    }
+
+    #[test]
+    fn writes_enabled_is_off_by_default_and_iceberg_only() {
+        let of = |kind: &str, extra: &str| -> CatalogConfig {
+            toml::from_str(&format!("name = \"c\"\ntype = \"{kind}\"\n{extra}")).unwrap()
+        };
+        let unset = of("iceberg", "");
+        assert!(!unset.writes_enabled());
+        // Unset stays out of the stored spec, whose fingerprint is then the
+        // one an older node computes.
+        let json = serde_json::to_value(&unset).unwrap();
+        assert!(json.get("writes_enabled").is_none());
+
+        let on = of("iceberg", "writes_enabled = true\n");
+        on.check_writes_enabled().unwrap();
+        let restored: CatalogConfig =
+            serde_json::from_value(serde_json::to_value(on).unwrap()).unwrap();
+        assert!(restored.writes_enabled());
+
+        for kind in ["hive", "postgresql", "mysql"] {
+            let e = of(kind, "writes_enabled = true\n")
+                .check_writes_enabled()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("'c'") && e.contains("writes_enabled"), "{e}");
+            of(kind, "writes_enabled = false\n")
+                .check_writes_enabled()
+                .unwrap();
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! keeps the reader tolerant of v1 vs v2 layout differences and of
 //! optional fields that some writers omit.
 
+use std::collections::BTreeMap;
+
 use apache_avro::types::Value;
 use apache_avro::Reader;
 
@@ -116,6 +118,24 @@ impl PartitionValue {
     }
 }
 
+/// What a manifest says about the values of one column of a file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ColumnStats {
+    /// The column.
+    pub field_id: i32,
+    /// No value is less, in the single-value encoding of the column's type
+    /// when the file was written. A string may be cut short.
+    pub lower: Option<Box<[u8]>>,
+    /// No value is greater. A string may be cut short and rounded up.
+    pub upper: Option<Box<[u8]>>,
+    /// Values, NULL and NaN included.
+    pub values: Option<i64>,
+    /// NULLs.
+    pub nulls: Option<i64>,
+    /// NaNs, which the bounds leave out.
+    pub nans: Option<i64>,
+}
+
 /// `bytes` (big-endian two's complement) without the leading bytes that only
 /// repeat the sign.
 fn minimal_twos_complement(mut bytes: &[u8]) -> &[u8] {
@@ -149,6 +169,8 @@ pub struct DataFile {
     pub file_format: String,
     /// Partition values, in the order of the partition spec's fields.
     pub partition: Vec<PartitionValue>,
+    /// Statistics of a data file's columns, sorted by field ID.
+    pub column_stats: Vec<ColumnStats>,
     /// Field IDs an equality delete file compares.
     pub equality_ids: Vec<i32>,
     /// First and last data file path a position delete file names, as far
@@ -228,21 +250,59 @@ fn as_string(v: &Value) -> Option<String> {
 /// The value of `id` in a map with integer keys, which Avro writes as an
 /// array of key/value records.
 fn map_bytes(record: &[(String, Value)], name: &str, id: i32) -> Option<Vec<u8>> {
-    let Value::Array(entries) = field(record, name)? else {
-        return None;
-    };
-    entries.iter().find_map(|e| {
-        let Value::Record(kv) = unwrap_union(e) else {
-            return None;
-        };
-        if field(kv, "key").and_then(as_i64) != Some(id.into()) {
-            return None;
-        }
-        match field(kv, "value")? {
-            Value::Bytes(b) => Some(b.clone()),
-            _ => None,
-        }
+    map_entries(record, name).find_map(|(key, value)| match value {
+        Value::Bytes(b) if key == id => Some(b.clone()),
+        _ => None,
     })
+}
+
+/// The entries of a map with integer keys.
+fn map_entries<'a>(
+    record: &'a [(String, Value)],
+    name: &str,
+) -> impl Iterator<Item = (i32, &'a Value)> {
+    let entries = match field(record, name) {
+        Some(Value::Array(entries)) => entries.as_slice(),
+        _ => &[],
+    };
+    entries.iter().filter_map(|e| match unwrap_union(e) {
+        Value::Record(kv) => Some((
+            field(kv, "key").and_then(as_i64)? as i32,
+            field(kv, "value")?,
+        )),
+        _ => None,
+    })
+}
+
+/// The column statistics of a `data_file` record.
+fn column_stats(df: &[(String, Value)]) -> Vec<ColumnStats> {
+    let mut columns: BTreeMap<i32, ColumnStats> = BTreeMap::new();
+    for (name, upper) in [("lower_bounds", false), ("upper_bounds", true)] {
+        for (id, value) in map_entries(df, name) {
+            if let Value::Bytes(bytes) = value {
+                let column = columns.entry(id).or_default();
+                let bound = if upper {
+                    &mut column.upper
+                } else {
+                    &mut column.lower
+                };
+                *bound = Some(bytes.as_slice().into());
+            }
+        }
+    }
+    for (id, value) in map_entries(df, "value_counts") {
+        columns.entry(id).or_default().values = as_i64(value);
+    }
+    for (id, value) in map_entries(df, "null_value_counts") {
+        columns.entry(id).or_default().nulls = as_i64(value);
+    }
+    for (id, value) in map_entries(df, "nan_value_counts") {
+        columns.entry(id).or_default().nans = as_i64(value);
+    }
+    columns
+        .into_iter()
+        .map(|(field_id, stats)| ColumnStats { field_id, ..stats })
+        .collect()
 }
 
 fn read_records(bytes: &[u8], what: &str) -> Result<Vec<Vec<(String, Value)>>, ConnectorError> {
@@ -353,6 +413,11 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, ConnectorError>
                     file_path,
                     file_format,
                     partition,
+                    column_stats: if content == DataFileContent::Data {
+                        column_stats(df)
+                    } else {
+                        Vec::new()
+                    },
                     equality_ids,
                     delete_path_bounds,
                     referenced_data_file: field(df, "referenced_data_file").and_then(as_string),
@@ -522,6 +587,48 @@ mod tests {
         let list = read_manifest_list(&avro_file(schema, vec![row])).unwrap();
         assert_eq!(list[0].content, ManifestContent::Data);
         assert!(list[0].provably_empty());
+    }
+
+    #[test]
+    fn column_statistics_are_joined_by_field_id() {
+        let map = |entries: Vec<(i32, Value)>| {
+            let entry =
+                |(k, v)| Value::Record(vec![("key".into(), Value::Int(k)), ("value".into(), v)]);
+            Value::Union(
+                1,
+                Box::new(Value::Array(entries.into_iter().map(entry).collect())),
+            )
+        };
+        let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
+        let record = [
+            (
+                "lower_bounds",
+                map(vec![(2, bytes(b"a")), (1, bytes(&[1]))]),
+            ),
+            ("upper_bounds", map(vec![(2, bytes(b"b"))])),
+            ("value_counts", map(vec![(1, Value::Long(9))])),
+            ("null_value_counts", map(vec![(1, Value::Long(4))])),
+            ("nan_value_counts", Value::Union(0, Box::new(Value::Null))),
+        ]
+        .map(|(name, v)| (name.to_string(), v));
+        assert_eq!(
+            column_stats(&record),
+            [
+                ColumnStats {
+                    field_id: 1,
+                    lower: Some([1].into()),
+                    values: Some(9),
+                    nulls: Some(4),
+                    ..Default::default()
+                },
+                ColumnStats {
+                    field_id: 2,
+                    lower: Some(b"a".as_slice().into()),
+                    upper: Some(b"b".as_slice().into()),
+                    ..Default::default()
+                },
+            ]
+        );
     }
 
     #[test]

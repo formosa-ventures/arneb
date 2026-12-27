@@ -37,6 +37,7 @@ use crate::manifest::{
     DataFile, DataFileContent, PartitionValue, DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID,
 };
 use crate::metadata::TableMetadata;
+use crate::prune::FileContents;
 
 /// Delete files read at the same time for one data file.
 const DELETE_FETCH_CONCURRENCY: usize = 8;
@@ -55,6 +56,8 @@ pub(crate) struct LiveFile {
 #[derive(Debug)]
 pub(crate) struct ScanFile {
     pub uri: String,
+    /// What its rows can hold.
+    pub contents: FileContents,
     sequence_number: i64,
     /// Indices in [`Deletes::position`].
     position: Vec<usize>,
@@ -158,7 +161,7 @@ impl ScanPlan {
                 });
                 continue;
             }
-            let partitioned = *metadata.partitioned_specs.get(&spec_id).ok_or_else(|| {
+            let partitioned = metadata.is_partitioned(spec_id).ok_or_else(|| {
                 ConnectorError::ReadError(format!(
                     "Iceberg table {table}: partition spec {spec_id} of '{}' not found",
                     file.file_path
@@ -198,7 +201,7 @@ impl ScanPlan {
                 plan.concerned.insert(d.file.file_path.clone());
             }
             let mut equality = Vec::new();
-            for scope in [None, Some(partition)] {
+            for scope in [None, Some(partition.clone())] {
                 for &group in by_scope.get(&scope).into_iter().flatten() {
                     let newer = |(n, _): &(i64, String)| *n > d.sequence_number;
                     if plan.equality[group].files.iter().any(newer) {
@@ -209,6 +212,7 @@ impl ScanPlan {
             }
             files.push(ScanFile {
                 uri: d.file.file_path,
+                contents: FileContents::new(partition, d.file.column_stats),
                 sequence_number: d.sequence_number,
                 position: positions,
                 equality,

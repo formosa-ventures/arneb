@@ -5,6 +5,7 @@
 //! into a tree by the physical planner in [`super::planner`].
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -39,11 +40,9 @@ use crate::aggregate::{self, Accumulator, GroupedAccumulator};
 use crate::datasource::DataSource;
 use crate::dynamic_filter_collector::{domain_to_filter_expr, DynamicFilterCollector};
 use crate::expression;
-use crate::fast_hash::FastHashMap;
 use crate::group_by_hash::{
     agg_presize_adaptive_enabled, group_partition_assignments, GroupByHash,
 };
-use crate::group_key::GroupKey;
 use crate::scan_context::{DynamicFilterDomain, ScanContext};
 use crate::sort_comparator::{evaluate_sort_key, sort_options};
 use crate::spill::PartitionedSpillWriter;
@@ -2165,6 +2164,8 @@ pub(crate) struct HashAggregateExec {
 
 /// Runs every ROLLUP level over the same input stream. The channels hold at
 /// most one batch per level, so only aggregate group state grows with input.
+/// The output is built one batch at a time, level by level: together the
+/// levels' outputs grow with the square of the number of keys (#603).
 #[derive(Debug)]
 pub(crate) struct RollupAggregateExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
@@ -2188,6 +2189,7 @@ impl ExecutionPlan for RollupAggregateExec {
         &self,
         _partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let started = Instant::now();
         let key_count = self.group_by.len();
         let input_schema = self.input.schema();
         let mut senders = Vec::with_capacity(key_count + 1);
@@ -2219,13 +2221,8 @@ impl ExecutionPlan for RollupAggregateExec {
                 receiver,
             });
             levels.push(async move {
-                let batches = if aggregate.has_distinct() {
-                    aggregate.execute_streaming(stream).await
-                } else {
-                    aggregate.execute_streaming_batch_aware(stream).await
-                }?
-                .drain()?;
-                Ok::<_, ExecutionError>((keep, batches))
+                let source = aggregate.execute_streaming_batch_aware(stream).await?;
+                Ok::<_, ExecutionError>((keep, source))
             });
         }
 
@@ -2241,11 +2238,10 @@ impl ExecutionPlan for RollupAggregateExec {
             }
             Ok::<_, ExecutionError>(())
         };
-        let (produced, mut results) =
+        let (produced, levels) =
             futures::future::join(producer, futures::future::join_all(levels)).await;
-        if let Some(index) = results.iter().position(Result::is_err) {
-            return Err(results.swap_remove(index).unwrap_err());
-        }
+        // A level's own error comes first: it is why the producer stopped.
+        let mut levels = levels.into_iter().collect::<Result<VecDeque<_>, _>>()?;
         produced?;
         if grand_total_only_row {
             let one_row = RecordBatch::try_new_with_options(
@@ -2253,42 +2249,63 @@ impl ExecutionPlan for RollupAggregateExec {
                 Vec::new(),
                 &arrow::array::RecordBatchOptions::new().with_row_count(Some(1)),
             )?;
-            results.push(Ok((0, vec![one_row])));
+            levels.push_back((0, ReadyOutput::boxed(vec![one_row])));
         }
-        let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
-        let mut output = Vec::new();
-        for result in results {
-            let (keep, batches) = result?;
-            for batch in batches {
-                let row_count = batch.num_rows();
-                let mut cols = Vec::with_capacity(self.output_schema.len());
-                for index in 0..key_count {
-                    if index < keep {
-                        cols.push(batch.column(index).clone());
-                    } else {
-                        cols.push(arrow::array::new_null_array(
-                            arrow_schema.field(index).data_type(),
-                            row_count,
-                        ));
-                    }
-                }
-                for index in keep..batch.num_columns() {
-                    cols.push(batch.column(index).clone());
-                }
-                for index in 0..key_count {
-                    cols.push(
-                        Arc::new(Int64Array::from_value(i64::from(index >= keep), row_count))
-                            as ArrayRef,
-                    );
-                }
-                output.push(RecordBatch::try_new(arrow_schema.clone(), cols)?);
-            }
-        }
-        Ok(stream_from_batches(arrow_schema, output))
+        let schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
+        Ok(AggregateOutputStream::boxed(
+            schema.clone(),
+            Box::new(RollupOutput {
+                schema,
+                key_count,
+                levels,
+            }),
+            self.memory_pool.clone(),
+            ProfileInfo {
+                op: "RollupAggregateExec",
+                started,
+                partition: 0,
+                n_input_partitions: 1,
+            },
+        ))
     }
 
     fn display_name(&self) -> &str {
         "RollupAggregateExec"
+    }
+}
+
+/// The outputs of a ROLLUP's levels, finest first, each with the number of
+/// keys it groups by. A level's state is dropped with its last batch.
+struct RollupOutput {
+    schema: arrow::datatypes::SchemaRef,
+    key_count: usize,
+    levels: VecDeque<(usize, Box<dyn OutputSource>)>,
+}
+
+impl OutputSource for RollupOutput {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
+        while let Some((keep, source)) = self.levels.front_mut() {
+            let keep = *keep;
+            let Some(batch) = source.next_batch()? else {
+                self.levels.pop_front();
+                continue;
+            };
+            let rows = batch.num_rows();
+            let mut columns = Vec::with_capacity(self.schema.fields().len());
+            columns.extend_from_slice(&batch.columns()[..keep]);
+            // The rolled-up keys are NULL.
+            for field in &self.schema.fields()[keep..self.key_count] {
+                columns.push(arrow::array::new_null_array(field.data_type(), rows));
+            }
+            columns.extend_from_slice(&batch.columns()[keep..]);
+            // The GROUPING marker of each key.
+            for index in 0..self.key_count {
+                let marker = Int64Array::from_value(i64::from(index >= keep), rows);
+                columns.push(Arc::new(marker) as ArrayRef);
+            }
+            return Ok(Some(RecordBatch::try_new(self.schema.clone(), columns)?));
+        }
+        Ok(None)
     }
 }
 
@@ -2338,10 +2355,6 @@ impl ExecutionPlan for HashAggregateExec {
         let started = Instant::now();
         let input_partitioning = self.input.output_partitioning();
         let n = input_partitioning.partition_count();
-        // DISTINCT aggregates stay on the legacy per-row `Accumulator`
-        // path; non-DISTINCT use the batch-aware `GroupedAccumulator`
-        // path that removes the per-row dyn dispatch and slice alloc.
-        let use_batch = !self.has_distinct();
         let source = if n <= 1 {
             // Single-partition path: drain the input stream batch-by-batch
             // into the group hash table without collecting the full input
@@ -2350,23 +2363,18 @@ impl ExecutionPlan for HashAggregateExec {
             // single Vec<RecordBatch> before aggregating, contributing the
             // 1.8 GB peak from audit Hotspot 4.
             let stream = self.input.execute(0).await?;
-            if use_batch {
-                self.execute_streaming_batch_aware(stream).await?
-            } else {
-                self.execute_streaming(stream).await?
-            }
-        } else if use_batch && self.input_hash_partitioned_on_group_by(&input_partitioning) {
+            self.execute_streaming_batch_aware(stream).await?
+        } else if self.input_hash_partitioned_on_group_by(&input_partitioning) {
             self.execute_hash_partitioned_batch_aware(n).await?
-        } else if use_batch {
-            self.execute_parallel_batch_aware(n).await?
         } else {
-            self.execute_parallel(n).await?
+            self.execute_parallel_batch_aware(n).await?
         };
         Ok(AggregateOutputStream::boxed(
             crate::datasource::column_info_to_arrow_schema(&self.output_schema),
             source,
             self.memory_pool.clone(),
             ProfileInfo {
+                op: "HashAggregateExec",
                 started,
                 partition: _partition,
                 n_input_partitions: n,
@@ -2659,29 +2667,27 @@ thread_local! {
     static EXTRACT_SCALAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// The group's accumulator vector. The group's `Vec<ScalarValue>` lives
-// inside the `GroupKey` that maps to this state, so we don't duplicate
-// it here.
-type GroupState = Vec<Box<dyn Accumulator>>;
-
-/// Approximate bytes one legacy aggregate group adds to its map: the key
-/// entry and one boxed accumulator slot (with a small fixed state) per
-/// aggregate. Accumulator state that grows with the input is counted
-/// separately through [`Accumulator::heap_bytes`].
-fn legacy_group_bytes(key: &GroupKey, n_accs: usize) -> usize {
-    key.entry_bytes()
-        + std::mem::size_of::<GroupState>()
-        + n_accs * (std::mem::size_of::<Box<dyn Accumulator>>() + 16)
-}
-
-/// Total [`Accumulator::heap_bytes`] of one group's accumulators.
-fn group_state_heap_bytes(accs: &[Box<dyn Accumulator>]) -> usize {
-    accs.iter().map(|acc| acc.heap_bytes()).sum()
-}
-
 /// Total [`GroupedAccumulator::heap_bytes`] of an operator's accumulators.
 fn grouped_heap_bytes(accs: &[Box<dyn GroupedAccumulator>]) -> usize {
     accs.iter().map(|acc| acc.heap_bytes(0)).sum()
+}
+
+/// Reserves the state of an aggregate without `GROUP BY`. A state of a few
+/// numbers is recorded even when the pool is full: the spilling operator
+/// below it may hold the whole limit for a moment, and a query must not fail
+/// for the 8 bytes of a `count(*)`.
+fn reserve_single_group(
+    reservation: &mut crate::memory_pool::MemoryReservation,
+    bytes: usize,
+) -> Result<(), ExecutionError> {
+    const ALWAYS_GRANTED: usize = 4 << 10;
+    match reservation.try_resize(bytes) {
+        Err(ExecutionError::ResourceExhausted(_)) if bytes <= ALWAYS_GRANTED => {
+            reservation.grow(bytes.saturating_sub(reservation.size()));
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// Assigns the group ids of one batch while checking the pool: every 1024
@@ -2761,62 +2767,6 @@ fn retain_admitted(
     Ok(Some(table))
 }
 
-fn new_group_state(aggr_info: &[AggrInfo]) -> Result<GroupState, ExecutionError> {
-    aggr_info
-        .iter()
-        .map(|info| aggregate::create_accumulator(&info.name, info.is_count_star, info.distinct))
-        .collect()
-}
-
-/// Folds row `row` into the legacy group `key`, creating the group when it
-/// is new. Returns how many bytes the group map grew by (see
-/// [`legacy_group_bytes`] and [`Accumulator::heap_bytes`]).
-fn fold_row_into_group(
-    groups: &mut FastHashMap<GroupKey, GroupState>,
-    key: GroupKey,
-    aggr_info: &[AggrInfo],
-    aggr_input_cols: &[ArrayRef],
-    row: usize,
-) -> Result<usize, ExecutionError> {
-    let mut grown = 0;
-    let accumulators = match groups.entry(key) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            grown += legacy_group_bytes(entry.key(), aggr_info.len());
-            entry.insert(new_group_state(aggr_info)?)
-        }
-    };
-    for (acc_i, acc) in accumulators.iter_mut().enumerate() {
-        let before = acc.heap_bytes();
-        acc.update_batch(&aggr_input_cols[acc_i].slice(row, 1))?;
-        grown += acc.heap_bytes().saturating_sub(before);
-    }
-    Ok(grown)
-}
-
-/// Merges one partial group map into `merged` and returns how many bytes
-/// `merged` grew by.
-fn merge_partial_groups(
-    merged: &mut FastHashMap<GroupKey, GroupState>,
-    partial: FastHashMap<GroupKey, GroupState>,
-    n_accs: usize,
-) -> Result<usize, ExecutionError> {
-    let mut grown = 0;
-    for (key, local_accs) in partial {
-        if let Some(existing) = merged.get_mut(&key) {
-            for (i, acc) in local_accs.iter().enumerate() {
-                let before = existing[i].heap_bytes();
-                existing[i].merge(acc.as_ref())?;
-                grown += existing[i].heap_bytes().saturating_sub(before);
-            }
-        } else {
-            grown += legacy_group_bytes(&key, n_accs) + group_state_heap_bytes(&local_accs);
-            merged.insert(key, local_accs);
-        }
-    }
-    Ok(grown)
-}
-
 impl HashAggregateExec {
     fn input_hash_partitioned_on_group_by(
         &self,
@@ -2829,253 +2779,8 @@ impl HashAggregateExec {
         )
     }
 
-    /// Stream the input batch-by-batch into the group hash table.
-    /// Replaces the pre-3b.5 collect-then-iterate path. Per-batch
-    /// peak RAM = one input batch + groups state, instead of the
-    /// full input × wide-columns retained for the duration of the
-    /// aggregate.
-    async fn execute_streaming(
-        &self,
-        mut stream: SendableRecordBatchStream,
-    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
-        let aggr_info: Vec<AggrInfo> = self
-            .aggr_exprs
-            .iter()
-            .map(|e| match e {
-                PlanExpr::Function {
-                    name,
-                    args,
-                    distinct,
-                    order_by,
-                    ..
-                } => {
-                    let is_count_star =
-                        args.is_empty() || args.iter().any(|a| matches!(a, PlanExpr::Wildcard));
-                    Ok(AggrInfo::new(
-                        name,
-                        args,
-                        order_by.as_deref().map(Vec::as_slice),
-                        is_count_star,
-                        *distinct,
-                    ))
-                }
-                other => Err(ExecutionError::InvalidOperation(format!(
-                    "expected aggregate function, got {other:?}"
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
-
-        if self.group_by.is_empty() {
-            return self.execute_no_grouping_streaming(stream, &aggr_info).await;
-        }
-
-        let mut groups: FastHashMap<GroupKey, GroupState> = FastHashMap::default();
-        // The group map and every DISTINCT set reserve against the pool,
-        // so a large DISTINCT aggregate fails with a memory-limit error
-        // instead of growing past the node's memory.
-        let mut reservation = crate::memory_pool::MemoryConsumer::new("HashAggregateExec")
-            .with_can_spill(false)
-            .register(self.memory_pool.clone());
-        let mut state_bytes = 0usize;
-
-        while let Some(batch_res) = stream.next().await {
-            let batch =
-                batch_res.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
-            let group_cols: Vec<ArrayRef> = self
-                .group_by
-                .iter()
-                .map(|e| expression::evaluate(e, &batch, None).and_then(|c| group_key_array(&c)))
-                .collect::<Result<_, _>>()?;
-
-            let aggr_input_cols: Vec<ArrayRef> = aggr_info
-                .iter()
-                .map(|info| {
-                    if info.is_count_star {
-                        count_star_input_array(&count_star_column(&batch))
-                    } else {
-                        info.eval_arg(&batch)
-                            .and_then(|c| materialize_dictionary_array(&c))
-                    }
-                })
-                .collect::<Result<_, _>>()?;
-
-            for row in 0..batch.num_rows() {
-                let group_values: Vec<ScalarValue> = group_cols
-                    .iter()
-                    .map(|col| extract_scalar(col, row))
-                    .collect::<Result<_, _>>()?;
-                state_bytes += fold_row_into_group(
-                    &mut groups,
-                    GroupKey(group_values),
-                    &aggr_info,
-                    &aggr_input_cols,
-                    row,
-                )?;
-            }
-            reservation.try_resize(state_bytes)?;
-        }
-
-        Ok(self.legacy_output(groups, reservation))
-    }
-
-    /// Streaming no-grouping fold: drain the stream into per-aggregate
-    /// accumulators without holding any prior batch in memory.
-    async fn execute_no_grouping_streaming(
-        &self,
-        mut stream: SendableRecordBatchStream,
-        aggr_info: &[AggrInfo],
-    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
-        let mut accumulators: Vec<Box<dyn Accumulator>> = aggr_info
-            .iter()
-            .map(|info| {
-                aggregate::create_accumulator(&info.name, info.is_count_star, info.distinct)
-            })
-            .collect::<Result<_, _>>()?;
-        let mut reservation = crate::memory_pool::MemoryConsumer::new("HashAggregateExec")
-            .with_can_spill(false)
-            .register(self.memory_pool.clone());
-
-        while let Some(batch_res) = stream.next().await {
-            let batch =
-                batch_res.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
-            for (i, info) in aggr_info.iter().enumerate() {
-                let col = if info.is_count_star {
-                    count_star_column(&batch)
-                } else {
-                    info.eval_arg(&batch)?
-                };
-                accumulators[i].update_batch(&col)?;
-            }
-            reservation.try_resize(group_state_heap_bytes(&accumulators))?;
-        }
-
-        let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
-        let values = accumulators
-            .iter()
-            .map(|acc| acc.evaluate())
-            .collect::<Result<Vec<_>, _>>()?;
-        let columns = self.global_aggr_columns(&values)?;
-
-        Ok(ReadyOutput::boxed(vec![RecordBatch::try_new(
-            arrow_schema,
-            columns,
-        )?]))
-    }
-
-    /// Multi-partition aggregate: spawn one tokio task per input partition,
-    /// each builds its own partial `GroupKey → accumulators` map; then
-    /// the calling task merges all partials sequentially via the
-    /// [`Accumulator::merge`] hook and emits the result batch.
-    async fn execute_parallel(&self, n: usize) -> Result<Box<dyn OutputSource>, ExecutionError> {
-        let aggr_info: Arc<Vec<AggrInfo>> = Arc::new(
-            self.aggr_exprs
-                .iter()
-                .map(|e| match e {
-                    PlanExpr::Function {
-                        name,
-                        args,
-                        distinct,
-                        order_by,
-                        ..
-                    } => {
-                        let is_count_star =
-                            args.is_empty() || args.iter().any(|a| matches!(a, PlanExpr::Wildcard));
-                        Ok(AggrInfo::new(
-                            name,
-                            args,
-                            order_by.as_deref().map(Vec::as_slice),
-                            is_count_star,
-                            *distinct,
-                        ))
-                    }
-                    other => Err(ExecutionError::InvalidOperation(format!(
-                        "expected aggregate function, got {other:?}"
-                    ))),
-                })
-                .collect::<Result<_, _>>()?,
-        );
-
-        let mut handles = Vec::with_capacity(n);
-        for p in 0..n {
-            let input = Arc::clone(&self.input);
-            let group_by = self.group_by.clone();
-            let aggr_info = Arc::clone(&aggr_info);
-            let pool = self.memory_pool.clone();
-            handles.push(AbortOnDrop::spawn(async move {
-                build_partial_groups(input, p, group_by, aggr_info, pool).await
-            }));
-        }
-
-        // Wait for all partials and merge sequentially. Each partial keeps
-        // its own reservation until it has been merged; the merged state
-        // reserves as it grows.
-        let mut merged: FastHashMap<GroupKey, GroupState> = FastHashMap::default();
-        let mut global_no_group: Option<GroupState> = None;
-        let no_grouping = self.group_by.is_empty();
-        let mut reservation = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.merge")
-            .with_can_spill(false)
-            .register(self.memory_pool.clone());
-        let mut state_bytes = 0usize;
-
-        for handle in handles {
-            let (partial, partial_reservation) = handle.await.map_err(|e| {
-                ExecutionError::InvalidOperation(format!("aggregate partial task: {e}"))
-            })??;
-            if no_grouping {
-                // Each partial returns a single GroupState under an empty key.
-                let local_accs = partial.into_iter().next().map(|(_, v)| v);
-                if let Some(local_accs) = local_accs {
-                    if let Some(existing) = global_no_group.as_mut() {
-                        for (i, acc) in local_accs.iter().enumerate() {
-                            existing[i].merge(acc.as_ref())?;
-                        }
-                    } else {
-                        global_no_group = Some(local_accs);
-                    }
-                }
-                state_bytes = global_no_group
-                    .as_deref()
-                    .map(group_state_heap_bytes)
-                    .unwrap_or(0);
-            } else {
-                state_bytes += merge_partial_groups(&mut merged, partial, aggr_info.len())?;
-            }
-            // The partial was consumed by the merge (its groups moved or
-            // folded into `merged`), so its bytes are released before the
-            // merged state is counted: the same state is never counted twice.
-            drop(partial_reservation);
-            reservation.try_resize(state_bytes)?;
-        }
-
-        if no_grouping {
-            // Build the single-row output from `global_no_group`.
-            let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
-            let accumulators = global_no_group.unwrap_or_else(|| {
-                aggr_info
-                    .iter()
-                    .map(|info| {
-                        aggregate::create_accumulator(&info.name, info.is_count_star, info.distinct)
-                            .unwrap()
-                    })
-                    .collect()
-            });
-            let values = accumulators
-                .iter()
-                .map(|acc| acc.evaluate())
-                .collect::<Result<Vec<_>, _>>()?;
-            let columns = self.global_aggr_columns(&values)?;
-            return Ok(ReadyOutput::boxed(vec![RecordBatch::try_new(
-                arrow_schema,
-                columns,
-            )?]));
-        }
-
-        Ok(self.legacy_output(merged, reservation))
-    }
-
     /// True if any aggregate in this operator has DISTINCT semantics.
-    /// Used to dispatch between the legacy per-row `Accumulator` path
-    /// (DISTINCT) and the batch-aware `GroupedAccumulator` path.
+    /// Such an aggregate has no partial step.
     fn has_distinct(&self) -> bool {
         self.aggr_exprs
             .iter()
@@ -3119,8 +2824,7 @@ impl HashAggregateExec {
             .collect()
     }
 
-    /// Batch-aware single-partition aggregate. Counterpart to
-    /// [`Self::execute_streaming`], but does one
+    /// Batch-aware single-partition aggregate: one
     /// `GroupByHash::get_group_ids` + one `add_input` per aggregate per
     /// batch instead of per-row dispatch. Streams the input.
     async fn execute_streaming_batch_aware(
@@ -3138,6 +2842,12 @@ impl HashAggregateExec {
         Ok(output)
     }
 
+    /// How many groups to size the hash tables for before the input is read.
+    fn presize_groups(&self) -> Option<usize> {
+        let limit = self.memory_pool.byte_limit();
+        capped_presize(self.estimated_groups, limit)
+    }
+
     /// Build one table, returning the unread input only on a partial flush.
     async fn build_grouped(
         &self,
@@ -3146,7 +2856,7 @@ impl HashAggregateExec {
         mut partial: Option<&mut PartialReduction>,
     ) -> Result<(Box<dyn OutputSource>, Option<SendableRecordBatchStream>), ExecutionError> {
         let spill_enabled = agg_spill_enabled();
-        let mut gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
+        let mut gbh = GroupByHash::with_estimated_groups(self.presize_groups());
         let mut accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
             .iter()
             .map(|info| {
@@ -3345,7 +3055,7 @@ impl HashAggregateExec {
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reservation.try_resize(grouped_heap_bytes(&accs))?;
+            reserve_single_group(&mut reservation, grouped_heap_bytes(&accs))?;
         }
 
         let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.output_schema);
@@ -3403,7 +3113,7 @@ impl HashAggregateExec {
             let input = Arc::clone(&self.input);
             let group_by = self.group_by.clone();
             let aggr_info = Arc::clone(&aggr_info);
-            let estimated_groups = partition_estimated_groups(self.estimated_groups, n);
+            let estimated_groups = partition_estimated_groups(self.presize_groups(), n);
             let pool = self.memory_pool.clone();
             handles.push(AbortOnDrop::spawn(async move {
                 build_partial_groups_batch_aware(
@@ -3515,7 +3225,7 @@ impl HashAggregateExec {
             let input = Arc::clone(&self.input);
             let group_by = self.group_by.clone();
             let aggr_info = Arc::clone(&aggr_info);
-            let estimated_groups = partition_estimated_groups(self.estimated_groups, n);
+            let estimated_groups = partition_estimated_groups(self.presize_groups(), n);
             let pool = self.memory_pool.clone();
             handles.push(AbortOnDrop::spawn(async move {
                 build_partial_groups_batch_aware(
@@ -3576,7 +3286,7 @@ impl HashAggregateExec {
         spill: bool,
         reservation: MergeReservation,
     ) -> Result<Box<dyn OutputSource>, ExecutionError> {
-        let mut global_gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
+        let mut global_gbh = GroupByHash::with_estimated_groups(self.presize_groups());
         let mut final_accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
             .iter()
             .map(|info| {
@@ -3811,20 +3521,6 @@ impl HashAggregateExec {
         ))
     }
 
-    /// Emits a legacy (DISTINCT) group map [`OUTPUT_BATCH_ROWS`] groups at
-    /// a time in its iteration order, freeing each group as it is emitted.
-    fn legacy_output(
-        &self,
-        groups: FastHashMap<GroupKey, GroupState>,
-        reservation: crate::memory_pool::MemoryReservation,
-    ) -> Box<dyn OutputSource> {
-        Box::new(LegacyOutput {
-            shape: self.output_shape(),
-            groups: groups.into_iter(),
-            reservation,
-        })
-    }
-
     /// One-row output columns for a global (no GROUP BY) aggregate, from
     /// each accumulator's final value. Over empty input every non-COUNT
     /// accumulator evaluates to NULL; it becomes a NULL of the declared
@@ -4011,47 +3707,6 @@ impl GraceSpill {
 /// groups to.
 const N_PARTITIONS: usize = 64;
 
-/// Output of a legacy (DISTINCT) group map: [`OUTPUT_BATCH_ROWS`] groups per
-/// batch in the map's iteration order, each group (and its reserved bytes)
-/// freed as it is emitted.
-struct LegacyOutput {
-    shape: Arc<OutputShape>,
-    groups: <FastHashMap<GroupKey, GroupState> as IntoIterator>::IntoIter,
-    reservation: crate::memory_pool::MemoryReservation,
-}
-
-impl OutputSource for LegacyOutput {
-    fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
-        let mut group_values: Vec<Vec<ScalarValue>> = vec![Vec::new(); self.shape.n_keys()];
-        let mut aggr_values: Vec<Vec<ScalarValue>> = vec![Vec::new(); self.shape.n_aggrs()];
-        let mut emitted = 0usize;
-        let mut freed = 0usize;
-        for (key, accumulators) in self.groups.by_ref().take(OUTPUT_BATCH_ROWS) {
-            emitted += 1;
-            freed += legacy_group_bytes(&key, accumulators.len())
-                + group_state_heap_bytes(&accumulators);
-            for (i, v) in key.0.into_iter().enumerate() {
-                group_values[i].push(v);
-            }
-            for (i, acc) in accumulators.iter().enumerate() {
-                aggr_values[i].push(acc.evaluate()?);
-            }
-        }
-        if emitted == 0 {
-            return Ok(None);
-        }
-        self.reservation.shrink(freed);
-        let columns = self.shape.assemble_columns(
-            |i, data_type| scalars_to_array(&group_values[i], data_type),
-            |i, data_type| scalars_to_array(&aggr_values[i], data_type),
-        )?;
-        Ok(Some(RecordBatch::try_new(
-            self.shape.schema.clone(),
-            columns,
-        )?))
-    }
-}
-
 /// Output of a spilling aggregate: the resident groups first (in the order
 /// [`ResidentGroups::next_range`] gives them, replaying evicted ranges),
 /// then each grace partition, re-aggregated from disk one at a time. Only
@@ -4126,106 +3781,21 @@ impl OutputSource for SpillOutput {
     }
 }
 
+/// `estimated_groups`, capped so that tables sized for them take at most
+/// about an eighth of the pool's `limit`. The estimate can be far too high
+/// (50 groups estimated as millions), and the memory of an empty table
+/// cannot be spilled, so a small limit would fail a query that fits in it.
+/// A table that needs more grows as its groups arrive.
+fn capped_presize(estimated_groups: Option<usize>, limit: Option<usize>) -> Option<usize> {
+    /// About what a table holds per group of capacity (key, id, hash slot).
+    const BYTES_PER_GROUP: usize = 32;
+    let most = limit.map_or(usize::MAX, |limit| limit / 8 / BYTES_PER_GROUP);
+    estimated_groups.map(|groups| groups.min(most))
+}
+
 fn partition_estimated_groups(estimated_groups: Option<usize>, partitions: usize) -> Option<usize> {
     estimated_groups
         .map(|groups| groups.saturating_add(partitions.saturating_sub(1)) / partitions.max(1))
-}
-
-/// Build a partial `GroupKey → accumulators` map by consuming a single
-/// input partition. Free function (not a method) so it can be moved into
-/// a spawned task without borrowing `&self`.
-async fn build_partial_groups(
-    input: Arc<dyn ExecutionPlan>,
-    partition: usize,
-    group_by: Vec<PlanExpr>,
-    aggr_info: Arc<Vec<AggrInfo>>,
-    memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
-) -> Result<
-    (
-        FastHashMap<GroupKey, GroupState>,
-        crate::memory_pool::MemoryReservation,
-    ),
-    ExecutionError,
-> {
-    let mut stream = input.execute(partition).await?;
-
-    let mut groups: FastHashMap<GroupKey, GroupState> = FastHashMap::default();
-    let no_grouping = group_by.is_empty();
-    let mut reservation = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.partial")
-        .with_can_spill(false)
-        .register(memory_pool);
-
-    if no_grouping {
-        // Use an empty `GroupKey` as the single bucket.
-        let bucket = match groups.entry(GroupKey(Vec::new())) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(new_group_state(&aggr_info)?)
-            }
-        };
-        while let Some(batch_res) = stream.next().await {
-            let batch = batch_res.map_err(|e| {
-                ExecutionError::upstream(
-                    format_args!("partial aggregate input stream (p={partition})"),
-                    e,
-                )
-            })?;
-            for (i, info) in aggr_info.iter().enumerate() {
-                let col = if info.is_count_star {
-                    count_star_column(&batch)
-                } else {
-                    info.eval_arg(&batch)?
-                };
-                bucket[i].update_batch(&col)?;
-            }
-            reservation.try_resize(group_state_heap_bytes(bucket))?;
-        }
-        return Ok((groups, reservation));
-    }
-
-    let mut state_bytes = 0usize;
-
-    while let Some(batch_res) = stream.next().await {
-        let batch = batch_res.map_err(|e| {
-            ExecutionError::upstream(
-                format_args!("partial aggregate input stream (p={partition})"),
-                e,
-            )
-        })?;
-        let group_cols: Vec<ArrayRef> = group_by
-            .iter()
-            .map(|e| expression::evaluate(e, &batch, None).and_then(|c| group_key_array(&c)))
-            .collect::<Result<_, _>>()?;
-
-        let aggr_input_cols: Vec<ArrayRef> = aggr_info
-            .iter()
-            .map(|info| {
-                if info.is_count_star {
-                    count_star_input_array(&count_star_column(&batch))
-                } else {
-                    info.eval_arg(&batch)
-                        .and_then(|c| materialize_dictionary_array(&c))
-                }
-            })
-            .collect::<Result<_, _>>()?;
-
-        for row in 0..batch.num_rows() {
-            let group_values: Vec<ScalarValue> = group_cols
-                .iter()
-                .map(|col| extract_scalar(col, row))
-                .collect::<Result<_, _>>()?;
-            state_bytes += fold_row_into_group(
-                &mut groups,
-                GroupKey(group_values),
-                &aggr_info,
-                &aggr_input_cols,
-                row,
-            )?;
-        }
-        reservation.try_resize(state_bytes)?;
-    }
-
-    Ok((groups, reservation))
 }
 
 /// Whether the merged state of a multi-partition aggregate reserves (see
@@ -4253,7 +3823,7 @@ struct PartialGroups {
     columns: Option<arrow::datatypes::SchemaRef>,
 }
 
-/// Batch-aware counterpart to [`build_partial_groups`]. Returns a
+/// Aggregates one input partition. Returns a
 /// per-partition [`PartialGroups`] that the merge step
 /// ([`HashAggregateExec::merge_partials`]) collapses via
 /// `get_group_ids` + `merge_from`.
@@ -4315,7 +3885,7 @@ async fn build_partial_groups_batch_aware(
                 };
                 accs[i].add_input(&group_ids, &col)?;
             }
-            reservation.try_resize(grouped_heap_bytes(&accs))?;
+            reserve_single_group(&mut reservation, grouped_heap_bytes(&accs))?;
         }
         return Ok(PartialGroups {
             gbh,
@@ -8518,6 +8088,156 @@ mod tests {
         }
     }
 
+    /// The levels keep their state until their output, so together they can
+    /// fill the pool. The grand total cannot spill and still gets its few
+    /// bytes; one that is not small fails.
+    #[tokio::test]
+    async fn rollup_grand_total_fits_in_a_full_pool() {
+        use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        let run = |value: String| async move {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                ArrowDataType::Utf8,
+                false,
+            )]));
+            let values: ArrayRef = Arc::new(StringArray::from(vec![value]));
+            let column = PlanExpr::Column {
+                index: 0,
+                name: "a".to_string(),
+                span: None,
+            };
+            let info = |name: &str, data_type| ColumnInfo {
+                name: name.to_string(),
+                data_type,
+                nullable: true,
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let mut others = MemoryConsumer::new("others").register(pool.clone());
+            others.grow(1 << 20);
+            let rollup = RollupAggregateExec {
+                input: Arc::new(crate::test_support::CountingSource {
+                    batches: vec![RecordBatch::try_new(schema, vec![values]).unwrap()],
+                    execute_count: Default::default(),
+                }),
+                group_by: vec![PlanExpr::Literal {
+                    value: ScalarValue::Int64(1),
+                    span: None,
+                }],
+                aggr_exprs: vec![PlanExpr::Function {
+                    order_by: None,
+                    name: "MAX".to_string(),
+                    args: vec![column],
+                    distinct: false,
+                    span: None,
+                }],
+                output_schema: vec![
+                    info("k", DataType::Int64),
+                    info("m", DataType::Utf8),
+                    info("g", DataType::Int64),
+                ],
+                memory_pool: pool,
+            };
+            let batches = collect_stream(rollup.execute(0).await?).await;
+            Ok::<_, ExecutionError>(batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>())
+        };
+        assert_eq!(run("x".to_string()).await.unwrap(), 2);
+        assert!(matches!(
+            run("x".repeat(1 << 20)).await,
+            Err(ExecutionError::ResourceExhausted(_))
+        ));
+    }
+
+    /// The output is built as the consumer pulls: before its first batch the
+    /// pool holds the levels' state only, each level's state is released
+    /// with its last batch, and every level has its rows (#603).
+    #[tokio::test]
+    async fn rollup_streams_its_output_level_by_level() {
+        use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
+        const ROWS: i64 = 20_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", ArrowDataType::Int64, false),
+            Field::new("b", ArrowDataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..ROWS).map(|i| i % 10))) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(0..ROWS)),
+            ],
+        )
+        .unwrap();
+        let input: Arc<dyn ExecutionPlan> = Arc::new(crate::test_support::CountingSource {
+            batches: vec![batch],
+            execute_count: Default::default(),
+        });
+        let column = |index: usize| PlanExpr::Column {
+            index,
+            name: String::new(),
+            span: None,
+        };
+        let info = |name: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: DataType::Int64,
+            nullable: true,
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let rollup = RollupAggregateExec {
+            input,
+            group_by: vec![column(0), column(1)],
+            aggr_exprs: vec![PlanExpr::Function {
+                order_by: None,
+                name: "SUM".to_string(),
+                args: vec![column(1)],
+                distinct: false,
+                span: None,
+            }],
+            output_schema: ["a", "b", "s", "ga", "gb"].map(info).to_vec(),
+            memory_pool: pool.clone(),
+        };
+        let mut stream = rollup.execute(0).await.unwrap();
+        let state = pool.reserved();
+        assert!(state > 0);
+        // (level's grouping markers, rows, sum of the sums)
+        let mut levels: Vec<((i64, i64), usize, i64)> = Vec::new();
+        let mut finest_done = None;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            let col = |i: usize| {
+                batch
+                    .column(i)
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+            };
+            let level = (col(3).value(0), col(4).value(0));
+            assert!(col(3).values().iter().all(|&g| g == level.0));
+            assert!(col(4).values().iter().all(|&g| g == level.1));
+            assert_eq!(col(0).null_count() > 0, level.0 == 1);
+            assert_eq!(col(1).null_count() > 0, level.1 == 1);
+            let sum: i64 = col(2).values().iter().sum();
+            match levels.last_mut() {
+                Some(last) if last.0 == level => {
+                    last.1 += batch.num_rows();
+                    last.2 += sum;
+                }
+                _ => levels.push((level, batch.num_rows(), sum)),
+            }
+            if level.0 + level.1 == 1 {
+                finest_done.get_or_insert(pool.reserved());
+            }
+        }
+        let total = ROWS * (ROWS - 1) / 2;
+        assert_eq!(
+            levels,
+            [
+                ((0, 0), ROWS as usize, total),
+                ((0, 1), 10, total),
+                ((1, 1), 1, total)
+            ]
+        );
+        // The finest level holds nearly all of the state.
+        assert!(finest_done.unwrap() < state / 10);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     #[tokio::test]
     async fn cross_join() {
         let schema1 = Arc::new(Schema::new(vec![Field::new(
@@ -10391,11 +10111,13 @@ mod tests {
 
     /// Every DISTINCT aggregate path (single partition and parallel, with
     /// and without GROUP BY) reserves its distinct values against the pool:
-    /// it fails with ResourceExhausted under a tight pool instead of growing
-    /// untracked.
+    /// without spill it fails with ResourceExhausted under a tight pool
+    /// instead of growing untracked.
     #[tokio::test]
     async fn distinct_aggregates_fail_fast_under_a_tight_pool() {
         use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let _reset = AggSpillGuard;
+        set_agg_spill_for_test(Some(false));
         for grouped in [false, true] {
             for partitions in [1, 4] {
                 let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
@@ -10413,6 +10135,38 @@ mod tests {
                 }
                 assert_eq!(pool.reserved(), 0, "a failed aggregate releases its bytes");
             }
+        }
+    }
+
+    /// With spill, the groups' values go to disk instead.
+    #[tokio::test]
+    async fn grouped_distinct_aggregates_spill_under_a_tight_pool() {
+        use crate::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let _reset = AggSpillGuard;
+        set_agg_spill_for_test(Some(true));
+        for partitions in [1, 4] {
+            // The 20 000 strings take over 2 MiB.
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let agg = count_distinct_strings(true, partitions, pool.clone());
+            let batches = collect_stream(agg.execute(0).await.unwrap()).await.unwrap();
+            let mut rows: Vec<(i32, i64)> = batches
+                .iter()
+                .flat_map(|b| {
+                    let keys = b.column(0).as_primitive::<arrow::datatypes::Int32Type>();
+                    let counts = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+                    keys.values()
+                        .iter()
+                        .copied()
+                        .zip(counts.values().iter().copied())
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                [(0, 5000), (1, 5000), (2, 5000), (3, 5000)],
+                "{partitions}"
+            );
+            assert_eq!(pool.reserved(), 0);
         }
     }
 
@@ -11593,3 +11347,37 @@ mod empty_agg_tests;
 #[cfg(test)]
 #[path = "operator_agg_thread_hold_tests.rs"]
 mod agg_thread_hold_tests;
+
+#[cfg(test)]
+mod capped_presize_tests {
+    use super::capped_presize;
+
+    #[test]
+    fn an_estimate_is_capped_by_the_pool_limit() {
+        let mib = |n: usize| Some(n << 20);
+        // 64 MiB / 8 / 32 bytes.
+        assert_eq!(capped_presize(Some(3_000_000), mib(64)), Some(262_144));
+        assert_eq!(capped_presize(Some(1_000), mib(64)), Some(1_000));
+        assert_eq!(capped_presize(Some(3_000_000), None), Some(3_000_000));
+        assert_eq!(capped_presize(None, mib(64)), None);
+    }
+}
+
+#[cfg(test)]
+mod single_group_reservation_tests {
+    use super::reserve_single_group;
+    use crate::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_small_state_is_recorded_on_a_full_pool_and_a_large_one_is_refused() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1000));
+        let mut other = MemoryConsumer::new("other").register(Arc::clone(&pool));
+        other.try_grow(1000).unwrap();
+        let mut state = MemoryConsumer::new("state").register(Arc::clone(&pool));
+        reserve_single_group(&mut state, 48).unwrap();
+        assert_eq!(pool.reserved(), 1048);
+        assert!(reserve_single_group(&mut state, 1 << 20).is_err());
+        assert_eq!(pool.reserved(), 1048);
+    }
+}

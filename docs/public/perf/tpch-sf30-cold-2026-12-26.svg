@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700" role="img" aria-label="Arneb vs Trino — TPC-H SF30, cold (v0.3.6)">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#1f2933}.title{font-size:20px;font-weight:600}.sub{font-size:13px;fill:#616e7c}.h{font-size:14px;font-weight:600}.m{font-weight:400;fill:#616e7c}.t{font-size:11px;fill:#616e7c}.r{font-size:10px;fill:#e8590c;font-weight:600}.k{font-size:12px}</style>
+<rect width="1000" height="700" rx="10" fill="#ffffff"/>
+<text x="64" y="38" class="title">Arneb vs Trino — TPC-H SF30, cold (v0.3.6)</text>
+<text x="64" y="62" class="sub">Arneb is 4.3× faster (geomean) and uses 0.20× Trino's peak memory (mean); faster on 22 / 22 queries.</text>
+<rect x="806" y="27" width="12" height="12" rx="2" fill="#e8590c"/>
+<text x="824" y="38" class="k">Arneb</text>
+<rect x="892" y="27" width="12" height="12" rx="2" fill="#8a94a6"/>
+<text x="910" y="38" class="k">Trino</text>
+<text x="64" y="104" class="h">Latency<tspan class="m"> seconds, lower is better</tspan></text>
+<line x1="64" x2="976" y1="338.0" y2="338.0" stroke="#e4e7eb"/>
+<text x="56" y="342.0" class="t" text-anchor="end">0</text>
+<line x1="64" x2="976" y1="283.0" y2="283.0" stroke="#e4e7eb"/>
+<text x="56" y="287.0" class="t" text-anchor="end">40</text>
+<line x1="64" x2="976" y1="228.0" y2="228.0" stroke="#e4e7eb"/>
+<text x="56" y="232.0" class="t" text-anchor="end">80</text>
+<line x1="64" x2="976" y1="173.0" y2="173.0" stroke="#e4e7eb"/>
+<text x="56" y="177.0" class="t" text-anchor="end">120</text>
+<line x1="64" x2="976" y1="118.0" y2="118.0" stroke="#e4e7eb"/>
+<text x="56" y="122.0" class="t" text-anchor="end">160</text>
+<rect x="70.6" y="318.1" width="13.1" height="19.9" rx="1.5" fill="#e8590c"><title>q01 Arneb: 14.48 seconds</title></rect>
+<rect x="84.7" y="270.6" width="13.1" height="67.4" rx="1.5" fill="#8a94a6"><title>q01 Trino: 49.04 seconds</title></rect>
+<text x="84.7" y="354" class="t" text-anchor="middle">q01</text>
+<text x="84.7" y="265.6" class="r" text-anchor="middle">3.4×</text>
+<rect x="112.1" y="332.0" width="13.1" height="6.0" rx="1.5" fill="#e8590c"><title>q02 Arneb: 4.37 seconds</title></rect>
+<rect x="126.2" y="280.9" width="13.1" height="57.1" rx="1.5" fill="#8a94a6"><title>q02 Trino: 41.51 seconds</title></rect>
+<text x="126.2" y="354" class="t" text-anchor="middle">q02</text>
+<text x="126.2" y="275.9" class="r" text-anchor="middle">9.5×</text>
+<rect x="153.5" y="308.5" width="13.1" height="29.5" rx="1.5" fill="#e8590c"><title>q03 Arneb: 21.46 seconds</title></rect>
+<rect x="167.6" y="247.9" width="13.1" height="90.1" rx="1.5" fill="#8a94a6"><title>q03 Trino: 65.52 seconds</title></rect>
+<text x="167.6" y="354" class="t" text-anchor="middle">q03</text>
+<text x="167.6" y="242.9" class="r" text-anchor="middle">3.1×</text>
+<rect x="195.0" y="322.2" width="13.1" height="15.8" rx="1.5" fill="#e8590c"><title>q04 Arneb: 11.52 seconds</title></rect>
+<rect x="209.1" y="254.1" width="13.1" height="83.9" rx="1.5" fill="#8a94a6"><title>q04 Trino: 61.04 seconds</title></rect>
+<text x="209.1" y="354" class="t" text-anchor="middle">q04</text>
+<text x="209.1" y="249.1" class="r" text-anchor="middle">5.3×</text>
+<rect x="236.5" y="309.6" width="13.1" height="28.4" rx="1.5" fill="#e8590c"><title>q05 Arneb: 20.63 seconds</title></rect>
+<rect x="250.5" y="234.3" width="13.1" height="103.7" rx="1.5" fill="#8a94a6"><title>q05 Trino: 75.43 seconds</title></rect>
+<text x="250.5" y="354" class="t" text-anchor="middle">q05</text>
+<text x="250.5" y="229.3" class="r" text-anchor="middle">3.7×</text>
+<rect x="277.9" y="329.6" width="13.1" height="8.4" rx="1.5" fill="#e8590c"><title>q06 Arneb: 6.11 seconds</title></rect>
+<rect x="292.0" y="294.4" width="13.1" height="43.6" rx="1.5" fill="#8a94a6"><title>q06 Trino: 31.71 seconds</title></rect>
+<text x="292.0" y="354" class="t" text-anchor="middle">q06</text>
+<text x="292.0" y="289.4" class="r" text-anchor="middle">5.2×</text>
+<rect x="319.4" y="304.8" width="13.1" height="33.2" rx="1.5" fill="#e8590c"><title>q07 Arneb: 24.14 seconds</title></rect>
+<rect x="333.5" y="238.0" width="13.1" height="100.0" rx="1.5" fill="#8a94a6"><title>q07 Trino: 72.76 seconds</title></rect>
+<text x="333.5" y="354" class="t" text-anchor="middle">q07</text>
+<text x="333.5" y="233.0" class="r" text-anchor="middle">3.0×</text>
+<rect x="360.8" y="315.2" width="13.1" height="22.8" rx="1.5" fill="#e8590c"><title>q08 Arneb: 16.55 seconds</title></rect>
+<rect x="374.9" y="225.8" width="13.1" height="112.2" rx="1.5" fill="#8a94a6"><title>q08 Trino: 81.57 seconds</title></rect>
+<text x="374.9" y="354" class="t" text-anchor="middle">q08</text>
+<text x="374.9" y="220.8" class="r" text-anchor="middle">4.9×</text>
+<rect x="402.3" y="282.4" width="13.1" height="55.6" rx="1.5" fill="#e8590c"><title>q09 Arneb: 40.40 seconds</title></rect>
+<rect x="416.4" y="170.4" width="13.1" height="167.6" rx="1.5" fill="#8a94a6"><title>q09 Trino: 121.93 seconds</title></rect>
+<text x="416.4" y="354" class="t" text-anchor="middle">q09</text>
+<text x="416.4" y="165.4" class="r" text-anchor="middle">3.0×</text>
+<rect x="443.7" y="314.6" width="13.1" height="23.4" rx="1.5" fill="#e8590c"><title>q10 Arneb: 16.99 seconds</title></rect>
+<rect x="457.8" y="211.4" width="13.1" height="126.6" rx="1.5" fill="#8a94a6"><title>q10 Trino: 92.05 seconds</title></rect>
+<text x="457.8" y="354" class="t" text-anchor="middle">q10</text>
+<text x="457.8" y="206.4" class="r" text-anchor="middle">5.4×</text>
+<rect x="485.2" y="330.2" width="13.1" height="7.8" rx="1.5" fill="#e8590c"><title>q11 Arneb: 5.65 seconds</title></rect>
+<rect x="499.3" y="293.4" width="13.1" height="44.6" rx="1.5" fill="#8a94a6"><title>q11 Trino: 32.43 seconds</title></rect>
+<text x="499.3" y="354" class="t" text-anchor="middle">q11</text>
+<text x="499.3" y="288.4" class="r" text-anchor="middle">5.7×</text>
+<rect x="526.6" y="320.3" width="13.1" height="17.7" rx="1.5" fill="#e8590c"><title>q12 Arneb: 12.85 seconds</title></rect>
+<rect x="540.7" y="268.9" width="13.1" height="69.1" rx="1.5" fill="#8a94a6"><title>q12 Trino: 50.28 seconds</title></rect>
+<text x="540.7" y="354" class="t" text-anchor="middle">q12</text>
+<text x="540.7" y="263.9" class="r" text-anchor="middle">3.9×</text>
+<rect x="568.1" y="321.7" width="13.1" height="16.3" rx="1.5" fill="#e8590c"><title>q13 Arneb: 11.87 seconds</title></rect>
+<rect x="582.2" y="255.9" width="13.1" height="82.1" rx="1.5" fill="#8a94a6"><title>q13 Trino: 59.71 seconds</title></rect>
+<text x="582.2" y="354" class="t" text-anchor="middle">q13</text>
+<text x="582.2" y="250.9" class="r" text-anchor="middle">5.0×</text>
+<rect x="609.5" y="324.1" width="13.1" height="13.9" rx="1.5" fill="#e8590c"><title>q14 Arneb: 10.10 seconds</title></rect>
+<rect x="623.6" y="277.0" width="13.1" height="61.0" rx="1.5" fill="#8a94a6"><title>q14 Trino: 44.38 seconds</title></rect>
+<text x="623.6" y="354" class="t" text-anchor="middle">q14</text>
+<text x="623.6" y="272.0" class="r" text-anchor="middle">4.4×</text>
+<rect x="651.0" y="322.9" width="13.1" height="15.1" rx="1.5" fill="#e8590c"><title>q15 Arneb: 10.95 seconds</title></rect>
+<rect x="665.1" y="245.4" width="13.1" height="92.6" rx="1.5" fill="#8a94a6"><title>q15 Trino: 67.35 seconds</title></rect>
+<text x="665.1" y="354" class="t" text-anchor="middle">q15</text>
+<text x="665.1" y="240.4" class="r" text-anchor="middle">6.2×</text>
+<rect x="692.5" y="324.2" width="13.1" height="13.8" rx="1.5" fill="#e8590c"><title>q16 Arneb: 10.05 seconds</title></rect>
+<rect x="706.5" y="269.6" width="13.1" height="68.4" rx="1.5" fill="#8a94a6"><title>q16 Trino: 49.71 seconds</title></rect>
+<text x="706.5" y="354" class="t" text-anchor="middle">q16</text>
+<text x="706.5" y="264.6" class="r" text-anchor="middle">4.9×</text>
+<rect x="733.9" y="301.7" width="13.1" height="36.3" rx="1.5" fill="#e8590c"><title>q17 Arneb: 26.42 seconds</title></rect>
+<rect x="748.0" y="211.6" width="13.1" height="126.4" rx="1.5" fill="#8a94a6"><title>q17 Trino: 91.92 seconds</title></rect>
+<text x="748.0" y="354" class="t" text-anchor="middle">q17</text>
+<text x="748.0" y="206.6" class="r" text-anchor="middle">3.5×</text>
+<rect x="775.4" y="281.8" width="13.1" height="56.2" rx="1.5" fill="#e8590c"><title>q18 Arneb: 40.86 seconds</title></rect>
+<rect x="789.5" y="217.1" width="13.1" height="120.9" rx="1.5" fill="#8a94a6"><title>q18 Trino: 87.93 seconds</title></rect>
+<text x="789.5" y="354" class="t" text-anchor="middle">q18</text>
+<text x="789.5" y="212.1" class="r" text-anchor="middle">2.2×</text>
+<rect x="816.8" y="323.9" width="13.1" height="14.1" rx="1.5" fill="#e8590c"><title>q19 Arneb: 10.26 seconds</title></rect>
+<rect x="830.9" y="267.5" width="13.1" height="70.5" rx="1.5" fill="#8a94a6"><title>q19 Trino: 51.25 seconds</title></rect>
+<text x="830.9" y="354" class="t" text-anchor="middle">q19</text>
+<text x="830.9" y="262.5" class="r" text-anchor="middle">5.0×</text>
+<rect x="858.3" y="320.9" width="13.1" height="17.1" rx="1.5" fill="#e8590c"><title>q20 Arneb: 12.43 seconds</title></rect>
+<rect x="872.4" y="247.4" width="13.1" height="90.6" rx="1.5" fill="#8a94a6"><title>q20 Trino: 65.90 seconds</title></rect>
+<text x="872.4" y="354" class="t" text-anchor="middle">q20</text>
+<text x="872.4" y="242.4" class="r" text-anchor="middle">5.3×</text>
+<rect x="899.7" y="249.4" width="13.1" height="88.6" rx="1.5" fill="#e8590c"><title>q21 Arneb: 64.43 seconds</title></rect>
+<rect x="913.8" y="123.3" width="13.1" height="214.7" rx="1.5" fill="#8a94a6"><title>q21 Trino: 156.17 seconds</title></rect>
+<text x="913.8" y="354" class="t" text-anchor="middle">q21</text>
+<text x="913.8" y="118.3" class="r" text-anchor="middle">2.4×</text>
+<rect x="941.2" y="329.7" width="13.1" height="8.3" rx="1.5" fill="#e8590c"><title>q22 Arneb: 6.07 seconds</title></rect>
+<rect x="955.3" y="285.9" width="13.1" height="52.1" rx="1.5" fill="#8a94a6"><title>q22 Trino: 37.90 seconds</title></rect>
+<text x="955.3" y="354" class="t" text-anchor="middle">q22</text>
+<text x="955.3" y="280.9" class="r" text-anchor="middle">6.2×</text>
+<text x="64" y="388" class="h">Peak memory<tspan class="m"> GB, whole cluster, lower is better</tspan></text>
+<line x1="64" x2="976" y1="622.0" y2="622.0" stroke="#e4e7eb"/>
+<text x="56" y="626.0" class="t" text-anchor="end">0</text>
+<line x1="64" x2="976" y1="567.0" y2="567.0" stroke="#e4e7eb"/>
+<text x="56" y="571.0" class="t" text-anchor="end">4</text>
+<line x1="64" x2="976" y1="512.0" y2="512.0" stroke="#e4e7eb"/>
+<text x="56" y="516.0" class="t" text-anchor="end">8</text>
+<line x1="64" x2="976" y1="457.0" y2="457.0" stroke="#e4e7eb"/>
+<text x="56" y="461.0" class="t" text-anchor="end">12</text>
+<line x1="64" x2="976" y1="402.0" y2="402.0" stroke="#e4e7eb"/>
+<text x="56" y="406.0" class="t" text-anchor="end">16</text>
+<rect x="70.6" y="615.5" width="13.1" height="6.5" rx="1.5" fill="#e8590c"><title>q01 Arneb: 0.47 GB, whole cluster</title></rect>
+<rect x="84.7" y="540.4" width="13.1" height="81.6" rx="1.5" fill="#8a94a6"><title>q01 Trino: 5.94 GB, whole cluster</title></rect>
+<text x="84.7" y="638" class="t" text-anchor="middle">q01</text>
+<text x="84.7" y="535.4" class="r" text-anchor="middle">0.08×</text>
+<rect x="112.1" y="609.7" width="13.1" height="12.3" rx="1.5" fill="#e8590c"><title>q02 Arneb: 0.90 GB, whole cluster</title></rect>
+<rect x="126.2" y="554.7" width="13.1" height="67.3" rx="1.5" fill="#8a94a6"><title>q02 Trino: 4.90 GB, whole cluster</title></rect>
+<text x="126.2" y="638" class="t" text-anchor="middle">q02</text>
+<text x="126.2" y="549.7" class="r" text-anchor="middle">0.18×</text>
+<rect x="153.5" y="595.1" width="13.1" height="26.9" rx="1.5" fill="#e8590c"><title>q03 Arneb: 1.96 GB, whole cluster</title></rect>
+<rect x="167.6" y="509.2" width="13.1" height="112.8" rx="1.5" fill="#8a94a6"><title>q03 Trino: 8.21 GB, whole cluster</title></rect>
+<text x="167.6" y="638" class="t" text-anchor="middle">q03</text>
+<text x="167.6" y="504.2" class="r" text-anchor="middle">0.24×</text>
+<rect x="195.0" y="609.3" width="13.1" height="12.7" rx="1.5" fill="#e8590c"><title>q04 Arneb: 0.92 GB, whole cluster</title></rect>
+<rect x="209.1" y="478.5" width="13.1" height="143.5" rx="1.5" fill="#8a94a6"><title>q04 Trino: 10.43 GB, whole cluster</title></rect>
+<text x="209.1" y="638" class="t" text-anchor="middle">q04</text>
+<text x="209.1" y="473.5" class="r" text-anchor="middle">0.09×</text>
+<rect x="236.5" y="600.8" width="13.1" height="21.2" rx="1.5" fill="#e8590c"><title>q05 Arneb: 1.54 GB, whole cluster</title></rect>
+<rect x="250.5" y="503.1" width="13.1" height="118.9" rx="1.5" fill="#8a94a6"><title>q05 Trino: 8.65 GB, whole cluster</title></rect>
+<text x="250.5" y="638" class="t" text-anchor="middle">q05</text>
+<text x="250.5" y="498.1" class="r" text-anchor="middle">0.18×</text>
+<rect x="277.9" y="616.7" width="13.1" height="5.3" rx="1.5" fill="#e8590c"><title>q06 Arneb: 0.39 GB, whole cluster</title></rect>
+<rect x="292.0" y="537.8" width="13.1" height="84.2" rx="1.5" fill="#8a94a6"><title>q06 Trino: 6.12 GB, whole cluster</title></rect>
+<text x="292.0" y="638" class="t" text-anchor="middle">q06</text>
+<text x="292.0" y="532.8" class="r" text-anchor="middle">0.06×</text>
+<rect x="319.4" y="602.9" width="13.1" height="19.1" rx="1.5" fill="#e8590c"><title>q07 Arneb: 1.39 GB, whole cluster</title></rect>
+<rect x="333.5" y="528.9" width="13.1" height="93.1" rx="1.5" fill="#8a94a6"><title>q07 Trino: 6.77 GB, whole cluster</title></rect>
+<text x="333.5" y="638" class="t" text-anchor="middle">q07</text>
+<text x="333.5" y="523.9" class="r" text-anchor="middle">0.21×</text>
+<rect x="360.8" y="608.3" width="13.1" height="13.7" rx="1.5" fill="#e8590c"><title>q08 Arneb: 1.00 GB, whole cluster</title></rect>
+<rect x="374.9" y="536.3" width="13.1" height="85.7" rx="1.5" fill="#8a94a6"><title>q08 Trino: 6.24 GB, whole cluster</title></rect>
+<text x="374.9" y="638" class="t" text-anchor="middle">q08</text>
+<text x="374.9" y="531.3" class="r" text-anchor="middle">0.16×</text>
+<rect x="402.3" y="595.7" width="13.1" height="26.3" rx="1.5" fill="#e8590c"><title>q09 Arneb: 1.91 GB, whole cluster</title></rect>
+<rect x="416.4" y="437.9" width="13.1" height="184.1" rx="1.5" fill="#8a94a6"><title>q09 Trino: 13.39 GB, whole cluster</title></rect>
+<text x="416.4" y="638" class="t" text-anchor="middle">q09</text>
+<text x="416.4" y="432.9" class="r" text-anchor="middle">0.14×</text>
+<rect x="443.7" y="584.6" width="13.1" height="37.4" rx="1.5" fill="#e8590c"><title>q10 Arneb: 2.72 GB, whole cluster</title></rect>
+<rect x="457.8" y="515.3" width="13.1" height="106.7" rx="1.5" fill="#8a94a6"><title>q10 Trino: 7.76 GB, whole cluster</title></rect>
+<text x="457.8" y="638" class="t" text-anchor="middle">q10</text>
+<text x="457.8" y="510.3" class="r" text-anchor="middle">0.35×</text>
+<rect x="485.2" y="612.0" width="13.1" height="10.0" rx="1.5" fill="#e8590c"><title>q11 Arneb: 0.73 GB, whole cluster</title></rect>
+<rect x="499.3" y="558.2" width="13.1" height="63.8" rx="1.5" fill="#8a94a6"><title>q11 Trino: 4.64 GB, whole cluster</title></rect>
+<text x="499.3" y="638" class="t" text-anchor="middle">q11</text>
+<text x="499.3" y="553.2" class="r" text-anchor="middle">0.16×</text>
+<rect x="526.6" y="597.1" width="13.1" height="24.9" rx="1.5" fill="#e8590c"><title>q12 Arneb: 1.81 GB, whole cluster</title></rect>
+<rect x="540.7" y="542.7" width="13.1" height="79.3" rx="1.5" fill="#8a94a6"><title>q12 Trino: 5.77 GB, whole cluster</title></rect>
+<text x="540.7" y="638" class="t" text-anchor="middle">q12</text>
+<text x="540.7" y="537.7" class="r" text-anchor="middle">0.31×</text>
+<rect x="568.1" y="606.6" width="13.1" height="15.4" rx="1.5" fill="#e8590c"><title>q13 Arneb: 1.12 GB, whole cluster</title></rect>
+<rect x="582.2" y="493.0" width="13.1" height="129.0" rx="1.5" fill="#8a94a6"><title>q13 Trino: 9.38 GB, whole cluster</title></rect>
+<text x="582.2" y="638" class="t" text-anchor="middle">q13</text>
+<text x="582.2" y="488.0" class="r" text-anchor="middle">0.12×</text>
+<rect x="609.5" y="600.5" width="13.1" height="21.5" rx="1.5" fill="#e8590c"><title>q14 Arneb: 1.56 GB, whole cluster</title></rect>
+<rect x="623.6" y="540.8" width="13.1" height="81.2" rx="1.5" fill="#8a94a6"><title>q14 Trino: 5.91 GB, whole cluster</title></rect>
+<text x="623.6" y="638" class="t" text-anchor="middle">q14</text>
+<text x="623.6" y="535.8" class="r" text-anchor="middle">0.26×</text>
+<rect x="651.0" y="614.5" width="13.1" height="7.5" rx="1.5" fill="#e8590c"><title>q15 Arneb: 0.54 GB, whole cluster</title></rect>
+<rect x="665.1" y="514.7" width="13.1" height="107.3" rx="1.5" fill="#8a94a6"><title>q15 Trino: 7.80 GB, whole cluster</title></rect>
+<text x="665.1" y="638" class="t" text-anchor="middle">q15</text>
+<text x="665.1" y="509.7" class="r" text-anchor="middle">0.07×</text>
+<rect x="692.5" y="595.1" width="13.1" height="26.9" rx="1.5" fill="#e8590c"><title>q16 Arneb: 1.96 GB, whole cluster</title></rect>
+<rect x="706.5" y="552.3" width="13.1" height="69.7" rx="1.5" fill="#8a94a6"><title>q16 Trino: 5.07 GB, whole cluster</title></rect>
+<text x="706.5" y="638" class="t" text-anchor="middle">q16</text>
+<text x="706.5" y="547.3" class="r" text-anchor="middle">0.39×</text>
+<rect x="733.9" y="598.8" width="13.1" height="23.2" rx="1.5" fill="#e8590c"><title>q17 Arneb: 1.69 GB, whole cluster</title></rect>
+<rect x="748.0" y="476.1" width="13.1" height="145.9" rx="1.5" fill="#8a94a6"><title>q17 Trino: 10.61 GB, whole cluster</title></rect>
+<text x="748.0" y="638" class="t" text-anchor="middle">q17</text>
+<text x="748.0" y="471.1" class="r" text-anchor="middle">0.16×</text>
+<rect x="775.4" y="565.9" width="13.1" height="56.1" rx="1.5" fill="#e8590c"><title>q18 Arneb: 4.08 GB, whole cluster</title></rect>
+<rect x="789.5" y="442.4" width="13.1" height="179.6" rx="1.5" fill="#8a94a6"><title>q18 Trino: 13.06 GB, whole cluster</title></rect>
+<text x="789.5" y="638" class="t" text-anchor="middle">q18</text>
+<text x="789.5" y="437.4" class="r" text-anchor="middle">0.31×</text>
+<rect x="816.8" y="610.8" width="13.1" height="11.2" rx="1.5" fill="#e8590c"><title>q19 Arneb: 0.82 GB, whole cluster</title></rect>
+<rect x="830.9" y="494.9" width="13.1" height="127.1" rx="1.5" fill="#8a94a6"><title>q19 Trino: 9.25 GB, whole cluster</title></rect>
+<text x="830.9" y="638" class="t" text-anchor="middle">q19</text>
+<text x="830.9" y="489.9" class="r" text-anchor="middle">0.09×</text>
+<rect x="858.3" y="603.6" width="13.1" height="18.4" rx="1.5" fill="#e8590c"><title>q20 Arneb: 1.34 GB, whole cluster</title></rect>
+<rect x="872.4" y="494.0" width="13.1" height="128.0" rx="1.5" fill="#8a94a6"><title>q20 Trino: 9.31 GB, whole cluster</title></rect>
+<text x="872.4" y="638" class="t" text-anchor="middle">q20</text>
+<text x="872.4" y="489.0" class="r" text-anchor="middle">0.14×</text>
+<rect x="899.7" y="555.2" width="13.1" height="66.8" rx="1.5" fill="#e8590c"><title>q21 Arneb: 4.86 GB, whole cluster</title></rect>
+<rect x="913.8" y="498.8" width="13.1" height="123.2" rx="1.5" fill="#8a94a6"><title>q21 Trino: 8.96 GB, whole cluster</title></rect>
+<text x="913.8" y="638" class="t" text-anchor="middle">q21</text>
+<text x="913.8" y="493.8" class="r" text-anchor="middle">0.54×</text>
+<rect x="941.2" y="611.7" width="13.1" height="10.3" rx="1.5" fill="#e8590c"><title>q22 Arneb: 0.75 GB, whole cluster</title></rect>
+<rect x="955.3" y="550.2" width="13.1" height="71.8" rx="1.5" fill="#8a94a6"><title>q22 Trino: 5.22 GB, whole cluster</title></rect>
+<text x="955.3" y="638" class="t" text-anchor="middle">q22</text>
+<text x="955.3" y="545.2" class="r" text-anchor="middle">0.14×</text>
+<text x="64" y="682" class="t">Coordinator + 2 workers per engine, same CPU caps and data. One run per query, 2026-12-26; cell-identical to Trino on all 22.</text>
+</svg>

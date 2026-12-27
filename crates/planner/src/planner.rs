@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{CatalogError, PlanError};
-use arneb_common::stack::{join_chain, planning_step};
+use arneb_common::stack::{join_chain, planning_step, step_with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_sql_parser::ast;
 
@@ -18,6 +18,7 @@ use crate::plan::{
 
 mod select_clauses;
 mod select_subquery;
+mod views;
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
 
@@ -59,8 +60,9 @@ pub struct QueryPlanner<'a> {
     /// `plan_query` call.
     cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
     /// How much the statement's plan has been copied. See
-    /// [`Self::copy_plan`].
-    copied_nodes: AtomicUsize,
+    /// [`Self::copy_plan`]. Shared with the planners of the views the
+    /// statement reads.
+    copied_nodes: Arc<AtomicUsize>,
     /// Literal arguments removed during planning leave no parameter node
     /// for the analyzer. Record their input types for Describe.
     literal_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
@@ -68,12 +70,16 @@ pub struct QueryPlanner<'a> {
     /// a registered catalog, so [`Self::collect_catalog_statistics`] cannot
     /// look them up by reference; the provider the resolver returned is
     /// asked when the scan is planned.
-    file_stats: std::sync::Mutex<
-        std::collections::HashMap<
-            arneb_common::types::TableReference,
-            arneb_catalog::TableStatistics,
+    file_stats: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                arneb_common::types::TableReference,
+                arneb_catalog::TableStatistics,
+            >,
         >,
     >,
+    /// The views being planned. See [`views`].
+    views: views::Views,
     /// The parallelism the cost model assumes, seeded into the statistics
     /// snapshot. See [`Self::with_planning_parallelism`].
     planning_parallelism: u64,
@@ -453,9 +459,10 @@ impl<'a> QueryPlanner<'a> {
             describing: false,
             declared_param_types: Default::default(),
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
-            copied_nodes: AtomicUsize::new(0),
+            copied_nodes: Arc::new(AtomicUsize::new(0)),
+            views: views::Views::default(),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
-            file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
+            file_stats: Default::default(),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
             distributed: false,
@@ -805,19 +812,16 @@ impl<'a> QueryPlanner<'a> {
                     keep,
                 })
             }
-            ast::Statement::CreateView { name, query, .. } => {
-                let plan = self.plan_query(query).await?;
-                Ok(LogicalPlan::CreateView {
-                    name: name.clone(),
-                    sql: format!(
-                        "{}",
-                        ast::Statement::Query {
-                            query: query.clone(),
-                            span: stmt.span(),
-                        }
-                    ),
-                    plan: Box::new(plan),
-                })
+            ast::Statement::CreateView {
+                name,
+                columns,
+                sql,
+                query,
+                or_replace,
+                ..
+            } => {
+                self.plan_create_view(name, columns, sql, query, *or_replace)
+                    .await
             }
             ast::Statement::DropView {
                 name, if_exists, ..
@@ -922,9 +926,14 @@ impl<'a> QueryPlanner<'a> {
     /// Copies a plan that the statement's plan reads more than once. Fails
     /// when the copies made so far are too large.
     fn copy_plan(&self, plan: &LogicalPlan) -> Result<LogicalPlan, PlanError> {
-        let nodes = PlanSize::of(plan).nodes;
-        check_copied_nodes(nodes + self.copied_nodes.fetch_add(nodes, Ordering::Relaxed))?;
+        self.count_nodes(plan)?;
         Ok(plan.clone())
+    }
+
+    /// Adds `plan` to what the statement repeats; fails past the limit.
+    fn count_nodes(&self, plan: &LogicalPlan) -> Result<(), PlanError> {
+        let nodes = PlanSize::of(plan).nodes;
+        check_copied_nodes(nodes + self.copied_nodes.fetch_add(nodes, Ordering::Relaxed))
     }
 
     /// Plan a QueryBody (SELECT or set operation) and its ORDER BY.
@@ -1249,7 +1258,8 @@ impl<'a> QueryPlanner<'a> {
             args,
             partition_by,
             order_by,
-            rows_frame,
+            ignore_nulls,
+            frame,
             ..
         } = call
         else {
@@ -1259,12 +1269,16 @@ impl<'a> QueryPlanner<'a> {
         let arity_ok = match upper.as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" => args.is_empty(),
             "COUNT" => args.len() <= 1,
-            "SUM" | "AVG" | "MIN" | "MAX" => args.len() == 1,
+            "SUM" | "AVG" | "MIN" | "MAX" | "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => {
+                args.len() == 1
+            }
+            "LAG" | "LEAD" => (1..=3).contains(&args.len()),
             _ => {
                 return Err(PlanError::UnsupportedExpression {
                     message: format!(
                         "window function {name} is not supported (supported: ROW_NUMBER, \
-                         RANK, DENSE_RANK, SUM, AVG, COUNT, MIN, MAX)"
+                         RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, \
+                         AVG, COUNT, MIN, MAX)"
                     ),
                     location: None,
                 })
@@ -1275,11 +1289,29 @@ impl<'a> QueryPlanner<'a> {
                 "wrong number of arguments to window function {name}"
             )));
         }
+        let lag = matches!(upper.as_str(), "LAG" | "LEAD");
+        if *ignore_nulls && !lag && !matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE") {
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} does not take IGNORE NULLS"
+            )));
+        }
+        // As in Trino.
+        if lag && order_by.is_empty() {
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} requires an ORDER BY in its OVER clause"
+            )));
+        }
+        if lag && frame.is_some() {
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} does not take a frame clause (ROWS/RANGE/GROUPS ...)"
+            )));
+        }
 
         let mut fn_args = Vec::with_capacity(args.len());
         for a in args {
             fn_args.push(self.plan_expr(a, ctx).await?);
         }
+        check_navigation_args(&upper, &fn_args, ctx)?;
         let mut fn_partition = Vec::with_capacity(partition_by.len());
         for p in partition_by {
             fn_partition.push(self.plan_expr(p, ctx).await?);
@@ -1297,7 +1329,8 @@ impl<'a> QueryPlanner<'a> {
             args: fn_args,
             partition_by: fn_partition,
             order_by: fn_order,
-            rows_frame: *rows_frame,
+            frame: frame.unwrap_or(ast::WindowFrame::Range),
+            ignore_nulls: *ignore_nulls,
             output_name: call.to_string(),
         })
     }
@@ -2698,6 +2731,18 @@ impl<'a> QueryPlanner<'a> {
                 let schema = table_provider.schema();
                 let qualifier = alias.as_deref().unwrap_or(&name.table);
 
+                if let Some(view) = table_provider.view() {
+                    let plan = step_with_room(Box::pin(self.plan_view(name, &view))).await?;
+                    let plan = apply_table_column_aliases(plan, column_aliases, qualifier)?;
+                    let qualifier = match alias {
+                        Some(alias) => Qualifier::from(alias.as_str()),
+                        None => self.table_qualifier(name),
+                    };
+                    let mut ctx = PlanningContext::new();
+                    ctx.add_table_columns(Some(qualifier), &plan.schema());
+                    return Ok((plan, ctx));
+                }
+
                 let properties = table_provider.properties();
                 // Identity on the server's root catalog manager; on a
                 // per-session view (Trino `X-Trino-Catalog`/`-Schema`) the
@@ -3060,14 +3105,23 @@ impl<'a> QueryPlanner<'a> {
                 })
             }
             ast::Expr::Cast {
-                expr, data_type, ..
+                expr,
+                data_type,
+                length,
+                ..
             } => {
-                if is_regclass_to_text(expr, data_type) {
-                    return Box::pin(self.plan_regclass_name(expr, ctx, node_span)).await;
-                }
+                let operand = if is_regclass_to_text(expr, data_type) {
+                    let name = Box::pin(self.plan_regclass_name(expr, ctx, node_span)).await?;
+                    if length.is_none() {
+                        return Ok(name);
+                    }
+                    name
+                } else {
+                    self.plan_expr(expr, ctx).await?
+                };
                 Ok(PlanExpr::Cast {
-                    expr: Box::new(self.plan_expr(expr, ctx).await?),
-                    data_type: data_type.clone(),
+                    expr: Box::new(operand),
+                    data_type: data_type.with_varchar_length(*length),
                     span: node_span,
                 })
             }
@@ -3341,7 +3395,7 @@ impl<'a> QueryPlanner<'a> {
                 data_type, expr, ..
             } => ColumnInfo {
                 name: format!("CAST({expr} AS {data_type})"),
-                data_type: data_type.clone(),
+                data_type: data_type.cast_result_type(),
                 nullable: true,
             },
             PlanExpr::CaseExpr { .. } => ColumnInfo {
@@ -3737,10 +3791,12 @@ fn aggregate_projection_on_empty(expr: &ast::Expr) -> Option<ast::Expr> {
         ast::Expr::Cast {
             expr,
             data_type,
+            length,
             span,
         } => Some(ast::Expr::Cast {
             expr: Box::new(aggregate_projection_on_empty(expr)?),
             data_type: data_type.clone(),
+            length: *length,
             span: *span,
         }),
         ast::Expr::IsNull { expr, span } => Some(ast::Expr::IsNull {
@@ -4040,7 +4096,8 @@ fn wrap_matching_cte_with_window(
                     args: vec![spec.cte_col.clone()],
                     partition_by: Vec::new(),
                     order_by: Vec::new(),
-                    rows_frame: false,
+                    frame: ast::WindowFrame::Range,
+                    ignore_nulls: false,
                     output_name: "__cte_max".to_string(),
                 }],
             },
@@ -4842,6 +4899,42 @@ fn srf_not_supported_here(name: &str, span: Option<arneb_sql_parser::Span>) -> P
     }
 }
 
+/// Checks the bucket count of NTILE and the offset of LAG / LEAD: integers,
+/// and the offset the same for every row, which bounds how far from the
+/// current row the operator has to look.
+fn check_navigation_args(
+    name: &str,
+    args: &[PlanExpr],
+    ctx: &PlanningContext,
+) -> Result<(), PlanError> {
+    let (what, arg) = match (name, args) {
+        ("NTILE", [buckets]) => ("the bucket count", buckets),
+        ("LAG" | "LEAD", [_, offset, ..]) => ("the offset", offset),
+        _ => return Ok(()),
+    };
+    let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+    let ty = crate::analyzer::plan_expr_type(arg, &schema);
+    if ty.as_ref().is_some_and(|t| {
+        !matches!(
+            t,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Null
+        )
+    }) {
+        return Err(PlanError::invalid_expression(format!(
+            "{what} of window function {name} must be an integer"
+        )));
+    }
+    let mut has_column = false;
+    crate::cost::visit_columns(arg, &mut |_, _| has_column = true);
+    if name != "NTILE" && has_column {
+        return Err(PlanError::UnsupportedExpression {
+            message: format!("{what} of window function {name} must be a constant, not a column"),
+            location: None,
+        });
+    }
+    Ok(())
+}
+
 /// Collects the window-function calls in `expr`.
 fn collect_window_calls<'e>(expr: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
     use ast::Expr as E;
@@ -5091,12 +5184,25 @@ fn resolve_group_by_ordinals(body: &ast::SelectBody) -> Result<Vec<ast::Expr>, P
     Ok(out)
 }
 
+/// The most grouping sets one `ROLLUP` may have. Each set is an aggregation
+/// of its own that carries its keys, their types and their output columns,
+/// so the plan grows with the square of the number of keys: about 30 MB
+/// here, but over 1 GB at 2000 keys, none of it on the memory pool.
+const MAX_GROUPING_SETS: usize = 256;
+
 fn rollup_group_by_keys(group_by: &[ast::Expr]) -> Result<Option<Vec<ast::Expr>>, PlanError> {
     let [ast::Expr::Function { name, args, .. }] = group_by else {
         return Ok(None);
     };
     if !name.eq_ignore_ascii_case("ROLLUP") {
         return Ok(None);
+    }
+    let grouping_sets = args.len() + 1;
+    if grouping_sets > MAX_GROUPING_SETS {
+        return Err(PlanError::invalid_expression(format!(
+            "ROLLUP over {} keys has {grouping_sets} grouping sets, the limit is {MAX_GROUPING_SETS}",
+            args.len()
+        )));
     }
     args.iter()
         .map(|arg| match arg {
@@ -5279,11 +5385,14 @@ fn write_ast_unqualified(out: &mut String, expr: &ast::Expr) {
             let _ = write!(out, "]");
         }
         ast::Expr::Cast {
-            expr, data_type, ..
+            expr,
+            data_type,
+            length,
+            ..
         } => {
             let _ = write!(out, "CAST(");
             write_ast_unqualified(out, expr);
-            let _ = write!(out, " AS {data_type})");
+            let _ = write!(out, " AS {})", data_type.with_varchar_length(*length));
         }
         ast::Expr::Case {
             operand,
@@ -6012,6 +6121,24 @@ mod tests {
 
             assert!(!root.source_fragments.is_empty(), "{sql}");
         }
+    }
+
+    /// #603: a ROLLUP's plan grows with the square of its keys.
+    #[tokio::test]
+    async fn a_rollup_has_a_grouping_set_limit() {
+        let rollup = |keys: usize| {
+            let keys: Vec<String> = (0..keys).map(|i| format!("k + {i}")).collect();
+            format!(
+                "SELECT count(*) FROM (VALUES (1), (2)) t(k) GROUP BY ROLLUP ({})",
+                keys.join(", ")
+            )
+        };
+        assert!(plan_sql(&rollup(MAX_GROUPING_SETS - 1)).await.is_ok());
+        let error = plan_sql(&rollup(MAX_GROUPING_SETS)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid expression: ROLLUP over 256 keys has 257 grouping sets, the limit is 256"
+        );
     }
 
     async fn plan_q15_with_cte_window_gate(enabled: bool) -> LogicalPlan {

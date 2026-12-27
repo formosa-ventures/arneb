@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use arneb_catalog::CatalogManager;
+use arneb_catalog::{CatalogManager, ViewDefinition};
 use arneb_common::error::{ArnebError, CatalogError};
 use arneb_common::memory_pool::MemoryReservation;
 use arneb_common::types::{ColumnInfo, TableReference};
@@ -34,6 +34,9 @@ struct TableMeta {
     table: String,
     /// Loaded only when the query touches a `columns` table.
     columns: Vec<ColumnInfo>,
+    /// Set for a view Arneb keeps: its query, `None` when the user may not
+    /// read the view.
+    view: Option<Option<String>>,
 }
 
 /// Lists the catalogs visible to Trino clients (registered ones the
@@ -185,21 +188,22 @@ async fn collect_tables(
                 cm.visible_table_names(catalog, &schema).await
             };
 
-            let schema_provider = if matches!(discovery, Discovery::BestEffort) {
-                let Some(provider) = provider.schema(&schema).await else {
-                    continue;
-                };
-
-                Some(provider)
-            } else {
-                None
+            let schema_provider = match discovery {
+                Discovery::BestEffort => provider.schema(&schema).await,
+                Discovery::Readable(_) => provider.try_schema(&schema).await?,
             };
+            let Some(schema_provider) = schema_provider else {
+                continue;
+            };
+
             tables.sort();
+            let views = schema_provider.views().await;
+
             for table in tables {
                 let columns = if !with_columns {
                     Vec::new()
-                } else if let Some(provider) = &schema_provider {
-                    let Some(table) = provider.table(&table).await else {
+                } else if matches!(discovery, Discovery::BestEffort) {
+                    let Some(table) = schema_provider.table(&table).await else {
                         continue;
                     };
                     table.schema()
@@ -209,10 +213,19 @@ async fn collect_tables(
                         .unwrap_or_default()
                 };
 
+                let view = views.get(&table).map(|view: &Arc<ViewDefinition>| {
+                    cm.may_read_view(catalog, &schema, &table)
+                        .then_some(view.sql.as_str())
+                });
+
                 if let Discovery::Readable(reservation) = discovery {
                     // The snapshot, builder strings and Arrow values overlap while building.
                     let name_bytes = catalog.len() + schema.len() + table.len();
                     let mut bytes = std::mem::size_of::<TableMeta>() + name_bytes;
+
+                    if let Some(Some(definition)) = &view {
+                        bytes += definition.len();
+                    }
 
                     for column in &columns {
                         bytes += std::mem::size_of::<ColumnInfo>() + name_bytes + column.name.len();
@@ -222,6 +235,7 @@ async fn collect_tables(
                 }
 
                 out.push(TableMeta {
+                    view: view.map(|sql: Option<&str>| sql.map(str::to_owned)),
                     catalog: catalog.clone(),
                     schema: schema.clone(),
                     table,
@@ -378,7 +392,10 @@ async fn virtual_catalogs(
                 s(catalog.clone()),
                 s(meta.schema.clone()),
                 s(meta.table.clone()),
-                s("BASE TABLE"),
+                s(match meta.view {
+                    Some(_) => "VIEW",
+                    None => "BASE TABLE",
+                }),
                 NULL_STR,
             ]);
         }
@@ -423,13 +440,24 @@ async fn virtual_catalogs(
         }
         info.register_table("columns", c.into_memory_table());
 
-        let views = TableBuilder::new(&[
+        let mut views = TableBuilder::new(&[
             "table_catalog",
             "table_schema",
             "table_name",
             "view_owner",
             "view_definition",
         ]);
+        for meta in &in_catalog {
+            if let Some(definition) = &meta.view {
+                views.push(vec![
+                    s(catalog.clone()),
+                    s(meta.schema.clone()),
+                    s(meta.table.clone()),
+                    NULL_STR,
+                    definition.clone().map_or(NULL_STR, s),
+                ]);
+            }
+        }
         info.register_table("views", views.into_memory_table());
 
         mem.register_schema(INFORMATION_SCHEMA, info);
@@ -492,7 +520,10 @@ fn jdbc_schema(
             s(meta.catalog.clone()),
             s(meta.schema.clone()),
             s(meta.table.clone()),
-            s("TABLE"),
+            s(match meta.view {
+                Some(_) => "VIEW",
+                None => "TABLE",
+            }),
             NULL_STR,
             NULL_STR,
             NULL_STR,

@@ -3071,7 +3071,10 @@ mod tests {
                 "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
                 "window frame",
             ),
-            ("SELECT lag(v) OVER (ORDER BY id) FROM w", "not supported"),
+            (
+                "SELECT percent_rank() OVER (ORDER BY id) FROM w",
+                "not supported",
+            ),
             ("SELECT id FROM w WHERE row_number() OVER () > 1", "window"),
         ] {
             let err = execute_query(sql, &cm, &reg, None, &pool)

@@ -872,10 +872,10 @@ fn recurse_remap(
             None,
         ),
 
-        L::CreateView { name, sql, plan } => (
+        L::CreateView { name, view, plan } => (
             L::CreateView {
                 name,
-                sql,
+                view,
                 plan: Box::new(transform(*plan, stats, config)),
             },
             None,
@@ -1077,9 +1077,9 @@ where
             table,
             source: Box::new(f(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(f(*plan)),
         },
         L::AssignUniqueId { input, id_column } => L::AssignUniqueId {
@@ -4697,7 +4697,7 @@ mod tests {
             }),
             Box::new(|query| LogicalPlan::CreateView {
                 name: name(),
-                sql: String::new(),
+                view: crate::plan::new_view_for_tests(),
                 plan: Box::new(query),
             }),
             Box::new(|query| LogicalPlan::ScalarSubquery {

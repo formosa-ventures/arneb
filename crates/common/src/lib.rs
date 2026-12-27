@@ -8,6 +8,7 @@ pub mod array_text;
 pub mod catalog_version;
 pub mod config;
 pub mod diagnostic;
+pub mod dialect;
 pub mod domain;
 pub mod duration;
 pub mod dynamic_filter;
@@ -27,9 +28,11 @@ pub mod stream;
 pub mod suggest;
 pub mod timestamp_text;
 pub mod types;
+pub mod varchar_length;
 
 pub use catalog_version::{spec_fingerprint, CatalogVersion};
 pub use config::ServerConfig;
+pub use dialect::SqlDialect;
 pub use domain::{
     bloom_dynamic_filter_enabled, BloomFilter, Domain, DomainSummary, DEFAULT_MAX_DISTINCT_VALUES,
     DYNAMIC_FILTER_LOG_TARGET,

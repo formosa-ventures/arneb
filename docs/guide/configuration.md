@@ -433,13 +433,15 @@ rather than failed. So a very small limit no longer fails a spilling
 `GROUP BY` or `ORDER BY`; a global aggregate such as `SELECT array_agg(x)`,
 which has no spill path, still does.
 
-**Aggregate state.** DISTINCT aggregates, and other aggregates that cannot
-take the batch-aware path, reserve their state (the groups and every
-distinct value) against the node's memory pool, and this state cannot spill.
+**Aggregate state.** Aggregates reserve their state (the groups, and every
+distinct value of a `DISTINCT` aggregate) against the node's memory pool.
+With `GROUP BY` the state spills. Without it, `COUNT`/`SUM`/`AVG(DISTINCT x)`
+spill when all aggregates of the query are over the same `x`; any other
+single group must fit.
 The pool is bounded whenever a spill budget is resolved: from
 `[memory] spill_budget_bytes`, or, with no explicit value, from the
 container's cgroup memory limit × `cgroup_ratio`. That makes it bounded by
-default in Docker and Kubernetes. There a large `COUNT(DISTINCT ..)` whose
+default in Docker and Kubernetes. There a single group whose
 state outgrows the budget fails with SQLSTATE `53200`
 (`EXCEEDED_LOCAL_MEMORY_LIMIT`), instead of growing until the container is
 OOM-killed. Raise the budget (or the container limit) if such queries need
@@ -659,7 +661,8 @@ allow_http = true
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
 (or a bearer token) in `user` and `password`, and a `storage` override like a
-Hive catalog. See [REST Catalog](/connectors/iceberg#rest-catalog).
+Hive catalog. `writes_enabled` (default `false`) is accepted for Iceberg REST
+catalogs only and has no effect yet. See [REST Catalog](/connectors/iceberg#rest-catalog).
 
 A PostgreSQL catalog takes `connection_url`, `user`, `password` and the pool/split
 knobs `max_connections`, `split_min_rows`, `max_splits`,

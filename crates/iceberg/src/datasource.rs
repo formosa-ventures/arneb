@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
@@ -36,7 +37,7 @@ use arneb_planner::PlanExpr;
 use crate::catalog::{METADATA_LOCATION_PARAM, SNAPSHOT_ID_PROP};
 use crate::deletes::{drop_deleted, DeleteReader, Deletes, LiveFile, ScanFile, ScanPlan};
 use crate::manifest::{read_manifest, read_manifest_list, DataFileContent, EntryStatus};
-use crate::metadata::TableMetadata;
+use crate::metadata::{PartitionField, TableMetadata};
 
 /// Manifests fetched concurrently during scan planning.
 const MANIFEST_FETCH_CONCURRENCY: usize = 8;
@@ -214,6 +215,10 @@ pub struct IcebergDataSource {
     files: Vec<ScanFile>,
     /// Shared by every partition of the scan.
     deletes: Deletes,
+    /// Partition specs of the files, by ID.
+    partition_specs: HashMap<i32, Vec<PartitionField>>,
+    /// Files the filters ruled out so far, for the `arneb::profile` event.
+    skipped: Vec<AtomicBool>,
     splits_per_file: usize,
 }
 
@@ -232,6 +237,8 @@ impl IcebergDataSource {
         Self {
             storage,
             deletes,
+            partition_specs: metadata.partition_specs.clone(),
+            skipped: files.iter().map(|_| AtomicBool::new(false)).collect(),
             columns,
             field_ids,
             name_mapping,
@@ -251,6 +258,22 @@ impl fmt::Debug for IcebergDataSource {
             .field("columns", &self.columns.len())
             .field("splits_per_file", &self.splits_per_file)
             .finish()
+    }
+}
+
+impl Drop for IcebergDataSource {
+    fn drop(&mut self) {
+        let skipped = self.skipped.iter().filter(|s| s.load(Ordering::Relaxed));
+        let skipped = skipped.count();
+        if skipped > 0 {
+            tracing::info!(
+                target: "arneb::profile",
+                op = "IcebergScan",
+                files = self.files.len(),
+                skipped_files = skipped,
+                "files the filters ruled out were not opened"
+            );
+        }
     }
 }
 
@@ -284,6 +307,10 @@ impl FileColumnMap {
 impl DataSource for IcebergDataSource {
     fn schema(&self) -> Vec<ColumnInfo> {
         self.columns.clone()
+    }
+
+    fn uses_skip_filters(&self) -> bool {
+        true
     }
 
     fn partition_count(&self) -> usize {
@@ -322,6 +349,21 @@ impl DataSource for IcebergDataSource {
         )?;
         let file = &self.files[file_idx];
         let uri = &file.uri;
+
+        // The scan keeps the partition, empty, so every node numbers them
+        // alike.
+        let column = |index: usize| {
+            let id = *self.field_ids.get(index)?;
+            Some((id, self.columns[index].data_type.clone()))
+        };
+        let spec = self.partition_specs.get(&file.contents.spec_id);
+        let spec = spec.map_or(&[][..], Vec::as_slice);
+        if file.contents.rule_out(ctx, &column, spec) {
+            debug!(path = %uri, split_idx, "skipped file: ruled out by its manifest entry");
+            self.skipped[file_idx].store(true, Ordering::Relaxed);
+            return Ok(stream_from_batches(output_schema, vec![]));
+        }
+
         let reader = DeleteReader {
             storage: &self.storage,
             name_mapping: &self.name_mapping,

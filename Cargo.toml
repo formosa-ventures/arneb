@@ -21,7 +21,8 @@ toml = "1.0"
 tracing = "0.1"
 
 # Arrow columnar format
-arrow = { version = "60", default-features = false }
+# `chrono-tz`: `TIMESTAMP WITH TIME ZONE` is in the zone named `UTC`.
+arrow = { version = "60", default-features = false, features = ["chrono-tz"] }
 arrow-csv = { version = "60", default-features = false }
 arrow-json = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "object_store", "zstd", "lz4", "brotli", "flate2", "flate2-zlib-rs"] }

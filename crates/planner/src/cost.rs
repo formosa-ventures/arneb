@@ -967,7 +967,7 @@ fn key_source(group_by: &[PlanExpr], index: Option<usize>) -> Option<usize> {
     }
 }
 
-fn visit_columns<F>(expr: &PlanExpr, callback: &mut F)
+pub(crate) fn visit_columns<F>(expr: &PlanExpr, callback: &mut F)
 where
     F: FnMut(&str, usize),
 {
@@ -2853,7 +2853,8 @@ mod tests {
                         asc: true,
                         nulls_first: false,
                     }],
-                    rows_frame: false,
+                    frame: arneb_sql_parser::ast::WindowFrame::Range,
+                    ignore_nulls: false,
                     output_name: "id".to_string(),
                 }],
             };

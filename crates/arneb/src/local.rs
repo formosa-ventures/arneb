@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider};
+use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider, ViewDefinition};
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::file::{FileConnectorFactory, FileSchema};
 use arneb_connectors::files::FilesConnectorFactory;
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
+use arneb_connectors::relation_errors::is_a_table;
 use arneb_connectors::{ConnectorFactory, DDLProvider, StorageRegistry};
 use arneb_execution::DataSource;
 use async_trait::async_trait;
@@ -81,6 +82,12 @@ impl LocalTables {
         self.db.as_ref().is_some_and(|db| db.has_table(name))
     }
 
+    /// Whether `CREATE VIEW` made a view of that name, in the open database
+    /// or, without one, in memory.
+    pub(crate) fn has_view(&self, name: &str) -> bool {
+        self.memory.has_view(name) || self.db.as_ref().is_some_and(|db| db.has_view(name))
+    }
+
     pub(crate) async fn has_file_table(&self, name: &str) -> bool {
         FileSchema::new(Arc::clone(&self.files))
             .table(name)
@@ -140,7 +147,18 @@ impl SchemaProvider for LocalSchema {
         if let Some(table) = self.0.db.as_ref().and_then(|db| db.table(name)) {
             return Some(table);
         }
+        if let Some(view) = self.0.db.as_ref().and_then(|db| db.view(name)) {
+            return Some(view);
+        }
         FileSchema::new(Arc::clone(&self.0.files)).table(name).await
+    }
+
+    async fn views(&self) -> HashMap<String, Arc<ViewDefinition>> {
+        let mut views = self.0.memory.views().await;
+        if let Some(db) = &self.0.db {
+            views.extend(db.views());
+        }
+        views
     }
 
     fn canonical_name(&self) -> Option<String> {
@@ -288,6 +306,28 @@ impl LocalDdl {
 }
 
 impl DDLProvider for LocalDdl {
+    fn create_view(
+        &self,
+        name: &TableReference,
+        view: ViewDefinition,
+        or_replace: bool,
+    ) -> Result<(), ConnectorError> {
+        match self.new_table(name)? {
+            Target::Memory(memory) => memory.create_view(name, view, or_replace),
+            Target::Db(db) => db.create_view(name, view, or_replace),
+        }
+    }
+
+    fn drop_view(&self, name: &TableReference) -> Result<(), ConnectorError> {
+        if self.tables.files.table_path(&name.table).is_some() {
+            return Err(is_a_table(name));
+        }
+        match self.target(name)? {
+            Target::Memory(memory) => memory.drop_view(name),
+            Target::Db(db) => db.drop_view(name),
+        }
+    }
+
     fn create_table(
         &self,
         table: &TableReference,

@@ -257,7 +257,7 @@ subscripts, field access, untyped literals) and
   right.
 - **Averages of decimals keep the column's scale** (Trino's rule), so
   Metabase shows `151219.54` where PostgreSQL shows `151219.5376…`.
-- **No views or constraints in the catalog.** `views`, primary and foreign
+- **No constraints in the catalog.** Primary and foreign
   keys are always empty, so Metabase finds no keys and no table
   relationships; set them in the table metadata settings.
 - **No row counts.** `pg_stat_user_tables.n_live_tup` is 0, so Metabase
@@ -294,9 +294,10 @@ subscripts, field access, untyped literals) and
     `key_column_usage`, and can join `pg_catalog` tables. They describe the
     session's catalog only (PostgreSQL's current database; set
     `search_path` to `catalog.schema` to switch). `columns` reports
-    PostgreSQL's `data_type` and `udt_name` spellings. `views`,
-    `table_constraints` and `key_column_usage` are always empty, and every
-    table is a `BASE TABLE`; listing Arneb views there is a follow-up.
+    PostgreSQL's `data_type` and `udt_name` spellings. `views` lists the
+    views made with `CREATE VIEW`; those of a PostgreSQL or MySQL catalog
+    are a `BASE TABLE`, as their tables are. `table_constraints` and
+    `key_column_usage` are always empty.
   - These work: joins, filters, unqualified names, `'name'::regclass`,
     `= ANY (ARRAY[...])`, and the
     [catalog functions](/sql/functions#postgresql-catalog-functions).

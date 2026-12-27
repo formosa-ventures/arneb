@@ -266,8 +266,9 @@ impl QueryCoordinator {
             .retry
             .filter(|_: &QueryRetry| sink.can_replay() && !plan.writes_data());
 
-        // Attempts run sequentially. The root may wait for downstream
-        // capacity while holding the exclusive borrow of its sink.
+        // Shared by the attempts, which run one after the other: the lock is
+        // never contended. A run dropped while it waits for the sink lets
+        // go of it.
         let sink = tokio::sync::Mutex::new(sink);
         with_query_retry(retry, &self.node_registry, || {
             self.execute_once(&plan, exec_ctx, Some(&sink))
@@ -412,11 +413,12 @@ impl QueryCoordinator {
         let worker_ids: Vec<String> = workers.iter().map(|w| w.worker_id.clone()).collect();
         let run = async {
             // q21 SF30 fix: the root fragment is consumed by the coordinator's own
-            // root plan. Its producers must_drain unless that root can early-stop
-            // (a top-level LIMIT short-circuit); otherwise a mid-stream consumer
-            // drop is a silent truncation and must fail loud.
-            let root_must_drain = !root_fragment.root.may_stop_input_early();
+            // root plan, whose own output is read to its end. The producers of a
+            // child must_drain unless that plan may stop the child's exchange
+            // early (a LIMIT short-circuit); otherwise a mid-stream consumer drop
+            // is a silent truncation and must fail loud.
             for child in &root_fragment.source_fragments {
+                let root_must_drain = !root_fragment.root.may_stop_exchange_early(child.id, false);
                 execute_child_on_worker(
                     child,
                     &workers,
@@ -563,13 +565,14 @@ impl QueryCoordinator {
                 let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
                 return Ok::<_, ExecutionError>((batches, rows));
             };
-            let mut sink = sink.lock().await;
             let mut rows = 0;
             while let Some(batch) = futures::StreamExt::next(&mut stream).await {
                 let batch = batch.map_err(collected)?;
                 rows += batch.num_rows();
-
+                let mut sink = sink.lock().await;
                 sink.push(batch);
+                // Not read from the workers until the sink has room, so
+                // their output buffers fill and hold the stages back.
                 sink.ready().await;
             }
             Ok((Vec::new(), rows))
@@ -1000,7 +1003,8 @@ async fn execute_child_on_worker(
     // q21 SF30 fix: true when THIS fragment's own consumer must drain it fully
     // (so a mid-stream consumer drop = silent truncation → fail loud). Set on
     // this fragment's task descriptors; computed by the caller from the
-    // consumer's root via `may_stop_input_early`.
+    // consumer's root via `may_stop_exchange_early`. When false, this fragment
+    // may be stopped, and then stops what it streams from its own children.
     consumer_must_drain: bool,
     // How many tasks consume this fragment's output: a broadcast producer
     // frees its buffer once all of them have read it (#181).
@@ -1018,11 +1022,23 @@ async fn execute_child_on_worker(
     let (task_count, scan_task_count) =
         fragment_task_counts(fragment, workers.len(), data_parallel_scan_enabled());
 
+    // A task whose reader is gone stops, except one with a broadcast output:
+    // that runs to its end, whoever still reads it.
+    let output_may_stop = !consumer_must_drain
+        && !matches!(
+            fragment.output_partitioning,
+            arneb_planner::PartitioningScheme::Broadcast
+        );
+
     // Recursively execute children first. A child's consumer is THIS fragment,
-    // so its producers must_drain unless this fragment can legitimately
-    // early-stop (a Limit-rooted consumer); every other operator drains fully.
-    let child_must_drain = !fragment.root.may_stop_input_early();
+    // so its producers must_drain unless this fragment may legitimately stop
+    // that child's exchange early: a LIMIT reads from it, here or, when this
+    // fragment's output may stop, in a fragment above. What a join builds from,
+    // a sort or an aggregate reads is drained fully in either case.
     for child in &fragment.source_fragments {
+        let child_must_drain = !fragment
+            .root
+            .may_stop_exchange_early(child.id, output_may_stop);
         step_with_room(Box::pin(execute_child_on_worker(
             child,
             workers,
@@ -3237,9 +3253,144 @@ mod explain_on_a_cluster {
             .map(|(_, batches)| batches)
         }
 
+        async fn run_into(&self, sql: &str, sink: &mut dyn BatchSink) -> Result<(), ArnebError> {
+            let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+            arneb_engine::execute_query_capped(
+                sql,
+                &self.cm,
+                &self.registry,
+                Some(&self.coordinator),
+                &pool,
+                None,
+                Some(arneb_engine::RowCap {
+                    rows: usize::MAX,
+                    sink,
+                }),
+                Default::default(),
+            )
+            .await
+            .map(|_| ())
+        }
+
         fn tasks(&self) -> usize {
             self.tasks.load(Ordering::SeqCst)
         }
+    }
+
+    /// A sink that needs a moment for each batch.
+    #[derive(Default)]
+    struct SlowSink {
+        rows: usize,
+        pushes: usize,
+        /// Batches taken since the query last waited.
+        waiting: usize,
+        most_waiting: usize,
+        /// While set, the sink never becomes ready; cleared by a reset
+        /// after the first push.
+        stuck: bool,
+        /// Told about the first push.
+        pushed: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl BatchSink for SlowSink {
+        fn push(&mut self, batch: RecordBatch) {
+            self.rows += batch.num_rows();
+            self.pushes += 1;
+            self.waiting += 1;
+            self.most_waiting = self.most_waiting.max(self.waiting);
+            if let Some(pushed) = self.pushed.take() {
+                let _ = pushed.send(());
+            }
+        }
+
+        fn reset(&mut self) {
+            if self.pushes > 0 {
+                self.stuck = false;
+            }
+            self.rows = 0;
+            self.waiting = 0;
+        }
+
+        fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(async {
+                if self.stuck {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                self.waiting = 0;
+            })
+        }
+    }
+
+    /// A distributed query waits for its sink after every batch, as a local
+    /// one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_sink_holds_a_distributed_query_back() {
+        let cluster = Cluster::start().await;
+        let mut sink = SlowSink::default();
+        cluster
+            .run_into("SELECT a.v FROM t a JOIN t b ON a.k = b.k", &mut sink)
+            .await
+            .unwrap();
+        assert!(cluster.tasks() > 0, "the query did not reach the workers");
+        assert_eq!(sink.rows, 100_000);
+        assert!(sink.pushes > 1, "one batch shows nothing");
+        assert_eq!(sink.most_waiting, 1);
+    }
+
+    /// Runs a query into a sink that gets stuck on its first batch, and
+    /// loses a worker while the query waits for it.
+    async fn lose_a_worker_while_the_sink_is_stuck(
+        retry: Option<QueryRetry>,
+    ) -> (Result<(), ArnebError>, SlowSink) {
+        let mut cluster = Cluster::start().await;
+        cluster.coordinator.retry = retry;
+        let (pushed, first_push) = tokio::sync::oneshot::channel();
+        let mut sink = SlowSink {
+            stuck: true,
+            pushed: Some(pushed),
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let lose = async {
+                first_push.await.unwrap();
+                cluster
+                    .coordinator
+                    .node_registry
+                    .mark_dead("worker-1", "test");
+            };
+            let run = cluster.run_into("SELECT k, v FROM t", &mut sink);
+            tokio::join!(run, lose).0
+        })
+        .await
+        .expect("the wait for the sink hid the lost worker");
+        (result, sink)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_worker_ends_a_query_that_waits_for_its_sink() {
+        let (result, _) = lose_a_worker_while_the_sink_is_stuck(None).await;
+        assert!(
+            matches!(
+                &result,
+                Err(ArnebError::Execution(ExecutionError::WorkerLost { worker_id, .. }))
+                    if worker_id == "worker-1"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// The run that ended while it waited gives the sink back, so the
+    /// re-run can reset it and use it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_query_that_waited_for_its_sink_is_retried() {
+        let retry = QueryRetry {
+            max_retries: 1,
+            initial_delay: std::time::Duration::from_millis(10),
+        };
+        let (result, sink) = lose_a_worker_while_the_sink_is_stuck(Some(retry)).await;
+        result.unwrap();
+        assert_eq!(sink.rows, 1000);
     }
 
     fn text(batches: &[RecordBatch]) -> String {

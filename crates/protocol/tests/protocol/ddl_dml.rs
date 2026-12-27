@@ -198,14 +198,20 @@ async fn bad_writes_fail_with_user_error_codes() {
         ("CREATE TABLE w (a BIGINT)", "42P07", "already exists"),
         ("DROP TABLE missing", "42P01", "missing"),
         ("INSERT INTO missing VALUES (1)", "42P01", "missing"),
+        ("CREATE VIEW w AS SELECT 1 AS x", "42P07", "already exists"),
+        ("DROP VIEW w", "42809", "is a table"),
+        ("DROP VIEW missing", "42P01", "missing"),
+        (
+            "CREATE VIEW v AS SELECT id, id FROM w",
+            "42P17",
+            "two columns named id",
+        ),
     ];
     for (sql, code, text) in cases {
         let (got, message) = failure(&client, sql).await;
         assert_eq!(got, code, "{sql}: {message}");
         assert!(message.contains(text), "{sql}: {message}");
     }
-    let (_, message) = failure(&client, "CREATE VIEW v AS SELECT 1").await;
-    assert!(message.contains("not supported yet"), "{message}");
     // None of the failed writes left a row behind.
     assert_eq!(select(&client, "SELECT count(*) FROM w").await, [["0"]]);
 }
@@ -236,4 +242,78 @@ async fn a_schema_in_the_name_is_where_the_table_goes() {
     // A schema the catalog does not have is refused, not created.
     let (code, _) = failure(&client, "CREATE TABLE memory.nope.t (id BIGINT)").await;
     assert_ne!(code, "XX000");
+}
+
+/// Views over both protocols' statements, and where PostgreSQL clients look
+/// for them.
+#[tokio::test]
+async fn views_are_created_listed_and_dropped() {
+    let client = client().await;
+    tag(&client, "CREATE TABLE t AS SELECT 1 AS id, TRUE AS on").await;
+    tag(&client, "CREATE VIEW v AS SELECT id FROM t WHERE on = 't'").await;
+    client
+        .execute("CREATE VIEW s2.w AS SELECT id + 1 AS id FROM v", &[])
+        .await
+        .unwrap();
+    // `v` is looked up where it was when `w` was created.
+    tag(&client, "SET search_path TO s2").await;
+    assert_eq!(select(&client, "SELECT id FROM w").await, [["2"]]);
+    tag(&client, "SET search_path TO \"default\"").await;
+    let row = client
+        .query_one("SELECT id FROM s2.w WHERE id > $1", &[&0i64])
+        .await
+        .unwrap();
+    assert_eq!(row.len(), 1);
+
+    assert_eq!(
+        select(
+            &client,
+            "SELECT table_schema, table_name, table_type FROM information_schema.tables \
+             ORDER BY 1, 2"
+        )
+        .await,
+        [
+            ["default", "t", "BASE TABLE"],
+            ["default", "v", "VIEW"],
+            ["s2", "w", "VIEW"],
+        ]
+    );
+    assert_eq!(
+        select(
+            &client,
+            "SELECT table_name, view_definition FROM information_schema.views ORDER BY 1"
+        )
+        .await,
+        [
+            ["v", "SELECT id FROM t WHERE on = 't'"],
+            ["w", "SELECT id + 1 AS id FROM v"],
+        ]
+    );
+    assert_eq!(
+        select(
+            &client,
+            "SELECT c.relname, c.relkind, a.attname FROM pg_class c \
+             JOIN pg_attribute a ON a.attrelid = c.oid \
+             WHERE c.relname IN ('t', 'v', 'w') AND a.attnum = 1 ORDER BY 1"
+        )
+        .await,
+        [["t", "r", "id"], ["v", "v", "id"], ["w", "v", "id"]]
+    );
+    assert_eq!(
+        select(&client, "SELECT viewname FROM pg_views ORDER BY 1").await,
+        [["v"], ["w"]]
+    );
+    assert_eq!(
+        select(
+            &client,
+            "SELECT tablename FROM pg_tables WHERE schemaname IN ('default', 's2')"
+        )
+        .await,
+        [["t"]]
+    );
+    tag(&client, "DROP VIEW s2.w").await;
+    tag(&client, "DROP VIEW v").await;
+    assert!(select(&client, "SELECT viewname FROM pg_views")
+        .await
+        .is_empty());
 }

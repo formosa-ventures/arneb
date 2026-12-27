@@ -612,19 +612,8 @@ impl ConnectionHandler {
             });
         }
 
-        // In $1 + $2 a declared float can determine the other input's
-        // precision, including for text and NULL parameters.
-        let has_declared_float = portal
-            .statement
-            .parameter_types
-            .iter()
-            .any(|ty: &Option<Type>| matches!(ty, Some(Type::FLOAT4 | Type::FLOAT8)));
-
-        let needs_inference = (0..portal.parameter_len()).any(|i: usize| {
-            declared_type(&portal.statement, i).is_none()
-                && (has_declared_float
-                    || (portal.parameter_format.is_binary(i) && portal.parameters[i].is_some()))
-        });
+        let needs_inference = (0..portal.parameter_len())
+            .any(|i: usize| declared_type(&portal.statement, i).is_none());
 
         // Reuse the description for input and result types. Keep the
         // planner future off the Execute stack.
@@ -851,7 +840,15 @@ fn extract_params(
                 .or_else(|| {
                     inferred.get(i).filter(|ty: &&Type| {
                         portal.parameter_format.is_binary(i)
-                            || matches!(**ty, Type::FLOAT4 | Type::FLOAT8)
+                            || matches!(
+                                **ty,
+                                Type::FLOAT4
+                                    | Type::FLOAT8
+                                    | Type::NUMERIC
+                                    | Type::INT2
+                                    | Type::INT4
+                                    | Type::INT8
+                            )
                     })
                 })
                 .unwrap_or(&Type::UNKNOWN);

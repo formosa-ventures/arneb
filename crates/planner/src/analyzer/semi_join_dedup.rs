@@ -228,9 +228,9 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             table,
             source: Box::new(rewrite(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(rewrite(*plan)),
         },
         // Leaves and non-recursive variants.
@@ -646,7 +646,7 @@ mod tests {
                 "CREATE VIEW",
                 LogicalPlan::CreateView {
                     name: table(),
-                    sql: String::new(),
+                    view: crate::plan::new_view_for_tests(),
                     plan: Box::new(semi_join_over_a_joined_build()),
                 },
             ),

@@ -558,7 +558,8 @@ impl PlanningContext {
     /// Whether two window functions are the same one.
     pub(super) fn same_window(&self, a: &WindowFunctionDef, b: &WindowFunctionDef) -> bool {
         a.name == b.name
-            && a.rows_frame == b.rows_frame
+            && a.frame == b.frame
+            && a.ignore_nulls == b.ignore_nulls
             && self.same_list(&a.args, &b.args)
             && self.same_over(a, b)
     }
@@ -793,7 +794,8 @@ impl PlanningContext {
                     args: lower_all(&window.args)?,
                     partition_by: lower_all(&window.partition_by)?,
                     order_by,
-                    rows_frame: window.rows_frame,
+                    frame: window.frame,
+                    ignore_nulls: window.ignore_nulls,
                     output_name: window.output_name.clone(),
                 });
             }

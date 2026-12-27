@@ -467,6 +467,37 @@ mod tests {
     }
 
     #[test]
+    fn window_null_treatment_and_frame_survive_display() {
+        for (sql, written) in [
+            (
+                "lag(x) IGNORE NULLS OVER (ORDER BY y)",
+                "lag(x) IGNORE NULLS OVER (ORDER BY y)",
+            ),
+            (
+                "lag(x) RESPECT NULLS OVER (ORDER BY y)",
+                "lag(x) OVER (ORDER BY y)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS UNBOUNDED PRECEDING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
+            ),
+        ] {
+            let stmt = parse(&format!("SELECT {sql} FROM t")).unwrap();
+            let Statement::Query { query, .. } = stmt else {
+                panic!("expected Query");
+            };
+            match &select_body(&query).projection[0] {
+                SelectItem::UnnamedExpr(expr) => assert_eq!(expr.to_string(), written),
+                other => panic!("expected an expression, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn parse_function_distinct() {
         let stmt = parse("SELECT COUNT(DISTINCT x) FROM t").unwrap();
         let Statement::Query { query, .. } = stmt else {
@@ -799,6 +830,19 @@ mod tests {
     fn parse_create_view() {
         let stmt = parse("CREATE VIEW v AS SELECT 1").unwrap();
         assert!(matches!(stmt, Statement::CreateView { .. }));
+        let stmt = parse("CREATE OR REPLACE VIEW s.v (a, \"B c\") AS SELECT  x,y FROM t").unwrap();
+        let Statement::CreateView {
+            columns,
+            sql,
+            or_replace,
+            ..
+        } = stmt
+        else {
+            panic!("expected CreateView, got {stmt:?}");
+        };
+        assert_eq!(columns, ["a", "B c"]);
+        assert_eq!(sql, "SELECT x, y FROM t");
+        assert!(or_replace);
     }
 
     #[test]

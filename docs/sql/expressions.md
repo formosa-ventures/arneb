@@ -107,6 +107,11 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
   taken as UTC. `TIMESTAMP '2026-01-01 08:00:00 +08:00'` and
   `TIMESTAMP '2026-01-01 00:00:00 UTC'` are the same `TIMESTAMP WITH TIME
   ZONE` value; it is held, and shown, in UTC.
+- Timestamps read from files keep their unit: milliseconds, microseconds or
+  nanoseconds. Different units compare exactly, and the finer unit is used
+  where two meet in `CASE`, `COALESCE` or a `UNION`. Nanoseconds reach only
+  from 1677 to 2262: a column value outside that range next to a nanosecond
+  column is an error, a literal is just an earlier or later date.
 
 ## Logical Operators
 
@@ -192,6 +197,14 @@ literal or comes from a column: an integer out of range
 not a number or date (`CAST('abc' AS INTEGER)`, `CAST('1998-13-45' AS DATE)`),
 or NaN and infinity cast to an integer. `TRY(CAST(...))`, or its shorthand
 `TRY_CAST(x AS type)`, returns `NULL` for just the rows that fail.
+
+A string cast to `VARCHAR(n)` keeps its first `n` characters, so
+`CAST('abcdef' AS VARCHAR(3))` is `abc`. The text of any other value has to
+fit: `CAST(12345 AS VARCHAR(3))` is an error. The length only counts in a cast:
+the column a query returns is a `VARCHAR` without a length, and the length of a
+`VARCHAR(n)` column in `CREATE TABLE` is not enforced. A literal such as
+`CHAR 'ab'` is as long as its text; in a cast, `CHAR` without a length is
+`CHAR(1)`.
 
 A cast is evaluated only on the rows the result depends on, where Arneb can
 tell which those are: the right side of `AND` / `OR` sees only the rows the

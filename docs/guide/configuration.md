@@ -615,7 +615,8 @@ allow_http = true
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
 (or a bearer token) in `user` and `password`, and a `storage` override like a
-Hive catalog. See [REST Catalog](/connectors/iceberg#rest-catalog).
+Hive catalog. `writes_enabled` (default `false`) is accepted for Iceberg REST
+catalogs only and has no effect yet. See [REST Catalog](/connectors/iceberg#rest-catalog).
 
 A PostgreSQL catalog takes `connection_url`, `user`, `password` and the pool/split
 knobs `max_connections`, `split_min_rows`, `max_splits`,

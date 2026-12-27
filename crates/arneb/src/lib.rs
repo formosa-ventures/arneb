@@ -557,6 +557,9 @@ impl Connection {
     /// tables, database tables and registered files share one namespace.
     async fn check_free(&self, name: &str, kind: Kind) -> Result<()> {
         let tables = &self.inner.tables;
+        if tables.has_view(name) {
+            return Err(Error::Invalid(format!("{name} is a view already")));
+        }
         let taken = if tables.has_db_table(name) {
             Some("database")
         } else {

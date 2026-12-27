@@ -455,9 +455,9 @@ fn recurse_children<F: FnMut(LogicalPlan) -> LogicalPlan>(
             table,
             source: Box::new(f(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(f(*plan)),
         },
         L::TableScan { .. }

@@ -1231,9 +1231,9 @@ fn remove_dynamic_filter_consumers_for_join(
             predicate,
             keep,
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(remove_dynamic_filter_consumers_for_join(*plan, producers)),
         },
         L::DropView { name, if_exists } => L::DropView { name, if_exists },
@@ -4078,9 +4078,9 @@ fn recurse_avg_children(plan: LogicalPlan) -> LogicalPlan {
             table,
             source: Box::new(rewrite_avg_for_split(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(rewrite_avg_for_split(*plan)),
         },
         L::CreateTable { .. } | L::DropTable { .. } | L::DeleteFrom { .. } | L::DropView { .. } => {
@@ -5332,7 +5332,8 @@ mod tests {
                 args: vec![column(1, "total_revenue")],
                 partition_by: Vec::new(),
                 order_by: Vec::new(),
-                rows_frame: false,
+                frame: arneb_sql_parser::ast::WindowFrame::Range,
+                ignore_nulls: false,
                 output_name: "__cte_max".into(),
             }],
         };
@@ -5401,7 +5402,8 @@ mod tests {
                     asc: true,
                     nulls_first: false,
                 }],
-                rows_frame: false,
+                frame: arneb_sql_parser::ast::WindowFrame::Range,
+                ignore_nulls: false,
                 output_name: "r".into(),
             }],
         };

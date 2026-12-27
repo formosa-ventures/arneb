@@ -16,6 +16,7 @@ use arrow::compute::kernels::{cmp, zip::zip};
 
 use super::args::{check_arity, invalid};
 use super::registry::ScalarFunction;
+use crate::expression::CHECKED_CAST;
 
 /// Return all built-in conditional functions.
 pub(crate) fn all_conditional_functions() -> Vec<Arc<dyn ScalarFunction>> {
@@ -129,7 +130,10 @@ impl ScalarFunction for ExtremumFunction {
                 if a.data_type() == &target {
                     Ok(a.clone())
                 } else {
-                    arrow::compute::cast(a, &target).map_err(ExecutionError::from)
+                    // A value that the common type cannot hold, such as
+                    // 9999-12-31 in nanoseconds, is an error, not a NULL.
+                    arrow::compute::cast_with_options(a, &target, &CHECKED_CAST)
+                        .map_err(ExecutionError::from)
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -211,6 +215,19 @@ mod tests {
         let b: ArrayRef = Arc::new(NullArray::new(2));
         let out = greatest().evaluate(&[a, b]).unwrap();
         assert_eq!(out.null_count(), 2);
+    }
+
+    #[test]
+    fn timestamps_of_two_units_give_the_finer_one() {
+        use arrow::array::{TimestampMicrosecondArray, TimestampNanosecondArray};
+        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![1_001]));
+        let us = |value| -> ArrayRef { Arc::new(TimestampMicrosecondArray::from(vec![value])) };
+        let out = greatest().evaluate(&[us(1), ns.clone()]).unwrap();
+        let out = out.as_any().downcast_ref::<TimestampNanosecondArray>();
+        assert_eq!(out.unwrap().values(), &[1_001]);
+        // 9999-12-31 does not fit nanoseconds: an error, not NULL.
+        let far = us(253_402_214_400_000_000);
+        assert!(least().evaluate(&[ns, far]).is_err());
     }
 
     #[test]

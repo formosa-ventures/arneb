@@ -517,10 +517,29 @@ struct Relation {
     schema: String,
     name: String,
     columns: Vec<ColumnInfo>,
+    /// Set for a view Arneb keeps.
+    view: Option<ListedView>,
     /// `pg_class.oid`.
     oid: i64,
     /// `pg_class.relnamespace`: the schema's oid, computed once per schema.
     namespace_oid: i64,
+}
+
+/// A view, as the catalog tables show it.
+struct ListedView {
+    /// Its query; `None` when the user may not read the view.
+    definition: Option<String>,
+}
+
+impl Relation {
+    /// `pg_class.relkind`.
+    fn kind(&self) -> &'static str {
+        if self.view.is_some() {
+            "v"
+        } else {
+            "r"
+        }
+    }
 }
 
 /// The type oid and typmod `pg_attribute` reports for a column type.
@@ -590,6 +609,7 @@ async fn build(
             let namespace_oid = pg_oid::namespace_oid(&database, schema);
             let mut tables = session.visible_table_names(&database, schema).await;
             tables.sort();
+            let mut views = schema_provider.views().await;
             for table in tables {
                 let columns = if with_columns {
                     match schema_provider.table(&table).await {
@@ -599,7 +619,13 @@ async fn build(
                 } else {
                     Vec::new()
                 };
+                let view = views.remove(&table).map(|view| ListedView {
+                    definition: session
+                        .may_read_view(&database, schema, &table)
+                        .then(|| view.sql.clone()),
+                });
                 relations.push(Relation {
+                    view,
                     oid: pg_oid::relation_oid(&database, schema, &table),
                     namespace_oid,
                     schema: schema.clone(),
@@ -617,6 +643,7 @@ async fn build(
             schema: PG_CATALOG.to_string(),
             name: name.to_string(),
             columns: TableBuilder::new(spec).column_infos(),
+            view: None,
         });
     }
 
@@ -648,7 +675,7 @@ async fn build(
             ("relnamespace", i(rel.namespace_oid)),
             ("relowner", i(owner)),
             ("relam", i(2)),
-            ("relkind", s("r")),
+            ("relkind", s(rel.kind())),
             ("relpersistence", s("p")),
             ("relnatts", i(rel.columns.len() as i64)),
             ("reloptions", NULL),
@@ -671,14 +698,25 @@ async fn build(
     // One row per user relation `pg_class` lists (the catalog's own tables
     // are system tables, not user tables); no statistics, so zero live rows.
     let mut stat_user_tables = table("pg_stat_user_tables");
-    for rel in relations.iter().filter(|r| r.schema != PG_CATALOG) {
+    for rel in relations
+        .iter()
+        .filter(|r| r.schema != PG_CATALOG && r.view.is_none())
+    {
         stat_user_tables.push(vec![i(rel.oid), s(&rel.schema), s(&rel.name), i(0)]);
     }
 
-    // Every relation is a table (`relkind` 'r'); Arneb has no views or
-    // materialized views here.
     let mut tables = table("pg_tables");
+    let mut views = table("pg_views");
     for rel in &relations {
+        if let Some(view) = &rel.view {
+            views.push(vec![
+                s(&rel.schema),
+                s(&rel.name),
+                s(pg_oid::OWNER_ROLE_NAME),
+                view.definition.as_deref().map_or(NULL, s),
+            ]);
+            continue;
+        }
         tables.push(vec![
             s(&rel.schema),
             s(&rel.name),
@@ -768,7 +806,7 @@ async fn build(
         ("pg_stat_user_tables", stat_user_tables),
         ("pg_enum", table("pg_enum")),
         ("pg_tables", tables),
-        ("pg_views", table("pg_views")),
+        ("pg_views", views),
         ("pg_matviews", table("pg_matviews")),
         ("pg_index", table("pg_index")),
         ("pg_sequence", table("pg_sequence")),
@@ -863,12 +901,24 @@ fn information_schema(
 
     let mut tables = table("tables");
     let mut columns = table("columns");
+    let mut views = table("views");
     for rel in relations.iter().filter(|r| r.schema != PG_CATALOG) {
+        if let Some(view) = &rel.view {
+            views.push(vec![
+                s(database),
+                s(&rel.schema),
+                s(&rel.name),
+                view.definition.as_deref().map_or(NULL, s),
+            ]);
+        }
         tables.push(vec![
             s(database),
             s(&rel.schema),
             s(&rel.name),
-            s("BASE TABLE"),
+            s(match rel.view {
+                Some(_) => "VIEW",
+                None => "BASE TABLE",
+            }),
         ]);
         for (n, col) in rel.columns.iter().enumerate() {
             let (data_type, udt_name, length, precision, scale, datetime) =
@@ -900,7 +950,7 @@ fn information_schema(
         ("schemata", schemata),
         ("tables", tables),
         ("columns", columns),
-        ("views", table("views")),
+        ("views", views),
         ("table_constraints", table("table_constraints")),
         ("key_column_usage", table("key_column_usage")),
     ] {

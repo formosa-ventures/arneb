@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
+use arneb_catalog::ViewDefinition;
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_common::CatalogVersion;
 use arneb_execution::DataSource;
 use async_trait::async_trait;
+
+use crate::write::TableWriteProvider;
 
 /// A provider for DDL/DML operations (create, drop, insert, delete).
 ///
@@ -95,6 +98,28 @@ pub trait DDLProvider: Send + Sync + Debug {
         let kept = self.insert_into(table, batches)?;
         Ok(before.saturating_sub(kept))
     }
+
+    /// Create the view `name`. Views and tables share one set of names: one
+    /// that is taken is [`ConnectorError::TableAlreadyExists`], unless it is
+    /// a view's and `or_replace` is set. The schema then lists the view
+    /// ([`arneb_catalog::SchemaProvider::views`]). Unsupported by default.
+    fn create_view(
+        &self,
+        name: &TableReference,
+        view: ViewDefinition,
+        or_replace: bool,
+    ) -> Result<(), ConnectorError> {
+        let _ = (view, or_replace);
+        Err(ConnectorError::UnsupportedOperation(format!(
+            "cannot create view {name}: its catalog keeps no views"
+        )))
+    }
+
+    /// Drop an existing view. A table of that name is
+    /// [`ConnectorError::WrongObjectType`].
+    fn drop_view(&self, name: &TableReference) -> Result<(), ConnectorError> {
+        Err(crate::relation_errors::view_not_found(name))
+    }
 }
 
 /// Factory that creates [`DataSource`] instances for a connector type.
@@ -121,6 +146,12 @@ pub trait ConnectorFactory: Send + Sync + Debug {
 
     /// Returns the DDL provider for this connector, if it supports write operations.
     fn ddl_provider(&self) -> Option<Arc<dyn DDLProvider>> {
+        None
+    }
+
+    /// Returns the two-phase write provider for this connector, if its
+    /// tables are written as files and then committed.
+    fn write_provider(&self) -> Option<Arc<dyn TableWriteProvider>> {
         None
     }
 }
@@ -292,7 +323,11 @@ mod tests {
         registry.register("dummy", factory);
         let retrieved = registry.get("dummy");
         assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().name(), "dummy");
+        let factory = retrieved.unwrap();
+        assert_eq!(factory.name(), "dummy");
+        // A connector is read-only unless it says otherwise.
+        assert!(factory.ddl_provider().is_none());
+        assert!(factory.write_provider().is_none());
     }
 
     #[test]

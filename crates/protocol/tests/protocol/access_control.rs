@@ -715,3 +715,90 @@ async fn rules_change_applies_to_an_open_pgwire_session() {
     handle.replace(Some(Arc::new(AccessRules::from_json(allow_bob).unwrap())));
     assert_eq!(pg_rows(&bob.simple_query(sql).await.unwrap()).len(), 3);
 }
+
+/// Reading a view takes `SELECT` on it and on what it reads, and only who
+/// may read it sees its query. Trino clients list it as a view and run it in
+/// the dialect it was created in.
+#[tokio::test]
+async fn views_check_the_reader_and_keep_their_dialect() {
+    let rules = r#"{"tables": [
+        {"user": "admin", "privileges": ["SELECT", "OWNERSHIP"]},
+        {"user": "bob", "table": "over_.*|open_t", "privileges": ["SELECT"]},
+        {"user": "carl", "table": "over_open", "privileges": ["INSERT"]}
+    ]}"#;
+    let rules = Some(Arc::new(AccessRules::from_json(rules).unwrap()));
+    let (cm, cr) = state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = ProtocolServer::new(
+        ProtocolConfig {
+            bind_address: format!("127.0.0.1:{port}"),
+        },
+        Arc::clone(&cm),
+        Arc::clone(&cr),
+    )
+    .with_access_rules(rules.clone());
+    tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = TrinoServer::new(
+        TrinoConfig {
+            max_wait: Duration::from_millis(50),
+            ..TrinoConfig::default()
+        },
+        cm,
+        cr,
+    )
+    .with_access_rules(rules);
+    tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+
+    let admin = pg(port, "admin").await;
+    for sql in [
+        "CREATE VIEW over_secret AS SELECT n FROM secret",
+        "CREATE VIEW over_open AS SELECT n FROM open_t WHERE (n > 1) = 'true'",
+    ] {
+        admin.simple_query(sql).await.unwrap();
+    }
+    let bob = pg(port, "bob").await;
+    let read = |sql: &'static str| {
+        let bob = &bob;
+        async move { pg_rows(&bob.simple_query(sql).await.unwrap()) }
+    };
+    assert_eq!(read("SELECT count(*) FROM over_open").await, [["2"]]);
+    let (code, message) = pg_error(&bob, "SELECT * FROM over_secret").await;
+    assert_eq!(code, "42501");
+    assert!(message.contains("default.secret"), "{message}");
+    let (code, _) = pg_error(&bob, "DROP VIEW over_open").await;
+    assert_eq!(code, "42501");
+
+    let views = "SELECT table_name, view_definition FROM memory.information_schema.views \
+                 ORDER BY table_name";
+    let seen = trino(&base, "bob", views).await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1][1], "SELECT n FROM secret");
+    let seen = trino(&base, "carl", views).await.unwrap();
+    assert_eq!(seen, [[Value::from("over_open"), Value::Null]]);
+    let carl = pg(port, "carl").await;
+    let sql = "SELECT viewname, definition IS NULL FROM pg_views";
+    let seen = pg_rows(&carl.simple_query(sql).await.unwrap());
+    assert_eq!(seen, [["over_open", "t"]]);
+
+    // `= 'true'` against a BOOLEAN is PostgreSQL's; Trino's own statements
+    // still refuse it.
+    let count = "SELECT count(*) FROM memory.default.over_open";
+    assert_eq!(
+        trino(&base, "bob", count).await.unwrap(),
+        [[Value::from(2)]]
+    );
+    let literal = "SELECT 1 FROM memory.default.open_t WHERE (n > 1) = 'true'";
+    assert!(trino(&base, "bob", literal).await.is_err());
+    let types = "SELECT table_name, table_type FROM memory.information_schema.tables \
+                 WHERE table_name = 'over_open'";
+    assert_eq!(trino(&base, "bob", types).await.unwrap()[0][1], "VIEW");
+    let types = "SELECT table_type FROM system.jdbc.tables WHERE table_name = 'over_open'";
+    assert_eq!(trino(&base, "bob", types).await.unwrap()[0][0], "VIEW");
+}

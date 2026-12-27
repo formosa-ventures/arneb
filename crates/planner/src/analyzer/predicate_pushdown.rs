@@ -305,9 +305,9 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
             table,
             source: Box::new(push_down(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(push_down(*plan)),
         },
         // Leaves pass through unchanged.

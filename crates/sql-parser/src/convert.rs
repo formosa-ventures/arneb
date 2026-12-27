@@ -226,10 +226,14 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             })
         }
         sp::Statement::CreateView(cv) => {
+            check_view_options(&cv)?;
             let view_name = object_name_to_table_reference(&cv.name)?;
+            let sql = cv.query.to_string();
             let q = convert_query(*cv.query)?;
             Ok(ast::Statement::CreateView {
                 name: view_name,
+                columns: cv.columns.into_iter().map(|c| c.name.value).collect(),
+                sql,
                 query: Box::new(q),
                 or_replace: cv.or_replace,
                 span,
@@ -238,6 +242,40 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
         other => Err(ParseError::UnsupportedFeature(
             statement_name(&other).to_string(),
         )),
+    }
+}
+
+/// Fails when a `CREATE VIEW` asks for something that would be ignored.
+fn check_view_options(view: &sp::CreateView) -> Result<(), ParseError> {
+    let unsupported = [
+        (view.or_alter, "CREATE OR ALTER VIEW"),
+        (view.materialized, "CREATE MATERIALIZED VIEW"),
+        (view.temporary, "CREATE TEMPORARY VIEW"),
+        (view.secure, "CREATE SECURE VIEW"),
+        (
+            view.if_not_exists,
+            "CREATE VIEW IF NOT EXISTS (use CREATE OR REPLACE VIEW)",
+        ),
+        (
+            !matches!(view.options, sp::CreateTableOptions::None)
+                || view.comment.is_some()
+                || view.with_no_schema_binding
+                || view.copy_grants
+                || view.to.is_some()
+                || view.params.is_some()
+                || !view.cluster_by.is_empty(),
+            "CREATE VIEW with options",
+        ),
+        (
+            view.columns
+                .iter()
+                .any(|c| c.data_type.is_some() || c.options.is_some()),
+            "types and options in the column list of CREATE VIEW",
+        ),
+    ];
+    match unsupported.into_iter().find(|(asked, _)| *asked) {
+        Some((_, what)) => Err(ParseError::UnsupportedFeature(what.to_string())),
+        None => Ok(()),
     }
 }
 
@@ -1751,6 +1789,18 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
     };
 
+    // `f(x) IGNORE NULLS`; `f(x IGNORE NULLS)` is rejected with the other
+    // argument clauses above.
+    let ignore_nulls = match func.null_treatment {
+        None => false,
+        Some(_) if func.over.is_none() => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "IGNORE NULLS / RESPECT NULLS on {name}(...) without an OVER clause"
+            )));
+        }
+        Some(treatment) => treatment == sp::NullTreatment::IgnoreNulls,
+    };
+
     if name_upper == "ARRAY_AGG" && args.len() != 1 {
         return Err(ParseError::InvalidSyntax(
             "array_agg takes one argument".to_string(),
@@ -1769,31 +1819,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
         match over {
             sp::WindowType::WindowSpec(spec) => {
-                let rows_frame = match spec.window_frame {
-                    None => false,
-                    Some(frame)
-                        if matches!(frame.start_bound, sp::WindowFrameBound::Preceding(None))
-                            && matches!(
-                                frame.end_bound,
-                                None | Some(sp::WindowFrameBound::CurrentRow)
-                            ) =>
-                    {
-                        match frame.units {
-                            sp::WindowFrameUnits::Rows => true,
-                            sp::WindowFrameUnits::Range => false,
-                            sp::WindowFrameUnits::Groups => {
-                                return Err(ParseError::UnsupportedFeature(
-                                    "window frame clause (ROWS/RANGE/GROUPS ...)".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    Some(_) => {
-                        return Err(ParseError::UnsupportedFeature(
-                            "window frame clause (ROWS/RANGE/GROUPS ...)".to_string(),
-                        ));
-                    }
-                };
+                let frame = spec.window_frame.map(convert_window_frame).transpose()?;
                 if spec.window_name.is_some() {
                     return Err(ParseError::UnsupportedFeature(
                         "named window references".to_string(),
@@ -1826,7 +1852,8 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
                     args: plain_args,
                     partition_by,
                     order_by,
-                    rows_frame,
+                    ignore_nulls,
+                    frame,
                     span,
                 });
             }
@@ -1909,6 +1936,23 @@ fn filtered_aggregate_args(
         }
     };
     Ok(filtered)
+}
+
+/// The window frames that start at the start of the partition and end at the
+/// current row or the end of the partition.
+fn convert_window_frame(frame: sp::WindowFrame) -> Result<ast::WindowFrame, ParseError> {
+    use sp::{WindowFrameBound as Bound, WindowFrameUnits as Units};
+    let from_start = matches!(frame.start_bound, Bound::Preceding(None));
+    match (frame.units, frame.end_bound) {
+        (Units::Rows, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Rows),
+        (Units::Range, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Range),
+        (_, Some(Bound::Following(None))) if from_start => Ok(ast::WindowFrame::Partition),
+        _ => Err(ParseError::UnsupportedFeature(
+            "this window frame clause (ROWS/RANGE/GROUPS ...); a frame must start at UNBOUNDED \
+             PRECEDING and end at CURRENT ROW (ROWS or RANGE) or UNBOUNDED FOLLOWING"
+                .to_string(),
+        )),
+    }
 }
 
 /// `percentile_cont`/`percentile_disc(f) WITHIN GROUP (ORDER BY x)` as

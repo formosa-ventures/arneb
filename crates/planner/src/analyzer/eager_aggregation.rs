@@ -252,9 +252,9 @@ fn rewrite(plan: LogicalPlan, stats: &CatalogStats) -> LogicalPlan {
             table,
             source: Box::new(rewrite(*source, stats)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(rewrite(*plan, stats)),
         },
         other => other,

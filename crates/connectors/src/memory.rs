@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider};
+use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider, ViewDefinition};
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_execution::{DataSource, InMemoryDataSource};
@@ -13,6 +13,7 @@ use async_trait::async_trait;
 
 use arrow::datatypes::DataType as ArrowDataType;
 
+use crate::relation_errors::{is_a_table, is_a_view, view_exists, view_not_found};
 use crate::{ConnectorFactory, DDLProvider};
 
 fn arrow_type_to_data_type(dt: &ArrowDataType) -> arneb_common::types::DataType {
@@ -69,9 +70,12 @@ impl TableProvider for MemoryTable {
 // MemorySchema
 // ---------------------------------------------------------------------------
 
-/// A schema namespace containing named memory tables.
+/// A schema namespace containing named memory tables and views. A name is a
+/// table's or a view's, not both: whoever adds to one map holds the lock of
+/// the other meanwhile, always taking `tables` first.
 pub struct MemorySchema {
     tables: RwLock<HashMap<String, Arc<MemoryTable>>>,
+    views: RwLock<HashMap<String, Arc<ViewDefinition>>>,
 }
 
 impl MemorySchema {
@@ -79,7 +83,13 @@ impl MemorySchema {
     pub fn new() -> Self {
         Self {
             tables: RwLock::new(HashMap::new()),
+            views: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Whether this schema has a view of that name.
+    pub fn has_view(&self, name: &str) -> bool {
+        self.views.read().unwrap().contains_key(name)
     }
 
     /// Registers a table in this schema.
@@ -111,15 +121,23 @@ impl fmt::Debug for MemorySchema {
 #[async_trait]
 impl SchemaProvider for MemorySchema {
     async fn table_names(&self) -> Vec<String> {
-        self.tables.read().unwrap().keys().cloned().collect()
+        let mut names: Vec<String> = self.tables.read().unwrap().keys().cloned().collect();
+        names.extend(self.views.read().unwrap().keys().cloned());
+        names
     }
 
     async fn table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
-        self.tables
-            .read()
-            .unwrap()
+        if let Some(table) = self.tables.read().unwrap().get(name) {
+            return Some(Arc::clone(table) as Arc<dyn TableProvider>);
+        }
+        let views = self.views.read().unwrap();
+        views
             .get(name)
-            .map(|t| Arc::clone(t) as Arc<dyn TableProvider>)
+            .map(|v| Arc::clone(v) as Arc<dyn TableProvider>)
+    }
+
+    async fn views(&self) -> HashMap<String, Arc<ViewDefinition>> {
+        self.views.read().unwrap().clone()
     }
 
     /// Found by its exact registered name only.
@@ -235,11 +253,47 @@ impl MemoryDDLProvider {
     }
 }
 
-fn not_found(table: &TableReference) -> ConnectorError {
+/// `table` is not among the tables of `schema`.
+fn missing(schema: &MemorySchema, table: &TableReference) -> ConnectorError {
+    if schema.has_view(&table.table) {
+        return is_a_view(table);
+    }
     ConnectorError::TableNotFound(format!("table '{}' not found", table.table))
 }
 
 impl DDLProvider for MemoryDDLProvider {
+    fn create_view(
+        &self,
+        name: &TableReference,
+        view: ViewDefinition,
+        or_replace: bool,
+    ) -> Result<(), ConnectorError> {
+        let schema = self.get_schema(name)?;
+        let tables = schema.tables.read().unwrap();
+        if tables.contains_key(&name.table) {
+            return Err(ConnectorError::TableAlreadyExists(format!(
+                "table '{}' already exists",
+                name.table
+            )));
+        }
+        let mut views = schema.views.write().unwrap();
+        if !or_replace && views.contains_key(&name.table) {
+            return Err(view_exists(name));
+        }
+        views.insert(name.table.clone(), Arc::new(view));
+        Ok(())
+    }
+
+    fn drop_view(&self, name: &TableReference) -> Result<(), ConnectorError> {
+        let schema = self.get_schema(name)?;
+        let tables = schema.tables.read().unwrap();
+        if tables.contains_key(&name.table) {
+            return Err(is_a_table(name));
+        }
+        let removed = schema.views.write().unwrap().remove(&name.table);
+        removed.map(|_| ()).ok_or_else(|| view_not_found(name))
+    }
+
     fn create_table(
         &self,
         table: &TableReference,
@@ -247,6 +301,9 @@ impl DDLProvider for MemoryDDLProvider {
     ) -> Result<(), ConnectorError> {
         let mem_schema = self.get_schema(table)?;
         let mut tables = mem_schema.tables.write().unwrap();
+        if mem_schema.has_view(&table.table) {
+            return Err(view_exists(table));
+        }
         if tables.contains_key(&table.table) {
             return Err(ConnectorError::TableAlreadyExists(format!(
                 "table '{}' already exists",
@@ -266,7 +323,7 @@ impl DDLProvider for MemoryDDLProvider {
         tables
             .remove(&table.table)
             .map(|_| ())
-            .ok_or_else(|| not_found(table))
+            .ok_or_else(|| missing(&mem_schema, table))
     }
 
     fn insert_into(
@@ -278,7 +335,7 @@ impl DDLProvider for MemoryDDLProvider {
         let mut tables = mem_schema.tables.write().unwrap();
         let stored = tables
             .get_mut(&table.table)
-            .ok_or_else(|| not_found(table))?;
+            .ok_or_else(|| missing(&mem_schema, table))?;
 
         let row_count: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
         let mut existing = stored.batches.clone();
@@ -296,7 +353,7 @@ impl DDLProvider for MemoryDDLProvider {
         let mut tables = mem_schema.tables.write().unwrap();
         let stored = tables
             .get_mut(&table.table)
-            .ok_or_else(|| not_found(table))?;
+            .ok_or_else(|| missing(&mem_schema, table))?;
 
         // Simple implementation: if no predicate, delete all rows
         let row_count: u64 = stored.batches.iter().map(|b| b.num_rows() as u64).sum();
@@ -311,6 +368,9 @@ impl DDLProvider for MemoryDDLProvider {
     ) -> Result<(), ConnectorError> {
         let mem_schema = self.get_schema(table)?;
         let mut tables = mem_schema.tables.write().unwrap();
+        if mem_schema.has_view(&table.table) {
+            return Err(view_exists(table));
+        }
         if tables.contains_key(&table.table) {
             return Err(ConnectorError::TableAlreadyExists(format!(
                 "table '{}' already exists",

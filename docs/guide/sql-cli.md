@@ -75,8 +75,8 @@ manifest lists.
 - **Space.** Files that a `DELETE` or `DROP TABLE` replaced, or that a
   failed statement wrote, are deleted when the database is next opened or
   closed. `DELETE` rewrites the rows it keeps as a new file.
-- **Not kept yet.** Views (`CREATE VIEW` is not supported yet), registered
-  files, and settings.
+- **Not kept yet.** Registered files and settings. Views are kept, but one
+  over a registered file needs that file registered again.
 
 ## Running statements
 

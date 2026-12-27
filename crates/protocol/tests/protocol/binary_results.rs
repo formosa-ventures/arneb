@@ -486,12 +486,37 @@ async fn text_portals_preserve_declared_float_special_values() {
     }
 }
 
-#[tokio::test]
-async fn inferred_numeric_text_matches_explicit_parameter_types() {
+fn text_bind_result(messages: &[backend::Message]) -> Result<&str, String> {
     use fallible_iterator::FallibleIterator;
 
+    for message in messages {
+        match message {
+            backend::Message::ErrorResponse(body) => {
+                let code = body
+                    .fields()
+                    .find(|field: &backend::ErrorField<'_>| Ok(field.type_() == b'C'))
+                    .unwrap()
+                    .unwrap();
+
+                return Err(std::str::from_utf8(code.value_bytes()).unwrap().to_owned());
+            }
+            backend::Message::DataRow(row) => {
+                let range = row.ranges().next().unwrap().unwrap().unwrap();
+
+                return Ok(std::str::from_utf8(&row.buffer()[range]).unwrap());
+            }
+            _ => {}
+        }
+    }
+
+    panic!("expected a data row or an error response");
+}
+
+#[tokio::test]
+async fn inferred_numeric_text_matches_explicit_parameter_types() {
     let mut stream = raw_connect(pg_server().await).await;
     let digits = "12345678901234567890123456789012345678";
+
     for (cast, ty, value, expected) in [
         (
             "NUMERIC(38,4)",
@@ -504,33 +529,20 @@ async fn inferred_numeric_text_matches_explicit_parameter_types() {
         ("SMALLINT", Type::INT2, "1.5", Err("22P02")),
         ("BIGINT", Type::INT8, "9223372036854775808", Err("22003")),
     ] {
+        let sql = format!("SELECT $1::{cast}");
+
         for oids in [&[][..], &[0], &[ty.oid()]] {
-            let sql = format!("SELECT $1::{cast}");
             let mut out = parse_and_bind(&sql, oids, &[0], &[value.as_bytes()]);
+
             frontend::describe(b'P', "", &mut out).unwrap();
             frontend::execute("", 0, &mut out).unwrap();
             frontend::sync(&mut out);
+
             let messages = exchange(&mut stream, out).await;
-            let actual = messages.iter().find_map(|m: &backend::Message| match m {
-                backend::Message::ErrorResponse(body) => {
-                    let code = body
-                        .fields()
-                        .find(|f: &backend::ErrorField<'_>| Ok(f.type_() == b'C'))
-                        .unwrap()
-                        .unwrap();
-                    Some(Err(std::str::from_utf8(code.value_bytes())
-                        .unwrap()
-                        .to_owned()))
-                }
-                backend::Message::DataRow(row) => {
-                    let range = row.ranges().next().unwrap().unwrap().unwrap();
-                    Some(Ok(std::str::from_utf8(&row.buffer()[range]).unwrap()))
-                }
-                _ => None,
-            });
+
             assert_eq!(
-                actual,
-                Some(expected.map_err(str::to_owned)),
+                text_bind_result(&messages),
+                expected.map_err(str::to_owned),
                 "{cast} {oids:?}"
             );
         }
@@ -539,8 +551,6 @@ async fn inferred_numeric_text_matches_explicit_parameter_types() {
 
 #[tokio::test]
 async fn declared_text_inputs_are_checked_before_sql_coercion() {
-    use fallible_iterator::FallibleIterator;
-
     let mut stream = raw_connect(pg_server().await).await;
 
     for (ty, input, expected) in [
@@ -562,32 +572,15 @@ async fn declared_text_inputs_are_checked_before_sql_coercion() {
         (Type::INT4, " +42 ", Ok("42")),
     ] {
         let mut out = parse_and_bind("SELECT $1 AS v", &[ty.oid()], &[0], &[input.as_bytes()]);
+
         frontend::execute("", 0, &mut out).unwrap();
         frontend::sync(&mut out);
 
         let messages = exchange(&mut stream, out).await;
 
-        let actual = messages.iter().find_map(|m| match m {
-            backend::Message::ErrorResponse(body) => {
-                let code = body
-                    .fields()
-                    .find(|f| Ok(f.type_() == b'C'))
-                    .unwrap()
-                    .unwrap();
-                Some(Err(std::str::from_utf8(code.value_bytes())
-                    .unwrap()
-                    .to_owned()))
-            }
-            backend::Message::DataRow(row) => {
-                let range = row.ranges().next().unwrap().unwrap().unwrap();
-                Some(Ok(std::str::from_utf8(&row.buffer()[range]).unwrap()))
-            }
-            _ => None,
-        });
-
         assert_eq!(
-            actual,
-            Some(expected.map_err(str::to_owned)),
+            text_bind_result(&messages),
+            expected.map_err(str::to_owned),
             "{ty} input {input}"
         );
     }

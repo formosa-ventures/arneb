@@ -345,9 +345,9 @@ subscripts, field access, untyped literals) and
   A directly projected integer parameter keeps its declared width for
   both text and binary results. Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
-- **Text parameters.** A declared integer requires an integer value.
+- **Text parameters.** Declared and inferred integer types require integer values.
   For example, sending `1.5` as `int4` returns `22P02`.
-- **Exact decimals.** For a parameter declared as PostgreSQL `numeric`
+- **Exact decimals.** For a parameter declared or inferred as PostgreSQL `numeric`
   (OID 1700), pgwire accepts decimal text, exponent notation and binary
   values. It preserves the input scale before applying any SQL cast.
   Precision and scale must fit within 38 digits. Malformed text returns

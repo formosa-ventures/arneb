@@ -9,6 +9,7 @@ use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::stack::with_room;
 use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
+use arneb_common::varchar_length::apply_varchar_length;
 use arneb_planner::analyzer::coercion_matrix::decimal_arithmetic_type;
 use arneb_planner::analyzer::plan_expr_type;
 use arneb_planner::PlanExpr;
@@ -40,6 +41,19 @@ fn char_storage_array(array: &ArrayRef, length: u32) -> Result<ArrayRef, Executi
         .map(|v| v.map(|s| char_storage_value(s, length)))
         .collect();
     Ok(Arc::new(stored))
+}
+
+/// `cast`, the values of `source` cast to the Arrow type of `target`, with
+/// the length of a VARCHAR(n) target applied.
+fn varchar_array(
+    source: &ArrayRef,
+    cast: ArrayRef,
+    target: &DataType,
+) -> Result<ArrayRef, ExecutionError> {
+    apply_varchar_length(source.data_type(), cast, target).map_err(|message| ExecutionError::Data {
+        kind: DataErrorKind::InvalidTextRepresentation,
+        message,
+    })
 }
 
 /// Process-wide default registry, lazily initialised on first use.
@@ -149,7 +163,7 @@ fn evaluate_node(
             let arr = evaluate(expr, batch, registry)?;
             if let DataType::List(element) = data_type {
                 if matches!(arr.data_type(), ArrowDataType::Utf8 | ArrowDataType::LargeUtf8) {
-                    return text_to_list(&arr, element);
+                    return varchar_array(&arr, text_to_list(&arr, element)?, data_type);
                 }
             }
             let arrow_type: ArrowDataType = data_type.clone().into();
@@ -184,7 +198,7 @@ fn evaluate_node(
                 })?;
             match data_type {
                 DataType::Char(length) => char_storage_array(&result, *length),
-                _ => Ok(result),
+                _ => varchar_array(&arr, result, data_type),
             }
         }
 

@@ -27,6 +27,7 @@ pub mod stream;
 pub mod suggest;
 pub mod timestamp_text;
 pub mod types;
+pub mod varchar_length;
 
 pub use catalog_version::{spec_fingerprint, CatalogVersion};
 pub use config::ServerConfig;

@@ -119,8 +119,9 @@ impl QueryStateMachine {
 
     /// Transition to FAILED with an error message.
     pub fn fail(&mut self, error: String) -> Result<(), ExecutionError> {
+        self.transition(QueryState::Failed)?;
         self.error = Some(error);
-        self.transition(QueryState::Failed)
+        Ok(())
     }
 
     /// Transition to CANCELLED.

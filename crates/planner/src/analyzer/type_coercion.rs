@@ -27,14 +27,15 @@
 //!   follow-up change that lifts `FunctionSignature` into
 //!   `arneb-common` will re-enable this. `mod(a, b)` is the exception:
 //!   it is `a % b`, and its arguments are coerced like that operator's
-//!   operands.
+//!   operands. For `round(value, digits)`, a bare parameter in the
+//!   digits position gets an integer type before direct cast hints.
 //! - **Schema recomputation** for `Projection`/`Aggregate`: the
 //!   existing `QueryPlanner::expr_to_column_info` already produces
 //!   the widened-supertype output, so inserting internal `Cast`s
 //!   doesn't shift the projection output type. We keep the schema
 //!   as-is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arneb_common::error::PlanError;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, CHAR_MAX_LENGTH};
@@ -69,6 +70,7 @@ struct CoercionContext<'a> {
     dialect: SqlDialect,
     param_types: &'a mut HashMap<usize, DataType>,
     cast_hints: HashMap<usize, DataType>,
+    numeric_defaults: HashSet<usize>,
 }
 
 impl AnalysisPass for TypeCoercion {
@@ -85,12 +87,26 @@ impl AnalysisPass for TypeCoercion {
             dialect: ctx.dialect,
             param_types: &mut ctx.param_types,
             cast_hints: HashMap::new(),
+            numeric_defaults: HashSet::new(),
         };
 
         let plan = analyze_plan(plan, &mut coercion)?;
 
-        for (index, hint) in coercion.cast_hints {
+        let CoercionContext {
+            cast_hints,
+            numeric_defaults,
+            ..
+        } = coercion;
+
+        for (index, hint) in cast_hints {
             ctx.param_types.entry(index).or_insert(hint);
+        }
+
+        for index in numeric_defaults {
+            ctx.param_types.entry(index).or_insert_with(|| {
+                ctx.defaulted_params.insert(index);
+                DataType::Int64
+            });
         }
 
         Ok(default_unresolved_parameters(plan, ctx))
@@ -739,7 +755,20 @@ fn coerce_expr(
             if name.eq_ignore_ascii_case("mod") {
                 args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
             }
+
+            if name.eq_ignore_ascii_case("round")
+                && args.get(1).and_then(untyped_parameter_index).is_some()
+            {
+                args[1] = record_and_annotate_parameter(
+                    args[1].clone(),
+                    &DataType::Int64,
+                    span.map(|s: arneb_sql_parser::Span| s.start),
+                    ctx,
+                )?;
+            }
+
             let order_by = coerce_order_by(order_by, schema, ctx)?;
+
             Ok(PlanExpr::Function {
                 order_by,
                 name,
@@ -757,14 +786,9 @@ fn coerce_expr(
 
             // A direct cast can supply a missing input type. Further casts of
             // the same parameter convert that input to their own target types.
-            if let PlanExpr::Parameter {
-                index,
-                type_hint: None,
-                ..
-            } = &expr
-            {
+            if let Some(index) = untyped_parameter_index(&expr) {
                 ctx.cast_hints
-                    .entry(*index)
+                    .entry(index)
                     .or_insert_with(|| data_type.cast_result_type());
             }
 
@@ -966,6 +990,7 @@ fn unify_binary_operands(
     if matches!(op, ast::BinaryOp::Like | ast::BinaryOp::NotLike) {
         return Ok((pad_char_operand(left, schema), right));
     }
+
     // Parameter-type inference: if one side is an unbound `$n` and
     // the other has a known type, record the inference in `ctx` and
     // materialise the `type_hint` on the Parameter node itself so
@@ -1837,6 +1862,17 @@ fn bridge_supertype(
 // Parameter type inference
 // ---------------------------------------------------------------------------
 
+fn untyped_parameter_index(expr: &PlanExpr) -> Option<usize> {
+    match expr {
+        PlanExpr::Parameter {
+            index,
+            type_hint: None,
+            ..
+        } => Some(*index),
+        _ => None,
+    }
+}
+
 /// Try to infer types for [`PlanExpr::Parameter`] nodes appearing on
 /// either side of a binary operator, using the other side's type as
 /// the hint. Writes the inference into `ctx.param_types` and
@@ -1851,26 +1887,32 @@ fn infer_parameter_pair(
     location: Option<arneb_common::error::Location>,
     ctx: &mut CoercionContext<'_>,
 ) -> Result<(PlanExpr, PlanExpr), PlanError> {
-    // Left parameter unifies with right's type.
-    let left = match (&left, plan_expr_type(&right, schema)) {
-        (
-            PlanExpr::Parameter {
-                type_hint: None, ..
-            },
-            Some(rt),
-        ) => record_and_annotate_parameter(left, &rt, location, ctx)?,
-        _ => left,
-    };
-    // Right parameter unifies with left's type.
-    let right = match (&right, plan_expr_type(&left, schema)) {
-        (
-            PlanExpr::Parameter {
-                type_hint: None, ..
-            },
-            Some(lt),
-        ) => record_and_annotate_parameter(right, &lt, location, ctx)?,
-        _ => right,
-    };
+    match (
+        untyped_parameter_index(&left),
+        untyped_parameter_index(&right),
+    ) {
+        // Flight drivers allocate input vectors before binding. Only use a
+        // numeric default when neither operand gets a stronger constraint.
+        (Some(a), Some(b)) if ctx.dialect == SqlDialect::Trino => {
+            ctx.numeric_defaults.extend([a, b]);
+        }
+        (Some(_), None) => {
+            if let Some(t) = plan_expr_type(&right, schema) {
+                let left = record_and_annotate_parameter(left, &t, location, ctx)?;
+
+                return Ok((left, right));
+            }
+        }
+        (None, Some(_)) => {
+            if let Some(t) = plan_expr_type(&left, schema) {
+                let right = record_and_annotate_parameter(right, &t, location, ctx)?;
+
+                return Ok((left, right));
+            }
+        }
+        _ => {}
+    }
+
     Ok((left, right))
 }
 
@@ -1910,9 +1952,8 @@ fn record_and_annotate_parameter(
     })
 }
 
-/// Final pass: any `Parameter { type_hint: None }` remaining after
-/// the main traversal defaults to `Utf8`, matching Trino /
-/// Postgres' `unknown → varchar` fallback.
+/// Apply the chosen type to every occurrence of a parameter. Only positions
+/// without a constraint or numeric default still need the text fallback.
 fn default_unresolved_parameters(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> LogicalPlan {
     walk_plan_exprs(plan, &mut |expr| fallback_default_param(expr, ctx))
 }
@@ -1928,6 +1969,7 @@ fn fallback_default_param(expr: PlanExpr, ctx: &mut AnalyzerContext) -> PlanExpr
                 .param_types
                 .entry(index)
                 .or_insert_with(|| {
+                    ctx.defaulted_params.insert(index);
                     tracing::debug!(
                         %index,
                         "analyzer: no type inference site for parameter; defaulting to Utf8"

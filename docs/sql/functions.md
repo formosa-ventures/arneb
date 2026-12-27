@@ -4,6 +4,8 @@ Arneb provides 94 built-in scalar functions (plus 11 alternate spellings), organ
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
 
+Text given where a function needs a number or a date is read as `CAST` reads it, so `sqrt('2.25')` is `1.5` and `sqrt('abc')` is a [data error](/sql/overview#data-errors). [`TRY`](#try) turns the error into `NULL`.
+
 | Category | Functions |
 |---|---|
 | [Conditional](#conditional-functions) | `IF`, `TRY`, `GREATEST`, `LEAST` (plus `CASE`, `COALESCE`, `NULLIF` — see [Expressions](/sql/expressions)) |

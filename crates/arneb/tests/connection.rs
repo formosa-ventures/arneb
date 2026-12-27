@@ -1646,6 +1646,152 @@ async fn mod_by_zero_and_with_null_is_that_of_the_percent_operator() {
     );
 }
 
+/// Text for a number or date argument of a function is read as CAST reads
+/// it: what is none is an error. It was NULL, so `sqrt(t)` lost a value
+/// without a word.
+#[tokio::test]
+async fn a_function_refuses_text_that_is_no_number_or_date() {
+    let conn = Connection::open_in_memory().unwrap();
+    let source = "FROM (VALUES ('abc', '2.5', '', '3', '2020-05-06'), \
+                  (NULL, NULL, NULL, NULL, NULL)) v(bad, half, empty, three, day)";
+    let whole = [
+        "substring('abcdef', {})",
+        "substring('abcdef', 1, {})",
+        "date_add('day', {}, DATE '2020-01-10')",
+        "lpad('ab', {}, 'x')",
+        "rpad('ab', {}, 'x')",
+        "split_part('a,b,c', ',', {})",
+        "chr({})",
+        "truncate(2.567, {})",
+        "regexp_extract('ab12', '([a-z]+)([0-9]+)', {})",
+    ];
+    let number = [
+        "abs({})",
+        "sign({})",
+        "ceil({})",
+        "floor({})",
+        "sqrt({})",
+        "ln({})",
+        "exp({})",
+        "power(2, {})",
+        "power({}, 2)",
+        "log(2, {})",
+        "atan2(1, {})",
+        "radians({})",
+        "is_nan({})",
+        "from_unixtime({})",
+    ];
+    let date = [
+        "year({})",
+        "day_of_week({})",
+        "last_day_of_month({})",
+        "date_format({}, '%Y')",
+        "date_trunc('month', {})",
+        "date_add('day', 1, {})",
+        "date_diff('day', DATE '2020-01-01', {})",
+        "to_unixtime({})",
+    ];
+    // (functions, texts that are none of the type, one that is, the code)
+    let mut wrong = Vec::new();
+    for (functions, bad, good, code) in [
+        (
+            &whole[..],
+            &[("bad", "abc"), ("half", "2.5"), ("empty", "")][..],
+            None,
+            "22P02",
+        ),
+        (
+            &number[..],
+            &[("bad", "abc"), ("empty", "")][..],
+            Some(("half", "2.5")),
+            "22P02",
+        ),
+        (
+            &date[..],
+            &[("bad", "abc"), ("three", "3")][..],
+            Some(("day", "2020-05-06")),
+            "22007",
+        ),
+    ] {
+        for function in functions {
+            for (column, text) in bad {
+                for argument in [column.to_string(), format!("'{text}'")] {
+                    let expr = function.replace("{}", &argument);
+                    match conn.sql(&format!("SELECT {expr} {source}")).await {
+                        Err(Error::Query(e)) if e.sqlstate() == code => {}
+                        Err(e) => wrong.push(format!("{expr}: {e:?}")),
+                        Ok(r) => wrong.push(format!("{expr}: {} rows", r.num_rows())),
+                    }
+                }
+                // NULL is no wrong text, and TRY gives NULL for one.
+                let null = function.replace("{}", column);
+                let tried = function.replace("{}", &format!("'{text}'"));
+                for sql in [
+                    format!("SELECT {null} IS NULL {source} WHERE {column} IS NULL"),
+                    format!("SELECT try({tried}) IS NULL"),
+                ] {
+                    match conn.sql(&sql).await {
+                        Ok(r) if first_column(&r) == ["true"] => {}
+                        other => wrong.push(format!("{sql}: {other:?}")),
+                    }
+                }
+            }
+            if let Some((column, text)) = good {
+                for argument in [column.to_string(), format!("'{text}'")] {
+                    let expr = function.replace("{}", &argument);
+                    let sql = format!("SELECT {expr} IS NULL {source} WHERE day IS NOT NULL");
+                    match conn.sql(&sql).await {
+                        Ok(r) if first_column(&r) == ["false"] => {}
+                        other => wrong.push(format!("{sql}: {other:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+
+    // Rows that a guard leaves out are not read, as with CAST.
+    for guarded in [
+        "SELECT CASE WHEN t = 'abc' THEN 0 ELSE sqrt(t) END",
+        "SELECT sqrt(t)",
+    ] {
+        let rows = "FROM (VALUES ('4'), ('abc')) v(t)";
+        let guard = if guarded.contains("CASE") {
+            ""
+        } else {
+            "WHERE t <> 'abc'"
+        };
+        let result = conn.sql(&format!("{guarded} {rows} {guard}")).await;
+        let result = result.unwrap_or_else(|e| panic!("{guarded}: {e}"));
+        assert_eq!(first_column(&result)[0], "2.0", "{guarded}");
+    }
+}
+
+/// A string next to a number or a boolean that is none has the code of
+/// PostgreSQL for it. It had that of a missing table.
+#[tokio::test]
+async fn a_string_that_is_no_number_has_its_own_code() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut wrong = Vec::new();
+    for (expr, code) in [
+        ("1 = 'abc'", "22P02"),
+        ("1 + '1.5'", "22P02"),
+        ("1.5 < 'abc'", "22P02"),
+        ("true = 'maybe'", "22P02"),
+        ("coalesce(1, 'n')", "22P02"),
+        ("1 = '99999999999999999999'", "22003"),
+        ("CAST('{1' AS INTEGER[])", "22P02"),
+    ] {
+        match conn.sql(&format!("SELECT {expr}")).await {
+            Err(Error::Query(e)) if e.sqlstate() == code => {}
+            Err(Error::Query(e)) => wrong.push(format!("{expr}: {} {e}", e.sqlstate())),
+            Err(e) => panic!("{expr}: {e}"),
+            Ok(r) => wrong.push(format!("{expr} is {:?}", first_column(&r))),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `-9223372036854775808` is i64::MIN as a BIGINT literal, as in Trino,
 /// wherever a literal can appear; the unsigned magnitude stays an error.
 #[tokio::test]

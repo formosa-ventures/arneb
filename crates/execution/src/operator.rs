@@ -2545,7 +2545,12 @@ impl AggrInfo {
                     expression::evaluate(e, batch, None).map(|a| (a, *asc, *nulls_first))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return aggregate::pack_array_agg_input(value, keys);
+            // FILTER (WHERE ...): the parser passes its condition here.
+            let filter = self.args.get(1);
+            let filter = filter
+                .map(|filter| expression::evaluate(filter, batch, None))
+                .transpose()?;
+            return aggregate::pack_array_agg_input(value, keys, filter);
         }
         if self.name.eq_ignore_ascii_case("PERCENTILE_CONT")
             || self.name.eq_ignore_ascii_case("PERCENTILE_DISC")
@@ -10861,6 +10866,66 @@ mod tests {
                     "{name}: no cap built the output from the states alone \
                      (uncapped peak {peak} B): {seen:?}"
                 );
+            }
+        }
+
+        /// The rows that the FILTER of an `ARRAY_AGG` rejects stay out when
+        /// the aggregate spills its input and its states.
+        #[tokio::test]
+        async fn a_filtered_array_agg_spills() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let filtered = |partitions: usize, pool| {
+                let batches = if partitions == 1 {
+                    vec![input(30_000, 3).into_iter().flatten().collect()]
+                } else {
+                    input(30_000, partitions)
+                };
+                let partitioning = Partitioning::UnknownPartitioning(partitions);
+                let mut agg = aggregate(batches, partitioning, true, false, pool);
+                let odd = PlanExpr::BinaryOp {
+                    left: Box::new(PlanExpr::BinaryOp {
+                        left: Box::new(arg(1, "v")),
+                        op: ast::BinaryOp::Modulo,
+                        right: Box::new(PlanExpr::Literal {
+                            value: ScalarValue::Int64(2),
+                            span: None,
+                        }),
+                        span: None,
+                    }),
+                    op: ast::BinaryOp::Eq,
+                    right: Box::new(PlanExpr::Literal {
+                        value: ScalarValue::Int64(1),
+                        span: None,
+                    }),
+                    span: None,
+                };
+                agg.aggr_exprs[3] = call("ARRAY_AGG", vec![arg(2, "s"), odd], false);
+                agg
+            };
+            let (expected, _) = rendered(&filtered(1, unbounded())).await;
+            let (all, _) = rendered(&aggregate(
+                input(30_000, 3),
+                Partitioning::UnknownPartitioning(3),
+                true,
+                false,
+                unbounded(),
+            ))
+            .await;
+            assert_ne!(expected, all, "the filter rejects rows");
+            for kib in [512, 4096] {
+                let agg = filtered(3, capped(kib << 10));
+                {
+                    let _no_spill = crate::spill::forbid_spill_writes_for_test();
+                    let failed = match agg.execute(0).await {
+                        Ok(stream) => collect_stream(stream).await.is_err(),
+                        Err(_) => true,
+                    };
+                    assert!(failed, "{kib} KiB: did not spill");
+                }
+                let (rows, _) = rendered(&agg).await;
+                assert!(rows == expected, "{kib} KiB: rows differ");
             }
         }
 

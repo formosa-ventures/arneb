@@ -290,6 +290,8 @@ SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, c
 ### Advanced DQL
 CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, SUM/AVG/COUNT/MIN/MAX OVER, `ROWS UNBOUNDED PRECEDING` frames), GROUP BY with HAVING, GROUP BY ROLLUP with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
+Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as window functions
+
 ### Reading files
 `read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3)
 

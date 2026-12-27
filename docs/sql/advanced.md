@@ -308,6 +308,29 @@ Trino's variance family:
 | `VAR_SAMP(x)`, `VARIANCE(x)` | Sample variance |
 | `VAR_POP(x)` | Population variance |
 
+### FILTER
+
+`FILTER (WHERE condition)` after an aggregate call keeps only the rows for
+which the condition is true, for that call alone:
+
+```sql
+SELECT
+    region,
+    COUNT(*) AS orders,
+    COUNT(*) FILTER (WHERE status = 'returned') AS returned,
+    SUM(amount) FILTER (WHERE status = 'paid') AS paid
+FROM orders
+GROUP BY region;
+```
+
+A group whose rows are all rejected stays in the result, with a count of 0 and
+NULL for the other aggregates. The condition cannot contain a subquery or a
+window function. FILTER also works on an aggregate window function (`SUM(x)
+FILTER (WHERE ...) OVER (...)`), as in PostgreSQL; Trino has no FILTER there.
+`PERCENTILE_CONT` and `PERCENTILE_DISC` do not take one.
+
+### Variance
+
 The variance family returns DOUBLE and skips NULL inputs. It returns NULL
 when there are too few non-NULL values: none for the population forms,
 fewer than two for the sample forms.

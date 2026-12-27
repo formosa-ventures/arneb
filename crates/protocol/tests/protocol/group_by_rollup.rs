@@ -184,7 +184,7 @@ async fn run(sql: &str, executor: Option<&dyn DistributedExecutor>) -> Vec<Vec<S
 
 /// Run `sql`; return every cell as text (`NULL` for nulls). The query also
 /// runs split into stages as on a cluster, and must return the same rows.
-async fn rows(sql: &str) -> Vec<Vec<String>> {
+pub(crate) async fn rows(sql: &str) -> Vec<Vec<String>> {
     let standalone = run(sql, None).await;
     let fragmented = Fragmented::default();
     assert_eq!(
@@ -204,7 +204,7 @@ async fn fragmented_plans(sql: &str) -> Vec<String> {
     plans
 }
 
-fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
+pub(crate) fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
     rows.iter()
         .map(|r| r.iter().map(|s| s.to_string()).collect())
         .collect()

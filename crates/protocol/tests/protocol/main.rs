@@ -11,6 +11,7 @@
 //!
 //! Add a test file as `tests/protocol/<name>.rs` and declare it below.
 
+mod aggregate_filter;
 mod support;
 mod token_source;
 

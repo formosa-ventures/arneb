@@ -1986,11 +1986,65 @@ mod tests {
         );
     }
 
+    /// FILTER becomes a CASE inside the call; `array_agg`, which keeps NULL,
+    /// gets the condition as a second argument.
     #[test]
-    fn function_filter_is_refused() {
-        match parse("SELECT count(*) FILTER (WHERE x > 1) FROM t") {
-            Err(ParseError::UnsupportedFeature(msg)) => assert!(msg.contains("FILTER"), "{msg}"),
-            other => panic!("expected UnsupportedFeature, got {other:?}"),
+    fn aggregate_filter_is_rewritten() {
+        let args = |sql: &str| match first_projection(sql) {
+            Expr::Function { args, .. } => args,
+            other => panic!("expected function, got {other:?}"),
+        };
+        for call in ["count(*)", "count()", "sum(x)", "count(DISTINCT x)"] {
+            let args = args(&format!("SELECT {call} FILTER (WHERE x > 1) FROM t"));
+            assert!(
+                matches!(
+                    args.as_slice(),
+                    [FunctionArg::Unnamed(Expr::Case {
+                        else_result: None,
+                        ..
+                    })]
+                ),
+                "{call}: {args:?}"
+            );
+        }
+        let args = args("SELECT array_agg(x) FILTER (WHERE x > 1) FROM t");
+        assert!(matches!(
+            args.as_slice(),
+            [
+                FunctionArg::Unnamed(Expr::Column { .. }),
+                FunctionArg::Unnamed(Expr::Case {
+                    else_result: Some(_),
+                    ..
+                })
+            ]
+        ));
+    }
+
+    #[test]
+    fn filter_on_other_functions_is_refused() {
+        for call in [
+            "upper(x)",
+            "coalesce(x, 1)",
+            "if(true, 1)",
+            "row_number()",
+            "nullif(x, 1)",
+        ] {
+            match parse(&format!("SELECT {call} FILTER (WHERE x > 1) FROM t")) {
+                Err(ParseError::UnsupportedFeature(msg)) => {
+                    assert!(msg.contains("FILTER"), "{msg}")
+                }
+                other => panic!("{call}: expected UnsupportedFeature, got {other:?}"),
+            }
+        }
+        for sql in [
+            "SELECT sum(*) FILTER (WHERE x > 1) FROM t",
+            "SELECT sum(x, y) FILTER (WHERE x > 1) FROM t",
+            "SELECT array_agg(x, true) FROM t",
+        ] {
+            assert!(
+                matches!(parse(sql), Err(ParseError::InvalidSyntax(_))),
+                "{sql}"
+            );
         }
     }
 
@@ -2069,10 +2123,13 @@ mod tests {
     }
 
     #[test]
-    fn window_call_filter_is_refused() {
-        match parse("SELECT sum(x) FILTER (WHERE x > 1) OVER () FROM t") {
-            Err(ParseError::UnsupportedFeature(msg)) => assert!(msg.contains("FILTER"), "{msg}"),
-            other => panic!("expected UnsupportedFeature, got {other:?}"),
+    fn window_aggregate_filter_is_rewritten() {
+        for call in ["sum(x)", "count(*)"] {
+            let sql = format!("SELECT {call} FILTER (WHERE x > 1) OVER () FROM t");
+            let Expr::WindowFunction { args, .. } = first_projection(&sql) else {
+                panic!("expected window function");
+            };
+            assert!(matches!(args.as_slice(), [Expr::Case { .. }]), "{args:?}");
         }
     }
 

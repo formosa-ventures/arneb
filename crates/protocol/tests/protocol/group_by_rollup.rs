@@ -80,7 +80,7 @@ fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
 /// it and the whole plan runs in this process. Partial and final aggregates
 /// run as plain aggregates here, so the rows match a cluster's.
 #[derive(Default)]
-struct Fragmented {
+pub(super) struct Fragmented {
     /// Each executed plan, after fragmenting and inlining (`{:?}`).
     plans: std::sync::Mutex<Vec<String>>,
 }
@@ -150,7 +150,7 @@ fn inline(fragment: PlanFragment) -> LogicalPlan {
 }
 
 /// Every cell as text (`NULL` for nulls).
-fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+pub(super) fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for batch in batches {
         for r in 0..batch.num_rows() {

@@ -2211,7 +2211,7 @@ fn narrowest_column(schema: &[arneb_common::types::ColumnInfo]) -> usize {
             T::Int32 | T::Float32 | T::Date32 => 4,
             T::Int64 | T::Float64 | T::Decimal64 { .. } | T::Timestamp { .. } => 8,
             T::Decimal128 { .. } => 16,
-            T::Utf8 | T::Char(_) | T::LargeUtf8 | T::Binary => 32,
+            T::Utf8 | T::Char(_) | T::LargeUtf8 | T::Json | T::Binary => 32,
             _ => 64,
         }
     }

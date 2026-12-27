@@ -41,6 +41,7 @@ use arneb_common::types::{ColumnInfo, DataType, ScalarValue, CHAR_MAX_LENGTH};
 use arneb_sql_parser::ast;
 
 use super::coercion_matrix::{common_supertype, lookup_cast, CoercionSite, Safety};
+use super::json;
 use super::timestamp_units::{
     compare_with_literal, differ_in_unit, literal_in_unit_of, literal_value,
 };
@@ -684,6 +685,7 @@ fn coerce_expr(
                 args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
             }
             let order_by = coerce_order_by(order_by, schema, ctx)?;
+            let (name, args) = json::function_call(name, args, distinct, schema);
             Ok(PlanExpr::Function {
                 order_by,
                 name,
@@ -710,6 +712,9 @@ fn coerce_expr(
                 ctx.cast_hints
                     .entry(*index)
                     .or_insert_with(|| data_type.cast_result_type());
+            }
+            if plan_expr_type(&expr, schema) == Some(DataType::Json) {
+                return json::cast_from_json(expr, data_type, span);
             }
 
             Ok(PlanExpr::Cast {
@@ -750,8 +755,9 @@ fn coerce_binary(
     if let Some(comparison) = compare_with_literal(&left, op, &right, span, schema) {
         return Ok(comparison);
     }
-    let (left, right) =
-        unify_binary_operands(left, right, &op, schema, span.map(|s| s.start), ctx)?;
+    let location = span.map(|s| s.start);
+    let (left, right) = json::comparison_operands(left, &op, right, schema, location)?;
+    let (left, right) = unify_binary_operands(left, right, &op, schema, location, ctx)?;
     Ok(PlanExpr::BinaryOp {
         left: Box::new(left),
         op,
@@ -837,6 +843,11 @@ fn coerce_in_list(
     }
     if !same_unit.is_empty() || comparisons.is_empty() {
         let (expr, list) = unify_in_list(expr, same_unit, schema, span.map(|s| s.start))?;
+        let list = list
+            .into_iter()
+            .map(|item| json::comparable(item, schema))
+            .collect();
+        let expr = json::comparable(expr, schema);
         comparisons.push(PlanExpr::InList {
             expr: Box::new(expr),
             list,

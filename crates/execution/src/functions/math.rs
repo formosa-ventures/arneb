@@ -14,6 +14,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Decimal128Type, Float64Type, I
 use super::args::{check_arity, float64, int64, invalid};
 use super::registry::ScalarFunction;
 use crate::aggregate::div_round_half_up;
+use crate::approx_distinct::Sketch;
 use crate::expression::evaluate_binary_op;
 
 /// Return all built-in math functions.
@@ -57,6 +58,7 @@ pub(crate) fn all_math_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(TruncateFunction),
         Arc::new(RandomFunction),
         Arc::new(DecimalAvgFunction),
+        Arc::new(ApproxSetCardinality),
     ]
 }
 
@@ -576,6 +578,38 @@ impl ScalarFunction for DecimalAvgFunction {
         Ok(Arc::new(
             averages.with_precision_and_scale(precision, scale)?,
         ))
+    }
+}
+
+/// `__approx_set_cardinality(sketch)`: internal, planted by the fragmenter
+/// when it splits an `approx_distinct`. A group without values has no sketch
+/// and counts 0.
+#[derive(Debug)]
+struct ApproxSetCardinality;
+
+impl ScalarFunction for ApproxSetCardinality {
+    fn name(&self) -> &str {
+        "__APPROX_SET_CARDINALITY"
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Int64)
+    }
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("__approx_set_cardinality", args, 1, 1)?;
+        if *args[0].data_type() == ArrowDataType::Null {
+            return Ok(Arc::new(Int64Array::from(vec![0; args[0].len()])));
+        }
+        let sketches = args[0]
+            .as_binary_opt::<i32>()
+            .ok_or_else(|| invalid("__approx_set_cardinality requires a sketch"))?;
+        let counts = sketches
+            .iter()
+            .map(|sketch| match sketch {
+                Some(bytes) => Sketch::from_bytes(bytes).map(|s| s.cardinality()),
+                None => Ok(0),
+            })
+            .collect::<Result<Vec<i64>, _>>()?;
+        Ok(Arc::new(Int64Array::from(counts)))
     }
 }
 

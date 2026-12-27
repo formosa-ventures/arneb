@@ -116,6 +116,7 @@ fn pg_type_name(dt: &DataType) -> &'static str {
         DataType::Decimal128 { .. } => "numeric",
         DataType::Utf8 | DataType::LargeUtf8 => "varchar",
         DataType::Char(_) => "bpchar",
+        DataType::Json => "json",
         DataType::Binary => "bytea",
         DataType::Date32 => "date",
         DataType::Timestamp { .. } => "timestamp",

@@ -3013,10 +3013,15 @@ impl<'a> QueryPlanner<'a> {
                         ctx.columns.iter().map(|(_, col)| col.clone()).collect();
                     check_percentile_call(name, &plan_args, &schema, node_span)?;
                 }
+                let approx_distinct = name.eq_ignore_ascii_case("APPROX_DISTINCT");
+                if approx_distinct {
+                    check_approx_distinct_call(&plan_args, node_span)?;
+                }
                 Ok(PlanExpr::Function {
                     name: name.clone(),
                     args: plan_args,
-                    distinct: *distinct,
+                    // DISTINCT changes nothing for a count of distinct values.
+                    distinct: *distinct && !approx_distinct,
                     order_by: plan_order_by,
                     span: node_span,
                 })
@@ -3509,6 +3514,7 @@ fn is_aggregate_function(name: &str) -> bool {
             | "VAR_SAMP"
             | "VARIANCE"
             | "VAR_POP"
+            | "APPROX_DISTINCT"
     )
 }
 
@@ -3685,7 +3691,9 @@ fn aggregate_projection_on_empty(expr: &ast::Expr) -> Option<ast::Expr> {
     match expr {
         ast::Expr::Function { name, span, .. } if is_aggregate_function(name) => {
             Some(ast::Expr::Literal {
-                value: if name.eq_ignore_ascii_case("count") {
+                value: if name.eq_ignore_ascii_case("count")
+                    || name.eq_ignore_ascii_case("approx_distinct")
+                {
                     ScalarValue::Int64(0)
                 } else {
                     ScalarValue::Null
@@ -5770,6 +5778,44 @@ fn check_percentile_call(
         }
     }
     Ok(())
+}
+
+/// Lowest maximum standard error `approx_distinct` accepts, as in Trino.
+pub const APPROX_DISTINCT_MIN_ERROR: f64 = 0.0040625;
+/// Highest maximum standard error `approx_distinct` accepts, as in Trino.
+pub const APPROX_DISTINCT_MAX_ERROR: f64 = 0.26;
+
+/// Validates `approx_distinct(x [, e])`: `e`, the maximum standard error, is
+/// a constant in Trino's range.
+fn check_approx_distinct_call(
+    args: &[PlanExpr],
+    span: Option<arneb_sql_parser::Span>,
+) -> Result<(), PlanError> {
+    let invalid = |message: String| {
+        Err(PlanError::InvalidExpression {
+            message,
+            location: span.map(|s| s.start),
+        })
+    };
+    let error = match args {
+        [PlanExpr::Wildcard, ..] | [] => {
+            return invalid("approx_distinct requires an argument".to_string())
+        }
+        [_] => return Ok(()),
+        [_, PlanExpr::Literal { value, .. }] => scalar_as_f64(value),
+        [_, _] => None,
+        _ => return invalid("approx_distinct takes one or two arguments".to_string()),
+    };
+    match error {
+        Some(e) if (APPROX_DISTINCT_MIN_ERROR..=APPROX_DISTINCT_MAX_ERROR).contains(&e) => Ok(()),
+        Some(e) => invalid(format!(
+            "Max standard error must be in [{APPROX_DISTINCT_MIN_ERROR}, \
+             {APPROX_DISTINCT_MAX_ERROR}]: {e}"
+        )),
+        None => invalid(
+            "the maximum standard error of approx_distinct must be a constant number".to_string(),
+        ),
+    }
 }
 
 /// A numeric literal as `f64`.

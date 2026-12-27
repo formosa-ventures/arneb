@@ -125,6 +125,10 @@ pub enum DataType {
     Varchar(u32),
     /// SQL VARCHAR for large strings.
     LargeUtf8,
+    /// SQL JSON. Stored in Arrow as Utf8 holding the value's text, so the
+    /// type is known only from the plan: the analyzer turns what depends on
+    /// it (casts, comparisons) into function calls.
+    Json,
     /// SQL VARBINARY.
     Binary,
     /// SQL DATE (days since epoch).
@@ -189,6 +193,7 @@ impl fmt::Display for DataType {
             DataType::Char(length) => write!(f, "Char({length})"),
             DataType::Varchar(length) => write!(f, "Varchar({length})"),
             DataType::LargeUtf8 => write!(f, "LargeUtf8"),
+            DataType::Json => write!(f, "Json"),
             DataType::Binary => write!(f, "Binary"),
             DataType::Date32 => write!(f, "Date32"),
             DataType::Timestamp { unit, timezone } => match timezone {
@@ -228,7 +233,7 @@ impl From<DataType> for arrow::datatypes::DataType {
             DataType::Decimal64 { precision, scale } => {
                 arrow::datatypes::DataType::Decimal64(precision, scale)
             }
-            DataType::Utf8 | DataType::Char(_) | DataType::Varchar(_) => {
+            DataType::Utf8 | DataType::Char(_) | DataType::Varchar(_) | DataType::Json => {
                 arrow::datatypes::DataType::Utf8
             }
             DataType::LargeUtf8 => arrow::datatypes::DataType::LargeUtf8,

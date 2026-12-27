@@ -81,7 +81,7 @@ fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
 /// it and the whole plan runs in this process. Partial and final aggregates
 /// run as plain aggregates here, so the rows match a cluster's.
 #[derive(Default)]
-struct Fragmented {
+pub(super) struct Fragmented {
     /// Each executed plan, after fragmenting and inlining (`{:?}`).
     plans: std::sync::Mutex<Vec<String>>,
 }
@@ -151,7 +151,7 @@ fn inline(fragment: PlanFragment) -> LogicalPlan {
 }
 
 /// Every cell as text (`NULL` for nulls).
-fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+pub(super) fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for batch in batches {
         for r in 0..batch.num_rows() {
@@ -185,7 +185,7 @@ async fn run(sql: &str, executor: Option<&dyn DistributedExecutor>) -> Vec<Vec<S
 
 /// Run `sql`; return every cell as text (`NULL` for nulls). The query also
 /// runs split into stages as on a cluster, and must return the same rows.
-async fn rows(sql: &str) -> Vec<Vec<String>> {
+pub(crate) async fn rows(sql: &str) -> Vec<Vec<String>> {
     let standalone = run(sql, None).await;
     let fragmented = Fragmented::default();
     assert_eq!(
@@ -205,7 +205,7 @@ async fn fragmented_plans(sql: &str) -> Vec<String> {
     plans
 }
 
-fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
+pub(crate) fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
     rows.iter()
         .map(|r| r.iter().map(|s| s.to_string()).collect())
         .collect()

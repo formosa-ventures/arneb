@@ -37,6 +37,7 @@ use crate::agg_output::{
 };
 use crate::agg_resident_spill::{Finish, ResidentGroups};
 use crate::aggregate::{self, Accumulator, GroupedAccumulator};
+use crate::approx_distinct;
 use crate::datasource::DataSource;
 use crate::dynamic_filter_collector::{domain_to_filter_expr, DynamicFilterCollector};
 use crate::expression;
@@ -2552,8 +2553,9 @@ impl AggrInfo {
 
     /// Evaluates the aggregate's input column for `batch`. `ARRAY_AGG`
     /// receives its value and ORDER BY keys packed into one struct (see
-    /// [`aggregate::pack_array_agg_input`]); every other aggregate gets its
-    /// first argument.
+    /// [`aggregate::pack_array_agg_input`]), percentiles and
+    /// `approx_distinct(x, e)` their two arguments; every other aggregate
+    /// gets its first argument.
     fn eval_arg(&self, batch: &RecordBatch) -> Result<ArrayRef, ExecutionError> {
         if self.name.eq_ignore_ascii_case("ARRAY_AGG") {
             let value = expression::evaluate(&self.args[0], batch, None)?;
@@ -2564,7 +2566,12 @@ impl AggrInfo {
                     expression::evaluate(e, batch, None).map(|a| (a, *asc, *nulls_first))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return aggregate::pack_array_agg_input(value, keys);
+            // FILTER (WHERE ...): the parser passes its condition here.
+            let filter = self.args.get(1);
+            let filter = filter
+                .map(|filter| expression::evaluate(filter, batch, None))
+                .transpose()?;
+            return aggregate::pack_array_agg_input(value, keys, filter);
         }
         if self.name.eq_ignore_ascii_case("PERCENTILE_CONT")
             || self.name.eq_ignore_ascii_case("PERCENTILE_DISC")
@@ -2580,7 +2587,17 @@ impl AggrInfo {
             let value = expression::evaluate(key, batch, None)?;
             return aggregate::pack_percentile_input(fraction, value, *asc);
         }
-        expression::evaluate(&self.args[0], batch, None)
+        let value = expression::evaluate(&self.args[0], batch, None)?;
+        match self.args.get(1) {
+            // `approx_distinct(x, e)`: the value and the standard error.
+            Some(error)
+                if approx_distinct::Step::from_name(&self.name.to_uppercase()).is_some() =>
+            {
+                let error = expression::evaluate(error, batch, None)?;
+                approx_distinct::pack_input(materialize_dictionary_array(&value)?, error)
+            }
+            _ => Ok(value),
+        }
     }
 }
 
@@ -2778,11 +2795,13 @@ fn retain_admitted(
     if admitted == 0 {
         return Ok(None);
     }
-    let keys = gbh.build_group_range(0..admitted)?;
+    let chunks = gbh.key_chunks(0..admitted).collect::<Result<Vec<_>, _>>()?;
     drop(gbh);
     // Sized for exactly these groups: a resident table does not grow.
     let mut table = GroupByHash::with_estimated_groups(Some(admitted));
-    table.get_group_ids(&keys)?;
+    for keys in chunks {
+        table.get_group_ids(&keys)?;
+    }
     Ok(Some(table))
 }
 
@@ -3423,9 +3442,7 @@ impl HashAggregateExec {
             // fast path the partial used, with zero `ScalarValue`
             // round-trip — replacing the old `insert_or_get(clone)`
             // loop that allocated a `GroupKey` per partial group.
-            let partial_arrays = partial_gbh.build_group_arrays()?;
-            let remap = global_gbh.get_group_ids(&partial_arrays)?;
-            drop(partial_arrays);
+            let remap = global_gbh.admit_groups_of(&partial_gbh)?;
             let n_global = global_gbh.num_groups();
             for (i, pa) in partial_accs.into_iter().enumerate() {
                 final_accs[i].ensure_capacity(n_global);
@@ -4275,8 +4292,9 @@ impl RecordBatchStream for LimitOutputStream {
 /// [`crate::topk::TopK`]). Comparison goes through Arrow's `RowConverter`,
 /// which honours per-column asc/desc and nulls-first/last.
 ///
-/// Planner emits this in place of `LimitExec(SortExec)` whenever
-/// `limit.is_some()` and `offset.is_none()`.
+/// Planner emits this in place of `LimitExec(SortExec)` for a limit without
+/// an offset. When the rows to keep do not fit into the memory limit, they
+/// and the rest of the input go through a [`SortExec`], which can spill.
 #[derive(Debug)]
 pub(crate) struct TopKExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
@@ -4318,7 +4336,23 @@ impl ExecutionPlan for TopKExec {
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|e| ExecutionError::upstream("TopKExec: stream error", e))?;
             n_rows += batch.num_rows();
-            topk.push(batch)?;
+            match topk.push(batch) {
+                Err(ExecutionError::ResourceExhausted(_)) => {
+                    let sort = SortExec {
+                        input: Arc::new(crate::topk::RestOfInput::new(self.schema(), topk, stream)),
+                        order_by: self.order_by.clone(),
+                        memory_pool: Arc::clone(&self.memory_pool),
+                    };
+                    let best = LimitExec {
+                        input: Arc::new(sort),
+                        limit: Some(self.fetch),
+                        offset: None,
+                    };
+                    let best = best.execute(0).await?;
+                    return Ok(profile_stream("TopKExec", partition, best));
+                }
+                other => other?,
+            }
         }
         let collect_ms = started.elapsed().as_millis() as u64;
         let Some(result) = topk.finish()? else {
@@ -5107,6 +5141,16 @@ pub(crate) fn scalars_to_array(
                 .collect();
             Ok(Arc::new(arr))
         }
+        Some(ScalarValue::Binary(_)) => {
+            let arr: arrow::array::BinaryArray = values
+                .iter()
+                .map(|v| match v {
+                    ScalarValue::Binary(b) => Some(b.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            Ok(Arc::new(arr))
+        }
         Some(ScalarValue::Boolean(_)) => {
             let arr: BooleanArray = values
                 .iter()
@@ -5187,6 +5231,27 @@ mod tests {
             let total: usize = (0..m).map(|t| strided_partition_count(n, t, m)).sum();
             assert_eq!(total, n, "stride coverage failed for n={n} m={m}");
         }
+    }
+
+    /// A refused batch's keys are dropped and the admitted ones keep their
+    /// ids, also when they are copied in more than one piece.
+    #[test]
+    fn retain_admitted_keeps_ids_of_keys_copied_in_pieces() {
+        let key = |i: usize| -> Vec<ArrayRef> {
+            let text = i.to_string().repeat(2 << 20);
+            vec![Arc::new(StringArray::from(vec![text]))]
+        };
+        let mut gbh = GroupByHash::new();
+        for i in 0..4 {
+            assert_eq!(gbh.get_group_ids(&key(i)).unwrap(), vec![i as u32]);
+        }
+        assert!(gbh.key_chunks(0..3).count() > 1);
+        let mut table = retain_admitted(gbh, 3).unwrap().unwrap();
+        assert_eq!(table.num_groups(), 3);
+        for i in 0..3 {
+            assert_eq!(table.get_group_ids(&key(i)).unwrap(), vec![i as u32]);
+        }
+        assert_eq!(table.lookup_group_ids(&key(3)).unwrap(), vec![None]);
     }
 
     fn make_test_source() -> Arc<dyn DataSource> {
@@ -10883,6 +10948,66 @@ mod tests {
                     "{name}: no cap built the output from the states alone \
                      (uncapped peak {peak} B): {seen:?}"
                 );
+            }
+        }
+
+        /// The rows that the FILTER of an `ARRAY_AGG` rejects stay out when
+        /// the aggregate spills its input and its states.
+        #[tokio::test]
+        async fn a_filtered_array_agg_spills() {
+            use crate::partitioning::Partitioning;
+            set_agg_spill_for_test(Some(true));
+            let _reset = AggSpillGuard;
+            let filtered = |partitions: usize, pool| {
+                let batches = if partitions == 1 {
+                    vec![input(30_000, 3).into_iter().flatten().collect()]
+                } else {
+                    input(30_000, partitions)
+                };
+                let partitioning = Partitioning::UnknownPartitioning(partitions);
+                let mut agg = aggregate(batches, partitioning, true, false, pool);
+                let odd = PlanExpr::BinaryOp {
+                    left: Box::new(PlanExpr::BinaryOp {
+                        left: Box::new(arg(1, "v")),
+                        op: ast::BinaryOp::Modulo,
+                        right: Box::new(PlanExpr::Literal {
+                            value: ScalarValue::Int64(2),
+                            span: None,
+                        }),
+                        span: None,
+                    }),
+                    op: ast::BinaryOp::Eq,
+                    right: Box::new(PlanExpr::Literal {
+                        value: ScalarValue::Int64(1),
+                        span: None,
+                    }),
+                    span: None,
+                };
+                agg.aggr_exprs[3] = call("ARRAY_AGG", vec![arg(2, "s"), odd], false);
+                agg
+            };
+            let (expected, _) = rendered(&filtered(1, unbounded())).await;
+            let (all, _) = rendered(&aggregate(
+                input(30_000, 3),
+                Partitioning::UnknownPartitioning(3),
+                true,
+                false,
+                unbounded(),
+            ))
+            .await;
+            assert_ne!(expected, all, "the filter rejects rows");
+            for kib in [512, 4096] {
+                let agg = filtered(3, capped(kib << 10));
+                {
+                    let _no_spill = crate::spill::forbid_spill_writes_for_test();
+                    let failed = match agg.execute(0).await {
+                        Ok(stream) => collect_stream(stream).await.is_err(),
+                        Err(_) => true,
+                    };
+                    assert!(failed, "{kib} KiB: did not spill");
+                }
+                let (rows, _) = rendered(&agg).await;
+                assert!(rows == expected, "{kib} KiB: rows differ");
             }
         }
 

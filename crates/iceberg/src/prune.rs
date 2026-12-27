@@ -462,7 +462,7 @@ fn truncated_range(value: &PartitionValue, width: u32, data_type: &DataType) -> 
 }
 
 /// A string greater than every string that starts with `prefix`.
-fn after_prefix(prefix: &str) -> Option<String> {
+pub(crate) fn after_prefix(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(last) = chars.pop() {
         // Past the surrogates, which are not characters.

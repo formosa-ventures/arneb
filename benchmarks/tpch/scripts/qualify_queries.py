@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Generate the mixed-layout TPC-H query sets (benchmarks/tpch/queries-mixed,
-benchmarks/tpch/queries-mixed-mysql).
+benchmarks/tpch/queries-mixed-mysql, benchmarks/tpch/queries-mixed-clickhouse).
 
 Mixed layout: the six dimension tables live in a remote database
-(PostgreSQL, or MySQL with --remote-catalog mysql), the two fact tables in
+(PostgreSQL, or MySQL or ClickHouse with --remote-catalog), the two fact tables in
 Hive. Every table reference in the stock queries is qualified with
 its catalog and schema, so one SQL text runs unchanged on Arneb (started with
 tpch-mixed.toml) and on the bundled Trino (with no default catalog — a missed
@@ -20,6 +20,8 @@ Usage:
     python3 benchmarks/tpch/scripts/qualify_queries.py --check    # CI-style diff
     python3 benchmarks/tpch/scripts/qualify_queries.py --remote-catalog mysql \
         --dst benchmarks/tpch/queries-mixed-mysql                # MySQL dimensions
+    python3 benchmarks/tpch/scripts/qualify_queries.py --remote-catalog clickhouse \
+        --dst benchmarks/tpch/queries-mixed-clickhouse           # ClickHouse dimensions
 """
 import argparse
 import re
@@ -55,9 +57,9 @@ def main() -> int:
     ap.add_argument("--dst", type=Path, default=ROOT / "queries-mixed")
     ap.add_argument("--hive-schema", default="tpch")
     ap.add_argument("--pg-schema", default="tpch_mixed",
-                    help="schema (MySQL: database) of the dimension tables")
+                    help="schema (MySQL, ClickHouse: database) of the dimension tables")
     ap.add_argument("--remote-catalog", default="postgresql",
-                    help="catalog of the dimension tables (postgresql or mysql)")
+                    help="catalog of the dimension tables (postgresql, mysql or clickhouse)")
     ap.add_argument("--check", action="store_true",
                     help="exit 1 if --dst differs from what would be generated")
     args = ap.parse_args()

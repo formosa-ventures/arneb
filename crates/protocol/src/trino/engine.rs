@@ -335,7 +335,9 @@ impl Engine {
             .map(|(i, info)| OutputColumn {
                 name: info.name.clone(),
                 ty: match (&info.data_type, physical.as_ref()) {
-                    (DataType::Char(_), _) | (_, None) => trino_type_of(&info.data_type),
+                    (DataType::Char(_) | DataType::Json, _) | (_, None) => {
+                        trino_type_of(&info.data_type)
+                    }
                     (_, Some(s)) => TrinoType::from_arrow(s.field(i).data_type()),
                 },
             })

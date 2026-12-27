@@ -189,11 +189,22 @@ includes that wait and result delivery. Each execution returns one ticket
 that only the submitting session can use. Fetch it within 30 seconds. A stream
 idle for 60 seconds expires. Each service accepts up to 128 outstanding
 queries, including at most 16 per authenticated user or per anonymous
-connection. Password sessions and direct API tokens share the user's quota.
-A listener allows 1,024 password sessions, up to 64 per user. Prepared
+connection ([configurable](/guide/configuration#arrow-flight-sql)). Password sessions and direct API tokens share the user's quota.
+A listener allows 1,024 password sessions, up to 64 per user. At a limit, a
+new login replaces the least recently used session with no open connection,
+because some drivers, such as JDBC, close without ending their session. The
+login is refused only when every session has an open connection. A connection
+that logs in several times without `CloseSession` keeps all those sessions
+until it closes. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
-4,096 per listener. TLS handshakes time out after 10 seconds. At 64 pending
-handshakes, the oldest incomplete handshake gives way to a new connection.
+4,096 per listener. TLS handshakes time out after 10 seconds. At 512 pending
+handshakes, one from the address with the most of them gives way to a new
+connection (an IPv6 /64 counts as one address).
+
+Results arrive in messages of up to 2 MiB. A larger row is sent in a message of
+its own, up to `max_row_bytes` (16 MiB by default). ADBC accepts messages of
+16 MiB unless `adbc.flight.sql.client_option.with_max_msg_size` is set. Other
+gRPC clients can have a lower limit: Rust's tonic stops at 4 MiB.
 
 If a worker fails midstream, discard
 partial results before resubmitting the query. See [metrics](/guide/observability#flight-sql).
@@ -324,8 +335,7 @@ subscripts, field access, untyped literals) and
     - Aggregate `ORDER BY` works in `array_agg` only, and `WITHIN GROUP`
       in `percentile_cont`/`percentile_disc` only. `FILTER` is refused.
     - `unnest` and `generate_subscripts` work only as whole `SELECT`
-      items. `generate_subscripts` takes dimension 1 only, and an untyped
-      argument is refused.
+      items. `generate_subscripts` takes dimension 1 only.
     - A correlated subquery in the `SELECT` list needs at least one
       equality correlation. A correlated subquery over a CTE, a derived
       table or `LATERAL`, or correlated through two levels, is refused.
@@ -342,12 +352,16 @@ subscripts, field access, untyped literals) and
   references to the same parameter can use compatible numeric widths.
   Incompatible parameter requirements return SQLSTATE `42P08`. Bind
   rejects missing or extra values with `08P01` before execution.
-  A directly projected integer parameter keeps its declared width for
-  both text and binary results. Describe infers `int4` for an undeclared
+  Direct projections of integer and `numeric` parameters keep their
+  declared or inferred type in text and binary results, including NULLs.
+  Explicit casts keep their own result type.
+  Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
-- **Text parameters.** A declared integer requires an integer value.
-  For example, sending `1.5` as `int4` returns `22P02`.
-- **Exact decimals.** For a parameter declared as PostgreSQL `numeric`
+- **Text parameters.** Declared and inferred integer types require integer
+  values. For example, sending `1.5` as `int4` returns `22P02`. For
+  `CAST($1 AS regclass)` or `$1::regclass`, an undeclared parameter accepts
+  a relation name such as `pg_catalog.pg_constraint`.
+- **Exact decimals.** For a parameter declared or inferred as PostgreSQL `numeric`
   (OID 1700), pgwire accepts decimal text, exponent notation and binary
   values. It preserves the input scale before applying any SQL cast.
   Precision and scale must fit within 38 digits. Malformed text returns
@@ -370,9 +384,9 @@ subscripts, field access, untyped literals) and
   has already been rounded to binary floating point before conversion.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
-  format per column. Only text (0) and binary (1) are supported. An invalid
-  parameter format fails at Bind and an invalid result format fails at
-  Execute. Both return SQLSTATE `22023`.
+  format per column. For both parameters and results, the supported format
+  codes are text (`0`) and binary (`1`). An unsupported code returns SQLSTATE
+  `22023` at Bind for parameters and at Execute for results.
   pgJDBC switches a statement to binary results from its
   5th execution on, and tokio-postgres asks for binary always. Binary
   encodings cover `bool`, `int2`/`int4`/`int8`, `float4`/`float8`,

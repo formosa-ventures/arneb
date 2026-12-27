@@ -3883,6 +3883,9 @@ fn apply_chain_count(frag: &mut PlanFragment, n: usize) {
 /// projection OUTPUTs the original aggregate's schema, so upstream column
 /// indices, names, and types are unchanged.
 ///
+/// `approx_distinct(x)` takes the same rewrite: it becomes
+/// `__approx_set_cardinality(__approx_set(x))`, whose sketches merge.
+///
 /// Opportunistic and conservative: an aggregate that does not qualify is
 /// returned unchanged (the existing single-phase behavior), so partial
 /// tree coverage never affects correctness.
@@ -4110,6 +4113,33 @@ fn rewritable_avg_arg(expr: &PlanExpr) -> Option<&PlanExpr> {
 /// the column's scale would round a second time.
 const DECIMAL_AVG: &str = "__decimal_avg";
 
+/// Aggregate that makes the sketch of an `approx_distinct`.
+const APPROX_SET: &str = "__approx_set";
+/// Aggregate that merges sketches: the final step of [`APPROX_SET`].
+const APPROX_SET_MERGE: &str = "__approx_set_merge";
+/// Scalar function that reads the count of a sketch.
+const APPROX_SET_CARDINALITY: &str = "__approx_set_cardinality";
+
+/// The arguments of an `approx_distinct` call.
+fn approx_distinct_args(expr: &PlanExpr) -> Option<&[PlanExpr]> {
+    match expr {
+        PlanExpr::Function { name, args, .. } if name.eq_ignore_ascii_case("APPROX_DISTINCT") => {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+fn internal_call(name: &str, args: Vec<PlanExpr>) -> PlanExpr {
+    PlanExpr::Function {
+        order_by: None,
+        name: name.into(),
+        args,
+        distinct: false,
+        span: None,
+    }
+}
+
 /// Widest DECIMAL input whose AVG is split. SUM fails once it needs a 39th
 /// digit, while the single-phase AVG goes on to `i128::MAX` (about 1.7 times
 /// as far), so the split gives the same answers only where neither limit can
@@ -4155,6 +4185,10 @@ fn rewrite_avg_aggregate(
     let input_schema = input.schema();
     let mut has_rewritable_avg = false;
     for (j, agg) in aggr_exprs.iter().enumerate() {
+        if approx_distinct_args(agg).is_some() {
+            has_rewritable_avg = true;
+            continue;
+        }
         match rewritable_avg_arg(agg) {
             Some(arg) => {
                 let output = schema.get(n_group + j).map(|c| &c.data_type);
@@ -4191,6 +4225,24 @@ fn rewrite_avg_aggregate(
 
     for (j, agg) in aggr_exprs.into_iter().enumerate() {
         let orig_col = schema[n_group + j].clone();
+        if let Some(args) = approx_distinct_args(&agg) {
+            let sketch = ColumnInfo {
+                name: format!("__approx_set_{j}"),
+                data_type: DataType::Binary,
+                nullable: true,
+            };
+            proj_exprs.push(internal_call(
+                APPROX_SET_CARDINALITY,
+                vec![PlanExpr::Column {
+                    index: n_group + inner_aggr_exprs.len(),
+                    name: sketch.name.clone(),
+                    span: None,
+                }],
+            ));
+            inner_aggr_exprs.push(internal_call(APPROX_SET, args.to_vec()));
+            inner_agg_cols.push(sketch);
+            continue;
+        }
         match rewritable_avg_arg(&agg) {
             Some(arg) => {
                 // SUM(x) — BIGINT for a narrower integer x, DECIMAL(38, s)
@@ -4760,7 +4812,14 @@ fn is_decomposable_for_split(aggr_exprs: &[PlanExpr]) -> bool {
             }
             matches!(
                 name.to_uppercase().as_str(),
-                "SUM" | "COUNT" | "MIN" | "MAX" | "BOOL_AND" | "BOOL_OR"
+                "SUM"
+                    | "COUNT"
+                    | "MIN"
+                    | "MAX"
+                    | "BOOL_AND"
+                    | "BOOL_OR"
+                    | "__APPROX_SET"
+                    | "__APPROX_SET_MERGE"
             )
         }
         _ => false,
@@ -4768,7 +4827,8 @@ fn is_decomposable_for_split(aggr_exprs: &[PlanExpr]) -> bool {
 }
 
 /// Build the FinalAggregate's aggr_expr referencing the partial output
-/// at `partial_idx`. COUNT becomes SUM of the partial counts. The other
+/// at `partial_idx`. COUNT becomes SUM of the partial counts, and sketches of
+/// distinct values are merged. The other
 /// decomposable aggregates apply the same function to the partial values.
 pub fn build_final_aggr_expr(
     original: &PlanExpr,
@@ -4780,6 +4840,7 @@ pub fn build_final_aggr_expr(
     };
     let final_name = match name.to_uppercase().as_str() {
         "COUNT" => "SUM".to_string(),
+        "__APPROX_SET" => APPROX_SET_MERGE.to_string(),
         _ => name.clone(),
     };
     let col_name = partial_schema
@@ -7239,6 +7300,71 @@ mod tests {
             matches!(**input, LogicalPlan::TableScan { .. }),
             "PartialAggregate input should be the TableScan (fused), got {:?}",
             input
+        );
+    }
+
+    #[test]
+    fn fragment_approx_distinct_splits_into_sketches_and_their_merge() {
+        let _pfa = set_parallel_final_agg_for_test(false);
+        let plan = LogicalPlan::Aggregate {
+            input: Box::new(scan_key_value("t")),
+            group_by: vec![PlanExpr::Column {
+                index: 0,
+                name: "key".into(),
+                span: None,
+            }],
+            aggr_exprs: vec![PlanExpr::Function {
+                order_by: None,
+                name: "approx_distinct".into(),
+                args: vec![PlanExpr::Column {
+                    index: 1,
+                    name: "v".into(),
+                    span: None,
+                }],
+                distinct: false,
+                span: None,
+            }],
+            schema: vec![
+                ColumnInfo {
+                    name: "key".into(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                },
+                ColumnInfo {
+                    name: "n".into(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+            ],
+        };
+        let result = PlanFragmenter::new().fragment(plan);
+        let LogicalPlan::Projection {
+            input,
+            exprs,
+            schema,
+        } = &result.root
+        else {
+            panic!("expected a Projection: {:?}", result.root);
+        };
+        assert_eq!(schema[1].data_type, DataType::Int64);
+        assert!(
+            matches!(&exprs[1], PlanExpr::Function { name, .. } if name == "__approx_set_cardinality"),
+            "{exprs:?}"
+        );
+        let LogicalPlan::FinalAggregate { aggr_exprs, .. } = input.as_ref() else {
+            panic!("expected a FinalAggregate: {input:?}");
+        };
+        assert!(
+            matches!(&aggr_exprs[0], PlanExpr::Function { name, .. } if name == "__approx_set_merge"),
+            "{aggr_exprs:?}"
+        );
+        let LogicalPlan::PartialAggregate { aggr_exprs, .. } = &result.source_fragments[0].root
+        else {
+            panic!("expected a PartialAggregate: {:?}", result.source_fragments);
+        };
+        assert!(
+            matches!(&aggr_exprs[0], PlanExpr::Function { name, .. } if name == "__approx_set"),
+            "{aggr_exprs:?}"
         );
     }
 

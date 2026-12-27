@@ -622,3 +622,118 @@ fn a_statement_failing_part_way_keeps_an_existing_parquet_file() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// Whether `op` ran, by the per-operator profile events of `log`.
+fn ran(log: &str, op: &str) -> bool {
+    let field = format!("op=\"{op}\"");
+    log.lines()
+        .any(|line| line.contains("arneb::profile") && line.split_whitespace().any(|f| f == field))
+}
+
+#[test]
+fn order_by_with_limit_keeps_only_the_best_rows_in_every_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.parquet");
+    let output = arneb_sql(
+        &[
+            "--format",
+            "parquet",
+            "-o",
+            path(&file),
+            "-c",
+            "SELECT * FROM (VALUES (1, 50, 'e'), (2, 10, 'a'), (3, CAST(NULL AS INTEGER), 'n'), \
+             (4, 30, 'c'), (5, 20, 'b'), (6, 40, 'd')) AS t(id, k, s)",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let table = format!("read_parquet('{}')", file.display());
+    let run = |sql: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_arneb"))
+            .args(["sql", "--format", "csv", "-c", sql])
+            .env("HOME", std::env::temp_dir())
+            .env_remove("ARNEB_SORT_MODE")
+            .env("RUST_LOG", "warn,arneb::profile=info")
+            .output()
+            .unwrap();
+        let log = strip_ansi(&text(&output.stderr));
+        assert!(output.status.success(), "{sql}\n{log}");
+        (text(&output.stdout), log)
+    };
+
+    // (statement, rows, whether it has to be the operator that keeps only
+    // the best rows)
+    let mut wrong = Vec::new();
+    for (sql, rows, top) in [
+        // The sort key is in the output: works today.
+        (
+            "SELECT id, k FROM t ORDER BY k LIMIT 2",
+            "id,k\n2,10\n5,20\n",
+            true,
+        ),
+        // The sort key is not in the output.
+        ("SELECT id FROM t ORDER BY k LIMIT 2", "id\n2\n5\n", true),
+        (
+            "SELECT id * 10 AS x, s FROM t ORDER BY k DESC NULLS LAST LIMIT 2",
+            "x,s\n10,e\n60,d\n",
+            true,
+        ),
+        (
+            "SELECT s FROM t ORDER BY k + id, id LIMIT 3",
+            "s\na\nb\nc\n",
+            true,
+        ),
+        (
+            "SELECT x FROM (SELECT id AS x FROM t ORDER BY k LIMIT 3) q ORDER BY x",
+            "x\n2\n4\n5\n",
+            true,
+        ),
+        // Rows are skipped first.
+        (
+            "SELECT id, k FROM t ORDER BY k LIMIT 2 OFFSET 1",
+            "id,k\n5,20\n4,30\n",
+            true,
+        ),
+        (
+            "SELECT id FROM t ORDER BY k LIMIT 2 OFFSET 3",
+            "id\n6\n1\n",
+            true,
+        ),
+        (
+            "SELECT id FROM t ORDER BY k LIMIT 2 OFFSET 5",
+            "id\n3\n",
+            true,
+        ),
+        // Nothing is left, or nothing is asked for.
+        ("SELECT id FROM t ORDER BY k LIMIT 2 OFFSET 6", "id\n", true),
+        ("SELECT id FROM t ORDER BY k LIMIT 0", "id\n", false),
+        // Limit and offset together do not fit into 64 bits.
+        (
+            "SELECT id FROM t ORDER BY k LIMIT 9223372036854775807 OFFSET 9223372036854775807",
+            "id\n",
+            false,
+        ),
+        (
+            "SELECT id FROM t ORDER BY k LIMIT 9223372036854775807 OFFSET 4",
+            "id\n1\n3\n",
+            false,
+        ),
+        // Every row is wanted, or more rows come out than went in.
+        ("SELECT id FROM t ORDER BY k OFFSET 4", "id\n1\n3\n", false),
+        (
+            "SELECT id, unnest(ARRAY[1, 2, 3]) AS u FROM t ORDER BY k LIMIT 4",
+            "id,u\n2,1\n2,2\n2,3\n5,1\n",
+            false,
+        ),
+    ] {
+        let sql = sql.replace("FROM t ", &format!("FROM {table} "));
+        let (got, log) = run(&sql);
+        if got != rows {
+            wrong.push(format!("{sql}\n  rows {got:?}, expected {rows:?}"));
+        }
+        if top && !ran(&log, "TopKExec") {
+            wrong.push(format!("{sql}\n  sorted the whole input"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

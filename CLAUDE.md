@@ -59,6 +59,9 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed.tom
 docker compose up -d mysql                                  # MySQL 8.4 on :3307 for the mysql connector
 docker compose run --rm mysql-tpch-seed                     # TPC-H dims into mysql.tpch_mixed (utf8mb4_0900_bin)
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-mysql.toml  # hive facts + mysql dims (queries-mixed-mysql/)
+docker compose up -d clickhouse                             # ClickHouse 26.8 on :8124 (HTTP) for the clickhouse connector
+docker compose run --rm clickhouse-tpch-seed                # TPC-H dims into clickhouse.tpch_mixed
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-clickhouse.toml  # hive facts + clickhouse dims (queries-mixed-clickhouse/)
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -179,7 +182,7 @@ crates/
 │                  # PlanFragmenter for distributed execution
 ├── execution/     # Physical operators (scan, filter, project, join, aggregate,
 │                  # sort, limit, semi-join, set ops, window, explain),
-│                  # ScalarFunction trait + 90 built-in functions,
+│                  # ScalarFunction trait + 94 built-in functions,
 │                  # DataSource trait, ExecutionContext
 ├── connectors/    # ConnectorFactory/ConnectorRegistry/DDLProvider traits,
 │                  # memory + file (CSV/Parquet) connectors,
@@ -210,6 +213,11 @@ crates/
 │                  # under *_bin NO PAD), mysql_async binary protocol → Arrow.
 │                  # Aggregate, TopN and same-catalog join pushdown (pushdown.rs).
 │                  # Live tests need ARNEB_TEST_MYSQL_URL (docker compose up -d mysql).
+├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
+│                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
+│                  # stream with its end marker), type mapping from system.columns,
+│                  # projection/filter pushdown, one stream per table.
+│                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
@@ -290,18 +298,24 @@ SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, c
 ### Advanced DQL
 CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
+Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as window functions
+
 ### Reading files
 `read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3)
 
 ### Arrays
 `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
 
-### Scalar Functions (90, Trino semantics — full reference in `docs/sql/functions.md`)
+### APPROX_DISTINCT
+Trino's HyperLogLog aggregate with the optional maximum error (`crates/execution/src/approx_distinct.rs`); workers send mergeable sketches (`docs/sql/advanced.md#approx_distinct`)
+
+### Scalar Functions (94, Trino semantics — full reference in `docs/sql/functions.md`)
 Conditional: IF (desugared to CASE in the parser), TRY (handled in `expression.rs`), GREATEST, LEAST
 String: UPPER, LOWER, SUBSTRING, TRIM, LTRIM, RTRIM, CONCAT (`||`), CONCAT_WS, LENGTH, REPLACE, POSITION, STRPOS, SPLIT_PART, STARTS_WITH, REVERSE, LPAD, RPAD, CHR, CODEPOINT, TRANSLATE, LEVENSHTEIN_DISTANCE, HAMMING_DISTANCE
 Regex: REGEXP_LIKE, REGEXP_EXTRACT, REGEXP_REPLACE, REGEXP_COUNT
 Math: ABS, ROUND, CEIL, FLOOR, TRUNCATE, MOD, POWER, SQRT, CBRT, EXP, LN, LOG2, LOG10, LOG, SIGN, PI, E, RANDOM, DEGREES, RADIANS, SIN/COS/TAN, ASIN/ACOS/ATAN/ATAN2, SINH/COSH/TANH, NAN, INFINITY, IS_NAN, IS_FINITE, IS_INFINITE
 Date: EXTRACT, CURRENT_DATE, NOW, DATE_TRUNC, DATE_ADD, DATE_DIFF, YEAR, QUARTER, MONTH, WEEK, DAY, DAY_OF_WEEK, DAY_OF_YEAR, YEAR_OF_WEEK, HOUR, MINUTE, SECOND, MILLISECOND, LAST_DAY_OF_MONTH, DATE, FROM_UNIXTIME, TO_UNIXTIME, DATE_FORMAT, DATE_PARSE, FORMAT_DATETIME
+JSON (`DataType::Json`, stored as text; casts and `=` are lowered by the planner in `analyzer/json.rs`): JSON_EXTRACT, JSON_EXTRACT_SCALAR, JSON_PARSE, JSON_FORMAT
 Aliases: CEILING, POW, RAND, DAY_OF_MONTH, DOW, DOY, WEEK_OF_YEAR, YOW, CURRENT_TIMESTAMP, LOCALTIMESTAMP
 
 Adding a function: implement `ScalarFunction` in `crates/execution/src/functions/`, register it, and add its return type to `function_return_type` in `crates/planner/src/analyzer/mod.rs` (the `planner_and_registry_return_types_agree` test enforces they match — `ProjectionExec` casts results to the planned type).
@@ -334,7 +348,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.4: C3 `arneb sql --server` remote mode + `arneb login` profiles (#544); A3 MCP resources and prompts (#541); spill under a per-query cap for sorts, joins and windows, and aggregate partition split (#522–#525, #528); Parquet scan back-pressure (#538); outbound Flight connections on their own runtime + runtime stall probe (#530, refs #512); dynamic-filter wait/publish made consistent, `ARNEB_BROADCAST_DF` removed, `ARNEB_DISTRIBUTED_DF` read from the coordinator (#536); flat UNION ALL + set-operation nesting limit (#537); dynamic filters through a PartialAggregate group key (#531); SQLAlchemy 1.4 reflection, boolean string literals in the PostgreSQL dialect only (#529); `arneb-spool` crate, #248 step 1, not wired in yet (#527, #547)
 - v0.3.5: C4 `arneb admin` over the manage routes (#552, closes #375); A5 OpenAPI 3.1 document for `/api/v2` at `/api/v2/openapi.json` with a router sync test (#560, refs #381); A4 first slice, agent guardrails: `[agent_api] read_only`, scan-byte budget `max_scan_bytes`, query tags in `system.runtime.queries` (#561, refs #380); grace pass-2 chunk floor + yield (#548); spilling aggregate merge yields (#554); UNION/INTERSECT/EXCEPT compare rows by value and stream (#562; their state is not reserved yet, #564); a join's dynamic filter resolved in its own task (#546); local joins avoid building on the fact table, standalone/embedded only (#521); A/B switches `ARNEB_S3_IO_THREADS` (off by default, #549) and `ARNEB_FLIGHT_IO_THREADS` (#558, for #557), both logged at startup (#563)
 - v0.3.6: E6 first slice, databases on disk: `Connection::open(dir)`, `arneb.connect(database=)`, `arneb sql --db` (#574, refs #371); A5 finished: TS client (`clients/typescript`, private), Python remote client and handler query parameters checked against the OpenAPI document (#570, closes #381); C5 CLI packaging: release binaries (Linux: glibc 2.28), `install.sh`, Homebrew, `cargo binstall` (#569, #589); Helm chart on GHCR (#615); MySQL same-catalog join pushdown, off by default (#587); wrong results fixed: Parquet scan column order (#604), look-alike expressions (#596), subquery key types (#597), join under OR subqueries (#595), long IN lists (#606), window call coercion (#607), scalar subquery types (#609); `mod()` is `%` (#611); long operator chains (#612); set-operation state and channel batches on the pool (#568, #575); partial aggregate state bounded (#580); AVG over DECIMAL split across workers (#593); 1 MiB HTTP/2 frames between nodes (#613); macOS tests run daily in `macos.yml`, not on PRs (#616)
-- on main since v0.3.6, not released yet: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625; refs #380); `.deb`/`.rpm` packages (#592) and Python wheels (#588) attached to each release from the next one on; Iceberg REST catalogs (#642), v2 delete files (#643) and file pruning (#645); Hive files skipped by partition filters (#641)
+- on main since v0.3.6, not released yet: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625; refs #380); `.deb`/`.rpm` packages (#592) and Python wheels (#588) attached to each release from the next one on; Iceberg REST catalogs (#642), v2 delete files (#643) and file pruning (#645); Hive files skipped by partition filters (#641); ClickHouse connector (#633)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
 - later: A6 Arrow Flight SQL (#382), the rest of E6 (compaction, `arneb mcp` over a database, #371), publishing the TS client
 

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/spool", "crates/rpc", "crates/hive", "crates/iceberg", "crates/rdbms", "crates/postgresql", "crates/mysql","crates/hive-metastore", "crates/hive-metastore/thrift_build"]
+members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/spool", "crates/rpc", "crates/hive", "crates/iceberg", "crates/rdbms", "crates/postgresql", "crates/mysql", "crates/clickhouse", "crates/hive-metastore", "crates/hive-metastore/thrift_build"]
 exclude = ["benchmarks/tpch", "python"]
 resolver = "2"
 
@@ -47,6 +47,9 @@ num_cpus = "1"
 # Non-cryptographic fast hashing for hot-path hash tables.
 # Used inside crates/execution; see openspec/changes/exec-ahash-hashtables/.
 ahash = "0.8"
+# XXH64: the same in every process and on every CPU, for hashes that nodes
+# exchange (approx_distinct sketches).
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 
 # SQL parsing
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }

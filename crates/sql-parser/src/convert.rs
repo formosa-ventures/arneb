@@ -1597,7 +1597,8 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
     };
     let name_upper = name.to_uppercase();
 
-    if func.filter.is_some() {
+    let filter = func.filter.take();
+    if filter.is_some() && !takes_filter(&name_upper) {
         return Err(ParseError::UnsupportedFeature(format!(
             "FILTER (WHERE ...) on {name}(...)"
         )));
@@ -1756,7 +1757,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         });
     }
 
-    let (args, is_distinct, agg_order_by) = match func.args {
+    let (mut args, is_distinct, agg_order_by) = match func.args {
         sp::FunctionArguments::None => (vec![], false, vec![]),
         sp::FunctionArguments::Subquery(_) => {
             return Err(ParseError::UnsupportedFeature(
@@ -1802,6 +1803,15 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
         Some(treatment) => treatment == sp::NullTreatment::IgnoreNulls,
     };
+
+    if name_upper == "ARRAY_AGG" && args.len() != 1 {
+        return Err(ParseError::InvalidSyntax(
+            "array_agg takes one argument".to_string(),
+        ));
+    }
+    if let Some(condition) = filter {
+        args = filtered_aggregate_args(&name, args, convert_expr(*condition)?, span)?;
+    }
 
     // Check for window function (OVER clause)
     if let Some(over) = func.over {
@@ -1865,6 +1875,70 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         order_by: agg_order_by,
         span,
     })
+}
+
+/// Whether `FILTER (WHERE ...)` is supported on the function `name_upper`.
+fn takes_filter(name_upper: &str) -> bool {
+    matches!(
+        name_upper,
+        "COUNT"
+            | "SUM"
+            | "AVG"
+            | "MIN"
+            | "MAX"
+            | "BOOL_AND"
+            | "BOOL_OR"
+            | "ARRAY_AGG"
+            | "STDDEV"
+            | "STDDEV_SAMP"
+            | "STDDEV_POP"
+            | "VARIANCE"
+            | "VAR_SAMP"
+            | "VAR_POP"
+    )
+}
+
+/// The arguments of `name(args) FILTER (WHERE condition)` as a call without
+/// FILTER. The aggregates skip NULL, so `sum(x)` becomes
+/// `sum(CASE WHEN condition THEN x END)`, and `count(*)` counts a constant.
+/// `array_agg` keeps NULL: it gets the condition, never NULL itself, as a
+/// second argument.
+fn filtered_aggregate_args(
+    name: &str,
+    args: Vec<ast::FunctionArg>,
+    condition: ast::Expr,
+    span: Span,
+) -> Result<Vec<ast::FunctionArg>, ParseError> {
+    let case = |then: ast::Expr, else_result: Option<ast::Expr>| {
+        ast::FunctionArg::Unnamed(ast::Expr::Case {
+            operand: None,
+            conditions: vec![condition.clone()],
+            results: vec![then],
+            else_result: else_result.map(Box::new),
+            span,
+        })
+    };
+    let literal = |value: ScalarValue| ast::Expr::Literal { value, span };
+    let mut args = args.into_iter();
+    let filtered = match (args.next(), args.next()) {
+        (Some(value), None) if name.eq_ignore_ascii_case("ARRAY_AGG") => {
+            let keep = case(
+                literal(ScalarValue::Boolean(true)),
+                Some(literal(ScalarValue::Boolean(false))),
+            );
+            vec![value, keep]
+        }
+        (Some(ast::FunctionArg::Unnamed(value)), None) => vec![case(value, None)],
+        (Some(ast::FunctionArg::Wildcard) | None, None) if name.eq_ignore_ascii_case("COUNT") => {
+            vec![case(literal(ScalarValue::Int64(1)), None)]
+        }
+        _ => {
+            return Err(ParseError::InvalidSyntax(format!(
+                "{name} takes one argument"
+            )))
+        }
+    };
+    Ok(filtered)
 }
 
 /// The window frames that start at the start of the partition and end at the

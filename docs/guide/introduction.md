@@ -31,7 +31,7 @@ Start here: [Quickstart](/guide/quickstart), [Configuration](/guide/configuratio
 - **The SQL real workloads use** — joins of every kind, CTEs, set operations,
   window functions, correlated subqueries, `GROUP BY` with `ROLLUP`,
   `CUBE` and `GROUPING SETS`, arrays,
-  DDL/DML, and [90 scalar functions](/sql/functions) with Trino's semantics.
+  DDL/DML, and [94 scalar functions](/sql/functions) with Trino's semantics.
 - **Trino's client protocol** — the `trino` CLI, Trino JDBC,
   `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino.
 - **Measured against Trino** on the same hardware: TPC-H 2.3× faster at SF10
@@ -52,8 +52,10 @@ both client protocols and between nodes; per-user
 partitions), [Iceberg](/connectors/iceberg) tables through the same
 metastore or a REST catalog, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
-and join pushdown, and [MySQL](/connectors/mysql) catalogs with filter,
-aggregate, TopN and (off by default) join pushdown — joined in one statement.
+and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
+aggregate, TopN and (off by default) join pushdown, and
+[ClickHouse](/connectors/clickhouse) catalogs with filter pushdown — joined in
+one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -88,6 +90,7 @@ under a scan-byte budget and with query tags
 | Iceberg (via HMS or a REST catalog) | Parquet | Read-only, current snapshot. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
+| ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status

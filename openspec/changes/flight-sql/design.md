@@ -197,7 +197,12 @@ Anonymous and direct token sessions are scoped to the connection. Dropping the c
 removes its prepared handles even when the client never sent a close action.
 The registry groups handles by owner for lookup, quota checks and cleanup.
 The [session registry](../../../crates/protocol/src/flight_sql/sessions.rs)
-limits live logins to 64 per user and 1,024 per listener. Prepared
+limits live logins to 64 per user and 1,024 per listener. The JDBC driver
+closes its connection without `CloseSession`, so each login records the
+connections that used it. At a login or prepared statement limit the registry
+drops the least recently used login with no open connection, along with its
+handles, and refuses the request only when there is none. Under the
+per-user limit only that user's logins are candidates. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
 4,096 across the listener. A TLS handshake has 10 seconds to finish. At
 64 pending handshakes the listener replaces the oldest incomplete one

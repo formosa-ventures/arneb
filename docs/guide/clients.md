@@ -190,7 +190,10 @@ that only the submitting session can use. Fetch it within 30 seconds. A stream
 idle for 60 seconds expires. Each service accepts up to 128 outstanding
 queries, including at most 16 per authenticated user or per anonymous
 connection. Password sessions and direct API tokens share the user's quota.
-A listener allows 1,024 password sessions, up to 64 per user. Prepared
+A listener allows 1,024 password sessions, up to 64 per user. At a limit, a
+new login replaces the least recently used session with no open connection,
+because some drivers, such as JDBC, close without ending their session. The
+login is refused only when every session is in use. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
 4,096 per listener. TLS handshakes time out after 10 seconds. At 64 pending
 handshakes, the oldest incomplete handshake gives way to a new connection.

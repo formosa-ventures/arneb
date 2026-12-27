@@ -56,7 +56,7 @@ disable whole-query retries for non-replayable output.
 #### Scenario: Output size limit
 
 - **WHEN** a result cannot fit in a single Flight frame
-- **THEN** the encoder splits at row boundaries or returns RESOURCE_EXHAUSTED if one row exceeds the limit
+- **THEN** the encoder splits at row boundaries or sends a larger row in a frame of its own, or returns RESOURCE_EXHAUSTED if that row exceeds the configured row limit
 
 #### Scenario: List values span multiple frames
 
@@ -81,6 +81,12 @@ and a shared limit per authenticated user or per anonymous connection.
 - **WHEN** an anonymous connection fills its query quota
 - **THEN** another connection can submit while the listener has capacity
 - **AND** authenticated sessions and API tokens for the same user share query and prepared handle limits
+
+#### Scenario: Clients that close without ending their session
+
+- **WHEN** a user at the session limit logs in again and some of the user's sessions have no open connection
+- **THEN** the login replaces the least recently used of those sessions
+- **AND** sessions with an open connection and other users' sessions stay valid
 
 #### Scenario: Idle TLS peers
 

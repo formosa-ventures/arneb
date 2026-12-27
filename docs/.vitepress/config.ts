@@ -106,7 +106,8 @@ export default defineConfig({
             { text: 'Hive', link: '/connectors/hive' },
             { text: 'Iceberg', link: '/connectors/iceberg' },
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
-            { text: 'MySQL', link: '/connectors/mysql' }
+            { text: 'MySQL', link: '/connectors/mysql' },
+            { text: 'ClickHouse', link: '/connectors/clickhouse' }
           ]
         }
       ],

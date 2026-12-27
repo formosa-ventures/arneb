@@ -59,6 +59,12 @@ with dbapi.connect(
             if rows != [(expected_value,)]:
                 raise AssertionError(f"{expr} returned {rows!r}")
 
+        # Rows past one 2 MiB frame, up to the largest message the driver takes.
+        for size in (3_000_000, 16_000_000):
+            cursor.execute(f"SELECT rpad('x', {size}, 'y') AS s")
+            if [len(s) for (s,) in cursor.fetchall()] != [size]:
+                raise AssertionError(f"a row of {size} bytes did not arrive")
+
         for expr, value, expected in [
             ("CAST($1 AS TIMESTAMP)", "2020-01-01 01:02:03", (datetime(2020, 1, 1, 1, 2, 3),)),
             ("CAST($1 AS DECIMAL(8,2))", "12.34", (Decimal("12.34"),)),

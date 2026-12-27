@@ -1,6 +1,6 @@
 //! Short-lived login and prepared statement state for one listener.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -47,6 +47,29 @@ struct Login {
     user: String,
     verifier: ScramVerifier,
     expires: Instant,
+    used: Instant,
+    connections: Vec<Weak<ConnectionSession>>,
+}
+
+impl Login {
+    fn touch(&mut self, connection: Option<&Arc<ConnectionSession>>) {
+        self.used = Instant::now();
+        self.connections
+            .retain(|c: &Weak<ConnectionSession>| c.strong_count() > 0);
+
+        if let Some(connection) = connection.map(Arc::downgrade) {
+            if !self.connections.iter().any(|c| c.ptr_eq(&connection)) {
+                self.connections.push(connection);
+            }
+        }
+    }
+
+    // Never upgrade here: dropping the last reference locks the registry.
+    fn connected(&self) -> bool {
+        self.connections
+            .iter()
+            .any(|c: &Weak<ConnectionSession>| c.strong_count() > 0)
+    }
 }
 
 pub(super) struct BoundStatement {
@@ -69,17 +92,20 @@ struct PreparedGroup {
 
 #[derive(Default)]
 struct State {
-    logins: HashMap<Uuid, Arc<Login>>,
+    logins: HashMap<Uuid, Login>,
     prepared: HashMap<SessionId, PreparedGroup>,
     handles: usize,
 }
 
 impl State {
     // The periodic reaper normally clears expired entries. Reclaim early
-    // only if the request would otherwise be rejected.
+    // only if the request would otherwise be rejected. Some drivers (JDBC)
+    // close their connection without ending the session, so then drop the
+    // least recently used `reclaimable` logins that have no open connection.
     fn check_quota(
         &mut self,
         full: impl Fn(&State) -> bool,
+        reclaimable: impl Fn(&State, SessionId, &Login) -> bool,
         message: &'static str,
     ) -> Result<(), Status> {
         if !full(self) {
@@ -88,8 +114,17 @@ impl State {
 
         self.expire();
 
-        if full(self) {
-            return Err(Status::resource_exhausted(message));
+        while full(self) {
+            let abandoned = self
+                .logins
+                .iter()
+                .map(|(id, login): (&Uuid, &Login)| (SessionId::Login(*id), login))
+                .filter(|(id, login)| !login.connected() && reclaimable(self, *id, login))
+                .min_by_key(|(_, login)| login.used)
+                .map(|(id, _)| id)
+                .ok_or_else(|| Status::resource_exhausted(message))?;
+
+            self.forget(abandoned);
         }
 
         Ok(())
@@ -108,7 +143,7 @@ impl State {
     fn expire(&mut self) {
         let now = Instant::now();
         self.logins
-            .retain(|_: &Uuid, login: &mut Arc<Login>| login.expires > now);
+            .retain(|_: &Uuid, login: &mut Login| login.expires > now);
 
         self.handles = 0;
         self.prepared
@@ -179,23 +214,27 @@ impl Sessions {
             s.logins.len() >= MAX_LOGINS
                 || s.logins
                     .values()
-                    .filter(|login: &&Arc<Login>| login.user == user)
+                    .filter(|login: &&Login| login.user == user)
                     .count()
                     >= MAX_LOGINS_PER_USER
         };
 
-        state.check_quota(full, "too many Flight SQL sessions")?;
+        let reclaimable =
+            |s: &State, _, login: &Login| login.user == user || s.logins.len() >= MAX_LOGINS;
+
+        state.check_quota(full, reclaimable, "too many Flight SQL sessions")?;
 
         let id = Uuid::new_v4();
-        state.logins.insert(
-            id,
-            Arc::new(Login {
-                lifetime: watch::channel(()).0,
-                user,
-                verifier,
-                expires: Instant::now() + LIFETIME,
-            }),
-        );
+        let mut login = Login {
+            lifetime: watch::channel(()).0,
+            user,
+            verifier,
+            expires: Instant::now() + LIFETIME,
+            used: Instant::now(),
+            connections: Vec::new(),
+        };
+        login.touch(request.extensions().get::<Arc<ConnectionSession>>());
+        state.logins.insert(id, login);
 
         Ok(id)
     }
@@ -275,24 +314,26 @@ impl Sessions {
 
         let id = Uuid::parse_str(bearer).map_err(|_: uuid::Error| unauthorized())?;
         let owner = SessionId::Login(id);
-        let login = self
-            .0
-            .lock()
-            .unwrap()
-            .logins
-            .get(&id)
-            .cloned()
-            .ok_or_else(unauthorized)?;
+        let (user, verifier, expires, revoked) = {
+            let mut state = self.0.lock().unwrap();
+            let login = state.logins.get_mut(&id).ok_or_else(unauthorized)?;
+            login.touch(request.extensions().get::<Arc<ConnectionSession>>());
 
-        if login.expires <= Instant::now()
-            || auth.password_verifier(&login.user).as_ref() != Some(&login.verifier)
-        {
+            (
+                login.user.clone(),
+                login.verifier.clone(),
+                login.expires,
+                login.lifetime.subscribe(),
+            )
+        };
+
+        if expires <= Instant::now() || auth.password_verifier(&user).as_ref() != Some(&verifier) {
             self.0.lock().unwrap().forget(owner);
 
             return Err(unauthorized());
         }
 
-        Ok(make(login.user.clone(), owner, login.lifetime.subscribe()))
+        Ok(make(user, owner, revoked))
     }
 
     pub fn logout(&self, caller: &FlightSqlSession) {
@@ -315,18 +356,26 @@ impl Sessions {
                         .map(|group: &PreparedGroup| group.statements.len())
                         .sum::<usize>()
                         >= MAX_HANDLES_PER_USER)
-                || s.prepared
-                    .get(&caller.owner)
-                    .is_some_and(|group: &PreparedGroup| group.statements.len() >= MAX_PER_SESSION)
+        };
+        let session_full = |s: &State| {
+            s.prepared
+                .get(&caller.owner)
+                .is_some_and(|group: &PreparedGroup| group.statements.len() >= MAX_PER_SESSION)
+        };
+        let reclaimable = |s: &State, id: SessionId, login: &Login| {
+            s.prepared.contains_key(&id) && (login.user == caller.user || s.handles >= MAX_HANDLES)
         };
 
-        state.check_quota(full, "too many prepared statements")?;
+        // Other sessions' handles cannot make room in this one.
+        let message = "too many prepared statements";
+        state.check_quota(session_full, |_, _, _| false, message)?;
+        state.check_quota(full, reclaimable, message)?;
 
         if let SessionId::Login(id) = caller.owner {
             if state
                 .logins
                 .get(&id)
-                .is_none_or(|login: &Arc<Login>| login.expires <= Instant::now())
+                .is_none_or(|login: &Login| login.expires <= Instant::now())
             {
                 return Err(unauthorized());
             }
@@ -575,32 +624,174 @@ mod tests {
             ScramVerifier::generate("password").unwrap(),
         ))));
         let auth = BasicAuthenticator::new(credentials).unwrap();
-        let sessions = Sessions::default();
+        let sessions = Arc::new(Sessions::default());
         let basic = |user: &str| {
             request(format!(
                 "Basic {}",
                 STANDARD.encode(format!("{user}:password"))
             ))
         };
-        let alice = basic("alice");
-        let first = sessions.login(&auth, &alice).await.unwrap();
+        let connect = |mut request: Request<()>| {
+            let connection = Arc::new(ConnectionSession::new(sessions.clone()));
+            request.extensions_mut().insert(connection);
+            request
+        };
+        let mut open = Vec::new();
 
-        for _ in 1..MAX_LOGINS_PER_USER {
-            sessions.login(&auth, &alice).await.unwrap();
+        for _ in 0..MAX_LOGINS_PER_USER {
+            let request = connect(basic("alice"));
+            let login = sessions.login(&auth, &request).await.unwrap();
+            open.push((request, login));
         }
 
+        let alice = connect(basic("alice"));
         assert_eq!(
             sessions.login(&auth, &alice).await.unwrap_err().code(),
             Code::ResourceExhausted
         );
-        sessions.login(&auth, &basic("bob")).await.unwrap();
+        sessions.login(&auth, &connect(basic("bob"))).await.unwrap();
         let caller = sessions
-            .caller(Some(&auth), &request(format!("Bearer {first}")))
+            .caller(Some(&auth), &request(format!("Bearer {}", open[0].1)))
             .unwrap();
         sessions.logout(&caller);
         sessions.login(&auth, &alice).await.unwrap();
         tokio::time::advance(LIFETIME).await;
         sessions.login(&auth, &alice).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_login_replaces_the_oldest_one_without_a_connection() {
+        let credentials = Arc::new(Credentials(Mutex::new(Some(
+            ScramVerifier::generate("password").unwrap(),
+        ))));
+        let auth = BasicAuthenticator::new(credentials).unwrap();
+        let sessions = Arc::new(Sessions::default());
+        let connect = |value: String| {
+            let mut request = request(value);
+            let connection = Arc::new(ConnectionSession::new(sessions.clone()));
+            request.extensions_mut().insert(connection);
+            request
+        };
+        let basic = |user: &str| {
+            let credentials = STANDARD.encode(format!("{user}:password"));
+            connect(format!("Basic {credentials}"))
+        };
+        let valid = |login: Uuid| {
+            let bearer = request(format!("Bearer {login}"));
+            sessions.caller(Some(&auth), &bearer).is_ok()
+        };
+
+        // The oldest login stays open. The next one is abandoned, but resumed
+        // later on a new connection that also closes.
+        let open = basic("alice");
+        let first = sessions.login(&auth, &open).await.unwrap();
+        let bob = sessions.login(&auth, &basic("bob")).await.unwrap();
+        let mut abandoned = Vec::new();
+
+        for _ in 1..MAX_LOGINS_PER_USER {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            abandoned.push(sessions.login(&auth, &basic("alice")).await.unwrap());
+        }
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let resumed = connect(format!("Bearer {}", abandoned[0]));
+        let caller = sessions.caller(Some(&auth), &resumed).unwrap();
+        sessions
+            .prepare(
+                &caller,
+                arneb_engine::ParameterTemplate::parse("SELECT 1").unwrap(),
+                arrow::datatypes::Schema::empty().into(),
+            )
+            .unwrap();
+        drop(resumed);
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        // Each login takes the place of the next least recently used one.
+        for _ in 2..MAX_LOGINS_PER_USER {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            sessions.login(&auth, &basic("alice")).await.unwrap();
+        }
+
+        assert_eq!(sessions.count(), 1);
+        assert!(!valid(abandoned[1]));
+        sessions.login(&auth, &basic("alice")).await.unwrap();
+        assert_eq!(sessions.count(), 0, "its handles go with the login");
+        assert!(!valid(abandoned[0]));
+        assert!(valid(first), "a login with an open connection stays");
+        assert!(valid(bob), "another user's login stays");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_listener_replaces_any_users_abandoned_login() {
+        let credentials = Arc::new(Credentials(Mutex::new(Some(
+            ScramVerifier::generate("password").unwrap(),
+        ))));
+        let auth = BasicAuthenticator::new(credentials).unwrap();
+        let sessions = Arc::new(Sessions::default());
+        let mut open = Vec::new();
+        let mut logins = Vec::new();
+
+        for user in 0..MAX_LOGINS / MAX_LOGINS_PER_USER {
+            for _ in 0..MAX_LOGINS_PER_USER {
+                let credentials = STANDARD.encode(format!("user{user}:password"));
+                let mut login = request(format!("Basic {credentials}"));
+                let connection = Arc::new(ConnectionSession::new(sessions.clone()));
+                login.extensions_mut().insert(connection);
+                logins.push(sessions.login(&auth, &login).await.unwrap());
+                open.push(login);
+            }
+        }
+
+        let other = request(format!("Basic {}", STANDARD.encode("other:password")));
+        assert_eq!(
+            sessions.login(&auth, &other).await.unwrap_err().code(),
+            Code::ResourceExhausted,
+            "every session is in use"
+        );
+
+        // user0 leaves the login used last, which is still the only one free.
+        drop(open.remove(MAX_LOGINS_PER_USER - 1));
+        sessions.login(&auth, &other).await.unwrap();
+        let bearer = request(format!("Bearer {}", logins[MAX_LOGINS_PER_USER - 1]));
+        assert!(sessions.caller(Some(&auth), &bearer).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handles_of_abandoned_logins_make_room() {
+        let credentials = Arc::new(Credentials(Mutex::new(Some(
+            ScramVerifier::generate("password").unwrap(),
+        ))));
+        let auth = BasicAuthenticator::new(credentials).unwrap();
+        let sessions = Arc::new(Sessions::default());
+        let basic = format!("Basic {}", STANDARD.encode("alice:password"));
+
+        // Clients that each leave one full session of handles behind.
+        for _ in 0..=MAX_HANDLES_PER_USER / MAX_PER_SESSION {
+            let connection = Arc::new(ConnectionSession::new(sessions.clone()));
+            let mut login = request(basic.clone());
+            login.extensions_mut().insert(connection.clone());
+            let id = sessions.login(&auth, &login).await.unwrap();
+            let mut bearer = request(format!("Bearer {id}"));
+            bearer.extensions_mut().insert(connection);
+            let caller = sessions.caller(Some(&auth), &bearer).unwrap();
+            let prepare = || {
+                sessions.prepare(
+                    &caller,
+                    arneb_engine::ParameterTemplate::parse("SELECT 1").unwrap(),
+                    arrow::datatypes::Schema::empty().into(),
+                )
+            };
+
+            for _ in 0..MAX_PER_SESSION {
+                prepare().unwrap();
+            }
+
+            let handles = sessions.count();
+            assert_eq!(prepare().unwrap_err().code(), Code::ResourceExhausted);
+            assert_eq!(sessions.count(), handles, "a full session reclaims nothing");
+        }
+
+        assert_eq!(sessions.count(), MAX_HANDLES_PER_USER);
     }
 
     #[tokio::test(start_paused = true)]

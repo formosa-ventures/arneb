@@ -475,6 +475,7 @@ fn is_aggregate_function_call(expr: &PlanExpr) -> bool {
                 | "VAR_SAMP"
                 | "VARIANCE"
                 | "VAR_POP"
+                | "APPROX_DISTINCT"
         ),
         PlanExpr::Cast { expr, .. } => is_aggregate_function_call(expr),
         PlanExpr::BinaryOp { left, right, .. } => {

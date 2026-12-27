@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use apache_avro::types::Value;
 use apache_avro::Reader;
+use serde::{Deserialize, Serialize};
 
 use arneb_common::error::ConnectorError;
 
@@ -119,7 +120,7 @@ impl PartitionValue {
 }
 
 /// What a manifest says about the values of one column of a file.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ColumnStats {
     /// The column.
     pub field_id: i32,
@@ -138,7 +139,7 @@ pub struct ColumnStats {
 
 /// `bytes` (big-endian two's complement) without the leading bytes that only
 /// repeat the sign.
-fn minimal_twos_complement(mut bytes: &[u8]) -> &[u8] {
+pub(crate) fn minimal_twos_complement(mut bytes: &[u8]) -> &[u8] {
     while let [first, rest @ ..] = bytes {
         let repeats = match rest.first() {
             Some(next) => (*first == 0 && *next < 0x80) || (*first == 0xFF && *next >= 0x80),
@@ -210,19 +211,19 @@ impl ManifestEntry {
 // Decoding
 // ---------------------------------------------------------------------------
 
-fn bad(what: &str, msg: impl std::fmt::Display) -> ConnectorError {
+pub(crate) fn bad(what: &str, msg: impl std::fmt::Display) -> ConnectorError {
     ConnectorError::ReadError(format!("invalid Iceberg {what}: {msg}"))
 }
 
 /// Strip an Avro `union` wrapper (optional fields are `["null", T]`).
-fn unwrap_union(v: &Value) -> &Value {
+pub(crate) fn unwrap_union(v: &Value) -> &Value {
     match v {
         Value::Union(_, inner) => unwrap_union(inner),
         other => other,
     }
 }
 
-fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+pub(crate) fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
     record
         .iter()
         .find(|(k, _)| k == name)
@@ -230,7 +231,7 @@ fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
         .filter(|v| !matches!(v, Value::Null))
 }
 
-fn as_i64(v: &Value) -> Option<i64> {
+pub(crate) fn as_i64(v: &Value) -> Option<i64> {
     match v {
         Value::Int(i) => Some(*i as i64),
         Value::Long(l) => Some(*l),
@@ -238,7 +239,7 @@ fn as_i64(v: &Value) -> Option<i64> {
     }
 }
 
-fn as_string(v: &Value) -> Option<String> {
+pub(crate) fn as_string(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
@@ -305,7 +306,10 @@ fn column_stats(df: &[(String, Value)]) -> Vec<ColumnStats> {
         .collect()
 }
 
-fn read_records(bytes: &[u8], what: &str) -> Result<Vec<Vec<(String, Value)>>, ConnectorError> {
+pub(crate) fn read_records(
+    bytes: &[u8],
+    what: &str,
+) -> Result<Vec<Vec<(String, Value)>>, ConnectorError> {
     let reader = Reader::new(bytes).map_err(|e| bad(what, e))?;
     let mut out = Vec::new();
     for value in reader {

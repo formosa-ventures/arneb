@@ -1598,9 +1598,39 @@ pub struct FlightSqlConfig {
     pub enabled: bool,
     /// An explicit, dedicated port is required when enabled.
     pub port: Option<u16>,
+    /// Outstanding queries across all users.
+    pub max_queries: Option<usize>,
+    /// Outstanding queries per user, or per connection without authentication.
+    pub max_queries_per_user: Option<usize>,
+    /// Encoded size of the largest result row, in bytes.
+    pub max_row_bytes: Option<usize>,
 }
 
 impl FlightSqlConfig {
+    /// The listener's limits, with defaults for what is not set.
+    pub fn limits(&self) -> Result<arneb_protocol::flight_sql::Limits> {
+        let mut limits = arneb_protocol::flight_sql::Limits::default();
+        limits.max_queries = self.max_queries.unwrap_or(limits.max_queries);
+        limits.per_user = self.max_queries_per_user.unwrap_or(limits.per_user);
+        limits.row_bytes = self.max_row_bytes.unwrap_or(limits.row_bytes);
+
+        if limits.max_queries == 0 || limits.per_user == 0 {
+            bail!("[flight_sql] max_queries and max_queries_per_user must be at least 1");
+        }
+
+        // gRPC clients count message bytes in a signed 32-bit integer.
+        let range = limits.frame_bytes..=i32::MAX as usize;
+        if !range.contains(&limits.row_bytes) {
+            bail!(
+                "[flight_sql] max_row_bytes must be between {} and {}",
+                range.start(),
+                range.end()
+            );
+        }
+
+        Ok(limits)
+    }
+
     fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         if let Some(value) = get("ARNEB_FLIGHT_SQL_ENABLED") {
             self.enabled = parse_env_bool("ARNEB_FLIGHT_SQL_ENABLED", &value)?;
@@ -1615,6 +1645,24 @@ impl FlightSqlConfig {
                         .trim()
                         .parse()
                         .context("invalid ARNEB_FLIGHT_SQL_PORT")?,
+                );
+            }
+        }
+
+        for (key, field) in [
+            ("ARNEB_FLIGHT_SQL_MAX_QUERIES", &mut self.max_queries),
+            (
+                "ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER",
+                &mut self.max_queries_per_user,
+            ),
+            ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", &mut self.max_row_bytes),
+        ] {
+            if let Some(value) = get(key) {
+                *field = Some(
+                    value
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("invalid {key}"))?,
                 );
             }
         }
@@ -1652,6 +1700,8 @@ impl AppConfig {
         {
             bail!("flight_sql.port {port} conflicts with another listener");
         }
+
+        self.flight_sql.limits()?;
 
         Ok(Some(port))
     }
@@ -1902,8 +1952,8 @@ pub struct CatalogConfig {
     /// Catalog name (used in SQL: `SELECT * FROM <name>.schema.table`).
     pub name: String,
     /// Catalog type: `"hive"` (Iceberg tables in the metastore are read
-    /// through it), `"iceberg"` (an Iceberg REST catalog), `"postgresql"` or
-    /// `"mysql"`.
+    /// through it), `"iceberg"` (an Iceberg REST catalog), `"postgresql"`,
+    /// `"mysql"` or `"clickhouse"`.
     #[serde(rename = "type")]
     pub catalog_type: String,
     /// Hive Metastore URI (e.g., "thrift://hms.internal:9083").
@@ -1935,9 +1985,10 @@ pub struct CatalogConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writes_enabled: Option<bool>,
 
-    // ---- postgresql and mysql ----
-    /// `postgresql://host:port/database` or `mysql://host:port[/database]`.
-    /// Redacted in `Debug`: it may carry a password (a `mysql` URL may not).
+    // ---- postgresql, mysql and clickhouse ----
+    /// `postgresql://host:port/database`, `mysql://host:port[/database]` or,
+    /// for ClickHouse, `http[s]://host:port`. Redacted in `Debug`: it may
+    /// carry a password (only a `postgresql` URL may).
     pub connection_url: Option<RedactedString>,
     /// Remote user; overrides one in `connection_url`.
     pub user: Option<String>,
@@ -2169,15 +2220,77 @@ impl CatalogConfig {
     }
 }
 
+impl CatalogConfig {
+    /// The ClickHouse connector settings, or an error naming the missing or
+    /// unsupported field.
+    pub fn clickhouse_config(&self) -> Result<arneb_clickhouse::ClickhouseConfig> {
+        let url = self.connection_url.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("clickhouse catalog '{}' requires connection_url", self.name)
+        })?;
+        for (set, field) in [
+            (self.split_min_rows.is_some(), "split_min_rows"),
+            (self.max_splits.is_some(), "max_splits"),
+            (
+                self.aggregation_pushdown_enabled.is_some(),
+                "aggregation_pushdown_enabled",
+            ),
+            (
+                self.topn_pushdown_enabled.is_some(),
+                "topn_pushdown_enabled",
+            ),
+            (
+                self.join_pushdown_enabled.is_some(),
+                "join_pushdown_enabled",
+            ),
+            (
+                self.unconstrained_numeric_scale.is_some(),
+                "unconstrained_numeric_scale",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set,
+                "catalog '{}': {field} is not supported for clickhouse catalogs",
+                self.name
+            );
+        }
+        let positive = |v: u64, field: &str| -> Result<()> {
+            anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
+            Ok(())
+        };
+        let mut c = arneb_clickhouse::ClickhouseConfig::new(url.0.clone());
+        c.user = self.user.clone();
+        c.password = self.password.as_ref().map(|p| p.0.clone());
+        if let Some(v) = self.max_connections {
+            positive(v as u64, "max_connections")?;
+            c.max_connections = v;
+        }
+        if let Some(v) = self.connect_timeout_secs {
+            positive(v, "connect_timeout_secs")?;
+            c.connect_timeout_secs = v;
+        }
+        if let Some(v) = self.pool_wait_timeout_secs {
+            positive(v, "pool_wait_timeout_secs")?;
+            c.pool_wait_timeout_secs = v;
+        }
+        if let Some(v) = self.domain_compaction_threshold {
+            positive(v as u64, "domain_compaction_threshold")?;
+            c.domain_compaction_threshold = v;
+        }
+        Ok(c)
+    }
+}
+
 /// Refuse two catalogs with a password whose names normalise to the same
 /// `ARNEB_CATALOG_<NAME>_PASSWORD` (`pg-prod` and `pg_prod`): one variable
 /// would silently set both passwords.
 fn check_password_env_vars(catalogs: &[CatalogConfig]) -> Result<()> {
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-    for c in catalogs
-        .iter()
-        .filter(|c| matches!(c.catalog_type.as_str(), "postgresql" | "mysql" | "iceberg"))
-    {
+    for c in catalogs.iter().filter(|c| {
+        matches!(
+            c.catalog_type.as_str(),
+            "postgresql" | "mysql" | "clickhouse" | "iceberg"
+        )
+    }) {
         if let Some(other) = seen.insert(c.password_env_var(), &c.name) {
             anyhow::bail!(
                 "catalogs '{other}' and '{}' would share {}; rename one",
@@ -3013,6 +3126,44 @@ schema = [
         );
 
         assert_eq!(cfg.flight_sql_port(false, true, false).unwrap(), None);
+    }
+
+    #[test]
+    fn flight_sql_limits_have_defaults_and_bounds() {
+        let mut cfg: AppConfig = toml::from_str(
+            "port = 5432\n[flight_sql]\nenabled = true\nport = 32010\nmax_queries = 40",
+        )
+        .unwrap();
+        let limits = cfg.flight_sql.limits().unwrap();
+        assert_eq!(
+            (limits.max_queries, limits.per_user, limits.row_bytes),
+            (40, 16, 16 << 20)
+        );
+
+        cfg.flight_sql
+            .apply_env(env_from(&[
+                ("ARNEB_FLIGHT_SQL_MAX_QUERIES", "50"),
+                ("ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER", "5"),
+                ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", "33554432"),
+            ]))
+            .unwrap();
+        let limits = cfg.flight_sql.limits().unwrap();
+        assert_eq!(
+            (limits.max_queries, limits.per_user, limits.row_bytes),
+            (50, 5, 32 << 20)
+        );
+
+        for (key, bad) in [
+            ("ARNEB_FLIGHT_SQL_MAX_QUERIES", "0"),
+            ("ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER", "0"),
+            ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", "1024"),
+            ("ARNEB_FLIGHT_SQL_MAX_ROW_BYTES", "2147483648"),
+        ] {
+            let mut flight = cfg.flight_sql.clone();
+            flight.apply_env(env_from(&[(key, bad)])).unwrap();
+            assert!(flight.limits().is_err(), "{key}={bad}");
+            assert!(flight.apply_env(env_from(&[(key, "many")])).is_err());
+        }
     }
 
     #[test]
@@ -4171,6 +4322,52 @@ metastore_uri = "127.0.0.1:9083"
         );
         // Hive entries ignore the postgresql fields.
         assert!(config.catalogs[1].connection_url.is_none());
+    }
+
+    #[test]
+    fn test_app_config_with_clickhouse_catalog() {
+        let catalog = |extra: &str| -> CatalogConfig {
+            toml::from_str(&format!(
+                "name = \"ch\"\ntype = \"clickhouse\"\n\
+                 connection_url = \"https://db.internal:8443\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let mut c = catalog("user = \"arneb\"\nmax_connections = 3\nconnect_timeout_secs = 4\n");
+        c.apply_env(|var| (var == "ARNEB_CATALOG_CH_PASSWORD").then(|| "hunter2".into()));
+        let ch = c.clickhouse_config().unwrap();
+        assert_eq!(ch.user.as_deref(), Some("arneb"));
+        assert_eq!(ch.password.as_deref(), Some("hunter2"));
+        assert_eq!((ch.max_connections, ch.connect_timeout_secs), (3, 4));
+        assert_eq!(
+            ch.pool_wait_timeout_secs,
+            arneb_clickhouse::DEFAULT_POOL_WAIT_TIMEOUT_SECS
+        );
+        assert!(!format!("{c:?} {ch:?}").contains("hunter2"));
+
+        for (field, value) in [
+            ("split_min_rows", "1"),
+            ("max_splits", "1"),
+            ("aggregation_pushdown_enabled", "true"),
+            ("topn_pushdown_enabled", "true"),
+            ("join_pushdown_enabled", "false"),
+            ("unconstrained_numeric_scale", "2"),
+            ("max_connections", "0"),
+            ("pool_wait_timeout_secs", "0"),
+        ] {
+            let e = catalog(&format!("{field} = {value}\n"))
+                .clickhouse_config()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(field), "{e}");
+        }
+        let no_url: CatalogConfig =
+            toml::from_str("name = \"c\"\ntype = \"clickhouse\"\n").unwrap();
+        assert!(no_url
+            .clickhouse_config()
+            .unwrap_err()
+            .to_string()
+            .contains("connection_url"));
     }
 
     #[test]

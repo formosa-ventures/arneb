@@ -52,6 +52,20 @@ port = 32010
 |---|---|---|
 | `enabled` | `false` | `ARNEB_FLIGHT_SQL_ENABLED` |
 | `port` | Required when enabled | `ARNEB_FLIGHT_SQL_PORT` |
+| `max_queries` | `128` | `ARNEB_FLIGHT_SQL_MAX_QUERIES` |
+| `max_queries_per_user` | `16` | `ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER` |
+| `max_row_bytes` | `16777216` (16 MiB) | `ARNEB_FLIGHT_SQL_MAX_ROW_BYTES` |
+
+`max_queries` and `max_queries_per_user` count queries that wait, run or have
+results left to fetch. Without authentication the second one applies to each
+connection. Past a limit the client gets `RESOURCE_EXHAUSTED`.
+`max_running_queries` in [`[admission]`](#admission-control) still decides how
+many run at once.
+
+`max_row_bytes` is the largest result row, from 2 MiB (`2097152`) to 2 GiB
+less one byte (`2147483647`). A larger row fails the query. Before raising it,
+raise the message size the client accepts (see
+[Flight SQL clients](/guide/clients#sessions-and-results)).
 
 Environment variables override the file. Choose a port distinct from pgwire,
 the Web UI, cluster RPC and any enabled Trino listener. Run `arneb config check`
@@ -635,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database or a MySQL server:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server or a ClickHouse server:
 
 ```toml
 [[catalogs]]
@@ -654,7 +668,7 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"` or `"mysql"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"` or `"clickhouse"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
 
@@ -690,6 +704,11 @@ A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See
 [MySQL](/connectors/mysql).
+
+A ClickHouse catalog takes `connection_url` (`http://host:8123` or
+`https://host:8443`, without credentials), `user`, `password`,
+`max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs` and
+`domain_compaction_threshold`. See [ClickHouse](/connectors/clickhouse).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

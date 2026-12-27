@@ -1,4 +1,12 @@
 //! Read-only execution for callers that need the schema before fetching rows.
+//!
+//! This is a second flow next to `pipeline::execute_logical_plan`, on purpose:
+//! that one runs a statement of any kind to its end and may start it over on a
+//! lost worker. A read here is planned first and run later, holds its
+//! admission slot until the client has fetched the last row, and never starts
+//! over, because rows have already left. Planning, the execution context,
+//! scalar subqueries and the physical plan are the pipeline's own functions,
+//! so a change to how queries run belongs there and applies to both.
 
 use std::sync::Arc;
 

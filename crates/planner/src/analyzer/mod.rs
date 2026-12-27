@@ -37,6 +37,7 @@ pub mod decorrelate_exists;
 pub mod eager_aggregation;
 pub mod inner_join_below_left_join;
 pub mod join_reorder;
+pub(crate) mod json;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
 pub mod narrow_keys;
@@ -517,7 +518,7 @@ pub(crate) fn function_return_type(
     schema: &[ColumnInfo],
 ) -> Option<DataType> {
     match name.to_uppercase().as_str() {
-        "COUNT" => Some(DataType::Int64),
+        "COUNT" | "APPROX_DISTINCT" => Some(DataType::Int64),
         // Trino result types. The accumulators in
         // `crates/execution/src/aggregate.rs` MUST produce exactly these
         // (enforced by `planner_and_accumulator_types_agree` there):
@@ -551,6 +552,9 @@ pub(crate) fn function_return_type(
         "BOOL_OR" | "BOOL_AND" => Some(DataType::Boolean),
         // Planted by the fragmenter's split of a DECIMAL AVG: the sum's type.
         "__DECIMAL_AVG" => args.first().and_then(|a| plan_expr_type(a, schema)),
+        // Planted by the fragmenter's split of an `approx_distinct`.
+        "__APPROX_SET" | "__APPROX_SET_MERGE" => Some(DataType::Binary),
+        "__APPROX_SET_CARDINALITY" => Some(DataType::Int64),
         // Planted by SELECT-list subquery decorrelation: returns its value.
         "__SINGLE_ROW_CHECK" => args.get(1).and_then(|a| plan_expr_type(a, schema)),
         "ARRAY_AGG" => args
@@ -632,6 +636,12 @@ pub(crate) fn function_return_type(
         | "PG_GET_INDEXDEF"
         | "PG_GET_SERIAL_SEQUENCE"
         | "JSON_BUILD_OBJECT"
+        | "JSON_EXTRACT_SCALAR"
+        | "JSON_FORMAT"
+        | "__JSON_KEY"
+        | "__JSON_TO_VARCHAR"
+        | "__JSON_TO_DECIMAL_TEXT"
+        | "__JSON_TO_DATE_TEXT"
         | "FORMAT"
         | "CURRENT_SETTING"
         | "__REGCLASS_NAME" => Some(DataType::Utf8),
@@ -640,6 +650,10 @@ pub(crate) fn function_return_type(
         | "PG_COLLATION_IS_VISIBLE"
         | "__HAS_PRIVILEGE" => Some(DataType::Boolean),
         "TO_REGTYPE" | "__REGCLASS_OID" => Some(DataType::Int64),
+        "JSON_EXTRACT" | "__JSON_EXTRACT" | "JSON_PARSE" => Some(DataType::Json),
+        "__JSON_TO_BIGINT" => Some(DataType::Int64),
+        "__JSON_TO_DOUBLE" => Some(DataType::Float64),
+        "__JSON_TO_BOOLEAN" => Some(DataType::Boolean),
         "CURRENT_SCHEMAS" => Some(DataType::List(Box::new(DataType::Utf8))),
 
         // Math — Trino types these as the input type: an integer keeps

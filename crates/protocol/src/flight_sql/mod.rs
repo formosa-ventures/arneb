@@ -43,8 +43,11 @@ pub struct Limits {
     pub claim_timeout: Duration,
     /// Maximum wait for the next client poll after a stream is claimed.
     pub idle_timeout: Duration,
-    /// Maximum encoded size of one FlightData message.
+    /// Maximum encoded size of one FlightData message with several rows.
     pub frame_bytes: usize,
+    /// Maximum encoded size of a message with a single row, when that row
+    /// does not fit into `frame_bytes`.
+    pub row_bytes: usize,
 }
 
 impl Default for Limits {
@@ -55,6 +58,8 @@ impl Default for Limits {
             claim_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
             frame_bytes: 2 * 1024 * 1024,
+            // The largest message ADBC drivers accept by default.
+            row_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -81,7 +86,27 @@ fn execution_status(error: ArnebError) -> Status {
         "x-arneb-sqlstate",
         tonic::metadata::MetadataValue::from_static(state),
     );
+    // Stays on the server: gRPC does not send a status's source.
+    status.set_source(Arc::new(WithoutValues(error.without_values())));
     status
+}
+
+/// An engine error's text for the history of a bound statement.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct WithoutValues(String);
+
+/// The text to record when a bound statement fails, free of its values.
+fn bound_failure(status: &Status) -> String {
+    let recorded = std::error::Error::source(status)
+        .and_then(|e: &(dyn std::error::Error + 'static)| e.downcast_ref::<WithoutValues>());
+
+    match (recorded, status.code()) {
+        (Some(error), _) => error.to_string(),
+        // The service's own limits and timeouts quote no value.
+        (None, Code::ResourceExhausted | Code::DeadlineExceeded) => status.message().to_owned(),
+        (None, code) => format!("bound query failed ({code})"),
+    }
 }
 
 type Requests = mpsc::Receiver<oneshot::Sender<FlightData>>;
@@ -595,7 +620,7 @@ impl Running {
             })
             .map_err(execution_status);
 
-        let mut frames = encode(schema, batches, pool, limits.frame_bytes);
+        let mut frames = encode(schema, batches, pool, limits.frame_bytes, limits.row_bytes);
         let mut frame_number = 0;
 
         loop {
@@ -649,7 +674,7 @@ impl Running {
         let outcome = match &result {
             Ok(rows) => Outcome::Finished(*rows),
             Err(s) if s.code() == Code::Cancelled => Outcome::Cancelled,
-            Err(s) if bound => Outcome::Failed(format!("bound query failed ({})", s.code())),
+            Err(s) if bound => Outcome::Failed(bound_failure(s)),
             Err(s) => Outcome::Failed(s.message().to_owned()),
         };
 
@@ -682,6 +707,23 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_failures_are_recorded_without_values() {
+        let bad = ExecutionError::Data {
+            kind: arneb_common::error::DataErrorKind::InvalidTextRepresentation,
+            message: "Cannot cast 'secret' to INTEGER".into(),
+        };
+        let status = execution_status(bad.into());
+
+        assert!(status.message().contains("secret"), "the client sees it");
+        assert!(bound_failure(&status).starts_with("invalid text for the target type"));
+        assert_eq!(
+            bound_failure(&Status::resource_exhausted("single row exceeds limit")),
+            "single row exceeds limit"
+        );
+        assert!(!bound_failure(&Status::internal("secret")).contains("secret"));
+    }
 
     #[test]
     fn execution_status_preserves_worker_and_memory_failures() {

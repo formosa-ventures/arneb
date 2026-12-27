@@ -9,16 +9,16 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 2. Manifest writers
 
-- [ ] 2.1 Avro writers for v2 manifests and manifest lists
-- [ ] 2.2 Carry existing manifest-list entries over with every field, v1 spellings included
-- [ ] 2.3 Tests: round trip through the reader; a manifest list written by Trino keeps all its fields
+- [x] 2.1 Avro writers for v2 manifests and manifest lists
+- [x] 2.2 Carry existing manifest-list entries over with every field, v1 spellings included
+- [x] 2.3 Tests: round trip through the reader; a manifest list written by Trino keeps all its fields
 
 ## 3. Data file writer
 
-- [ ] 3.1 Parquet with field IDs, rollover, streaming upload, abort of unfinished uploads
-- [ ] 3.2 Counts and bounds (D5)
-- [ ] 3.3 Memory reservation on the query pool
-- [ ] 3.4 Tests: bounds of every type; random data returns the same rows with file pruning on and off
+- [x] 3.1 Parquet with field IDs, rollover, streaming upload, abort of unfinished uploads
+- [x] 3.2 Counts and bounds (D5)
+- [x] 3.3 Memory reservation on the query pool
+- [x] 3.4 Tests: bounds of every type; random data returns the same rows with file pruning on and off
 
 ## 4. REST commit
 

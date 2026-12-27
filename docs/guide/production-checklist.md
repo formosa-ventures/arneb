@@ -240,7 +240,7 @@ before relying on the cluster.
   - Since v0.3.7 a hash table sized from an estimated number of groups starts at no more than about an eighth of the memory limit. Before, a wrong estimate could fail a small aggregate under a low limit.
 - **Joins, sorts and windows under a per-query limit.** Since v0.3.4 they spill instead of failing with `53200` when `query_max_memory_per_node` is reached:
   - `ORDER BY` writes sorted runs to disk and merges them (#522). The opt-in `ARNEB_SORT_MODE=merge` still does not spill.
-  - `ORDER BY ... LIMIT k` holds only about `2 * k` rows at a time, or `k` + 8,192 for a small `k`, not its whole input (since v0.3.7). It does not spill, so a `k` whose rows do not fit fails.
+  - `ORDER BY ... LIMIT k` holds only about `2 * k` rows at a time, or `k` + 8,192 for a small `k`, not its whole input (since v0.3.7). When those rows do not fit, it goes on as the sort above and spills. With an `OFFSET`, or when a sort key is not selected, this holds for up to 100,000 rows, the skipped ones included; for more the whole input is sorted.
   - A hash join of any type, with or without a residual condition, partitions its build to disk, and a partition that does not fit back is joined in chunks (#522, #524). Semi and anti joins spill too, including the compact `<>` build (TPC-H q21) that used to fail on a cluster with a message that its input can't be read again (#524).
   - A window function computes one partition at a time, and a partition that does not fit is spilled and computed by streaming over it (#523, #528).
   - Parquet scans read fewer splits at once instead of counting their buffers past the limit (#538, `ARNEB_SCAN_BACKPRESSURE`).

@@ -1,5 +1,5 @@
-//! Shared building blocks for remote-SQL connectors (PostgreSQL today,
-//! MySQL later).
+//! Shared building blocks for remote-SQL connectors (PostgreSQL, MySQL,
+//! ClickHouse).
 //!
 //! A connector for one database implements [`Dialect`] and a client; this
 //! crate owns everything else that is database-neutral:
@@ -45,6 +45,42 @@ pub trait Dialect: Send + Sync + Debug {
     /// render it with exactly Arneb's value (the conjunct then stays local).
     /// Never called with [`ScalarValue::Null`].
     fn render_literal(&self, value: &ScalarValue) -> Option<String>;
+
+    /// [`render_literal`](Self::render_literal) for a literal compared with
+    /// `column`, for a dialect whose comparison depends on both sides' types
+    /// (ClickHouse refuses to compare some of them).
+    fn render_literal_for(&self, column: &RemoteColumn, value: &ScalarValue) -> Option<String> {
+        let _ = column;
+        self.render_literal(value)
+    }
+
+    /// `column [NOT] IN (items)`. `column_sql` is the quoted column and
+    /// `items` its literals from
+    /// [`render_literal_for`](Self::render_literal_for), at least one.
+    fn render_in_list(
+        &self,
+        column: &RemoteColumn,
+        column_sql: &str,
+        items: &[String],
+        negated: bool,
+    ) -> String {
+        let _ = column;
+        let not = if negated { "NOT " } else { "" };
+        format!("({column_sql} {not}IN ({}))", items.join(", "))
+    }
+
+    /// Whether two columns of the table may be compared remotely. Asked only
+    /// for pushable columns whose Arneb types compare alike.
+    fn comparable_columns(&self, left: &RemoteColumn, right: &RemoteColumn) -> bool {
+        let _ = (left, right);
+        true
+    }
+
+    /// The expression that reads `column` in a scan's `SELECT` list, for a
+    /// type the server has to convert before it is sent.
+    fn select_expression(&self, column: &RemoteColumn) -> String {
+        self.quote_identifier(&column.name)
+    }
 
     /// Whether filters on this column may be pushed at all. A dialect
     /// refuses columns whose remote comparison semantics differ from

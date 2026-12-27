@@ -478,6 +478,23 @@ async fn local_query_preserves_arrow_types_and_char_padding() {
 }
 
 #[tokio::test]
+async fn json_columns_go_as_text() {
+    use arrow::array::StringArray;
+    let mut client = FlightSqlServiceClient::new(connect().await);
+    let sql = r#"SELECT json_extract('{"a": {"b": 1}}', '$.a') AS j"#;
+
+    let info = client.execute(sql.into(), None).await.unwrap();
+    let schema = info.clone().try_decode_schema().unwrap();
+    let rows = read_batches(&mut client, info).await;
+
+    assert_eq!(rows[0].schema_ref().as_ref(), &schema);
+    assert_eq!(
+        rows[0].column(0).as_ref(),
+        &StringArray::from(vec![r#"{"b":1}"#])
+    );
+}
+
+#[tokio::test]
 async fn file_access_requires_an_allowlisted_session_even_when_enabled() {
     let resolver = arneb_connectors::files::FilesResolver::new(Arc::new(
         arneb_connectors::storage::StorageRegistry::with_config(Default::default()),
@@ -690,7 +707,7 @@ async fn python_adbc() {
         std::env::var_os("ARNEB_FLIGHT_SQL_TEST_PYTHON").unwrap_or_else(|| "python3".into());
     run_driver(
         tokio::process::Command::new(python).arg("tests/protocol/flight_sql/adbc.py"),
-        18,
+        20,
     )
     .await;
 }
@@ -705,7 +722,7 @@ async fn java_jdbc() {
             .args(["--add-opens=java.base/java.nio=ALL-UNNAMED", "-cp"])
             .arg(jar)
             .arg("tests/protocol/flight_sql/Jdbc.java"),
-        5,
+        7,
     )
     .await;
 }

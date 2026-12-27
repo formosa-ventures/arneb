@@ -1514,8 +1514,12 @@ fn evaluate_case(
             let op_arr = arrow::compute::take(op_arr, &UInt32Array::from(remaining.clone()), None)?;
             compare_op(&op_arr, &cond_arr, CompareOp::Eq)?
         } else {
-            // Searched CASE: condition should evaluate to boolean
-            let cond_arr = evaluate_case_rows(cond, batch, &remaining, registry)?;
+            // Searched CASE: condition should evaluate to boolean. An
+            // untyped NULL never matches.
+            let mut cond_arr = evaluate_case_rows(cond, batch, &remaining, registry)?;
+            if cond_arr.data_type() == &ArrowDataType::Null {
+                cond_arr = arrow::array::new_null_array(&ArrowDataType::Boolean, cond_arr.len());
+            }
             cond_arr
                 .as_any()
                 .downcast_ref::<BooleanArray>()

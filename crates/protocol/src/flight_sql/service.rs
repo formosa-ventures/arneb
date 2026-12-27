@@ -22,11 +22,15 @@ use futures::{
     StreamExt, TryStreamExt,
 };
 use prost::Message;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -37,51 +41,76 @@ const CLOSE: &str = "ClosePreparedStatement";
 const CANCEL: &str = "CancelFlightInfo";
 const LOGOUT: &str = "CloseSession";
 
-// Keep accepting when every pending peer is idle. Poll completed handshakes
-// first, then replace the oldest incomplete one under pressure. Dropping the
-// incoming stream also closes all pending sockets on shutdown.
+/// Handshakes in progress. Each one holds a socket, so keep this well below
+/// the usual limit of 1,024 open files.
+const MAX_PENDING: usize = 512;
+
+/// The network a flood limit applies to: an IPv4 address or an IPv6 /64, the
+/// smallest block one host usually controls.
+fn network(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((ip.to_bits() & (!0 << 64)).into()),
+        ip => ip,
+    }
+}
+
+/// Which pending handshake gives way: the oldest one of the network with the
+/// most of them, so that a flood from one host replaces only its own.
+fn victim(networks: impl Iterator<Item = IpAddr> + Clone) -> Option<usize> {
+    let mut counts = HashMap::<IpAddr, usize>::new();
+
+    for network in networks.clone() {
+        *counts.entry(network).or_default() += 1;
+    }
+
+    let most = counts.values().max()?;
+    networks
+        .enumerate()
+        .find(|(_, network): &(usize, IpAddr)| counts[network] == *most)
+        .map(|(index, _): (usize, IpAddr)| index)
+}
+
+// Keep accepting when every pending peer is idle. Take completed handshakes
+// first, then replace an incomplete one under pressure. Dropping the
+// incoming stream aborts the tasks, closing all pending sockets on shutdown.
 fn tls_incoming(
     listener: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
+    max_pending: usize,
 ) -> impl futures::Stream<Item = std::io::Result<TlsStream<TcpStream>>> {
-    use std::collections::VecDeque;
-    use std::future::Future;
-    use tokio::time::{timeout, Timeout};
-
-    const MAX_PENDING: usize = 64;
-    type Handshake = Pin<Box<Timeout<tokio_rustls::Accept<TcpStream>>>>;
-    let mut pending = VecDeque::<Handshake>::new();
+    let mut handshakes = JoinSet::new();
+    let mut pending = VecDeque::<(AbortHandle, IpAddr)>::new();
 
     stream::poll_fn(move |cx: &mut Context<'_>| {
-        let mut index = 0;
+        while let Poll::Ready(Some(done)) = handshakes.poll_join_next_with_id(cx) {
+            let id = match &done {
+                Ok((id, _)) => *id,
+                Err(error) => error.id(),
+            };
+            pending.retain(|(task, _): &(AbortHandle, IpAddr)| task.id() != id);
 
-        while index < pending.len() {
-            match pending[index].as_mut().poll(cx) {
-                Poll::Pending => index += 1,
-                Poll::Ready(result) => {
-                    pending.remove(index);
-
-                    match result {
-                        Ok(Ok(stream)) => return Poll::Ready(Some(Ok(stream))),
-                        Ok(Err(error)) => {
-                            tracing::debug!(%error, "Flight SQL TLS connection failed")
-                        }
-                        Err(_) => tracing::debug!("Flight SQL TLS handshake timed out"),
-                    }
+            match done {
+                Ok((_, Ok(Ok(stream)))) => return Poll::Ready(Some(Ok(stream))),
+                Ok((_, Ok(Err(error)))) => {
+                    tracing::debug!(%error, "Flight SQL TLS connection failed")
                 }
+                Ok((_, Err(_))) => tracing::debug!("Flight SQL TLS handshake timed out"),
+                Err(_) => tracing::debug!("Flight SQL TLS handshake gave way to a new one"),
             }
         }
 
         match listener.poll_accept(cx) {
-            Poll::Ready(Ok((socket, _))) => {
-                if pending.len() == MAX_PENDING {
-                    pending.pop_front();
+            Poll::Ready(Ok((socket, peer))) => {
+                if pending.len() >= max_pending {
+                    let networks = pending.iter().map(|(_, n): &(AbortHandle, IpAddr)| *n);
+
+                    if let Some((task, _)) = victim(networks).and_then(|i| pending.remove(i)) {
+                        task.abort();
+                    }
                 }
 
-                pending.push_back(Box::pin(timeout(
-                    Duration::from_secs(10),
-                    acceptor.accept(socket),
-                )));
+                let handshake = timeout(Duration::from_secs(10), acceptor.accept(socket));
+                pending.push_back((handshakes.spawn(handshake), network(peer.ip())));
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
@@ -182,6 +211,12 @@ impl FlightSqlServer {
         }
     }
 
+    /// Replace the default query and message limits.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.queries.limits = limits;
+        self
+    }
+
     fn client_io<T>(&self, io: T) -> ClientIo<T> {
         ClientIo {
             io,
@@ -228,7 +263,7 @@ impl FlightSqlServer {
         let serve = async move {
             if let Some(tls) = tls {
                 let acceptor = tls.flight_sql_acceptor();
-                let incoming = tls_incoming(listener, acceptor);
+                let incoming = tls_incoming(listener, acceptor, MAX_PENDING);
                 server
                     .serve_with_incoming_shutdown(
                         incoming.map_ok(|io: TlsStream<TcpStream>| self.client_io(io)),
@@ -403,7 +438,7 @@ impl FlightService for FlightSqlServer {
                     &session,
                     cmd,
                     resources.pool,
-                    self.queries.limits.frame_bytes,
+                    self.queries.limits,
                 )
                 .await
                 .map(Response::new)
@@ -549,6 +584,58 @@ mod tests {
     use super::*;
     use arrow_flight::sql::client::FlightSqlServiceClient;
     use tonic::transport::Channel;
+
+    #[test]
+    fn a_flood_replaces_only_its_own_handshakes() {
+        let ip = |s: &str| network(s.parse().unwrap());
+        let chosen = |peers: &[&str]| victim(peers.iter().map(|p: &&str| ip(p)));
+
+        assert_eq!(chosen(&[]), None);
+        // The real client is older than the flood and still stays.
+        assert_eq!(chosen(&["10.0.0.1", "10.0.0.9", "10.0.0.9"]), Some(1));
+        // One handshake each: the oldest gives way.
+        assert_eq!(chosen(&["10.0.0.1", "10.0.0.2"]), Some(0));
+        // Addresses of one IPv6 /64 count together, and a mapped IPv4
+        // address as the IPv4 address.
+        assert_eq!(
+            chosen(&["2001:db8::1", "2001:db8:0:1::1", "2001:db8:0:1:ffff::2"]),
+            Some(1)
+        );
+        assert_eq!(ip("::ffff:10.0.0.1"), ip("10.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn pending_handshakes_are_bounded_and_close_with_the_listener() {
+        use tokio::io::AsyncReadExt;
+
+        let certificates = tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new();
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(certificates));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tls_incoming(listener, Arc::new(config).into(), 2);
+        let serving = tokio::spawn(incoming.for_each(|_| async {}));
+        let closed = |mut socket: TcpStream| async move {
+            timeout(Duration::from_secs(3), socket.read_u8())
+                .await
+                .expect("the socket stays open")
+                .unwrap_err();
+        };
+
+        let first = TcpStream::connect(address).await.unwrap();
+        let second = TcpStream::connect(address).await.unwrap();
+        let third = TcpStream::connect(address).await.unwrap();
+        closed(first).await;
+        assert_eq!(
+            second.try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        serving.abort();
+        closed(second).await;
+        closed(third).await;
+    }
 
     #[tokio::test]
     async fn anonymous_disconnect_reclaims_only_that_connections_handles() {

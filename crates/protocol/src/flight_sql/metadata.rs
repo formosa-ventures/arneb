@@ -91,7 +91,7 @@ pub(super) async fn fetch(
     session: &Session,
     command: Command,
     pool: Arc<dyn MemoryPool>,
-    frame_bytes: usize,
+    limits: super::Limits,
 ) -> Result<BoxStream<'static, Result<FlightData, Status>>, Status> {
     let root = engine.session_catalogs(session).map_err(execution_status)?;
     let mut memory = MemoryConsumer::new("flight-sql-metadata").register(pool.clone());
@@ -235,5 +235,11 @@ pub(super) async fn fetch(
         Ok(batch)
     });
 
-    Ok(encode(schema, batches, pool, frame_bytes))
+    Ok(encode(
+        schema,
+        batches,
+        pool,
+        limits.frame_bytes,
+        limits.row_bytes,
+    ))
 }

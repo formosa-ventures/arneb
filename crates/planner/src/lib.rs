@@ -44,6 +44,6 @@ pub use plan::{
     DynamicFilterProducer, JoinCondition, LogicalPlan, NewView, PlanExpr, SortExpr, SrfKind,
     WindowFunctionDef,
 };
-pub use planner::QueryPlanner;
+pub use planner::{QueryPlanner, APPROX_DISTINCT_MAX_ERROR, APPROX_DISTINCT_MIN_ERROR};
 pub use properties::ActualProperties;
 pub use selectivity::{selectivity, ColumnStatsLookup, EmptyLookup};

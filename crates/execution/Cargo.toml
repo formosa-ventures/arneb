@@ -19,6 +19,7 @@ async-trait.workspace = true
 futures.workspace = true
 async-stream = "0.3"
 ahash.workspace = true
+twox-hash.workspace = true
 hashbrown = "0.17"
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }

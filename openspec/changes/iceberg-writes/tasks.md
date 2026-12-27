@@ -22,10 +22,10 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 4. REST commit
 
-- [ ] 4.1 `POST` without the retry rules of `GET`; answers classified as in D6
-- [ ] 4.2 The commit loop: reload, rebase, send again, unknown outcome
-- [ ] 4.3 Extend the fake catalog of `rest_tests.rs` to fail before or after applying a commit (409, 500, 502, 503, 504, timeout, disconnect)
-- [ ] 4.4 Tests: every failure on both sides; N concurrent writers; unresolved request followed by a 4xx keeps the files
+- [x] 4.1 `POST` without the retry rules of `GET`; answers classified as in D6
+- [x] 4.2 The commit loop: reload, rebase, send again, unknown outcome
+- [x] 4.3 Extend the fake catalog of `rest_tests.rs` to fail before or after applying a commit (409, 500, 502, 503, 504, timeout, disconnect)
+- [x] 4.4 Tests: every failure on both sides; N concurrent writers; unresolved request followed by a 4xx keeps the files
 
 ## 5. INSERT
 

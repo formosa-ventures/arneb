@@ -14,6 +14,7 @@
 //! deletion vectors (format v3), files that are not Parquet, writes.
 
 pub mod catalog;
+pub mod commit;
 pub mod data_writer;
 pub mod datasource;
 pub(crate) mod deletes;
@@ -30,6 +31,8 @@ pub use metadata::TableMetadata;
 pub use rest::{RestCatalogConfig, RestClient};
 pub use rest_catalog::{IcebergConnectorFactory, IcebergRestCatalog};
 
+#[cfg(test)]
+mod commit_tests;
 #[cfg(test)]
 mod rest_tests;
 #[cfg(test)]

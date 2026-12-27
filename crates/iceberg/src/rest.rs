@@ -1,5 +1,6 @@
-//! Client for the [Iceberg REST catalog API][spec]: the read calls Arneb
-//! needs (configuration, listing namespaces and tables, loading a table).
+//! Client for the [Iceberg REST catalog API][spec]: the calls Arneb needs
+//! (configuration, listing namespaces and tables, loading a table,
+//! committing to one).
 //!
 //! [spec]: https://iceberg.apache.org/rest-catalog-spec/
 
@@ -181,6 +182,22 @@ impl From<RestError> for ConnectorError {
     }
 }
 
+/// How the catalog answered a commit.
+#[derive(Debug)]
+pub(crate) enum CommitAnswer {
+    /// Applied.
+    Applied,
+    /// The request did not reach the catalog, or it was turned away before
+    /// being looked at. It can be sent again.
+    NotProcessed(String),
+    /// Not applied: the table is not as the request requires (409).
+    Conflict(String),
+    /// Not applied, and sending it again will not help.
+    Rejected(String),
+    /// It may or may not have been applied, or may still be.
+    Unknown(String),
+}
+
 /// An OAuth2 access token.
 struct AccessToken {
     header: HeaderValue,
@@ -197,6 +214,8 @@ pub struct RestClient {
     /// The configured bearer token, when there is no OAuth2 client.
     fixed: Option<HeaderValue>,
     token: Mutex<Option<AccessToken>>,
+    /// Time allowed for a commit; tests shorten it.
+    pub(crate) commit_timeout: Duration,
 }
 
 impl fmt::Debug for RestClient {
@@ -240,6 +259,12 @@ struct TablesPage {
     identifiers: Vec<TableIdentifier>,
     #[serde(rename = "next-page-token")]
     next: Option<String>,
+}
+
+/// A table with all its metadata.
+#[derive(Deserialize)]
+struct FullTableResponse<T> {
+    metadata: T,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +323,7 @@ impl RestClient {
             base: root.clone(),
             fixed,
             token: Mutex::new(None),
+            commit_timeout: REQUEST_TIMEOUT,
             config,
         };
         let mut query = Vec::new();
@@ -379,15 +405,19 @@ impl RestClient {
         Err(RestError::Failed(format!("{url}: too many pages")))
     }
 
-    /// Where the table's current metadata file is; `None` when the server
-    /// does not say.
-    async fn load_table(&self, namespace: &str, table: &str) -> Result<Option<String>, RestError> {
-        let url = format!(
+    fn table_url(&self, namespace: &str, table: &str) -> String {
+        format!(
             "{}/namespaces/{}/tables/{}",
             self.base,
             encode(namespace),
             encode(table)
-        );
+        )
+    }
+
+    /// Where the table's current metadata file is; `None` when the server
+    /// does not say.
+    async fn load_table(&self, namespace: &str, table: &str) -> Result<Option<String>, RestError> {
+        let url = self.table_url(namespace, table);
         // The metadata itself is read from its file, by every node; ask for
         // no more of it here than needed.
         let answer: LoadTableResponse = self.get(&url, &[("snapshots", "refs")]).await?;
@@ -429,6 +459,79 @@ impl RestClient {
                 Ok(None)
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The table's current metadata with every snapshot, those included that
+    /// no branch or tag names any more. `Ok(None)` when it does not exist.
+    pub(crate) async fn table_metadata<T: serde::de::DeserializeOwned>(
+        &self,
+        namespace: &str,
+        table: &str,
+    ) -> Result<Option<T>, ConnectorError> {
+        if !addressable(namespace) || !addressable(table) {
+            return Ok(None);
+        }
+        let url = self.table_url(namespace, table);
+        let answer: Result<FullTableResponse<T>, _> = self.get(&url, &[("snapshots", "all")]).await;
+        match answer {
+            Ok(table) => Ok(Some(table.metadata)),
+            Err(RestError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Sends a commit to a table once (twice if the token has to be
+    /// replaced) and says what is known about it afterwards. The caller
+    /// decides whether to send it again: unlike a `GET`, that may add the
+    /// rows a second time.
+    pub(crate) async fn commit_table(
+        &self,
+        namespace: &str,
+        table: &str,
+        commit: &serde_json::Value,
+    ) -> CommitAnswer {
+        let url = self.table_url(namespace, table);
+        let mut renewed = false;
+        loop {
+            let auth = match self.authorization().await {
+                Ok(auth) => auth,
+                Err(e) => return CommitAnswer::NotProcessed(ConnectorError::from(e).to_string()),
+            };
+            let mut request = self.http.post(&url).timeout(self.commit_timeout);
+            if let Some(auth) = &auth {
+                request = request.header(AUTHORIZATION, auth.clone());
+            }
+            let (status, body) = match read(request.json(commit)).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    let never_sent = e.is_connect() || e.is_builder();
+                    let message = format!("{url}: {}", describe(e));
+                    return if never_sent {
+                        CommitAnswer::NotProcessed(message)
+                    } else {
+                        CommitAnswer::Unknown(message)
+                    };
+                }
+            };
+            let status = status.as_u16();
+            if matches!(status, 401 | TOKEN_EXPIRED) && !renewed && self.config.client_id.is_some()
+            {
+                renewed = true;
+                self.forget(auth.as_ref()).await;
+                continue;
+            }
+            let message = format!("{url}: HTTP {status}{}", error_text(&body));
+            return match status {
+                // What the answer says about the table is not needed, so one
+                // that cannot be decoded does not matter.
+                200..=299 => CommitAnswer::Applied,
+                409 => CommitAnswer::Conflict(message),
+                429 => CommitAnswer::NotProcessed(message),
+                // A proxy may say 408 after it has passed the request on.
+                408 | 500.. => CommitAnswer::Unknown(message),
+                _ => CommitAnswer::Rejected(message),
+            };
         }
     }
 

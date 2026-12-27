@@ -31,6 +31,7 @@ use std::sync::OnceLock;
 
 use ahash::RandomState;
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros_all};
 use arneb_common::types::ScalarValue;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
@@ -545,7 +546,7 @@ impl GroupByHash {
                 crossings,
                 ..
             } => {
-                let rows = converter.convert_columns(group_cols)?;
+                let rows = converter.convert_columns(&unify_zeros_all(group_cols))?;
                 rows.iter()
                     .map(|row| {
                         let bytes = row.as_ref();
@@ -1306,7 +1307,7 @@ fn get_group_ids_flat(
     group_cols: &[ArrayRef],
 ) -> Result<Vec<u32>, ExecutionError> {
     let rows = converter
-        .convert_columns(group_cols)
+        .convert_columns(&unify_zeros_all(group_cols))
         .map_err(|e| ExecutionError::InvalidOperation(format!("RowConverter encode: {e}")))?;
     let n = rows.num_rows();
     let mut out = Vec::with_capacity(n);
@@ -1549,11 +1550,11 @@ fn hash_typed_row(state: &RandomState, cols: &[TypedGroupCol<'_>], row: usize) -
             }
             TypedGroupCol::Float32(a) => {
                 h.write_u8(TAG_FOR_TYPED.float32);
-                h.write_u32(a.value(row).to_bits());
+                h.write_u32(f32_key_bits(a.value(row)));
             }
             TypedGroupCol::Float64(a) => {
                 h.write_u8(TAG_FOR_TYPED.float64);
-                h.write_u64(a.value(row).to_bits());
+                h.write_u64(f64_key_bits(a.value(row)));
             }
             TypedGroupCol::Utf8(a) => {
                 let s = a.value(row);
@@ -1604,10 +1605,10 @@ fn typed_row_eq_key(cols: &[TypedGroupCol<'_>], row: usize, key: &GroupKey) -> b
             (TypedGroupCol::Int32(a), ScalarValue::Int64(v)) => i64::from(a.value(row)) == *v,
             (TypedGroupCol::Int64(a), ScalarValue::Int32(v)) => a.value(row) == i64::from(*v),
             (TypedGroupCol::Float32(a), ScalarValue::Float32(v)) => {
-                a.value(row).to_bits() == v.to_bits()
+                f32_key_bits(a.value(row)) == f32_key_bits(*v)
             }
             (TypedGroupCol::Float64(a), ScalarValue::Float64(v)) => {
-                a.value(row).to_bits() == v.to_bits()
+                f64_key_bits(a.value(row)) == f64_key_bits(*v)
             }
             (TypedGroupCol::Utf8(a), ScalarValue::Utf8(v)) => a.value(row) == v.as_str(),
             (TypedGroupCol::Boolean(a), ScalarValue::Boolean(v)) => a.value(row) == *v,

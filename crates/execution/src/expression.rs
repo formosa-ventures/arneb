@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arneb_common::error::{DataErrorKind, ExecutionError};
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::stack::with_room;
 use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
@@ -654,14 +655,14 @@ fn inlist_mask(
         ArrowDataType::Int64 => {
             lookup!(as_primitive::<Int64Type>, |v| v, ScalarValue::Int64(v) => *v)
         }
-        // Arrow's `eq` compares floating-point values by their bits.
+        // As `compare_op` does: by their bits, and `-0.0` is `0.0`.
         ArrowDataType::Float32 => {
-            lookup!(as_primitive::<Float32Type>, f32::to_bits,
-                ScalarValue::Float32(v) => v.to_bits())
+            lookup!(as_primitive::<Float32Type>, f32_key_bits,
+                ScalarValue::Float32(v) => f32_key_bits(*v))
         }
         ArrowDataType::Float64 => {
-            lookup!(as_primitive::<Float64Type>, f64::to_bits,
-                ScalarValue::Float64(v) => v.to_bits())
+            lookup!(as_primitive::<Float64Type>, f64_key_bits,
+                ScalarValue::Float64(v) => f64_key_bits(*v))
         }
         ArrowDataType::Utf8 => lookup!(as_string::<i32>, |v| v, ScalarValue::Utf8(v) => v.as_str()),
         ArrowDataType::Date32 => {
@@ -1149,11 +1150,13 @@ fn compare_op(
             typed_cmp(l, r, op)
         }
         ArrowDataType::Float32 => {
+            let (left, right) = (unify_zeros(&left), unify_zeros(&right));
             let l = left.as_primitive::<Float32Type>();
             let r = right.as_primitive::<Float32Type>();
             typed_cmp(l, r, op)
         }
         ArrowDataType::Float64 => {
+            let (left, right) = (unify_zeros(&left), unify_zeros(&right));
             let l = left.as_primitive::<Float64Type>();
             let r = right.as_primitive::<Float64Type>();
             typed_cmp(l, r, op)

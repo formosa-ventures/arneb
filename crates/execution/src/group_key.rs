@@ -6,7 +6,7 @@
 //! existing NaN-deduplicates-to-itself semantics: two `NaN` values with
 //! the same bit pattern collapse, two with different bit patterns stay
 //! distinct (matching the prior `format!("f64:{}", value.to_bits())`
-//! approach).
+//! approach). `-0.0` and `0.0` are one value.
 //!
 //! `ScalarValue` itself derives only `PartialEq` (IEEE 754 semantics:
 //! `NaN != NaN`), so we deliberately localize the bit-equality rule to
@@ -16,6 +16,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits};
 use arneb_common::types::{ScalarValue, TimeUnit};
 
 /// Typed hash key. Cheap to clone for short Vecs (typical group-by has
@@ -142,13 +143,14 @@ fn hash_scalar<H: Hasher>(s: &ScalarValue, state: &mut H) {
         }
         ScalarValue::Float32(v) => {
             // Bit-equality: `NaN(0x7fc00000)` and `NaN(0x7fc00001)`
-            // hash differently; same bits hash the same.
+            // hash differently; same bits hash the same, and so do
+            // `-0.0` and `0.0`.
             state.write_u8(TAG_FLOAT32);
-            state.write_u32(v.to_bits());
+            state.write_u32(f32_key_bits(*v));
         }
         ScalarValue::Float64(v) => {
             state.write_u8(TAG_FLOAT64);
-            state.write_u64(v.to_bits());
+            state.write_u64(f64_key_bits(*v));
         }
         ScalarValue::Utf8(s) => {
             state.write_u8(TAG_UTF8);
@@ -217,9 +219,9 @@ fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
         (Int32(x), Int64(y)) => i64::from(*x) == *y,
         (Int64(x), Int32(y)) => *x == i64::from(*y),
         // Bit-equality on floats: NaN with same payload collapses;
-        // NaN with different payload stays distinct.
-        (Float32(x), Float32(y)) => x.to_bits() == y.to_bits(),
-        (Float64(x), Float64(y)) => x.to_bits() == y.to_bits(),
+        // NaN with different payload stays distinct. `-0.0` is `0.0`.
+        (Float32(x), Float32(y)) => f32_key_bits(*x) == f32_key_bits(*y),
+        (Float64(x), Float64(y)) => f64_key_bits(*x) == f64_key_bits(*y),
         (Utf8(x), Utf8(y)) => x == y,
         (Binary(x), Binary(y)) => x == y,
         (

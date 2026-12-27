@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ahash::RandomState;
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::unify_zeros_all;
 #[cfg(test)]
 use arneb_common::stream::{collect_stream, stream_from_batches};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
@@ -343,9 +344,11 @@ impl RowSet {
                 encoder_bytes,
             } => {
                 scratch.clear();
-                converter.append(scratch, cols).map_err(|e| {
-                    ExecutionError::InvalidOperation(format!("RowConverter encode: {e}"))
-                })?;
+                converter
+                    .append(scratch, &unify_zeros_all(cols))
+                    .map_err(|e| {
+                        ExecutionError::InvalidOperation(format!("RowConverter encode: {e}"))
+                    })?;
                 sync_encoder_bytes(converter, scratch, encoder_bytes, &mut budget.reservation);
                 for i in 0..num_rows {
                     let row = scratch.row(i);

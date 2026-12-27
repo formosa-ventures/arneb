@@ -13,6 +13,7 @@ pub mod domain;
 pub mod duration;
 pub mod dynamic_filter;
 pub mod error;
+pub mod float_zero;
 pub mod identifiers;
 pub mod inflight_budget;
 pub mod like_pattern;

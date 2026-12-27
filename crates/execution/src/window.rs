@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::float_zero::unify_zeros;
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, ScalarValue};
@@ -123,11 +124,7 @@ fn compute_window_function(
             Ok(Arc::new(Int64Array::from(results)))
         }
         "RANK" => {
-            let order_vals: Vec<ArrayRef> = func
-                .order_by
-                .iter()
-                .map(|s| expression::evaluate(&s.expr, batch, None))
-                .collect::<Result<Vec<_>, _>>()?;
+            let order_vals = order_values(func, batch)?;
 
             let mut results = vec![0i64; num_rows];
             let mut prev_partition = u64::MAX;
@@ -151,11 +148,7 @@ fn compute_window_function(
             Ok(Arc::new(Int64Array::from(results)))
         }
         "DENSE_RANK" => {
-            let order_vals: Vec<ArrayRef> = func
-                .order_by
-                .iter()
-                .map(|s| expression::evaluate(&s.expr, batch, None))
-                .collect::<Result<Vec<_>, _>>()?;
+            let order_vals = order_values(func, batch)?;
 
             let mut results = vec![0i64; num_rows];
             let mut prev_partition = u64::MAX;
@@ -207,11 +200,7 @@ fn compute_window_function(
             // types match the non-window aggregates (Trino types).
             // COUNT(*) has no argument: any non-null column counts rows.
             let values = aggregate_argument(func, batch, output_type)?;
-            let order_vals: Vec<ArrayRef> = func
-                .order_by
-                .iter()
-                .map(|s| expression::evaluate(&s.expr, batch, None))
-                .collect::<Result<Vec<_>, _>>()?;
+            let order_vals = order_values(func, batch)?;
             let has_order = !order_vals.is_empty();
 
             // One value per peer group (or per partition without ORDER BY),
@@ -292,7 +281,7 @@ fn partition_ids(
 ) -> Result<Vec<u64>, ExecutionError> {
     let keys: Vec<ArrayRef> = partition_by
         .iter()
-        .map(|e| expression::evaluate(e, batch, None))
+        .map(|e| expression::evaluate(e, batch, None).map(|v| unify_zeros(&v)))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(compute_partition_ids(&keys, batch.num_rows()))
 }
@@ -311,6 +300,18 @@ fn compute_partition_ids(keys: &[ArrayRef], num_rows: usize) -> Vec<u64> {
             }
             hasher.finish()
         })
+        .collect()
+}
+
+/// The ORDER BY values of `func` over `batch`, only to be compared: `-0.0`
+/// is `0.0`.
+fn order_values(
+    func: &WindowFunctionDef,
+    batch: &RecordBatch,
+) -> Result<Vec<ArrayRef>, ExecutionError> {
+    func.order_by
+        .iter()
+        .map(|s| expression::evaluate(&s.expr, batch, None).map(|v| unify_zeros(&v)))
         .collect()
 }
 
@@ -985,11 +986,7 @@ fn read_marked(
             continue;
         }
         let ids = partition_ids(&spec.partition_by, &batch)?;
-        let order: Vec<ArrayRef> = spec
-            .order_by
-            .iter()
-            .map(|s| expression::evaluate(&s.expr, &batch, None))
-            .collect::<Result<_, _>>()?;
+        let order = order_values(spec, &batch)?;
         let (partition_start, peer_start) = bounds.mark(&ids, &order)?;
         return Ok(Some(MarkedBatch {
             batch,

@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros};
 use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
@@ -489,12 +490,13 @@ fn probe_one_left_batch_multi_inner(
         let cand_left_idx = UInt32Array::from(cand_left.clone());
         for (&left_key, &right_key) in left_keys.iter().zip(build.key_indices.iter()) {
             let left_key_values = compute::take(left_batch.column(left_key), &cand_left_idx, None)?;
+            let left_key_values = unify_zeros(&left_key_values);
             let right_arrays: Vec<&dyn Array> = build
                 .batches
                 .iter()
                 .map(|b| b.column(right_key).as_ref())
                 .collect();
-            let right_key_values = compute::interleave(&right_arrays, &cand_right)?;
+            let right_key_values = unify_zeros(&compute::interleave(&right_arrays, &cand_right)?);
             let l: &dyn arrow::array::Datum = &left_key_values;
             let r: &dyn arrow::array::Datum = &right_key_values;
             let key_eq = cmp::eq(l, r)?;
@@ -742,8 +744,8 @@ impl<'a> TypedCol<'a> {
             TypedCol::Int64(a) => a.value(row).hash(h),
             TypedCol::Utf8(a) => a.value(row).hash(h),
             TypedCol::Boolean(a) => a.value(row).hash(h),
-            TypedCol::Float32(a) => a.value(row).to_bits().hash(h),
-            TypedCol::Float64(a) => a.value(row).to_bits().hash(h),
+            TypedCol::Float32(a) => f32_key_bits(a.value(row)).hash(h),
+            TypedCol::Float64(a) => f64_key_bits(a.value(row)).hash(h),
             TypedCol::Date32(a) => a.value(row).hash(h),
             TypedCol::Decimal128(a) => a.value(row).hash(h),
         }
@@ -841,12 +843,12 @@ impl<'a> TypedKeys<'a> {
                 }
                 TypedCol::Float32(a) => {
                     for (row, hasher) in hashers.iter_mut().enumerate() {
-                        a.value(row).to_bits().hash(hasher);
+                        f32_key_bits(a.value(row)).hash(hasher);
                     }
                 }
                 TypedCol::Float64(a) => {
                     for (row, hasher) in hashers.iter_mut().enumerate() {
-                        a.value(row).to_bits().hash(hasher);
+                        f64_key_bits(a.value(row)).hash(hasher);
                     }
                 }
                 TypedCol::Date32(a) => {
@@ -911,10 +913,10 @@ fn typed_col_eq(l: &TypedCol<'_>, l_row: usize, r: &TypedCol<'_>, r_row: usize) 
         (TypedCol::Utf8(a), TypedCol::Utf8(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Boolean(a), TypedCol::Boolean(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Float32(a), TypedCol::Float32(b)) => {
-            a.value(l_row).to_bits() == b.value(r_row).to_bits()
+            f32_key_bits(a.value(l_row)) == f32_key_bits(b.value(r_row))
         }
         (TypedCol::Float64(a), TypedCol::Float64(b)) => {
-            a.value(l_row).to_bits() == b.value(r_row).to_bits()
+            f64_key_bits(a.value(l_row)) == f64_key_bits(b.value(r_row))
         }
         (TypedCol::Date32(a), TypedCol::Date32(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Decimal128(a), TypedCol::Decimal128(b)) => a.value(l_row) == b.value(r_row),

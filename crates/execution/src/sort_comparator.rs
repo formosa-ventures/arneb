@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::unify_zeros;
 use arneb_planner::{PlanExpr, SortExpr};
 use arrow::array::{
     new_null_array, Array, ArrayRef, ArrowNativeTypeOp, BooleanArray, GenericStringArray,
@@ -149,12 +150,15 @@ pub(crate) fn sort_options(sort: &SortExpr) -> SortOptions {
     }
 }
 
+/// The values of `sort` over `batch`, only to be compared: `-0.0` is `0.0`,
+/// so that rows with either are ordered by the next key.
 pub(crate) fn evaluate_sort_key(
     sort: &SortExpr,
     batch: &RecordBatch,
 ) -> Result<ArrayRef, ExecutionError> {
     expression::evaluate(&sort.expr, batch, None)
         .and_then(|array| materialize_dictionary_array(&array))
+        .map(|array| unify_zeros(&array))
 }
 
 /// An Arrow array with a native comparison for non-null values.
@@ -328,7 +332,8 @@ impl<A: NativeSortArray> MergeComparator for NativeComparator<A> {
         }
         .filter(|array| !matches!(array.data_type(), DataType::Dictionary(_, _)));
         let array = if let Some(array) = direct {
-            array
+            evaluated = unify_zeros(array);
+            &evaluated
         } else {
             evaluated = evaluate_sort_key(&self.sort, batch)?;
             &evaluated
@@ -351,7 +356,7 @@ impl<A: NativeSortArray> MergeComparator for NativeComparator<A> {
         }
 
         // The input batch already accounts for direct column buffers.
-        let retained_bytes = if direct.is_some()
+        let retained_bytes = if direct.is_some_and(|direct| Arc::ptr_eq(direct, array))
             || batch
                 .columns()
                 .iter()
@@ -618,7 +623,12 @@ mod tests {
             let b = native.prepare(&right).unwrap();
             let ar = row.prepare(&left).unwrap();
             let br = row.prepare(&right).unwrap();
-            assert_eq!(native.key_bytes(&a), 0);
+            // Only a key with a `-0.0` is copied.
+            let column = left.column(0);
+            assert_eq!(
+                native.key_bytes(&a) == 0,
+                Arc::ptr_eq(column, &unify_zeros(column))
+            );
             for i in 0..left.num_rows() {
                 for j in 0..right.num_rows() {
                     assert_eq!(

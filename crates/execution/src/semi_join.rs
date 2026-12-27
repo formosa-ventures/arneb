@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros};
 use arneb_common::memory_profile::LiveBytesGuard;
 use arneb_common::stack::with_room;
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
@@ -618,8 +619,8 @@ impl<'a> TypedKey<'a> {
             TypedKey::Int64(a) => a.value(row).hash(&mut hasher),
             TypedKey::Utf8(a) => a.value(row).hash(&mut hasher),
             TypedKey::Boolean(a) => a.value(row).hash(&mut hasher),
-            TypedKey::Float32(a) => a.value(row).to_bits().hash(&mut hasher),
-            TypedKey::Float64(a) => a.value(row).to_bits().hash(&mut hasher),
+            TypedKey::Float32(a) => f32_key_bits(a.value(row)).hash(&mut hasher),
+            TypedKey::Float64(a) => f64_key_bits(a.value(row)).hash(&mut hasher),
             TypedKey::Date32(a) => a.value(row).hash(&mut hasher),
             TypedKey::Decimal128(a) => a.value(row).hash(&mut hasher),
         }
@@ -2970,8 +2971,9 @@ fn typed_compare_mask(
     use arneb_sql_parser::ast::BinaryOp as B;
     use arrow::compute::kernels::cmp;
     // `cmp::*` kernels take `&dyn Datum`; `&ArrayRef` deref-converts.
-    let l: &dyn arrow::array::Datum = left;
-    let r: &dyn arrow::array::Datum = right;
+    let (left, right) = (unify_zeros(left), unify_zeros(right));
+    let l: &dyn arrow::array::Datum = &left;
+    let r: &dyn arrow::array::Datum = &right;
     let mask = match op {
         B::Eq => cmp::eq(l, r)?,
         B::NotEq => cmp::neq(l, r)?,

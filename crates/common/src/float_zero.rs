@@ -3,8 +3,9 @@
 //! They are equal in SQL, but Arrow's comparison kernels and row encoding
 //! follow the IEEE 754 total order, where `-0.0` comes before `0.0`, and
 //! their bits differ. Whatever compares, hashes, groups or sorts
-//! floating-point values goes through this module first. The stored values
-//! stay as they are. NaN is not touched.
+//! floating-point values goes through this module first, except for the
+//! comparison operators ([`crate::comparison`]). The stored values stay as
+//! they are. NaN is not touched.
 
 use std::borrow::Cow;
 use std::sync::Arc;

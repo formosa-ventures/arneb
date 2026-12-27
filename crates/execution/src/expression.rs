@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
+use arneb_common::comparison::{compare, CompareOp};
 use arneb_common::error::{DataErrorKind, ExecutionError};
-use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros};
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::stack::with_room;
 use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
@@ -627,17 +628,17 @@ fn inlist_mask(
     use arrow::datatypes::*;
 
     // For one type: the array, what two of its values are compared by, and
-    // the same for a literal of that type.
+    // the value of a literal of that type.
     macro_rules! lookup {
         ($cast:ident $(::<$arrow_type:ty>)?, $key:expr
-         $(, $literal:pat $(if $same_type:expr)? => $literal_key:expr)?) => {
+         $(, $literal:pat $(if $same_type:expr)? => $literal_value:expr)?) => {
             inlist_lookup(
                 value.$cast$(::<$arrow_type>)?(),
                 computed.$cast$(::<$arrow_type>)?(),
                 literals,
                 $key,
                 |literal| match literal {
-                    $($literal $(if $same_type)? => Some($literal_key),)?
+                    $($literal $(if $same_type)? => Some($literal_value),)?
                     _ => None,
                 },
             )
@@ -645,38 +646,38 @@ fn inlist_mask(
     }
 
     match value.data_type() {
-        ArrowDataType::Boolean => lookup!(as_boolean, |v| v, ScalarValue::Boolean(v) => *v),
+        ArrowDataType::Boolean => lookup!(as_boolean, Some, ScalarValue::Boolean(v) => *v),
         // No literal has one of these two types.
-        ArrowDataType::Int8 => lookup!(as_primitive::<Int8Type>, |v| v),
-        ArrowDataType::Int16 => lookup!(as_primitive::<Int16Type>, |v| v),
+        ArrowDataType::Int8 => lookup!(as_primitive::<Int8Type>, Some),
+        ArrowDataType::Int16 => lookup!(as_primitive::<Int16Type>, Some),
         ArrowDataType::Int32 => {
-            lookup!(as_primitive::<Int32Type>, |v| v, ScalarValue::Int32(v) => *v)
+            lookup!(as_primitive::<Int32Type>, Some, ScalarValue::Int32(v) => *v)
         }
         ArrowDataType::Int64 => {
-            lookup!(as_primitive::<Int64Type>, |v| v, ScalarValue::Int64(v) => *v)
+            lookup!(as_primitive::<Int64Type>, Some, ScalarValue::Int64(v) => *v)
         }
-        // As `compare_op` does: by their bits, and `-0.0` is `0.0`.
+        // As `compare` does: `-0.0` is `0.0`, and NaN equals nothing.
         ArrowDataType::Float32 => {
-            lookup!(as_primitive::<Float32Type>, f32_key_bits,
-                ScalarValue::Float32(v) => f32_key_bits(*v))
+            lookup!(as_primitive::<Float32Type>, |v| (!v.is_nan()).then(|| f32_key_bits(v)),
+                ScalarValue::Float32(v) => *v)
         }
         ArrowDataType::Float64 => {
-            lookup!(as_primitive::<Float64Type>, f64_key_bits,
-                ScalarValue::Float64(v) => f64_key_bits(*v))
+            lookup!(as_primitive::<Float64Type>, |v| (!v.is_nan()).then(|| f64_key_bits(v)),
+                ScalarValue::Float64(v) => *v)
         }
-        ArrowDataType::Utf8 => lookup!(as_string::<i32>, |v| v, ScalarValue::Utf8(v) => v.as_str()),
+        ArrowDataType::Utf8 => lookup!(as_string::<i32>, Some, ScalarValue::Utf8(v) => v.as_str()),
         ArrowDataType::Date32 => {
-            lookup!(as_primitive::<Date32Type>, |v| v, ScalarValue::Date32(v) => *v)
+            lookup!(as_primitive::<Date32Type>, Some, ScalarValue::Date32(v) => *v)
         }
         ArrowDataType::Decimal128(p, s) => {
-            lookup!(as_primitive::<Decimal128Type>, |v| v,
+            lookup!(as_primitive::<Decimal128Type>, Some,
                 ScalarValue::Decimal128 { value, precision, scale }
                     if (precision, scale) == (p, s) => *value)
         }
         ArrowDataType::Timestamp(unit, tz) => {
             macro_rules! timestamp {
                 ($arrow_type:ty) => {
-                    lookup!(as_primitive::<$arrow_type>, |v| v,
+                    lookup!(as_primitive::<$arrow_type>, Some,
                         ScalarValue::Timestamp { value, unit: u, timezone }
                             if TimeUnit::from(*u) == *unit
                                 && timezone.as_deref() == tz.as_deref() => *value)
@@ -694,13 +695,14 @@ fn inlist_mask(
 }
 
 /// [`inlist_mask`] for one type. Two values are equal when `key` gives equal
-/// keys; `literal_key` is `None` for a literal of another type.
+/// keys, and a value without a key equals nothing; `literal_value` is `None`
+/// for a literal of another type.
 fn inlist_lookup<'a, A, K>(
     rows: A,
     computed: A,
     literals: &[&'a ScalarValue],
-    key: impl Fn(A::Item) -> K,
-    literal_key: impl Fn(&'a ScalarValue) -> Option<K>,
+    key: impl Fn(A::Item) -> Option<K>,
+    literal_value: impl Fn(&'a ScalarValue) -> Option<A::Item>,
 ) -> Result<Option<BooleanArray>, ExecutionError>
 where
     A: ArrayAccessor,
@@ -713,8 +715,8 @@ where
     for &literal in literals {
         if matches!(literal, ScalarValue::Null) {
             has_null = true;
-        } else if let Some(key) = literal_key(literal) {
-            set.insert(key);
+        } else if let Some(value) = literal_value(literal) {
+            set.extend(key(value));
         } else {
             return Ok(None);
         }
@@ -723,7 +725,7 @@ where
         if computed.is_null(i) {
             has_null = true;
         } else {
-            set.insert(key(computed.value(i)));
+            set.extend(key(computed.value(i)));
         }
     }
 
@@ -731,7 +733,7 @@ where
         if rows.is_null(i) {
             None
         } else {
-            Some(set.contains(&key(rows.value(i))))
+            Some(key(rows.value(i)).is_some_and(|key| set.contains(&key)))
         }
     });
     if has_null {
@@ -1092,16 +1094,6 @@ fn text_to_list(array: &ArrayRef, element: &DataType) -> Result<ArrayRef, Execut
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-enum CompareOp {
-    Eq,
-    NotEq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
-}
-
 /// Type-dispatch comparison producing a BooleanArray.
 ///
 /// Operands MUST have the same Arrow type — the planner's
@@ -1150,13 +1142,11 @@ fn compare_op(
             typed_cmp(l, r, op)
         }
         ArrowDataType::Float32 => {
-            let (left, right) = (unify_zeros(&left), unify_zeros(&right));
             let l = left.as_primitive::<Float32Type>();
             let r = right.as_primitive::<Float32Type>();
             typed_cmp(l, r, op)
         }
         ArrowDataType::Float64 => {
-            let (left, right) = (unify_zeros(&left), unify_zeros(&right));
             let l = left.as_primitive::<Float64Type>();
             let r = right.as_primitive::<Float64Type>();
             typed_cmp(l, r, op)
@@ -1212,15 +1202,7 @@ fn typed_cmp<T: arrow::array::Datum>(
     right: &T,
     op: CompareOp,
 ) -> Result<BooleanArray, ExecutionError> {
-    let result = match op {
-        CompareOp::Eq => kernels::cmp::eq(left, right)?,
-        CompareOp::NotEq => kernels::cmp::neq(left, right)?,
-        CompareOp::Lt => kernels::cmp::lt(left, right)?,
-        CompareOp::LtEq => kernels::cmp::lt_eq(left, right)?,
-        CompareOp::Gt => kernels::cmp::gt(left, right)?,
-        CompareOp::GtEq => kernels::cmp::gt_eq(left, right)?,
-    };
-    Ok(result)
+    Ok(compare(left, right, op)?)
 }
 
 /// Evaluate a binary operation (arithmetic, comparison, logical, string).

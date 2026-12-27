@@ -6,6 +6,7 @@
 
 pub mod array_text;
 pub mod catalog_version;
+pub mod comparison;
 pub mod config;
 pub mod diagnostic;
 pub mod dialect;

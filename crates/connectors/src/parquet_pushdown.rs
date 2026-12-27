@@ -6,14 +6,13 @@
 
 use std::sync::Arc;
 
-use arneb_common::float_zero::{positive_zero_f64, unify_zeros};
+use arneb_common::comparison::{compare, CompareOp};
 use arneb_common::types::ScalarValue;
 use arneb_common::Domain;
 use arneb_execution::DynamicFilterDomain;
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 use arrow::array::{ArrayRef, BooleanArray};
-use arrow::compute::kernels;
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter};
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::RowGroupMetaData;
@@ -300,9 +299,8 @@ fn prune_with_minmax_f64(
 
     match op {
         BinaryOp::Eq => literal < min || literal > max,
-        BinaryOp::NotEq => {
-            (min - literal).abs() < f64::EPSILON && (max - literal).abs() < f64::EPSILON
-        }
+        // The statistics leave NaN out, and NaN differs from every literal.
+        BinaryOp::NotEq => false,
         BinaryOp::Lt => min >= literal,
         BinaryOp::LtEq => min > literal,
         BinaryOp::Gt => max <= literal,
@@ -698,8 +696,7 @@ fn build_comparison_predicate(
 > {
     Some(
         move |batch: arrow::record_batch::RecordBatch| -> Result<BooleanArray, arrow::error::ArrowError> {
-            // The kernels tell `-0.0` from `0.0`.
-            let column = &unify_zeros(batch.column(0));
+            let column = batch.column(0);
             let num_rows = column.len();
 
             // Create a scalar array from the literal
@@ -711,7 +708,7 @@ fn build_comparison_predicate(
                     Arc::new(arrow::array::Int64Array::new_scalar(*v)) as Arc<dyn arrow::array::Datum>
                 }
                 ScalarValue::Float64(v) => {
-                    Arc::new(arrow::array::Float64Array::new_scalar(positive_zero_f64(*v))) as Arc<dyn arrow::array::Datum>
+                    Arc::new(arrow::array::Float64Array::new_scalar(*v)) as Arc<dyn arrow::array::Datum>
                 }
                 ScalarValue::Date32(v) => {
                     Arc::new(arrow::array::Date32Array::new_scalar(*v)) as Arc<dyn arrow::array::Datum>
@@ -722,16 +719,16 @@ fn build_comparison_predicate(
                 }
             };
 
-            let result = match op {
-                BinaryOp::Eq => kernels::cmp::eq(column, scalar_arr.as_ref())?,
-                BinaryOp::NotEq => kernels::cmp::neq(column, scalar_arr.as_ref())?,
-                BinaryOp::Lt => kernels::cmp::lt(column, scalar_arr.as_ref())?,
-                BinaryOp::LtEq => kernels::cmp::lt_eq(column, scalar_arr.as_ref())?,
-                BinaryOp::Gt => kernels::cmp::gt(column, scalar_arr.as_ref())?,
-                BinaryOp::GtEq => kernels::cmp::gt_eq(column, scalar_arr.as_ref())?,
+            let op = match op {
+                BinaryOp::Eq => CompareOp::Eq,
+                BinaryOp::NotEq => CompareOp::NotEq,
+                BinaryOp::Lt => CompareOp::Lt,
+                BinaryOp::LtEq => CompareOp::LtEq,
+                BinaryOp::Gt => CompareOp::Gt,
+                BinaryOp::GtEq => CompareOp::GtEq,
                 _ => return Ok(BooleanArray::from(vec![true; num_rows])),
             };
-            Ok(result)
+            compare(column, scalar_arr.as_ref(), op)
         },
     )
 }

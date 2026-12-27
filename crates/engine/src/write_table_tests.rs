@@ -82,11 +82,21 @@ impl TableWriteProvider for Provider {
 
     async fn begin_create(
         &self,
-        _: arneb_common::identifiers::QueryId,
-        _: &TableReference,
-        _: &[ColumnInfo],
+        query_id: arneb_common::identifiers::QueryId,
+        table: &TableReference,
+        schema: &[ColumnInfo],
     ) -> Result<WriteHandle, ConnectorError> {
-        unreachable!()
+        self.0.note(format!("create {table}"));
+        assert!(schema.iter().all(|c| c.nullable));
+        // A format without SMALLINT.
+        let mut schema = schema.to_vec();
+        schema[0].data_type = DataType::Int64;
+        Ok(WriteHandle {
+            query_id,
+            table: table.clone(),
+            schema,
+            state: Default::default(),
+        })
     }
 
     async fn writer(
@@ -123,6 +133,7 @@ impl TableWriter for Writer {
             }
         }
         assert_eq!(batch.schema().field(0).name(), "n");
+        assert!(batch.column(0).as_any().is::<Int64Array>());
         self.1 += batch.num_rows() as u64;
         Ok(())
     }
@@ -258,6 +269,25 @@ async fn nothing_to_insert_commits_nothing() {
 }
 
 #[tokio::test]
+async fn a_new_table_is_committed_with_its_rows() {
+    let lake = Arc::new(Lake::default());
+    let sql = "CREATE TABLE lake.s.u AS SELECT CAST(n AS SMALLINT) AS n FROM src";
+    assert_eq!(run(&lake, sql, None).await, Ok(Some(6)));
+    let log = lake.log();
+    assert_eq!(log[..2], ["create lake.s.u", "writer"]);
+    assert_eq!(log.last().unwrap(), "commit 1 files");
+
+    // Without rows there is a table all the same.
+    let lake = Arc::new(Lake::default());
+    let sql = format!("{sql} WHERE n > 10");
+    assert_eq!(run(&lake, &sql, None).await, Ok(Some(0)));
+    assert_eq!(
+        lake.log(),
+        ["create lake.s.u", "commit begins", "commit 0 files"]
+    );
+}
+
+#[tokio::test]
 async fn a_failure_before_the_commit_deletes_the_files() {
     let full = || Lake {
         writes_left: Some(AtomicUsize::new(0)),
@@ -279,6 +309,11 @@ async fn a_failure_before_the_commit_deletes_the_files() {
             Lake::default(),
             "INSERT INTO lake.s.t SELECT n, n FROM src",
             "has 2 columns",
+        ),
+        (
+            Lake::default(),
+            "CREATE TABLE lake.s.u AS SELECT 1 / (n - 5) AS n FROM src",
+            "ivision by zero",
         ),
     ] {
         let lake = Arc::new(lake);
@@ -417,11 +452,13 @@ async fn other_statements_are_refused() {
         "DELETE FROM lake.s.t",
         "DROP TABLE lake.s.t",
         "CREATE TABLE lake.s.u (n BIGINT)",
-        "CREATE TABLE lake.s.u AS SELECT 1 AS n",
         "CREATE VIEW lake.s.v AS SELECT 1 AS n",
     ] {
         let e = run(&lake, sql, None).await.unwrap_err();
-        assert!(e.contains("takes only INSERT"), "{sql}: {e}");
+        assert!(
+            e.contains("takes only INSERT and CREATE TABLE AS"),
+            "{sql}: {e}"
+        );
     }
     assert_eq!(lake.log(), [""; 0]);
 }

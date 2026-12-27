@@ -4504,7 +4504,10 @@ fn is_single_task_set_op(fragment: &PlanFragment) -> bool {
 /// the exchange through an operator [`replace_first_exchange`] does not
 /// descend into. Only for a fragment that runs one task: `plan` then sees
 /// all its rows, as it did through the exchange.
-fn fuse_over_fragment(plan: LogicalPlan, fragment: &mut PlanFragment) -> (LogicalPlan, bool) {
+pub(crate) fn fuse_over_fragment(
+    plan: LogicalPlan,
+    fragment: &mut PlanFragment,
+) -> (LogicalPlan, bool) {
     let fragment_root = std::mem::replace(&mut fragment.root, LogicalPlan::OneRow);
     match replace_first_exchange(plan, fragment.id, fragment_root) {
         (fused, None) => {

@@ -213,8 +213,9 @@ on the coordinator, a query that fails because one of its workers was lost
 runs again from the start on the remaining workers, like Trino's
 `retry_policy=QUERY`. It is off by default.
 
-- Only read-only queries are re-run. `INSERT`, `CREATE TABLE AS` and other
-  writes fail as before.
+- Read-only queries are re-run, and so are `INSERT` and `CREATE TABLE AS` into
+  an [Iceberg catalog](/connectors/iceberg#writing): their rows count only
+  once everything has been written. Other writes fail as before.
 - Only a loss of one of the query's workers triggers a re-run: a crash, a
   broken connection, a missed heartbeat deadline, or a worker that left the
   cluster. A query that fails for any other reason (a SQL error, the memory

@@ -105,6 +105,11 @@ pub trait TableWriteProvider: Send + Sync + Debug {
     /// [`ConnectorError::TableNotFound`]. Its files may stay in the store.
     async fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError>;
 
+    /// `handle` for writers that must not meet the files written with it: a
+    /// query is run again, and tasks of the first run may still write.
+    /// Aborting one of the two leaves the files of the other.
+    fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError>;
+
     /// Opens a writer. A write may open several, one after the other or at
     /// the same time, on any node: their files never collide. Buffers are
     /// reserved on `memory_pool`, the statement's pool.

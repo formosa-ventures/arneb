@@ -324,6 +324,7 @@ dependencies = [
  "async-recursion",
  "async-trait",
  "futures",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

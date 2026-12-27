@@ -69,6 +69,7 @@ async fn submit_task_carries_pending_dynamic_filters() {
         ],
         scan_task_count: 1,
         must_drain: false,
+        write: None,
         catalog_version: None,
         dynamic_filtering: Some(true),
     };

@@ -394,7 +394,7 @@ fn on_expr(condition: &JoinCondition) -> Option<&PlanExpr> {
 
 /// How often a volatile expression is evaluated depends on the number of
 /// rows, duplicates included.
-fn any_volatile<'a>(exprs: impl IntoIterator<Item = &'a PlanExpr>) -> bool {
+pub(crate) fn any_volatile<'a>(exprs: impl IntoIterator<Item = &'a PlanExpr>) -> bool {
     let mut volatile = false;
     for expr in exprs {
         super::type_coercion::walk_expr(expr.clone(), &mut |e| {

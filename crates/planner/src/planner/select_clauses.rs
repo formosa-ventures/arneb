@@ -16,7 +16,8 @@
 
 use std::borrow::Cow;
 
-use crate::analyzer::json;
+use crate::analyzer::semi_join_build_one_side::any_volatile;
+use crate::analyzer::{json, volatile_keys};
 
 use super::select_subquery::{children_mut, SelectSubquery};
 use super::*;
@@ -262,13 +263,18 @@ impl QueryPlanner<'_> {
         ctx: &PlanningContext,
     ) -> Result<Vec<SortExpr>, PlanError> {
         let mut keys = Vec::with_capacity(order_by.len());
+        let mut own_calls = Vec::new();
         for ob in order_by {
             let expr = match select_ordinal(&ob.expr, ctx.outputs.len(), "ORDER BY")? {
                 Some(position) => ctx.output_column(position),
                 None => {
                     let mut key = ob.expr.clone();
                     ctx.name_outputs(&mut key, SharedName::Ambiguous)?;
-                    ctx.as_output(self.plan_expr(&key, ctx).await?)
+                    let key = self.plan_expr(&key, ctx).await?;
+                    if any_volatile([&key]) {
+                        own_calls.push((keys.len(), key.clone()));
+                    }
+                    ctx.as_output(key)
                 }
             };
             keys.push(SortExpr {
@@ -276,6 +282,13 @@ impl QueryPlanner<'_> {
                 asc: ob.asc.unwrap_or(true),
                 nulls_first: ob.nulls_first.unwrap_or(false),
             });
+        }
+        // A sort beneath the SELECT list computes the `random()` in a key
+        // itself, beside the one that is selected.
+        if !keys.iter().all(|k| ctx.reads_only_outputs(&k.expr)) {
+            for (position, key) in own_calls {
+                keys[position].expr = key;
+            }
         }
         Ok(keys)
     }
@@ -461,13 +474,34 @@ impl QueryPlanner<'_> {
         // position`) needs a sort beneath the projection, where every column
         // is still there. The selected keys are then computed there as well.
         let sort_beneath = !order_by.iter().all(|k| ctx.reads_only_outputs(&k.expr));
+        let width = plan.schema().len();
+        if sort_beneath {
+            compute_volatile_beneath(&mut plan, &mut exprs, &schema, &|position| {
+                let is_it = |index: usize| index == ctx.first_output() + position;
+                let mut keys = order_by.iter();
+                keys.any(|k| find_column(&k.expr, &is_it).is_some())
+            });
+        }
         let mut keys = Vec::with_capacity(order_by.len());
         for key in order_by {
             let expr = match (key.expr, sort_beneath) {
                 (PlanExpr::Column { index, .. }, true) if ctx.output(index).is_some() => {
                     exprs[index - ctx.first_output()].clone()
                 }
-                (expr, true) => lower(&ctx.expand_outputs(expr))?,
+                (mut expr, true) => {
+                    // A volatile output is left as it is: `lower` makes its
+                    // index `width` plus its position, and `exprs` has the
+                    // column that holds it.
+                    replace_columns(&mut expr, &mut |index| {
+                        let value = &ctx.output(index)?.value;
+                        (!any_volatile([value])).then(|| value.clone())
+                    });
+                    let mut expr = lower(&expr)?;
+                    replace_columns(&mut expr, &mut |index| {
+                        Some(exprs[index.checked_sub(width)?].clone())
+                    });
+                    expr
+                }
                 (mut expr, false) => {
                     replace_columns(&mut expr, &mut |index| {
                         let index = index - ctx.first_output();
@@ -936,6 +970,32 @@ impl AggregateRows<'_> {
             ),
             location: span.map(|s| s.start),
         }
+    }
+}
+
+/// Makes a column of `plan` of each of `exprs`, the SELECT list, that calls a
+/// volatile function and that a sort key reads. The sort and the SELECT list
+/// above it then have the same value for a row.
+fn compute_volatile_beneath(
+    plan: &mut LogicalPlan,
+    exprs: &mut [PlanExpr],
+    schema: &[ColumnInfo],
+    is_read: &dyn Fn(usize) -> bool,
+) {
+    let width = plan.schema().len();
+    let mut columns = Vec::new();
+    for (position, (expr, column)) in exprs.iter_mut().zip(schema).enumerate() {
+        if any_volatile([&*expr]) && is_read(position) {
+            let reference = PlanExpr::Column {
+                index: width + columns.len(),
+                name: column.name.clone(),
+                span: None,
+            };
+            columns.push((std::mem::replace(expr, reference), column.clone()));
+        }
+    }
+    if !columns.is_empty() {
+        volatile_keys::append_columns(plan, columns);
     }
 }
 

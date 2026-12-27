@@ -487,6 +487,57 @@ async fn text_portals_preserve_declared_float_special_values() {
 }
 
 #[tokio::test]
+async fn inferred_numeric_text_matches_explicit_parameter_types() {
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+    let digits = "12345678901234567890123456789012345678";
+    for (cast, ty, value, expected) in [
+        (
+            "NUMERIC(38,4)",
+            Type::NUMERIC,
+            "1.234567890123456e+15",
+            Ok("1234567890123456.0000"),
+        ),
+        ("NUMERIC(38,0)", Type::NUMERIC, digits, Ok(digits)),
+        ("INTEGER", Type::INT4, "1.8", Err("22P02")),
+        ("SMALLINT", Type::INT2, "1.5", Err("22P02")),
+        ("BIGINT", Type::INT8, "9223372036854775808", Err("22003")),
+    ] {
+        for oids in [&[][..], &[0], &[ty.oid()]] {
+            let sql = format!("SELECT $1::{cast}");
+            let mut out = parse_and_bind(&sql, oids, &[0], &[value.as_bytes()]);
+            frontend::describe(b'P', "", &mut out).unwrap();
+            frontend::execute("", 0, &mut out).unwrap();
+            frontend::sync(&mut out);
+            let messages = exchange(&mut stream, out).await;
+            let actual = messages.iter().find_map(|m: &backend::Message| match m {
+                backend::Message::ErrorResponse(body) => {
+                    let code = body
+                        .fields()
+                        .find(|f: &backend::ErrorField<'_>| Ok(f.type_() == b'C'))
+                        .unwrap()
+                        .unwrap();
+                    Some(Err(std::str::from_utf8(code.value_bytes())
+                        .unwrap()
+                        .to_owned()))
+                }
+                backend::Message::DataRow(row) => {
+                    let range = row.ranges().next().unwrap().unwrap().unwrap();
+                    Some(Ok(std::str::from_utf8(&row.buffer()[range]).unwrap()))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                actual,
+                Some(expected.map_err(str::to_owned)),
+                "{cast} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn declared_text_inputs_are_checked_before_sql_coercion() {
     use fallible_iterator::FallibleIterator;
 

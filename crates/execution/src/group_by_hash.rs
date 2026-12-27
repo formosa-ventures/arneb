@@ -23,7 +23,7 @@
 //!
 //! Generic-path keys are materialised lazily into a `Vec<GroupKey>`
 //! inside `KeyStorage::Generic`; the parallel-partial-merge path reads
-//! them via `build_group_arrays` + `get_group_ids`.
+//! them via `admit_groups_of`.
 
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
@@ -93,8 +93,15 @@ enum KeyStorage {
         converter: Arc<RowConverter>,
         parser: RowParser,
         buffer: Vec<u8>,
-        /// `(start, len)` of group_id's encoded row inside `buffer`.
+        /// `(start, len)` of group_id's encoded row inside `buffer`;
+        /// `start` is the low 32 bits only, see `crossings`.
         ranges: Vec<(u32, u32)>,
+        /// The high bits of the starts: `crossings[k]` is the first group
+        /// whose row starts at or past `(k + 1) * 4 GiB`. Rows are appended
+        /// in id order, so a start's high bits are the number of crossings
+        /// up to its group, and no group pays for them. Empty while
+        /// `buffer` is below 4 GiB.
+        crossings: Vec<u32>,
         /// Cached `state.hash_one(row_bytes)` per group, parallel to
         /// `ranges`. Used by `hashbrown::HashTable`'s rehash closure
         /// so growing the table doesn't pay O(N × row_len) ahash work.
@@ -121,6 +128,10 @@ impl Default for GroupByHash {
 /// rehash) and per-row hashing produce identical bytes — ahash's
 /// `RandomState::default()` randomises per-process.
 const STATE_SEEDS: (u64, u64, u64, u64) = (0xA571_E6F1, 0xC0FF_EE15, 0xDECA_FBAD, 0x1234_5678);
+/// Encoded key bytes [`GroupByHash::key_chunks`] decodes at a time. Far below
+/// the 2 GiB one string array can hold, so copying a table's keys to another
+/// table neither fails nor holds a second copy of all of them.
+const KEY_CHUNK_BYTES: usize = 4 << 20;
 const RADIX_AGG_PARTITIONS: usize = 256;
 const RADIX_AGG_BITS: u32 = 8;
 const RADIX_AGG_SHIFT: u32 = 64 - RADIX_AGG_BITS;
@@ -353,11 +364,13 @@ impl GroupByHash {
             KeyStorage::FlatRow {
                 buffer,
                 ranges,
+                crossings,
                 hashes,
                 ..
             } => {
                 buffer.capacity()
                     + ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+                    + crossings.capacity() * std::mem::size_of::<u32>()
                     + hashes.capacity() * std::mem::size_of::<u64>()
             }
             KeyStorage::Generic {
@@ -410,13 +423,13 @@ impl GroupByHash {
             );
         }
 
-        match &mut self.storage {
+        let ids = match &mut self.storage {
             KeyStorage::Bigint {
                 keys,
                 null_group_id,
                 prefetch_table,
                 radix_tables,
-            } => Ok(get_group_ids_bigint(
+            } => get_group_ids_bigint(
                 &self.state,
                 &mut self.table,
                 keys,
@@ -424,11 +437,12 @@ impl GroupByHash {
                 prefetch_table.as_mut(),
                 radix_tables.as_mut(),
                 &group_cols[0],
-            )),
+            ),
             KeyStorage::FlatRow {
                 converter,
                 buffer,
                 ranges,
+                crossings,
                 hashes,
                 ..
             } => get_group_ids_flat(
@@ -437,9 +451,10 @@ impl GroupByHash {
                 converter,
                 buffer,
                 ranges,
+                crossings,
                 hashes,
                 group_cols,
-            ),
+            )?,
             KeyStorage::Generic {
                 keys,
                 payload_bytes,
@@ -450,9 +465,37 @@ impl GroupByHash {
                 keys,
                 payload_bytes,
                 group_cols,
-            ),
+            )?,
             KeyStorage::Uninit => unreachable!(),
+        };
+        // Checked once per batch for every storage: ids that wrapped within
+        // this batch are never returned.
+        check_group_count(self.num_groups())?;
+        Ok(ids)
+    }
+
+    /// Admits every group of `other`, in id order. Returns the id each has
+    /// in this table.
+    pub(crate) fn admit_groups_of(&mut self, other: &Self) -> Result<Vec<u32>, ExecutionError> {
+        self.admit_groups_bounded(other, KEY_CHUNK_BYTES)
+    }
+
+    fn admit_groups_bounded(
+        &mut self,
+        other: &Self,
+        max_bytes: usize,
+    ) -> Result<Vec<u32>, ExecutionError> {
+        let groups = other.num_groups();
+        let mut remap = Vec::new();
+        for keys in other.key_chunks_bounded(0..groups, max_bytes) {
+            let ids = self.get_group_ids(&keys?)?;
+            if ids.len() == groups {
+                return Ok(ids); // one chunk: no second copy
+            }
+            remap.reserve_exact(groups - remap.len());
+            remap.extend_from_slice(&ids);
         }
+        Ok(remap)
     }
 
     /// Probe existing groups using the same encoding and hash as admission.
@@ -499,6 +542,7 @@ impl GroupByHash {
                 converter,
                 buffer,
                 ranges,
+                crossings,
                 ..
             } => {
                 let rows = converter.convert_columns(group_cols)?;
@@ -507,8 +551,7 @@ impl GroupByHash {
                         let bytes = row.as_ref();
                         self.table
                             .find(self.state.hash_one(bytes), |&id| {
-                                let (start, len) = ranges[id as usize];
-                                &buffer[start as usize..start as usize + len as usize] == bytes
+                                flat_row(buffer, ranges, crossings, id as usize) == bytes
                             })
                             .copied()
                     })
@@ -538,8 +581,62 @@ impl GroupByHash {
     /// directly from its flat `Vec<i64>`; the generic path converts
     /// each `Vec<ScalarValue>` slice via
     /// [`crate::operator::scalars_to_array`].
+    ///
+    /// Fails when a string column takes 2 GiB or more: [`Self::key_chunks`].
+    #[cfg(test)]
     pub(crate) fn build_group_arrays(&self) -> Result<Vec<ArrayRef>, ExecutionError> {
         self.build_group_range(0..self.num_groups())
+    }
+
+    /// The key columns of `groups` in id order, a bounded number of bytes at
+    /// a time.
+    pub(crate) fn key_chunks(
+        &self,
+        groups: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = Result<Vec<ArrayRef>, ExecutionError>> + '_ {
+        self.key_chunks_bounded(groups, KEY_CHUNK_BYTES)
+    }
+
+    fn key_chunks_bounded(
+        &self,
+        groups: std::ops::Range<usize>,
+        max_bytes: usize,
+    ) -> impl Iterator<Item = Result<Vec<ArrayRef>, ExecutionError>> + '_ {
+        self.key_chunk_ranges(groups, max_bytes)
+            .map(|chunk| self.build_group_range(chunk))
+    }
+
+    /// Splits `groups` into runs whose encoded keys take at most `max_bytes`
+    /// (one group at least). A decoded string is never longer than its
+    /// encoding, so this bounds every column of a run. Only encoded rows are
+    /// split: fixed-width keys have no such limit.
+    fn key_chunk_ranges(
+        &self,
+        groups: std::ops::Range<usize>,
+        max_bytes: usize,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut next = groups.start;
+        std::iter::from_fn(move || {
+            let start = next;
+            if start >= groups.end {
+                return None;
+            }
+            next = match &self.storage {
+                KeyStorage::FlatRow { ranges, .. } => {
+                    let mut bytes = 0usize;
+                    let fit = ranges[start..groups.end]
+                        .iter()
+                        .take_while(|&&(_, len)| {
+                            bytes += len as usize;
+                            bytes <= max_bytes
+                        })
+                        .count();
+                    start + fit.max(1)
+                }
+                _ => groups.end,
+            };
+            Some(start..next)
+        })
     }
 
     pub(crate) fn build_group_range(
@@ -564,8 +661,13 @@ impl GroupByHash {
                 parser,
                 buffer,
                 ranges,
+                crossings,
                 ..
-            } => build_flat_arrays(converter, parser, buffer, &ranges[range]),
+            } => build_flat_arrays(
+                converter,
+                parser,
+                range.map(|id| flat_row(buffer, ranges, crossings, id)),
+            ),
             KeyStorage::Generic { keys, types, .. } => build_generic_arrays(&keys[range], types),
         }
     }
@@ -590,11 +692,14 @@ impl GroupByHash {
                 parser,
                 buffer,
                 ranges,
+                crossings,
                 ..
-            } => {
-                let picked: Vec<(u32, u32)> = ids.iter().map(|&g| ranges[g as usize]).collect();
-                build_flat_arrays(converter, parser, buffer, &picked)
-            }
+            } => build_flat_arrays(
+                converter,
+                parser,
+                ids.iter()
+                    .map(|&g| flat_row(buffer, ranges, crossings, g as usize)),
+            ),
             KeyStorage::Generic { keys, types, .. } => {
                 let picked: Vec<GroupKey> = ids.iter().map(|&g| keys[g as usize].clone()).collect();
                 build_generic_arrays(&picked, types)
@@ -622,6 +727,18 @@ impl GroupByHash {
         }
         Some(now / capacity * grown)
     }
+}
+
+/// Ids are `u32`, and `u32::MAX` is not one: [`BigintPrefetchTable`] and the
+/// state-grace merge give it a meaning of their own.
+fn check_group_count(groups: usize) -> Result<(), ExecutionError> {
+    if groups > u32::MAX as usize {
+        return Err(ExecutionError::InvalidOperation(format!(
+            "GROUP BY: {groups} groups in one hash table, the most is {}",
+            u32::MAX
+        )));
+    }
+    Ok(())
 }
 
 /// Assign input rows to grace-spill partitions using the same typed,
@@ -723,6 +840,7 @@ fn pick_storage(
                 parser,
                 buffer: Vec::new(),
                 ranges: vec_with_capacity_hint(capacity_hint),
+                crossings: Vec::new(),
                 hashes: vec_with_capacity_hint(capacity_hint),
             };
         }
@@ -1167,6 +1285,15 @@ fn bigint_radix_insert_or_get(
 // Flat-row (RowConverter) path — Trino FlatGroupByHash analog
 // ===========================================================================
 
+/// The encoded row of group `id` (see [`KeyStorage::FlatRow`]).
+#[inline]
+fn flat_row<'a>(buffer: &'a [u8], ranges: &[(u32, u32)], crossings: &[u32], id: usize) -> &'a [u8] {
+    let (low, len) = ranges[id];
+    let high = crossings.partition_point(|&first| first as usize <= id);
+    let start = ((high as u64) << 32 | u64::from(low)) as usize;
+    &buffer[start..start + len as usize]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_group_ids_flat(
     state: &RandomState,
@@ -1174,6 +1301,7 @@ fn get_group_ids_flat(
     converter: &RowConverter,
     buffer: &mut Vec<u8>,
     ranges: &mut Vec<(u32, u32)>,
+    crossings: &mut Vec<u32>,
     hashes: &mut Vec<u64>,
     group_cols: &[ArrayRef],
 ) -> Result<Vec<u32>, ExecutionError> {
@@ -1190,25 +1318,30 @@ fn get_group_ids_flat(
         // Capture borrows locally so the closures don't conflict with
         // `table`'s mutable borrow.
         let ranges_ref = &*ranges;
+        let crossings_ref = &*crossings;
         let buffer_ref = &*buffer;
         let hashes_ref = &*hashes;
         let entry = table.entry(
             hash,
-            |&gid| {
-                let (s, l) = ranges_ref[gid as usize];
-                let stored = &buffer_ref[s as usize..s as usize + l as usize];
-                stored == row_bytes
-            },
+            |&gid| flat_row(buffer_ref, ranges_ref, crossings_ref, gid as usize) == row_bytes,
             |&gid| hashes_ref[gid as usize],
         );
         let id = match entry {
             hashbrown::hash_table::Entry::Occupied(o) => *o.get(),
             hashbrown::hash_table::Entry::Vacant(v) => {
-                let start = buffer.len() as u32;
-                let len = row_bytes.len() as u32;
+                let start = buffer.len() as u64;
+                let len = u32::try_from(row_bytes.len()).map_err(|_| {
+                    ExecutionError::InvalidOperation(format!(
+                        "GROUP BY: a key of {} encoded bytes is too long",
+                        row_bytes.len()
+                    ))
+                })?;
                 buffer.extend_from_slice(row_bytes);
                 let id = ranges.len() as u32;
-                ranges.push((start, len));
+                while (crossings.len() as u64) < start >> 32 {
+                    crossings.push(id);
+                }
+                ranges.push((start as u32, len));
                 hashes.push(hash);
                 v.insert(id);
                 id
@@ -1219,16 +1352,12 @@ fn get_group_ids_flat(
     Ok(out)
 }
 
-fn build_flat_arrays(
+fn build_flat_arrays<'a>(
     converter: &RowConverter,
-    parser: &RowParser,
-    buffer: &[u8],
-    ranges: &[(u32, u32)],
+    parser: &'a RowParser,
+    rows: impl Iterator<Item = &'a [u8]>,
 ) -> Result<Vec<ArrayRef>, ExecutionError> {
-    let parsed: Vec<arrow::row::Row<'_>> = ranges
-        .iter()
-        .map(|&(s, l)| parser.parse(&buffer[s as usize..s as usize + l as usize]))
-        .collect();
+    let parsed: Vec<arrow::row::Row<'_>> = rows.map(|row| parser.parse(row)).collect();
     converter
         .convert_rows(parsed.iter().copied())
         .map_err(|e| ExecutionError::InvalidOperation(format!("RowConverter decode: {e}")))
@@ -2061,6 +2190,135 @@ mod tests {
         // (b,2)→1, (a,1)→0, (c,3)→2
         assert_eq!(ids, vec![1, 0, 2]);
         assert_eq!(gbh.num_groups(), 3);
+    }
+
+    /// The stored bytes of all keys can pass 4 GiB. The table starts with a
+    /// buffer just short of that: zeroed pages that are never touched, so
+    /// the test takes address space and no memory.
+    #[test]
+    fn flat_row_keys_past_four_gib_stay_the_same_groups() {
+        const FOUR_GIB: usize = 1 << 32;
+        let names: Vec<String> = (0..64).map(|i| format!("customer name {i:04}")).collect();
+        let keys: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter_values(&names)),
+            Arc::new(Int64Array::from_iter_values(0..64)),
+        ];
+        let mut gbh = GroupByHash::new();
+        // One group chooses the storage.
+        let first: Vec<ArrayRef> = keys.iter().map(|k| k.slice(0, 1)).collect();
+        assert_eq!(gbh.get_group_ids(&first).unwrap(), vec![0]);
+        let KeyStorage::FlatRow { buffer, .. } = &mut gbh.storage else {
+            panic!("a string key is stored as an encoded row");
+        };
+        let mut large = vec![0u8; FOUR_GIB + (1 << 20)];
+        large[..buffer.len()].copy_from_slice(buffer);
+        large.truncate(FOUR_GIB - 500);
+        *buffer = large;
+
+        let expected: Vec<u32> = (0..64).collect();
+        assert_eq!(gbh.get_group_ids(&keys).unwrap(), expected, "new keys");
+        assert_eq!(
+            gbh.get_group_ids(&keys).unwrap(),
+            expected,
+            "the same keys again"
+        );
+        assert_eq!(gbh.num_groups(), 64);
+        assert_eq!(gbh.lookup_group_ids(&keys).unwrap(), {
+            let found: Vec<Option<u32>> = expected.iter().copied().map(Some).collect();
+            found
+        });
+        for (built, key) in gbh.build_group_arrays().unwrap().iter().zip(&keys) {
+            assert_eq!(built, key);
+        }
+        for (built, key) in gbh.build_group_ids(&[63, 0]).unwrap().iter().zip(&keys) {
+            assert_eq!(&built.slice(0, 1), &key.slice(63, 1));
+            assert_eq!(&built.slice(1, 1), &key.slice(0, 1));
+        }
+    }
+
+    /// Copying a table's keys in small pieces gives the ids, the order and
+    /// the keys that one piece gives: new keys, keys the table has, and NULL.
+    #[test]
+    fn admit_groups_in_pieces_matches_one_piece() {
+        let keys = |from: i64, to: i64| -> Vec<ArrayRef> {
+            vec![
+                Arc::new(StringArray::from_iter(
+                    (from..to).map(|i| (i % 7 != 0).then(|| "k".repeat(i as usize % 90))),
+                )),
+                Arc::new(Int64Array::from_iter_values(from..to)),
+            ]
+        };
+        let mut other = GroupByHash::new();
+        other.get_group_ids(&keys(50, 300)).unwrap();
+        let admit = |max_bytes: usize| {
+            let mut table = GroupByHash::new();
+            table.get_group_ids(&keys(0, 100)).unwrap();
+            let ids = table.admit_groups_bounded(&other, max_bytes).unwrap();
+            (ids, table.build_group_arrays().unwrap())
+        };
+        let whole = admit(usize::MAX);
+        assert_eq!(whole.0, (50..300).collect::<Vec<u32>>());
+        assert_eq!(whole.1, keys(0, 300));
+        // 1: every group is past the bound and still a piece of its own.
+        for max_bytes in [1, 100, 1000] {
+            assert!(other.key_chunk_ranges(0..250, max_bytes).count() > 1);
+            assert_eq!(admit(max_bytes), whole, "{max_bytes} bytes");
+        }
+        let empty = GroupByHash::new();
+        assert!(other.admit_groups_of(&empty).unwrap().is_empty());
+    }
+
+    /// A table whose keys take 3 GiB in one column. Every group points at the
+    /// same stored megabyte, so the test holds a few megabytes.
+    #[test]
+    fn keys_past_two_gib_are_split_below_the_array_limit() {
+        const GROUPS: usize = 3 << 10;
+        let key: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec!["x".repeat(1 << 20)]))];
+        let mut gbh = GroupByHash::new();
+        gbh.get_group_ids(&key).unwrap();
+        let KeyStorage::FlatRow { ranges, .. } = &mut gbh.storage else {
+            panic!("a string key is stored as an encoded row");
+        };
+        *ranges = vec![ranges[0]; GROUPS];
+        assert!(
+            gbh.build_group_arrays().is_err(),
+            "one array cannot hold it"
+        );
+
+        let mut next = 0;
+        for chunk in gbh.key_chunk_ranges(0..GROUPS, KEY_CHUNK_BYTES) {
+            assert_eq!(chunk.start, next);
+            assert!(!chunk.is_empty() && chunk.len() <= 4, "{chunk:?}");
+            next = chunk.end;
+        }
+        assert_eq!(next, GROUPS);
+        let last = gbh.key_chunks(GROUPS - 3..GROUPS).last().unwrap().unwrap();
+        assert_eq!(&last[0].slice(0, 1), &key[0]);
+    }
+
+    /// The bytes of the 4 GiB crossings are counted, and there are none
+    /// below 4 GiB.
+    #[test]
+    fn crossings_are_accounted_and_absent_in_small_tables() {
+        let mut gbh = GroupByHash::new();
+        let keys: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec!["a", "b"]))];
+        gbh.get_group_ids(&keys).unwrap();
+        let before = gbh.heap_bytes();
+        let KeyStorage::FlatRow { crossings, .. } = &mut gbh.storage else {
+            panic!("a string key is stored as an encoded row");
+        };
+        assert_eq!(crossings.capacity(), 0);
+        *crossings = Vec::with_capacity(5);
+        let added = crossings.capacity() * size_of::<u32>();
+        assert_eq!(gbh.heap_bytes(), before + added);
+    }
+
+    #[test]
+    fn more_groups_than_ids_is_an_error() {
+        let most = u32::MAX as usize;
+        assert!(check_group_count(most).is_ok());
+        let err = check_group_count(most + 1).unwrap_err();
+        assert!(matches!(err, ExecutionError::InvalidOperation(_)));
     }
 
     #[test]

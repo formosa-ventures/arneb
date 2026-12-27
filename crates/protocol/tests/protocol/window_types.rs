@@ -321,3 +321,106 @@ async fn running_min_max_keep_date_and_varchar_types() {
         ])
     );
 }
+
+/// The operands inside a window call get the casts they get anywhere else:
+/// each query gives what it gives when a derived table computes the
+/// expression first.
+#[tokio::test]
+async fn window_expressions_are_coerced_like_any_other() {
+    let argument = "SELECT id, sum({}) OVER (PARTITION BY grp ORDER BY id), max({}) OVER () \
+                    FROM t ORDER BY id";
+    let key = "SELECT id, count(*) OVER (PARTITION BY {}), rank() OVER (ORDER BY {}), \
+               dense_rank() OVER (ORDER BY {} DESC) FROM t ORDER BY id";
+    let cases = [
+        (argument, "id + 1"),
+        (argument, "id * 1.5"),
+        (argument, "tiny + id"),
+        (argument, "v + d"),
+        (argument, "d * 2"),
+        (argument, "v * CAST(0.5 AS DOUBLE)"),
+        (argument, "coalesce(v, 0.5)"),
+        (argument, "CASE WHEN id > 2 THEN v ELSE 0.5 END"),
+        (argument, "CASE WHEN day >= '2024-01-02' THEN 1 ELSE 0 END"),
+        (key, "id % 2"),
+        (key, "v > 8.5"),
+        (key, "d = 2"),
+        (key, "day >= '2024-01-02'"),
+        (key, "id BETWEEN 1.5 AND 4"),
+        (key, "id IN (1, 2.5, 4)"),
+        (key, "coalesce(v, 5.5)"),
+        (key, "coalesce(small, id)"),
+        (key, "CASE WHEN id < 3 THEN id ELSE 1.5 END"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expr) in cases {
+        let derived = sql.replace("{}", "x").replace(
+            "FROM t",
+            &format!("FROM (SELECT id, grp, {expr} AS x FROM t) AS s"),
+        );
+        let expected = query(&derived).await;
+        let got = try_query(&sql.replace("{}", expr)).await;
+        if got.as_ref() != Ok(&expected) {
+            wrong.push(format!("{expr}: {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A rank compares its keys in their common type, as the sort below it
+/// does. 5.5 ranks between 5 and 7; as a BIGINT it was 5, and tied with 5.
+#[tokio::test]
+async fn a_rank_key_of_two_types_is_compared_in_the_common_type() {
+    let (_, got) =
+        query("SELECT id, rank() OVER (ORDER BY coalesce(v, 5.5)) FROM t ORDER BY id").await;
+    assert_eq!(
+        got,
+        rows(&[
+            &["1", "4"],
+            &["2", "5"],
+            &["3", "5"],
+            &["4", "2"],
+            &["5", "1"],
+            &["6", "3"],
+        ])
+    );
+}
+
+/// The same above a GROUP BY, where the operands are aggregates.
+#[tokio::test]
+async fn a_window_over_aggregates_is_coerced_too() {
+    let (_, got) = query(
+        "SELECT grp, sum(sum(d) * 2) OVER (), sum(count(*) * 0.5) OVER (ORDER BY grp), \
+         rank() OVER (ORDER BY coalesce(nullif(sum(v), 7), 5.5)) \
+         FROM t GROUP BY grp ORDER BY grp",
+    )
+    .await;
+    assert_eq!(
+        got,
+        rows(&[
+            &["a", "31.50", "1.5", "3"],
+            &["b", "31.50", "2.5", "1"],
+            &["c", "31.50", "3.0", "2"],
+        ])
+    );
+}
+
+/// Operands without a common type are the user's error, reported as it is
+/// outside a window, not an internal one.
+#[tokio::test]
+async fn operands_that_do_not_fit_are_a_type_error_in_a_window_too() {
+    for (windowed, plain) in [
+        ("sum(grp + 1) OVER ()", "grp + 1"),
+        ("rank() OVER (ORDER BY day + 1.5)", "day + 1.5"),
+        ("count(*) OVER (PARTITION BY grp * 2)", "grp * 2"),
+    ] {
+        let expected = try_query(&format!("SELECT {plain} FROM t"))
+            .await
+            .expect_err(plain);
+        assert!(expected.contains("type mismatch"), "{plain}: {expected}");
+        assert_eq!(
+            try_query(&format!("SELECT {windowed} FROM t")).await,
+            Err(expected),
+            "{windowed}"
+        );
+    }
+}

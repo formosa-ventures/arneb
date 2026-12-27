@@ -60,6 +60,15 @@ impl RowComparator {
             converter: None,
         }
     }
+
+    /// No keys yet, to push rows of earlier [`MergeComparator::prepare`]
+    /// results to. Panics if `prepare` was never called.
+    pub(crate) fn empty_keys(&self, row_capacity: usize) -> Rows {
+        self.converter
+            .as_ref()
+            .expect("row converter initialized")
+            .empty_rows(row_capacity, 0)
+    }
 }
 
 impl MergeComparator for RowComparator {

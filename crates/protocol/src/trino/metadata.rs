@@ -189,6 +189,7 @@ async fn collect_tables(
                 let Some(provider) = provider.schema(&schema).await else {
                     continue;
                 };
+
                 Some(provider)
             } else {
                 None
@@ -212,9 +213,11 @@ async fn collect_tables(
                     // The snapshot, builder strings and Arrow values overlap while building.
                     let name_bytes = catalog.len() + schema.len() + table.len();
                     let mut bytes = std::mem::size_of::<TableMeta>() + name_bytes;
+
                     for column in &columns {
                         bytes += std::mem::size_of::<ColumnInfo>() + name_bytes + column.name.len();
                     }
+
                     reservation.try_grow(bytes.saturating_mul(3))?;
                 }
 
@@ -328,6 +331,7 @@ async fn virtual_catalogs(
     for catalog in names {
         let list = if let Discovery::Readable(reservation) = &mut discovery {
             let list = schema_names(root, &catalog).await?.unwrap_or_default();
+
             for schema in &list {
                 reservation
                     .try_grow(3 * (std::mem::size_of::<String>() + catalog.len() + schema.len()))?;
@@ -741,6 +745,7 @@ mod tests {
 
         let pool = Arc::new(arneb_common::memory_pool::GreedyMemoryPool::new(1 << 20));
         let mut memory = arneb_common::memory_pool::MemoryConsumer::new("test").register(pool);
+
         assert!(matches!(
             readable_virtual_catalogs(
                 &root,

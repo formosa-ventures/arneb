@@ -7,11 +7,12 @@ from decimal import Decimal
 from pathlib import Path
 
 import adbc_driver_flightsql.dbapi as dbapi
+from adbc_driver_manager.dbapi import Cursor
 
 SQL = "SELECT 1 AS n"
 
 
-def check_query(cursor):
+def check_query(cursor: Cursor) -> None:
     cursor.execute(SQL)
     result = cursor.fetch_arrow_table().to_pydict()
     if result != {"n": [1]}:
@@ -41,6 +42,22 @@ with dbapi.connect(
         cursor.execute("SELECT n FROM numbers WHERE n = ?", (17,))
         if cursor.fetch_arrow_table().to_pydict() != {"n": [17]}:
             raise AssertionError("parameter binding failed")
+
+        for expr, args, expected_value in [
+            ("? < ?", (2, 10), True),
+            ("? > ?", (10, 2), True),
+            ("? BETWEEN ? AND ?", (3, 2, 10), True),
+            ("? + ?", (2, 3), 5),
+            ("? + 1", (3.9,), 4.9),
+            ("2 * ? + 1", (3.9,), 8.8),
+            ("1 = ?", (1.1,), False),
+            ("ROUND(1.2345, ?)", (2,), Decimal("1.2300")),
+            ("ROUND(123.45, ?)", (-1,), Decimal("120.00")),
+        ]:
+            cursor.execute(f"SELECT {expr}", args)
+            rows = cursor.fetchall()
+            if rows != [(expected_value,)]:
+                raise AssertionError(f"{expr} returned {rows!r}")
 
         for expr, value, expected in [
             ("CAST($1 AS TIMESTAMP)", "2020-01-01 01:02:03", (datetime(2020, 1, 1, 1, 2, 3),)),

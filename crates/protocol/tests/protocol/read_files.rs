@@ -157,6 +157,59 @@ async fn a_quoted_path_reads_one_file_by_its_extension() {
     assert_eq!(rows(&got), [["4"], ["5"]]);
 }
 
+/// Every column of a file, selected in an order that is not the file's or
+/// more than once, comes back under its own name.
+#[tokio::test]
+async fn every_column_comes_back_under_its_own_name() {
+    let dir = dataset();
+    let client = client(true).await;
+    let a = format!("'{}'", dir.path().join("a.parquet").display());
+    let glob = format!("read_parquet('{}/*.parquet')", dir.path().display());
+    let cases: Vec<(String, Vec<Vec<&str>>)> = vec![
+        (
+            format!("SELECT name, id FROM {a} ORDER BY id"),
+            vec![vec!["n1", "1"], vec!["n2", "2"], vec!["n3", "3"]],
+        ),
+        (
+            format!("SELECT name AS id, id AS name FROM {a} ORDER BY 2 LIMIT 1"),
+            vec![vec!["n1", "1"]],
+        ),
+        (
+            format!("SELECT id, name, id FROM {a} ORDER BY 1 LIMIT 1"),
+            vec![vec!["1", "n1", "1"]],
+        ),
+        (
+            format!("SELECT name, name, id FROM {a} ORDER BY id LIMIT 1"),
+            vec![vec!["n1", "n1", "1"]],
+        ),
+        (
+            format!("SELECT * FROM (SELECT name, id FROM {glob}) AS t ORDER BY id DESC LIMIT 1"),
+            vec![vec!["n5", "5"]],
+        ),
+        (
+            format!("SELECT name, id FROM {a} UNION ALL SELECT 'x', 0 ORDER BY 2 LIMIT 2"),
+            vec![vec!["x", "0"], vec!["n1", "1"]],
+        ),
+        (
+            format!("SELECT x.name, x.id, y.id FROM {a} AS x JOIN (SELECT name, id FROM {glob}) AS y ON x.id = y.id ORDER BY 2 LIMIT 1"),
+            vec![vec!["n1", "1", "1"]],
+        ),
+        (
+            format!("SELECT name, id FROM {a} WHERE id = 2"),
+            vec![vec!["n2", "2"]],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expected) in &cases {
+        match client.simple_query(sql).await {
+            Ok(messages) if rows(&messages) == *expected => {}
+            Ok(messages) => wrong.push(format!("{sql}\n  got {:?}", rows(&messages))),
+            Err(e) => wrong.push(format!("{sql}\n  failed: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn file_reads_join_each_other() {
     let dir = dataset();
@@ -402,6 +455,44 @@ async fn read_json_reads_objects_by_key() {
     assert!(message.contains("bad.ndjson"), "{message}");
 }
 
+/// A column of a JSON file that a query names more than once has its values
+/// each time.
+#[tokio::test]
+async fn read_json_returns_a_column_as_often_as_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.ndjson"),
+        "{\"a\": 1, \"b\": \"x\"}\n{\"b\": \"y\", \"a\": 2}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.ndjson"), "{\"b\": null, \"a\": 3}\n").unwrap();
+    let client = client(true).await;
+    let glob = format!("'{}/*.ndjson'", dir.path().display());
+    let mut wrong = Vec::new();
+    for source in [
+        format!("read_json({glob})"),
+        format!("read_json({glob}, union_by_name => true)"),
+    ] {
+        // Each list has every column of the file, so the scan returns it.
+        for (columns, expected) in [
+            ("a, b", ["1|x", "2|y", "3|NULL"]),
+            ("b, a", ["NULL|3", "x|1", "y|2"]),
+            ("a, a, b", ["1|1|x", "2|2|y", "3|3|NULL"]),
+            ("b, a, b, a", ["NULL|3|NULL|3", "x|1|x|1", "y|2|y|2"]),
+            ("a AS b, a, b AS a", ["1|1|x", "2|2|y", "3|3|NULL"]),
+        ] {
+            let sql = format!("SELECT {columns} FROM {source}");
+            let messages = client.simple_query(&sql).await.unwrap();
+            let mut got: Vec<String> = rows(&messages).iter().map(|r| r.join("|")).collect();
+            got.sort();
+            if got != expected {
+                wrong.push(format!("{sql}\n  want {expected:?}\n  got  {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Writes one batch of `columns` to a Parquet file.
 fn write_columns(path: &Path, columns: Vec<(&str, arrow::array::ArrayRef)>) {
     let batch = RecordBatch::try_from_iter(columns).unwrap();
@@ -543,6 +634,55 @@ async fn read_json_reads_mixed_values_as_text_and_reports_bad_data() {
     let db = err.as_db_error().expect("a server error");
     assert_eq!(db.code().code(), "22P02", "{}", db.message());
     assert!(db.message().contains("bad.ndjson"), "{}", db.message());
+}
+
+/// An error names the path as the statement wrote it, whether the file is
+/// missing, has another schema or holds a value that cannot be read, and
+/// however the path leads there. `..` after a wildcard, and a file's path
+/// with a `/` after it, lead nowhere.
+#[tokio::test]
+async fn errors_name_the_path_as_it_was_written() {
+    let dir = dataset();
+    let d = format!("{}/sub/..", dir.path().display());
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("a.csv"), "x\n1\n").unwrap();
+    std::fs::write(dir.path().join("b.csv"), "y\n1\n").unwrap();
+    let mut lines: String = (0..10).map(|i| format!("{{\"n\": {i}}}\n")).collect();
+    lines.push_str("{\"n\": {\"nested\": 1}}\n");
+    std::fs::write(dir.path().join("bad.ndjson"), lines).unwrap();
+    let client = client(true).await;
+    for (scan, named, reason) in [
+        ("read_csv('{d}/no.csv')", "{d}/no.csv", "No such file"),
+        ("read_csv('{d}/n*.csv')", "{d}/n*.csv", "no files match"),
+        ("read_csv('{d}/*.csv')", "{d}/b.csv", "share one header"),
+        (
+            "read_json('{d}/bad.ndjson', sample_size => 5)",
+            "{d}/bad.ndjson",
+            "",
+        ),
+        (
+            "read_json('{d}/*.ndjson', sample_size => 5)",
+            "{d}/bad.ndjson",
+            "",
+        ),
+        (
+            "read_parquet('{d}/*/../a.parquet')",
+            "{d}/*/../a.parquet",
+            "'..' cannot follow a wildcard",
+        ),
+        (
+            "read_parquet('{d}/a.parquet/')",
+            "{d}/a.parquet/",
+            "Not a directory",
+        ),
+    ] {
+        let sql = format!("SELECT * FROM {scan}").replace("{d}", &d);
+        let err = client.simple_query(&sql).await.unwrap_err();
+        let message = err.as_db_error().expect("a server error").message();
+        let named = named.replace("{d}", &d);
+        assert!(message.contains(&named), "{sql}: {message}");
+        assert!(message.contains(reason), "{sql}: {message}");
+    }
 }
 
 /// Files with no objects (empty, or blank lines only) are skipped when

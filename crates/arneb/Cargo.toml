@@ -30,12 +30,14 @@ arrow-csv = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true }
+parquet = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["prettyprint"] }
-parquet = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

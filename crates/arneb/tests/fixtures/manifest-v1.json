@@ -1,0 +1,156 @@
+{
+  "format": "arneb-database",
+  "format_version": 1,
+  "version": 3,
+  "next_id": 4,
+  "tables": {
+    "every_type": {
+      "dir": "every_type-1",
+      "columns": [
+        {
+          "name": "n",
+          "data_type": "Null",
+          "nullable": true
+        },
+        {
+          "name": "b",
+          "data_type": "Boolean",
+          "nullable": true
+        },
+        {
+          "name": "i8",
+          "data_type": "Int8",
+          "nullable": true
+        },
+        {
+          "name": "i16",
+          "data_type": "Int16",
+          "nullable": true
+        },
+        {
+          "name": "i32",
+          "data_type": "Int32",
+          "nullable": false
+        },
+        {
+          "name": "i64",
+          "data_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "f32",
+          "data_type": "Float32",
+          "nullable": true
+        },
+        {
+          "name": "f64",
+          "data_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "d128",
+          "data_type": {
+            "Decimal128": {
+              "precision": 20,
+              "scale": 4
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "d64",
+          "data_type": {
+            "Decimal64": {
+              "precision": 10,
+              "scale": 2
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "s",
+          "data_type": "Utf8",
+          "nullable": true
+        },
+        {
+          "name": "c",
+          "data_type": {
+            "Char": 3
+          },
+          "nullable": true
+        },
+        {
+          "name": "ls",
+          "data_type": "LargeUtf8",
+          "nullable": true
+        },
+        {
+          "name": "bin",
+          "data_type": "Binary",
+          "nullable": true
+        },
+        {
+          "name": "d",
+          "data_type": "Date32",
+          "nullable": true
+        },
+        {
+          "name": "ts",
+          "data_type": {
+            "Timestamp": {
+              "unit": "Microsecond",
+              "timezone": null
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "tstz",
+          "data_type": {
+            "Timestamp": {
+              "unit": "Nanosecond",
+              "timezone": "UTC"
+            }
+          },
+          "nullable": true
+        },
+        {
+          "name": "l",
+          "data_type": {
+            "List": "Int64"
+          },
+          "nullable": true
+        },
+        {
+          "name": "m",
+          "data_type": {
+            "Map": [
+              "Utf8",
+              "Float64"
+            ]
+          },
+          "nullable": true
+        },
+        {
+          "name": "st",
+          "data_type": {
+            "Struct": [
+              [
+                "a",
+                "Int32"
+              ],
+              [
+                "b",
+                {
+                  "List": "Utf8"
+                }
+              ]
+            ]
+          },
+          "nullable": true
+        }
+      ],
+      "files": []
+    }
+  }
+}

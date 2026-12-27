@@ -1,0 +1,63 @@
+name: Chart
+
+# Packages charts/arneb and pushes it to GHCR as an OCI artifact:
+# oci://ghcr.io/formosa-ventures/charts/arneb. Called by release.yml after
+# the image of the same release is published (the chart's default image tag
+# is its appVersion); run it by hand to publish the chart of an existing tag.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.3.6
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose chart to publish, e.g. v0.3.6
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # The chart name is appended by `helm push`. It cannot share the path of
+  # the image (ghcr.io/formosa-ventures/arneb): one package holds one kind.
+  CHART_REPOSITORY: oci://ghcr.io/formosa-ventures/charts
+
+jobs:
+  publish:
+    name: Publish chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: azure/setup-helm@v5
+      - name: Chart version matches the tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=$(helm show chart charts/arneb | awk '$1 == "version:" {print $2}')
+          app=$(helm show chart charts/arneb | awk '$1 == "appVersion:" {print $2}' | tr -d '"')
+          test "v$version" = "$TAG" || { echo "chart version $version, tag $TAG"; exit 1; }
+          test "$app" = "$version" || { echo "appVersion $app, version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Lint and render with the default values
+        run: |
+          helm lint charts/arneb
+          helm template arneb charts/arneb > /dev/null
+      - name: Package
+        run: helm package charts/arneb --destination "$RUNNER_TEMP/chart"
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Push
+        run: helm push "$RUNNER_TEMP/chart/arneb-$VERSION.tgz" "$CHART_REPOSITORY"
+      - name: Inspect
+        run: helm show chart "$CHART_REPOSITORY/arneb" --version "$VERSION"

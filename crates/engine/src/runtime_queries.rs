@@ -150,7 +150,7 @@ pub fn reserved_runtime_catalog(
     session: &CatalogManager,
     memory: &mut arneb_common::memory_pool::MemoryReservation,
 ) -> Result<(CatalogManager, ConnectorRegistry), arneb_common::error::ExecutionError> {
-    let queries = tracker.snapshot_queries(|user| session.can_view_query(user), memory)?;
+    let queries = tracker.snapshot_queries(|user: &str| session.can_view_query(user), memory)?;
 
     // Text can coexist in the snapshot, one column builder and Arrow buffers.
     memory.try_grow(memory.size().saturating_mul(2))?;

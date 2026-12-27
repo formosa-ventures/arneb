@@ -200,6 +200,24 @@ impl GroupByHash {
         }
     }
 
+    /// Stable across fresh tables, for estimating overlap between partial outputs.
+    /// Only use hashes available in constant time, even for wide keys.
+    pub(crate) fn group_hash(&self, id: usize) -> Option<u64> {
+        match &self.storage {
+            KeyStorage::Bigint {
+                keys,
+                null_group_id,
+                ..
+            } => Some(if *null_group_id == Some(id as u32) {
+                u64::MAX // NULL has a placeholder zero in keys.
+            } else {
+                self.state.hash_one(keys[id])
+            }),
+            KeyStorage::FlatRow { hashes, .. } => Some(hashes[id]),
+            KeyStorage::Generic { .. } | KeyStorage::Uninit => None,
+        }
+    }
+
     /// Reserve hash buckets and key storage for at least `groups` groups.
     ///
     /// This is allocation-only: it does not insert keys, alter existing
@@ -1376,7 +1394,8 @@ impl<'a> TypedGroupCol<'a> {
             TypedGroupCol::Boolean(a) => a.is_null(row),
             TypedGroupCol::Date32(a) => a.is_null(row),
             TypedGroupCol::Decimal128(a, _, _) => a.is_null(row),
-            TypedGroupCol::Generic(a) => a.is_null(row),
+            // A `NullArray` (`GROUP BY NULL`) has no validity buffer.
+            TypedGroupCol::Generic(a) => a.data_type().is_null() || a.is_null(row),
         }
     }
 }
@@ -1511,6 +1530,15 @@ mod tests {
             assert_eq!(ids, vec![0, 0, 1]);
             assert_eq!(gbh.num_groups(), 2);
         }
+    }
+
+    /// `GROUP BY NULL, k` when it spills.
+    #[test]
+    fn partitions_rows_with_a_null_typed_key() {
+        let null = arrow::array::new_null_array(&arrow::datatypes::DataType::Null, 3);
+        let k: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 1]));
+        let p = group_partition_assignments(&[null, k], 16).unwrap();
+        assert_eq!(p[0], p[2]);
     }
 
     #[test]

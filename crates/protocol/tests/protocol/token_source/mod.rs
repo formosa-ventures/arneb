@@ -8,15 +8,17 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use arneb_protocol::{is_token_shaped, CredentialSource, ScramVerifier};
+use arneb_protocol::{
+    is_token_shaped, CredentialSource, ScramCredential, ScramVerifier, TokenGrant,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
 #[derive(Debug)]
 pub struct TokenSource {
     users: HashMap<String, ScramVerifier>,
-    /// `(token, owner, verifier of the full token)`.
-    tokens: Mutex<Vec<(String, String, ScramVerifier)>>,
+    /// `(token, what it grants, verifier of the full token)`.
+    tokens: Mutex<Vec<(String, TokenGrant, ScramVerifier)>>,
 }
 
 impl TokenSource {
@@ -32,6 +34,14 @@ impl TokenSource {
 
     /// Issue a token for `user`; returns the plaintext.
     pub fn issue(&self, user: &str) -> String {
+        self.issue_with(user, false)
+    }
+
+    pub fn issue_read_only(&self, user: &str) -> String {
+        self.issue_with(user, true)
+    }
+
+    fn issue_with(&self, user: &str, read_only: bool) -> String {
         let mut id = [0u8; 8];
         let mut secret = [0u8; 32];
         aws_lc_rs::rand::fill(&mut id).unwrap();
@@ -41,10 +51,14 @@ impl TokenSource {
         assert!(is_token_shaped(&token));
         let pw = &self.users[user];
         let v = ScramVerifier::from_password(&token, pw.salt(), pw.iterations());
-        self.tokens
-            .lock()
-            .unwrap()
-            .push((token.clone(), user.to_string(), v));
+        self.tokens.lock().unwrap().push((
+            token.clone(),
+            TokenGrant {
+                user: user.to_string(),
+                read_only,
+            },
+            v,
+        ));
         token
     }
 
@@ -54,38 +68,41 @@ impl TokenSource {
 }
 
 impl CredentialSource for TokenSource {
-    fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier> {
+    fn scram_verifiers(&self, user: &str) -> Vec<ScramCredential> {
         let Some(pw) = self.users.get(user) else {
             return Vec::new();
         };
-        let mut out = vec![pw.clone()];
+        let mut out = vec![ScramCredential::from(pw.clone())];
         out.extend(
             self.tokens
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(_, u, _)| u == user)
-                .map(|(_, _, v)| v.clone()),
+                .filter(|(_, t, _)| t.user == user)
+                .map(|(_, t, v)| ScramCredential {
+                    verifier: v.clone(),
+                    read_only: t.read_only,
+                }),
         );
         out
     }
 
     fn verify_password(&self, user: &str, password: &str) -> bool {
         if is_token_shaped(password) {
-            return self.verify_token(password).as_deref() == Some(user);
+            return self.verify_token(password).is_some_and(|t| t.user == user);
         }
         self.users
             .get(user)
             .is_some_and(|v| v.verify_password(password))
     }
 
-    fn verify_token(&self, token: &str) -> Option<String> {
+    fn verify_token(&self, token: &str) -> Option<TokenGrant> {
         self.tokens
             .lock()
             .unwrap()
             .iter()
             .find(|(t, _, _)| t == token)
-            .map(|(_, u, _)| u.clone())
+            .map(|(_, t, _)| t.clone())
     }
 
     fn user_count(&self) -> usize {

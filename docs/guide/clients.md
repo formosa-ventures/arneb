@@ -70,12 +70,23 @@ The highest index determines the number of slots. Repeated references to
 `$1` share one value. Quoted text, quoted identifiers and comments do not
 add slots.
 
-Comparisons and arithmetic determine the input type before the planner
-considers direct casts such as `CAST($1 AS BIGINT)`. For example,
+Comparisons, arithmetic and the integer precision argument of `ROUND`
+determine the input type before the planner considers direct casts. For example,
 `SELECT CAST($1 AS VARCHAR), $1 + 1` takes a numeric input in either
 column order. When only direct casts supply a type, the first one sets the
-input type. Incompatible requirements return SQLSTATE `42804` and Flight SQL
-reports `INVALID_ARGUMENT`. Without a type hint, Flight SQL uses `Utf8`.
+input type. Incompatible requirements return SQLSTATE `42P08` and Flight SQL
+reports `INVALID_ARGUMENT`. In `SELECT CAST($1 AS VARCHAR), ROUND(1.2345, $1)`,
+binding the integer 2 returns the text `'2'` and the decimal `1.2300`.
+
+For two unconstrained operands in a comparison or arithmetic expression,
+Flight SQL suggests `Int64` at preparation. Other unconstrained parameters
+default to `Utf8`. These defaults let drivers allocate input columns. The
+server uses the uploaded Arrow types on each bind. For example, `? < ?`
+returns true for integers 2 and 10 and false for strings "2" and "10".
+An uploaded floating-point value in `? + 1` retains its fractional part.
+When the result type depends on a parameter, use the schema returned by
+`GetFlightInfo` after binding, or specify an explicit cast for a fixed type.
+
 All supported parameter types accept nulls, including Arrow `Null` values.
 
 | Parameter | Supported Arrow types |
@@ -90,14 +101,15 @@ All supported parameter types accept nulls, including Arrow `Null` values.
 
 Timestamp and decimal parameters also accept text values such as
 `2020-01-01 01:02:03` and `12.34`. Decimal parameters accept `Int32` and
-`Int64` inputs. For other parameter types the server also accepts unsigned integer
-arrays and casts the values to the parameter type.
+`Int64` inputs. For a parameter with a provisional type, unsigned integers up
+to 32 bits bind as `BIGINT`, and `UInt64` binds as `DECIMAL(20,0)`.
 
 Table names follow the catalog's visibility rules. For example, a user with
 only `INSERT` can see a table name. When the driver asks for column schemas,
 Flight SQL returns only matching tables the user can read. This also applies
 to column discovery through `information_schema.columns`. Query
 `system.runtime.queries` to inspect queries visible to the current user.
+Query virtual metadata and regular tables in separate statements.
 
 ### Python ADBC
 
@@ -176,7 +188,14 @@ server timeout still applies when the request specifies a longer duration.
 includes that wait and result delivery. Each execution returns one ticket
 that only the submitting session can use. Fetch it within 30 seconds. A stream
 idle for 60 seconds expires. Each service accepts up to 128 outstanding
-queries, including at most 16 per user. If a worker fails midstream, discard
+queries, including at most 16 per authenticated user or per anonymous
+connection. Password sessions and direct API tokens share the user's quota.
+A listener allows 1,024 password sessions, up to 64 per user. Prepared
+statements are limited to 64 per session, 256 per authenticated user and
+4,096 per listener. TLS handshakes time out after 10 seconds. At 64 pending
+handshakes, the oldest incomplete handshake gives way to a new connection.
+
+If a worker fails midstream, discard
 partial results before resubmitting the query. See [metrics](/guide/observability#flight-sql).
 
 ## Metabase
@@ -317,29 +336,37 @@ subscripts, field access, untyped literals) and
   COMMIT`) are refused; drivers send them one at a time.
 - **`JOIN … USING`** works with `INNER` and `LEFT` joins. `RIGHT` / `FULL`
   joins with `USING`, and `NATURAL JOIN`, are refused.
-- **Prepared statements.** Describe and Bind honor explicit parameter types
-  from Parse. The planner infers types for unspecified slots. A directly
-  selected parameter keeps its declared type through `ORDER BY`, `LIMIT`
-  and `DISTINCT`. An explicit SQL cast sets the result column's type.
-  Bind checks the number of values before creating a portal. Missing or
-  extra values return SQLSTATE `08P01`.
+- **Prepared statements.** Parse can declare parameter types for all or
+  part of the statement. Describe infers the remaining types. Repeated
+  references to the same parameter can use compatible numeric widths.
+  Incompatible parameter requirements return SQLSTATE `42P08`. Bind
+  rejects missing or extra values with `08P01` before execution.
+  A directly projected integer parameter keeps its declared width for
+  both text and binary results. Describe infers `int4` for an undeclared
+  `generate_subscripts` dimension. Execution still requires dimension 1.
 - **Text parameters.** A declared integer requires an integer value.
   For example, sending `1.5` as `int4` returns `22P02`.
 - **Exact decimals.** For a parameter declared as PostgreSQL `numeric`
   (OID 1700), pgwire accepts decimal text, exponent notation and binary
   values. It preserves the input scale before applying any SQL cast.
-  For example, `12.3400` has scale 4 and `1.20e-2` has scale 4 as well
-  (`0.0120`). The [PostgreSQL connector's scale setting](/connectors/postgresql)
-  applies only when reading tables.
-
-  Precision and scale must each fit within 38 digits. Malformed text returns
+  Precision and scale must fit within 38 digits. Malformed text returns
   `22P02`, malformed binary data returns `22P03` and values outside the
   supported range return `22003`. A `numeric` NaN or infinity returns `0A000`.
-  These rules apply to exact decimals. PostgreSQL `float4` and `float8`
-  use separate floating-point conversions.
 - **Binary parameters** support integers, floats, booleans, text, dates,
   timestamps and finite `numeric` values. Send unsupported binary types
   such as `bytea` and `uuid` as text.
+- **Float parameters.** For a parameter declared as `float4` or `float8`,
+  `SELECT $1` returns the same type. In `SELECT $1 + $2`, a single declared
+  float type determines the other parameter's type and the result type.
+  Bind uses that precision for both text and binary operands.
+  An explicit cast leaves the parameter's input type unchanged.
+  Text and binary inputs preserve negative zero and accept `NaN`,
+  `Infinity` and `-Infinity`. A finite text
+  value that rounds to infinity or a nonzero value that rounds to zero
+  returns SQLSTATE `22003`. Invalid float text returns `22P02`.
+  When comparing a `float8` parameter with a `decimal` column or inserting
+  it into one, the input is a double-precision value. For example, `0.1`
+  has already been rounded to binary floating point before conversion.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
   format per column. pgJDBC switches a statement to binary results from its

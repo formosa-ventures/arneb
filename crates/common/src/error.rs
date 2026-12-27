@@ -67,7 +67,8 @@ impl ArnebError {
                 PlanError::TableNotFound(_) => "42P01",
                 PlanError::AccessDenied(_) => "42501",
                 PlanError::FunctionNotFound { .. } => "42883",
-                PlanError::TypeMismatch { .. } | PlanError::ParameterTypeConflict { .. } => "42804",
+                PlanError::TypeMismatch { .. } => "42804",
+                PlanError::ParameterTypeConflict { .. } => "42P08",
                 PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. } => {
                     "42601"
                 }
@@ -509,6 +510,11 @@ pub enum ConnectorError {
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
 
+    /// An error occurred while writing data to the source (a table's files,
+    /// a database's manifest). The previous contents stay as they were.
+    #[error("write error: {0}")]
+    WriteError(String),
+
     /// The table can be read but not written (a registered file, say). The
     /// message names the table and what to do instead.
     #[error("{0}")]
@@ -541,6 +547,12 @@ pub enum CatalogError {
     /// caller does not mistake an outage for a missing object.
     #[error("catalog unavailable: {0}")]
     Unavailable(String),
+
+    /// The table exists, but what describes it cannot be read (its metadata
+    /// file, say). Unlike [`Unavailable`](Self::Unavailable) it concerns
+    /// this table only, so a listing leaves the table out and goes on.
+    #[error("cannot read table {0}")]
+    TableUnreadable(String),
 
     /// Files a query reads directly could not be resolved (see
     /// [`PlanError::Files`]), or a `COPY ... TO` asked for a file that

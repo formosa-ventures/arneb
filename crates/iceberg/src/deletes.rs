@@ -1,0 +1,626 @@
+//! Row-level deletes of format v2 (merge-on-read).
+//!
+//! A **position delete** file lists rows as (data file, position). The rows
+//! of one data file become the positions the Parquet scan skips.
+//!
+//! An **equality delete** file lists values of some columns; a row of an
+//! older data file is deleted when it has the same values (NULL equals
+//! NULL). Files that compare the same columns for the same data files are
+//! loaded into one map from the values to the newest delete with them, so a
+//! row takes one lookup however many delete files there are.
+//!
+//! Which deletes concern a data file (the specification's scan planning):
+//!
+//! | Delete | Sequence number | Partition |
+//! |--------|-----------------|-----------|
+//! | position | data's or newer | same spec and values, or names the file |
+//! | equality | newer than data's | same spec and values, or an unpartitioned spec |
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow::array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow::compute::filter_record_batch;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::row::{RowConverter, SortField};
+use futures::lock::Mutex;
+use futures::{StreamExt, TryStreamExt};
+
+use arneb_common::error::{ArnebError, ConnectorError, ExecutionError};
+use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
+use arneb_connectors::scan_adapter::{adapt_batch, ColumnSource};
+use arneb_connectors::storage::StorageRegistry;
+
+use crate::datasource::{resolve, FileColumnMap};
+use crate::manifest::{
+    DataFile, DataFileContent, PartitionValue, DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID,
+};
+use crate::metadata::TableMetadata;
+
+/// Delete files read at the same time for one data file.
+const DELETE_FETCH_CONCURRENCY: usize = 8;
+
+/// A live file of a snapshot, data or delete.
+#[derive(Debug)]
+pub(crate) struct LiveFile {
+    /// Partition spec it was written with.
+    pub spec_id: i32,
+    /// Its data sequence number.
+    pub sequence_number: i64,
+    pub file: DataFile,
+}
+
+/// A data file and the deletes that concern it.
+#[derive(Debug)]
+pub(crate) struct ScanFile {
+    pub uri: String,
+    sequence_number: i64,
+    /// Indices in [`Deletes::position`].
+    position: Vec<usize>,
+    /// Indices in [`Deletes::equality`].
+    equality: Vec<usize>,
+}
+
+/// What to read for one snapshot.
+#[derive(Debug, Default)]
+pub struct ScanPlan {
+    pub(crate) files: Vec<ScanFile>,
+    pub(crate) deletes: Deletes,
+}
+
+/// The delete files of one scan. Each is read when the first data file it
+/// concerns is, and kept until the scan is dropped.
+#[derive(Debug, Default)]
+pub(crate) struct Deletes {
+    position: Vec<PositionDeletes>,
+    equality: Vec<EqualityDeletes>,
+    /// Data files with position deletes; others named in a delete file are
+    /// not kept.
+    concerned: HashSet<String>,
+}
+
+#[derive(Debug)]
+struct PositionDeletes {
+    uri: String,
+    loaded: Mutex<Option<Arc<Positions>>>,
+}
+
+/// The contents of one position delete file.
+#[derive(Debug)]
+struct Positions {
+    /// Ascending, without repeats.
+    by_file: HashMap<String, Vec<u64>>,
+    _memory: MemoryReservation,
+}
+
+#[derive(Debug)]
+struct EqualityDeletes {
+    /// Field ID and target type of the columns compared.
+    columns: Vec<(i32, Field)>,
+    /// Sequence number and URI of the files.
+    files: Vec<(i64, String)>,
+    loaded: Mutex<Option<Arc<EqualityKeys>>>,
+}
+
+/// The rows of a group of equality delete files.
+#[derive(Debug)]
+struct EqualityKeys {
+    /// Encoded values → sequence number of the newest delete with them.
+    newest: HashMap<Box<[u8]>, i64>,
+    _memory: MemoryReservation,
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+/// Partition of a file: spec ID and values.
+type Partition = (i32, Vec<PartitionValue>);
+
+impl ScanPlan {
+    /// Match the delete files of a snapshot with its data files.
+    pub(crate) fn new(
+        metadata: &TableMetadata,
+        table: &str,
+        data: Vec<LiveFile>,
+        deletes: Vec<LiveFile>,
+    ) -> Result<Self, ConnectorError> {
+        let mut plan = Deletes::default();
+        let mut position = PositionIndex::default();
+        // Equality groups by scope (`None` = every data file) and columns.
+        let mut groups: HashMap<(Option<Partition>, Vec<i32>), usize> = HashMap::new();
+        let mut by_scope: HashMap<Option<Partition>, Vec<usize>> = HashMap::new();
+
+        for delete in deletes {
+            let LiveFile {
+                spec_id,
+                sequence_number,
+                file,
+            } = delete;
+            if file.file_format != "PARQUET" {
+                let what = match file.file_format.as_str() {
+                    "PUFFIN" => "deletion vectors (format v3)".to_string(),
+                    format => format!("delete files in {format} format"),
+                };
+                return Err(ConnectorError::UnsupportedOperation(format!(
+                    "Iceberg table {table} has {what}, which are not supported (only Parquet \
+                     delete files are), e.g. '{}'. Compact the table (e.g. Trino `ALTER TABLE \
+                     ... EXECUTE optimize`) to make it readable",
+                    file.file_path
+                )));
+            }
+            if file.content != DataFileContent::EqualityDeletes {
+                position.add(plan.position.len(), spec_id, sequence_number, &file);
+                plan.position.push(PositionDeletes {
+                    uri: file.file_path,
+                    loaded: Mutex::new(None),
+                });
+                continue;
+            }
+            let partitioned = *metadata.partitioned_specs.get(&spec_id).ok_or_else(|| {
+                ConnectorError::ReadError(format!(
+                    "Iceberg table {table}: partition spec {spec_id} of '{}' not found",
+                    file.file_path
+                ))
+            })?;
+            let scope = partitioned.then_some((spec_id, file.partition));
+            let mut ids = file.equality_ids;
+            ids.sort_unstable();
+            ids.dedup();
+            let group = match groups.get(&(scope.clone(), ids.clone())) {
+                Some(&group) => group,
+                None => {
+                    let columns = equality_columns(metadata, table, &ids, &file.file_path)?;
+                    let group = plan.equality.len();
+                    plan.equality.push(EqualityDeletes {
+                        columns,
+                        files: Vec::new(),
+                        loaded: Mutex::new(None),
+                    });
+                    by_scope.entry(scope.clone()).or_default().push(group);
+                    groups.insert((scope, ids), group);
+                    group
+                }
+            };
+            plan.equality[group]
+                .files
+                .push((sequence_number, file.file_path));
+        }
+
+        // The oldest data file each equality group concerns.
+        let mut oldest = vec![i64::MAX; plan.equality.len()];
+        let mut files = Vec::with_capacity(data.len());
+        for d in data {
+            let partition = (d.spec_id, d.file.partition);
+            let positions = position.of(&partition, d.sequence_number, &d.file.file_path);
+            if !positions.is_empty() {
+                plan.concerned.insert(d.file.file_path.clone());
+            }
+            let mut equality = Vec::new();
+            for scope in [None, Some(partition)] {
+                for &group in by_scope.get(&scope).into_iter().flatten() {
+                    let newer = |(n, _): &(i64, String)| *n > d.sequence_number;
+                    if plan.equality[group].files.iter().any(newer) {
+                        oldest[group] = oldest[group].min(d.sequence_number);
+                        equality.push(group);
+                    }
+                }
+            }
+            files.push(ScanFile {
+                uri: d.file.file_path,
+                sequence_number: d.sequence_number,
+                position: positions,
+                equality,
+            });
+        }
+        // A delete file no data file is older than has nothing to delete.
+        for (group, oldest) in plan.equality.iter_mut().zip(oldest) {
+            group.files.retain(|(n, _)| *n > oldest);
+        }
+        Ok(Self {
+            files,
+            deletes: plan,
+        })
+    }
+}
+
+fn equality_columns(
+    metadata: &TableMetadata,
+    table: &str,
+    ids: &[i32],
+    uri: &str,
+) -> Result<Vec<(i32, Field)>, ConnectorError> {
+    if ids.is_empty() {
+        return Err(ConnectorError::ReadError(format!(
+            "Iceberg table {table}: equality delete file '{uri}' names no columns"
+        )));
+    }
+    ids.iter()
+        .map(|id| {
+            let field = metadata.all_fields.get(id).ok_or_else(|| {
+                ConnectorError::UnsupportedOperation(format!(
+                    "Iceberg table {table}: equality delete file '{uri}' compares field {id}, \
+                     which is not a top-level column"
+                ))
+            })?;
+            let data_type = field.field_type.to_arneb().ok_or_else(|| {
+                ConnectorError::UnsupportedOperation(format!(
+                    "Iceberg table {table}: equality delete file '{uri}' compares column '{}' \
+                     of unsupported type {:?}",
+                    field.name, field.field_type
+                ))
+            })?;
+            Ok((*id, Field::new(&field.name, data_type.into(), true)))
+        })
+        .collect()
+}
+
+/// Finds the position delete files of a data file.
+#[derive(Default)]
+struct PositionIndex {
+    /// Files that concern one data file, by its path.
+    by_path: HashMap<String, Vec<(i64, usize)>>,
+    /// The others, by partition, with their path bounds.
+    by_partition: HashMap<Partition, Vec<PartitionDelete>>,
+}
+
+struct PartitionDelete {
+    sequence_number: i64,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
+    index: usize,
+}
+
+impl PositionIndex {
+    fn add(&mut self, index: usize, spec_id: i32, sequence_number: i64, file: &DataFile) {
+        let (lower, upper) = file.delete_path_bounds.clone();
+        // Equal bounds are the whole path: one cut short is rounded up.
+        let only = file.referenced_data_file.clone().or_else(|| {
+            let path = lower.clone().filter(|_| lower == upper)?;
+            String::from_utf8(path).ok()
+        });
+        match only {
+            Some(path) => self
+                .by_path
+                .entry(path)
+                .or_default()
+                .push((sequence_number, index)),
+            None => self
+                .by_partition
+                .entry((spec_id, file.partition.clone()))
+                .or_default()
+                .push(PartitionDelete {
+                    sequence_number,
+                    lower,
+                    upper,
+                    index,
+                }),
+        }
+    }
+
+    fn of(&self, partition: &Partition, data_sequence: i64, path: &str) -> Vec<usize> {
+        let named = self
+            .by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter(|(n, _)| *n >= data_sequence)
+            .map(|(_, index)| *index);
+        let in_partition = self
+            .by_partition
+            .get(partition)
+            .into_iter()
+            .flatten()
+            .filter(|d| {
+                d.sequence_number >= data_sequence
+                    && d.lower.as_deref().is_none_or(|l| l <= path.as_bytes())
+                    && d.upper.as_deref().is_none_or(|u| path.as_bytes() <= u)
+            })
+            .map(|d| d.index);
+        named.chain(in_partition).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+/// What reading a delete file needs.
+#[derive(Clone, Copy)]
+pub(crate) struct DeleteReader<'a> {
+    pub storage: &'a StorageRegistry,
+    /// Column name → field ID, for files written without field IDs.
+    pub name_mapping: &'a HashMap<String, i32>,
+    /// The query's pool. The deletes have to be in memory whole, so a query
+    /// they do not fit fails.
+    pub pool: &'a Arc<dyn MemoryPool>,
+}
+
+impl DeleteReader<'_> {
+    fn reservation(&self, name: &str) -> MemoryReservation {
+        MemoryConsumer::new(name).register(self.pool.clone())
+    }
+
+    /// The columns `wanted` of a delete file, cast to their types.
+    async fn open(
+        &self,
+        uri: &str,
+        wanted: &[(i32, Field)],
+        name_mapping: &HashMap<String, i32>,
+    ) -> Result<ParquetBatchStream, ExecutionError> {
+        let (store, path) = resolve(self.storage, uri)
+            .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
+        let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
+        let columns = FileColumnMap::build(builder.parquet_schema(), name_mapping);
+        let roots = wanted
+            .iter()
+            .map(|(id, field)| {
+                columns.root_by_field.get(id).copied().ok_or_else(|| {
+                    ExecutionError::InvalidOperation(format!(
+                        "Iceberg delete file '{uri}' has no column '{}' (field {id})",
+                        field.name()
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let buffer = parquet_scan::row_group_buffer_bytes(builder.metadata(), Some(&roots));
+        let stream =
+            parquet_scan::build_split_stream(builder, &uri, &[], &[], Some(&roots), None, 0, 1)?;
+        let schema: SchemaRef = Arc::new(Schema::new(
+            wanted.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>(),
+        ));
+        let sources: Vec<ColumnSource> = (0..wanted.len()).map(ColumnSource::File).collect();
+        let (out, name) = (schema.clone(), uri.to_string());
+        Ok(ParquetBatchStream::new(schema, stream, uri.to_string())
+            .with_adapter(Box::new(move |batch| {
+                adapt_batch(&out, &sources, &name, batch)
+            }))
+            .with_memory_pool(self.pool, buffer))
+    }
+}
+
+fn read_error(e: ArnebError) -> ExecutionError {
+    match e {
+        ArnebError::Execution(e) => e,
+        other => ExecutionError::InvalidOperation(other.to_string()),
+    }
+}
+
+impl PositionDeletes {
+    async fn load(
+        &self,
+        reader: DeleteReader<'_>,
+        concerned: &HashSet<String>,
+    ) -> Result<Arc<Positions>, ExecutionError> {
+        let mut loaded = self.loaded.lock().await;
+        if let Some(positions) = &*loaded {
+            return Ok(positions.clone());
+        }
+        let mut memory = reader.reservation("iceberg position deletes");
+        let mut by_file: HashMap<String, Vec<u64>> = HashMap::new();
+        let wanted = [
+            (
+                DELETE_FILE_PATH_ID,
+                Field::new("file_path", DataType::Utf8, true),
+            ),
+            (DELETE_FILE_POS_ID, Field::new("pos", DataType::Int64, true)),
+        ];
+        // Should the file have no field IDs.
+        let names = wanted
+            .iter()
+            .map(|(id, f)| (f.name().clone(), *id))
+            .collect();
+        let mut stream = reader.open(&self.uri, &wanted, &names).await?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(read_error)?;
+            let paths = batch.column(0).as_any().downcast_ref::<StringArray>();
+            let rows = batch.column(1).as_any().downcast_ref::<Int64Array>();
+            let (Some(paths), Some(rows)) = (paths, rows) else {
+                return Err(self.invalid());
+            };
+            if paths.null_count() + rows.null_count() > 0 {
+                return Err(self.invalid());
+            }
+            // The file is sorted by path, so rows of one path are together.
+            let mut at = 0;
+            while at < batch.num_rows() {
+                let path = paths.value(at);
+                let end = (at + 1..batch.num_rows())
+                    .find(|&i| paths.value(i) != path)
+                    .unwrap_or(batch.num_rows());
+                if concerned.contains(path) {
+                    if !by_file.contains_key(path) {
+                        memory.try_grow(path.len())?;
+                        by_file.insert(path.to_string(), Vec::new());
+                    }
+                    let positions = by_file.entry(path.to_string()).or_default();
+                    let before = positions.capacity();
+                    for &row in &rows.values()[at..end] {
+                        positions.push(u64::try_from(row).map_err(|_| self.invalid())?);
+                    }
+                    memory.try_grow((positions.capacity() - before) * size_of::<u64>())?;
+                }
+                at = end;
+            }
+        }
+        for positions in by_file.values_mut() {
+            sort_positions(positions);
+        }
+        let positions = Arc::new(Positions {
+            by_file,
+            _memory: memory,
+        });
+        *loaded = Some(positions.clone());
+        Ok(positions)
+    }
+
+    fn invalid(&self) -> ExecutionError {
+        ExecutionError::InvalidOperation(format!(
+            "Iceberg position delete file '{}' has an invalid row",
+            self.uri
+        ))
+    }
+}
+
+/// Ascending, without repeats.
+fn sort_positions(positions: &mut Vec<u64>) {
+    if !positions.is_sorted_by(|a, b| a < b) {
+        positions.sort_unstable();
+        positions.dedup();
+    }
+}
+
+fn row_converter<'a>(
+    fields: impl Iterator<Item = &'a Field>,
+) -> Result<RowConverter, ExecutionError> {
+    RowConverter::new(
+        fields
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect(),
+    )
+    .map_err(ExecutionError::from)
+}
+
+impl EqualityDeletes {
+    async fn load(&self, reader: DeleteReader<'_>) -> Result<Arc<EqualityKeys>, ExecutionError> {
+        /// Of an entry: the boxed key, the number and a control byte.
+        const ENTRY: usize = size_of::<(Box<[u8]>, i64)>() + 1;
+        let mut loaded = self.loaded.lock().await;
+        if let Some(keys) = &*loaded {
+            return Ok(keys.clone());
+        }
+        let mut memory = reader.reservation("iceberg equality deletes");
+        let mut newest: HashMap<Box<[u8]>, i64> = HashMap::new();
+        let mut key_bytes = 0;
+        let converter = row_converter(self.columns.iter().map(|(_, f)| f))?;
+        let mut opening = Vec::with_capacity(self.files.len());
+        for (number, uri) in &self.files {
+            opening.push(async move {
+                let stream = reader.open(uri, &self.columns, reader.name_mapping).await?;
+                Ok::<_, ExecutionError>((*number, stream))
+            });
+        }
+        let mut files = futures::stream::iter(opening).buffer_unordered(DELETE_FETCH_CONCURRENCY);
+        while let Some((number, mut stream)) = files.try_next().await? {
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(read_error)?;
+                let rows = converter
+                    .convert_columns(batch.columns())
+                    .map_err(ExecutionError::from)?;
+                for row in &rows {
+                    let key: &[u8] = row.as_ref();
+                    match newest.get_mut(key) {
+                        Some(seen) => *seen = number.max(*seen),
+                        None => {
+                            key_bytes += key.len();
+                            newest.insert(key.into(), number);
+                        }
+                    }
+                }
+                memory.try_resize(key_bytes + newest.capacity() * ENTRY)?;
+            }
+        }
+        let keys = Arc::new(EqualityKeys {
+            newest,
+            _memory: memory,
+        });
+        *loaded = Some(keys.clone());
+        Ok(keys)
+    }
+}
+
+impl Deletes {
+    /// Positions of the rows position deletes take from `file`, ascending.
+    pub(crate) async fn positions(
+        &self,
+        reader: DeleteReader<'_>,
+        file: &ScanFile,
+    ) -> Result<Vec<u64>, ExecutionError> {
+        let mut loading = Vec::with_capacity(file.position.len());
+        for &i in &file.position {
+            loading.push(self.position[i].load(reader, &self.concerned));
+        }
+        let loaded: Vec<Arc<Positions>> = futures::stream::iter(loading)
+            .buffered(DELETE_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mut all = Vec::new();
+        for positions in loaded {
+            all.extend(positions.by_file.get(&file.uri).into_iter().flatten());
+        }
+        sort_positions(&mut all);
+        Ok(all)
+    }
+
+    /// The equality deletes to check rows of `file` against.
+    pub(crate) async fn equality(
+        &self,
+        reader: DeleteReader<'_>,
+        file: &ScanFile,
+    ) -> Result<Vec<EqualityFilter>, ExecutionError> {
+        let mut filters = Vec::with_capacity(file.equality.len());
+        for &group in &file.equality {
+            let group = &self.equality[group];
+            let keys = group.load(reader).await?;
+            if keys.newest.is_empty() {
+                continue;
+            }
+            filters.push(EqualityFilter {
+                field_ids: group.columns.iter().map(|(id, _)| *id).collect(),
+                converter: row_converter(group.columns.iter().map(|(_, f)| f))?,
+                schema: Arc::new(Schema::new(
+                    group
+                        .columns
+                        .iter()
+                        .map(|(_, f)| f.clone())
+                        .collect::<Vec<_>>(),
+                )),
+                sources: Vec::new(),
+                keys,
+                sequence_number: file.sequence_number,
+            });
+        }
+        Ok(filters)
+    }
+}
+
+/// Removes the rows of one data file that equality deletes name.
+pub(crate) struct EqualityFilter {
+    /// The columns compared.
+    pub field_ids: Vec<i32>,
+    /// Where each of them is in the batches given to [`drop_deleted`]. One
+    /// the data file does not have is NULL.
+    pub sources: Vec<ColumnSource>,
+    schema: SchemaRef,
+    converter: RowConverter,
+    keys: Arc<EqualityKeys>,
+    /// Of the data file: only newer deletes count.
+    sequence_number: i64,
+}
+
+/// `batch` without the rows any of `filters` deletes.
+pub(crate) fn drop_deleted(
+    filters: &[EqualityFilter],
+    uri: &str,
+    batch: RecordBatch,
+) -> Result<RecordBatch, ArnebError> {
+    let mut live = vec![true; batch.num_rows()];
+    for f in filters {
+        let compared = adapt_batch(&f.schema, &f.sources, uri, batch.clone())?;
+        let rows = f
+            .converter
+            .convert_columns(compared.columns())
+            .map_err(ExecutionError::from)?;
+        for (live, row) in live.iter_mut().zip(&rows) {
+            let deleted = f.keys.newest.get(row.as_ref());
+            if deleted.is_some_and(|&n| n > f.sequence_number) {
+                *live = false;
+            }
+        }
+    }
+    if live.iter().all(|l| *l) {
+        return Ok(batch);
+    }
+    Ok(filter_record_batch(&batch, &BooleanArray::from(live)).map_err(ExecutionError::from)?)
+}

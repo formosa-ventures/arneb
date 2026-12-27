@@ -1148,3 +1148,40 @@ fn dot_segments_and_a_closed_stdout_are_handled() {
     closed(&["tokens", "create", "--show-token", "--yes"]);
     closed(&["audit"]);
 }
+
+#[test]
+fn read_only_tokens_are_created_and_listed() {
+    let server = Server::start();
+    let home = tempfile::tempdir().unwrap();
+    let alice = admin(&server, home.path(), "alice");
+    let saved = home.path().join("ro.token");
+    let create = ["tokens", "create", "--read-only", "--save-to", path(&saved)];
+    let out = alice.ok(&[&create[..], &["--yes"]].concat());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("issues a read-only API token for alice"),
+        "{stderr}"
+    );
+    assert_eq!(
+        alice.json(&["tokens", "ls"])["tokens"][0]["read_only"],
+        true
+    );
+
+    let token = std::fs::read_to_string(&saved).unwrap();
+    let out = arneb(
+        home.path(),
+        &[
+            "admin",
+            "--server",
+            &server.url(),
+            "tokens",
+            "create",
+            "--show-token",
+            "--yes",
+        ],
+        &[("ARNEB_TOKEN", token.trim())],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("read-only token"));
+}

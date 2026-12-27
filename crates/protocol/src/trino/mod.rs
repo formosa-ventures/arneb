@@ -551,10 +551,12 @@ async fn submit(
     let session = ClientSession::from_headers(&headers, user.as_ref().map(|Extension(u)| u));
     let id = new_query_id(&state.counter);
     let slug = format!("y{}", uuid::Uuid::new_v4().simple());
-    let tracker_id =
-        state
-            .tracker
-            .create_query_from(sql.clone(), "trino", Some(session.user.clone()));
+    let tracker_id = state.tracker.create_query_tagged(
+        sql.clone(),
+        "trino",
+        Some(session.user.clone()),
+        session.tags.clone(),
+    );
     let (done, _) = watch::channel(false);
     let reads = only_reads(&session, &sql);
     let query = Arc::new(Query {
@@ -778,7 +780,7 @@ async fn admit(
 /// `PREPARE`, …) write no data. SQL that does not parse, or whose
 /// parameters do not bind, counts as a write (fail closed: a cancel then
 /// never relabels the statement once it finished).
-fn only_reads(session: &ClientSession, sql: &str) -> bool {
+pub(crate) fn only_reads(session: &ClientSession, sql: &str) -> bool {
     use arneb_sql_parser::ast::Statement;
     fn reads(statement: &Statement) -> bool {
         match statement {
@@ -872,7 +874,7 @@ fn ended_phase(
 
 /// Under password auth, a query is only visible to the user who submitted it.
 fn not_owner(user: &Option<Extension<AuthUser>>, query: &Query) -> bool {
-    matches!(user, Some(Extension(AuthUser(u))) if *u != query.user)
+    matches!(user, Some(Extension(AuthUser { user: u, .. })) if *u != query.user)
 }
 
 fn lookup(state: &AppState, id: &str, slug: &str) -> Option<Arc<Query>> {

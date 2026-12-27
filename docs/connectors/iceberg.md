@@ -1,14 +1,16 @@
 # Iceberg Tables
 
-Arneb reads [Apache Iceberg](https://iceberg.apache.org/) tables that are
-tracked by a Hive Metastore (HMS). This is the setup Trino calls
-`iceberg.catalog.type=hive_metastore`, and it's also what Spark and Flink use
-with a `hive` Iceberg catalog. If Trino, Spark, or Flink already write your
-Iceberg tables through HMS, Arneb can query them in place.
+Arneb reads [Apache Iceberg](https://iceberg.apache.org/) tables that another
+engine (Trino, Spark, Flink) writes, in place. It finds them through:
+
+- a **Hive Metastore** (HMS): what Trino calls
+  `iceberg.catalog.type=hive_metastore`, and Spark and Flink a `hive` catalog;
+- an **[Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)**:
+  `iceberg.catalog.type=rest` in Trino.
 
 Reads are **read-only** and use the table's **current snapshot**.
 
-## Configuration
+## Hive Metastore
 
 There's nothing Iceberg-specific to configure. A [Hive](/connectors/hive)
 catalog serves both kinds of table from its metastore: when HMS marks a table
@@ -35,6 +37,59 @@ SELECT count(*) FROM datalake.ice.orders;      -- Iceberg table, same catalog
 
 The catalog's storage settings are used for the metadata, manifest, and data
 files.
+
+## REST Catalog
+
+```toml
+[[catalogs]]
+name = "lake"
+type = "iceberg"
+uri = "https://catalog.example.com/api/catalog"   # without /v1
+warehouse = "analytics"
+user = "arneb"               # OAuth2 client ID
+password = "..."             # its secret, or ARNEB_CATALOG_LAKE_PASSWORD
+default_schema = "sales"
+
+[catalogs.storage.s3]        # merges with the global [storage]
+region = "us-east-1"
+```
+
+```sql
+SELECT count(*) FROM lake.sales.orders;
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `uri` | yes | Base URL of the catalog, without the `/v1` part |
+| `warehouse` | no | Warehouse to ask the server for, if it serves several |
+| `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
+| `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
+| `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
+
+`ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
+[PostgreSQL](/connectors/postgresql) connector.
+
+- **Schemas.** Each top-level namespace is a schema. Nested namespaces
+  (`a.b`) are not served, and neither are views. Names must be spelled as the
+  catalog lists them, letter case included.
+- **Files are read with Arneb's own storage settings**, on every node. Arneb
+  does not use credentials the catalog hands out (vended credentials, remote
+  signing), so give it access to the bucket.
+- **The metadata is read from its file.** The catalog names the current
+  metadata file and Arneb reads the table from it. The coordinator asks
+  while it plans a query, and the workers read the snapshot it chose. Workers
+  still connect to the catalog once when they receive its definition, so it
+  must be reachable from them too.
+- **Not supported:** AWS SigV4 request signing (so neither the Glue nor the
+  S3 Tables REST endpoint) and custom headers.
+- **Failures.** Connection failures and HTTP 429, 502, 503 and 504 are tried
+  three times. After that the query fails with an error that names the URL. A
+  namespace or table the catalog refuses (HTTP 403) reads as missing and logs
+  a WARN.
+- **Plain HTTP.** A credential sent over `http://` to another machine logs a
+  WARN at startup. Redirects are not followed, nor is a different `uri` in the
+  server's configuration answer, so the credential goes only where the
+  configuration says.
 
 ## Schema Evolution
 
@@ -73,6 +128,7 @@ property isn't set, it matches columns by their current names.
 | Feature | Status |
 |---------|--------|
 | Iceberg tables in a Hive Metastore (via a `hive` catalog) | ✅ |
+| Iceberg REST catalogs (via an `iceberg` catalog) | ✅ OAuth2 client credentials, bearer token or no authentication |
 | Format v1 and v2 metadata | ✅ |
 | Current-snapshot reads, pinned per query (consistent across workers) | ✅ |
 | Parquet data files | ✅ |
@@ -80,30 +136,36 @@ property isn't set, it matches columns by their current names.
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
 | File pruning from manifest column bounds / partition values | ❌ Planned follow-up |
-| **Row-level deletes** (position or equality delete files) | ❌ The query fails with an error (see below) |
+| Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
+| Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
 | Writes (`INSERT`, `CTAS`, `DELETE`, `MERGE`) | ❌ Read-only |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
-| REST, Glue, Nessie, and JDBC catalogs | ❌ Planned follow-up |
+| Glue and JDBC catalogs | ❌ Planned follow-up |
 
 ### Row-level deletes
 
-A merge-on-read `DELETE`, `UPDATE`, or `MERGE` writes delete files that
-readers must apply. Arneb doesn't apply them yet. If it returned the data
-files alone, the result would include rows that were already deleted.
-Instead, when the pinned snapshot has any live delete file, the query fails:
+A merge-on-read `DELETE`, `UPDATE`, or `MERGE` leaves the data files as they
+are and writes delete files next to them. Arneb applies both kinds of format
+v2 while it scans:
 
-```
-ERROR: unsupported operation: Iceberg table datalake.ice.orders_deletes has position
-delete files in snapshot 4518039616381... (row-level deletes / merge-on-read ...);
-reading tables with delete files is not supported yet. Compact the table
-(e.g. Trino `ALTER TABLE ... EXECUTE optimize`) or rewrite it with
-copy-on-write to make it readable
-```
+- **Position deletes** (Trino, Spark) name rows by file and position.
+- **Equality deletes** (Flink upserts) name rows by the values of some
+  columns.
 
-A compaction that rewrites the data files, such as Trino's
-`ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files` with
-delete-file removal, makes the table readable again.
+The delete files a scan needs are read once per scan (on a worker: once per
+task) and kept in memory until it ends. They count towards the
+[query memory limit](/guide/configuration) and cannot spill: a query they do
+not fit fails with an out-of-memory error. Many delete files also make every
+scan slower, so compact such tables from time to time, for example with
+Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
+
+The row count the planner estimates with comes from the snapshot's
+`total-records`, which still counts deleted rows.
+
+A table with a live delete file Arneb cannot read (a format v3 deletion
+vector, an ORC or Avro delete file) fails with an error rather than return
+deleted rows. Compacting it makes it readable.
 
 ## Local Walkthrough
 
@@ -125,7 +187,30 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT * FROM datalake.ice.nation_evolved ORDER BY
 | `ice.nation` | Plain CTAS |
 | `ice.orders` | Identity-partitioned on `o_orderpriority` |
 | `ice.nation_evolved` | Promoted `int`→`bigint`, a renamed column, an added column, and several snapshots |
-| `ice.orders_deletes` | Has position delete files. Arneb rejects it until it's compacted |
+| `ice.orders_deletes` | Has position delete files |
+
+The same tables can live in a REST catalog
+(`docker/trino/catalog/iceberg_rest.properties` on the Trino side):
+
+```bash
+docker compose up -d iceberg-rest
+docker compose run --rm iceberg-rest-seed
+```
+
+```toml
+[storage.s3]
+region = "us-east-1"
+endpoint = "http://localhost:9000"
+allow_http = true
+access_key_id = "s3admin"
+secret_access_key = "s3adminsecret"
+
+[[catalogs]]
+name = "lake"
+type = "iceberg"
+uri = "http://localhost:8181"
+default_schema = "ice"
+```
 
 Design notes (why a native reader instead of `iceberg-rust`, scan planning,
 field-ID resolution) are in `openspec/changes/iceberg-connector/design.md`.

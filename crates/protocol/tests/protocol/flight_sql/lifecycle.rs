@@ -19,6 +19,7 @@ async fn submit(service: &FlightQueries) -> FlightInfo {
 
 fn ticket(info: &FlightInfo) -> TicketStatementQuery {
     let endpoint = &info.endpoint[0];
+
     assert!(endpoint.expiration_time.is_none());
     Any::decode(endpoint.ticket.as_ref().unwrap().ticket.clone())
         .unwrap()
@@ -42,6 +43,7 @@ async fn statement_metrics_follow_claim_finish_cancel_and_expiry() {
     // Prometheus counters are process-wide. Other integration tests submit
     // queries concurrently, so take exact snapshots in a fresh process.
     const CHILD: &str = "ARNEB_TEST_FLIGHT_METRICS_CHILD";
+
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -52,6 +54,7 @@ async fn statement_metrics_follow_claim_finish_cancel_and_expiry() {
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
+
         assert!(output.status.success() && log.contains("1 passed"), "{log}");
         return;
     }
@@ -60,7 +63,7 @@ async fn statement_metrics_follow_claim_finish_cancel_and_expiry() {
         let key = format!("arneb_flight_sql_{name} ");
         arneb_common::metrics::render(&[])
             .lines()
-            .find_map(|line| line.strip_prefix(&key))
+            .find_map(|line: &str| line.strip_prefix(&key))
             .unwrap()
             .parse::<u64>()
             .unwrap()
@@ -69,28 +72,36 @@ async fn statement_metrics_follow_claim_finish_cancel_and_expiry() {
     let engine = engine();
     let service = FlightQueries::new(&engine, Limits::default());
     let result = ticket(&submit(&service).await);
+
     assert_eq!(metric("pending_tickets"), 1);
 
     let stream = service.claim(&reader(), &result).unwrap();
+
     assert_eq!(metric("pending_tickets"), 0);
     assert_eq!(metric("active_streams"), 1);
 
     let frames: Vec<_> = stream.try_collect().await.unwrap();
+
     assert_eq!(metric("active_streams"), 0);
     assert_eq!(metric("rows_total"), 1);
     assert_eq!(
         metric("bytes_total"),
-        frames.iter().map(|f| f.encoded_len() as u64).sum::<u64>()
+        frames
+            .iter()
+            .map(|f: &arrow_flight::FlightData| f.encoded_len() as u64)
+            .sum::<u64>()
     );
     assert_eq!(metric("first_batch_seconds_count"), 1);
 
     let metrics = arneb_common::metrics::render(&[]);
+
     for phase in ["queue", "plan", "start", "fetch", "encode", "demand"] {
         let key = format!("arneb_flight_sql_phase_seconds_count{{phase=\"{phase}\"}} ");
+
         assert!(
-            metrics.lines().any(|line| line
+            metrics.lines().any(|line: &str| line
                 .strip_prefix(&key)
-                .is_some_and(|n| n.parse::<usize>().unwrap() > 0)),
+                .is_some_and(|n: &str| n.parse::<usize>().unwrap() > 0)),
             "{key}"
         );
     }
@@ -107,6 +118,7 @@ async fn statement_metrics_follow_claim_finish_cancel_and_expiry() {
     submit(&service).await;
     advance(Duration::from_secs(31)).await;
     drained(&engine).await;
+
     assert_eq!(metric("timeouts_total"), 1);
     assert_eq!(metric("pending_tickets"), 0);
 }
@@ -120,9 +132,10 @@ async fn flight_holds_the_shared_slot_until_the_reader_finishes() {
         .build();
     let service = FlightQueries::new(&engine, Limits::default());
 
-    let port = crate::support::pg_server(crate::support::empty_state(), |server| {
-        server.with_admission(Some(admission.clone()))
-    })
+    let port = crate::support::pg_server(
+        crate::support::empty_state(),
+        |server: arneb_protocol::ProtocolServer| server.with_admission(Some(admission.clone())),
+    )
     .await;
     let pg = crate::support::pg_connect(port, "user=t").await;
 
@@ -172,9 +185,11 @@ async fn tickets_are_opaque_owned_and_single_use() {
     let info = submit(&service).await;
     let first = ticket(&info);
     let second = ticket(&submit(&service).await);
+
     assert_ne!(first.statement_handle, second.statement_handle);
 
     let other = Session::new("other");
+
     assert_eq!(
         service.claim(&other, &first).err().unwrap().code(),
         Code::PermissionDenied
@@ -204,12 +219,14 @@ async fn tickets_are_opaque_owned_and_single_use() {
     );
 
     let frames = service.claim(&reader(), &first).unwrap();
+
     assert_eq!(
         service.claim(&reader(), &first).err().unwrap().code(),
         Code::NotFound
     );
 
     let data: Vec<_> = frames.try_collect().await.unwrap();
+
     assert_eq!(
         arrow_flight::utils::flight_data_to_batches(&data).unwrap(),
         std::slice::from_ref(&*SAMPLE_BATCH)
@@ -221,14 +238,16 @@ async fn tickets_are_opaque_owned_and_single_use() {
 
     service.shutdown().await;
     let queries = engine.query_tracker().list_queries(None);
+
     assert_eq!(queries.len(), 2);
     assert!(queries
         .iter()
-        .all(|q| q.source == "flight_sql" && q.user.as_deref() == Some("reader")));
+        .all(|q: &arneb_scheduler::QueryInfo| q.source == "flight_sql"
+            && q.user.as_deref() == Some("reader")));
 
     let finished = queries
         .iter()
-        .find(|q| q.state == QueryState::Finished)
+        .find(|q: &&arneb_scheduler::QueryInfo| q.state == QueryState::Finished)
         .unwrap();
     assert_eq!(finished.rows, Some(1));
     assert_eq!(engine.query_tracker().active_count(), 0);
@@ -251,10 +270,12 @@ async fn concurrent_claim_has_one_winner() {
 
     let (a, b) = tokio::join!(race(), race());
     let results = [a.unwrap(), b.unwrap()];
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+
+    assert_ne!(results[0].is_ok(), results[1].is_ok());
 
     drop(results);
     drained(&engine).await;
+
     assert_eq!(
         engine.query_tracker().list_queries(None)[0].state,
         QueryState::Cancelled
@@ -280,6 +301,7 @@ async fn expired_and_idle_results_release_capacity() {
 
     let unclaimed = ticket(&submit(&service).await);
     tokio::task::yield_now().await;
+
     assert_eq!(admission.snapshot().running, 1);
     assert_eq!(
         service
@@ -292,6 +314,7 @@ async fn expired_and_idle_results_release_capacity() {
 
     advance(Duration::from_secs(4)).await;
     drained(&engine).await;
+
     assert_eq!(
         service.claim(&reader(), &unclaimed).err().unwrap().code(),
         Code::NotFound
@@ -305,6 +328,7 @@ async fn expired_and_idle_results_release_capacity() {
 
     advance(Duration::from_secs(6)).await;
     drained(&engine).await;
+
     assert_eq!(
         frames.try_next().await.unwrap_err().code(),
         Code::DeadlineExceeded
@@ -379,11 +403,13 @@ async fn queued_read_distinguishes_cancellation_from_failure() {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code(), expected);
+
         if terminal == QueryState::Failed {
             assert_eq!(err.metadata().get("x-arneb-sqlstate").unwrap(), "XX000");
         }
 
         let after = tracker.get_query(&id).unwrap();
+
         assert_eq!(after.state, terminal);
         assert_eq!(after.error, before.error);
         assert_eq!(after.ended, before.ended);
@@ -412,6 +438,7 @@ async fn queued_kill_and_shutdown_release_admission() {
     tokio::pin!(second);
     assert!(futures::poll!(&mut second).is_pending());
     tokio::task::yield_now().await;
+
     assert_eq!(admission.snapshot().queued, 1);
 
     let queued = engine
@@ -428,6 +455,7 @@ async fn queued_kill_and_shutdown_release_admission() {
     assert_eq!(admission.snapshot().queued, 0);
 
     service.shutdown().await;
+
     assert_eq!(first.try_next().await.unwrap_err().code(), Code::Cancelled);
     assert_eq!(admission.snapshot().running, 0);
     assert_eq!(engine.query_tracker().active_count(), 0);
@@ -487,13 +515,16 @@ async fn queued_submission_times_out_before_planning() {
     tokio::pin!(request);
     assert!(futures::poll!(&mut request).is_pending());
     tokio::task::yield_now().await;
+
     assert_eq!(admission.snapshot().queued, 1);
 
     advance(Duration::from_secs(3)).await;
+
     assert_eq!(request.await.unwrap_err().code(), Code::DeadlineExceeded);
     assert_eq!(admission.snapshot().queued, 0);
 
     drop(held);
+
     assert_eq!(engine.query_tracker().active_count(), 0);
 }
 
@@ -513,10 +544,12 @@ async fn dropped_submission_cancels_its_queue_slot() {
         tokio::pin!(request);
         assert!(futures::poll!(&mut request).is_pending());
         tokio::task::yield_now().await;
+
         assert_eq!(admission.snapshot().queued, 1);
     }
 
     drained(&engine).await;
+
     assert_eq!(admission.snapshot().queued, 0);
     assert_eq!(
         engine.query_tracker().list_queries(None)[0].state,
@@ -543,7 +576,7 @@ async fn quotas_are_shared_by_connections_and_isolate_users() {
     let second = service.clone();
     let first = submit(&service).await;
     let second = &second;
-    let request = |name| async move {
+    let request = |name: &'static str| async move {
         second
             .submit(&Session::new(name), SQL, FlightDescriptor::default())
             .await
@@ -566,6 +599,7 @@ async fn quotas_are_shared_by_connections_and_isolate_users() {
 
     request("third").await.unwrap();
     service.shutdown().await;
+
     assert_eq!(engine.query_tracker().active_count(), 0);
 }
 
@@ -605,10 +639,12 @@ async fn cancel_and_disconnect_after_first_frame_release_memory() {
 
         drop(frames);
         drained(&engine).await;
+
         assert_eq!(engine.memory_pool().reserved(), 0);
         assert_eq!(admission.snapshot().running, 0);
 
         let history = engine.query_tracker().list_queries(None);
+
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].state, QueryState::Cancelled);
     }
@@ -628,6 +664,7 @@ async fn statement_deadline_ends_an_active_stream() {
     frames.try_next().await.unwrap().unwrap();
 
     advance(Duration::from_secs(2)).await;
+
     assert_eq!(
         frames.try_next().await.unwrap_err().code(),
         Code::DeadlineExceeded
@@ -670,10 +707,12 @@ async fn worker_failure_reaches_the_wire_before_and_after_data() {
             sink: &mut dyn BatchSink,
         ) -> Result<(), ArnebError> {
             assert!(!sink.can_replay());
+
             if self.send_batch {
                 sink.push(SAMPLE_BATCH.clone());
                 sink.ready().await;
             }
+
             Err(ExecutionError::WorkerLost {
                 worker_id: "w".into(),
                 address: "loopback".into(),
@@ -710,11 +749,32 @@ async fn worker_failure_reaches_the_wire_before_and_after_data() {
         );
 
         let history = state.engine.query_tracker().list_queries(None);
+
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].state, QueryState::Failed);
         assert_eq!(history[0].rows, None);
         assert_eq!(state.engine.memory_pool().reserved(), 0);
     }
+}
+
+#[tokio::test]
+async fn anonymous_query_limit_is_per_connection() {
+    let (port, state) = serve().await;
+    let mut first = FlightSqlServiceClient::new(connect_to(port).await);
+    let mut second = FlightSqlServiceClient::new(connect_to(port).await);
+
+    for _ in 0..Limits::default().per_user {
+        first.execute(SQL.into(), None).await.unwrap();
+    }
+
+    let err = first.execute(SQL.into(), None).await.unwrap_err();
+
+    assert_eq!(Status::from(err).code(), Code::ResourceExhausted);
+    let info = second.execute(SQL.into(), None).await.unwrap();
+
+    assert_eq!(read_batches(&mut second, info).await.len(), 1);
+    drop(first);
+    drained(&state.engine).await;
 }
 
 #[tokio::test]
@@ -732,12 +792,14 @@ async fn same_user_on_another_connection_cannot_claim_or_cancel() {
     assert_eq!(Status::from(err).code(), Code::PermissionDenied);
 
     let err = other.inner_mut().do_get(ticket).await.unwrap_err();
+
     assert_eq!(err.code(), Code::PermissionDenied);
     assert_eq!(read_batches(&mut owner, info).await.len(), 1);
 
     owner.execute(SQL.into(), None).await.unwrap();
     drop(owner);
     drained(&state.engine).await;
+
     assert_eq!(
         state
             .engine
@@ -758,10 +820,12 @@ async fn planning_errors_and_data_errors_retain_sqlstate() {
         .await
         .unwrap_err();
     let denied = Status::from(denied);
+
     assert_eq!(denied.code(), Code::PermissionDenied);
     assert_eq!(denied.metadata().get("x-arneb-sqlstate").unwrap(), "42501");
 
     state.engine.access_rules().replace(None);
+
     for prepare in [true, false] {
         let err = if prepare {
             client
@@ -776,6 +840,7 @@ async fn planning_errors_and_data_errors_retain_sqlstate() {
                 .unwrap_err()
         };
         let status = Status::from(err);
+
         assert_eq!(status.code(), Code::NotFound);
         assert!(status.message().contains("42P01"));
     }
@@ -814,6 +879,7 @@ async fn runtime_and_information_schema_use_the_callers_access_view() {
     ] {
         let info = client.execute(sql.to_owned(), None).await.unwrap();
         let rows = read_batches(&mut client, info).await;
+
         assert_eq!(rows[0].column(0).as_ref(), &arrow::array::Int64Array::from(vec![expected]), "{sql}");
     }
 
@@ -831,6 +897,7 @@ async fn runtime_and_information_schema_use_the_callers_access_view() {
     client.set_header("x-arneb-schema", "default");
     client.set_header("x-arneb-statement-timeout", "invalid");
     let err = client.execute(SQL.into(), None).await.unwrap_err();
+
     assert_eq!(Status::from(err).code(), Code::InvalidArgument);
 }
 

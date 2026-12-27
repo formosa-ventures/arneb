@@ -1,7 +1,7 @@
 //! Public Flight SQL RPCs. Cluster task and exchange RPCs stay on their own listener.
 use super::{
     execution_status, metadata,
-    sessions::{ConnectionSession, FlightSqlSession, Sessions},
+    sessions::{ConnectionSession, FlightSqlSession, PreparedStatement, Sessions},
     FlightQueries, Limits,
 };
 use crate::{BasicAuthenticator, ServerTls};
@@ -17,17 +17,17 @@ use arrow_flight::{
     FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo, PutResult,
     SchemaAsIpc, SchemaResult, Ticket,
 };
-use futures::TryStreamExt;
 use futures::{
     stream::{self, BoxStream},
-    StreamExt,
+    StreamExt, TryStreamExt,
 };
 use prost::Message;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::server::TlsStream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -36,6 +36,60 @@ const CREATE: &str = "CreatePreparedStatement";
 const CLOSE: &str = "ClosePreparedStatement";
 const CANCEL: &str = "CancelFlightInfo";
 const LOGOUT: &str = "CloseSession";
+
+// Keep accepting when every pending peer is idle. Poll completed handshakes
+// first, then replace the oldest incomplete one under pressure. Dropping the
+// incoming stream also closes all pending sockets on shutdown.
+fn tls_incoming(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+) -> impl futures::Stream<Item = std::io::Result<TlsStream<TcpStream>>> {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use tokio::time::{timeout, Timeout};
+
+    const MAX_PENDING: usize = 64;
+    type Handshake = Pin<Box<Timeout<tokio_rustls::Accept<TcpStream>>>>;
+    let mut pending = VecDeque::<Handshake>::new();
+
+    stream::poll_fn(move |cx: &mut Context<'_>| {
+        let mut index = 0;
+
+        while index < pending.len() {
+            match pending[index].as_mut().poll(cx) {
+                Poll::Pending => index += 1,
+                Poll::Ready(result) => {
+                    pending.remove(index);
+
+                    match result {
+                        Ok(Ok(stream)) => return Poll::Ready(Some(Ok(stream))),
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "Flight SQL TLS connection failed")
+                        }
+                        Err(_) => tracing::debug!("Flight SQL TLS handshake timed out"),
+                    }
+                }
+            }
+        }
+
+        match listener.poll_accept(cx) {
+            Poll::Ready(Ok((socket, _))) => {
+                if pending.len() == MAX_PENDING {
+                    pending.pop_front();
+                }
+
+                pending.push_back(Box::pin(timeout(
+                    Duration::from_secs(10),
+                    acceptor.accept(socket),
+                )));
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+}
 
 // Attach a fresh session to each accepted connection, including TLS connections.
 struct ClientIo<T> {
@@ -82,11 +136,9 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ClientIo<T> {
 /// Client Flight SQL endpoint over the same engine as pgwire and Trino.
 #[derive(Clone)]
 pub struct FlightSqlServer {
-    engine: Engine,
     queries: FlightQueries,
     auth: Option<BasicAuthenticator>,
     sessions: Arc<Sessions>,
-    limits: Limits,
 }
 
 fn invalid() -> Status {
@@ -94,20 +146,21 @@ fn invalid() -> Status {
 }
 
 pub(super) fn command(data: &[u8]) -> Result<Command, Status> {
-    Command::try_from(Any::decode(data).map_err(|_| invalid())?).map_err(|_| invalid())
+    Command::try_from(Any::decode(data).map_err(|_: prost::DecodeError| invalid())?)
+        .map_err(|_: arrow::error::ArrowError| invalid())
 }
 
 fn schema_result(schema: &Schema) -> Result<SchemaResult, Status> {
     SchemaAsIpc::new(schema, &Default::default())
         .try_into()
-        .map_err(|_| Status::internal("could not encode schema"))
+        .map_err(|_: arrow::error::ArrowError| Status::internal("could not encode schema"))
 }
 
-fn unpack<T: ProstMessageExt + Default>(data: &[u8]) -> Result<T, Status> {
+pub(super) fn unpack<T: ProstMessageExt + Default>(data: &[u8]) -> Result<T, Status> {
     Any::decode(data)
-        .map_err(|_| invalid())?
+        .map_err(|_: prost::DecodeError| invalid())?
         .unpack::<T>()
-        .map_err(|_| invalid())?
+        .map_err(|_: arrow::error::ArrowError| invalid())?
         .ok_or_else(invalid)
 }
 
@@ -119,21 +172,13 @@ fn no_transaction(transaction: bool) -> Result<(), Status> {
     }
 }
 
-struct Statement {
-    template: Arc<str>,
-    binding: Option<Arc<super::sessions::BoundStatement>>,
-}
-
 impl FlightSqlServer {
     /// Construct one registry shared by all connections to the listener.
     pub fn from_engine(engine: &Engine, auth: Option<BasicAuthenticator>) -> Self {
-        let limits = Limits::default();
         Self {
-            engine: engine.clone(),
-            queries: FlightQueries::new(engine, limits),
+            queries: FlightQueries::new(engine, Limits::default()),
             auth,
             sessions: Default::default(),
-            limits,
         }
     }
 
@@ -148,41 +193,17 @@ impl FlightSqlServer {
         self.sessions.caller(self.auth.as_ref(), request)
     }
 
-    fn statement(
+    fn metadata_schema(
         &self,
-        caller: &FlightSqlSession,
-        cmd: Command,
-        execute: bool,
-    ) -> Result<Statement, Status> {
-        match cmd {
-            Command::CommandStatementQuery(q) => {
-                no_transaction(q.transaction_id.is_some())?;
-                Ok(Statement {
-                    template: q.query.into(),
-                    binding: None,
-                })
-            }
-            Command::CommandPreparedStatementQuery(q) => {
-                let statement =
-                    self.sessions
-                        .with_statement(caller, &q.prepared_statement_handle, |stmt| {
-                            stmt.clone()
-                        })?;
+        session: &arneb_engine::Session,
+        command: Command,
+    ) -> Result<arrow::datatypes::SchemaRef, Status> {
+        self.queries
+            .engine
+            .session_catalogs(session)
+            .map_err(execution_status)?;
 
-                if execute && statement.bound.is_none() && !statement.parameters.fields().is_empty()
-                {
-                    return Err(Status::failed_precondition(
-                        "bind parameters with DoPut before execution",
-                    ));
-                }
-
-                Ok(Statement {
-                    template: statement.template.sql().clone(),
-                    binding: statement.bound,
-                })
-            }
-            _ => Err(Status::unimplemented("unsupported query")),
-        }
+        metadata::schema(command)
     }
 
     /// Serve HTTP/2 on an already bound client port. Password mode requires TLS.
@@ -196,7 +217,6 @@ impl FlightSqlServer {
             return Err("Flight SQL password authentication requires TLS".into());
         }
 
-        let incoming = TcpListenerStream::new(listener);
         let service = FlightServiceServer::new(self.clone());
         let server = tonic::transport::Server::builder().add_service(service);
 
@@ -208,38 +228,27 @@ impl FlightSqlServer {
         let serve = async move {
             if let Some(tls) = tls {
                 let acceptor = tls.flight_sql_acceptor();
-                let incoming = incoming
-                    .map(move |socket| {
-                        let acceptor = acceptor.clone();
-                        async move {
-                            let socket = socket?;
-                            tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket))
-                                .await
-                                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
-                        }
-                    })
-                    .buffer_unordered(64)
-                    .filter_map(|result| async {
-                        match result {
-                            Ok(socket) => Some(Ok::<_, std::io::Error>(socket)),
-                            Err(err) => {
-                                tracing::debug!(error = %err, "Flight SQL TLS connection failed");
-                                None
-                            }
-                        }
-                    });
+                let incoming = tls_incoming(listener, acceptor);
                 server
-                    .serve_with_incoming_shutdown(incoming.map_ok(|io| self.client_io(io)), stopped)
+                    .serve_with_incoming_shutdown(
+                        incoming.map_ok(|io: TlsStream<TcpStream>| self.client_io(io)),
+                        stopped,
+                    )
                     .await
             } else {
+                let incoming = TcpListenerStream::new(listener);
                 server
-                    .serve_with_incoming_shutdown(incoming.map_ok(|io| self.client_io(io)), stopped)
+                    .serve_with_incoming_shutdown(
+                        incoming.map_ok(|io: TcpStream| self.client_io(io)),
+                        stopped,
+                    )
                     .await
             }
         };
 
         tokio::pin!(serve, shutdown);
         let mut reap = tokio::time::interval(Duration::from_secs(60));
+
         loop {
             tokio::select! {
                 result = &mut serve => {
@@ -258,6 +267,7 @@ impl FlightSqlServer {
         if let Ok(result) = drained {
             result?;
         }
+
         Ok(())
     }
 }
@@ -281,7 +291,9 @@ impl FlightService for FlightSqlServer {
         if let Some(auth) = &self.auth {
             let token = self.sessions.login(auth, &req).await?;
             let mut header = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
-                .map_err(|_| Status::internal("invalid session"))?;
+                .map_err(|_: tonic::metadata::errors::InvalidMetadataValue| {
+                    Status::internal("invalid session")
+                })?;
             header.set_sensitive(true);
             response.metadata_mut().insert("authorization", header);
         }
@@ -299,25 +311,41 @@ impl FlightService for FlightSqlServer {
         let desc = req.into_inner();
         let cmd = command(&desc.cmd)?;
 
-        let info = if matches!(
-            cmd,
-            Command::CommandPreparedStatementQuery(_) | Command::CommandStatementQuery(_)
-        ) {
-            let stmt = self.statement(&caller, cmd, true)?;
-            queries
-                .submit_query(&session, stmt.template, stmt.binding, desc)
-                .await?
-        } else {
-            self.engine
-                .session_catalogs(&session)
-                .map_err(execution_status)?;
-            let schema = metadata::schema(cmd)?;
-            let ticket = Ticket::new(desc.cmd.clone());
-            FlightInfo::new()
-                .try_with_schema(&schema)
-                .map_err(|_| Status::internal("metadata schema"))?
-                .with_descriptor(desc)
-                .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+        let info = match cmd {
+            Command::CommandStatementQuery(query) => {
+                no_transaction(query.transaction_id.is_some())?;
+
+                queries.submit(&session, &query.query, desc).await?
+            }
+            Command::CommandPreparedStatementQuery(query) => {
+                let (template, binding) = self.sessions.with_statement(
+                    &caller,
+                    &query.prepared_statement_handle,
+                    |stmt: &mut PreparedStatement| {
+                        if stmt.bound.is_none() && !stmt.parameters.fields().is_empty() {
+                            return Err(Status::failed_precondition(
+                                "bind parameters with DoPut before execution",
+                            ));
+                        }
+
+                        Ok((stmt.template.sql().clone(), stmt.bound.clone()))
+                    },
+                )??;
+
+                queries
+                    .submit_query(&session, template, binding, desc)
+                    .await?
+            }
+            _ => {
+                let schema = self.metadata_schema(&session, cmd)?;
+                let ticket = Ticket::new(desc.cmd.clone());
+
+                FlightInfo::new()
+                    .try_with_schema(&schema)
+                    .map_err(|_: arrow::error::ArrowError| Status::internal("metadata schema"))?
+                    .with_descriptor(desc)
+                    .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+            }
         };
 
         Ok(Response::new(info))
@@ -333,16 +361,21 @@ impl FlightService for FlightSqlServer {
         let cmd = command(&req.get_ref().cmd)?;
 
         let schema = match cmd {
-            Command::CommandStatementQuery(_) | Command::CommandPreparedStatementQuery(_) => {
-                let stmt = self.statement(&caller, cmd, false)?;
-                queries.describe(&session, &stmt.template, 0).await?.0
+            Command::CommandStatementQuery(query) => {
+                no_transaction(query.transaction_id.is_some())?;
+
+                queries.describe(&session, &query.query, 0).await?.0
             }
-            _ => {
-                self.engine
-                    .session_catalogs(&session)
-                    .map_err(execution_status)?;
-                metadata::schema(cmd)?
+            Command::CommandPreparedStatementQuery(query) => {
+                let template = self.sessions.with_statement(
+                    &caller,
+                    &query.prepared_statement_handle,
+                    |stmt: &mut PreparedStatement| stmt.template.sql().clone(),
+                )?;
+
+                queries.describe(&session, &template, 0).await?.0
             }
+            _ => self.metadata_schema(&session, cmd)?,
         };
 
         Ok(Response::new(schema_result(&schema)?))
@@ -355,6 +388,7 @@ impl FlightService for FlightSqlServer {
 
         if let Command::TicketStatementQuery(ticket) = cmd {
             let output = self.queries.scoped(&caller).claim(&session, &ticket)?;
+
             return Ok(Response::new(output));
         }
 
@@ -362,14 +396,14 @@ impl FlightService for FlightSqlServer {
             .scoped(&caller)
             .with_deadline(async {
                 let resources =
-                    FlightQueries::admit(&self.engine, "Flight SQL metadata", None).await?;
+                    FlightQueries::admit(&self.queries.engine, "Flight SQL metadata", None).await?;
 
                 metadata::fetch(
-                    &self.engine,
+                    &self.queries.engine,
                     &session,
                     cmd,
                     resources.pool,
-                    self.limits.frame_bytes,
+                    self.queries.limits.frame_bytes,
                 )
                 .await
                 .map(Response::new)
@@ -392,7 +426,7 @@ impl FlightService for FlightSqlServer {
                 no_transaction(query.transaction_id.is_some())?;
 
                 let template = arneb_engine::ParameterTemplate::parse(&query.query)
-                    .map_err(|e| execution_status(e.into()))?;
+                    .map_err(|e: arneb_common::error::ParseError| execution_status(e.into()))?;
                 let (schema, parameters) = queries
                     .describe(&session, template.sql(), template.count())
                     .await?;
@@ -400,6 +434,7 @@ impl FlightService for FlightSqlServer {
                 let dataset_schema = schema_result(&schema)?.schema;
                 let parameter_schema = schema_result(&parameters)?.schema;
                 let id = self.sessions.prepare(&caller, template, parameters)?;
+
                 Some(
                     ActionCreatePreparedStatementResult {
                         prepared_statement_handle: id.as_bytes().to_vec().into(),
@@ -417,20 +452,23 @@ impl FlightService for FlightSqlServer {
                 None
             }
             CANCEL => {
-                let request =
-                    CancelFlightInfoRequest::decode(action.body).map_err(|_| invalid())?;
+                let request = CancelFlightInfoRequest::decode(action.body)
+                    .map_err(|_: prost::DecodeError| invalid())?;
+
                 Some(queries.cancel(&session, request).await?.encode_to_vec())
             }
             LOGOUT => {
                 self.sessions.logout(&caller);
                 queries.stop_queries(Some(caller.owner)).await;
+
                 Some(Vec::new())
             }
             _ => return Err(Status::unimplemented("unsupported Flight SQL action")),
         };
 
         Ok(Response::new(
-            stream::iter(result.map(|b| Ok(arrow_flight::Result { body: b.into() }))).boxed(),
+            stream::iter(result.map(|b: Vec<u8>| Ok(arrow_flight::Result { body: b.into() })))
+                .boxed(),
         ))
     }
 
@@ -441,12 +479,16 @@ impl FlightService for FlightSqlServer {
         self.caller(&req)?;
 
         Ok(Response::new(
-            stream::iter([CREATE, CLOSE, CANCEL, LOGOUT].into_iter().map(|name| {
-                Ok(ActionType {
-                    r#type: name.into(),
-                    description: name.into(),
-                })
-            }))
+            stream::iter(
+                [CREATE, CLOSE, CANCEL, LOGOUT]
+                    .into_iter()
+                    .map(|name: &str| {
+                        Ok(ActionType {
+                            r#type: name.into(),
+                            description: name.into(),
+                        })
+                    }),
+            )
             .boxed(),
         ))
     }
@@ -456,6 +498,7 @@ impl FlightService for FlightSqlServer {
         req: Request<Criteria>,
     ) -> Result<Response<Self::ListFlightsStream>, Status> {
         self.caller(&req)?;
+
         Err(Status::unimplemented("list flights"))
     }
 
@@ -464,6 +507,7 @@ impl FlightService for FlightSqlServer {
         req: Request<FlightDescriptor>,
     ) -> Result<Response<PollInfo>, Status> {
         self.caller(&req)?;
+
         Err(Status::unimplemented("poll flight info"))
     }
 
@@ -474,16 +518,18 @@ impl FlightService for FlightSqlServer {
         let caller = self.caller(&req)?;
 
         tokio::time::timeout(
-            self.limits.idle_timeout,
+            self.queries.limits.idle_timeout,
             super::parameters::upload_parameters(
                 &self.sessions,
                 &caller,
                 req.into_inner(),
-                self.engine.statement_memory_pool(),
+                self.queries.engine.statement_memory_pool(),
             ),
         )
         .await
-        .map_err(|_| Status::deadline_exceeded("parameter upload timed out"))??;
+        .map_err(|_: tokio::time::error::Elapsed| {
+            Status::deadline_exceeded("parameter upload timed out")
+        })??;
 
         Ok(Response::new(stream::empty().boxed()))
     }
@@ -493,6 +539,7 @@ impl FlightService for FlightSqlServer {
         req: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoExchangeStream>, Status> {
         self.caller(&req)?;
+
         Err(Status::unimplemented("exchange"))
     }
 }
@@ -528,6 +575,7 @@ mod tests {
         {
             let mut first = FlightSqlServiceClient::new(endpoint.connect().await.unwrap());
             let _unclosed = first.prepare("SELECT 1".into(), None).await.unwrap();
+
             assert_eq!(sessions.count(), 2);
         }
 

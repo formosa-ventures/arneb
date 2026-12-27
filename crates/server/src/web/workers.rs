@@ -398,7 +398,7 @@ impl ManageAction for WorkerAction {
 /// `GET /api/v2/workers` query parameters.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+pub(super) struct ListParams {
     limit: Option<usize>,
 }
 
@@ -988,6 +988,7 @@ mod tests {
             user: "root".into(),
             via: crate::web::auth::AuthVia::Basic,
             oauth_expires_ms: None,
+            read_only_token: None,
         };
         let (inside_tx, inside_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

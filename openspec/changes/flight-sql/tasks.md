@@ -22,9 +22,8 @@
 - [x] 3.5 Compare streaming and replayable reads on a two-worker coordinator after registry-injected worker loss.
 - [x] 3.6 Check scalar cardinality, list frame reconstruction and gRPC status mapping.
 
-The [verification record and known limits](design.md#verification-on-2026-12-18)
-cover the focused test run, conservative IPC reservations and the default
-executor's collecting behavior.
+The [design](design.md#verification) covers regression cases, IPC reservations
+and the default executor's collecting behavior.
 
 ## 4. Query lifecycle and cancellation
 

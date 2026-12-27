@@ -586,7 +586,7 @@ fn avg_value(count: i64, sum: f64, sum_decimal: i128, decimal: Option<(u8, i8)>)
 }
 
 /// `n / d` rounded half away from zero (Trino's decimal AVG rounding).
-fn div_round_half_up(n: i128, d: i128) -> i128 {
+pub(crate) fn div_round_half_up(n: i128, d: i128) -> i128 {
     let (q, r) = (n / d, n % d);
     if 2 * r.abs() >= d {
         q + n.signum()

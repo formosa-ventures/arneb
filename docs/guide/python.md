@@ -22,6 +22,20 @@ cells.
 
 ## Install
 
+The package is not on PyPI yet. Until it is, install a wheel from a
+[release](https://github.com/formosa-ventures/arneb/releases) that lists
+them (`arneb-<version>-cp311-abi3-<platform>.whl`; the Linux wheels need
+glibc 2.28 or newer), or build it from a checkout, which needs a Rust
+toolchain:
+
+```bash
+pip install https://github.com/formosa-ventures/arneb/releases/download/<tag>/<wheel file>
+pip install 'arneb[pandas] @ https://github.com/formosa-ventures/arneb/releases/download/<tag>/<wheel file>'
+pip install ./python            # builds the wheel with maturin, then installs it
+```
+
+Once it is on PyPI:
+
 ```bash
 pip install arneb               # the engine, DB-API and the remote client
 pip install 'arneb[pandas]'     # + pyarrow and pandas, for .df()
@@ -32,18 +46,20 @@ The package follows CPython's end of life: it supports every CPython that
 is not past it (3.11 to 3.15 today). A new version is added when it is
 released, and one is dropped in the next minor release after its end of
 life. One wheel per platform serves them all (`abi3`). Wheels are
-built for macOS (arm64, x86_64) and Linux (x86_64, aarch64). Until the
-package is on PyPI, build it from a checkout (it needs a Rust toolchain):
-
-```bash
-pip install ./python            # builds the wheel with maturin, then installs it
-```
+built for macOS (arm64, x86_64) and Linux (x86_64, aarch64).
 
 ## Querying
 
-- **`arneb.connect(memory_limit=None, file_roots=None, read_only=False)`**
-  opens an engine with no tables. Its tables live as long as the
-  connection.
+- **`arneb.connect(memory_limit=None, file_roots=None, read_only=False, *, database=None)`**
+  opens an engine. Without `database` it has no tables, and the tables it
+  makes live as long as the connection.
+  - `database` is a directory: the tables `CREATE TABLE`, CTAS, `INSERT`,
+    `DELETE` and `DROP TABLE` change are kept there as Parquet files plus a
+    manifest, and are there the next time (`arneb.connect(database="analytics.arneb")`).
+    It is created when nothing is there. One connection may write it at a
+    time; with `read_only=True` any number may read it while none writes.
+    Opening fails at once while it is taken. See
+    [Databases on disk](/guide/embedding#databases-on-disk).
   - `memory_limit` caps the bytes its statements may hold at once. Joins,
     aggregations and sorts spill to disk to stay under it.
   - `file_roots` limits the files queries may read or write directly to
@@ -52,8 +68,8 @@ pip install ./python            # builds the wheel with maturin, then installs i
 - **`conn.sql(query, params=None)`** runs one statement and returns a
   `Result`. Queries can read files directly with `read_parquet`, `read_csv`,
   `read_json` or `FROM 'path'` (see [Reading files](/sql/files)). DDL and
-  DML (`CREATE TABLE`, `INSERT`, `COPY ... TO`) work on the connection's
-  in-memory tables.
+  DML (`CREATE TABLE`, `INSERT`, `COPY ... TO`) work on the database's
+  tables, or the connection's in-memory tables without one.
 - **`params`** is a list or tuple bound to the `?` placeholders (`$1`,
   `$2`, ... also work). Each value becomes a typed SQL literal, so a string
   stays one value whatever it contains. `None`, `bool`, `int`, `float`,

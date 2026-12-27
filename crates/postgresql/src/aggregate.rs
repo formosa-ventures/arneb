@@ -194,7 +194,21 @@ mod tests {
 
     #[test]
     fn aggregate_result_types_match_postgres_wire_types() {
+        let decimal = |precision| DataType::Decimal128 {
+            precision,
+            scale: 2,
+        };
         let cases = [
+            // A cluster asks for the SUM and COUNT of a DECIMAL AVG, never
+            // for the AVG: PostgreSQL returns more digits than Arneb.
+            ("AVG", "numeric", decimal(12), decimal(12), None),
+            (
+                "SUM",
+                "numeric",
+                decimal(12),
+                decimal(38),
+                Some(("pg_catalog.sum(\"x\")", "numeric")),
+            ),
             (
                 "SUM",
                 "int2",

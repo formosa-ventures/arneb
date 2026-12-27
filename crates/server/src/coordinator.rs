@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::identifiers::{QueryId, StageId, TaskId};
+use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::DynamicFilterId;
 use arneb_planner::LogicalPlan;
@@ -19,6 +20,7 @@ use async_trait::async_trait;
 use arneb_execution::ExecutionContext;
 
 use crate::fragment_pruning::prune_fragment_tree;
+use crate::plan_json;
 
 /// The first task failure of each running distributed query, as its
 /// workers report it (`report_task_failure`). Without it the coordinator
@@ -174,15 +176,17 @@ impl QueryCoordinator {
         exec_ctx: &ExecutionContext,
     ) -> Result<String, ExecutionError> {
         let (workers, _in_flight, mut fragmenter) = self.schedule_attempt(exec_ctx)?;
-        let mut root = fragmenter.fragment(plan);
-        prune_fragment_tree(&mut root);
-        let mut out = format!(
-            "Distributed plan: {} stage(s) on {} worker(s)\n",
-            count_fragments(&root),
-            workers.len()
-        );
-        write_stage(&root, &mut out);
-        Ok(out)
+        Ok(with_planning_stack(|| {
+            let mut root = fragmenter.fragment(plan);
+            prune_fragment_tree(&mut root);
+            let mut out = format!(
+                "Distributed plan: {} stage(s) on {} worker(s)\n",
+                count_fragments(&root),
+                workers.len()
+            );
+            write_stage(&root, &mut out);
+            out
+        }))
     }
 
     /// Check if distributed execution is available (workers registered).
@@ -250,8 +254,8 @@ impl QueryCoordinator {
     }
 
     /// [`Self::execute`] that pushes the root stage's batches into `sink` as
-    /// they arrive instead of collecting them. A re-run after a lost worker
-    /// first resets the sink, so no row is kept twice.
+    /// they arrive. Wait for sink capacity after each batch. Only replayable
+    /// reads can retry after worker loss, and each retry resets the sink.
     pub async fn execute_into(
         &self,
         plan: LogicalPlan,
@@ -260,7 +264,7 @@ impl QueryCoordinator {
     ) -> Result<(), ExecutionError> {
         let retry = self
             .retry
-            .filter(|_| sink.can_replay() && !plan.writes_data());
+            .filter(|_: &QueryRetry| sink.can_replay() && !plan.writes_data());
 
         // Attempts run sequentially. The root may wait for downstream
         // capacity while holding the exclusive borrow of its sink.
@@ -313,7 +317,7 @@ impl QueryCoordinator {
         // ends, so a drain sees when they are done (manage-api D8); a retry
         // is a new attempt and schedules again.
         let (workers, _in_flight, mut fragmenter) = self.schedule_attempt(exec_ctx)?;
-        let mut root_fragment = fragmenter.fragment(plan.clone());
+        let mut root_fragment = with_planning_stack(|| fragmenter.fragment(plan.clone()));
 
         // Cross-fragment column pruning (2026-05-26): for each
         // ExchangeNode in the parent plan, push a Projection into the
@@ -328,7 +332,7 @@ impl QueryCoordinator {
         // dist-mxn-nested-joins T2 (2026-06-05): env-gated fragment-tree dump.
         if fragments_traced() {
             eprintln!("[FRAGTRACE] === query {query_id} fragment tree (post-prune) ===");
-            trace_fragment_tree(&root_fragment);
+            with_planning_stack(|| trace_fragment_tree(&root_fragment));
             eprintln!("[FRAGTRACE] === end fragment tree ===");
         }
 
@@ -343,7 +347,7 @@ impl QueryCoordinator {
             workers.iter().map(|w| flight_address(&w.address)).collect(),
         );
 
-        let num_fragments = count_fragments(&root_fragment);
+        let num_fragments = with_planning_stack(|| count_fragments(&root_fragment));
         tracing::info!(
             query_id = %query_id,
             workers = workers.len(),
@@ -542,7 +546,10 @@ impl QueryCoordinator {
             // we'd silently lose N-1 partitions of the final result.
             let physical_plan: Arc<dyn arneb_execution::ExecutionPlan> =
                 if physical_plan.output_partitioning().partition_count() > 1 {
-                    Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
+                    Arc::new(
+                        arneb_execution::CoalescePartitionsExec::new(physical_plan)
+                            .with_memory_pool(Arc::clone(coord_ctx.memory_pool())),
+                    )
                 } else {
                     physical_plan
                 };
@@ -863,15 +870,17 @@ fn serialize_fragment_plan(
     let failed = |e: serde_json::Error| {
         ExecutionError::InvalidOperation(format!("plan serialization failed: {e}"))
     };
-    let plan_json = serde_json::to_string(root).map_err(failed)?;
-    let version = match version {
-        Some(v) => {
-            let plan: serde_json::Value = serde_json::from_str(&plan_json).map_err(failed)?;
-            Some(scanned_catalog_version(v, &plan))
-        }
-        None => None,
-    };
-    Ok((plan_json, version))
+    with_planning_stack(|| {
+        let plan_json = plan_json::to_json(root).map_err(failed)?;
+        let version = match version {
+            Some(v) => {
+                let plan: serde_json::Value = plan_json::from_json(&plan_json).map_err(failed)?;
+                Some(scanned_catalog_version(v, &plan))
+            }
+            None => None,
+        };
+        Ok((plan_json, version))
+    })
 }
 
 /// A worker's Flight address with its scheme.
@@ -1014,7 +1023,7 @@ async fn execute_child_on_worker(
     // early-stop (a Limit-rooted consumer); every other operator drains fully.
     let child_must_drain = !fragment.root.may_stop_input_early();
     for child in &fragment.source_fragments {
-        Box::pin(execute_child_on_worker(
+        step_with_room(Box::pin(execute_child_on_worker(
             child,
             workers,
             registry,
@@ -1023,7 +1032,7 @@ async fn execute_child_on_worker(
             child_must_drain,
             task_count,
             catalog_version.clone(),
-        ))
+        )))
         .await?;
     }
 
@@ -1324,10 +1333,13 @@ fn collect_df_producers(
     worker_count: usize,
 ) -> Vec<DfProducer> {
     let mut out = Vec::new();
-    visit_fragments(root, &mut |f| {
-        let tc = effective_task_count_for_fragment(f, worker_count, data_parallel_scan_enabled());
-        let join_tc = join_df_task_count_for_fragment(f, tc);
-        collect_producers_from_plan(&f.root, f.id, tc, join_tc, &mut out);
+    with_planning_stack(|| {
+        visit_fragments(root, &mut |f| {
+            let tc =
+                effective_task_count_for_fragment(f, worker_count, data_parallel_scan_enabled());
+            let join_tc = join_df_task_count_for_fragment(f, tc);
+            collect_producers_from_plan(&f.root, f.id, tc, join_tc, &mut out);
+        })
     });
     out
 }
@@ -1346,8 +1358,10 @@ fn join_df_task_count_for_fragment(fragment: &arneb_planner::PlanFragment, task_
 /// containing the scan.
 fn collect_df_consumers(root: &arneb_planner::PlanFragment) -> Vec<DfConsumer> {
     let mut out = Vec::new();
-    visit_fragments(root, &mut |f| {
-        collect_consumers_from_plan(&f.root, f.id, &mut out);
+    with_planning_stack(|| {
+        visit_fragments(root, &mut |f| {
+            collect_consumers_from_plan(&f.root, f.id, &mut out);
+        })
     });
     out
 }
@@ -1702,39 +1716,14 @@ fn plan_node_label(plan: &LogicalPlan) -> String {
     format!("{base} «w={}»", plan.schema().len())
 }
 
-/// Children of a logical-plan node, stopping the descent at the
-/// ExchangeNode fragment boundary (its child belongs to another fragment).
-fn plan_node_children(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
-    use LogicalPlan as L;
-    match plan {
-        L::TableScan { .. } | L::ExchangeNode { .. } | L::OneRow => vec![],
-        L::Projection { input, .. }
-        | L::Filter { input, .. }
-        | L::Sort { input, .. }
-        | L::Limit { input, .. }
-        | L::Distinct { input }
-        | L::Aggregate { input, .. }
-        | L::RollupAggregate { input, .. }
-        | L::PartialAggregate { input, .. }
-        | L::FinalAggregate { input, .. }
-        | L::Window { input, .. }
-        | L::ProjectSet { input, .. }
-        | L::AssignUniqueId { input, .. } => vec![input.as_ref()],
-        L::Join { left, right, .. }
-        | L::SemiJoin { left, right, .. }
-        | L::AntiJoin { left, right, .. } => vec![left.as_ref(), right.as_ref()],
-        L::UnionAll { inputs } => inputs.iter().collect(),
-        _ => vec![],
-    }
-}
-
 fn write_plan_outline(plan: &LogicalPlan, depth: usize, out: &mut String) {
     out.push_str(&format!(
         "\n[FRAGTRACE]      {}{}",
         "  ".repeat(depth),
         plan_node_label(plan)
     ));
-    for child in plan_node_children(plan) {
+
+    for child in arneb_planner::plan_children(plan) {
         write_plan_outline(child, depth + 1, out);
     }
 }
@@ -1809,6 +1798,10 @@ impl DistributedExecutor for QueryCoordinator {
 
     fn has_workers(&self) -> bool {
         self.has_workers()
+    }
+
+    fn dynamic_filtering(&self) -> bool {
+        crate::dynamic_filter::distributed_df_enabled()
     }
 
     fn explain(
@@ -3140,7 +3133,7 @@ mod explain_on_a_cluster {
             schema,
             vec![
                 Arc::new(Int64Array::from(
-                    (0..rows).map(|i| i % 10).collect::<Vec<_>>(),
+                    (0..rows).map(|i: i64| i % 10).collect::<Vec<_>>(),
                 )),
                 Arc::new(Int64Array::from((0..rows).collect::<Vec<_>>())),
             ],
@@ -3155,7 +3148,7 @@ mod explain_on_a_cluster {
             vec![column("k"), column("v")],
             (0..batch.num_rows())
                 .step_by(8192)
-                .map(|i| batch.slice(i, 8192.min(batch.num_rows() - i)))
+                .map(|i: usize| batch.slice(i, 8192.min(batch.num_rows() - i)))
                 .collect(),
         ));
         let mem_schema = Arc::new(MemorySchema::new());
@@ -3303,6 +3296,7 @@ mod explain_on_a_cluster {
                         arneb_engine::SqlDialect::Trino,
                     )
                     .await?;
+
                     Ok(rows)
                 } else {
                     let query = engine
@@ -3359,6 +3353,7 @@ mod explain_on_a_cluster {
             .unwrap();
         let mut stream = query.execute().await.unwrap();
         let first = stream.try_next().await.unwrap().unwrap();
+
         assert!((1..131072).contains(&first.num_rows()));
 
         // The root is paused at the sink. Let its worker watch become due
@@ -3391,6 +3386,7 @@ mod explain_on_a_cluster {
             .await
             .unwrap();
         let err = query.execute().await.err().unwrap();
+
         assert!(err.to_string().contains("at most one row"), "{err}");
         assert!(cluster.tasks.load(Ordering::SeqCst) > 0);
 
@@ -3400,6 +3396,7 @@ mod explain_on_a_cluster {
             .unwrap();
         let mut rows = query.execute().await.unwrap();
         let first = rows.try_next().await.unwrap().unwrap();
+
         assert_eq!(first.column(0).as_ref(), &Int64Array::from(vec![0]));
         assert!(rows.try_next().await.unwrap().is_none());
     }
@@ -3422,6 +3419,7 @@ mod explain_on_a_cluster {
 
         let mut values = vec![];
         let mut batches = 0;
+
         while let Some(batch) = stream.try_next().await.unwrap() {
             batches += 1;
             let v = batch
@@ -3430,6 +3428,7 @@ mod explain_on_a_cluster {
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             values.extend_from_slice(v.values());
+
             if batches == 1 {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }

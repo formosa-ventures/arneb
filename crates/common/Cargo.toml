@@ -19,6 +19,7 @@ uuid.workspace = true
 # `Location` type for source-position-bearing errors. No heavy transitive deps.
 sqlparser.workspace = true
 codespan-reporting = "0.13"
+stacker.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

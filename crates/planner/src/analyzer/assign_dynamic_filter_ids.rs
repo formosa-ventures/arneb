@@ -146,7 +146,7 @@ fn rewrite(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> LogicalPlan {
 fn recurse_children(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> LogicalPlan {
     use LogicalPlan as L;
     match plan {
-        L::TableScan { .. } | L::ExchangeNode { .. } | L::OneRow => plan,
+        L::TableScan { .. } | L::ExchangeNode { .. } | L::EmptyRelation { .. } | L::OneRow => plan,
         L::Projection {
             input,
             exprs,
@@ -449,6 +449,19 @@ fn df_through_joins_enabled() -> bool {
         );
         enabled
     })
+}
+
+/// Whether [`tag_consumer`] finds the `TableScan` that produces the column
+/// at `idx` in `plan`'s output, i.e. whether a join on that column gets a
+/// consumer on the scan.
+pub(crate) fn column_traces_to_scan(plan: &LogicalPlan, idx: usize) -> bool {
+    tag_consumer(
+        plan.clone(),
+        idx,
+        arneb_common::DynamicFilterId(0),
+        String::new(),
+    )
+    .is_ok()
 }
 
 /// Tries to attach a [`DynamicFilterConsumer`] annotation to the

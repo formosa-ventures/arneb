@@ -259,6 +259,7 @@ fn collect_decimal_carry_and_blocks(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow => {}
     }
 }

@@ -44,13 +44,23 @@ impl Connection {
 
     /// See [`crate::Connection::open_in_memory_with`].
     pub fn open_in_memory_with(options: OpenOptions) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("arneb-embedded")
-            .enable_all()
-            .build()
-            .map_err(|e| crate::Error::Invalid(format!("cannot start a runtime: {e}")))?;
+        let runtime = runtime()?;
         Ok(Self {
             inner: crate::Connection::open_in_memory_with(options)?,
+            runtime: Arc::new(runtime),
+        })
+    }
+
+    /// See [`crate::Connection::open`].
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::open_with(path, OpenOptions::default())
+    }
+
+    /// See [`crate::Connection::open_with`].
+    pub fn open_with(path: impl AsRef<std::path::Path>, options: OpenOptions) -> Result<Self> {
+        let runtime = runtime()?;
+        Ok(Self {
+            inner: crate::Connection::open_with(path, options)?,
             runtime: Arc::new(runtime),
         })
     }
@@ -131,4 +141,13 @@ impl Statement {
     pub fn query(&self, params: &[Value]) -> Result<QueryResult> {
         self.runtime.block_on(self.inner.query(params))
     }
+}
+
+/// The private runtime of a blocking connection: one thread per core.
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_name("arneb-embedded")
+        .enable_all()
+        .build()
+        .map_err(|e| crate::Error::Invalid(format!("cannot start a runtime: {e}")))
 }

@@ -22,6 +22,7 @@ pub mod numeric_cast;
 pub mod pg_numeric;
 pub mod pg_oid;
 pub mod pg_settings;
+pub mod stack;
 pub mod stream;
 pub mod suggest;
 pub mod timestamp_text;

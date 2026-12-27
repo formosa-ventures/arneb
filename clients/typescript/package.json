@@ -1,0 +1,26 @@
+{
+  "name": "@arneb/client",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A typed TypeScript client for Arneb's /api/v2, generated from its OpenAPI document.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "generate": "openapi-typescript ../../docs/public/openapi.json -o src/schema.d.ts",
+    "check:generated": "openapi-typescript ../../docs/public/openapi.json -o .schema-check.d.ts && diff -u src/schema.d.ts .schema-check.d.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "openapi-fetch": "0.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

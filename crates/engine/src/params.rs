@@ -3,7 +3,11 @@
 use arneb_sql_parser::DollarPlaceholder;
 
 fn highest_index(positions: &[DollarPlaceholder]) -> usize {
-    positions.iter().map(|p| p.number).max().unwrap_or(0)
+    positions
+        .iter()
+        .map(|p: &DollarPlaceholder| p.number)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Substitute `$1`, `$2`, ... placeholders with parameter values, each
@@ -47,7 +51,7 @@ impl ParameterTemplate {
         sql: std::sync::Arc<str>,
         positions: Vec<DollarPlaceholder>,
     ) -> Result<Self, arneb_common::error::ParseError> {
-        if positions.iter().any(|p| p.number == 0) {
+        if positions.iter().any(|p: &DollarPlaceholder| p.number == 0) {
             return Err(arneb_common::error::ParseError::InvalidSyntax(
                 "parameter indices start at 1".into(),
             ));
@@ -82,11 +86,13 @@ impl ParameterTemplate {
         reserve: impl FnOnce(usize) -> Result<(), E>,
     ) -> Result<String, E> {
         let mut size = self.sql.len();
+
         for p in &self.positions {
-            if let Some(value) = p.number.checked_sub(1).and_then(|i| values.get(i)) {
+            if let Some(value) = values.get(p.number - 1) {
                 size = (size - p.range.len()).saturating_add(value.len());
             }
         }
+
         reserve(size)?;
 
         Ok(render(&self.sql, &self.positions, values, size))
@@ -105,7 +111,7 @@ fn render(
         let Some(literal) = placeholder
             .number
             .checked_sub(1)
-            .and_then(|i| params.get(i))
+            .and_then(|i: usize| params.get(i))
         else {
             continue;
         };
@@ -132,6 +138,7 @@ mod tests {
     #[test]
     fn numbered_template_reuses_positions_without_normalizing_question_marks() {
         let query = ParameterTemplate::numbered("SELECT $2, ?, $1, $2, '$8' /* $5 */").unwrap();
+
         assert_eq!(query.count(), 2);
 
         for value in ["1", "'$2'", "NULL"] {
@@ -149,13 +156,14 @@ mod tests {
     #[test]
     fn cached_bindings_reserve_the_exact_rendered_size() {
         let template = ParameterTemplate::parse("SELECT $2, $1, $2, '$2'").unwrap();
+
         assert_eq!(template.count(), 2);
 
         for value in ["0", "'é'", "'$1'"] {
             let args = vec![value.to_string(), "42".into()];
             let expected = bind_parameters(template.sql(), &args);
             let sql = template
-                .bind(&args, |size| {
+                .bind(&args, |size: usize| {
                     assert_eq!(size, expected.len());
                     Ok::<_, ()>(())
                 })

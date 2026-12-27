@@ -20,12 +20,14 @@ use std::task::{Context, Poll};
 
 use arneb_common::error::ExecutionError;
 use arneb_common::memory_profile::LiveBytesGuard;
+use arneb_common::stack::with_room;
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
 use arrow::array::{
     cast::AsArray, Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray, UInt32Array,
+    Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, RecordBatchOptions, StringArray,
+    UInt32Array,
 };
 use arrow::compute;
 use arrow::datatypes::{
@@ -3305,6 +3307,10 @@ impl arneb_common::stream::RecordBatchStream for SemiAsyncBatchStream {
 /// passing its index. Used for column-pruning analysis (find which
 /// columns the residual touches) without allocating a result vector.
 fn collect_column_indices<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
+    with_room(|| collect_column_indices_of_node(expr, cb))
+}
+
+fn collect_column_indices_of_node<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
     match expr {
         PlanExpr::Column { index, .. } => cb(*index),
         PlanExpr::Literal { .. } | PlanExpr::Parameter { .. } => {}
@@ -3380,6 +3386,13 @@ fn collect_column_indices<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
 /// to its mapped value if present in `remap`, leaving anything not in
 /// the map untouched.
 fn remap_column_indices(
+    expr: PlanExpr,
+    remap: &std::collections::HashMap<usize, usize>,
+) -> PlanExpr {
+    with_room(|| remap_column_indices_of_node(expr, remap))
+}
+
+fn remap_column_indices_of_node(
     expr: PlanExpr,
     remap: &std::collections::HashMap<usize, usize>,
 ) -> PlanExpr {
@@ -3525,7 +3538,8 @@ fn remap_column_indices(
 
 /// Project a record batch down to the given column indices (in
 /// order). Used to shrink the right side of a SemiJoin residual to
-/// just the columns the predicate reads.
+/// just the columns the predicate reads. A predicate that reads none
+/// of them leaves a batch with no column, which keeps its row count.
 fn project_record_batch(
     batch: &RecordBatch,
     indices: &[usize],
@@ -3538,7 +3552,8 @@ fn project_record_batch(
         cols.push(batch.column(i).clone());
     }
     let schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, cols)
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema, cols, &options)
         .map_err(|e| ExecutionError::InvalidOperation(format!("project right batch: {e}")))
 }
 
@@ -5614,6 +5629,55 @@ mod tests {
             "partitioned-semi-spill SEMI with-residual must match baseline"
         );
         assert_eq!(baseline, vec![3, 5, 7]);
+    }
+
+    /// A residual that reads only the left row (`k < 6`) leaves no right
+    /// column to keep beside the key. In memory and on both spill paths.
+    #[tokio::test]
+    async fn residual_on_the_left_row_alone_needs_no_right_column() {
+        let left = vec![one_col_batch((1..=10).collect())];
+        let right: Vec<RecordBatch> = [3, 5, 7]
+            .into_iter()
+            .map(|hit| one_col_batch((hit * 1000..hit * 1000 + 100).chain([hit]).collect()))
+            .collect();
+        let key = PlanExpr::Column {
+            index: 0,
+            name: "k".to_string(),
+            span: None,
+        };
+        let residual = PlanExpr::BinaryOp {
+            left: Box::new(key.clone()),
+            op: arneb_sql_parser::ast::BinaryOp::Lt,
+            right: Box::new(PlanExpr::Literal {
+                value: arneb_common::types::ScalarValue::Int32(6),
+                span: None,
+            }),
+            span: None,
+        };
+        for (anti, want) in [(false, vec![3, 5]), (true, vec![1, 2, 4, 6, 7, 8, 9, 10])] {
+            for limit in [usize::MAX, 2048] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+                let (l, r) = (
+                    scan_of_batches("L", left.clone()),
+                    scan_of_batches("R", right.clone()),
+                );
+                let residual = Some(residual.clone());
+                let join = SemiJoinExec::new(l, r, key.clone(), key.clone(), residual, anti, pool);
+                let stream = join.execute(0).await.expect("execute ok");
+                let mut got: Vec<i32> = Vec::new();
+                for b in &collect_stream(stream).await.expect("collect ok") {
+                    let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                    got.extend(col.values());
+                }
+                got.sort();
+                assert_eq!(got, want, "anti={anti} limit={limit}");
+            }
+            let (left, right) = (left.clone(), right.clone());
+            let (baseline, partitioned) =
+                run_partitioned_spill_case(left, right, Some(residual.clone()), anti, 2048).await;
+            assert_eq!(baseline, want, "anti={anti}, baseline");
+            assert_eq!(partitioned, want, "anti={anti}, partitioned");
+        }
     }
 
     /// Anti + residual: partitioned output must match baseline.

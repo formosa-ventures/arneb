@@ -2,7 +2,8 @@
 //!
 //! Walks a [`LogicalPlan`] and, at every site where operand types
 //! must agree, inserts [`PlanExpr::Cast`] nodes per the coercion
-//! matrix ([`super::coercion_matrix`]).
+//! matrix ([`super::coercion_matrix`]). The expressions of a window
+//! call (argument, PARTITION BY, ORDER BY) are walked like any other.
 //!
 //! Passes run post-order within each expression: children are
 //! coerced first, then the current node decides what supertype (if
@@ -24,14 +25,17 @@
 //!   through the execution-side cast path. This is explicitly
 //!   allowed by the spec ("If no signature, leave as-is"). A
 //!   follow-up change that lifts `FunctionSignature` into
-//!   `arneb-common` will re-enable this.
+//!   `arneb-common` will re-enable this. `mod(a, b)` is the exception:
+//!   it is `a % b`, and its arguments are coerced like that operator's
+//!   operands. For `round(value, digits)`, a bare parameter in the
+//!   digits position gets an integer type before direct cast hints.
 //! - **Schema recomputation** for `Projection`/`Aggregate`: the
 //!   existing `QueryPlanner::expr_to_column_info` already produces
 //!   the widened-supertype output, so inserting internal `Cast`s
 //!   doesn't shift the projection output type. We keep the schema
 //!   as-is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arneb_common::error::PlanError;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, CHAR_MAX_LENGTH};
@@ -63,6 +67,7 @@ struct CoercionContext<'a> {
     dialect: SqlDialect,
     param_types: &'a mut HashMap<usize, DataType>,
     cast_hints: HashMap<usize, DataType>,
+    numeric_defaults: HashSet<usize>,
 }
 
 impl AnalysisPass for TypeCoercion {
@@ -79,12 +84,26 @@ impl AnalysisPass for TypeCoercion {
             dialect: ctx.dialect,
             param_types: &mut ctx.param_types,
             cast_hints: HashMap::new(),
+            numeric_defaults: HashSet::new(),
         };
 
         let plan = analyze_plan(plan, &mut coercion)?;
 
-        for (index, hint) in coercion.cast_hints {
+        let CoercionContext {
+            cast_hints,
+            numeric_defaults,
+            ..
+        } = coercion;
+
+        for (index, hint) in cast_hints {
             ctx.param_types.entry(index).or_insert(hint);
+        }
+
+        for index in numeric_defaults {
+            ctx.param_types.entry(index).or_insert_with(|| {
+                ctx.defaulted_params.insert(index);
+                DataType::Int64
+            });
         }
 
         Ok(default_unresolved_parameters(plan, ctx))
@@ -285,20 +304,8 @@ fn analyze_plan(
         } => {
             let left = analyze_plan(*left, ctx)?;
             let right = analyze_plan(*right, ctx)?;
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            // Keys are evaluated against their respective inputs, so
-            // we unify the PAIR's types via a synthetic binary site.
-            let left_key = coerce_expr(left_key, &left_schema, ctx)?;
-            let right_key = coerce_expr(right_key, &right_schema, ctx)?;
-            let residual = match residual {
-                Some(r) => {
-                    let mut combined = left_schema.clone();
-                    combined.extend(right_schema.iter().cloned());
-                    Some(coerce_expr(r, &combined, ctx)?)
-                }
-                None => None,
-            };
+            let (left_key, right_key, residual) =
+                coerce_semi_join_condition(&left, &right, left_key, right_key, residual, ctx)?;
             Ok(LogicalPlan::SemiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -319,18 +326,8 @@ fn analyze_plan(
         } => {
             let left = analyze_plan(*left, ctx)?;
             let right = analyze_plan(*right, ctx)?;
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            let left_key = coerce_expr(left_key, &left_schema, ctx)?;
-            let right_key = coerce_expr(right_key, &right_schema, ctx)?;
-            let residual = match residual {
-                Some(r) => {
-                    let mut combined = left_schema.clone();
-                    combined.extend(right_schema.iter().cloned());
-                    Some(coerce_expr(r, &combined, ctx)?)
-                }
-                None => None,
-            };
+            let (left_key, right_key, residual) =
+                coerce_semi_join_condition(&left, &right, left_key, right_key, residual, ctx)?;
             Ok(LogicalPlan::AntiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -394,10 +391,7 @@ fn analyze_plan(
             srfs,
             schema,
         } => analyze_project_set(*input, srfs, schema, ctx),
-        LogicalPlan::Window { input, functions } => Ok(LogicalPlan::Window {
-            input: Box::new(analyze_plan(*input, ctx)?),
-            functions,
-        }),
+        LogicalPlan::Window { input, functions } => analyze_window(*input, functions, ctx),
         LogicalPlan::AssignUniqueId { input, id_column } => Ok(LogicalPlan::AssignUniqueId {
             input: Box::new(analyze_plan(*input, ctx)?),
             id_column,
@@ -409,8 +403,61 @@ fn analyze_plan(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow) => Ok(leaf),
     }
+}
+
+/// Coerces the keys and the residual of a semi or anti join. The operator
+/// compares the keys by typed value, so they get the types of the operands of
+/// `left_key = right_key`, or the type mismatch of that comparison. Each key
+/// reads the columns of its own input: the right one is moved to the joined
+/// layout for the comparison, and back.
+///
+/// Out of line so the recursive `analyze_plan` frame stays small.
+#[inline(never)]
+fn coerce_semi_join_condition(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    left_key: PlanExpr,
+    right_key: PlanExpr,
+    residual: Option<PlanExpr>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<(PlanExpr, PlanExpr, Option<PlanExpr>), PlanError> {
+    let mut schema = left.schema();
+    let left_width = schema.len();
+    let left_key = coerce_expr(left_key, &schema, ctx)?;
+    let right_schema = right.schema();
+    let right_key = coerce_expr(right_key, &right_schema, ctx)?;
+    schema.extend(right_schema);
+
+    let location = left_key
+        .best_span()
+        .or_else(|| right_key.best_span())
+        .map(|s| s.start);
+    let (left_key, right_key) = unify_binary_operands(
+        left_key,
+        move_columns(right_key, &|index| index + left_width),
+        &ast::BinaryOp::Eq,
+        &schema,
+        location,
+        ctx,
+    )?;
+    let right_key = move_columns(right_key, &|index| index - left_width);
+    let residual = residual.map(|r| coerce_expr(r, &schema, ctx)).transpose()?;
+    Ok((left_key, right_key, residual))
+}
+
+/// `expr` with every column reference moved to `to(index)`.
+fn move_columns(expr: PlanExpr, to: &dyn Fn(usize) -> usize) -> PlanExpr {
+    walk_expr(expr, &mut |expr| match expr {
+        PlanExpr::Column { index, name, span } => PlanExpr::Column {
+            index: to(index),
+            name,
+            span,
+        },
+        other => other,
+    })
 }
 
 /// Out of line so the recursive `analyze_plan` frame stays small.
@@ -434,6 +481,33 @@ fn analyze_project_set(
     ))
 }
 
+/// Every expression of a window call is coerced. The Sort that the planner
+/// puts below the window has the same keys, and gets the same casts. Out of
+/// line so the recursive `analyze_plan` frame stays small.
+#[inline(never)]
+fn analyze_window(
+    input: LogicalPlan,
+    mut functions: Vec<crate::plan::WindowFunctionDef>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<LogicalPlan, PlanError> {
+    let input = analyze_plan(input, ctx)?;
+    let input_schema = input.schema();
+    for function in &mut functions {
+        for expr in function
+            .args
+            .iter_mut()
+            .chain(&mut function.partition_by)
+            .chain(function.order_by.iter_mut().map(|sort| &mut sort.expr))
+        {
+            *expr = coerce_expr(expr.clone(), &input_schema, ctx)?;
+        }
+    }
+    Ok(LogicalPlan::Window {
+        input: Box::new(input),
+        functions,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Expression walker
 // ---------------------------------------------------------------------------
@@ -454,6 +528,27 @@ fn coerce_order_by(
         });
     }
     Ok(Some(Box::new(out)))
+}
+
+/// `mod(a, b)` is `a % b`, so its arguments take the types of that
+/// operator's operands. Any other number of arguments is left for the
+/// function to reject. Out of line so the recursive `coerce_expr` frame
+/// stays small.
+#[inline(never)]
+fn coerce_mod_args(
+    args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    location: Option<arneb_common::error::Location>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<Vec<PlanExpr>, PlanError> {
+    match <[PlanExpr; 2]>::try_from(args) {
+        Ok([left, right]) => {
+            let op = ast::BinaryOp::Modulo;
+            let (left, right) = unify_binary_operands(left, right, &op, schema, location, ctx)?;
+            Ok(vec![left, right])
+        }
+        Err(args) => Ok(args),
+    }
 }
 
 fn coerce_expr(
@@ -608,7 +703,23 @@ fn coerce_expr(
                 let arg = args.remove(0);
                 args.insert(0, pad_char_operand(arg, schema));
             }
+            if name.eq_ignore_ascii_case("mod") {
+                args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
+            }
+
+            if name.eq_ignore_ascii_case("round")
+                && args.get(1).and_then(untyped_parameter_index).is_some()
+            {
+                args[1] = record_and_annotate_parameter(
+                    args[1].clone(),
+                    &DataType::Int64,
+                    span.map(|s: arneb_sql_parser::Span| s.start),
+                    ctx,
+                )?;
+            }
+
             let order_by = coerce_order_by(order_by, schema, ctx)?;
+
             Ok(PlanExpr::Function {
                 order_by,
                 name,
@@ -626,14 +737,9 @@ fn coerce_expr(
 
             // A direct cast can supply a missing input type. Further casts of
             // the same parameter convert that input to their own target types.
-            if let PlanExpr::Parameter {
-                index,
-                type_hint: None,
-                ..
-            } = &expr
-            {
+            if let Some(index) = untyped_parameter_index(&expr) {
                 ctx.cast_hints
-                    .entry(*index)
+                    .entry(index)
                     .or_insert_with(|| data_type.clone());
             }
 
@@ -680,6 +786,7 @@ fn unify_binary_operands(
     if matches!(op, ast::BinaryOp::Like | ast::BinaryOp::NotLike) {
         return Ok((pad_char_operand(left, schema), right));
     }
+
     // Parameter-type inference: if one side is an unbound `$n` and
     // the other has a known type, record the inference in `ctx` and
     // materialise the `type_hint` on the Parameter node itself so
@@ -1519,6 +1626,17 @@ fn bridge_supertype(
 // Parameter type inference
 // ---------------------------------------------------------------------------
 
+fn untyped_parameter_index(expr: &PlanExpr) -> Option<usize> {
+    match expr {
+        PlanExpr::Parameter {
+            index,
+            type_hint: None,
+            ..
+        } => Some(*index),
+        _ => None,
+    }
+}
+
 /// Try to infer types for [`PlanExpr::Parameter`] nodes appearing on
 /// either side of a binary operator, using the other side's type as
 /// the hint. Writes the inference into `ctx.param_types` and
@@ -1533,26 +1651,32 @@ fn infer_parameter_pair(
     location: Option<arneb_common::error::Location>,
     ctx: &mut CoercionContext<'_>,
 ) -> Result<(PlanExpr, PlanExpr), PlanError> {
-    // Left parameter unifies with right's type.
-    let left = match (&left, plan_expr_type(&right, schema)) {
-        (
-            PlanExpr::Parameter {
-                type_hint: None, ..
-            },
-            Some(rt),
-        ) => record_and_annotate_parameter(left, &rt, location, ctx)?,
-        _ => left,
-    };
-    // Right parameter unifies with left's type.
-    let right = match (&right, plan_expr_type(&left, schema)) {
-        (
-            PlanExpr::Parameter {
-                type_hint: None, ..
-            },
-            Some(lt),
-        ) => record_and_annotate_parameter(right, &lt, location, ctx)?,
-        _ => right,
-    };
+    match (
+        untyped_parameter_index(&left),
+        untyped_parameter_index(&right),
+    ) {
+        // Flight drivers allocate input vectors before binding. Only use a
+        // numeric default when neither operand gets a stronger constraint.
+        (Some(a), Some(b)) if ctx.dialect == SqlDialect::Trino => {
+            ctx.numeric_defaults.extend([a, b]);
+        }
+        (Some(_), None) => {
+            if let Some(t) = plan_expr_type(&right, schema) {
+                let left = record_and_annotate_parameter(left, &t, location, ctx)?;
+
+                return Ok((left, right));
+            }
+        }
+        (None, Some(_)) => {
+            if let Some(t) = plan_expr_type(&left, schema) {
+                let right = record_and_annotate_parameter(right, &t, location, ctx)?;
+
+                return Ok((left, right));
+            }
+        }
+        _ => {}
+    }
+
     Ok((left, right))
 }
 
@@ -1568,13 +1692,19 @@ fn record_and_annotate_parameter(
     let PlanExpr::Parameter { index, span, .. } = expr else {
         return Ok(expr);
     };
-    if let Some(prev) = ctx.param_types.get(&index) {
+
+    if let Some(prev) = ctx.param_types.get_mut(&index) {
         if prev != t {
-            return Err(PlanError::ParameterTypeConflict {
+            // A repeated parameter can serve columns of different numeric widths.
+            let common = (super::is_numeric_type(prev) && super::is_numeric_type(t))
+                .then(|| common_supertype(prev, t, CoercionSite::UnionColumn))
+                .flatten();
+
+            *prev = common.ok_or_else(|| PlanError::ParameterTypeConflict {
                 index,
                 conflict_types: format!("{prev} vs {t}"),
                 location,
-            });
+            })?;
         }
     } else {
         ctx.param_types.insert(index, t.clone());
@@ -1586,9 +1716,8 @@ fn record_and_annotate_parameter(
     })
 }
 
-/// Final pass: any `Parameter { type_hint: None }` remaining after
-/// the main traversal defaults to `Utf8`, matching Trino /
-/// Postgres' `unknown → varchar` fallback.
+/// Apply the chosen type to every occurrence of a parameter. Only positions
+/// without a constraint or numeric default still need the text fallback.
 fn default_unresolved_parameters(plan: LogicalPlan, ctx: &mut AnalyzerContext) -> LogicalPlan {
     walk_plan_exprs(plan, &mut |expr| fallback_default_param(expr, ctx))
 }
@@ -1604,6 +1733,7 @@ fn fallback_default_param(expr: PlanExpr, ctx: &mut AnalyzerContext) -> PlanExpr
                 .param_types
                 .entry(index)
                 .or_insert_with(|| {
+                    ctx.defaulted_params.insert(index);
                     tracing::debug!(
                         %index,
                         "analyzer: no type inference site for parameter; defaulting to Utf8"
@@ -1824,7 +1954,7 @@ fn walk_window(
     }
 }
 
-pub(super) fn walk_expr(expr: PlanExpr, f: &mut dyn FnMut(PlanExpr) -> PlanExpr) -> PlanExpr {
+pub(crate) fn walk_expr(expr: PlanExpr, f: &mut dyn FnMut(PlanExpr) -> PlanExpr) -> PlanExpr {
     // Recurse into children first so the transform sees leaves
     // before the parent applies.
     let expr = match expr {
@@ -2956,6 +3086,33 @@ mod tests {
     }
 
     #[test]
+    fn mod_with_a_parameter_has_no_type_until_it_is_bound() {
+        // SELECT k FROM t WHERE mod(k, $1) = 1, with k INTEGER.
+        let schema = vec![ColumnInfo {
+            name: "k".into(),
+            data_type: DataType::Int32,
+            nullable: true,
+        }];
+        // A bound integer is a BIGINT literal, so INTEGER would be wrong.
+        let call = PlanExpr::Function {
+            order_by: None,
+            name: "mod".into(),
+            args: vec![col(0, "k"), param(1)],
+            distinct: false,
+            span: None,
+        };
+        assert_eq!(plan_expr_type(&call, &schema), None);
+        let predicate = PlanExpr::BinaryOp {
+            left: Box::new(call),
+            op: ast::BinaryOp::Eq,
+            right: Box::new(lit(ScalarValue::Int64(1))),
+            span: None,
+        };
+        let (_, ctx) = run_with_ctx(filter(scan(schema), predicate)).unwrap();
+        assert_eq!(ctx.param_types.get(&1), Some(&DataType::Int32));
+    }
+
+    #[test]
     fn unresolved_parameter_below_project_set_and_window_is_defaulted() {
         let schema = vec![ColumnInfo {
             name: "a".into(),
@@ -3005,6 +3162,44 @@ mod tests {
         default_unresolved_parameters(plan, &mut ctx);
         assert_eq!(untyped, 0);
         assert_eq!(ctx.param_types.get(&1), Some(&DataType::Utf8));
+    }
+
+    #[test]
+    fn a_parameter_in_a_window_takes_the_type_of_the_other_operand() {
+        // sum(a + $1) OVER (PARTITION BY a > $2 ORDER BY a * $3), a INTEGER.
+        let schema = vec![ColumnInfo {
+            name: "a".into(),
+            data_type: DataType::Int32,
+            nullable: false,
+        }];
+        let with_param = |op, id| PlanExpr::BinaryOp {
+            left: Box::new(col(0, "a")),
+            op,
+            right: Box::new(param(id)),
+            span: None,
+        };
+        let plan = LogicalPlan::Window {
+            input: Box::new(scan(schema)),
+            functions: vec![crate::plan::WindowFunctionDef {
+                name: "SUM".into(),
+                args: vec![with_param(ast::BinaryOp::Plus, 1)],
+                partition_by: vec![with_param(ast::BinaryOp::Gt, 2)],
+                order_by: vec![SortExpr {
+                    expr: with_param(ast::BinaryOp::Multiply, 3),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                rows_frame: false,
+                output_name: "s".into(),
+            }],
+        };
+        let mut ctx = AnalyzerContext::new();
+        Analyzer::new(vec![Box::new(TypeCoercion::new())])
+            .run(plan, &mut ctx)
+            .unwrap();
+        for id in 1..=3 {
+            assert_eq!(ctx.param_types.get(&id), Some(&DataType::Int32), "${id}");
+        }
     }
 
     #[test]
@@ -3085,5 +3280,98 @@ mod tests {
             other => panic!("expected Projection, got {other:?}"),
         }
         assert!(matches!(&inputs[1], LogicalPlan::TableScan { .. }));
+    }
+
+    /// A semi and an anti join of `l(a INTEGER, b BIGINT)` with
+    /// `r(c BIGINT, d <key type>)` on `a = d`, coerced: the left key, the
+    /// right key and the residual (`b <> c`) of each.
+    fn coerced_semi_joins(key: DataType) -> Vec<(PlanExpr, PlanExpr, Option<PlanExpr>)> {
+        let column = |name: &str, data_type: DataType| ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+        };
+        let left = scan(vec![
+            column("a", DataType::Int32),
+            column("b", DataType::Int64),
+        ]);
+        let right = scan(vec![column("c", DataType::Int64), column("d", key)]);
+        let residual = PlanExpr::BinaryOp {
+            left: Box::new(col(1, "b")),
+            op: ast::BinaryOp::NotEq,
+            right: Box::new(col(2, "c")),
+            span: None,
+        };
+        let plans = [
+            LogicalPlan::SemiJoin {
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+                left_key: col(0, "a"),
+                right_key: col(1, "d"),
+                residual: Some(residual.clone()),
+                dynamic_filter_ids: Vec::new(),
+                probe_side_filter_ids: Vec::new(),
+            },
+            LogicalPlan::AntiJoin {
+                left: Box::new(left),
+                right: Box::new(right),
+                left_key: col(0, "a"),
+                right_key: col(1, "d"),
+                residual: Some(residual),
+                probe_side_filter_ids: Vec::new(),
+            },
+        ];
+        plans
+            .into_iter()
+            .map(|plan| match run(plan).unwrap() {
+                LogicalPlan::SemiJoin {
+                    left_key,
+                    right_key,
+                    residual,
+                    ..
+                }
+                | LogicalPlan::AntiJoin {
+                    left_key,
+                    right_key,
+                    residual,
+                    ..
+                } => (left_key, right_key, residual),
+                other => panic!("still a semi or anti join: {other}"),
+            })
+            .collect()
+    }
+
+    /// The keys of `a IN (SELECT d ...)` get the common type of `a = d`. The
+    /// right key still reads its own input, where `d` is column 1, and the
+    /// residual the joined row, where `c` is column 2.
+    #[test]
+    fn semi_join_keys_of_two_types_get_one_type() {
+        for (key, common) in [
+            (DataType::Int64, DataType::Int64),
+            (DataType::Float64, DataType::Float64),
+            (dec(12, 2), dec(12, 2)),
+        ] {
+            for (left_key, right_key, residual) in coerced_semi_joins(key) {
+                assert_eq!(left_key, cast_to(&common, col(0, "a")));
+                assert_eq!(right_key, col(1, "d"));
+                let Some(PlanExpr::BinaryOp { left, right, .. }) = residual else {
+                    panic!("the residual is a comparison: {residual:?}");
+                };
+                assert_eq!((*left, *right), (col(1, "b"), col(2, "c")));
+            }
+        }
+        // Both keys are cast when neither has the common type.
+        for (left_key, right_key, _) in coerced_semi_joins(dec(5, 2)) {
+            assert_eq!(left_key, cast_to(&dec(12, 2), col(0, "a")));
+            assert_eq!(right_key, cast_to(&dec(12, 2), col(1, "d")));
+        }
+    }
+
+    /// Plain columns as keys can be partitioned on and filter scans.
+    #[test]
+    fn semi_join_keys_of_one_type_stay_plain_columns() {
+        for (left_key, right_key, _) in coerced_semi_joins(DataType::Int32) {
+            assert_eq!((left_key, right_key), (col(0, "a"), col(1, "d")));
+        }
     }
 }

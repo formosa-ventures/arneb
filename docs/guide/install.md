@@ -1,0 +1,232 @@
+# Install
+
+Each release ships a prebuilt `arneb` binary for macOS and
+Linux, on x86_64 and arm64. It is one file with no runtime dependencies: the
+same binary runs `arneb sql`, `arneb mcp`, `arneb serve` and the rest.
+
+| Platform | Target |
+|---|---|
+| macOS 11 or newer, Apple silicon | `aarch64-apple-darwin` |
+| macOS 11 or newer, Intel | `x86_64-apple-darwin` |
+| Linux arm64, glibc 2.28 or newer | `aarch64-unknown-linux-gnu` |
+| Linux x86_64, glibc 2.28 or newer | `x86_64-unknown-linux-gnu` |
+
+glibc 2.28 or newer means RHEL 8, Debian 11, Ubuntu 20.04 or later. On
+arm64 the builds also need a kernel with 4 KiB pages, which is what most
+distributions use; RHEL 8 on arm64 uses 64 KiB pages, so
+[build from source](#from-source) there. On Alpine and other musl-based
+systems, use the [container image](./kubernetes.md) or build from source.
+
+## Install script
+
+```bash
+curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh | sh
+```
+
+The script picks the archive for your OS and CPU, checks it against the
+release's `.sha256` file, and puts `arneb` in `~/.local/bin`. Options go
+after `sh -s --`:
+
+<!-- x-release-please-start-version -->
+```bash
+# A given release, into another directory
+curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
+  | sh -s -- --version v0.3.6 --dir /usr/local/bin
+```
+<!-- x-release-please-end -->
+
+| Option | Variable | Default |
+|---|---|---|
+| `--version TAG` | `ARNEB_VERSION` | the latest release |
+| `--dir DIR` | `ARNEB_INSTALL_DIR` | `~/.local/bin` |
+| | `ARNEB_DOWNLOAD_URL` | `https://github.com/formosa-ventures/arneb/releases/download` (assets are read from `<url>/<tag>/<file>`) |
+
+It needs `curl` or `wget`, `tar`, and `sha256sum`, `shasum` or `openssl`.
+On Linux it checks the glibc version first, and it runs the downloaded
+binary once before installing it, so a build that cannot run on your system
+is reported and not installed.
+
+A new release is published a few minutes before its binaries and
+`install.sh` are attached (all at once, after every build has finished). In
+that window `releases/latest/download/install.sh` returns 404, and a script
+from an earlier release that looks up the latest one reports that its builds
+may still be uploading. Wait a few minutes, or install an earlier release
+with its own script,
+`https://github.com/formosa-ventures/arneb/releases/download/<tag>/install.sh`,
+and `--version <tag>`.
+
+## Homebrew
+
+```bash
+brew install formosa-ventures/tap/arneb
+```
+
+`brew upgrade arneb` picks up new releases. The formula installs the same
+release archives.
+
+## Debian, Ubuntu, RHEL and Fedora packages
+
+Each release also has a `.deb` and an `.rpm` for x86_64 and arm64, for a
+machine that runs a server. They install the same binary as `/usr/bin/arneb`
+and what a service needs around it: a system user `arneb`, the config file
+`/etc/arneb/arneb.toml`, the data directory `/var/lib/arneb` and a systemd
+unit. They need the same glibc as the archives above.
+
+<!-- x-release-please-start-version -->
+```bash
+# Debian, Ubuntu
+v=0.3.6 arch=$(dpkg --print-architecture)      # amd64 or arm64
+curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb_$v-1_$arch.deb"
+sudo apt install "./arneb_$v-1_$arch.deb"
+
+# RHEL, AlmaLinux, Rocky Linux, Fedora
+v=0.3.6 arch=$(uname -m)                       # x86_64 or aarch64
+sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
+```
+<!-- x-release-please-end -->
+
+Installing does not start anything. The config listens on `127.0.0.1`
+without authentication: before other machines connect, go through the
+comments in the file and the
+[production checklist](./production-checklist.md). Then:
+
+```bash
+sudo arneb config check --config /etc/arneb/arneb.toml
+sudo systemctl enable --now arneb
+journalctl -u arneb -f
+```
+
+- **The service** runs `arneb serve --config /etc/arneb/arneb.toml` as the
+  user `arneb`. Change how it is started with `sudo systemctl edit arneb`,
+  not in the unit file, which upgrades replace. For a worker of a cluster
+  (see [Distributed](./distributed.md)), put this there; the empty
+  `ExecStart=` clears the packaged command first:
+
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=/usr/bin/arneb worker --config /etc/arneb/arneb.toml
+  ```
+- **Files.** Only root and `arneb` can read the config, since it can hold
+  password hashes and catalog credentials. The service has its own `/tmp`
+  and `/var/tmp`, so it does not see files in the system's: keep data files
+  somewhere else that `arneb` can read.
+- **Spill files** go to that private `/var/tmp`, which is on disk, and are
+  removed when the service stops.
+- **Upgrades.** Install the newer package the same way. The config is kept,
+  and a running server keeps running the old version until
+  `sudo systemctl restart arneb`.
+- **Removing** the package stops and disables the service. What is in
+  `/var/lib/arneb` (users, API tokens, the audit log) stays, and so does a
+  config you edited (`dnf` renames it to `arneb.toml.rpmsave`);
+  `apt purge arneb` deletes the config.
+- There is no apt or dnf repository yet and the packages are not signed, so
+  `apt upgrade` and `dnf upgrade` do not find new releases. The release's
+  `SHA256SUMS` lists their checksums.
+
+## cargo binstall
+
+[`cargo binstall`](https://github.com/cargo-bins/cargo-binstall) downloads
+the release archive instead of compiling. The binary's crate is
+`arneb-server`, which is not on crates.io, so point binstall at the
+repository:
+
+```bash
+cargo binstall --git https://github.com/formosa-ventures/arneb arneb-server
+```
+
+## Manual download
+
+Every [release](https://github.com/formosa-ventures/arneb/releases) has
+`arneb-<tag>-<target>.tar.gz` for each target in the table above, a
+`.sha256` file next to each, and `SHA256SUMS` for all of them:
+
+<!-- x-release-please-start-version -->
+```bash
+tag=v0.3.6 target=aarch64-apple-darwin
+curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
+curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz.sha256"
+shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux
+tar -xzf "arneb-$tag-$target.tar.gz"
+./arneb-$tag-$target/arneb --version
+```
+<!-- x-release-please-end -->
+
+## Check it works
+
+```bash
+arneb --version
+arneb sql -c "SELECT 40 + 2 AS answer"
+```
+
+Next: [SQL from the command line](./sql-cli.md), [MCP Server](./mcp.md), or
+[run a server](./quickstart.md#start-the-server).
+
+## From source
+
+With Rust 1.89.0 or later ([rustup](https://rustup.rs/)):
+
+```bash
+git clone https://github.com/formosa-ventures/arneb.git
+cd arneb
+cargo build --release      # target/release/arneb
+```
+
+The [Quickstart](./quickstart.md) covers building a given release from its
+tag.
+
+## Container image
+
+`ghcr.io/formosa-ventures/arneb` runs a server; see
+[Kubernetes](./kubernetes.md) for the image and the Helm chart.
+
+## Upgrading to v0.3.6
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**Check files written by earlier releases.** Until v0.3.6, a query that used
+every column of a Parquet table, in another order than the file's and with no
+`WHERE` of its own, returned the values under the wrong names, without an
+error ([#604](https://github.com/formosa-ventures/arneb/pull/604)):
+
+```sql
+-- data.parquet has the columns a, b, c
+SELECT c, a, b FROM 'data.parquet';   -- returned a, b, c under the names c, a, b
+```
+
+A query that leaves out a column, or keeps the file's order, was not affected.
+What such a query wrote (a file from `COPY (query) TO`, or an export by a
+client) holds the wrong values and has to be written again.
+
+Other queries that returned wrong rows or values and now return the right ones:
+
+- `IN` lists of 16 or more literals on a `REAL`, `DOUBLE`, `DECIMAL`,
+  `TIMESTAMP` or `BOOLEAN` column, which matched nothing
+  ([#606](https://github.com/formosa-ventures/arneb/pull/606)).
+- `IN` and `EXISTS` subqueries whose keys have different types
+  ([#597](https://github.com/formosa-ventures/arneb/pull/597)).
+- Joins under subqueries combined with `OR`
+  ([#595](https://github.com/formosa-ventures/arneb/pull/595)).
+- Two expressions that look alike in one query, such as
+  `sum(x.v), sum(y.v)` over a join or `sum((a + b) * c), sum(a + b * c)`: both
+  could return the first one's value
+  ([#596](https://github.com/formosa-ventures/arneb/pull/596)).
+- Window calls whose `ORDER BY` mixes types, such as
+  `rank() OVER (ORDER BY coalesce(b, 1.5))` with an integer `b`
+  ([#607](https://github.com/formosa-ventures/arneb/pull/607)).
+- Scalar subqueries that return no value inside a long `NOT IN` list, or an
+  array on a cluster ([#609](https://github.com/formosa-ventures/arneb/pull/609)).
+
+**Some ambiguous queries are refused now**, as in Trino
+([#596](https://github.com/formosa-ventures/arneb/pull/596)): a selected column
+that is not grouped although another table's column of that name is
+(`SELECT y.v ... GROUP BY x.v`), and a bare name in `ORDER BY` that two
+different output columns have (`SELECT y.v, x.v ... ORDER BY v`). Qualify the
+name, or give the columns aliases.
+
+**`MOD(a, b)` is now exactly `a % b`**
+([#611](https://github.com/formosa-ventures/arneb/pull/611)). A zero divisor is
+a `Division by zero` error for integers and decimals and `NaN` for `REAL` and
+`DOUBLE`, where it was `NULL`; use `TRY(MOD(a, b))` to keep the `NULL`. The
+result has the type of `a % b`, so `MOD(int_col, 3)` is `BIGINT`.

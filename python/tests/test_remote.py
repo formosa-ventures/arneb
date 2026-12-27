@@ -15,6 +15,7 @@ import os
 import socket
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import warnings
 from pathlib import Path
@@ -430,3 +431,58 @@ def test_a_redirect_keeps_the_token_on_its_origin(target_host):
     assert by_path[("POST", "/api/v2/statements")] == "Bearer arneb_secret"
     expected = "Bearer arneb_secret" if target_host == "127.0.0.1" else None
     assert by_path[("GET", "/api/v2/redirected")] == expected
+
+
+def test_traffic_matches_the_openapi_document(server, monkeypatch):
+    """Every request the client sends is a documented operation, every
+    answer validates against the document, and the client reads only
+    documented fields: paging, a failed statement, an error envelope,
+    truncation and cut cells (tests/openapi_contract.py)."""
+    from openapi_contract import CheckedOpener, Spec
+
+    def connect(**kwargs):
+        conn = arneb.remote(server["url"], token=server["token"], **kwargs)
+        real = conn._opener
+
+        def send(method, url, headers, data):
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with real.open(request, timeout=30) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+
+        opener = CheckedOpener(Spec(), send)
+        opener.install(monkeypatch, conn)
+        return conn, opener
+
+    remote, opener = connect()
+    sql = "SELECT x, lpad(CAST(x AS VARCHAR), 200, '-') AS pad FROM numbers ORDER BY x"
+    assert len(remote.sql(sql).fetchall()) == NUMBERS
+    with pytest.raises(arneb.ProgrammingError):
+        remote.sql("SELECT * FROM missing_table")
+    with pytest.raises(arneb.DatabaseError):
+        remote.sql("SELECT CAST('x' AS INTEGER) FROM cities")
+    with pytest.warns(UserWarning, match="max_cell_bytes"):
+        remote.sql(LONG_STRING)
+    seen = {(method, template) for method, template, _ in opener.calls}
+    # Polling (GET /statements/{id}) happens only when a statement outlasts
+    # the submit's wait.
+    statements = "/api/v2/statements"
+    assert {("POST", statements), ("GET", statements + "/{id}/results")} <= seen
+    assert {("DELETE", statements + "/{id}")} <= seen
+    assert seen <= {
+        ("POST", statements),
+        ("GET", statements + "/{id}"),
+        ("GET", statements + "/{id}/results"),
+        ("DELETE", statements + "/{id}"),
+    }
+
+    small, _ = connect(max_rows=2)
+    with pytest.warns(UserWarning, match="max_rows"):
+        assert small.sql("SELECT id FROM cities ORDER BY id").truncated
+    wrong, opener = connect()
+    wrong._token = "arneb_0000000000000000_wrong"
+    with pytest.raises(arneb.OperationalError):
+        wrong.sql("SELECT 1")
+    assert [status for _, _, status in opener.calls] == [401]

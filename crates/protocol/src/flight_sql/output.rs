@@ -37,7 +37,7 @@ fn slice_bytes(array: &dyn Array) -> Result<usize, Status> {
         _ => array
             .to_data()
             .get_slice_memory_size()
-            .map_err(|e| Status::internal(e.to_string())),
+            .map_err(|e: arrow::error::ArrowError| Status::internal(e.to_string())),
     }
 }
 
@@ -65,10 +65,11 @@ pub fn encode(
         profile: tracing::enabled!(target: "arneb::profile", tracing::Level::INFO)
             .then(OutputProfile::new),
     };
-    stream::try_unfold(output, |mut output| async move {
+    stream::try_unfold(output, |mut output: Output| async move {
         if let Some(profile) = &mut output.profile {
             profile.resume();
         }
+
         let result = output.next_frame().await;
 
         if let Some(profile) = &mut output.profile {
@@ -78,12 +79,13 @@ pub fn encode(
                     profile.encoded_bytes += frame.encoded_len();
                     profile.sent = Some(Instant::now());
                 }
+
                 Ok(None) => profile.outcome = "completed",
                 Err(_) => profile.outcome = "failed",
             }
         }
 
-        Ok(result?.map(|frame| (frame, output)))
+        Ok(result?.map(|frame: FlightData| (frame, output)))
     })
     .boxed()
 }
@@ -163,10 +165,14 @@ impl Output {
     fn reserve(&mut self, bytes: usize) -> Result<(), Status> {
         self.memory
             .try_resize(bytes)
-            .map_err(|e| Status::resource_exhausted(e.to_string()))?;
+            .map_err(|e: arneb_common::error::ExecutionError| {
+                Status::resource_exhausted(e.to_string())
+            })?;
+
         if let Some(profile) = &mut self.profile {
             profile.peak_reserved_bytes = profile.peak_reserved_bytes.max(bytes);
         }
+
         Ok(())
     }
 
@@ -176,12 +182,12 @@ impl Output {
             let fields = schema
                 .fields()
                 .iter()
-                .map(|field| field.size())
+                .map(|field: &arrow::datatypes::FieldRef| field.size())
                 .sum::<usize>();
             let metadata = schema
                 .metadata()
                 .iter()
-                .map(|(k, v)| k.len() + v.len() + 32)
+                .map(|(k, v): (&String, &String)| k.len() + v.len() + 32)
                 .sum::<usize>();
 
             self.reserve(
@@ -191,6 +197,7 @@ impl Output {
             )?;
 
             let frame: FlightData = SchemaAsIpc::new(&schema, &Default::default()).into();
+
             if frame.encoded_len() > self.limit {
                 return Err(Status::resource_exhausted(
                     "Flight schema exceeds frame limit",
@@ -198,6 +205,7 @@ impl Output {
             }
 
             self.reserve(frame.encoded_len())?;
+
             return Ok(Some(frame));
         }
 
@@ -213,6 +221,7 @@ impl Output {
                 return Ok(None);
             };
             let batch = batch?;
+
             if batch.num_rows() > 0 {
                 break batch;
             }
@@ -224,14 +233,19 @@ impl Output {
         self.reserve(retained)?;
 
         let mut rows = batch.num_rows();
+
         loop {
             let part = batch.slice(0, rows);
-            let bytes = part.columns().iter().try_fold(0usize, |sum, array| {
-                slice_bytes(array.as_ref()).map(|n| sum.saturating_add(n))
-            })?;
+            let bytes = part.columns().iter().try_fold(
+                0usize,
+                |sum: usize, array: &arrow::array::ArrayRef| {
+                    slice_bytes(array.as_ref()).map(|n: usize| sum.saturating_add(n))
+                },
+            )?;
 
             if bytes <= self.limit {
                 let budget = retained.saturating_add(bytes).saturating_add(self.overhead);
+
                 if let Err(err) = self.reserve(budget) {
                     if rows == 1 {
                         return Err(err);
@@ -247,21 +261,25 @@ impl Output {
                         &Default::default(),
                         &mut IpcWriteContext::default(),
                     )
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                    .map_err(|e: arrow::error::ArrowError| Status::internal(e.to_string()))?;
+
                 if !dicts.is_empty() {
                     return Err(Status::internal("expected normalized dictionary columns"));
                 }
 
                 let frame: FlightData = data.into();
+
                 if frame.encoded_len() <= self.limit {
                     self.reserve(retained.saturating_add(frame.encoded_len()))?;
                     self.pending = (rows < batch.num_rows())
                         .then(|| batch.slice(rows, batch.num_rows() - rows));
+
                     if let Some(profile) = &mut self.profile {
                         profile
                             .first_batch_ms
                             .get_or_insert_with(|| profile.start.elapsed().as_millis() as u64);
                         profile.rows += rows;
+
                         if continuation {
                             profile.split_count += 1;
                         } else {

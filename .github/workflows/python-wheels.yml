@@ -1,12 +1,38 @@
 name: Python wheels
 
 # Builds the `arneb` Python package's release wheels (abi3, CPython >= 3.11)
-# and its sdist, and uploads them as workflow artifacts. Manual only, and it
-# publishes nothing: publishing to PyPI needs a trusted publisher (or a
-# token) the maintainers set up first; see docs/guide/python.md and
-# openspec/changes/python-package/tasks.md.
+# and its sdist, and uploads them as workflow artifacts; with `attach` it also
+# attaches them to the GitHub release of `tag`. Called by release.yml for each
+# release, with the tag and `attach`. Run it by hand without `attach` for a
+# test build (artifacts only), or with a tag and `attach` to (re)attach an
+# existing release's wheels. A build that fails keeps only its own file off
+# the release; "Re-run failed jobs" adds it. Publishing to PyPI is a job in
+# release.yml, which needs all of them.
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build, e.g. v0.3.5 (empty builds the ref the run was started on)
+        required: false
+        type: string
+        default: ""
+      attach:
+        description: Attach the wheels and the sdist to the tag's GitHub release (needs a tag)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, e.g. v0.3.5 (empty builds the ref the run was started on)
+        required: false
+        type: string
+        default: ""
+      attach:
+        description: Attach the wheels and the sdist to the tag's GitHub release (needs a tag)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +62,8 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -60,12 +88,15 @@ jobs:
         with:
           name: wheel-${{ matrix.name }}
           path: python/dist/*.whl
+          if-no-files-found: error
 
   sdist:
     name: Source distribution
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: python
@@ -75,3 +106,43 @@ jobs:
         with:
           name: sdist
           path: python/dist/*.tar.gz
+          if-no-files-found: error
+
+  attach:
+    name: Attach to the release
+    needs: [wheel, sdist]
+    # Also when some builds failed: attach the others. The run stays failed,
+    # so the PyPI job in release.yml does not start.
+    if: ${{ !cancelled() && inputs.attach }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check that there is a tag
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "::error::attach needs a tag: the release to attach the wheels to"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        if: needs.sdist.result == 'success'
+        with:
+          name: sdist
+          path: dist
+      - name: Check that there is a wheel
+        # A download pattern that matches no artifact is not an error.
+        run: |
+          if ! ls -l dist/*.whl; then
+            echo "::error::No wheel was downloaded"
+            exit 1
+          fi
+      - name: Upload to the release
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

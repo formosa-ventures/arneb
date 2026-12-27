@@ -20,6 +20,8 @@ pub struct TokenInfo {
     pub created_ms: u64,
     /// Expiry time, milliseconds since the Unix epoch; `None` never expires.
     pub expires_ms: Option<u64>,
+    /// The token may read what its user may, and change nothing.
+    pub read_only: bool,
 }
 
 /// The id of a token about to be issued, generated before issuance so that
@@ -91,7 +93,7 @@ impl StateStore {
         name: Option<String>,
         expires_at_ms: Option<u64>,
     ) -> Result<IssuedToken, StateError> {
-        self.issue_token_as(TokenId::generate()?, user, name, expires_at_ms)
+        self.issue_token_as(TokenId::generate()?, user, name, expires_at_ms, false)
     }
 
     /// As [`Self::issue_token`], with the id `id` generated beforehand by
@@ -102,8 +104,10 @@ impl StateStore {
         user: &str,
         name: Option<String>,
         expires_at_ms: Option<u64>,
+        read_only: bool,
     ) -> Result<IssuedToken, StateError> {
-        self.issue_token_with_id(id, user, name, expires_at_ms, MAX_TOKENS_PER_USER, now_ms())
+        let limits = (expires_at_ms, read_only);
+        self.issue_token_with_id(id, user, name, limits, MAX_TOKENS_PER_USER, now_ms())
     }
 
     /// The cheap refusals `issue_token` would make before any PBKDF2: an
@@ -149,7 +153,7 @@ impl StateStore {
         now: u64,
     ) -> Result<IssuedToken, StateError> {
         let id = TokenId::generate()?;
-        self.issue_token_with_id(id, user, name, expires_at_ms, max_tokens, now)
+        self.issue_token_with_id(id, user, name, (expires_at_ms, false), max_tokens, now)
     }
 
     fn issue_token_with_id(
@@ -157,7 +161,7 @@ impl StateStore {
         TokenId(id): TokenId,
         user: &str,
         name: Option<String>,
-        expires_at_ms: Option<u64>,
+        (expires_at_ms, read_only): (Option<u64>, bool),
         max_tokens: usize,
         now: u64,
     ) -> Result<IssuedToken, StateError> {
@@ -172,6 +176,7 @@ impl StateStore {
             name,
             created_ms: now,
             expires_ms: expires_at_ms,
+            read_only,
         };
         let path = self.path().map(|p| p.to_path_buf()).unwrap_or_default();
         // PBKDF2 runs outside the writer lock, against the user's verifier
@@ -215,6 +220,7 @@ impl StateStore {
                     name: info.name.clone(),
                     created_ms: info.created_ms,
                     expires_ms: info.expires_ms,
+                    read_only: info.read_only,
                     secret_sha256,
                     scram: scram.clone(),
                 });
@@ -317,6 +323,7 @@ fn info_of(t: &TokenRecord) -> TokenInfo {
         name: t.name.clone(),
         created_ms: t.created_ms,
         expires_ms: t.expires_ms,
+        read_only: t.read_only,
     }
 }
 
@@ -349,7 +356,7 @@ mod tests {
         let id = TokenId::generate().unwrap();
         assert_eq!(id.as_str().len(), 16);
         let issued = store
-            .issue_token_as(id.clone(), "alice", None, None)
+            .issue_token_as(id.clone(), "alice", None, None, false)
             .unwrap();
         assert_eq!(issued.info.id, id.as_str());
         assert!(issued.token.starts_with(&format!("arneb_{id}_")));
@@ -563,5 +570,39 @@ mod tests {
         bad.push(if last == 'A' { 'B' } else { 'A' });
         assert_eq!(store.check_token(&bad), None);
         assert_eq!(store.check_token("garbage"), None);
+    }
+
+    #[test]
+    fn read_only_survives_reopen_and_reaches_every_check() {
+        use arneb_protocol::CredentialSource as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = StateStore::open(Some(&path)).unwrap();
+        let v = ScramVerifier::from_password("pw", b"0123456789abcdef", 4096);
+        store.seed_users(&[("alice".into(), v)], false).unwrap();
+        let issue = |read_only| {
+            store
+                .issue_token_as(TokenId::generate().unwrap(), "alice", None, None, read_only)
+                .unwrap()
+        };
+        let (full, limited) = (issue(false), issue(true));
+        drop(store);
+        // Absent for a full token: files from before the field read the same.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("read_only").count(), 1);
+
+        let store = StateStore::open(Some(&path)).unwrap();
+        for (issued, read_only) in [(&full, false), (&limited, true)] {
+            let grant = store.verify_token(&issued.token).unwrap();
+            assert_eq!(grant.read_only, read_only);
+            let matched = store
+                .scram_verifiers("alice")
+                .into_iter()
+                .find(|c| c.verifier.verify_password(&issued.token))
+                .unwrap();
+            assert_eq!(matched.read_only, read_only);
+        }
+        assert!(!store.scram_verifiers("alice")[0].read_only);
     }
 }

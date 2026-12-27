@@ -71,6 +71,10 @@ pub(crate) struct TokenRecord {
     pub name: Option<String>,
     pub created_ms: u64,
     pub expires_ms: Option<u64>,
+    /// Absent for a token with all of its user's rights, and in files
+    /// written before read-only tokens existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// SHA-256 of the secret segment, for constant-time lookup checks.
     pub secret_sha256: [u8; 32],
     /// `ScramVerifier` (Display form) of the full token, sharing the user's

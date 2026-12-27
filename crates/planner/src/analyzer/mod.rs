@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arneb_common::error::PlanError;
+use arneb_common::stack::{with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_sql_parser::ast;
 
@@ -41,6 +42,7 @@ pub mod narrow_keys;
 pub mod predicate_pushdown;
 pub mod pullup_semi_anti;
 pub mod remote_join_pushdown;
+pub mod semi_join_build_one_side;
 pub mod semi_join_dedup;
 pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
@@ -58,6 +60,7 @@ pub use narrow_keys::{narrow_keys_enabled, NarrowKeys};
 pub use predicate_pushdown::PredicatePushdown;
 pub use pullup_semi_anti::PullupSemiAnti;
 pub use remote_join_pushdown::RemoteJoinPushdown;
+pub use semi_join_build_one_side::SemiJoinBuildOneSide;
 pub use semi_join_dedup::SemiJoinDedupBuild;
 pub use semi_join_reduction::SemiJoinReduction;
 pub use semi_join_to_inner::SemiJoinToInnerJoin;
@@ -144,6 +147,10 @@ mod hint_tests {
 /// avoid a reverse dependency from `arneb-planner` onto
 /// `arneb-execution`.
 pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
+    with_room(|| plan_node_type(expr, schema))
+}
+
+fn plan_node_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
     match expr {
         PlanExpr::Column { index, .. } => schema.get(*index).map(|c| c.data_type.clone()),
         PlanExpr::Literal { value, .. } => Some(value.data_type()),
@@ -153,45 +160,26 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
             if is_boolean_result_op(op) {
                 Some(DataType::Boolean)
             } else {
+                // The projection schema is built before infer_parameter_pair.
+                // In $1 + $2 a declared float supplies the missing operand type.
+                if let (
+                    PlanExpr::Parameter { type_hint: lt, .. },
+                    PlanExpr::Parameter { type_hint: rt, .. },
+                ) = (left.as_ref(), right.as_ref())
+                {
+                    match (lt, rt) {
+                        (Some(ty @ (DataType::Float32 | DataType::Float64)), None)
+                        | (None, Some(ty @ (DataType::Float32 | DataType::Float64))) => {
+                            return Some(ty.clone());
+                        }
+                        _ => {}
+                    }
+                }
+
                 let lt = plan_expr_type(left, schema)?;
                 let rt = plan_expr_type(right, schema)?;
-                // `date - date` is a number of days (PostgreSQL). An
-                // untyped string literal side is coerced to DATE.
-                if is_date_difference(op, left, &lt, right, &rt) {
-                    return Some(DataType::Int32);
-                }
-                // `date ± integer days` stays DATE (the executor's
-                // `date_int_mix` path).
-                let date_and_int = matches!(
-                    (&lt, &rt),
-                    (DataType::Date32, DataType::Int32 | DataType::Int64)
-                        | (DataType::Int32 | DataType::Int64, DataType::Date32)
-                );
-                if date_and_int && matches!(op, ast::BinaryOp::Plus | ast::BinaryOp::Minus) {
-                    return Some(DataType::Date32);
-                }
-                // An untyped string literal takes the numeric operand's
-                // type (see `TypeCoercion`).
-                if is_untyped_string_literal(left) && is_numeric_type(&rt) {
-                    return Some(rt);
-                }
-                if is_untyped_string_literal(right) && is_numeric_type(&lt) {
-                    return Some(lt);
-                }
-                // Decimal arithmetic has its own (Trino) result type.
-                if let Some((l, r)) = decimal_arithmetic_operands(left, &lt, right, &rt) {
-                    let (precision, scale) = coercion_matrix::decimal_arithmetic_type(op, l, r)?;
-                    return Some(DataType::Decimal128 { precision, scale });
-                }
-                // Other arithmetic: widen to the common supertype.
-                coercion_matrix::common_supertype(
-                    &lt,
-                    &rt,
-                    coercion_matrix::CoercionSite::Binary {
-                        left_is_literal: is_literal_like(left),
-                        right_is_literal: is_literal_like(right),
-                    },
-                )
+
+                arithmetic_type(op, left, lt, right, rt)
             }
         }
         PlanExpr::UnaryOp {
@@ -212,23 +200,24 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
             ..
         } => {
             // Unify all THEN + ELSE arms. Untyped string literals take
-            // the type of a numeric arm, so they do not take part.
-            let results = || {
-                when_clauses
-                    .iter()
-                    .map(|(_, r)| r)
-                    .chain(else_result.as_deref())
-            };
-            let skip_strings = results()
-                .filter(|r| !is_untyped_string_literal(r))
-                .filter_map(|r| plan_expr_type(r, schema))
-                .any(|t| is_numeric_type(&t));
+            // the type of a numeric arm, so they do not take part. Each arm
+            // is typed once: twice would double the work at every level of
+            // nested CASEs.
+            let arms: Vec<(&PlanExpr, Option<DataType>)> = when_clauses
+                .iter()
+                .map(|(_, result)| result)
+                .chain(else_result.as_deref())
+                .map(|result| (result, plan_expr_type(result, schema)))
+                .collect();
+            let skip_strings = arms.iter().any(|(result, ty)| {
+                !is_untyped_string_literal(result) && ty.as_ref().is_some_and(is_numeric_type)
+            });
             let mut acc: Option<DataType> = None;
-            for (_, result) in when_clauses {
+            for (result, ty) in arms {
                 if skip_strings && is_untyped_string_literal(result) {
                     continue;
                 }
-                let rt = plan_expr_type(result, schema)?;
+                let rt = ty?;
                 acc = Some(match acc {
                     None => rt,
                     Some(a) => coercion_matrix::common_supertype(
@@ -237,23 +226,6 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
                         coercion_matrix::CoercionSite::CaseBranch {
                             left_is_literal: false,
                             right_is_literal: is_literal_like(result),
-                        },
-                    )?,
-                });
-            }
-            if let Some(er) = else_result
-                .as_deref()
-                .filter(|e| !(skip_strings && is_untyped_string_literal(e)))
-            {
-                let rt = plan_expr_type(er, schema)?;
-                acc = Some(match acc {
-                    None => rt,
-                    Some(a) => coercion_matrix::common_supertype(
-                        &a,
-                        &rt,
-                        coercion_matrix::CoercionSite::CaseBranch {
-                            left_is_literal: false,
-                            right_is_literal: is_literal_like(er),
                         },
                     )?,
                 });
@@ -274,6 +246,55 @@ pub fn plan_expr_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType
         PlanExpr::GetField(pair) => get_field_result_type(&pair.0, &pair.1, schema),
         PlanExpr::Wildcard => None,
     }
+}
+
+/// The type of `left op right` for an arithmetic `op`, where the operands
+/// have the types `lt` and `rt`.
+#[inline(never)]
+fn arithmetic_type(
+    op: &ast::BinaryOp,
+    left: &PlanExpr,
+    lt: DataType,
+    right: &PlanExpr,
+    rt: DataType,
+) -> Option<DataType> {
+    // `date - date` is a number of days (PostgreSQL). An
+    // untyped string literal side is coerced to DATE.
+    if is_date_difference(op, left, &lt, right, &rt) {
+        return Some(DataType::Int32);
+    }
+    // `date ± integer days` stays DATE (the executor's
+    // `date_int_mix` path).
+    let date_and_int = matches!(
+        (&lt, &rt),
+        (DataType::Date32, DataType::Int32 | DataType::Int64)
+            | (DataType::Int32 | DataType::Int64, DataType::Date32)
+    );
+    if date_and_int && matches!(op, ast::BinaryOp::Plus | ast::BinaryOp::Minus) {
+        return Some(DataType::Date32);
+    }
+    // An untyped string literal takes the numeric operand's
+    // type (see `TypeCoercion`).
+    if is_untyped_string_literal(left) && is_numeric_type(&rt) {
+        return Some(rt);
+    }
+    if is_untyped_string_literal(right) && is_numeric_type(&lt) {
+        return Some(lt);
+    }
+    // Decimal arithmetic has its own (Trino) result type.
+    if let Some((l, r)) = decimal_arithmetic_operands(left, &lt, right, &rt) {
+        let (precision, scale) = coercion_matrix::decimal_arithmetic_type(op, l, r)?;
+        return Some(DataType::Decimal128 { precision, scale });
+    }
+    // Other arithmetic: widen to the common supertype.
+    coercion_matrix::common_supertype(
+        &lt,
+        &rt,
+        coercion_matrix::CoercionSite::Binary {
+            left_is_literal: is_literal_like(left),
+            right_is_literal: is_literal_like(right),
+        },
+    )
 }
 
 /// The type of `array[i]`: the element type of a `List` operand.
@@ -497,6 +518,8 @@ pub(crate) fn function_return_type(
             .or(Some(DataType::Float64)),
         "MIN" | "MAX" => args.first().and_then(|a| plan_expr_type(a, schema)),
         "BOOL_OR" | "BOOL_AND" => Some(DataType::Boolean),
+        // Planted by the fragmenter's split of a DECIMAL AVG: the sum's type.
+        "__DECIMAL_AVG" => args.first().and_then(|a| plan_expr_type(a, schema)),
         // Planted by SELECT-list subquery decorrelation: returns its value.
         "__SINGLE_ROW_CHECK" => args.get(1).and_then(|a| plan_expr_type(a, schema)),
         "ARRAY_AGG" => args
@@ -630,10 +653,16 @@ pub(crate) fn function_return_type(
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),
-        "MOD" => args
-            .first()
-            .and_then(|a| plan_expr_type(a, schema))
-            .or(Some(DataType::Int64)),
+        // `mod(a, b)` is `a % b` and has its type: also none while an
+        // argument, such as an unbound parameter, has none.
+        "MOD" => {
+            let [left, right] = args else {
+                return None;
+            };
+            let lt = plan_expr_type(left, schema)?;
+            let rt = plan_expr_type(right, schema)?;
+            arithmetic_type(&ast::BinaryOp::Modulo, left, lt, right, rt)
+        }
         "SIGN" | "TRUNCATE" => args
             .first()
             .and_then(|a| plan_expr_type(a, schema))
@@ -712,6 +741,26 @@ pub fn integral_decimal_type(precision: u8, scale: i8) -> DataType {
     }
 }
 
+/// The type of `mod(a, b)`, which is `a % b`, for two columns of these
+/// types, or `None` when `%` does not take them. Shared with the
+/// execution-side implementation so the planned and evaluated types always
+/// agree.
+pub fn modulo_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    // A column stands in for each argument: only literals are typed by value.
+    let column = PlanExpr::Column {
+        index: 0,
+        name: String::new(),
+        span: None,
+    };
+    arithmetic_type(
+        &ast::BinaryOp::Modulo,
+        &column,
+        left.clone(),
+        &column,
+        right.clone(),
+    )
+}
+
 fn is_integer_type(t: &DataType) -> bool {
     matches!(
         t,
@@ -753,10 +802,11 @@ pub fn variadic_supertype(types: &[DataType]) -> Option<DataType> {
 /// - the SQL dialect the statement came in (see [`SqlDialect`]).
 #[derive(Debug, Default)]
 pub struct AnalyzerContext {
-    /// Inferred types for extended-query protocol placeholders (`$1`,
-    /// `$2`, …), keyed by their 1-based index as they appeared in the
-    /// source SQL.
+    /// Declared and inferred parameter types, keyed by the 1-based
+    /// placeholder index (`$1`, `$2`, …).
     pub param_types: HashMap<usize, DataType>,
+    /// Parameters with a provisional type until the client binds a value.
+    pub defaulted_params: HashSet<usize>,
     /// Statistics snapshot threaded through the analyzer for cost-based
     /// passes (notably `JoinReorder`). Defaults to empty.
     pub catalog_stats: Arc<CatalogStats>,
@@ -939,9 +989,11 @@ impl Analyzer {
     /// JoinReorder so the cost-based DP sees post-pushdown leaf
     /// cardinalities (e.g., `WHERE r_name = 'AMERICA'` collapses
     /// `region` from 5 rows to 1 before the reorder picks an order).
-    /// Later passes include [`SemiJoinDedupBuild`], which runs after
+    /// Later passes include [`SemiJoinBuildOneSide`], which turns an inner
+    /// join in a semi or anti join build into a semi join when only one of
+    /// its sides is read, and then [`SemiJoinDedupBuild`], which runs after
     /// [`MinimalJoinCarry`] and reduces semi and anti join builds that
-    /// read a join to distinct rows.
+    /// still read a join to distinct rows.
     pub fn default_pipeline() -> Self {
         // Pipeline ordering:
         //   1. TypeCoercion              — align operand types
@@ -956,7 +1008,10 @@ impl Analyzer {
         //   4. JoinReorder               — cost-based Selinger DP on the
         //                                   (now possibly enlarged) inner-
         //                                   join chain
-        //   5. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
+        //   5. SemiJoinBuildOneSide      — after JoinReorder: an inner join
+        //                                   in a semi or anti join build with
+        //                                   one side read becomes a semi join
+        //   6. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
         //                                   or anti join build that reads a
         //                                   join becomes the distinct rows
         //                                   of the columns the join reads
@@ -983,6 +1038,8 @@ impl Analyzer {
             Box::new(PullupSemiAnti::new()),
             Box::new(DecorrelateExists::new()),
             Box::new(MinimalJoinCarry::new()),
+            // Runs after JoinReorder so the joins keep its order.
+            Box::new(SemiJoinBuildOneSide::new()),
             Box::new(SemiJoinDedupBuild::new()),
             // Runs after JoinReorder (it merges the same-database pairs the
             // reorder made adjacent) and before AssignDynamicFilterIds (a
@@ -1014,10 +1071,12 @@ impl Analyzer {
         mut plan: LogicalPlan,
         ctx: &mut AnalyzerContext,
     ) -> Result<LogicalPlan, PlanError> {
-        for pass in &self.passes {
-            plan = pass.analyze(plan, ctx)?;
-        }
-        Ok(plan)
+        with_planning_stack(|| {
+            for pass in &self.passes {
+                plan = pass.analyze(plan, ctx)?;
+            }
+            Ok(plan)
+        })
     }
 }
 

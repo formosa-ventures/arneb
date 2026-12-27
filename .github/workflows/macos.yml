@@ -1,0 +1,91 @@
+name: macOS
+
+# The macOS tests, once a day on `main` and not on pull requests: GitHub has
+# too few arm64 macOS runners, and a job that gets none is cancelled after
+# about 15 minutes, which blocked pull requests that had nothing wrong.
+# macos-retry.yml re-runs the jobs that got no runner.
+#
+# To test a branch on macOS before merging it, start this workflow by hand:
+#   gh workflow run macos.yml --ref <branch>
+
+on:
+  schedule:
+    - cron: "43 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # On Linux, so that it needs no macOS runner. Same as `frontend` in ci.yml.
+  frontend:
+    name: Frontend Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: cd web && pnpm install --frozen-lockfile && pnpm build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frontend-assets
+          path: crates/server/frontend/
+          retention-days: 1
+
+  # `test` in ci.yml without the PostgreSQL and MySQL databases: macOS runners
+  # have no Docker, and the live tests skip themselves.
+  test:
+    name: Test (macOS)
+    runs-on: macos-latest
+    needs: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v8
+        with:
+          name: frontend-assets
+          path: crates/server/frontend/
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run
+      - run: cargo test --doc
+
+  python-test:
+    # The oldest and the newest supported Python. The CI wheel is built on
+    # Linux, so this job builds its own (arm64, abi3) with maturin.
+    # Embedded tests only: the remote tests need the server binary, and
+    # building it here would add a full release build of the server workspace
+    # (and the web frontend it embeds) on a macOS runner per run; the remote
+    # client is pure Python (urllib) and is covered by the Linux jobs.
+    # test_remote.py skips itself without ARNEB_BIN.
+    name: Python tests (macOS, ${{ matrix.python }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python -> target
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install "maturin>=1.9.4,<2"
+      - run: maturin build --release --manifest-path python/Cargo.toml --out dist
+      - run: pip install dist/*.whl pytest pyarrow pandas polars
+      # From the repository root, as in ci.yml.
+      - run: pytest python/tests -v

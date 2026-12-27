@@ -13,9 +13,12 @@ mod agg_output;
 mod agg_resident_spill;
 mod agg_state_grace;
 mod aggregate;
+pub mod channel_memory;
 pub mod coalesce;
+mod constant_columns;
 mod coop;
 mod datasource;
+mod deep_plan;
 pub mod distributed;
 pub mod dynamic_filter_collector;
 pub mod dynamic_filter_publisher;
@@ -50,6 +53,9 @@ mod set_ops;
 pub mod sort_comparator;
 mod sort_spill;
 mod task_guard;
+#[cfg(test)]
+mod test_support;
+mod topk;
 mod window;
 
 pub use aggregate::{
@@ -58,6 +64,7 @@ pub use aggregate::{
     MaxAccumulator, MinAccumulator, SumAccumulator,
 };
 pub use coalesce::CoalescePartitionsExec;
+pub use constant_columns::ConstantColumns;
 pub use datasource::{
     column_info_to_arrow_schema, AggregatePushdown, DataSource, InMemoryDataSource, TopNPushdown,
 };
@@ -75,4 +82,5 @@ pub use planner::{
 };
 pub use repartition::RepartitionExec;
 // QueryCoordinator is in the server crate (avoids execution↔rpc cycle)
+pub use scalar_subquery::{scalar_subquery_expr, scalar_subquery_value};
 pub use scan_context::{ConnectorCapabilities, DynamicFilterDomain, ScanContext};

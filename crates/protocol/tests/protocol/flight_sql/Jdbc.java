@@ -59,6 +59,17 @@ class Jdbc {
                 checkEmpty(stmt.executeQuery(), "a", "b", "c", "d");
             }
 
+            try (var stmt = connection.prepareStatement("SELECT ? < ? AS smaller")) {
+                stmt.setLong(1, 2L);
+                stmt.setLong(2, 10L);
+
+                try (var rows = stmt.executeQuery()) {
+                    if (!rows.next() || !rows.getBoolean("smaller") || rows.next()) {
+                        throw new AssertionError("expected numeric comparison of 2 and 10");
+                    }
+                }
+            }
+
             try (var stmt = connection.prepareStatement(sql)) {
                 check(stmt.executeQuery());
                 check(stmt.executeQuery());

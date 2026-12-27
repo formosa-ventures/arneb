@@ -1838,6 +1838,34 @@ mod tests {
         assert_spills_and_matches(&specs()[3], &input, &[2_000], cap).await;
     }
 
+    /// The operator infers the type of its functions' arguments while it
+    /// runs, on the 2 MiB of a test thread, like those of a server.
+    #[tokio::test]
+    async fn a_function_with_a_deep_argument_runs() {
+        let plus = |left, value| PlanExpr::BinaryOp {
+            left: Box::new(left),
+            op: arneb_sql_parser::ast::BinaryOp::Plus,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Int64(value),
+                span: None,
+            }),
+            span: None,
+        };
+        let levels = 3000;
+        let deep = (0..levels).fold(col(2), |sum, _| plus(sum, 1));
+        let sum = |argument| [func("SUM", vec![argument], true, true, true)];
+        let input = sorted_rows(1_000, 7);
+        let expected = reference(&sum(plus(col(2), levels)), &input);
+        let out = run(
+            &sum(deep),
+            vec![input],
+            Arc::new(GreedyMemoryPool::new(usize::MAX)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(concat(&out, &expected.schema()), expected);
+    }
+
     /// Another consumer holds the pool past its cap with reservations that
     /// do not fail (a scan still reading other UNION branches): every
     /// partition spills on its first input batch, and its read-back

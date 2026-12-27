@@ -25,15 +25,20 @@ pub use settings::AdmissionLimits;
 pub use tokens::{now_ms, IssuedToken, TokenId, TokenInfo, MAX_TOKENS_PER_USER};
 pub use users::{PasswordChange, SeedReport, UserDeletion, UserInfo};
 
-use arneb_protocol::{decoy_verifier, is_token_shaped, CredentialSource, ScramVerifier};
+use arneb_protocol::{
+    decoy_verifier, is_token_shaped, CredentialSource, ScramCredential, ScramVerifier, TokenGrant,
+};
 
 impl file::StateData {
     fn password_verifier(&self, user: &str) -> Option<ScramVerifier> {
-        let record = self.users.iter().find(|u| u.name == user)?;
+        let record = self
+            .users
+            .iter()
+            .find(|u: &&file::UserRecord| u.name == user)?;
         record
             .scram
             .parse()
-            .inspect_err(|_| {
+            .inspect_err(|_: &arneb_protocol::AuthConfigError| {
                 tracing::warn!(user = %user, "stored SCRAM verifier is invalid; refusing the user");
             })
             .ok()
@@ -47,7 +52,7 @@ impl CredentialSource for StateStore {
         self.snapshot().password_verifier(user)
     }
 
-    fn scram_verifiers(&self, user: &str) -> Vec<ScramVerifier> {
+    fn scram_verifiers(&self, user: &str) -> Vec<ScramCredential> {
         let now = tokens::now_ms();
         let guard = self.snapshot();
         let Some(password) = guard.password_verifier(user) else {
@@ -56,26 +61,29 @@ impl CredentialSource for StateStore {
 
         // Token verifiers were derived with the user's salt and iterations;
         // a mismatch (e.g. a corrupt record) could never verify, so skip it.
-        let mut verifiers = vec![password];
         let live_tokens = guard
             .tokens
             .iter()
             .filter(|t| t.user == user && tokens::is_live(t, now))
-            .filter_map(|t| t.scram.parse::<ScramVerifier>().ok());
-
-        for token in live_tokens {
-            let password = &verifiers[0];
-            if token.salt() == password.salt() && token.iterations() == password.iterations() {
-                verifiers.push(token);
-            }
-        }
-
-        verifiers
+            .filter_map(|t| {
+                Some(ScramCredential {
+                    verifier: t.scram.parse().ok()?,
+                    read_only: t.read_only,
+                })
+            })
+            .filter(|c| {
+                c.verifier.salt() == password.salt()
+                    && c.verifier.iterations() == password.iterations()
+            })
+            .collect::<Vec<_>>();
+        std::iter::once(password.into())
+            .chain(live_tokens)
+            .collect()
     }
 
     fn verify_password(&self, user: &str, password: &str) -> bool {
         if is_token_shaped(password) {
-            return self.verify_token(password).as_deref() == Some(user);
+            return self.verify_token(password).is_some_and(|t| t.user == user);
         }
 
         let stored = self.password_verifier(user);
@@ -85,8 +93,11 @@ impl CredentialSource for StateStore {
         ok && known
     }
 
-    fn verify_token(&self, token: &str) -> Option<String> {
-        self.check_token(token).map(|info| info.user)
+    fn verify_token(&self, token: &str) -> Option<TokenGrant> {
+        self.check_token(token).map(|info| TokenGrant {
+            user: info.user,
+            read_only: info.read_only,
+        })
     }
 
     fn user_count(&self) -> usize {
@@ -153,9 +164,11 @@ mod tests {
     #[test]
     fn password_lookup_ignores_tokens_and_tracks_account_changes() {
         let store = store_with_alice();
+
         assert!(store.password_verifier("unknown").is_none());
 
         let original = store.password_verifier("alice").unwrap();
+
         assert!(original.verify_password("pw"));
 
         for _ in 0..2 {
@@ -181,14 +194,14 @@ mod tests {
 
         assert_eq!(store.verify_token(&expired.token), None);
         assert!(!store.verify_password("alice", &expired.token));
-        assert_eq!(store.verify_token(&live.token).as_deref(), Some("alice"));
+        assert_eq!(store.verify_token(&live.token).unwrap().user, "alice");
         assert!(store.verify_password("alice", &live.token));
 
         // Password first, then only the live token.
         let verifiers = store.scram_verifiers("alice");
         assert_eq!(verifiers.len(), 2);
-        assert!(verifiers[0].verify_password("pw"));
-        assert!(verifiers[1].verify_password(&live.token));
+        assert!(verifiers[0].verifier.verify_password("pw"));
+        assert!(verifiers[1].verifier.verify_password(&live.token));
     }
 
     #[test]
@@ -221,7 +234,7 @@ mod tests {
             move || {
                 done_tx
                     .send((
-                        store.verify_token(&token),
+                        store.verify_token(&token).map(|t| t.user),
                         store.scram_verifiers("alice").len(),
                         store.list_tokens("alice").len(),
                         store.user_count(),

@@ -37,6 +37,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use arneb_common::identifiers::StageId;
+use arneb_common::stack::with_planning_stack;
 use arneb_common::types::ColumnInfo;
 use arneb_execution::{prune_for_columns, prune_for_columns_with_exchange_fallback};
 use arneb_planner::{LogicalPlan, PartitioningScheme, PlanExpr, PlanFragment};
@@ -45,7 +46,7 @@ use arneb_planner::{LogicalPlan, PartitioningScheme, PlanExpr, PlanFragment};
 /// Mutates each fragment's `root` and `output_partitioning` in place.
 pub fn prune_fragment_tree(root: &mut PlanFragment) {
     let initial_needed: BTreeSet<usize> = (0..root.root.schema().len()).collect();
-    prune_recursive(root, &initial_needed);
+    with_planning_stack(|| prune_recursive(root, &initial_needed));
 }
 
 fn prune_recursive(frag: &mut PlanFragment, needed_at_root: &BTreeSet<usize>) {

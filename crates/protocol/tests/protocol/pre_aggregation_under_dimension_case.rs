@@ -220,6 +220,32 @@ impl DistributedExecutor for Fragmented {
     }
 }
 
+/// [`Fragmented`] on a cluster with distributed dynamic filtering on
+/// (`ARNEB_DISTRIBUTED_DF`): the planner may then sum the fact before a
+/// filtered dimension, since the join's filter reaches the fact scan below
+/// the sum. The stages here run without the filter, so the rows show the
+/// plan itself is right.
+struct FragmentedWithDynamicFilters;
+
+#[async_trait::async_trait]
+impl DistributedExecutor for FragmentedWithDynamicFilters {
+    async fn execute(
+        &self,
+        plan: LogicalPlan,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<Vec<RecordBatch>, ArnebError> {
+        Fragmented.execute(plan, exec_ctx).await
+    }
+
+    fn has_workers(&self) -> bool {
+        true
+    }
+
+    fn dynamic_filtering(&self) -> bool {
+        true
+    }
+}
+
 fn inline(fragment: PlanFragment) -> LogicalPlan {
     fn stage_roots(fragments: &[PlanFragment], roots: &mut HashMap<u64, serde_json::Value>) {
         for fragment in fragments {
@@ -300,7 +326,12 @@ async fn check_rows(sql: &str, expected: &[&[&str]]) {
 
 /// The lines of `EXPLAIN <sql>`.
 async fn explain(sql: &str) -> Vec<String> {
-    run(&format!("EXPLAIN {sql}"), None)
+    explain_on(sql, None).await
+}
+
+/// The lines of `EXPLAIN <sql>` planned for `executor`.
+async fn explain_on(sql: &str, executor: Option<&dyn DistributedExecutor>) -> Vec<String> {
+    run(&format!("EXPLAIN {sql}"), executor)
         .await
         .into_iter()
         .flatten()
@@ -439,6 +470,49 @@ async fn the_fact_is_not_summed_before_a_filtered_dimension() {
     // prune the fact scan; summing all of the fact first would lose both.
     let plan = explain(FILTERED_DIMENSION).await;
     assert!(!aggregated_before_join(&plan, "f"), "{}", plan.join("\n"));
+}
+
+const SELECTIVE_DIMENSION: &str = "SELECT wk, s, \
+     sum(CASE WHEN name = 'a' THEN x END) sa, sum(CASE WHEN name = 'b' THEN x END) sb \
+     FROM f JOIN d ON dk = k WHERE wk = 11 GROUP BY wk, s ORDER BY wk, s";
+
+#[tokio::test]
+async fn a_filtered_dimension_is_summed_first_when_its_dynamic_filter_reaches_the_fact() {
+    // #526: with distributed dynamic filtering the join's filter reaches the
+    // scan of `f` below the per-key sum, so the fold no longer needs an
+    // unfiltered dimension. Without it (standalone, or the flag off) the
+    // plan is kept, as `the_fact_is_not_summed_before_a_filtered_dimension`
+    // checks.
+    for sql in [FILTERED_DIMENSION, SELECTIVE_DIMENSION] {
+        let plan = explain_on(sql, Some(&FragmentedWithDynamicFilters)).await;
+        assert!(aggregated_before_join(&plan, "f"), "{}", plan.join("\n"));
+        let plan = explain_on(sql, Some(&Fragmented)).await;
+        assert!(!aggregated_before_join(&plan, "f"), "{}", plan.join("\n"));
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_dimension_summed_first_keeps_its_values() {
+    // Keys 1, 2 and 5 and the NULL key fail the filter or match no
+    // dimension row; key 3 matches two rows, key 4 a NULL name.
+    let expected: &[&[&str]] = &[
+        &["11", "100", "4", "4"],
+        &["11", "200", "6", "6"],
+        &["11", "300", "NULL", "NULL"],
+    ];
+    check_rows(SELECTIVE_DIMENSION, expected).await;
+    let expected: Vec<Vec<String>> = expected
+        .iter()
+        .map(|r| r.iter().map(|s| s.to_string()).collect())
+        .collect();
+    assert_eq!(
+        run(SELECTIVE_DIMENSION, Some(&FragmentedWithDynamicFilters)).await,
+        expected
+    );
+    assert_eq!(
+        run(FILTERED_DIMENSION, Some(&FragmentedWithDynamicFilters)).await,
+        vec![vec!["10".to_string(), "13".to_string()]]
+    );
 }
 
 const ONE_KEY_DIMENSION: &str = "SELECT wk, s, sum(CASE WHEN name = 'a' THEN x END) \

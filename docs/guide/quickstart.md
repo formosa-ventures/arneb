@@ -2,9 +2,24 @@
 
 Get Arneb running and execute your first query.
 
+## Install
+
+Each release ships prebuilt binaries for macOS and Linux (x86_64 and
+arm64). Any of these puts `arneb` on your machine; [Install](./install.md)
+has the details:
+
+```bash
+curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh | sh
+brew install formosa-ventures/tap/arneb
+cargo binstall --git https://github.com/formosa-ventures/arneb arneb-server
+```
+
+With an installed binary, run `arneb …` where this page says
+`cargo run --bin arneb -- …`. To build from source instead, read on.
+
 ## Prerequisites
 
-- **Rust toolchain** — version 1.89.0 or later ([install](https://rustup.rs/))
+- **Rust toolchain** — version 1.89.0 or later ([install](https://rustup.rs/)), to build from source
 - **PostgreSQL client** — `psql` or any PostgreSQL-compatible client
 - **Sample data** (optional) — a Parquet or CSV file to query
 
@@ -27,7 +42,7 @@ cargo build --release
 `main` moves faster than releases. To build the latest release instead, check out its tag ([all releases](https://github.com/formosa-ventures/arneb/releases)):
 
 ```bash
-git clone --branch v0.3.5 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.6 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb
 cargo build --release
 ```

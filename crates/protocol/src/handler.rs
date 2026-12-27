@@ -29,6 +29,7 @@ use crate::auth::{AuthMethod, AuthStartupHandler};
 use crate::encoding::{
     column_info_to_field_info, encode_record_batches, with_described_types, with_result_formats,
 };
+use crate::parameter_literal::{float4_literal, float_literal, signed_literal};
 use crate::session::{handle_search_path, SearchPath};
 use crate::statement::{AdvanceError, Outcome, Protocol, StatementResources, TrackedStatement};
 use arneb_scheduler::{KillSwitch, QueryState};
@@ -116,6 +117,7 @@ fn start_statement(
     engine: &arneb_engine::Engine,
     sql: &str,
     user: Option<String>,
+    tags: arneb_scheduler::QueryTags,
 ) -> (TrackedStatement, KillSwitch) {
     let switch = KillSwitch::new();
     let statement = TrackedStatement::start(
@@ -124,10 +126,35 @@ fn start_statement(
         tokio::time::Instant::now(),
         sql,
         user,
-        switch.canceller(|_| {}),
+        tags,
+        switch.canceller(|_: &str| {}),
     );
 
     (statement, switch)
+}
+
+/// The query tags `client` has `SET`.
+fn session_tags<C: ClientInfo>(client: &C) -> crate::client_tags::SessionTags {
+    client
+        .session_extensions()
+        .get::<crate::client_tags::SessionTags>()
+        .map(|t| (*t).clone())
+        .unwrap_or_default()
+}
+
+/// SQLSTATE `22023`: a `SET` with a value the parameter does not take.
+fn invalid_parameter(message: String) -> PgWireError {
+    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+        "ERROR".to_owned(),
+        "22023".to_owned(),
+        message,
+    )))
+}
+
+fn invalid_operation(message: String) -> PgWireError {
+    arneb_error_to_pg_error(&ArnebError::Execution(ExecutionError::InvalidOperation(
+        message,
+    )))
 }
 
 /// SQLSTATE `57014`, as PostgreSQL answers a cancelled statement.
@@ -156,6 +183,38 @@ impl ConnectionHandler {
             })
     }
 
+    /// Handle the settings kept per connection ahead of `search_path`: the
+    /// query tags (see [`crate::client_tags`]) and `statement_timeout`.
+    fn session_command<C: ClientInfo>(
+        &self,
+        client: &C,
+        sql: &str,
+        format: &Format,
+    ) -> Option<PgWireResult<Response>> {
+        use crate::client_tags::{Command, SessionTags};
+        if crate::timeout::is_reset_all(sql) {
+            client.session_extensions().insert(SessionTags::default());
+        }
+        let command = match crate::client_tags::parse(sql) {
+            None => return self.timeout_command(client, sql, format),
+            Some(Ok(command)) => command,
+            Some(Err(message)) => return Some(Err(invalid_parameter(message))),
+        };
+        let mut tags = session_tags(client);
+        let response = match (command.tag(), &command) {
+            (_, Command::Show(parameter)) => match tags.show(*parameter, client.metadata()) {
+                Ok(response) => response,
+                Err(e) => return Some(Err(invalid_operation(e))),
+            },
+            (tag, _) => {
+                tags.apply(command);
+                client.session_extensions().insert(tags);
+                crate::metadata::MetadataResponse::Command(tag.unwrap_or("SET").to_owned())
+            }
+        };
+        Some(metadata_to_response(response, format))
+    }
+
     /// Handle `SET` / `SHOW` / `RESET statement_timeout`, and reset it on
     /// `RESET ALL` (which then falls through to `search_path`). An invalid
     /// value is `ERROR 22023`.
@@ -174,11 +233,7 @@ impl ConnectionHandler {
         }
         let command = match crate::timeout::parse(sql)? {
             Ok(c) => c,
-            Err(msg) => {
-                return Some(Err(PgWireError::UserError(Box::new(
-                    pgwire::error::ErrorInfo::new("ERROR".to_owned(), "22023".to_owned(), msg),
-                ))))
-            }
+            Err(msg) => return Some(Err(invalid_parameter(msg))),
         };
         let response = match command.tag() {
             None => crate::timeout::show_result(self.effective_timeout(client)),
@@ -195,11 +250,7 @@ impl ConnectionHandler {
         };
         Some(
             response
-                .map_err(|e| {
-                    arneb_error_to_pg_error(&ArnebError::Execution(
-                        ExecutionError::InvalidOperation(e),
-                    ))
-                })
+                .map_err(invalid_operation)
                 .and_then(|resp| metadata_to_response(resp, format)),
         )
     }
@@ -238,11 +289,14 @@ impl ConnectionHandler {
         template: &str,
         tracked: &TrackedStatement,
     ) -> PgWireResult<StatementResources> {
-        let controller = self.engine.admission().filter(|_| needs_admission(sql));
+        let controller = self
+            .engine
+            .admission()
+            .filter(|_: &&arneb_scheduler::AdmissionController| needs_admission(sql));
 
         StatementResources::acquire(controller, template, tracked.memory_pool())
             .await
-            .map_err(|e| {
+            .map_err(|e: arneb_scheduler::AdmissionError| {
                 PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
                     "ERROR".to_owned(),
                     "53000".to_owned(),
@@ -272,7 +326,12 @@ impl ConnectionHandler {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
         let label = template.unwrap_or(sql);
 
-        let (mut tracked, switch) = start_statement(&self.engine, label, user);
+        let (mut tracked, switch) = start_statement(
+            &self.engine,
+            label,
+            user,
+            session_tags(client).effective(client.metadata()),
+        );
         let span = tracked.span();
 
         let work = self.with_timeout(client, async {
@@ -322,7 +381,12 @@ impl ConnectionHandler {
 
         let (outcome, sqlstate) = match &result {
             Ok(Ok((_, batches))) => (
-                Outcome::Finished(batches.iter().map(|b| b.num_rows() as u64).sum()),
+                Outcome::Finished(
+                    batches
+                        .iter()
+                        .map(|b: &arrow::record_batch::RecordBatch| b.num_rows() as u64)
+                        .sum(),
+                ),
                 None,
             ),
             Ok(Err(e)) => {
@@ -337,6 +401,7 @@ impl ConnectionHandler {
             Err(PgWireError::UserError(e)) => {
                 (Outcome::Failed(e.to_string()), Some(e.code.as_str()))
             }
+
             Err(e) => (Outcome::Failed(e.to_string()), None),
         };
 
@@ -361,7 +426,13 @@ impl ConnectionHandler {
             .unzip();
         let session = arneb_engine::Session::new(user)
             .with_catalog(catalog)
-            .with_schema(schema);
+            .with_schema(schema)
+            .with_read_only(
+                client
+                    .session_extensions()
+                    .get::<crate::auth::ReadOnlyConnection>()
+                    .is_some(),
+            );
         self.engine
             .session_catalogs(&session)
             .map_err(|e| arneb_error_to_pg_error(&e))
@@ -447,7 +518,7 @@ impl ConnectionHandler {
         client: &C,
         statement: &StoredStatement<Arc<ParameterTemplate>>,
     ) -> PgWireResult<DescribeStatementResponse> {
-        let sql = statement.statement.sql().as_ref();
+        let sql = statement.statement.sql();
         if sql.trim().is_empty() {
             return Ok(DescribeStatementResponse::no_data());
         }
@@ -527,24 +598,32 @@ impl ConnectionHandler {
         client: &C,
         portal: &'p Portal<Arc<ParameterTemplate>>,
     ) -> PgWireResult<BoundPortal<'p>> {
-        let sql = portal.statement.statement.sql().as_ref();
+        let sql = portal.statement.statement.sql();
 
         if portal.parameter_len() == 0 {
             return Ok(BoundPortal {
-                template: None,
                 sql: Cow::Borrowed(sql),
+                template: None,
                 description: None,
             });
         }
 
-        // Reuse the unbound description for both parameter decoding and binary
-        // results. Keep the planner future off the Execute stack.
-        let needs_inference = (0..portal.parameter_len()).any(|i| {
-            portal.parameter_format.is_binary(i)
-                && matches!(portal.parameters.get(i), Some(Some(_)))
-                && declared_type(&portal.statement, i).is_none()
+        // In $1 + $2 a declared float can determine the other input's
+        // precision, including for text and NULL parameters.
+        let has_declared_float = portal
+            .statement
+            .parameter_types
+            .iter()
+            .any(|ty: &Option<Type>| matches!(ty, Some(Type::FLOAT4 | Type::FLOAT8)));
+
+        let needs_inference = (0..portal.parameter_len()).any(|i: usize| {
+            declared_type(&portal.statement, i).is_none()
+                && (has_declared_float
+                    || (portal.parameter_format.is_binary(i) && portal.parameters[i].is_some()))
         });
 
+        // Reuse the description for input and result types. Keep the
+        // planner future off the Execute stack.
         let description = if needs_inference {
             Some(Box::pin(self.describe_statement(client, &portal.statement)).await?)
         } else {
@@ -558,21 +637,33 @@ impl ConnectionHandler {
         let params = extract_params(portal, types)?;
 
         Ok(BoundPortal {
-            template: Some(sql),
             sql: Cow::Owned(portal.statement.statement.bind_literals(&params)),
+            template: Some(sql),
             description,
         })
     }
 
-    /// Keep binary output consistent with the unbound statement's description.
-    async fn binary_as_described<C: ClientInfo + Sync>(
+    /// Preserve described binary types and declared integer widths in text results.
+    async fn fields_as_described<C: ClientInfo + Sync>(
         &self,
         client: &C,
         portal: &Portal<Arc<ParameterTemplate>>,
         description: Option<DescribeStatementResponse>,
         fields: Vec<FieldInfo>,
     ) -> PgWireResult<Vec<FieldInfo>> {
-        if portal.parameter_len() == 0 || fields.iter().all(|f| f.format() != FieldFormat::Binary) {
+        if portal.parameter_len() == 0 {
+            return Ok(fields);
+        }
+
+        let binary = fields.iter().any(|f| f.format() == FieldFormat::Binary);
+        let declared_integer = portal
+            .statement
+            .parameter_types
+            .iter()
+            .flatten()
+            .any(|ty| matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8));
+
+        if !binary && !declared_integer {
             return Ok(fields);
         }
 
@@ -592,6 +683,19 @@ impl ConnectionHandler {
         template: Option<&str>,
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
+        match crate::client_tags::parse(sql) {
+            Some(Ok(crate::client_tags::Command::Show(parameter))) => {
+                return Some(session_tags(client).show(parameter, client.metadata()))
+            }
+            // Execute reports an invalid value; Describe answers `SET`.
+            Some(command) => {
+                let tag = command.ok().and_then(|c| c.tag()).unwrap_or("SET");
+                return Some(Ok(crate::metadata::MetadataResponse::Command(
+                    tag.to_owned(),
+                )));
+            }
+            None => {}
+        }
         match crate::timeout::parse(sql) {
             Some(Ok(command)) => {
                 return Some(match command.tag() {
@@ -637,7 +741,7 @@ impl SimpleQueryHandler for ConnectionHandler {
         }
 
         tracing::debug!(query = trimmed, "processing simple query");
-        if let Some(response) = self.timeout_command(client, trimmed, &Format::UnifiedText) {
+        if let Some(response) = self.session_command(client, trimmed, &Format::UnifiedText) {
             return response.map(|r| vec![r]);
         }
 
@@ -738,28 +842,24 @@ fn extract_params(
     inferred: &[Type],
 ) -> PgWireResult<Vec<String>> {
     (0..portal.parameter_len())
-        .map(|i| {
-            let declared = declared_type(&portal.statement, i);
-            let input = declared
+        .map(|i: usize| {
+            let input = declared_type(&portal.statement, i)
                 .or_else(|| {
-                    if portal.parameter_format.is_binary(i) {
-                        inferred.get(i)
-                    } else {
-                        None
-                    }
+                    inferred.get(i).filter(|ty: &&Type| {
+                        portal.parameter_format.is_binary(i)
+                            || matches!(**ty, Type::FLOAT4 | Type::FLOAT8)
+                    })
                 })
                 .unwrap_or(&Type::UNKNOWN);
 
-            let value = param_literal(portal, i, input)?.unwrap_or_else(|| "NULL".to_string());
+            let literal = param_literal(portal, i, input)?;
 
-            // Bare SQL literals widen to BIGINT or DOUBLE. Keep the declared
-            // width when a client reads a projected parameter in binary.
-            Ok(match declared {
-                Some(&Type::INT2) => format!("CAST({value} AS SMALLINT)"),
-                Some(&Type::INT4) => format!("CAST({value} AS INTEGER)"),
-                Some(&Type::FLOAT4) => format!("CAST({value} AS REAL)"),
-                _ => value,
-            })
+            // Preserve the float width when the bound expression is replanned.
+            Ok(literal.unwrap_or_else(|| match *input {
+                Type::FLOAT4 => "CAST(NULL AS REAL)".to_string(),
+                Type::FLOAT8 => "CAST(NULL AS DOUBLE PRECISION)".to_string(),
+                _ => "NULL".to_string(),
+            }))
         })
         .collect()
 }
@@ -792,7 +892,7 @@ fn param_literal(
             Type::INT2 => get!(i16, declared).map(|v| signed_literal(v.to_string())),
             Type::INT4 => get!(i32, declared).map(|v| signed_literal(v.to_string())),
             Type::INT8 => get!(i64, declared).map(|v| signed_literal(v.to_string())),
-            Type::FLOAT4 => get!(f32, declared).map(|v| float_literal(v as f64)),
+            Type::FLOAT4 => get!(f32, declared).map(float4_literal),
             Type::FLOAT8 => get!(f64, declared).map(float_literal),
             Type::NUMERIC => portal.parameters[i]
                 .as_deref()
@@ -828,68 +928,54 @@ fn param_literal(
 
     let text = value.trim();
 
-    let invalid = || {
-        parameter_error(
-            "22P02",
-            format!("invalid input syntax for type {}", declared.name()),
-        )
-    };
-    let overflow = || {
-        parameter_error(
-            "22003",
-            format!("value out of range for type {}", declared.name()),
-        )
-    };
-
     Ok(Some(match *declared {
         Type::BOOL => match text.to_ascii_lowercase().as_str() {
             "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => bool_literal(true),
             "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => {
                 bool_literal(false)
             }
-            _ => return Err(invalid()),
+            _ => return Err(invalid_parameter_text(declared)),
         },
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => quoted(value),
         Type::INT2 | Type::INT4 | Type::INT8 => {
-            let number = text.parse::<i64>().map_err(|e| match e.kind() {
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                    overflow()
-                }
-                _ => invalid(),
-            })?;
+            let number =
+                text.parse::<i64>()
+                    .map_err(|e: std::num::ParseIntError| match e.kind() {
+                        std::num::IntErrorKind::PosOverflow
+                        | std::num::IntErrorKind::NegOverflow => parameter_out_of_range(declared),
+                        _ => invalid_parameter_text(declared),
+                    })?;
 
             if (*declared == Type::INT2 && i16::try_from(number).is_err())
                 || (*declared == Type::INT4 && i32::try_from(number).is_err())
             {
-                return Err(overflow());
+                return Err(parameter_out_of_range(declared));
             }
 
             signed_literal(number.to_string())
         }
-        Type::FLOAT4 | Type::FLOAT8 => {
-            let number = if *declared == Type::FLOAT4 {
-                text.parse::<f32>().map(f64::from)
-            } else {
-                text.parse::<f64>()
-            }
-            .map_err(|_| invalid())?;
-
-            let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-            if number.is_infinite()
-                && !unsigned.eq_ignore_ascii_case("inf")
-                && !unsigned.eq_ignore_ascii_case("infinity")
-            {
-                return Err(overflow());
-            }
-
-            float_literal(number)
-        }
+        Type::FLOAT4 => float4_literal(parse_float(text, declared)?),
+        Type::FLOAT8 => float_literal(parse_float(text, declared)?),
         Type::NUMERIC => decimal_literal(arneb_common::pg_numeric::parse_parameter(text), "22P02")?,
         Type::DATE => format!("CAST({} AS DATE)", quoted(value)),
         Type::TIMESTAMP => format!("CAST({} AS TIMESTAMP)", quoted(value)),
         Type::TIMESTAMPTZ => format!("CAST({} AS TIMESTAMP WITH TIME ZONE)", quoted(value)),
         _ => numeric_literal(&value).unwrap_or_else(|| quoted(value)),
     }))
+}
+
+fn invalid_parameter_text(ty: &Type) -> PgWireError {
+    parameter_error(
+        "22P02",
+        format!("invalid input syntax for type {}", ty.name()),
+    )
+}
+
+fn parameter_out_of_range(ty: &Type) -> PgWireError {
+    parameter_error(
+        "22003",
+        format!("value out of range for type {}", ty.name()),
+    )
 }
 
 fn parameter_error(code: &str, message: String) -> PgWireError {
@@ -918,6 +1004,7 @@ fn decimal_literal(
             NumericError::OutOfRange(_) => "22003",
             NumericError::NonFinite(_) => "0A000",
         };
+
         parameter_error(code, error.to_string())
     })?;
 
@@ -990,7 +1077,7 @@ fn array_param_literal(
         )));
     };
     let text = if portal.parameter_format.is_binary(i) {
-        let elements = decode_binary_array(raw, element).map_err(&unsupported)?;
+        let elements = decode_binary_array(raw, element).map_err(unsupported)?;
         let mut text = String::from("{");
         for (n, item) in elements.iter().enumerate() {
             if n > 0 {
@@ -1129,31 +1216,33 @@ fn numeric_literal(text: &str) -> Option<String> {
     }
 }
 
-/// A negative number goes in parentheses: inlined after a minus sign
-/// (`5-$1` with `$1 = -1`) it would otherwise start a `--` comment and
-/// drop the rest of the statement.
-fn signed_literal(text: String) -> String {
-    if text.starts_with('-') {
-        format!("({text})")
-    } else {
-        text
-    }
-}
+/// Parse at the declared precision so rounding happens once, including
+/// near the smallest subnormal and the largest finite value.
+fn parse_float<T: std::str::FromStr + Copy + Into<f64>>(text: &str, ty: &Type) -> PgWireResult<T> {
+    let value = text
+        .parse::<T>()
+        .map_err(|_: T::Err| invalid_parameter_text(ty))?;
 
-/// A float as SQL: NaN and ±Infinity become `nan()` / `infinity()` calls.
-fn float_literal(value: f64) -> String {
-    if value.is_nan() {
-        "nan()".to_string()
-    } else if value.is_infinite() {
-        if value > 0.0 {
-            "infinity()"
-        } else {
-            "(-infinity())"
-        }
-        .to_string()
-    } else {
-        signed_literal(value.to_string())
+    // Rust rounds out-of-range numbers to infinity or signed zero.
+    // Explicit infinities and zeros with nonzero exponents are valid.
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let number = value.into();
+
+    let overflow = number.is_infinite()
+        && !unsigned.eq_ignore_ascii_case("inf")
+        && !unsigned.eq_ignore_ascii_case("infinity");
+
+    let underflow = number == 0.0
+        && unsigned
+            .bytes()
+            .take_while(|b: &u8| !matches!(b, b'e' | b'E'))
+            .any(|b: u8| matches!(b, b'1'..=b'9'));
+
+    if overflow || underflow {
+        return Err(parameter_out_of_range(ty));
     }
+
+    Ok(value)
 }
 
 fn bool_literal(value: bool) -> String {
@@ -1178,28 +1267,45 @@ async fn plan_for_schema(
     Ok(column_info_to_field_info(&plan.schema()))
 }
 
-/// Plan a placeholder-bearing SQL string for the describe path and
-/// return both the output schema and the parameter-type map inferred
-/// by the analyzer. Called by `do_describe_statement` to report
-/// concrete `ParameterDescription` OIDs instead of the legacy TEXT
-/// fallback.
+/// Plan the unbound statement for Describe and Bind, returning its result
+/// fields and the parameter types known to the analyzer.
 async fn plan_for_describe(
     statement: &StoredStatement<Arc<ParameterTemplate>>,
     catalog_manager: &CatalogManager,
 ) -> Result<(Vec<pgwire::api::results::FieldInfo>, InferredTypes), ArnebError> {
+    use arneb_common::types::DataType;
+
     let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
-    let planner = QueryPlanner::new(catalog_manager);
+
+    // Float widths affect expressions and the types of other parameters,
+    // so the planner needs them before computing the projection schema.
+    let mut declared_floats = InferredTypes::new();
+
+    for (i, ty) in statement.parameter_types.iter().enumerate() {
+        let ty = match ty {
+            Some(Type::FLOAT4) => DataType::Float32,
+            Some(Type::FLOAT8) => DataType::Float64,
+            _ => continue,
+        };
+
+        declared_floats.insert(i + 1, ty);
+    }
+
+    let planner = QueryPlanner::new(catalog_manager)
+        .for_describe()
+        .with_parameter_types(declared_floats);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;
 
     let mut fields = column_info_to_field_info(&plan.schema());
 
-    // A direct projection has the input OID. An explicit SQL cast instead
-    // describes the cast target, even if Parse supplied a different input OID.
+    // Bare integer and NUMERIC literals can have a different width from
+    // their declared input. Explicit SQL casts keep their own result type.
     if !statement.parameter_types.is_empty() {
         for (column, field) in fields.iter_mut().enumerate() {
-            if let Some(ty) =
-                projected_parameter(&plan, column).and_then(|i| declared_type(statement, i))
+            if let Some(ty) = projected_parameter(&plan, column)
+                .and_then(|i| declared_type(statement, i))
+                .filter(|ty| matches!(**ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC))
             {
                 *field = crate::encoding::rebuild_field(field, ty.clone(), FieldFormat::Text);
             }
@@ -1318,13 +1424,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
         let supplied = message.parameters.len();
         let formats = message.parameter_format_codes.len();
 
-        let invalid_bind = |detail| {
-            PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-                "ERROR".into(),
-                "08P01".into(),
-                detail,
-            )))
-        };
+        let invalid_bind = |detail| parameter_error("08P01", detail);
 
         if supplied != expected {
             return Err(invalid_bind(format!(
@@ -1341,10 +1441,12 @@ impl ExtendedQueryHandler for ConnectionHandler {
         match entry {
             Entry::Value(statement) => {
                 let portal = Portal::try_new(&message, statement)?;
+
                 client.portal_store().put_portal(Arc::new(portal));
             }
             Entry::Empty => {
                 let name = message.portal_name.as_deref().unwrap_or(DEFAULT_NAME);
+
                 client.portal_store().put_empty_portal(name);
             }
         }
@@ -1382,7 +1484,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
             "processing extended query"
         );
         let format = &portal.result_column_format;
-        if let Some(response) = self.timeout_command(client, trimmed, format) {
+        if let Some(response) = self.session_command(client, trimmed, format) {
             return response;
         }
 
@@ -1414,7 +1516,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
                 let field_info = with_result_formats(column_info_to_field_info(&columns), format)?;
 
                 let field_info = self
-                    .binary_as_described(&*client, portal, bound.description, field_info)
+                    .fields_as_described(&*client, portal, bound.description, field_info)
                     .await?;
                 let schema = Arc::new(field_info);
                 let (rows, _row_count) = encode_record_batches(&schema, &batches)?;
@@ -1489,7 +1591,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
         let fields = describe_formats(fields, &target.result_column_format);
 
         let fields = self
-            .binary_as_described(&*client, target, bound.description, fields)
+            .fields_as_described(&*client, target, bound.description, fields)
             .await?;
 
         Ok(DescribePortalResponse::new(fields))
@@ -1635,8 +1737,12 @@ mod tests {
 
         let engine = crate::test_support::statement_engine(None);
         let tracker = engine.query_tracker();
-        let (mut tracked, switch) =
-            start_statement(&engine, "INSERT INTO t SELECT 1", Some("bob".into()));
+        let (mut tracked, switch) = start_statement(
+            &engine,
+            "INSERT INTO t SELECT 1",
+            Some("bob".into()),
+            Default::default(),
+        );
 
         tracked.advance_to(QueryState::Running).unwrap();
         let id = tracked.id;
@@ -1665,8 +1771,12 @@ mod tests {
 
         let engine = crate::test_support::statement_engine(None);
         let tracker = engine.query_tracker();
-        let (mut tracked, switch) =
-            start_statement(&engine, "INSERT INTO t SELECT 1", Some("bob".into()));
+        let (mut tracked, switch) = start_statement(
+            &engine,
+            "INSERT INTO t SELECT 1",
+            Some("bob".into()),
+            Default::default(),
+        );
         let id = tracked.id;
 
         assert_eq!(
@@ -1743,11 +1853,8 @@ mod tests {
             assert_eq!(numeric_literal(text), None, "{text}");
         }
         assert_eq!(signed_literal("-7".to_string()), "(-7)");
-        assert_eq!(float_literal(-2.5), "(-2.5)");
-        assert_eq!(float_literal(f64::NAN), "nan()");
-        assert_eq!(float_literal(f64::INFINITY), "infinity()");
-        assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");
     }
+
     use arneb_common::types::{ColumnInfo, DataType};
     use arrow::array::Int64Array;
     use arrow::datatypes::{Field, Schema};

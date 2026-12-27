@@ -18,6 +18,7 @@ async fn schema_reservation_failure_releases_the_pool() {
         1024,
     );
     let err = frames.try_next().await.unwrap_err();
+
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     assert!(err.message().contains("flight-sql-output"));
     assert_eq!(pool.reserved(), 0);
@@ -46,6 +47,7 @@ async fn output_reports_one_profile_per_stream() {
     let data: Vec<_> = frames.try_collect().await.unwrap();
     let bytes: usize = data.iter().map(Message::encoded_len).sum();
     let peak = pool.reserved_peak();
+
     assert!(data.len() > 2);
 
     let mut failed = encode(
@@ -64,14 +66,16 @@ async fn output_reports_one_profile_per_stream() {
     let mut cancelled = encode(batch.schema(), stream::pending(), pool.clone(), 1024);
     cancelled.try_next().await.unwrap().unwrap();
     drop(cancelled);
+
     assert_eq!(pool.reserved(), 0);
 
     let text = log.text();
     let events: Vec<_> = text
         .lines()
-        .filter(|l| l.contains("arneb::profile") && l.contains("FlightSqlOutput"))
+        .filter(|l: &&str| l.contains("arneb::profile") && l.contains("FlightSqlOutput"))
         .collect();
     assert_eq!(events.len(), 3, "{text}");
+
     for (event, outcome) in events.iter().zip(["completed", "failed", "cancelled"]) {
         assert!(event.contains(outcome), "{event}");
         assert!(
@@ -100,8 +104,9 @@ async fn list_frames_count_only_the_sliced_values() {
     use arrow::datatypes::Int32Type;
     use futures::TryStreamExt;
 
-    let array =
-        ListArray::from_iter_primitive::<Int32Type, _, _>((0..4096).map(|i| Some(vec![Some(i)])));
+    let array = ListArray::from_iter_primitive::<Int32Type, _, _>(
+        (0..4096).map(|i: i32| Some(vec![Some(i)])),
+    );
     let batch = RecordBatch::try_from_iter([("a", Arc::new(array) as _)]).unwrap();
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
 
@@ -115,9 +120,12 @@ async fn list_frames_count_only_the_sliced_values() {
     .await
     .unwrap();
     assert!(encoded.len() > 2);
-    assert!(encoded.iter().all(|frame| frame.encoded_len() <= 1024));
+    assert!(encoded
+        .iter()
+        .all(|frame: &arrow_flight::FlightData| frame.encoded_len() <= 1024));
 
     let decoded = arrow_flight::utils::flight_data_to_batches(&encoded).unwrap();
+
     assert_eq!(
         arrow::compute::concat_batches(batch.schema_ref(), &decoded).unwrap(),
         batch
@@ -166,13 +174,18 @@ async fn frames_are_bounded_and_dropping_the_stream_releases_its_budget() {
     paused.try_next().await.unwrap().unwrap();
     assert!(pool.reserved() >= batch_memory_size(&batch));
     drop(paused);
+
     assert_eq!(pool.reserved(), 0);
 
     let encoded: Vec<_> = frames().try_collect().await.unwrap();
+
     assert!(encoded.len() > 2);
-    assert!(encoded.iter().all(|frame| frame.encoded_len() <= 1024));
+    assert!(encoded
+        .iter()
+        .all(|frame: &arrow_flight::FlightData| frame.encoded_len() <= 1024));
 
     let decoded = arrow_flight::utils::flight_data_to_batches(&encoded).unwrap();
+
     assert_eq!(
         arrow::compute::concat_batches(batch.schema_ref(), &decoded).unwrap(),
         batch

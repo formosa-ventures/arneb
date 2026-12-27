@@ -30,7 +30,10 @@ const PUBLIC_PATHS: &[&str] = &["/v1/info", "/v1/info/state", "/v1/status"];
 
 /// The user a request authenticated as, stored in request extensions.
 #[derive(Debug, Clone)]
-pub(crate) struct AuthUser(pub(crate) String);
+pub(crate) struct AuthUser {
+    pub(crate) user: String,
+    pub(crate) read_only: bool,
+}
 
 fn overloaded() -> Response {
     let mut resp = (
@@ -94,8 +97,8 @@ pub(crate) async fn require_auth(
     if user.is_empty() {
         return unauthorized("Invalid credentials");
     }
-    match auth.check(&user, &password).await {
-        BasicVerdict::Valid => {}
+    let read_only = match auth.check(&user, &password).await {
+        BasicVerdict::Valid { read_only } => read_only,
         BasicVerdict::Invalid => {
             tracing::warn!(user = %user, "Trino password authentication failed");
             return unauthorized("Invalid credentials");
@@ -104,7 +107,7 @@ pub(crate) async fn require_auth(
             tracing::warn!(user = %user, "Trino authentication queue full; returning 503");
             return overloaded();
         }
-    }
+    };
 
     // The authenticated user is the session user (`ClientSession` reads it
     // from the extension): any user header naming someone else is
@@ -114,7 +117,7 @@ pub(crate) async fn require_auth(
             "User '{user}' cannot impersonate user '{claimed}'"
         ));
     }
-    req.extensions_mut().insert(AuthUser(user));
+    req.extensions_mut().insert(AuthUser { user, read_only });
     next.run(req).await
 }
 

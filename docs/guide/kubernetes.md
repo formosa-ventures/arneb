@@ -3,16 +3,26 @@
 The Helm chart in `charts/arneb` runs one coordinator and a set of workers
 from the release image `ghcr.io/formosa-ventures/arneb`. Every release
 publishes the image for `linux/amd64` and `linux/arm64`, tagged with the
-full version (`0.3.5`), the minor version (`0.3`) and `latest`. <!-- x-release-please-version -->
+full version (`0.3.6`), the minor version (`0.3`) and `latest`. <!-- x-release-please-version -->
 
 ## Install
 
-The chart is installed from a checkout of the repository:
+Every release publishes the chart to GHCR as an OCI artifact, with the
+release's version. It needs Helm 3.8 or later and no `helm repo add`:
 
 ```bash
-git clone https://github.com/formosa-ventures/arneb
-helm install arneb arneb/charts/arneb -f my-values.yaml
+helm install arneb oci://ghcr.io/formosa-ventures/charts/arneb -f my-values.yaml
 ```
+
+Without `--version` Helm takes the newest release.
+Add `--version 0.3.6` to pin one. <!-- x-release-please-version -->
+`helm show values oci://ghcr.io/formosa-ventures/charts/arneb` prints every
+value. The chart can also be installed from a checkout of the repository
+(`helm install arneb ./charts/arneb`).
+
+Without any values the chart starts one coordinator and two workers with no
+tables or catalogs and no authentication, reachable only inside the cluster
+(a `ClusterIP` Service): enough to connect and run `SELECT 1`.
 
 A minimal `my-values.yaml` declares what every node reads. Tables and
 catalogs must be reachable from every pod, usually through object storage:

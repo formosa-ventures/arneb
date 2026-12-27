@@ -9,6 +9,7 @@
 
 pub mod analyzer;
 pub mod cost;
+mod depth;
 pub mod dynamic_filter;
 pub mod explain;
 pub mod fragment;

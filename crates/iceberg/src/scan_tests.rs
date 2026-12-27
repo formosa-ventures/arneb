@@ -61,7 +61,7 @@ fn metadata_json(manifest_list: Option<&str>) -> String {
     )
 }
 
-fn field(name: &str, dt: ArrowDataType, id: i32) -> Field {
+pub(crate) fn field(name: &str, dt: ArrowDataType, id: i32) -> Field {
     Field::new(name, dt, true).with_metadata(HashMap::from([(
         "PARQUET:field_id".to_string(),
         id.to_string(),
@@ -118,17 +118,18 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// Stores `bytes` under the key `uri` names, literally, as S3 does.
     async fn put(&self, uri: &str, bytes: Vec<u8>) {
         let path = uri.strip_prefix("s3://warehouse/").unwrap();
         self.store
-            .put(&ObjectPath::from(path), PutPayload::from(bytes))
+            .put(&ObjectPath::parse(path).unwrap(), PutPayload::from(bytes))
             .await
             .unwrap();
     }
 
     /// Table with two live files (region 1 and 2) plus a tombstoned file
     /// that does not exist in storage (reading it would fail the test).
-    async fn new(with_delete_manifest: bool) -> Self {
+    async fn new() -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let storage = Arc::new(StorageRegistry::new());
         storage.register_store("s3://warehouse", store.clone());
@@ -164,17 +165,7 @@ impl Fixture {
         let m_path = format!("{BASE}/metadata/m0.avro");
         f.put(&m_path, manifest).await;
 
-        let mut list_rows = vec![manifest_list_row(&m_path, 0, 1, 1)];
-        if with_delete_manifest {
-            let d_path = format!("{BASE}/metadata/d0.avro");
-            let deletes = manifest_bytes(&[Entry {
-                status: 1,
-                content: 1,
-                path: "s3://warehouse/db/t/data/pos-deletes.parquet",
-            }]);
-            f.put(&d_path, deletes).await;
-            list_rows.push(manifest_list_row(&d_path, 1, 1, 0));
-        }
+        let list_rows = vec![manifest_list_row(&m_path, 0, 1, 1)];
         let ml_path = format!("{BASE}/metadata/snap-7.avro");
         f.put(&ml_path, avro_file(MANIFEST_LIST_SCHEMA, list_rows))
             .await;
@@ -213,7 +204,7 @@ impl Fixture {
 }
 
 /// Scan every partition and return rows as display strings, sorted.
-async fn scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Vec<String> {
+pub(crate) async fn scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Vec<String> {
     let mut rows = Vec::new();
     for p in 0..ds.partition_count() {
         let batches = collect_stream(ds.scan(&ctx, p).await.unwrap())
@@ -248,7 +239,7 @@ fn col(index: usize) -> PlanExpr {
     }
 }
 
-fn eq(index: usize, value: ScalarValue) -> PlanExpr {
+pub(crate) fn eq(index: usize, value: ScalarValue) -> PlanExpr {
     PlanExpr::BinaryOp {
         left: Box::new(col(index)),
         op: BinaryOp::Eq,
@@ -259,7 +250,7 @@ fn eq(index: usize, value: ScalarValue) -> PlanExpr {
 
 #[tokio::test]
 async fn provider_exposes_current_schema_snapshot_and_stats() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::new().await;
     let p = f.provider("00001.metadata.json").await;
     let names: Vec<_> = p.schema().into_iter().map(|c| c.name).collect();
     assert_eq!(names, ["id", "name", "region", "note"]);
@@ -274,7 +265,7 @@ async fn provider_exposes_current_schema_snapshot_and_stats() {
 
 #[tokio::test]
 async fn full_scan_resolves_columns_by_field_id() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::new().await;
     let ds = f.source("00001.metadata.json").await.unwrap();
     // `id` is promoted int→long, `name` is read from `old_name`, file b
     // has reversed column order, `note` is null-filled; the tombstoned
@@ -296,9 +287,36 @@ async fn full_scan_resolves_columns_by_field_id() {
     );
 }
 
+/// Iceberg writers escape a partition value in the directory name
+/// (`\u{53f0}\u{5317}` is `%E5%8F%B0%E5%8C%97`, `a/b` is `a%2Fb`), and the
+/// manifest gives the file's path with the `%` that is in the key.
+#[tokio::test]
+async fn a_file_in_an_escaped_partition_directory_is_read() {
+    let f = Fixture::new().await;
+    let a = format!("{BASE}/data/city=%E5%8F%B0%E5%8C%97/a.parquet");
+    let b = format!("{BASE}/data/city=a%2Fb+c/b.parquet");
+    f.put(&a, data_file(vec![1], vec!["a"], 1, false)).await;
+    f.put(&b, data_file(vec![2], vec!["b"], 2, true)).await;
+    let entry = |path| Entry {
+        status: 1,
+        content: 0,
+        path,
+    };
+    f.put(
+        &format!("{BASE}/metadata/m0.avro"),
+        manifest_bytes(&[entry(a.as_str()), entry(b.as_str())]),
+    )
+    .await;
+    let ds = f.source("00001.metadata.json").await.unwrap();
+    assert_eq!(
+        scan_rows(&ds, ScanContext::default()).await,
+        ["1|a|1|NULL", "2|b|2|NULL"]
+    );
+}
+
 #[tokio::test]
 async fn projection_in_requested_order() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::new().await;
     let ds = f.source("00001.metadata.json").await.unwrap();
     let rows = scan_rows(&ds, ScanContext::default().with_projection(vec![3, 1])).await;
     assert_eq!(
@@ -312,7 +330,7 @@ async fn projection_in_requested_order() {
 
 #[tokio::test]
 async fn row_filter_pushdown_uses_file_column_index() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::new().await;
     let ds = f.source("00001.metadata.json").await.unwrap();
     // id = 11: file b stores `id` as its *last* physical column, so the
     // pushed Parquet predicate must follow the field ID, not table
@@ -332,7 +350,7 @@ async fn row_filter_pushdown_uses_file_column_index() {
 
 #[tokio::test]
 async fn mismatched_literal_type_is_not_pushed() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::new().await;
     let ds = f.source("00001.metadata.json").await.unwrap();
     // An Int32 literal against a long column must not reach the Parquet
     // comparison kernel (which would fail on Int64 vs Int32); the scan
@@ -346,16 +364,8 @@ async fn mismatched_literal_type_is_not_pushed() {
 }
 
 #[tokio::test]
-async fn delete_files_are_rejected() {
-    let f = Fixture::new(true).await;
-    let msg = f.source("00001.metadata.json").await.unwrap_err();
-    assert!(msg.contains("position delete files"), "{msg}");
-    assert!(msg.contains("not supported"), "{msg}");
-}
-
-#[tokio::test]
 async fn empty_table_scans_no_rows() {
-    let f = Fixture::new(false).await;
+    let f = Fixture::new().await;
     let p = f.provider("00000.metadata.json").await;
     assert!(!p.properties().contains_key(SNAPSHOT_ID_PROP));
     assert_eq!(p.statistics().unwrap().row_count, Some(0));

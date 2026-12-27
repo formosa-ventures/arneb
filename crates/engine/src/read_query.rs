@@ -17,9 +17,6 @@ use futures::{channel::mpsc, SinkExt};
 
 use crate::{pipeline, BatchSink, DistributedExecutor, Engine, Session};
 
-/// A read planned by [`Engine::plan_local_query`].
-pub type LocalQuery = ReadQuery;
-
 /// A planned read against one snapshot of the session catalogs and connectors.
 pub struct ReadQuery {
     plan: LogicalPlan,
@@ -34,44 +31,28 @@ pub struct ReadQuery {
 }
 
 impl Engine {
-    /// Plan one read-only Trino query without evaluating scalar subqueries
-    /// or starting a result stream.
-    pub async fn plan_local_query(
-        &self,
-        session: &Session,
-        sql: &str,
-    ) -> Result<LocalQuery, ArnebError> {
-        self.plan_read(session, sql, None).await
-    }
-
-    /// Plan a streaming read. Execution runs locally unless workers are
+    /// Plan a streaming read without evaluating scalar subqueries or
+    /// starting execution. Execution runs locally unless workers are
     /// available both when planning the query and when dispatching it.
     pub async fn plan_read_query(
         &self,
         session: &Session,
         sql: &str,
     ) -> Result<ReadQuery, ArnebError> {
-        self.plan_read(session, sql, self.distributed_executor().cloned())
-            .await
-    }
-
-    async fn plan_read(
-        &self,
-        session: &Session,
-        sql: &str,
-        executor: Option<Arc<dyn DistributedExecutor>>,
-    ) -> Result<ReadQuery, ArnebError> {
         let root = self.session_catalogs(session)?;
         let statement = arneb_sql_parser::parse(sql)?;
+
         if !matches!(statement, arneb_sql_parser::ast::Statement::Query { .. }) {
             return Err(ParseError::UnsupportedFeature("expected a read-only query".into()).into());
         }
 
+        let executor = self.distributed_executor().cloned();
         let (connectors, catalogs) = self.connector_registry().pinned(|| root.pinned());
         let (plan, analyzer) = pipeline::query_planner(&catalogs, executor.as_deref())
             .with_dialect(SqlDialect::Trino)
             .plan_statement_with_context(&statement)
             .await?;
+
         if plan.writes_data() {
             return Err(ParseError::UnsupportedFeature("write in read-only query".into()).into());
         }
@@ -82,9 +63,10 @@ impl Engine {
         Ok(ReadQuery {
             admission: self
                 .admission()
-                .filter(|_| pipeline::needs_admission(sql))
-                .map(|a| (a.clone(), pipeline::admission_label(sql))),
-            executor: executor.filter(|_| analyzer.catalog_stats.is_distributed()),
+                .filter(|_: &&AdmissionController| pipeline::needs_admission(sql))
+                .map(|a: &AdmissionController| (a.clone(), pipeline::admission_label(sql))),
+            executor: executor
+                .filter(|_: &Arc<dyn DistributedExecutor>| analyzer.catalog_stats.is_distributed()),
             plan,
             analyzer,
             catalogs,
@@ -97,6 +79,11 @@ impl Engine {
 }
 
 impl ReadQuery {
+    /// Whether a typed upload can replace the provisional parameter type.
+    pub fn parameter_is_defaulted(&self, index: usize) -> bool {
+        self.analyzer.defaulted_params.contains(&index)
+    }
+
     /// Return the planner's inferred type for a one-based SQL parameter.
     pub fn parameter_type(&self, index: usize) -> Option<arrow::datatypes::DataType> {
         self.analyzer
@@ -124,7 +111,9 @@ impl ReadQuery {
             Some((controller, label)) => Some(
                 controller
                     .admit(&label)
-                    .map_err(|e| ExecutionError::ResourceExhausted(e.to_string()))?
+                    .map_err(|e: arneb_scheduler::AdmissionError| {
+                        ExecutionError::ResourceExhausted(e.to_string())
+                    })?
                     .wait()
                     .await,
             ),
@@ -140,11 +129,15 @@ impl ReadQuery {
         )
         .await?;
 
-        let executor = self.executor.filter(|e| e.has_workers());
+        let executor = self
+            .executor
+            .filter(|e: &Arc<dyn DistributedExecutor>| e.has_workers());
         let scalar = executor.as_deref().map(SingleAttemptExecutor);
         let plan = pipeline::resolve_plan_subqueries(
             &ctx,
-            scalar.as_ref().map(|e| e as &dyn DistributedExecutor),
+            scalar
+                .as_ref()
+                .map(|e: &SingleAttemptExecutor<'_>| e as &dyn DistributedExecutor),
             self.plan,
         )
         .await?;
@@ -156,14 +149,31 @@ impl ReadQuery {
             physical.execute(0).await?.boxed()
         };
 
-        let state = (stream, permit, self.schema, self.char_columns);
+        // Drop the permit on the first error or EOF, even if the caller keeps
+        // the terminated stream alive.
+        struct ReadState {
+            input: BoxStream<'static, Result<RecordBatch, ArnebError>>,
+            _permit: Option<arneb_scheduler::AdmissionPermit>,
+            schema: SchemaRef,
+            columns: Vec<(usize, u32)>,
+        }
+
+        let state = ReadState {
+            input: stream,
+            _permit: permit,
+            schema: self.schema,
+            columns: self.char_columns,
+        };
+
         Ok(
-            stream::try_unfold(state, |(mut input, permit, schema, columns)| async move {
-                let Some(batch) = input.next().await else {
+            stream::try_unfold(state, |mut state: ReadState| async move {
+                let Some(batch) = state.input.next().await else {
                     return Ok(None);
                 };
-                let batch = normalize_output_batch(&columns, &schema, batch?)?;
-                Ok(Some((batch, (input, permit, schema, columns))))
+
+                let batch = normalize_output_batch(&state.columns, &state.schema, batch?)?;
+
+                Ok(Some((batch, state)))
             })
             .boxed(),
         )
@@ -206,6 +216,7 @@ impl DistributedExecutor for SingleAttemptExecutor<'_> {
         let plan = pipeline::cap_plan_rows(plan, 2);
         let mut rows = ScalarSubquerySink(Vec::new());
         self.0.execute_into(plan, ctx, &mut rows).await?;
+
         Ok(rows.0)
     }
 }
@@ -262,8 +273,8 @@ fn distributed_stream(
         };
         executor.execute_into(plan, &ctx, &mut sink).await
     })
-    .filter_map(|result| futures::future::ready(result.err().map(Err)));
-    stream::select(receiver.map(|item| Ok(item.batch)), run).boxed()
+    .filter_map(|result: Result<(), ArnebError>| futures::future::ready(result.err().map(Err)));
+    stream::select(receiver.map(|item: PendingBatch| Ok(item.batch)), run).boxed()
 }
 
 // Only change storage representations. SQL casts belong to the plan:
@@ -290,7 +301,9 @@ fn normalize_output_batch(
         )
         .into());
     }
+
     let batch = pipeline::pad_char_batch(char_columns, batch)?;
+
     if batch.schema_ref() == schema {
         return Ok(batch);
     }
@@ -302,35 +315,40 @@ fn normalize_output_batch(
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(array, field)| {
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else if compatible_storage(array.data_type(), field.data_type()) {
-                let cast = arrow::compute::cast_with_options(
-                    array,
-                    field.data_type(),
-                    &arrow::compute::CastOptions {
-                        safe: false,
-                        ..Default::default()
-                    },
-                )
-                .map_err(ExecutionError::from)?;
-                if let Some(profile) = &mut profile {
-                    profile.track(cast.as_ref());
+        .map(
+            |(array, field): (&arrow::array::ArrayRef, &arrow::datatypes::FieldRef)| {
+                if array.data_type() == field.data_type() {
+                    Ok(array.clone())
+                } else if compatible_storage(array.data_type(), field.data_type()) {
+                    let cast = arrow::compute::cast_with_options(
+                        array,
+                        field.data_type(),
+                        &arrow::compute::CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(ExecutionError::from)?;
+
+                    if let Some(profile) = &mut profile {
+                        profile.track(cast.as_ref());
+                    }
+
+                    Ok(cast)
+                } else {
+                    Err(ExecutionError::InvalidOperation(format!(
+                        "query column {} produced {}, expected {}",
+                        field.name(),
+                        array.data_type(),
+                        field.data_type()
+                    )))
                 }
-                Ok(cast)
-            } else {
-                Err(ExecutionError::InvalidOperation(format!(
-                    "query column {} produced {}, expected {}",
-                    field.name(),
-                    array.data_type(),
-                    field.data_type()
-                )))
-            }
-        })
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
 
     let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+
     Ok(
         RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
             .map_err(ExecutionError::from)?,
@@ -387,6 +405,7 @@ mod tests {
             if self.hang {
                 futures::future::pending::<()>().await;
             }
+
             Err(ExecutionError::WorkerLost {
                 worker_id: "w".into(),
                 address: "loopback".into(),
@@ -434,6 +453,7 @@ mod tests {
         normalize_output_batch(&[(0, 3)], &schema, input).unwrap();
 
         let peaks = live_bytes_snapshot();
+
         for label in [
             "read-stream-pending",
             "read-stream-normalize",
@@ -442,7 +462,7 @@ mod tests {
             assert_eq!(
                 peaks
                     .iter()
-                    .any(|&(name, bytes)| name == label && bytes > 0),
+                    .any(|&(name, bytes): &(&str, u64)| name == label && bytes > 0),
                 mem_profile_enabled(),
                 "{label}: {peaks:?}"
             );
@@ -460,7 +480,9 @@ mod tests {
 
             let query = scripted_query(worker.clone(), &admission).await;
             let mut stream = query.execute().await.unwrap();
+
             assert_eq!(admission.snapshot().running, 1);
+
             for _ in 0..batches {
                 assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
             }
@@ -482,6 +504,7 @@ mod tests {
     async fn paused_cancelled_and_timed_out_streams_do_not_run_ahead() {
         use std::time::Duration;
         let admission = AdmissionController::new(1, 0);
+
         for batches in [0, 10] {
             let worker = Arc::new(ScriptedWorker {
                 batches,
@@ -491,6 +514,7 @@ mod tests {
 
             let query = scripted_query(worker.clone(), &admission).await;
             let mut stream = query.execute().await.unwrap();
+
             if batches == 0 {
                 assert!(
                     tokio::time::timeout(Duration::from_millis(10), stream.next())
@@ -501,9 +525,11 @@ mod tests {
                 stream.next().await.unwrap().unwrap();
 
                 tokio::task::yield_now().await;
+
                 assert_eq!(worker.produced.load(Ordering::SeqCst), 1);
             }
             drop(stream);
+
             assert_eq!(admission.snapshot().running, 0);
         }
     }
@@ -515,10 +541,12 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("source", Arc::new(values) as ArrayRef)]).unwrap();
 
         let empty = normalize_output_batch(&[], &schema, batch.slice(0, 0)).unwrap();
+
         assert_eq!(empty.schema_ref(), &schema);
         assert_eq!(empty.num_rows(), 0);
 
         let actual = normalize_output_batch(&[], &schema, batch).unwrap();
+
         assert_eq!(actual.schema_ref(), &schema);
         assert_eq!(
             actual.column(0).as_ref(),
@@ -586,11 +614,13 @@ mod tests {
         )]));
 
         let err = normalize_output_batch(&[], &schema, batch.clone()).unwrap_err();
+
         assert!(
             matches!(err, ArnebError::Execution(ExecutionError::InvalidOperation(ref msg)) if msg.contains("column t"))
         );
 
         let err = normalize_output_batch(&[], &Arc::new(Schema::empty()), batch).unwrap_err();
+
         assert!(
             matches!(err, ArnebError::Execution(ExecutionError::InvalidOperation(ref msg)) if msg.contains("column count"))
         );

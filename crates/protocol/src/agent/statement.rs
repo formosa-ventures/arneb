@@ -252,6 +252,8 @@ pub(crate) struct Statement {
     /// A reaper cancel is in flight, so later reaper passes do not start
     /// another one while it waits on a poll of the work.
     pub(crate) reaping: std::sync::atomic::AtomicBool,
+    /// The audit record; `None` for a statement that is not audited.
+    pub(crate) audit: Option<super::audit::AuditSlot>,
 }
 
 impl Statement {
@@ -276,6 +278,7 @@ impl Statement {
             abort: Mutex::new(None),
             switch: arneb_scheduler::KillSwitch::new(),
             reaping: std::sync::atomic::AtomicBool::new(false),
+            audit: None,
         }
     }
 
@@ -347,7 +350,16 @@ impl Statement {
             inner.ended = Some(Instant::now());
         }
         let _ = self.done.send(true);
+        self.finish_audit();
         true
+    }
+
+    /// Records the outcome of an audited statement that has ended (see
+    /// [`AuditSlot::finish`](super::audit::AuditSlot::finish)).
+    pub(crate) fn finish_audit(&self) {
+        if let Some(audit) = &self.audit {
+            audit.finish(&self.lock().phase);
+        }
     }
 
     /// The status document, with a first page of at most `page_bytes` of

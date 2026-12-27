@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use arneb_catalog::CatalogManager;
 use arneb_common::inflight_budget::InflightBudget;
+use arneb_common::stack::planning_step;
 use arneb_common::types::TableReference;
 use arneb_common::{Domain, DynamicFilterId, QueryId, TaskId};
 use arneb_connectors::ConnectorRegistry;
@@ -15,6 +16,7 @@ use arneb_rpc::{FlightState, OutputBuffer, TaskDescriptor};
 use futures::StreamExt;
 
 use crate::memory_probe::MemoryProbe;
+use crate::plan_json;
 
 /// Whether a task runs distributed dynamic filtering: the coordinator's
 /// per-query value when the descriptor carries one, else `worker_default`
@@ -845,7 +847,7 @@ impl TaskManager {
         let inflight_budget = Arc::new(InflightBudget::new(inflight_budget_bytes()));
 
         // Deserialize the logical plan
-        let plan: LogicalPlan = serde_json::from_str(&descriptor.plan_json)
+        let plan: LogicalPlan = plan_json::from_json(&descriptor.plan_json)
             .map_err(|e| format!("failed to deserialize plan: {e}"))?;
 
         // Create execution context with the worker's memory pool
@@ -890,7 +892,7 @@ impl TaskManager {
                 &descriptor,
                 crate::dynamic_filter::distributed_df_enabled,
             ));
-        self.register_data_sources(&plan, &mut exec_ctx, descriptor.catalog_version)
+        planning_step(self.register_data_sources(&plan, &mut exec_ctx, descriptor.catalog_version))
             .await?;
 
         // W2 (2026-05-20): if the coord told us about upstream stages, hand
@@ -964,13 +966,19 @@ impl TaskManager {
         let n_out = std::cmp::max(1, descriptor.output_partitions);
         let physical_plan: Arc<dyn arneb_execution::ExecutionPlan> =
             if n_out == 1 && physical_plan.output_partitioning().partition_count() > 1 {
-                Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
+                Arc::new(
+                    arneb_execution::CoalescePartitionsExec::new(physical_plan)
+                        .with_memory_pool(query_pool.clone()),
+                )
             } else if n_out > 1 && !descriptor.output_hash_columns.is_empty() {
                 // Coalesce any incidental multi-partition input first so the
                 // RepartitionExec sees a single stream to hash-route.
                 let coalesced: Arc<dyn arneb_execution::ExecutionPlan> =
                     if physical_plan.output_partitioning().partition_count() > 1 {
-                        Arc::new(arneb_execution::CoalescePartitionsExec::new(physical_plan))
+                        Arc::new(
+                            arneb_execution::CoalescePartitionsExec::new(physical_plan)
+                                .with_memory_pool(query_pool.clone()),
+                        )
                     } else {
                         physical_plan
                     };

@@ -43,6 +43,7 @@ pub struct CatalogStats {
     tables: HashMap<TableReference, Arc<TableStatistics>>,
     parallelism: u64,
     distributed: bool,
+    dynamic_filters: bool,
 }
 
 impl Default for CatalogStats {
@@ -51,6 +52,7 @@ impl Default for CatalogStats {
             tables: HashMap::new(),
             parallelism: DEFAULT_PLANNING_PARALLELISM,
             distributed: false,
+            dynamic_filters: false,
         }
     }
 }
@@ -83,6 +85,21 @@ impl CatalogStats {
     /// Whether the cost model expects the query to run on workers.
     pub fn is_distributed(&self) -> bool {
         self.distributed
+    }
+
+    pub(crate) fn with_dynamic_filters(mut self, enabled: bool) -> Self {
+        self.dynamic_filters = enabled;
+        self
+    }
+
+    /// Whether a join's dynamic filter reaches the scans it is tagged on,
+    /// also scans below another operator (a `PartialAggregate`): the query
+    /// runs on workers with distributed dynamic filtering on
+    /// (`ARNEB_DISTRIBUTED_DF`, read on the coordinator). Standalone and
+    /// with the flag off, only a scan directly in the join's probe input
+    /// gets the join's keys.
+    pub fn dynamic_filters_reach_scans(&self) -> bool {
+        self.distributed && self.dynamic_filters
     }
 
     /// Returns the statistics for `reference`, or `None`.
@@ -186,7 +203,7 @@ fn join_side<'a>(
     right: &'a LogicalPlan,
     index: usize,
 ) -> (&'a LogicalPlan, usize) {
-    let width = left.schema().len();
+    let width = left.width();
     if index < width {
         (left, index)
     } else {
@@ -330,6 +347,7 @@ pub fn estimated_cardinality(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
 
         // Synthetic single-row source (`SELECT 1`, `SELECT 1 + 1`).
         LogicalPlan::OneRow => 1.0,
+        LogicalPlan::EmptyRelation { .. } => 0.0,
     };
     clamp(raw)
 }
@@ -477,7 +495,7 @@ pub fn leftmost_leaf_partitions(plan: &LogicalPlan, stats: &CatalogStats) -> u64
 /// host's CPU count (#442).
 pub fn selinger_cost(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
     let outermost = stats.parallelism().max(1) as f64;
-    selinger_cost_inner(plan, stats, outermost)
+    selinger_cost_inner(plan, stats, outermost).0
 }
 
 /// Enables selective-dimension candidate selection and the scoring
@@ -498,17 +516,28 @@ pub fn selective_dim_first_enabled() -> bool {
 pub(crate) const SELECTIVE_DIM_TINY_FILTER_ROWS: Cost = 10.0;
 pub(crate) const SELECTIVE_DIM_CHAIN_SMALL_ROWS: Cost = 50_000.0;
 
-fn selinger_cost_inner(plan: &LogicalPlan, stats: &CatalogStats, p: f64) -> Cost {
+/// The cost of `plan` and its [`estimated_cardinality`]. A join estimates its
+/// size from the sizes of its inputs, so a chain is estimated once and not
+/// again at each of its joins.
+fn selinger_cost_inner(plan: &LogicalPlan, stats: &CatalogStats, p: f64) -> (Cost, Cost) {
     match plan {
         LogicalPlan::Join {
             left,
             right,
+            join_type,
             condition,
             ..
         } => {
-            let left_cost = selinger_cost_inner(left, stats, p);
-            let output_card = estimated_cardinality(plan, stats);
+            let (left_cost, left_card) = selinger_cost_inner(left, stats, p);
             let build_cost = estimated_cardinality(right, stats);
+            let output_card = estimate_join_with_cardinalities(
+                left,
+                right,
+                *join_type,
+                condition,
+                stats,
+                (left_card, build_cost),
+            );
             let output_cost = output_card / p;
             if selective_dim_first_enabled() && matches!(condition, JoinCondition::On(_)) {
                 let reduction = if output_card > 0.0 {
@@ -516,18 +545,20 @@ fn selinger_cost_inner(plan: &LogicalPlan, stats: &CatalogStats, p: f64) -> Cost
                 } else {
                     f64::INFINITY
                 };
-                let left_card = estimated_cardinality(left, stats);
                 if reduction >= 10.0
                     && left_card <= 100_000.0
                     && (10_000_000.0..=100_000_000.0).contains(&build_cost)
                     && min_filtered_leaf_cardinality(left, stats) <= SELECTIVE_DIM_TINY_FILTER_ROWS
                 {
-                    return left_cost + output_card;
+                    return (left_cost + output_card, output_card);
                 }
             }
-            left_cost + build_cost + output_cost
+            (left_cost + build_cost + output_cost, output_card)
         }
-        _ => estimated_cardinality(plan, stats) / p,
+        _ => {
+            let card = estimated_cardinality(plan, stats);
+            (card / p, card)
+        }
     }
 }
 
@@ -893,7 +924,7 @@ where
             let left_extended = null_extended || matches!(join_type, Right | Full);
             let right_extended = null_extended || matches!(join_type, Left | Full);
             if let Some(i) = index {
-                let width = left.schema().len();
+                let width = left.width();
                 if i >= width {
                     return walk_scans(right, Some(i - width), right_extended, callback);
                 }
@@ -1307,6 +1338,62 @@ mod tests {
         };
         let cost = estimated_cardinality(&plan, &catalog_stats);
         assert_eq!(cost, 1_500_000.0);
+    }
+
+    /// [`selinger_cost`] with every join estimated on its own.
+    fn cost_join_by_join(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
+        let p = stats.parallelism() as f64;
+        let output = estimated_cardinality(plan, stats);
+        let LogicalPlan::Join { left, right, .. } = plan else {
+            return output / p;
+        };
+        let below = cost_join_by_join(left, stats);
+        let build = estimated_cardinality(right, stats);
+        if build / output >= 10.0
+            && estimated_cardinality(left, stats) <= 100_000.0
+            && (10_000_000.0..=100_000_000.0).contains(&build)
+            && min_filtered_leaf_cardinality(left, stats) <= SELECTIVE_DIM_TINY_FILTER_ROWS
+        {
+            return below + output;
+        }
+        below + build + output / p
+    }
+
+    #[test]
+    fn a_chain_costs_what_each_of_its_joins_costs() {
+        let tables = [
+            ("fact", 50_000_000),
+            ("tiny", 7),
+            ("dim", 40_000),
+            ("wide", 900_000),
+            ("late", 20_000_000),
+        ];
+        let mut stats = CatalogStats::new();
+        for (name, rows) in tables {
+            stats.insert(
+                TableReference::table(name),
+                make_stats_with_col(rows, "k", rows / 3 + 1),
+            );
+        }
+        for first in 0..tables.len() {
+            let mut chain = make_scan(tables[first].0, vec!["k"]);
+            for step in 1..tables.len() {
+                let right = make_scan(tables[(first + step) % tables.len()].0, vec!["k"]);
+                chain = LogicalPlan::Join {
+                    left: Box::new(chain),
+                    right: Box::new(right),
+                    join_type: JoinType::Inner,
+                    condition: JoinCondition::On(eq(col_expr(0, "k"), col_expr(step, "k"))),
+                    dynamic_filter_ids: vec![],
+                };
+                assert_eq!(
+                    selinger_cost(&chain, &stats),
+                    cost_join_by_join(&chain, &stats),
+                    "{step} joins from {}",
+                    tables[first].0
+                );
+            }
+        }
     }
 
     // -- InnerJoin --

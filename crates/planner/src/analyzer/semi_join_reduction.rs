@@ -464,6 +464,7 @@ fn recurse_children<F: FnMut(LogicalPlan) -> LogicalPlan>(
         | L::DropTable { .. }
         | L::DeleteFrom { .. }
         | L::DropView { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => plan,
     }
 }

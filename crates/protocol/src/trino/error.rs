@@ -88,6 +88,20 @@ impl TrinoError {
         }
     }
 
+    /// An agent statement that must be audited, while the audit log cannot be
+    /// written; refused before it runs. Trino has no such error, so the name
+    /// and code are Arneb's own.
+    pub(crate) fn audit_unavailable(why: String) -> Self {
+        Self {
+            message: format!("Statement was not run: it must be audited, and {why}"),
+            code: 65536,
+            name: "AUDIT_UNAVAILABLE",
+            kind: "INTERNAL_ERROR",
+            location: None,
+            candidates: Vec::new(),
+        }
+    }
+
     pub(crate) fn not_supported(message: impl Into<String>) -> Self {
         Self::user(13, "NOT_SUPPORTED", message)
     }

@@ -118,7 +118,7 @@ static BY_PROTOCOL: std::sync::LazyLock<[QueryMetrics; PROTOCOLS.len()]> =
 fn protocol_metrics(source: &str) -> (&'static str, &'static QueryMetrics) {
     let index = PROTOCOLS
         .iter()
-        .position(|p| *p == source)
+        .position(|p: &&str| *p == source)
         .unwrap_or(PROTOCOLS.len() - 1);
     (PROTOCOLS[index], &BY_PROTOCOL[index])
 }
@@ -141,6 +141,7 @@ fn render_protocols(out: &mut String) {
         "Running queries by protocol.",
         "gauge",
     );
+
     for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
         let _ = writeln!(
             out,
@@ -155,6 +156,7 @@ fn render_protocols(out: &mut String) {
         "Queries by protocol and outcome.",
         "counter",
     );
+
     for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
         for outcome in QueryOutcome::ALL {
             let _ = writeln!(
@@ -172,6 +174,7 @@ fn render_protocols(out: &mut String) {
         "Rows recorded for finished queries by protocol.",
         "counter",
     );
+
     for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
         let _ = writeln!(
             out,
@@ -186,6 +189,7 @@ fn render_protocols(out: &mut String) {
         "Query wall time by protocol and outcome.",
         "histogram",
     );
+
     for (protocol, m) in PROTOCOLS.into_iter().zip(BY_PROTOCOL.iter()) {
         for outcome in QueryOutcome::ALL {
             let labels = format!("protocol=\"{protocol}\",outcome=\"{}\"", outcome.label());
@@ -323,6 +327,7 @@ impl FlightSqlMetrics {
             "Duration of individual Flight SQL operations.",
             "histogram",
         );
+
         for (phase, h) in ["queue", "plan", "start", "fetch", "encode", "demand"]
             .into_iter()
             .zip(&self.phases)
@@ -663,6 +668,7 @@ mod tests {
         assert!(sample(&mid, "arneb_queries_running") >= 1.0);
 
         let running = r#"arneb_protocol_queries_running{protocol="pgwire"}"#;
+
         assert_eq!(sample(&mid, running) - sample(&before, running), 1.0);
 
         let mut finished_pg = end(QueryOutcome::Finished, true);

@@ -11,6 +11,8 @@ use crate::auth::{decode_basic, is_token_shaped, BasicAuthenticator, BasicVerdic
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 
 const MAX_LOGINS: usize = 1024;
+const MAX_LOGINS_PER_USER: usize = 64;
+const MAX_HANDLES_PER_USER: usize = 256;
 const MAX_HANDLES: usize = 4096;
 const MAX_PER_SESSION: usize = 64;
 const LIFETIME: Duration = Duration::from_secs(3600);
@@ -24,6 +26,7 @@ pub(super) enum SessionId {
 
 pub(super) struct FlightSqlSession {
     pub user: String,
+    pub(super) anonymous: bool,
     pub(super) owner: SessionId,
     pub(super) revoked: watch::Receiver<()>,
     pub(super) timeout: Option<Duration>,
@@ -51,7 +54,6 @@ pub(super) struct BoundStatement {
     pub _memory: arneb_common::memory_pool::MemoryReservation,
 }
 
-#[derive(Clone)]
 pub(super) struct PreparedStatement {
     pub template: Arc<arneb_engine::ParameterTemplate>,
     pub upload: Arc<tokio::sync::Mutex<()>>,
@@ -60,39 +62,68 @@ pub(super) struct PreparedStatement {
     expires: Instant,
 }
 
+struct PreparedGroup {
+    user: String,
+    statements: HashMap<Uuid, PreparedStatement>,
+}
+
 #[derive(Default)]
 struct State {
     logins: HashMap<Uuid, Arc<Login>>,
-    prepared: HashMap<SessionId, HashMap<Uuid, PreparedStatement>>,
+    prepared: HashMap<SessionId, PreparedGroup>,
     handles: usize,
 }
 
 impl State {
+    // The periodic reaper normally clears expired entries. Reclaim early
+    // only if the request would otherwise be rejected.
+    fn check_quota(
+        &mut self,
+        full: impl Fn(&State) -> bool,
+        message: &'static str,
+    ) -> Result<(), Status> {
+        if !full(self) {
+            return Ok(());
+        }
+
+        self.expire();
+
+        if full(self) {
+            return Err(Status::resource_exhausted(message));
+        }
+
+        Ok(())
+    }
+
     fn forget(&mut self, owner: SessionId) {
         if let SessionId::Login(id) = owner {
             self.logins.remove(&id);
         }
 
         if let Some(group) = self.prepared.remove(&owner) {
-            self.handles -= group.len();
+            self.handles -= group.statements.len();
         }
     }
 
     fn expire(&mut self) {
         let now = Instant::now();
-        self.logins.retain(|_, l| l.expires > now);
+        self.logins
+            .retain(|_: &Uuid, login: &mut Arc<Login>| login.expires > now);
 
         self.handles = 0;
-        self.prepared.retain(|owner, group| {
-            if let SessionId::Login(id) = owner {
-                if !self.logins.contains_key(id) {
-                    return false;
+        self.prepared
+            .retain(|owner: &SessionId, group: &mut PreparedGroup| {
+                if let SessionId::Login(id) = owner {
+                    if !self.logins.contains_key(id) {
+                        return false;
+                    }
                 }
-            }
-            group.retain(|_, p| p.expires > now);
-            self.handles += group.len();
-            !group.is_empty()
-        });
+                group
+                    .statements
+                    .retain(|_: &Uuid, statement: &mut PreparedStatement| statement.expires > now);
+                self.handles += group.statements.len();
+                !group.statements.is_empty()
+            });
     }
 }
 
@@ -107,7 +138,7 @@ fn header<T>(request: &Request<T>) -> Result<&str, Status> {
     request
         .metadata()
         .get("authorization")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>| v.to_str().ok())
         .ok_or_else(unauthorized)
 }
 
@@ -127,24 +158,33 @@ impl Sessions {
         if is_token_shaped(&password) {
             return Err(unauthorized());
         }
+
+        // A password change during verification must invalidate this login.
         let verifier = auth.password_verifier(&user);
+
         match auth.check(&user, &password).await {
             BasicVerdict::Invalid => return Err(unauthorized()),
             BasicVerdict::Overloaded => return Err(Status::resource_exhausted("login queue full")),
-            BasicVerdict::Valid => {}
+            BasicVerdict::Valid { .. } => {}
         }
+
         let verifier = verifier.ok_or_else(unauthorized)?;
+
         if auth.password_verifier(&user).as_ref() != Some(&verifier) {
             return Err(unauthorized());
         }
 
         let mut state = self.0.lock().unwrap();
-        if state.logins.len() >= MAX_LOGINS {
-            state.expire();
-        }
-        if state.logins.len() >= MAX_LOGINS {
-            return Err(Status::resource_exhausted("too many Flight SQL sessions"));
-        }
+        let full = |s: &State| {
+            s.logins.len() >= MAX_LOGINS
+                || s.logins
+                    .values()
+                    .filter(|login: &&Arc<Login>| login.user == user)
+                    .count()
+                    >= MAX_LOGINS_PER_USER
+        };
+
+        state.check_quota(full, "too many Flight SQL sessions")?;
 
         let id = Uuid::new_v4();
         state.logins.insert(
@@ -156,6 +196,7 @@ impl Sessions {
                 expires: Instant::now() + LIFETIME,
             }),
         );
+
         Ok(id)
     }
 
@@ -168,10 +209,14 @@ impl Sessions {
             request
                 .metadata()
                 .get(name)
-                .map(|v| {
-                    v.to_str()
-                        .map_err(|_| Status::invalid_argument("invalid session header"))
-                })
+                .map(
+                    |v: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>| {
+                        v.to_str()
+                            .map_err(|_: tonic::metadata::errors::ToStrError| {
+                                Status::invalid_argument("invalid session header")
+                            })
+                    },
+                )
                 .transpose()
         };
 
@@ -189,17 +234,20 @@ impl Sessions {
                 .get::<Arc<ConnectionSession>>()
                 .ok_or_else(unauthorized)
         };
-        let make = |user, owner, revoked| FlightSqlSession {
-            user,
-            owner,
-            revoked,
-            timeout,
-            catalog,
-            schema,
-        };
+        let make =
+            |user: String, owner: SessionId, revoked: watch::Receiver<()>| FlightSqlSession {
+                user,
+                anonymous: auth.is_none(),
+                owner,
+                revoked,
+                timeout,
+                catalog,
+                schema,
+            };
 
         let Some(auth) = auth else {
             let conn = connection()?;
+
             return Ok(make(
                 "anonymous".into(),
                 conn.owner,
@@ -208,6 +256,7 @@ impl Sessions {
         };
 
         let (scheme, bearer) = header(request)?.split_once(' ').ok_or_else(unauthorized)?;
+
         if !scheme.eq_ignore_ascii_case("Bearer") {
             return Err(unauthorized());
         }
@@ -215,14 +264,16 @@ impl Sessions {
         if is_token_shaped(bearer) {
             let user = auth.token_owner(bearer).ok_or_else(unauthorized)?;
             let conn = connection()?;
+
             // A connection can carry one direct API identity. Never retain the token.
             if conn.api_user.get_or_init(|| user.clone()) != &user {
                 return Err(unauthorized());
             }
+
             return Ok(make(user, conn.owner, conn.lifetime.subscribe()));
         }
 
-        let id = Uuid::parse_str(bearer).map_err(|_| unauthorized())?;
+        let id = Uuid::parse_str(bearer).map_err(|_: uuid::Error| unauthorized())?;
         let owner = SessionId::Login(id);
         let login = self
             .0
@@ -237,8 +288,10 @@ impl Sessions {
             || auth.password_verifier(&login.user).as_ref() != Some(&login.verifier)
         {
             self.0.lock().unwrap().forget(owner);
+
             return Err(unauthorized());
         }
+
         Ok(make(login.user.clone(), owner, login.lifetime.subscribe()))
     }
 
@@ -255,42 +308,51 @@ impl Sessions {
         let mut state = self.0.lock().unwrap();
         let full = |s: &State| {
             s.handles >= MAX_HANDLES
+                || (!caller.anonymous
+                    && s.prepared
+                        .values()
+                        .filter(|group: &&PreparedGroup| group.user == caller.user)
+                        .map(|group: &PreparedGroup| group.statements.len())
+                        .sum::<usize>()
+                        >= MAX_HANDLES_PER_USER)
                 || s.prepared
                     .get(&caller.owner)
-                    .is_some_and(|group| group.len() >= MAX_PER_SESSION)
+                    .is_some_and(|group: &PreparedGroup| group.statements.len() >= MAX_PER_SESSION)
         };
 
-        // The periodic reaper normally clears expired handles. Reclaim early
-        // only when a quota would otherwise reject this statement.
-        if full(&state) {
-            state.expire();
-            if full(&state) {
-                return Err(Status::resource_exhausted("too many prepared statements"));
-            }
-        }
+        state.check_quota(full, "too many prepared statements")?;
 
         if let SessionId::Login(id) = caller.owner {
             if state
                 .logins
                 .get(&id)
-                .is_none_or(|l| l.expires <= Instant::now())
+                .is_none_or(|login: &Arc<Login>| login.expires <= Instant::now())
             {
                 return Err(unauthorized());
             }
         }
 
         let handle = Uuid::new_v4();
-        state.prepared.entry(caller.owner).or_default().insert(
-            handle,
-            PreparedStatement {
-                template: Arc::new(template),
-                upload: Arc::default(),
-                parameters,
-                bound: None,
-                expires: Instant::now() + HANDLE_LIFETIME,
-            },
-        );
+        state
+            .prepared
+            .entry(caller.owner)
+            .or_insert_with(|| PreparedGroup {
+                user: caller.user.clone(),
+                statements: HashMap::new(),
+            })
+            .statements
+            .insert(
+                handle,
+                PreparedStatement {
+                    template: Arc::new(template),
+                    upload: Arc::default(),
+                    parameters,
+                    bound: None,
+                    expires: Instant::now() + HANDLE_LIFETIME,
+                },
+            );
         state.handles += 1;
+
         Ok(handle)
     }
 
@@ -300,30 +362,34 @@ impl Sessions {
         handle: &[u8],
         action: impl FnOnce(&mut PreparedStatement) -> T,
     ) -> Result<T, Status> {
-        let id = Uuid::from_slice(handle).map_err(|_| missing())?;
+        let id = Uuid::from_slice(handle).map_err(|_: uuid::Error| missing())?;
         let mut state = self.0.lock().unwrap();
         let stmt = state
             .prepared
             .get_mut(&caller.owner)
-            .and_then(|g| g.get_mut(&id))
-            .filter(|p| p.expires > Instant::now())
+            .and_then(|g: &mut PreparedGroup| g.statements.get_mut(&id))
+            .filter(|p: &&mut PreparedStatement| p.expires > Instant::now())
             .ok_or_else(missing)?;
+
         Ok(action(stmt))
     }
 
     pub fn close_statement(&self, caller: &FlightSqlSession, handle: &[u8]) -> Result<(), Status> {
-        let id = Uuid::from_slice(handle).map_err(|_| missing())?;
+        let id = Uuid::from_slice(handle).map_err(|_: uuid::Error| missing())?;
         let mut state = self.0.lock().unwrap();
         let group = state.prepared.get_mut(&caller.owner).ok_or_else(missing)?;
-        let statement = group.remove(&id).ok_or_else(missing)?;
-        if group.is_empty() {
+        let statement = group.statements.remove(&id).ok_or_else(missing)?;
+
+        if group.statements.is_empty() {
             state.prepared.remove(&caller.owner);
         }
+
         state.handles -= 1;
 
         if statement.expires <= Instant::now() {
             return Err(missing());
         }
+
         Ok(())
     }
 
@@ -378,8 +444,14 @@ mod tests {
     struct Credentials(Mutex<Option<ScramVerifier>>);
 
     impl CredentialSource for Credentials {
-        fn scram_verifiers(&self, _: &str) -> Vec<ScramVerifier> {
-            self.0.lock().unwrap().clone().into_iter().collect()
+        fn scram_verifiers(&self, _: &str) -> Vec<crate::ScramCredential> {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .map(crate::ScramCredential::from)
+                .collect()
         }
 
         fn verify_password(&self, _: &str, password: &str) -> bool {
@@ -387,11 +459,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|v| v.verify_password(password))
+                .is_some_and(|v: &ScramVerifier| v.verify_password(password))
         }
 
-        fn verify_token(&self, token: &str) -> Option<String> {
-            (token == test_token() && self.0.lock().unwrap().is_some()).then(|| "reader".into())
+        fn verify_token(&self, token: &str) -> Option<crate::TokenGrant> {
+            (token == test_token() && self.0.lock().unwrap().is_some()).then(|| crate::TokenGrant {
+                user: "reader".into(),
+                read_only: false,
+            })
         }
 
         fn user_count(&self) -> usize {
@@ -444,6 +519,7 @@ mod tests {
 
             let bearer = request(format!("Bearer {login}"));
             let caller = sessions.caller(Some(&auth), &bearer).unwrap();
+
             assert_eq!(caller.user, "reader");
         }
     }
@@ -482,13 +558,86 @@ mod tests {
             if matches!(reason, "changed" | "removed") {
                 web.forget_user("reader");
                 let rejected = sessions.login(&auth, &basic).await.unwrap_err();
+
                 assert_eq!(rejected.code(), Code::Unauthenticated, "{reason}");
             }
 
             let error = sessions.caller(Some(&auth), &bearer).err().unwrap();
+
             assert_eq!(error.code(), Code::Unauthenticated, "{reason}");
             assert_eq!(sessions.count(), 0, "{reason}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn login_quota_is_shared_by_user_and_recovered() {
+        let credentials = Arc::new(Credentials(Mutex::new(Some(
+            ScramVerifier::generate("password").unwrap(),
+        ))));
+        let auth = BasicAuthenticator::new(credentials).unwrap();
+        let sessions = Sessions::default();
+        let basic = |user: &str| {
+            request(format!(
+                "Basic {}",
+                STANDARD.encode(format!("{user}:password"))
+            ))
+        };
+        let alice = basic("alice");
+        let first = sessions.login(&auth, &alice).await.unwrap();
+
+        for _ in 1..MAX_LOGINS_PER_USER {
+            sessions.login(&auth, &alice).await.unwrap();
+        }
+
+        assert_eq!(
+            sessions.login(&auth, &alice).await.unwrap_err().code(),
+            Code::ResourceExhausted
+        );
+        sessions.login(&auth, &basic("bob")).await.unwrap();
+        let caller = sessions
+            .caller(Some(&auth), &request(format!("Bearer {first}")))
+            .unwrap();
+        sessions.logout(&caller);
+        sessions.login(&auth, &alice).await.unwrap();
+        tokio::time::advance(LIFETIME).await;
+        sessions.login(&auth, &alice).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_quota_spans_authenticated_connections() {
+        let sessions = Sessions::default();
+        let client = |user: &str| FlightSqlSession {
+            user: user.into(),
+            anonymous: false,
+            timeout: None,
+            catalog: None,
+            schema: None,
+            revoked: watch::channel(()).1,
+            owner: SessionId::Connection(Uuid::new_v4()),
+        };
+        let prepare = |caller: &FlightSqlSession| {
+            sessions.prepare(
+                caller,
+                arneb_engine::ParameterTemplate::parse("SELECT 1").unwrap(),
+                arrow::datatypes::Schema::empty().into(),
+            )
+        };
+        let alice = client("alice");
+        let first = prepare(&alice).unwrap();
+
+        for _ in 1..MAX_HANDLES_PER_USER {
+            prepare(&client("alice")).unwrap();
+        }
+
+        let other = client("alice");
+
+        assert_eq!(prepare(&other).unwrap_err().code(), Code::ResourceExhausted);
+        prepare(&client("bob")).unwrap();
+        sessions.close_statement(&alice, first.as_bytes()).unwrap();
+        prepare(&other).unwrap();
+        tokio::time::advance(HANDLE_LIFETIME).await;
+        prepare(&other).unwrap();
+        assert_eq!(sessions.count(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -496,6 +645,7 @@ mod tests {
         let sessions = Sessions::default();
         let client = || FlightSqlSession {
             user: "anonymous".into(),
+            anonymous: true,
             timeout: None,
             catalog: None,
             schema: None,
@@ -520,14 +670,14 @@ mod tests {
                 .code(),
             Code::NotFound
         );
-        assert_eq!(
-            &**sessions
-                .with_statement(&a, id.as_bytes(), |stmt| stmt.clone())
-                .unwrap()
-                .template
-                .sql(),
-            "SELECT 1"
-        );
+
+        let template = sessions
+            .with_statement(&a, id.as_bytes(), |stmt: &mut PreparedStatement| {
+                stmt.template.sql().clone()
+            })
+            .unwrap();
+
+        assert_eq!(template.as_ref(), "SELECT 1");
 
         for _ in 1..MAX_PER_SESSION {
             sessions
@@ -538,6 +688,7 @@ mod tests {
                 )
                 .unwrap();
         }
+
         assert_eq!(
             sessions
                 .prepare(
@@ -558,11 +709,11 @@ mod tests {
             .unwrap();
 
         tokio::time::advance(HANDLE_LIFETIME).await;
+
         assert_eq!(
             sessions
-                .with_statement(&a, id.as_bytes(), |stmt| stmt.clone())
-                .err()
-                .unwrap()
+                .with_statement(&a, id.as_bytes(), |_: &mut PreparedStatement| ())
+                .unwrap_err()
                 .code(),
             Code::NotFound
         );

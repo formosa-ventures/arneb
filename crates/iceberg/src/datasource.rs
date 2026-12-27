@@ -6,7 +6,8 @@
 //! ([`arneb_connectors::parquet_scan`], also used by the Hive connector),
 //! with one Iceberg-specific layer on top: columns are matched to the file
 //! **by field ID**, not by name or position, so renamed, reordered, added,
-//! and type-promoted columns read correctly.
+//! and type-promoted columns read correctly. Rows that delete files name
+//! are left out ([`crate::deletes`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -33,9 +34,8 @@ use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::catalog::{METADATA_LOCATION_PARAM, SNAPSHOT_ID_PROP};
-use crate::manifest::{
-    read_manifest, read_manifest_list, DataFile, DataFileContent, EntryStatus, ManifestContent,
-};
+use crate::deletes::{drop_deleted, DeleteReader, Deletes, LiveFile, ScanFile, ScanPlan};
+use crate::manifest::{read_manifest, read_manifest_list, DataFileContent, EntryStatus};
 use crate::metadata::TableMetadata;
 
 /// Manifests fetched concurrently during scan planning.
@@ -46,7 +46,7 @@ const MANIFEST_FETCH_CONCURRENCY: usize = 8;
 // ---------------------------------------------------------------------------
 
 /// Resolve a URI to its object store and path.
-fn resolve(
+pub(crate) fn resolve(
     storage: &StorageRegistry,
     uri: &str,
 ) -> Result<(Arc<dyn ObjectStore>, ObjectPath), ConnectorError> {
@@ -86,18 +86,18 @@ pub async fn load_metadata(
 // Scan planning
 // ---------------------------------------------------------------------------
 
-/// Resolve the live data files of `snapshot_id`.
+/// Resolve the live data files of `snapshot_id` and the delete files that
+/// concern them.
 ///
-/// Fails with [`ConnectorError::UnsupportedOperation`] when the snapshot
-/// carries live delete files (merge-on-read row-level deletes) or
-/// non-Parquet data files — reading those without applying them would
-/// silently return wrong results.
+/// Fails with [`ConnectorError::UnsupportedOperation`] when the snapshot has
+/// live files Arneb cannot read (deletion vectors, files that are not
+/// Parquet): leaving them out would silently return wrong results.
 pub async fn plan_files(
     storage: &StorageRegistry,
     metadata: &TableMetadata,
     snapshot_id: i64,
     table_name: &str,
-) -> Result<Vec<DataFile>, ConnectorError> {
+) -> Result<ScanPlan, ConnectorError> {
     let snapshot = metadata.snapshot(snapshot_id).ok_or_else(|| {
         ConnectorError::ReadError(format!(
             "Iceberg table {table_name}: snapshot {snapshot_id} not found in metadata"
@@ -116,50 +116,55 @@ pub async fn plan_files(
 
     let per_manifest: Vec<_> = futures::stream::iter(to_read.into_iter().map(|m| async move {
         let entries = read_manifest(&read_object(storage, &m.manifest_path).await?)?;
-        Ok::<_, ConnectorError>((m.content, entries))
+        Ok::<_, ConnectorError>((m, entries))
     }))
     .buffered(MANIFEST_FETCH_CONCURRENCY)
     .try_collect()
     .await?;
 
-    let mut files = Vec::new();
-    for (manifest_content, entries) in per_manifest {
+    let (mut data, mut deletes) = (Vec::new(), Vec::new());
+    let mut unnumbered = None;
+    for (manifest, entries) in per_manifest {
         for entry in entries {
             if entry.status == EntryStatus::Deleted {
                 continue;
             }
-            let df = entry.data_file;
-            if manifest_content == ManifestContent::Deletes || df.content != DataFileContent::Data {
-                let kind = match df.content {
-                    DataFileContent::EqualityDeletes => "equality",
-                    _ => "position",
-                };
-                return Err(ConnectorError::UnsupportedOperation(format!(
-                    "Iceberg table {table_name} has {kind} delete files in snapshot \
-                     {snapshot_id} (row-level deletes / merge-on-read, e.g. '{}'); reading \
-                     tables with delete files is not supported yet. Compact the table \
-                     (e.g. Trino `ALTER TABLE ... EXECUTE optimize`) or rewrite it with \
-                     copy-on-write to make it readable",
-                    df.file_path
-                )));
+            let sequence_number = entry.sequence_number_in(&manifest);
+            let file = entry.data_file;
+            if sequence_number.is_none() {
+                unnumbered = Some(file.file_path.clone());
             }
-            if df.file_format != "PARQUET" {
+            let is_data = file.content == DataFileContent::Data;
+            if is_data && file.file_format != "PARQUET" {
                 return Err(ConnectorError::UnsupportedOperation(format!(
                     "Iceberg table {table_name}: data file format {} is not supported \
                      (only PARQUET): '{}'",
-                    df.file_format, df.file_path
+                    file.file_format, file.file_path
                 )));
             }
-            files.push(df);
+            let files = if is_data { &mut data } else { &mut deletes };
+            files.push(LiveFile {
+                spec_id: manifest.partition_spec_id,
+                sequence_number: sequence_number.unwrap_or_default(),
+                file,
+            });
         }
+    }
+    // Only deletes need the numbers.
+    if let Some(path) = unnumbered.filter(|_| !deletes.is_empty()) {
+        return Err(ConnectorError::ReadError(format!(
+            "Iceberg table {table_name}: the manifest gives no sequence number for '{path}', \
+             so which delete files apply is unknown"
+        )));
     }
     debug!(
         table = table_name,
         snapshot_id,
-        files = files.len(),
+        files = data.len(),
+        delete_files = deletes.len(),
         "planned Iceberg scan"
     );
-    Ok(files)
+    ScanPlan::new(metadata, table_name, data, deletes)
 }
 
 /// Build the data source for an Iceberg table from the properties
@@ -182,11 +187,11 @@ pub async fn create_data_source(
         })?),
         None => metadata.current_snapshot_id,
     };
-    let files = match snapshot_id {
+    let plan = match snapshot_id {
         Some(id) => plan_files(storage, &metadata, id, &table.to_string()).await?,
-        None => Vec::new(),
+        None => ScanPlan::default(),
     };
-    let mut ds = IcebergDataSource::new(storage.clone(), &metadata, files);
+    let mut ds = IcebergDataSource::new(storage.clone(), &metadata, plan);
     // Same partitions on every node (#157).
     ds.splits_per_file =
         parquet_scan::splits_per_file(ds.files.len(), parquet_scan::scan_parallelism(properties));
@@ -206,17 +211,16 @@ pub struct IcebergDataSource {
     field_ids: Vec<i32>,
     /// Name → field ID fallback for files written without field IDs.
     name_mapping: HashMap<String, i32>,
-    files: Vec<DataFile>,
+    files: Vec<ScanFile>,
+    /// Shared by every partition of the scan.
+    deletes: Deletes,
     splits_per_file: usize,
 }
 
 impl IcebergDataSource {
-    /// Build a data source from planned files.
-    pub fn new(
-        storage: Arc<StorageRegistry>,
-        metadata: &TableMetadata,
-        files: Vec<DataFile>,
-    ) -> Self {
+    /// Build a data source from a planned scan.
+    pub fn new(storage: Arc<StorageRegistry>, metadata: &TableMetadata, plan: ScanPlan) -> Self {
+        let ScanPlan { files, deletes } = plan;
         let (field_ids, columns) = metadata.current_schema.to_columns().0.into_iter().unzip();
         let mut name_mapping = metadata.name_mapping();
         if name_mapping.is_empty() {
@@ -227,6 +231,7 @@ impl IcebergDataSource {
         }
         Self {
             storage,
+            deletes,
             columns,
             field_ids,
             name_mapping,
@@ -250,13 +255,13 @@ impl fmt::Debug for IcebergDataSource {
 }
 
 /// Per-file mapping from the table schema to the physical file schema.
-struct FileColumnMap {
+pub(crate) struct FileColumnMap {
     /// Field ID → root column index in the file.
-    root_by_field: HashMap<i32, usize>,
+    pub(crate) root_by_field: HashMap<i32, usize>,
 }
 
 impl FileColumnMap {
-    fn build(schema: &SchemaDescriptor, name_mapping: &HashMap<String, i32>) -> Self {
+    pub(crate) fn build(schema: &SchemaDescriptor, name_mapping: &HashMap<String, i32>) -> Self {
         let roots = schema.root_schema().get_fields();
         let mut root_by_field = HashMap::new();
         let has_ids = roots.iter().any(|f| f.get_basic_info().has_id());
@@ -315,7 +320,15 @@ impl DataSource for IcebergDataSource {
             self.files.len(),
             self.splits_per_file,
         )?;
-        let uri = &self.files[file_idx].file_path;
+        let file = &self.files[file_idx];
+        let uri = &file.uri;
+        let reader = DeleteReader {
+            storage: &self.storage,
+            name_mapping: &self.name_mapping,
+            pool: &ctx.memory_pool,
+        };
+        let deleted_rows = self.deletes.positions(reader, file).await?;
+        let mut equality = self.deletes.equality(reader, file).await?;
         let (store, path) = resolve(&self.storage, uri)
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
         let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
@@ -331,16 +344,31 @@ impl DataSource for IcebergDataSource {
         let roots: Vec<usize> = projection
             .iter()
             .filter_map(|&i| file_root_of(i))
+            // Compared by equality deletes, then dropped.
+            .chain(
+                equality
+                    .iter()
+                    .flat_map(|f| &f.field_ids)
+                    .filter_map(|id| fmap.root_by_field.get(id).copied()),
+            )
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let source_of = |root: Option<usize>| match root {
+            Some(root) => ColumnSource::File(roots.binary_search(&root).unwrap_or_default()),
+            None => ColumnSource::Null,
+        };
         let sources: Vec<ColumnSource> = projection
             .iter()
-            .map(|&i| match file_root_of(i) {
-                Some(root) => ColumnSource::File(roots.binary_search(&root).unwrap_or_default()),
-                None => ColumnSource::Null,
-            })
+            .map(|&i| source_of(file_root_of(i)))
             .collect();
+        for f in &mut equality {
+            f.sources = f
+                .field_ids
+                .iter()
+                .map(|id| source_of(fmap.root_by_field.get(id).copied()))
+                .collect();
+        }
 
         // Filter pushdown: only for columns whose physical type equals the
         // table type, so literal comparisons in the Parquet predicates and
@@ -369,7 +397,7 @@ impl DataSource for IcebergDataSource {
                 split_idx,
                 self.splits_per_file,
             ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&file_filters);
-        let stream = parquet_scan::build_split_stream(
+        let stream = parquet_scan::build_split_stream_without_rows(
             builder,
             uri,
             &file_filters,
@@ -380,11 +408,19 @@ impl DataSource for IcebergDataSource {
             ctx.batch_size,
             split_idx,
             self.splits_per_file,
+            &deleted_rows,
         )?;
         let schema = output_schema.clone();
         let file_path = uri.clone();
         let stream = ParquetBatchStream::new(output_schema, stream, uri.clone()).with_adapter(
-            Box::new(move |batch| adapt_batch(&schema, &sources, &file_path, batch)),
+            Box::new(move |batch| {
+                let batch = if equality.is_empty() {
+                    batch
+                } else {
+                    drop_deleted(&equality, &file_path, batch)?
+                };
+                adapt_batch(&schema, &sources, &file_path, batch)
+            }),
         );
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }

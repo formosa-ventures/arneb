@@ -400,6 +400,7 @@ fn contains_table(plan: &LogicalPlan, target: &TableReference) -> bool {
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow => false,
     }
 }
@@ -581,6 +582,7 @@ where
         | L::DropTable { .. }
         | L::DeleteFrom { .. }
         | L::DropView { .. }
+        | L::EmptyRelation { .. }
         | L::OneRow => plan,
         L::Projection {
             input,

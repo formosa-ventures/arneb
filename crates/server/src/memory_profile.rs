@@ -113,6 +113,10 @@ impl MemoryPool for MemoryProfilePool {
         self.inner.unregister(consumer);
     }
 
+    fn is_unbounded(&self) -> bool {
+        self.inner.is_unbounded()
+    }
+
     fn try_grow(
         &self,
         consumer: &MemoryConsumer,
@@ -277,9 +281,11 @@ mod tests {
         assert_eq!(pool.reserved(), node.reserved());
 
         drop(output);
+
         assert_eq!(node.reserved(), 0);
 
         let snapshot = node.memory_profile_snapshot().unwrap();
+
         assert_eq!(snapshot.pool_peak_bytes, 1 << 20);
         assert!(snapshot
             .top_consumers

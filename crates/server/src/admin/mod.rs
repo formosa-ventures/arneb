@@ -304,6 +304,9 @@ enum TokensCommand {
         #[arg(long, value_name = "DAYS",
               value_parser = clap::value_parser!(u32).range(1..=3650))]
         expires_in_days: Option<u32>,
+        /// The token may read what its user may, and change nothing.
+        #[arg(long)]
+        read_only: bool,
         /// Print the new token on stdout, once.
         #[arg(long, group = "keep")]
         show_token: bool,
@@ -732,6 +735,7 @@ impl Admin<'_> {
                 for_user,
                 name,
                 expires_in_days,
+                read_only,
                 show_token,
                 save_to,
             } => {
@@ -746,6 +750,9 @@ impl Admin<'_> {
                 if let Some(days) = expires_in_days {
                     body["expires_in_days"] = json!(days);
                 }
+                if *read_only {
+                    body["read_only"] = json!(true);
+                }
                 let envelope = match for_user {
                     Some(user) => self.apply(Change::new(
                         Method::POST,
@@ -757,6 +764,15 @@ impl Admin<'_> {
                 let Some(mut envelope) = envelope else {
                     return Ok(());
                 };
+                // A server before 0.3.7 ignores `read_only` and grants full
+                // rights: never hand that token out as a read-only one.
+                if *read_only && envelope["result"]["read_only"] != json!(true) {
+                    return Err(Failure::Error(format!(
+                        "the server does not support read-only tokens and issued one with all \
+                         of its user's rights; revoke it with {}",
+                        revoke_command(&text(&envelope["result"], "id"), for_user.as_deref())
+                    )));
+                }
                 self.keep_token(
                     &mut envelope,
                     *show_token,
@@ -924,8 +940,13 @@ impl Admin<'_> {
         let me = self.get(&["whoami"], &[])?;
         let user = text(&me, "user");
         let summary = format!(
-            "issues an API token for {user}{}, {} (no server-side dry run for your own \
+            "issues {} for {user}{}, {} (no server-side dry run for your own \
              tokens: this summary is the client's)",
+            if body["read_only"] == json!(true) {
+                "a read-only API token"
+            } else {
+                "an API token"
+            },
             name.map(|n| format!(" named {n:?}")).unwrap_or_default(),
             match days {
                 Some(days) => format!("expiring in {days} days"),

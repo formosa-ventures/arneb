@@ -329,20 +329,27 @@ impl QueryTracker {
 
         for entry in inner.queries.values() {
             let user = entry.user.as_deref().unwrap_or_default();
+
             if !visible(user) {
                 continue;
             }
 
-            let text = entry.machine.sql.len()
+            let mut text = entry.machine.sql.len()
                 + entry.machine.error.as_deref().map_or(0, str::len)
                 + entry.source.len()
                 + user.len();
+
+            for (key, value) in &entry.tags {
+                text += std::mem::size_of::<(String, String)>() + key.len() + value.len();
+            }
+
             memory.try_grow(std::mem::size_of::<QueryInfo>() + text)?;
             rows.push(QueryInfo::from(entry));
         }
 
         drop(inner);
-        rows.sort_unstable_by_key(|q| Reverse(q.created));
+        rows.sort_unstable_by_key(|q: &QueryInfo| Reverse(q.created));
+
         Ok(rows)
     }
 
@@ -818,6 +825,41 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reserves_only_visible_queries_including_tags() {
+        use arneb_common::memory_pool::{GreedyMemoryPool, MemoryConsumer};
+
+        let tracker = QueryTracker::new();
+        let tags = QueryTags::from([("team".into(), "growth".into())]);
+        tracker.create_query_tagged("SELECT 1".into(), "api", Some("alice".into()), tags.clone());
+        tracker.create_query_from("SELECT 2".into(), "pgwire", Some("bob".into()));
+
+        let visible = |user: &str| user == "alice";
+        let bytes = std::mem::size_of::<QueryInfo>()
+            + std::mem::size_of::<(String, String)>()
+            + "SELECT 1".len()
+            + "api".len()
+            + "alice".len()
+            + "team".len()
+            + "growth".len();
+        let reserve = |limit: usize| {
+            MemoryConsumer::new("snapshot")
+                .register(std::sync::Arc::new(GreedyMemoryPool::new(limit)))
+        };
+
+        let mut memory = reserve(bytes);
+        let rows = tracker.snapshot_queries(visible, &mut memory).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tags, tags);
+        assert_eq!(memory.size(), bytes);
+
+        let mut short = reserve(bytes - 1);
+
+        assert!(tracker.snapshot_queries(visible, &mut short).is_err());
+        assert_eq!(short.size(), 0);
+    }
+
+    #[test]
     fn tags_are_kept_and_formatted_in_key_order() {
         let tracker = QueryTracker::new();
         let tags = QueryTags::from([
@@ -841,6 +883,7 @@ mod tests {
     fn terminal_outcome_tracks_the_first_result_until_eviction() {
         let tracker = QueryTracker::with_history_limit(1);
         let id = tracker.create_query("SELECT 1".into());
+
         assert_eq!(tracker.terminal_outcome(&id), None);
 
         tracker.advance_to(&id, QueryState::Running).unwrap();
@@ -948,11 +991,13 @@ mod tests {
 
         for id in [cancelled, failed, finished] {
             let before = tracker.get_query(&id).unwrap();
+
             assert!(tracker.fail_query(&id, "late failure".into()).is_err());
             assert!(tracker.finish_query(&id, 99).is_err());
             assert!(tracker.cancel_query(&id).is_err());
 
             let after = tracker.get_query(&id).unwrap();
+
             assert_eq!(after.state, before.state);
             assert_eq!(after.error, before.error);
             assert_eq!(after.ended, before.ended);

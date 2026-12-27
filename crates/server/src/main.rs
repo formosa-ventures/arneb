@@ -97,6 +97,7 @@ mod mcp_cli;
 pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
+mod plan_json;
 mod sql;
 pub mod task_manager;
 mod web;
@@ -520,7 +521,7 @@ fn config_check(path: Option<&std::path::Path>, role: ServerRole) -> Result<()> 
             "  flight sql: {}",
             checked
                 .flight_sql_port
-                .map(|port| format!("{}:{port}", config.server.bind_address))
+                .map(|port: u16| format!("{}:{port}", config.server.bind_address))
                 .unwrap_or_else(|| "off".into())
         );
         println!(
@@ -1627,6 +1628,7 @@ async fn run(
                 .max_scan_bytes
                 .map_or_else(|| "off".to_owned(), |b| b.to_string()),
             read_only = agent_limits.read_only,
+            audit_statements = agent_limits.audit_statements.as_str(),
             "agent_api effective settings ([agent_api] / ARNEB_AGENT_*)"
 
         );
@@ -1775,7 +1777,9 @@ async fn run(
             .with_context(|| format!("binding Flight SQL port {port}"))?;
         let service = arneb_protocol::flight_sql::FlightSqlServer::from_engine(
             &engine,
-            basic_auth.as_ref().map(|auth| auth.sibling()),
+            basic_auth
+                .as_ref()
+                .map(arneb_protocol::BasicAuthenticator::sibling),
         );
         let (stop, stopping) = tokio::sync::oneshot::channel();
         tracing::info!(address = %listener.local_addr()?, "Flight SQL listening");
@@ -1787,6 +1791,7 @@ async fn run(
                 })
                 .await
         });
+
         Some((stop, task))
     } else {
         None
@@ -1932,6 +1937,7 @@ async fn run(
             }
         } => {
             flight_task = None;
+
             Some(anyhow::anyhow!("Flight SQL listener stopped unexpectedly: {result:?}"))
         }
         // pgwire server (coordinator + standalone only)
@@ -1989,6 +1995,7 @@ async fn run(
     // bounded wait and completions whose write failed one last try.
     if let (Some(stop), Some(task)) = (flight_stop, flight_task) {
         let _ = stop.send(());
+
         match task.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "Flight SQL shutdown failed"),

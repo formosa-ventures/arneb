@@ -89,7 +89,7 @@ async fn pgwire_over_limit_is_53200_and_the_server_recovers() {
 #[tokio::test]
 async fn pgwire_runtime_snapshot_uses_the_statement_budget() {
     let pool = node_pool();
-    let port = support::pg_server(state(), |s| {
+    let port = support::pg_server(state(), |s: arneb_protocol::ProtocolServer| {
         s.with_memory_pool(pool.clone())
             .with_query_memory_limit(Some(64))
     })
@@ -103,6 +103,7 @@ async fn pgwire_runtime_snapshot_uses_the_statement_budget() {
         .unwrap_err();
 
     let db = err.as_db_error().unwrap();
+
     assert_eq!(db.code(), &SqlState::OUT_OF_MEMORY);
     assert!(
         db.message().contains("pgwire-runtime-queries"),

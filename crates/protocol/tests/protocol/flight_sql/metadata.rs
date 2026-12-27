@@ -18,6 +18,7 @@ async fn discovery_filters_names_and_returns_ipc_schemas() {
     let mut client = FlightSqlServiceClient::new(connect().await);
     let info = client.get_table_types().await.unwrap();
     let batches = read_batches(&mut client, info).await;
+
     assert_eq!(
         batches[0].column(0).as_ref(),
         &StringArray::from(vec!["TABLE"])
@@ -31,6 +32,7 @@ async fn discovery_filters_names_and_returns_ipc_schemas() {
         .await
         .unwrap();
     let batches = read_batches(&mut client, info).await;
+
     assert_eq!(
         batches[0].column(1).as_ref(),
         &StringArray::from(vec!["default"])
@@ -40,11 +42,13 @@ async fn discovery_filters_names_and_returns_ipc_schemas() {
         let info = client.get_tables(tables(include)).await.unwrap();
         let batches = read_batches(&mut client, info).await;
         let batch = &batches[0];
+
         assert_eq!(
             batch.column(2).as_ref(),
             &StringArray::from(vec!["numbers"])
         );
         assert_eq!(batch.num_columns(), if include { 5 } else { 4 });
+
         if include {
             let encoded = batch
                 .column(4)
@@ -77,6 +81,7 @@ async fn discovery_filters_names_and_returns_ipc_schemas() {
         },
     ] {
         let info = client.get_tables(query).await.unwrap();
+
         assert!(read_batches(&mut client, info).await.is_empty());
     }
 }
@@ -91,6 +96,7 @@ async fn sql_info_reports_read_only_and_no_transactions() {
 
     let info = client.get_sql_info(fields).await.unwrap();
     let batches = read_batches(&mut client, info).await;
+
     assert_eq!(
         batches[0].column(0).as_ref(),
         &UInt32Array::from(vec![3, 8])
@@ -140,6 +146,7 @@ async fn schema_discovery_skips_insert_only_tables_without_hiding_visible_names(
         };
         let info = client.get_tables(query).await.unwrap();
         let batches = read_batches(&mut client, info).await;
+
         assert_eq!(batches[0].column(2).as_ref(), &StringArray::from(expected));
     }
 
@@ -153,7 +160,7 @@ async fn schema_discovery_skips_insert_only_tables_without_hiding_visible_names(
     assert!(read_batches(&mut client, info)
         .await
         .iter()
-        .all(|b| b.num_rows() == 0));
+        .all(|b: &RecordBatch| b.num_rows() == 0));
 
     let err = client
         .execute("SELECT * FROM secret".into(), None)
@@ -172,11 +179,13 @@ async fn metadata_construction_respects_query_budget_and_releases_node_memory() 
     let info = client.get_tables(tables(true)).await.unwrap();
     let ticket = info.endpoint[0].ticket.clone().unwrap();
     let err = client.inner_mut().do_get(ticket).await.unwrap_err();
+
     assert_eq!(err.code(), Code::ResourceExhausted);
     assert!(err.message().contains("flight-sql-metadata"), "{err}");
     assert_eq!(state.engine.memory_pool().reserved(), 0);
 
     let info = client.get_catalogs().await.unwrap();
+
     assert_eq!(read_batches(&mut client, info).await.len(), 1);
     assert_eq!(state.engine.memory_pool().reserved(), 0);
 }

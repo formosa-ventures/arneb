@@ -8,7 +8,7 @@ The [fixture](../../../crates/protocol/tests/protocol/flight_sql.rs) serves
 queries over an in-memory catalog on `127.0.0.1:0` per test. The OS assigns
 the port. The listener uses the same implementation as the server. Both the
 anonymous user and the authenticated reader can select from `numbers`.
-Neither can discover `secret`. Each external driver run has a 60 second timeout.
+Neither can discover `secret`. Each external driver run has a 60-second timeout.
 
 ## Goals / Non-Goals
 
@@ -30,7 +30,7 @@ Neither can discover `secret`. Each external driver run has a 60 second timeout.
 **D1. Plan once per execution.** The service can describe a query without
 running it. Each execution of a prepared statement checks access again.
 
-[Engine::plan_read_query](../../../crates/engine/src/local_query.rs) uses the
+[Engine::plan_read_query](../../../crates/engine/src/read_query.rs) uses the
 session catalogs and pinned connector registry. The loopback fixture supplies
 a local engine. `GetSchema` returns the planned schema without evaluating
 scalar subqueries. `GetFlightInfo` registers one execution before admission.
@@ -46,11 +46,11 @@ Other type mismatches, including numeric narrowing and changes to timestamp
 units, fail the stream. SQL casts belong to the plan. The stream has no implicit LIMIT. Tests cover
 12,000 rows, LIMIT 7, an empty result, and denial of access through a CTE.
 
-**D3. Let the reader drive execution.**
+**D3. Let the reader drive result delivery.**
 
 `Engine::plan_read_query` allows worker execution when workers are available
-at planning and dispatch. `plan_local_query` stays local. The caller owns the
-stream and drives the producer by polling. The root waits for each batch to
+at planning and dispatch. Otherwise it runs locally. The caller owns the
+stream. Execution can start before the client claims the ticket. The root waits for each batch to
 be taken before producing more. Dropping the stream drops the producer and
 the coordinator's cancellation guard. The admission permit lives until EOF,
 error or drop. Callers must drop a timed-out stream.
@@ -94,7 +94,7 @@ Flight SQL template so bound values stay out of both.
 | Library limit | Default | Scope |
 |---|---:|---|
 | `max_queries` | 128 | Outstanding queries across the service |
-| `per_user` | 16 | Outstanding queries for one user |
+| `per_user` | 16 | Outstanding queries per authenticated user or anonymous connection |
 | `claim_timeout` | 30 s | From ticket creation to the first claim |
 | `idle_timeout` | 60 s | Waiting for the first or next poll of the claimed stream |
 | `frame_bytes` | 2 MiB | One encoded Flight message |
@@ -163,10 +163,17 @@ NUMERIC parameters use the same integer and scale representation. The pgwire
 handler maps conversion failures to SQLSTATEs. Flight SQL receives Arrow
 `Decimal128` arrays directly and has its own parameter conversion path.
 
-The planner collects direct cast hints separately. After resolving arithmetic
-and comparison constraints it fills any missing parameter types with those
-hints, then defaults unresolved positions to text. Conflicting constraints
-return SQLSTATE `42804` and Flight SQL `INVALID_ARGUMENT`.
+The planner collects direct cast hints separately. After resolving arithmetic,
+comparison and integer precision constraints from `ROUND`, it fills missing
+parameter types with the first direct cast hint for each position. Conflicting
+constraints return SQLSTATE `42P08` and Flight SQL `INVALID_ARGUMENT`.
+
+Flight SQL suggests `Int64` for two unresolved operands of a comparison or
+arithmetic expression and `Utf8` elsewhere. The prepared parameter schema
+marks these fields with `ARNEB:parameter:defaulted`. The server uses its
+stored schema and each typed upload to replan the bound expression.
+Floating-point inputs share pgwire's SQL literal formatting. GetFlightInfo
+and DoGet use the resulting schema, which can change across binds.
 
 Flight SQL builds local snapshots of `information_schema` and
 `system.runtime.queries` from the session's filtered catalogs and tracker.
@@ -190,8 +197,11 @@ Anonymous and direct token sessions are scoped to the connection. Dropping the c
 removes its prepared handles even when the client never sent a close action.
 The registry groups handles by owner for lookup, quota checks and cleanup.
 The [session registry](../../../crates/protocol/src/flight_sql/sessions.rs)
-limits live logins to 1,024 and prepared statements to 64 per session and
-4,096 across the listener. Shutdown stops accepting connections, allows
+limits live logins to 64 per user and 1,024 per listener. Prepared
+statements are limited to 64 per session, 256 per authenticated user and
+4,096 across the listener. A TLS handshake has 10 seconds to finish. At
+64 pending handshakes the listener replaces the oldest incomplete one
+to accept a new peer. Shutdown stops accepting connections, allows
 up to five seconds for draining and cancels outstanding reads.
 
 ## Memory and tracing
@@ -239,12 +249,10 @@ the encoder is created. First-batch time ends at the first data frame.
 `backpressure_wait_ms` measures time from handing off a frame to the next
 poll or drop, including time the caller spends processing that frame.
 
-## Verification on 2026-12-18
+## Verification
 
-The PR 3 focused run passed 26 tests across three targets. The server tests use
-a real coordinator with two in-process Flight workers. They mark one worker
+The coordinator tests use two in-process Flight workers. They mark one worker
 dead in the node registry while leaving a healthy worker available for retry.
-The Python and Java clients run separately against the local fixture.
 
 | Test scope | Verified behavior |
 |---|---|
@@ -254,22 +262,12 @@ The Python and Java clients run separately against the local fixture.
 | Engine | Scripted failures before and after output terminate the stream and release admission. Dropping a paused or timed-out stream also releases admission. |
 | Protocol | A 4,096-row `List<Int32>` batch splits into frames of at most 1,024 bytes. Decoding and concatenating them reproduces the input. Separate tests cover oversized rows, dropped streams and gRPC status mapping. |
 
-The PR 4 run passed 29 Flight SQL tests, including both external drivers.
 The [lifecycle tests](../../../crates/protocol/tests/protocol/flight_sql/lifecycle.rs)
 exercise concurrent claims, ownership, quota reuse, cancellation while queued,
 unclaimed and idle expiry, deadlines, disconnects and shutdown. A native Flight
 client sends `CancelFlightInfo` over gRPC. A scripted executor fails before
 and after the first batch to verify that the client receives `UNAVAILABLE`
 and the tracker records one failed query.
-
-The PR 5 and PR 6 driver tests run both anonymously and over TLS with
-password authentication. They discover columns and reuse a prepared read.
-In a separate debug build smoke test, the standalone server and a coordinator
-with two worker processes each served a 12,000-row Parquet scan over ADBC.
-JDBC executed the same count and sum twice. The query API reported source
-`flight_sql` and the metrics endpoint reported 12,002 completed rows, zero
-pending tickets and zero active streams. The disabled configuration opened
-no Flight SQL port.
 
 ## Risks / Trade-offs
 
@@ -278,31 +276,16 @@ no Flight SQL port.
   reads must override it to wait for `ready()` between batches and honor
   `can_replay()`. The current coordinator does so.
 - The encoder reserves a conservative IPC overhead before encoding, then
-  adjusts the reservation to the actual frame length. In a separate probe,
-  one row of 20 Int32 columns retained 80 bytes and produced a 2,335-byte
-  data frame. The initial reservation reached 5,536 bytes, so a 4,980-byte
-  pool rejected the row. This can affect wide results under small limits.
+  adjusts the reservation to the actual frame length. A small pool can reject
+  a wide row even if the final encoded frame would fit.
 - Worker loss is injected through the registry. The driver smoke test does
   not kill a worker process while reading.
 
 ## Client calls
 
-Tested on 2026-12-17 with `arrow-flight 60.2.0`, Python 3.12.3 and OpenJDK 21.
-PR 1 used a fixed Int32 batch. With the engine in PR 2, `SELECT 1 AS n`
-returns the engine's native Int64 literal. The numbers table has an Int32 column.
-
-| Client | Operation | Observed RPC sequence |
-|---|---|---|
-| Rust FlightSqlServiceClient | Describe and execute | GetSchema, GetFlightInfo(StatementQuery), DoGet(TicketStatementQuery) |
-| Python ADBC 1.8.0 | execute, adbc_prepare and execute again on the same cursor | CreatePreparedStatement, two pairs of GetFlightInfo(PreparedStatementQuery) and DoGet(TicketStatementQuery), ClosePreparedStatement |
-| Flight SQL JDBC 18.3.0 | createStatement, then prepareStatement | Each issued CreatePreparedStatement, GetFlightInfo(PreparedStatementQuery), DoGet(TicketStatementQuery), ClosePreparedStatement |
-| Both external clients | Catalog discovery | GetFlightInfo(GetCatalogs), DoGet(GetCatalogs) |
-
-Both drivers used prepared execution even for an ordinary query. These
-initial traces used anonymous connections. The TLS tests also exercise
-Handshake. Neither driver required parameter binding for these queries.
-
-For these queries without placeholders, the create response contains a
+The native client uses GetSchema, GetFlightInfo and DoGet. The ADBC and JDBC
+tests cover ordinary and prepared queries, catalog discovery and TLS login.
+For queries without placeholders, the create response contains a
 handle, an IPC dataset schema and an empty IPC parameter schema. Parameterized
 reads return a parameter schema with one field per parameter position.
 Clients bind values with `DoPut` before execution.
@@ -329,17 +312,15 @@ Run this subset with `cargo test --locked -p arneb-protocol --test protocol flig
 
 ```sh
 cargo test --locked -p arneb-protocol --test protocol flight_sql::
-cargo test --locked -p arneb-engine --lib local_query::
+cargo test --locked -p arneb-engine --lib read_query::
 cargo test --locked -p arneb-server --bin arneb -- \
   worker_loss_before_first_batch streaming_worker_loss streaming_scalar_subquery read_stream_resumes
 ```
 
 Linux CI runs both external tests with Python 3.12 and JDK 21. Each driver
 checks result values and column discovery with anonymous and authenticated
-connections. Per connection the tracker records two empty reads and four
-one-row reads for JDBC or nine for ADBC. The additional ADBC cases cover
-timestamp and decimal text, untyped nulls and repeated parameters in both
-projection orders. For `WHERE false` and `LIMIT 0`, the native client checks that
+connections. The tests verify query history, numeric comparisons, arithmetic,
+ROUND precision, empty results and reuse of prepared statements. For `WHERE false` and `LIMIT 0`, the native client checks that
 the planned schema matches preparation, GetSchema, GetFlightInfo and the
 single schema frame returned by DoGet. Flight SQL JDBC 18.3.0 reported
 duplicate columns for these empty results. CI uses 20.0.0 and checks column

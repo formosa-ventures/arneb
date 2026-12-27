@@ -103,12 +103,14 @@ curl -s -X POST http://127.0.0.1:6432/api/v2/tokens \
   again.
 - `name` (at most 128 characters) and `expires_in_days` (an integer from 1
   to 3650) are optional. Without an expiry the token lives until revoked.
+- `read_only` (default `false`) limits the token to reading: see
+  [read-only tokens](#read-only-tokens).
 - A user can hold at most 100 live tokens. Revoke unused ones.
 - A token minted with another token (or with Basic using a token) cannot
   outlive it: its expiry is clamped to the parent's, and the response says so
   in `hint`.
 - Tokens belong to the caller. `GET /api/v2/tokens` lists only your own
-  (id, name, created and expiry times, never the secret), and
+  (id, name, created and expiry times, `read_only`, never the secret), and
   `DELETE /api/v2/tokens/{id}` revokes one of yours. Another user's id is
   `404`.
 - Revocation is immediate on every protocol: pgwire, Trino and the Web API
@@ -122,6 +124,32 @@ curl -s -X POST http://127.0.0.1:6432/api/v2/tokens \
   `[state] path` they live in memory, the response carries
   `"persistent": false` and a hint, and they are lost when the coordinator
   restarts.
+
+### Read-only tokens
+
+A token issued with `"read_only": true` reads what its user may read and
+changes nothing, whatever the access rules allow the user:
+
+```bash
+curl -s -X POST http://127.0.0.1:6432/api/v2/tokens \
+  -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+  -d '{"name":"agent","read_only":true}'
+# {"token":"arneb_…","id":"…","name":"agent",…,"read_only":true}
+```
+
+- Statements that write (`CREATE`, `DROP`, `INSERT`, `DELETE`, `COPY`) are
+  refused on every protocol: pgwire, Trino, `/api/v2` and `/mcp`, with the
+  token as a bearer or as a password.
+- The manage actions, cancelling another user's query and issuing tokens are
+  `forbidden`, also when the user has the manage privilege. What the user may
+  observe stays visible.
+- The one change it may make is to revoke itself.
+- The response repeats `read_only`. A server before 0.3.7 ignores the field
+  and issues a token with all of the user's rights, so check it when you do
+  not know the server's version; `arneb login --read-only` and
+  `arneb admin tokens create --read-only` do.
+- Revoke read-only tokens before downgrading a server below 0.3.7: the older
+  version does not know the limit and gives them all of their user's rights.
 
 ### Tokens as passwords
 
@@ -182,7 +210,7 @@ All `/api/v2` routes need credentials, except `health`, `openapi.json` and
 | `DELETE /api/v2/sessions/current` | Ends the session whose token made the request (`204`). |
 | `GET /api/v2/whoami` | `{"user","via"}`; `via` is `token`, `session`, `basic`, `oauth` or `unauthenticated`. |
 | `POST /api/v2/tokens` | Mint a token (see above). `201`. |
-| `GET /api/v2/tokens` | `{"tokens":[{"id","name","created_ms","expires_ms"}]}` for the caller. |
+| `GET /api/v2/tokens` | `{"tokens":[{"id","name","created_ms","expires_ms","read_only"}]}` for the caller. |
 | `DELETE /api/v2/tokens/{id}` | Revoke the caller's token (`204`); an id that is not 16 lowercase hex is `invalid_argument`. |
 | `GET /api/v2/queries` | Queries the caller may view. Same parameters and body as `/api/v1/queries`. |
 | `GET /api/v2/queries/{id}` | One query; `404` if missing or hidden. |
@@ -241,7 +269,7 @@ writing HTTP by hand:
 
 ```bash
 curl -s http://127.0.0.1:6432/api/v2/openapi.json > arneb-openapi.json
-npx @hey-api/openapi-ts -i arneb-openapi.json -o src/arneb   # a TypeScript client, say
+npx openapi-typescript arneb-openapi.json -o src/arneb-api.d.ts   # TypeScript types, say
 ```
 
 The same document is checked in at
@@ -255,6 +283,52 @@ route can answer are described on this page. The response schemas are closed
 (`additionalProperties: false`, closed enums) so that the tests catch drift,
 not as a compatibility promise: a client should ignore fields and enum values
 (an `ErrorCode`, say) that it does not know, since later versions add them.
+
+The server's tests also check each route's documented query parameters
+against the struct its handler reads them into: the same names, types
+(an `integer` parameter refuses text and, with a `minimum` of 0 or more,
+negative numbers) and required-ness.
+
+#### Typed clients
+
+Two clients are held to the document:
+
+- **TypeScript**:
+  [`clients/typescript`](https://github.com/formosa-ventures/arneb/tree/main/clients/typescript)
+  (not published to npm yet) has types generated from the document by
+  [openapi-typescript](https://openapi-ts.dev) (`src/schema.d.ts`) and calls
+  the API through [openapi-fetch](https://openapi-ts.dev/openapi-fetch/),
+  so paths, parameters, bodies and responses are checked by the compiler.
+  `runStatement` submits a statement, polls it, fetches every page and
+  releases it:
+
+  ```ts
+  import { createArnebClient, runStatement, unwrap } from "@arneb/client";
+
+  const arneb = createArnebClient({ baseUrl: "http://127.0.0.1:6432", token: "arneb_…" });
+  const tables = unwrap(await arneb.GET("/api/v2/catalogs/{catalog}/schemas/{schema}/tables", {
+    params: { path: { catalog: "datalake", schema: "tpch" }, query: { prefix: "line" } },
+  }));
+  const { columns, rows } = await runStatement(arneb, {
+    sql: "SELECT l_returnflag, count(*) FROM lineitem GROUP BY 1",
+    catalog: "datalake", schema: "tpch",
+  });
+  ```
+
+  An error response or a failed statement throws `ArnebError` (`code`,
+  `hint`, `status`). `status` is the HTTP status of an error response, and
+  `null` for a statement that failed or was cancelled after it was accepted;
+  a response without the error envelope (a proxy's HTML 502, an empty 5xx)
+  has code `http_error`. Its CI job fails when the generated types differ from
+  the document (`pnpm generate` rewrites them), and runs the
+  [worked session](#worked-session) against a server
+  (`ARNEB_BIN=target/debug/arneb pnpm test`).
+- **Python**: the remote client of the [`arneb` package](/guide/python#remote-servers)
+  is written by hand on the standard library. Its tests run it against a
+  scripted server and against a real one, and fail when it sends a request
+  the document does not describe (path, method, query parameter, body), when
+  an answer does not validate against the document, when it reads a field
+  the document does not list, or when an error code has no exception class.
 
 ## Querying
 
@@ -856,7 +930,7 @@ curl -s -H "$H" -X PUT "$B/access-rules" \
 
 | Method and path | Privilege | Description |
 |---|---|---|
-| `GET /api/v2/users/{name}/tokens` | manage | `{user, tokens: [{id, name, created_ms, expires_ms}], truncated}`. |
+| `GET /api/v2/users/{name}/tokens` | manage | `{user, tokens: [{id, name, created_ms, expires_ms, read_only}], truncated}`. |
 | `POST /api/v2/users/{name}/tokens` | manage | Action `token.issue`; body as for [`POST /tokens`](#api-tokens). |
 | `DELETE /api/v2/users/{name}/tokens/{id}` | manage | Action `token.revoke`. |
 
@@ -1000,7 +1074,13 @@ response returns:
 - the manage actions, except dry runs;
 - cancelling another user's query (`query.cancel`); its `parameters` hold
   the query's `owner` and, when it has any, its client `tags` (such as
-  `{"agent": "claude-code"}`).
+  `{"agent": "claude-code"}`);
+- agent statements (`statement.run`), when
+  [`[agent_api] audit_statements`](/guide/configuration#agent-guardrails)
+  covers them. The `target` is the statement id; `parameters` hold the `sql`,
+  the requested `catalog` and `schema`, the `tags` and, once finished, the
+  `rows`. Their completion is written right after the statement ends, not
+  before the response.
 
 A refused request (no credentials, no privilege, a malformed body or token
 id) is not recorded. If the intent cannot be written, the action is refused

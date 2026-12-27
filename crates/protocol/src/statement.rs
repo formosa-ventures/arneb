@@ -102,10 +102,11 @@ impl TrackedStatement {
         submitted: Instant,
         sql: &str,
         user: Option<String>,
+        tags: arneb_scheduler::QueryTags,
         cancel: Canceller,
     ) -> Self {
         let tracker = engine.query_tracker().clone();
-        let id = tracker.create_query_from(sql.to_owned(), protocol.source(), user);
+        let id = tracker.create_query_tagged(sql.to_owned(), protocol.source(), user, tags);
         tracker.set_canceller(&id, cancel);
 
         Self {
@@ -137,16 +138,18 @@ impl TrackedStatement {
     pub(crate) fn advance_to(&mut self, state: QueryState) -> Result<Duration, AdvanceError> {
         let queue = *self.queue.get_or_insert_with(|| self.submitted.elapsed());
 
-        self.tracker.advance_to(&self.id, state).map_err(|error| {
-            if matches!(
-                self.tracker.terminal_outcome(&self.id),
-                Some((QueryOutcome::Cancelled, _))
-            ) {
-                AdvanceError::Cancelled
-            } else {
-                AdvanceError::Execution(error)
-            }
-        })?;
+        self.tracker.advance_to(&self.id, state).map_err(
+            |error: arneb_common::error::ExecutionError| {
+                if matches!(
+                    self.tracker.terminal_outcome(&self.id),
+                    Some((QueryOutcome::Cancelled, _))
+                ) {
+                    AdvanceError::Cancelled
+                } else {
+                    AdvanceError::Execution(error)
+                }
+            },
+        )?;
 
         Ok(queue)
     }
@@ -228,7 +231,8 @@ mod tests {
             Instant::now(),
             "SELECT 1",
             Some("reader".into()),
-            KillSwitch::new().canceller(|_| {}),
+            Default::default(),
+            KillSwitch::new().canceller(|_: &str| {}),
         )
     }
 
@@ -244,14 +248,17 @@ mod tests {
             submitted,
             "SELECT 1",
             None,
-            KillSwitch::new().canceller(|_| {}),
+            Default::default(),
+            KillSwitch::new().canceller(|_: &str| {}),
         );
 
         tokio::time::advance(Duration::from_millis(3)).await;
         let queue = statement.advance_to(QueryState::Planning).unwrap();
+
         assert_eq!(queue, Duration::from_millis(10));
 
         tokio::time::advance(Duration::from_millis(5)).await;
+
         assert_eq!(statement.advance_to(QueryState::Starting).unwrap(), queue);
         assert_eq!(statement.submitted.elapsed(), Duration::from_millis(15));
     }
@@ -273,11 +280,13 @@ mod tests {
         drop(flight);
 
         let finished = tracker.get_query(&pg_id).unwrap();
+
         assert_eq!(finished.state, QueryState::Finished);
         assert_eq!(finished.rows, Some(1));
         assert_eq!(finished.source, "pgwire");
 
         let cancelled = tracker.get_query(&flight_id).unwrap();
+
         assert_eq!(cancelled.state, QueryState::Cancelled);
         assert_eq!(cancelled.source, "flight_sql");
         assert_eq!(tracker.active_count(), 0);
@@ -301,6 +310,7 @@ mod tests {
         drop(statement);
 
         let entry = engine.query_tracker().get_query(&id).unwrap();
+
         assert_eq!(entry.state, QueryState::Failed);
         assert_eq!(entry.error.as_deref(), Some("planning failed"));
         assert_eq!(entry.rows, None);
@@ -352,6 +362,7 @@ mod tests {
             assert_eq!(second.try_grow(11).is_ok(), limit.is_none());
 
             drop(second);
+
             assert_eq!(engine.memory_pool().reserved(), 0);
         }
     }

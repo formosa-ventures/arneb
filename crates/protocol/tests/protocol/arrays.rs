@@ -14,6 +14,8 @@ use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySche
 use arneb_connectors::ConnectorRegistry;
 use arneb_protocol::{ProtocolConfig, ProtocolServer};
 
+use crate::support::TextParam;
+
 /// `file.default.t(x BIGINT)` holding the rows 1, 2, 3.
 fn state() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -432,28 +434,6 @@ async fn any_array_param_binary() {
     assert!(rows.is_empty());
 }
 
-/// A parameter sent in text format.
-#[derive(Debug)]
-struct TextParam(&'static str);
-
-impl tokio_postgres::types::ToSql for TextParam {
-    fn to_sql(
-        &self,
-        _ty: &tokio_postgres::types::Type,
-        out: &mut tokio_postgres::types::private::BytesMut,
-    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.as_bytes());
-        Ok(tokio_postgres::types::IsNull::No)
-    }
-    fn accepts(_ty: &tokio_postgres::types::Type) -> bool {
-        true
-    }
-    fn encode_format(&self, _ty: &tokio_postgres::types::Type) -> tokio_postgres::types::Format {
-        tokio_postgres::types::Format::Text
-    }
-    tokio_postgres::types::to_sql_checked!();
-}
-
 #[tokio::test]
 async fn any_array_param_text_format() {
     let client = connect(pg_server().await).await;
@@ -865,6 +845,54 @@ async fn srf_nested_in_expression_is_refused() {
         message.contains("set-returning function") && message.contains("not supported here"),
         "{message}"
     );
+}
+
+#[tokio::test]
+async fn generate_subscripts_infers_an_integer_dimension() {
+    use tokio_postgres::types::Type;
+
+    let client = connect(pg_server().await).await;
+
+    for sql in [
+        "SELECT generate_subscripts(ARRAY[1, 2], $1)",
+        "SELECT generate_subscripts(ARRAY[1, 2], $1::INTEGER)",
+    ] {
+        let stmt = client.prepare(sql).await.unwrap();
+
+        assert_eq!(stmt.params(), &[Type::INT4], "{sql}");
+
+        let rows = client.query(&stmt, &[&1i32]).await.unwrap();
+
+        assert_eq!(rows.len(), 2, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn generate_subscripts_checks_the_bound_dimension_at_execution() {
+    let client = connect(pg_server().await).await;
+
+    let stmt = client
+        .prepare_typed(
+            "SELECT generate_subscripts(ARRAY[1], $1::INTEGER)",
+            &[tokio_postgres::types::Type::INT2],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(stmt.params(), &[tokio_postgres::types::Type::INT2]);
+    assert_eq!(stmt.columns().len(), 1);
+
+    let error = client.query(&stmt, &[&2i16]).await.unwrap_err();
+
+    assert!(error
+        .as_db_error()
+        .unwrap()
+        .message()
+        .contains("dimension 1"));
+
+    let rows = client.query(&stmt, &[&1i16]).await.unwrap();
+
+    assert_eq!(rows.len(), 1);
 }
 
 #[tokio::test]

@@ -28,7 +28,8 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use tempfile::NamedTempFile;
 
-use crate::storage::{StorageRegistry, StorageScheme, StorageUri};
+use crate::files::FileCheck;
+use crate::storage::{StorageRegistry, StorageUri};
 
 /// The format a `COPY ... TO` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,30 +126,43 @@ enum Destination {
     },
 }
 
-/// Opens the sink for one `COPY ... TO`.
+/// Opens the sink for one `COPY ... TO`. With `check`, the file written is
+/// the one it answers with.
 pub(crate) fn create(
     storage: &StorageRegistry,
     request: &FileWriteRequest,
+    check: Option<&FileCheck>,
 ) -> Result<Box<dyn FileSink>, CatalogError> {
+    let allowed = check
+        .map(|check| check(&request.path, "write"))
+        .transpose()?;
     if request.path.contains(['*', '?', '[']) {
         return Err(CatalogError::Files(format!(
             "cannot write '{}': COPY writes one file, so its path has no wildcards",
             request.path
         )));
     }
-    if request.path.contains('%') {
-        // Paths are read back percent-decoded, so a file named with `%`
-        // could not be opened by the name COPY was given.
+    let format = Format::of(request)?;
+    let uri = match allowed {
+        Some(uri) => uri,
+        // A symlink is written through, as by the system, not replaced.
+        None => StorageUri::parse(&request.path)
+            .and_then(StorageUri::follow_symlinks)
+            .map_err(|e| CatalogError::Files(format!("cannot write '{}': {e}", request.path)))?,
+    };
+    let local = uri.local_file();
+    // Refused before the query runs, and before a temporary file is made
+    // beside it: beside a directory that is a root is outside the root.
+    let last_name = request.path.rsplit('/').next();
+    if matches!(last_name, Some("" | ".")) || local.as_ref().is_some_and(|file| file.is_dir()) {
         return Err(CatalogError::Files(format!(
-            "cannot write '{}': COPY paths may not contain '%'",
+            "cannot write '{}': it names a directory",
             request.path
         )));
     }
-    let format = Format::of(request)?;
-    let uri = StorageUri::parse(&request.path).map_err(|e| CatalogError::Files(e.to_string()))?;
-    let destination = match uri.scheme {
-        StorageScheme::Local => Destination::Local(std::path::PathBuf::from(&uri.path)),
-        _ => Destination::Object {
+    let destination = match local {
+        Some(file) => Destination::Local(file),
+        None => Destination::Object {
             store: storage
                 .get_store(&uri)
                 .map_err(|e| CatalogError::Files(e.to_string()))?,
@@ -376,5 +390,81 @@ impl FileSink for CopySink {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{Field, Schema};
+
+    /// Copies a result with the column `x` and no rows to `path`, as CSV.
+    async fn copy(path: &std::path::Path) -> Result<(), CatalogError> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let request = FileWriteRequest {
+            path: path.to_str().unwrap().to_string(),
+            format: Some("csv".to_string()),
+            header: None,
+            delimiter: None,
+            schema: Arc::clone(&schema),
+        };
+        create(&StorageRegistry::new(), &request, None)?
+            .finish(schema)
+            .await
+    }
+
+    /// The names in the directory `dir`, in order.
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// As when the system opens it, a symlink is written through: the file
+    /// it leads to is replaced, or made, and the symlink stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_is_written_through() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        std::fs::create_dir_all(at("data/deep")).unwrap();
+        std::fs::write(at("data/old.csv"), "old").unwrap();
+        symlink("data/old.csv", at("old.csv")).unwrap();
+        symlink("data/new.csv", at("new.csv")).unwrap();
+        symlink("data/deep", at("deep")).unwrap();
+        for (path, file) in [
+            ("old.csv", "data/old.csv"),
+            ("new.csv", "data/new.csv"),
+            ("deep/../up.csv", "data/up.csv"),
+        ] {
+            copy(&at(path)).await.unwrap();
+            assert_eq!(std::fs::read_to_string(at(file)).unwrap(), "x\n", "{path}");
+        }
+        assert!(at("old.csv").is_symlink() && at("new.csv").is_symlink());
+        assert_eq!(names(&at("data")), ["deep", "new.csv", "old.csv", "up.csv"]);
+        assert_eq!(names(dir.path()), ["data", "deep", "new.csv", "old.csv"]);
+
+        symlink("b.csv", at("a.csv")).unwrap();
+        symlink("a.csv", at("b.csv")).unwrap();
+        let err = copy(&at("a.csv")).await.unwrap_err().to_string();
+        assert!(err.contains("cannot write"), "{err}");
+    }
+
+    /// A path of a directory is refused before the query runs, and is not
+    /// taken for a file of that name.
+    #[tokio::test]
+    async fn a_directory_is_not_written_to() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for path in ["sub", "sub/", "sub/..", "new/", "new/."] {
+            let err = copy(&dir.path().join(path)).await.unwrap_err();
+            assert!(matches!(err, CatalogError::Files(_)), "{path}: {err}");
+            assert!(err.to_string().contains("names a directory"), "{err}");
+        }
+        assert_eq!(names(dir.path()), ["sub"]);
     }
 }

@@ -257,7 +257,7 @@ fn tpcds_q23b_customer_joins_remain_parallel() {
                 }
             }
         }
-        for child in plan_inputs(plan) {
+        for child in arneb_planner::plan_children(plan) {
             customer_join_keys(child, found);
         }
     }
@@ -891,7 +891,7 @@ fn misplaced_references(
         }
         _ => {}
     }
-    for input in plan_inputs(plan) {
+    for input in arneb_planner::plan_children(plan) {
         misplaced_references(input, fragment, found);
     }
 }
@@ -956,41 +956,6 @@ fn column_references(expr: &PlanExpr) -> Vec<(usize, String)> {
         found.push((index, name[..end].to_string()));
     }
     found
-}
-
-fn plan_inputs(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
-    use LogicalPlan as L;
-    match plan {
-        L::Projection { input, .. }
-        | L::Filter { input, .. }
-        | L::Aggregate { input, .. }
-        | L::RollupAggregate { input, .. }
-        | L::Sort { input, .. }
-        | L::Limit { input, .. }
-        | L::Explain { input, .. }
-        | L::PartialAggregate { input, .. }
-        | L::FinalAggregate { input, .. }
-        | L::Distinct { input }
-        | L::Window { input, .. }
-        | L::AssignUniqueId { input, .. }
-        | L::ProjectSet { input, .. } => vec![input],
-        L::Join { left, right, .. }
-        | L::SemiJoin { left, right, .. }
-        | L::AntiJoin { left, right, .. }
-        | L::Intersect { left, right, .. }
-        | L::Except { left, right, .. } => vec![left, right],
-        L::ScalarSubquery { subplan, .. } => vec![subplan],
-        L::UnionAll { inputs } => inputs.iter().collect(),
-        L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => vec![source],
-        L::CreateView { plan, .. } => vec![plan],
-        L::TableScan { .. }
-        | L::ExchangeNode { .. }
-        | L::CreateTable { .. }
-        | L::DropTable { .. }
-        | L::DeleteFrom { .. }
-        | L::DropView { .. }
-        | L::OneRow => vec![],
-    }
 }
 
 async fn assert_shapes_plan_sound_fragments(names: &[&str]) {
@@ -3109,6 +3074,9 @@ fn a_join_on_the_returns_side_stays_above_a_filtered_left_join() {
 // of 13.4, and TPC-H q21 ran a worker out of memory (it peaked at 19.9 GB and
 // died mid-stream, so the query failed with a body error; no planner or
 // execution error). So only a build that reads a join is reduced.
+//
+// q95's builds no longer read a join: both of its joins keep one side only and
+// are planned as semi joins (`semi_join_build_keeps_one_side.rs`).
 
 /// The optimized logical plan of each named benchmark query.
 fn benchmark_logical_plans(
@@ -3207,7 +3175,7 @@ fn distinct_steps(plan: &LogicalPlan) -> usize {
 
 #[test]
 fn a_semi_or_anti_join_build_that_reads_a_join_starts_with_its_distinct_rows() {
-    for (name, plan) in benchmark_logical_plans("tpcds", &["q10", "q35", "q69", "q95"]) {
+    for (name, plan) in benchmark_logical_plans("tpcds", &["q10", "q35", "q69"]) {
         let builds: Vec<_> = semi_and_anti_builds(&plan)
             .into_iter()
             .filter(|build| reads_a_join(build))

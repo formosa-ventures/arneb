@@ -51,7 +51,9 @@ pub(super) fn schema(command: Command) -> Result<SchemaRef, Status> {
 fn reserve(memory: &mut MemoryReservation, bytes: usize) -> Result<(), Status> {
     memory
         .try_grow(bytes.saturating_mul(2))
-        .map_err(|err| Status::resource_exhausted(err.to_string()))
+        .map_err(|err: arneb_common::error::ExecutionError| {
+            Status::resource_exhausted(err.to_string())
+        })
 }
 
 fn matching(
@@ -66,19 +68,21 @@ fn matching(
     let saved = memory.size();
     let bytes = names
         .iter()
-        .map(|name| name.len() + size_of::<i32>() + 1)
+        .map(|name: &String| name.len() + size_of::<i32>() + 1)
         .sum::<usize>();
     reserve(memory, bytes)?;
 
     // Apply the same Arrow LIKE kernel as GetTablesBuilder before visiting providers.
     let values = StringArray::from_iter_values(&names);
-    let keep = like(&values, &StringArray::new_scalar(pattern))
-        .map_err(|_| Status::invalid_argument("invalid metadata pattern"))?;
+    let keep = like(&values, &StringArray::new_scalar(pattern)).map_err(
+        |_: arrow::error::ArrowError| Status::invalid_argument("invalid metadata pattern"),
+    )?;
 
     let mut matches = keep.values().iter();
-    names.retain(|_| matches.next().unwrap_or(false));
+    names.retain(|_: &String| matches.next().unwrap_or(false));
 
     memory.shrink(memory.size() - saved);
+
     Ok(names)
 }
 
@@ -98,7 +102,7 @@ pub(super) async fn fetch(
     let catalogs = |filter: &Option<String>| {
         root.visible_catalog_names()
             .into_iter()
-            .filter(|name| filter.as_ref().is_none_or(|f| f == name))
+            .filter(|name: &String| filter.as_ref().is_none_or(|f: &String| f == name))
             .collect::<Vec<_>>()
     };
     let error = |e: arneb_common::error::CatalogError| execution_status(e.into());
@@ -122,6 +126,7 @@ pub(super) async fn fetch(
 
             for name in names {
                 let schemas = root.try_visible_schema_names(&name).await.map_err(error)?;
+
                 for schema in matching(schemas, pattern.as_deref(), &mut memory)? {
                     reserve(&mut memory, name.len() + schema.len() + SCHEMA_ROW_BYTES)?;
                     b.append(&name, schema);
@@ -136,7 +141,9 @@ pub(super) async fn fetch(
             b.build()
         }
         Command::CommandGetTables(mut q) => {
-            let names = if q.table_types.is_empty() || q.table_types.iter().any(|t| t == "TABLE") {
+            let names = if q.table_types.is_empty()
+                || q.table_types.iter().any(|t: &String| t == "TABLE")
+            {
                 catalogs(&q.catalog)
             } else {
                 Vec::new()
@@ -151,6 +158,7 @@ pub(super) async fn fetch(
 
             for name in names {
                 let schemas = root.try_visible_schema_names(&name).await.map_err(error)?;
+
                 for schema in matching(schemas, schema_filter.as_deref(), &mut memory)? {
                     let tables = root
                         .try_visible_table_names(&name, &schema)
@@ -176,9 +184,12 @@ pub(super) async fn fetch(
                             let columns = provider.schema();
                             let bytes = columns
                                 .iter()
-                                .map(|c| c.name.len() + IPC_FIELD_BYTES)
+                                .map(|c: &arneb_common::types::ColumnInfo| {
+                                    c.name.len() + IPC_FIELD_BYTES
+                                })
                                 .sum::<usize>();
                             reserve(&mut memory, bytes + IPC_SCHEMA_BYTES)?;
+
                             Some(arneb_execution::column_info_to_arrow_schema(&columns))
                         } else {
                             None
@@ -195,7 +206,11 @@ pub(super) async fn fetch(
                             "TABLE",
                             fields.as_deref().unwrap_or(&empty),
                         )
-                        .map_err(|_| Status::internal("could not encode table schema"))?;
+                        .map_err(
+                            |_: arrow_flight::error::FlightError| {
+                                Status::internal("could not encode table schema")
+                            },
+                        )?;
                     }
                 }
             }
@@ -206,14 +221,17 @@ pub(super) async fn fetch(
         _ => return Err(Status::unimplemented("unsupported metadata ticket")),
     };
 
-    let batch = batch.map_err(|_| Status::internal("could not build Flight SQL metadata"))?;
-    memory
-        .try_resize(batch_memory_size(&batch))
-        .map_err(|e| Status::resource_exhausted(e.to_string()))?;
+    let batch = batch.map_err(|_: arrow_flight::error::FlightError| {
+        Status::internal("could not build Flight SQL metadata")
+    })?;
+    memory.try_resize(batch_memory_size(&batch)).map_err(
+        |e: arneb_common::error::ExecutionError| Status::resource_exhausted(e.to_string()),
+    )?;
 
     let schema = batch.schema();
     let batches = stream::once(async move {
         drop(memory);
+
         Ok(batch)
     });
 

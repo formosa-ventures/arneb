@@ -18,7 +18,34 @@ async fn assert_login_refused(client: &mut FlightSqlServiceClient<Channel>, pass
     );
 
     let err = client.inner_mut().handshake(request).await.unwrap_err();
+
     assert_eq!(err.code(), Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn idle_sockets_cannot_block_tls_handshakes() {
+    let pki = crate::support::TestPki::new();
+    let (port, _state) = serve_tls(&pki).await;
+    let mut idle = Vec::new();
+
+    for _ in 0..64 {
+        idle.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap(),
+        );
+    }
+
+    let endpoint = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&pki.ca_pem)))
+        .unwrap();
+    let channel = timeout(Duration::from_secs(3), endpoint.connect())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.handshake("reader", "test-password").await.unwrap();
 }
 
 #[tokio::test]
@@ -42,6 +69,7 @@ async fn password_auth_requires_tls_and_a_live_session() {
     };
 
     let other = crate::support::TestPki::new();
+
     assert!(connect(&other.ca_pem).connect().await.is_err());
 
     let channel = connect(&pki.ca_pem).connect().await.unwrap();
@@ -49,6 +77,7 @@ async fn password_auth_requires_tls_and_a_live_session() {
     let mut client = FlightSqlServiceClient::new(channel);
 
     let denied = client.get_catalogs().await.unwrap_err();
+
     assert_eq!(Status::from(denied).code(), Code::Unauthenticated);
     assert_login_refused(&mut client, "wrong-password").await;
 
@@ -81,6 +110,7 @@ async fn password_auth_requires_tls_and_a_live_session() {
         .unwrap();
 
     let denied = client.execute(SQL.into(), None).await.unwrap_err();
+
     assert_eq!(Status::from(denied).code(), Code::Unauthenticated);
     timeout(Duration::from_secs(2), async {
         while state.engine.query_tracker().active_count() > 0 {
@@ -122,6 +152,7 @@ async fn pgwire_and_flight_share_credentials_but_authenticate_at_different_times
     pg::assert_invalid_password(pg::connect(pg_port, "reader", Some("wrong")).await);
 
     let mut login = FlightSqlServiceClient::new(channel.clone());
+
     assert_login_refused(&mut login, "wrong").await;
     assert_login_refused(&mut login, &token).await;
 
@@ -141,6 +172,7 @@ async fn pgwire_and_flight_share_credentials_but_authenticate_at_different_times
     pg_token.simple_query("SELECT 1").await.unwrap();
 
     let err = bearer.get_catalogs().await.unwrap_err();
+
     assert_eq!(Status::from(err).code(), Code::Unauthenticated);
 
     pg_login.simple_query("SELECT 1").await.unwrap();

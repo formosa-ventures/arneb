@@ -339,21 +339,12 @@ fn try_rewrite_aggregate(
 
     let rewritten = try_rewrite_join_aggregate(
         *input,
-        remapped_group_by.clone(),
-        remapped_aggr_exprs.clone(),
+        remapped_group_by,
+        remapped_aggr_exprs,
         schema.clone(),
         stats,
     )?;
-    rewrap_simple_projection_rewrite(
-        rewritten,
-        exprs,
-        projection_schema,
-        group_by,
-        aggr_exprs,
-        remapped_group_by,
-        remapped_aggr_exprs,
-        schema,
-    )
+    rewrap_simple_projection_rewrite(rewritten, projection_schema, group_by, aggr_exprs, schema)
 }
 
 /// Fold a shared measure once per fact key. Keep the dimension join and the
@@ -368,12 +359,16 @@ fn try_rewrite_aggregate(
 ///   [`DIMENSION_CASE_MAX_DECIMAL_PRECISION`] digits (summed as DECIMAL(38)).
 ///   Within one output group the fold also adds the rows in a different
 ///   order, per key first.
-/// - The dimension side is anything but a plain scan. A filter there makes
-///   the join selective and lets its dynamic filter prune the fact scan.
-///   The filter is tagged on the fact scan below the per-key sum too, but
-///   it only reaches that scan when the join publishes it to the scan's
-///   task (`ARNEB_DISTRIBUTED_DF`, off by default and read on the
-///   coordinator). Without it the sum reads the whole fact (#526).
+/// - The dimension side is anything but a plain scan, and the join's
+///   dynamic filter does not reach the fact scan. A filter on the dimension
+///   makes the join selective and lets its dynamic filter prune the fact
+///   scan. The filter is tagged on the fact scan below the per-key sum too
+///   (when the fact key traces to a scan), but it only reaches that scan
+///   when the query runs on workers with `ARNEB_DISTRIBUTED_DF` on (off by
+///   default and read on the coordinator; see
+///   [`CatalogStats::dynamic_filters_reach_scans`]). Without it the sum
+///   reads the whole fact, which can cost more than the fold saves, so the
+///   fold then needs an unfiltered dimension (#526).
 /// - Statistics do not show that the fold reduces the fact; see
 ///   [`fold_reduces_fact`].
 fn dimension_case_sum(
@@ -431,7 +426,15 @@ fn dimension_case_sum(
             Some(column(keys.len() + 1 + j, dim.get(j)?))
         }
     };
-    if !is_unfiltered_scan(right) || !fold_reduces_fact(left, &keys, &fact, stats) {
+    // Over a filtered dimension, fold only when the join's dynamic filter
+    // reaches the fact scan below the per-key sum.
+    let filter_reaches_fact = || {
+        stats.dynamic_filters_reach_scans()
+            && super::assign_dynamic_filter_ids::column_traces_to_scan(left, fk)
+    };
+    if !(is_unfiltered_scan(right) || filter_reaches_fact())
+        || !fold_reduces_fact(left, &keys, &fact, stats)
+    {
         return None;
     }
     let (_, _, measure) = dimension_case_args(sums.first()?)?;
@@ -632,7 +635,7 @@ fn try_rewrite_semijoin_left_aggregate(
     };
     let semijoin_left_key = group_by
         .iter()
-        .position(|group_expr| expr_eq(group_expr, &left_key))
+        .position(|group_expr| group_expr == &left_key)
         .and_then(|index| {
             Some(PlanExpr::Column {
                 index,
@@ -746,15 +749,14 @@ fn try_rewrite_join_aggregate(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Puts the projection between the original aggregate and its join back over
+/// the rewritten join: each of its columns now holds the partial of the
+/// aggregate that reads it.
 fn rewrap_simple_projection_rewrite(
     rewritten: LogicalPlan,
-    projection_exprs: Vec<PlanExpr>,
     projection_schema: Vec<ColumnInfo>,
     original_group_by: Vec<PlanExpr>,
     original_aggr_exprs: Vec<PlanExpr>,
-    remapped_group_by: Vec<PlanExpr>,
-    remapped_aggr_exprs: Vec<PlanExpr>,
     schema: Vec<ColumnInfo>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
@@ -773,29 +775,42 @@ fn rewrap_simple_projection_rewrite(
     }
     let rewritten_input_schema = input.schema();
 
-    let mut projection_over_rewrite = Vec::with_capacity(projection_exprs.len());
-    for (projection_index, projection_expr) in projection_exprs.iter().enumerate() {
-        let rewritten_index = remapped_group_by
+    // The projected column that each column of the rewritten input is for.
+    let projected = original_group_by
+        .iter()
+        .map(column_index)
+        .chain(
+            original_aggr_exprs
+                .iter()
+                .map(aggregate_single_column_arg_index),
+        )
+        .collect::<Option<Vec<_>>>()?;
+    // One column cannot hold the partials of two aggregates.
+    if (original_group_by.len()..projected.len()).any(|i| projected[..i].contains(&projected[i])) {
+        return None;
+    }
+
+    let mut projection_over_rewrite = Vec::with_capacity(projection_schema.len());
+    let mut rewrapped_schema = Vec::with_capacity(projection_schema.len());
+    for (projection_index, original) in projection_schema.into_iter().enumerate() {
+        let rewritten_index = projected
             .iter()
-            .position(|group_expr| expr_eq(projection_expr, group_expr))
+            .position(|&index| index == projection_index)
             .or_else(|| {
-                remapped_aggr_exprs
-                    .iter()
-                    .position(|aggr_expr| {
-                        aggregate_single_column_arg_eq(aggr_expr, projection_expr)
-                    })
-                    .map(|aggr_index| remapped_group_by.len() + aggr_index)
-            })
-            .or_else(|| {
-                let projected_type = &projection_schema[projection_index].data_type;
+                // Nothing reads it.
                 rewritten_input_schema
                     .iter()
-                    .position(|col| &col.data_type == projected_type)
+                    .position(|col| col.data_type == original.data_type)
             })?;
         projection_over_rewrite.push(PlanExpr::Column {
             index: rewritten_index,
-            name: projection_schema[projection_index].name.clone(),
+            name: original.name.clone(),
             span: None,
+        });
+        // A partial has its own type: a count of strings is no string.
+        rewrapped_schema.push(ColumnInfo {
+            name: original.name,
+            ..rewritten_input_schema[rewritten_index].clone()
         });
     }
 
@@ -803,16 +818,10 @@ fn rewrap_simple_projection_rewrite(
         .into_iter()
         .map(|expr| {
             remap_expr_columns(&expr, &mut |index| {
-                let projection_index = if index < remapped_group_by.len() {
-                    original_group_by.get(index).and_then(column_index)
-                } else {
-                    let aggr_index = index - remapped_group_by.len();
-                    let arg = original_aggr_exprs.get(aggr_index)?;
-                    aggregate_single_column_arg_index(arg)
-                }?;
+                let projection_index = *projected.get(index)?;
                 Some(PlanExpr::Column {
                     index: projection_index,
-                    name: projection_schema[projection_index].name.clone(),
+                    name: rewrapped_schema[projection_index].name.clone(),
                     span: None,
                 })
             })
@@ -823,7 +832,7 @@ fn rewrap_simple_projection_rewrite(
         input: Box::new(LogicalPlan::Projection {
             input,
             exprs: projection_over_rewrite,
-            schema: projection_schema,
+            schema: rewrapped_schema,
         }),
         group_by: original_group_by,
         aggr_exprs: final_aggr_exprs,
@@ -905,7 +914,7 @@ fn build_rewrite(
         partial_aggr_kinds.push(kind);
     }
 
-    let preagg_filter_predicate = residuals
+    let preagg_filters = residuals
         .iter()
         .map(|predicate| {
             if expr_side(predicate, left_width, right_schema.len())? != preagg_side {
@@ -913,9 +922,8 @@ fn build_rewrite(
             }
             remap_expr_to_side(predicate, preagg_side, left_width)
         })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .reduce(and_expr);
+        .collect::<Option<Vec<_>>>()?;
+    let preagg_filter_predicate = PlanExpr::conjunction(preagg_filters);
 
     let preagg_key_col = preagg_schema.get(preagg_key_index)?.clone();
     let preagg_group_by = vec![PlanExpr::Column {
@@ -1236,18 +1244,7 @@ fn column_index(expr: &PlanExpr) -> Option<usize> {
     }
 }
 
-fn aggregate_single_column_arg_eq(aggr_expr: &PlanExpr, expr: &PlanExpr) -> bool {
-    let Some(arg) = aggregate_single_column_arg(aggr_expr) else {
-        return false;
-    };
-    expr_eq(arg, expr)
-}
-
 fn aggregate_single_column_arg_index(aggr_expr: &PlanExpr) -> Option<usize> {
-    aggregate_single_column_arg(aggr_expr).and_then(column_index)
-}
-
-fn aggregate_single_column_arg(aggr_expr: &PlanExpr) -> Option<&PlanExpr> {
     let PlanExpr::Function {
         args,
         order_by: None,
@@ -1259,11 +1256,7 @@ fn aggregate_single_column_arg(aggr_expr: &PlanExpr) -> Option<&PlanExpr> {
     let [arg] = args.as_slice() else {
         return None;
     };
-    if matches!(arg, PlanExpr::Column { .. }) {
-        Some(arg)
-    } else {
-        None
-    }
+    column_index(arg)
 }
 
 fn match_group_keys(
@@ -1274,11 +1267,11 @@ fn match_group_keys(
     left_width: usize,
     right_width: usize,
 ) -> Option<GroupKeyMatch> {
-    if group_by.len() == 1 && expr_eq(&group_by[0], preserved_key) {
+    if group_by.len() == 1 && &group_by[0] == preserved_key {
         return Some(GroupKeyMatch::Exact);
     }
     if group_by.is_empty()
-        || !group_by.iter().any(|expr| expr_eq(expr, preserved_key))
+        || !group_by.contains(preserved_key)
         || group_by.iter().any(|expr| {
             expr_side(expr, left_width, right_width) != Some(preserved_side)
                 || expr_side(expr, left_width, right_width) == Some(preagg_side)
@@ -1844,15 +1837,6 @@ fn eq_expr(left: PlanExpr, right: PlanExpr) -> PlanExpr {
     }
 }
 
-fn and_expr(left: PlanExpr, right: PlanExpr) -> PlanExpr {
-    PlanExpr::BinaryOp {
-        left: Box::new(left),
-        op: BinaryOp::And,
-        right: Box::new(right),
-        span: None,
-    }
-}
-
 fn zero_if_null(expr: PlanExpr) -> PlanExpr {
     PlanExpr::CaseExpr {
         operand: None,
@@ -1869,10 +1853,6 @@ fn zero_if_null(expr: PlanExpr) -> PlanExpr {
         else_result: Some(Box::new(expr)),
         span: None,
     }
-}
-
-fn expr_eq(left: &PlanExpr, right: &PlanExpr) -> bool {
-    format!("{left}") == format!("{right}")
 }
 
 #[cfg(test)]
@@ -2024,10 +2004,13 @@ mod tests {
             left: Box::new(customer),
             right: Box::new(orders),
             join_type: ast::JoinType::Left,
-            condition: JoinCondition::On(and_expr(
-                eq_expr(col(0, "c_custkey"), col(1, "o_custkey")),
-                predicate,
-            )),
+            condition: JoinCondition::On(
+                PlanExpr::conjunction(vec![
+                    eq_expr(col(0, "c_custkey"), col(1, "o_custkey")),
+                    predicate,
+                ])
+                .unwrap(),
+            ),
             dynamic_filter_ids: Vec::new(),
         };
         LogicalPlan::Aggregate {
@@ -3068,6 +3051,159 @@ mod tests {
         };
         let plan = dimension_case_shape_with(col(4, "d_name"), DataType::Int32, projected);
         let after = dimension_case_after(plan.clone(), None);
+        assert_eq!(format!("{after}"), format!("{plan}"));
+    }
+
+    /// `d` filtered on `d_k > 90`.
+    fn filtered_dimension() -> LogicalPlan {
+        LogicalPlan::Filter {
+            input: Box::new(scan("d", &["d_k", "d_name"])),
+            predicate: gt_expr(
+                col(0, "d_k"),
+                PlanExpr::Literal {
+                    value: ScalarValue::Int64(90),
+                    span: None,
+                },
+            ),
+        }
+    }
+
+    /// No statistics but the cluster settings: on workers or not, with
+    /// distributed dynamic filtering or not.
+    fn cluster_stats(distributed: bool, dynamic_filters: bool) -> Arc<CatalogStats> {
+        Arc::new(
+            CatalogStats::new()
+                .with_distributed_execution(distributed)
+                .with_dynamic_filters(dynamic_filters),
+        )
+    }
+
+    /// The consumers on the scans of `f`, and the join's producers, after
+    /// `AssignDynamicFilterIds`.
+    fn fact_consumers_and_join_producers(
+        plan: LogicalPlan,
+    ) -> (
+        Vec<crate::plan::DynamicFilterConsumer>,
+        Vec<DynamicFilterProducer>,
+    ) {
+        fn walk(
+            plan: &LogicalPlan,
+            consumers: &mut Vec<crate::plan::DynamicFilterConsumer>,
+            producers: &mut Vec<DynamicFilterProducer>,
+        ) {
+            match plan {
+                LogicalPlan::TableScan {
+                    table,
+                    dynamic_filters_consumed,
+                    ..
+                } => {
+                    if table.table == "f" {
+                        consumers.extend(dynamic_filters_consumed.iter().cloned());
+                    }
+                }
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    dynamic_filter_ids,
+                    ..
+                } => {
+                    producers.extend(dynamic_filter_ids.iter().cloned());
+                    walk(left, consumers, producers);
+                    walk(right, consumers, producers);
+                }
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Projection { input, .. }
+                | LogicalPlan::Aggregate { input, .. }
+                | LogicalPlan::PartialAggregate { input, .. } => walk(input, consumers, producers),
+                other => panic!("unexpected node: {other}"),
+            }
+        }
+        let plan = crate::analyzer::AssignDynamicFilterIds::new()
+            .analyze(plan, &mut AnalyzerContext::new())
+            .unwrap();
+        let (mut consumers, mut producers) = (Vec::new(), Vec::new());
+        walk(&plan, &mut consumers, &mut producers);
+        (consumers, producers)
+    }
+
+    /// On workers with distributed dynamic filtering, the join's filter
+    /// reaches the fact scan below the per-key sum (#526), so a filtered
+    /// dimension no longer keeps the plan: the scan of `f` consumes the
+    /// join's filter on `f_k`, the key of the sum.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_sums_the_fact_first_when_its_filter_reaches_the_fact(
+    ) {
+        let plan =
+            dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered_dimension());
+        let after = dimension_case_after(plan, Some(cluster_stats(true, true)));
+        assert!(fact_summed_before_join(&after), "{after}");
+        let (consumers, producers) = fact_consumers_and_join_producers(after);
+        assert_eq!(producers.len(), 1, "{producers:?}");
+        assert_eq!(consumers.len(), 1, "{consumers:?}");
+        assert_eq!(consumers[0].id, producers[0].id);
+        // Column 0 of `f`, `f_k`.
+        assert_eq!(consumers[0].column_index, 0);
+    }
+
+    /// Standalone, or on workers with distributed dynamic filtering off, the
+    /// filter does not reach a scan below the sum: the plan is kept, and the
+    /// join's filter still lands on the fact scan right below it.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_keeps_its_plan_when_its_filter_stops_at_the_sum(
+    ) {
+        for (distributed, dynamic_filters) in [(false, false), (false, true), (true, false)] {
+            let plan =
+                dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered_dimension());
+            let after = dimension_case_after(
+                plan.clone(),
+                Some(cluster_stats(distributed, dynamic_filters)),
+            );
+            assert_eq!(
+                format!("{after}"),
+                format!("{plan}"),
+                "distributed={distributed} dynamic_filters={dynamic_filters}"
+            );
+        }
+    }
+
+    /// A fact key that is computed does not trace to the scan, so no filter
+    /// reaches it and a filtered dimension keeps the plan.
+    #[test]
+    fn dimension_case_sum_over_a_filtered_dimension_keeps_its_plan_when_the_fact_key_is_computed() {
+        let fact = LogicalPlan::TableScan {
+            table: TableReference::table("f"),
+            schema: vec![ci("f_k"), ci("f_s"), ci("f_x")],
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        let computed = LogicalPlan::Projection {
+            input: Box::new(fact),
+            exprs: vec![
+                PlanExpr::BinaryOp {
+                    left: Box::new(col(0, "f_k")),
+                    op: BinaryOp::Plus,
+                    right: Box::new(PlanExpr::Literal {
+                        value: ScalarValue::Int32(0),
+                        span: None,
+                    }),
+                    span: None,
+                },
+                col(1, "f_s"),
+                col(2, "f_x"),
+            ],
+            schema: vec![ci("f_k"), ci("f_s"), ci("f_x")],
+        };
+        let mut plan =
+            dimension_case_shape_with(col(4, "d_name"), DataType::Int32, filtered_dimension());
+        let LogicalPlan::Aggregate { input, .. } = &mut plan else {
+            unreachable!()
+        };
+        let LogicalPlan::Join { left, .. } = input.as_mut() else {
+            unreachable!()
+        };
+        **left = computed;
+        let after = dimension_case_after(plan.clone(), Some(cluster_stats(true, true)));
         assert_eq!(format!("{after}"), format!("{plan}"));
     }
 

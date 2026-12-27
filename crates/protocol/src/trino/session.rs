@@ -65,6 +65,8 @@ pub(crate) struct ClientSession {
     pub(crate) catalog: Option<String>,
     pub(crate) schema: Option<String>,
     pub(crate) client_info: Option<String>,
+    /// Query tags from `X-Trino-Client-Tags` and `X-Trino-Source`.
+    pub(crate) tags: arneb_scheduler::QueryTags,
     /// `X-Trino-Session` key/value pairs (accepted and echoed by
     /// `SHOW SESSION`, not otherwise interpreted).
     pub(crate) properties: Vec<(String, String)>,
@@ -139,11 +141,12 @@ impl ClientSession {
     /// already rejected a header naming anyone else).
     pub(crate) fn from_headers(headers: &HeaderMap, auth_user: Option<&AuthUser>) -> Self {
         let family = header_family(headers);
-        let user = match auth_user {
-            Some(AuthUser(user)) => user.clone(),
-            None => header(headers, family, "User")
-                .unwrap_or("anonymous")
-                .to_string(),
+        let (user, read_only) = match auth_user {
+            Some(AuthUser { user, read_only }) => (user.clone(), *read_only),
+            None => {
+                let user = header(headers, family, "User").unwrap_or("anonymous");
+                (user.to_string(), false)
+            }
         };
         Self {
             family,
@@ -152,9 +155,16 @@ impl ClientSession {
             catalog: header(headers, family, "Catalog").map(str::to_string),
             schema: header(headers, family, "Schema").map(str::to_string),
             client_info: header(headers, family, "Client-Info").map(str::to_string),
+            tags: crate::client_tags::from_trino(
+                headers
+                    .get_all(family.name("Client-Tags"))
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+                header(headers, family, "Source"),
+            ),
             properties: key_values(headers, family, "Session"),
             prepared: key_values(headers, family, "Prepared-Statement"),
-            read_only: false,
+            read_only,
         }
     }
 
@@ -169,6 +179,7 @@ impl ClientSession {
             catalog,
             schema,
             client_info: None,
+            tags: Default::default(),
             properties: Vec::new(),
             prepared: Vec::new(),
             read_only: false,
@@ -251,7 +262,10 @@ mod tests {
     fn authenticated_user_wins() {
         let mut h = HeaderMap::new();
         h.insert("X-Trino-User", HeaderValue::from_static(" "));
-        let auth = AuthUser("alice".to_owned());
+        let auth = AuthUser {
+            user: "alice".to_owned(),
+            read_only: false,
+        };
         let s = ClientSession::from_headers(&h, Some(&auth));
         assert_eq!(s.user, "alice");
         assert_eq!(

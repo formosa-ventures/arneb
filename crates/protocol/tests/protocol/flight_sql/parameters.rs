@@ -1,8 +1,160 @@
 use super::*;
 use arrow::array::{Int64Array, StringArray};
 
+#[tokio::test]
+async fn round_precision_takes_priority_over_a_text_cast_in_either_order() {
+    use arrow::array::BooleanArray;
+    use arrow::datatypes::DataType;
+
+    let mut client = FlightSqlServiceClient::new(connect().await);
+
+    for (sql, rounded) in [
+        ("SELECT CAST($1 AS VARCHAR), ROUND(1.2345, $1) = 1.23", 1),
+        ("SELECT ROUND(1.2345, $1) = 1.23, CAST($1 AS VARCHAR)", 0),
+    ] {
+        let mut statement = client.prepare(sql.into(), None).await.unwrap();
+        let schema = statement.parameter_schema().unwrap();
+
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64, "{sql}");
+
+        let input =
+            RecordBatch::try_from_iter([("digits", Arc::new(Int64Array::from(vec![2])) as _)])
+                .unwrap();
+        statement.set_parameters(input).unwrap();
+
+        let info = statement.execute().await.unwrap();
+        let batches = read_batches(&mut client, info).await;
+
+        assert_eq!(
+            batches[0].column(rounded).as_ref(),
+            &BooleanArray::from(vec![true])
+        );
+        assert_eq!(
+            batches[0].column(1 - rounded).as_ref(),
+            &StringArray::from(vec!["2"])
+        );
+
+        statement.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn typed_uploads_determine_numeric_order_and_arithmetic_on_each_bind() {
+    use arrow::array::{ArrayRef, BooleanArray, Float64Array};
+
+    let mut client = FlightSqlServiceClient::new(connect().await);
+    let mut statement = client
+        .prepare("SELECT $1 < $2 AS smaller, $1 + $2 AS total".into(), None)
+        .await
+        .unwrap();
+
+    let integers = |n: i64| Arc::new(Int64Array::from(vec![n])) as ArrayRef;
+    let doubles = |n: f64| Arc::new(Float64Array::from(vec![n])) as ArrayRef;
+
+    for (left, right, total) in [
+        (integers(2), integers(10), integers(12)),
+        (doubles(3.5), integers(10), doubles(13.5)),
+        (
+            integers(2),
+            integers(9_007_199_254_740_993),
+            integers(9_007_199_254_740_995),
+        ),
+    ] {
+        let input = RecordBatch::try_from_iter([("x", left), ("y", right)]).unwrap();
+        statement.set_parameters(input).unwrap();
+
+        let info = statement.execute().await.unwrap();
+        let schema = info.clone().try_decode_schema().unwrap();
+        let batches = read_batches(&mut client, info).await;
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema().as_ref(), &schema);
+        assert_eq!(
+            batches[0].column(0).as_ref(),
+            &BooleanArray::from(vec![true])
+        );
+        assert_eq!(batches[0].column(1).as_ref(), total.as_ref());
+    }
+
+    statement.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn defaulted_comparison_uses_the_current_upload_type() {
+    use arrow::array::{ArrayRef, BooleanArray, NullArray};
+
+    let mut client = FlightSqlServiceClient::new(connect().await);
+    let mut statement = client
+        .prepare("SELECT ? < ? AS smaller".into(), None)
+        .await
+        .unwrap();
+
+    let number = |n: i64| Arc::new(Int64Array::from(vec![n])) as ArrayRef;
+    let text = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
+
+    for (left, right, expected) in [
+        (number(2), number(10), Some(true)),
+        (text("2"), text("10"), Some(false)),
+        (Arc::new(NullArray::new(1)) as ArrayRef, number(10), None),
+    ] {
+        let input = RecordBatch::try_from_iter([("x", left), ("y", right)]).unwrap();
+        statement.set_parameters(input).unwrap();
+
+        let info = statement.execute().await.unwrap();
+        let batches = read_batches(&mut client, info).await;
+
+        assert_eq!(
+            batches[0].column(0).as_ref(),
+            &BooleanArray::from(vec![expected])
+        );
+    }
+
+    statement.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn round_precision_and_explicit_text_keep_their_input_types() {
+    use arrow::array::BooleanArray;
+    use arrow::datatypes::DataType;
+
+    let mut client = FlightSqlServiceClient::new(connect().await);
+    let mut statement = client
+        .prepare(
+            "SELECT ROUND(1.2345, $1) = 1.23 AS rounded, CAST($2 AS VARCHAR) < '10' AS lexical"
+                .into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let schema = statement.parameter_schema().unwrap();
+    assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+    assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+
+    let batch = RecordBatch::try_from_iter([
+        ("precision", Arc::new(Int32Array::from(vec![2])) as _),
+        ("value", Arc::new(Int64Array::from(vec![2])) as _),
+    ])
+    .unwrap();
+    statement.set_parameters(batch).unwrap();
+
+    let info = statement.execute().await.unwrap();
+    let batches = read_batches(&mut client, info).await;
+
+    assert_eq!(
+        batches[0].column(0).as_ref(),
+        &BooleanArray::from(vec![true])
+    );
+    assert_eq!(
+        batches[0].column(1).as_ref(),
+        &BooleanArray::from(vec![false])
+    );
+    statement.close().await.unwrap();
+}
+
 async fn clients() -> (tokio_postgres::Client, FlightSqlServiceClient<Channel>) {
-    let port = crate::support::pg_server(crate::support::empty_state(), |s| s).await;
+    let port =
+        crate::support::pg_server(crate::support::empty_state(), std::convert::identity).await;
     let pg = crate::support::pg_connect(port, "user=reader").await;
     let flight = FlightSqlServiceClient::new(connect().await);
 
@@ -43,6 +195,7 @@ async fn rebind_nullable_filters_and_preserve_empty_result_schemas() {
         .unwrap();
 
         let info = stmt.execute().await.unwrap();
+
         assert_eq!(
             &info.clone().try_decode_schema().unwrap(),
             stmt.dataset_schema().unwrap()
@@ -51,6 +204,7 @@ async fn rebind_nullable_filters_and_preserve_empty_result_schemas() {
         let batches = read_batches(&mut flight, info).await;
 
         let expected = usize::from(keep == Some(true));
+
         assert_eq!(rows.len(), expected);
         assert_eq!(
             batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
@@ -77,10 +231,12 @@ async fn both_drivers_can_reuse_a_prepared_read_after_a_data_error() {
     let pg_stmt = pg.prepare(sql).await.unwrap();
     let mut stmt = flight.prepare(sql.into(), None).await.unwrap();
 
-    let params =
-        |n| RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![n])) as _)]).unwrap();
+    let params = |n: i64| {
+        RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![n])) as _)]).unwrap()
+    };
 
     let err = pg.query_one(&pg_stmt, &[&0i64]).await.unwrap_err();
+
     assert_eq!(err.code().unwrap().code(), "22012");
 
     stmt.set_parameters(params(0)).unwrap();
@@ -125,11 +281,13 @@ async fn bind_and_rebind_without_recording_values() {
         .unwrap();
         let info = stmt.execute().await.unwrap();
         let batches = read_batches(&mut client, info).await;
+
         assert_eq!(
             batches[0].column(0).as_ref(),
             &Int32Array::from(vec![n as i32])
         );
     }
+
     assert!(fixture.engine.memory_pool().reserved() > 0);
 
     stmt.set_parameters(
@@ -151,6 +309,7 @@ async fn bind_and_rebind_without_recording_values() {
     assert!(fixture.engine.memory_pool().reserved() > 0);
 
     let batches = read_batches(&mut client, info).await;
+
     assert_eq!(batches[0].column(0).as_ref(), &Int32Array::from(vec![1]));
     assert_eq!(fixture.engine.memory_pool().reserved(), 0);
 
@@ -176,6 +335,7 @@ async fn text_null_and_wrong_parameter_counts() {
         .unwrap();
         let info = stmt.execute().await.unwrap();
         let batches = read_batches(&mut client, info).await;
+
         assert_eq!(
             batches[0].column(0).as_ref(),
             &StringArray::from(vec![value])
@@ -209,6 +369,7 @@ async fn pgwire_and_flight_agree_on_parameter_positions_and_types() {
                CAST($2 AS BIGINT) AS again, '$7' AS \"$8\" /* $9 */";
 
     let statement = pg.prepare(sql).await.unwrap();
+
     assert_eq!(statement.params(), &[Type::VARCHAR, Type::INT8]);
 
     let mut prepared = flight.prepare(sql.into(), None).await.unwrap();
@@ -233,6 +394,7 @@ async fn pgwire_and_flight_agree_on_parameter_positions_and_types() {
 
     let info = prepared.execute().await.unwrap();
     let batches = read_batches(&mut flight, info).await;
+
     assert_eq!(batches.len(), 1);
 
     let batch = &batches[0];
@@ -263,8 +425,36 @@ async fn conflicting_parameter_types_report_a_type_error() {
         .expect_err("a parameter cannot be both an integer and a date");
 
     let status = Status::from(error);
+
     assert_eq!(status.code(), Code::InvalidArgument, "{status}");
-    assert_eq!(status.metadata().get("x-arneb-sqlstate").unwrap(), "42804");
+    assert_eq!(status.metadata().get("x-arneb-sqlstate").unwrap(), "42P08");
+}
+
+#[tokio::test]
+async fn only_unconstrained_parameters_are_defaulted() {
+    use arrow::datatypes::DataType;
+
+    let query = engine()
+        .plan_read_query(
+            &Session::new("reader"),
+            "SELECT $1 < $2, $3, CAST($4 AS VARCHAR), ROUND(1.2345, $5)",
+        )
+        .await
+        .unwrap();
+
+    for (index, expected_type, defaulted) in [
+        (1, DataType::Int64, true),
+        (2, DataType::Int64, true),
+        (3, DataType::Utf8, true),
+        (4, DataType::Utf8, false),
+        (5, DataType::Int64, false),
+    ] {
+        assert_eq!(query.parameter_type(index), Some(expected_type));
+        assert_eq!(query.parameter_is_defaulted(index), defaulted, "${index}");
+    }
+
+    assert!(!query.parameter_is_defaulted(0));
+    assert!(!query.parameter_is_defaulted(6));
 }
 
 #[tokio::test]

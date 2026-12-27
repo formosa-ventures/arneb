@@ -7,17 +7,29 @@
 //! and the live Parquet data files are read through the shared Parquet
 //! scan with field-ID-based column resolution.
 //!
+//! An Iceberg REST catalog is served as a catalog of its own
+//! ([`IcebergRestCatalog`]); its tables go through the same reader.
+//!
 //! Out of scope (fails clearly rather than returning wrong results):
-//! row-level delete files (merge-on-read), non-Parquet data files, writes.
+//! deletion vectors (format v3), files that are not Parquet, writes.
 
 pub mod catalog;
 pub mod datasource;
+pub(crate) mod deletes;
 pub mod manifest;
 pub mod metadata;
+pub mod rest;
+pub mod rest_catalog;
 
 pub use catalog::{is_iceberg_table, IcebergTableProvider, TABLE_TYPE_PARAM};
 pub use datasource::{create_data_source, IcebergDataSource};
 pub use metadata::TableMetadata;
+pub use rest::{RestCatalogConfig, RestClient};
+pub use rest_catalog::{IcebergConnectorFactory, IcebergRestCatalog};
 
 #[cfg(test)]
+mod rest_tests;
+#[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod scan_tests_deletes;

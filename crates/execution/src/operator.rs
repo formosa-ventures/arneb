@@ -45,7 +45,7 @@ use crate::group_by_hash::{
 };
 use crate::group_key::GroupKey;
 use crate::scan_context::{DynamicFilterDomain, ScanContext};
-use crate::sort_comparator::{evaluate_sort_key, sort_options, MergeComparator, RowComparator};
+use crate::sort_comparator::{evaluate_sort_key, sort_options};
 use crate::spill::PartitionedSpillWriter;
 use crate::task_guard::AbortOnDrop;
 
@@ -54,6 +54,11 @@ use crate::task_guard::AbortOnDrop;
 pub trait ExecutionPlan: Any + Send + Sync + Debug {
     /// The output schema of this operator.
     fn schema(&self) -> Vec<ColumnInfo>;
+
+    /// How many columns [`Self::schema`] has.
+    fn width(&self) -> usize {
+        self.schema().len()
+    }
 
     /// Executes the operator and returns a stream of result batches.
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError>;
@@ -624,8 +629,38 @@ pub(crate) fn prepend_batches(
 }
 
 // ===========================================================================
-// OneRowExec
+// EmptyExec and OneRowExec
 // ===========================================================================
+
+/// An empty stream with the eliminated input's schema.
+#[derive(Debug)]
+pub(crate) struct EmptyExec {
+    pub(crate) schema: Vec<ColumnInfo>,
+}
+
+#[async_trait]
+impl ExecutionPlan for EmptyExec {
+    fn can_reexecute(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    async fn execute(
+        &self,
+        _partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let schema = crate::datasource::column_info_to_arrow_schema(&self.schema);
+
+        Ok(stream_from_batches(schema, vec![]))
+    }
+
+    fn display_name(&self) -> &str {
+        "EmptyExec"
+    }
+}
 
 /// Emits exactly one empty (zero-column) row. Backs the synthetic FROM
 /// source planner builds for `SELECT <expr>, ...` queries without a
@@ -2344,6 +2379,118 @@ impl ExecutionPlan for HashAggregateExec {
     }
 }
 
+/// Only the distributed partial can emit a key more than once. The final
+/// aggregate merges its rows across flushes as well as across workers.
+#[derive(Debug)]
+struct PartialAggregateExec(Arc<HashAggregateExec>);
+
+const PARTIAL_HLL_REGISTERS: usize = 1024;
+
+/// A HyperLogLog over the worker's group keys, kept across table flushes.
+/// Count each key once per table for comparison, since repeats within one
+/// table already collapse even if we flush it.
+struct PartialReduction {
+    registers: [u8; PARTIAL_HLL_REGISTERS],
+    total_groups: usize,
+    checked_in_table: usize,
+    /// Refused keys and aggregate inputs, evaluated once and retried on a fresh table.
+    pending: Option<(Vec<ArrayRef>, Vec<ArrayRef>)>,
+}
+
+impl PartialReduction {
+    fn should_flush(&mut self, table: &GroupByHash, state_bytes: usize) -> bool {
+        // Soft limit checked after each batch, including keys and accumulators.
+        const PARTIAL_STATE_BYTES: usize = 16 * 1024 * 1024;
+        if state_bytes < PARTIAL_STATE_BYTES {
+            return false;
+        }
+
+        let n = table.num_groups();
+        let added = n - self.checked_in_table;
+        // Once we keep a table, amortize rescanning the registers over new groups.
+        if self.checked_in_table != 0 && added < self.registers.len() {
+            return false;
+        }
+        // Low bits select the register. Count leading zeros in the remaining bits.
+        let rank_bits = u64::BITS - PARTIAL_HLL_REGISTERS.ilog2();
+        for id in self.checked_in_table..n {
+            let Some(hash) = table.group_hash(id) else {
+                // No cheap stable hash for the fallback key store.
+                return true;
+            };
+            let index = hash as usize % self.registers.len();
+            let rank = hash.leading_zeros().min(rank_bits) + 1;
+            self.registers[index] = self.registers[index].max(rank as u8);
+        }
+        self.total_groups += added;
+
+        let m = self.registers.len() as f64;
+        let sum: f64 = self
+            .registers
+            .iter()
+            .map(|&r| 1.0 / (1u64 << r) as f64)
+            .sum();
+        let distinct = (0.7213 / (1.0 + 1.079 / m)) * m * m / sum;
+        // Require a saving well above the sketch's ~3% error before
+        // growing past the soft limit. Resume flushing if overlap fades.
+        let flush = distinct >= 0.8 * self.total_groups as f64;
+        self.checked_in_table = if flush { 0 } else { n };
+        flush
+    }
+}
+
+#[async_trait]
+impl ExecutionPlan for PartialAggregateExec {
+    fn can_reexecute(&self) -> bool {
+        self.0.can_reexecute()
+    }
+
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.0.schema()
+    }
+
+    async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let aggregate = self.0.clone();
+        let aggr_info = aggregate.batch_aggr_info()?;
+        let schema = crate::datasource::column_info_to_arrow_schema(&aggregate.output_schema);
+        // Read all partitions concurrently but keep only one group table per task.
+        let input = crate::CoalescePartitionsExec::new(aggregate.input.clone())
+            .execute(partition)
+            .await?;
+        let inner = async_stream::try_stream! {
+            let mut in_flight = crate::memory_pool::MemoryConsumer::new("HashAggregateExec.output")
+                .register(aggregate.memory_pool.clone());
+            let mut reduction = PartialReduction {
+                registers: [0; PARTIAL_HLL_REGISTERS],
+                total_groups: 0,
+                checked_in_table: 0,
+                pending: None,
+            };
+            let mut remaining = Some(input);
+            while let Some(stream) = remaining {
+                let (mut output, rest) = aggregate
+                    .build_grouped(stream, &aggr_info, Some(&mut reduction))
+                    .await?;
+                while let Some(batch) = output.next_batch()? {
+                    in_flight.grow(record_batch_bytes(&batch));
+                    yield batch;
+                    in_flight.free();
+                }
+                remaining = rest;
+            }
+        };
+        let stream = Box::pin(LimitOutputStream {
+            schema,
+            inner: Box::pin(inner),
+        });
+        Ok(profile_stream("PartialAggregateExec", partition, stream))
+    }
+
+    fn display_name(&self) -> &str {
+        "PartialAggregateExec"
+    }
+}
+
 #[derive(Debug)]
 struct AggrInfo {
     name: String,
@@ -2935,16 +3082,17 @@ impl HashAggregateExec {
             .any(|e| matches!(e, PlanExpr::Function { distinct: true, .. }))
     }
 
-    /// Batch-aware single-partition aggregate. Counterpart to
-    /// [`Self::execute_streaming`], but does one
-    /// `GroupByHash::get_group_ids` + one `add_input` per aggregate per
-    /// batch instead of per-row dispatch. Streams the input.
-    async fn execute_streaming_batch_aware(
-        &self,
-        mut stream: SendableRecordBatchStream,
-    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
-        let aggr_info: Vec<AggrInfo> = self
-            .aggr_exprs
+    pub(crate) fn into_partial(mut self) -> Arc<dyn ExecutionPlan> {
+        if self.group_by.is_empty() || self.has_distinct() {
+            return Arc::new(self);
+        }
+        // A whole-input estimate would preallocate every fresh table at scan size.
+        self.estimated_groups = None;
+        Arc::new(PartialAggregateExec(Arc::new(self)))
+    }
+
+    fn batch_aggr_info(&self) -> Result<Vec<AggrInfo>, ExecutionError> {
+        self.aggr_exprs
             .iter()
             .map(|e| match e {
                 PlanExpr::Function {
@@ -2968,14 +3116,35 @@ impl HashAggregateExec {
                     "expected aggregate function, got {other:?}"
                 ))),
             })
-            .collect::<Result<_, _>>()?;
+            .collect()
+    }
 
+    /// Batch-aware single-partition aggregate. Counterpart to
+    /// [`Self::execute_streaming`], but does one
+    /// `GroupByHash::get_group_ids` + one `add_input` per aggregate per
+    /// batch instead of per-row dispatch. Streams the input.
+    async fn execute_streaming_batch_aware(
+        &self,
+        stream: SendableRecordBatchStream,
+    ) -> Result<Box<dyn OutputSource>, ExecutionError> {
+        let aggr_info = self.batch_aggr_info()?;
         if self.group_by.is_empty() {
             return self
                 .execute_no_grouping_batch_aware_streaming(stream, &aggr_info)
                 .await;
         }
 
+        let (output, _) = self.build_grouped(stream, &aggr_info, None).await?;
+        Ok(output)
+    }
+
+    /// Build one table, returning the unread input only on a partial flush.
+    async fn build_grouped(
+        &self,
+        mut stream: SendableRecordBatchStream,
+        aggr_info: &[AggrInfo],
+        mut partial: Option<&mut PartialReduction>,
+    ) -> Result<(Box<dyn OutputSource>, Option<SendableRecordBatchStream>), ExecutionError> {
         let spill_enabled = agg_spill_enabled();
         let mut gbh = GroupByHash::with_estimated_groups(self.estimated_groups);
         let mut accs: Vec<Box<dyn GroupedAccumulator>> = aggr_info
@@ -2989,13 +3158,22 @@ impl HashAggregateExec {
             .with_can_spill(spill_enabled);
         let mut reservation = consumer.register(self.memory_pool.clone());
 
+        let mut pending = partial.as_deref_mut().and_then(|p| p.pending.take());
+        let mut remaining = None;
+        let mut output_pool = Some(self.memory_pool.clone());
         let mut rows_seen = 0usize;
-        while let Some(batch_res) = stream.next().await {
-            let batch =
-                batch_res.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
-            let (group_cols, aggr_input_cols) = self.grouped_input_columns(&batch, &aggr_info)?;
+        loop {
+            let (group_cols, aggr_input_cols) = if let Some(columns) = pending.take() {
+                columns
+            } else if let Some(batch) = stream.next().await {
+                let batch =
+                    batch.map_err(|e| ExecutionError::upstream("aggregate input stream", e))?;
+                self.grouped_input_columns(&batch, aggr_info)?
+            } else {
+                break;
+            };
             let admitted_groups = gbh.num_groups();
-            rows_seen = rows_seen.saturating_add(batch.num_rows());
+            rows_seen = rows_seen.saturating_add(group_cols[0].len());
             let group_ids = if spill_enabled {
                 match admit_batch(
                     &mut gbh,
@@ -3008,16 +3186,35 @@ impl HashAggregateExec {
                     Ok(ids) => ids,
                     Err(ExecutionError::ResourceExhausted(_)) => {
                         let resident = retain_admitted(gbh, admitted_groups)?;
-                        return self
+                        // Admission may have inserted keys, but no rows of this
+                        // batch have been folded. Retry only if flushing frees
+                        // a table, otherwise spill to guarantee progress.
+                        if let Some(p) = partial.as_deref_mut() {
+                            if let Some(table) = resident {
+                                gbh = table;
+                                settle_admitted(
+                                    &mut reservation,
+                                    gbh.heap_bytes() + grouped_heap_bytes(&accs),
+                                    spill_enabled,
+                                )?;
+                                p.checked_in_table = 0;
+                                p.pending = Some((group_cols, aggr_input_cols));
+                                output_pool = None; // No room to build output up front.
+                                remaining = Some(stream);
+                                break;
+                            }
+                        }
+                        let output = self
                             .execute_partitioned_spill_batch_aware(
                                 stream,
-                                &aggr_info,
+                                aggr_info,
                                 resident,
                                 accs,
                                 reservation,
                                 (group_cols, aggr_input_cols),
                             )
-                            .await;
+                            .await?;
+                        return Ok((output, None));
                     }
                     Err(err) => return Err(err),
                 }
@@ -3033,18 +3230,26 @@ impl HashAggregateExec {
             }
             settle_admitted(
                 &mut reservation,
-                gbh.heap_bytes() + accs.iter().map(|a| a.heap_bytes(0)).sum::<usize>(),
+                gbh.heap_bytes() + grouped_heap_bytes(&accs),
                 spill_enabled,
             )?;
+            if partial
+                .as_deref_mut()
+                .is_some_and(|p| p.should_flush(&gbh, reservation.size()))
+            {
+                remaining = Some(stream);
+                break;
+            }
         }
 
-        Ok(Box::new(GroupedOutput::new(
+        let output = GroupedOutput::new(
             self.output_shape(),
             gbh,
             accs,
             Some(reservation),
-            Some(self.memory_pool.clone()),
-        )))
+            output_pool,
+        );
+        Ok((Box::new(output), remaining))
     }
 
     fn grouped_input_columns(
@@ -4476,27 +4681,20 @@ impl RecordBatchStream for LimitOutputStream {
 // TopKExec
 // ===========================================================================
 
-/// Partial selection for ORDER BY ... LIMIT k. Avoids the full O(n log n) sort
-/// that `SortExec` + `LimitExec` would perform — `select_nth_unstable`
-/// partitions the rows into "top k" and "rest" in O(n), then sorts
-/// only those k rows in O(k log k).
-///
-/// Comparison goes through Arrow's `RowConverter`, which encodes each
-/// row's sort columns into a packed byte slice that compares
-/// lexicographically with per-column asc/desc + nulls-first/last
-/// honoured.
+/// ORDER BY ... LIMIT k without sorting, or holding, the whole input: only
+/// the best k rows so far and the candidates since are kept (see
+/// [`crate::topk::TopK`]). Comparison goes through Arrow's `RowConverter`,
+/// which honours per-column asc/desc and nulls-first/last.
 ///
 /// Planner emits this in place of `LimitExec(SortExec)` whenever
-/// `limit.is_some()` and `offset.is_none()`. Falls back to a full sort
-/// when `n_rows <= fetch` (partial selection has no benefit).
+/// `limit.is_some()` and `offset.is_none()`.
 #[derive(Debug)]
 pub(crate) struct TopKExec {
     pub(crate) input: Arc<dyn ExecutionPlan>,
     pub(crate) order_by: Vec<SortExpr>,
-    /// Number of rows to keep. Always > 0.
+    /// Number of rows to keep. Zero skips the input entirely.
     pub(crate) fetch: usize,
-    /// See [`SortExec::memory_pool`]. Phase M.3 (2026-05-21).
-    #[allow(dead_code)]
+    /// The held rows are reserved here.
     pub(crate) memory_pool: Arc<dyn crate::memory_pool::MemoryPool>,
 }
 
@@ -4511,83 +4709,46 @@ impl ExecutionPlan for TopKExec {
     }
 
     async fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let t_total = Instant::now();
-        let stream = self.input.execute(partition).await?;
-        let t_collect = Instant::now();
-        let (batches, _reservation) =
-            collect_stream_pool_tracked(stream, Arc::clone(&self.memory_pool), "TopKExec.input")
-                .await?;
-        let collect_ms = t_collect.elapsed().as_millis() as u64;
+        let empty = || {
+            let schema = crate::datasource::column_info_to_arrow_schema(&self.schema());
 
-        if batches.is_empty() {
-            let arrow_schema = crate::datasource::column_info_to_arrow_schema(&self.input.schema());
-            return Ok(profile_stream(
-                "TopKExec",
-                partition,
-                stream_from_batches(arrow_schema, vec![]),
-            ));
-        }
-
-        let schema = batches[0].schema();
-        let combined = if batches.len() == 1 {
-            batches.into_iter().next().unwrap()
-        } else {
-            compute::concat_batches(&schema, batches.iter())?
+            profile_stream("TopKExec", partition, stream_from_batches(schema, vec![]))
         };
-        let n_rows = combined.num_rows();
-        if n_rows == 0 {
-            return Ok(profile_stream(
-                "TopKExec",
-                partition,
-                stream_from_batches(schema, vec![combined]),
-            ));
+
+        if self.fetch == 0 {
+            return Ok(empty());
         }
-        tracing::debug!(
-            target: "arneb::topk",
-            fetch = self.fetch,
-            n_rows,
-            order_cols = self.order_by.len(),
-            "TopKExec materialising",
-        );
 
-        let mut comparator = RowComparator::new(self.order_by.clone());
-        let rows = comparator.prepare(&combined)?;
-
-        let k = self.fetch.min(n_rows);
-
-        // Build the index buffer (one u32 per input row). Partial
-        // sort: `select_nth_unstable` places the k-th smallest at
-        // position k-1, with all "<= it" before and all "> it" after,
-        // in O(n) expected time. Then we sort just the k-element
-        // prefix.
-        let mut indices: Vec<u32> = (0..n_rows as u32).collect();
-        if k < n_rows {
-            indices.select_nth_unstable_by(k - 1, |&a, &b| {
-                comparator.compare(&rows, a as usize, &rows, b as usize)
-            });
+        let started = Instant::now();
+        let mut stream = self.input.execute(partition).await?;
+        let reservation = crate::memory_pool::MemoryConsumer::new("TopKExec")
+            .with_can_spill(false)
+            .register(Arc::clone(&self.memory_pool));
+        let mut topk = crate::topk::TopK::new(self.fetch, self.order_by.clone(), reservation);
+        let mut n_rows = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| ExecutionError::upstream("TopKExec: stream error", e))?;
+            n_rows += batch.num_rows();
+            topk.push(batch)?;
         }
-        indices[..k].sort_by(|&a, &b| comparator.compare(&rows, a as usize, &rows, b as usize));
-
-        let take_indices = UInt32Array::from(indices[..k].to_vec());
-        let cols: Vec<ArrayRef> = (0..combined.num_columns())
-            .map(|i| compute::take(combined.column(i), &take_indices, None).map_err(Into::into))
-            .collect::<Result<_, ExecutionError>>()?;
-
-        let result = RecordBatch::try_new(schema.clone(), cols)?;
+        let collect_ms = started.elapsed().as_millis() as u64;
+        let Some(result) = topk.finish()? else {
+            return Ok(empty());
+        };
         tracing::info!(
             target: "arneb::profile",
             op = "TopKExec.phases",
             partition,
-            total_ms = t_total.elapsed().as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
             collect_ms,
             n_rows = n_rows as u64,
-            k = k as u64,
+            k = result.num_rows() as u64,
             "TopKExec phases"
         );
         Ok(profile_stream(
             "TopKExec",
             partition,
-            stream_from_batches(schema, vec![result]),
+            stream_from_batches(result.schema(), vec![result]),
         ))
     }
 
@@ -5211,7 +5372,8 @@ pub(crate) fn extract_scalar(arr: &ArrayRef, index: usize) -> Result<ScalarValue
         return extract_scalar(&materialized, index);
     }
 
-    if arr.is_null(index) {
+    // A `NullArray` has no validity buffer, so `is_null` is false for it.
+    if arr.data_type().is_null() || arr.is_null(index) {
         return Ok(ScalarValue::Null);
     }
     crate::aggregate::scalar_from_array(arr, index)
@@ -5473,6 +5635,12 @@ mod tests {
             ],
             vec![batch],
         ))
+    }
+
+    #[test]
+    fn extract_scalar_reads_a_null_array() {
+        let arr = arrow::array::new_null_array(&ArrowDataType::Null, 2);
+        assert_eq!(extract_scalar(&arr, 1).unwrap(), ScalarValue::Null);
     }
 
     #[test]
@@ -5880,6 +6048,32 @@ mod tests {
         assert_eq!(ids1.value(0), 0);
         assert_eq!(ids2.value(0), 3);
         assert_eq!(ids2.value(2), 5);
+    }
+
+    #[tokio::test]
+    async fn topk_opens_input_only_for_positive_fetch() {
+        use crate::test_support::CountingSource;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut topk = TopKExec {
+            input: Arc::new(CountingSource {
+                batches: vec![],
+                execute_count: calls.clone(),
+            }),
+            order_by: vec![],
+            fetch: 0,
+            memory_pool: Arc::new(crate::memory_pool::UnboundedMemoryPool::new()),
+        };
+
+        let stream = topk.execute(0).await.unwrap();
+        assert!(collect_stream(stream).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        topk.fetch = 1;
+        let stream = topk.execute(0).await.unwrap();
+        assert!(collect_stream(stream).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

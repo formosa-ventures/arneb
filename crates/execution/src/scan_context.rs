@@ -30,6 +30,12 @@ pub struct ScanContext {
     /// will still be evaluated by a `FilterExec` above the scan.
     pub filters: Vec<PlanExpr>,
 
+    /// Predicates that every row must pass, in source-schema indices, for
+    /// deciding which files need no reading. Set only for a source with
+    /// [`DataSource::uses_skip_filters`](crate::DataSource::uses_skip_filters);
+    /// they are not meant to be evaluated on rows.
+    pub skip_filters: Arc<[PlanExpr]>,
+
     /// Resolved cross-fragment dynamic-filter domains that cannot be
     /// represented compactly as `PlanExpr` filters.
     pub dynamic_filter_domains: Vec<DynamicFilterDomain>,
@@ -67,6 +73,7 @@ impl Default for ScanContext {
     fn default() -> Self {
         Self {
             filters: Vec::new(),
+            skip_filters: Arc::new([]),
             dynamic_filter_domains: Vec::new(),
             dynamic_filters_start: None,
             projection: None,
@@ -93,6 +100,12 @@ impl ScanContext {
     /// Sets the filter predicates.
     pub fn with_filters(mut self, filters: Vec<PlanExpr>) -> Self {
         self.filters = filters;
+        self
+    }
+
+    /// Sets the predicates for skipping files.
+    pub fn with_skip_filters(mut self, filters: impl Into<Arc<[PlanExpr]>>) -> Self {
+        self.skip_filters = filters.into();
         self
     }
 

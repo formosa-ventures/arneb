@@ -73,8 +73,19 @@ disable whole-query retries for non-replayable output.
 
 The service SHALL register each accepted execution once with source
 `flight_sql` and SHALL issue an opaque, single-use ticket owned by the
-submitting session. The service SHALL enforce both per-user and global limits
-before planning.
+submitting session. Before planning, the service SHALL enforce a listener limit
+and a shared limit per authenticated user or per anonymous connection.
+
+#### Scenario: Quotas across connections
+
+- **WHEN** an anonymous connection fills its query quota
+- **THEN** another connection can submit while the listener has capacity
+- **AND** authenticated sessions and API tokens for the same user share query and prepared handle limits
+
+#### Scenario: Idle TLS peers
+
+- **WHEN** all pending handshake slots are occupied by idle peers
+- **THEN** a new connection can complete TLS before those peers time out
 
 #### Scenario: Admission and planning
 
@@ -122,6 +133,19 @@ permissions and SHALL bind each prepared handle to its owner.
 - **WHEN** a client sends one matching parameter row through DoPut
 - **THEN** the next execution uses the values and query history retains the template
 - **AND** a rejected replacement row clears the old binding
+
+#### Scenario: Rebinding provisional input types
+
+- **WHEN** the client binds integers 2 and 10 to `SELECT ? < ?`
+- **THEN** the comparison returns true
+- **AND** rebinding strings "2" and "10" on the same handle returns false
+- **AND** GetFlightInfo and DoGet agree on the schema for each execution
+
+#### Scenario: ROUND precision shared with a direct cast
+
+- **WHEN** the same parameter supplies the precision of `ROUND` and the input to `CAST(... AS VARCHAR)`
+- **THEN** the input is an integer in either projection order
+- **AND** the cast converts that integer to text
 
 #### Scenario: Handle lifetime
 

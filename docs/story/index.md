@@ -32,7 +32,8 @@ each one is the foundation of the next.
 | 2026-12-07 | **v0.3.2.** The Python package, the MySQL connector, PostgreSQL join pushdown. |
 | December 2026 | **v0.3.3.** Aggregate spill on several partitions, more memory counted against the pool, a loser-tree merge, PostgreSQL TopN on expressions, SQLAlchemy 2.0 reflection. |
 | 2026-12-15 | **v0.3.4.** `arneb sql --server` and `arneb login`, MCP resources and prompts, and sorts, joins and window functions that spill under a per-query limit. |
-| December 2026 | **v0.3.5.** `arneb admin`, an OpenAPI 3.1 document for `/api/v2`, guardrails for agent statements (read-only, scan-byte budget, query tags), and set operations that compare rows by value. |
+| 2026-12-20 | **v0.3.5.** `arneb admin`, an OpenAPI 3.1 document for `/api/v2`, guardrails for agent statements (read-only, scan-byte budget, query tags), and set operations that compare rows by value. |
+| December 2026 | **v0.3.6.** Databases on disk, prebuilt binaries and a Helm chart on GHCR, a typed TypeScript client, MySQL join pushdown, and a round of fixes for wrong results. |
 
 ## Three principles that never changed
 

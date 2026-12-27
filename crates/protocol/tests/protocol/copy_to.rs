@@ -257,6 +257,33 @@ async fn a_failed_copy_leaves_the_destination_alone() {
     assert!(left.is_empty(), "temporary files left: {left:?}");
 }
 
+/// COPY creates the file, or the object, by the name it was given, `%`
+/// included, and it reads back by that name.
+#[tokio::test]
+async fn a_percent_sign_is_part_of_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = client().await;
+    std::fs::create_dir(dir.path().join("100%")).unwrap();
+    let d = p(dir.path());
+    for path in [
+        format!("{d}/p%20q.csv"),
+        format!("{d}/100%/x.csv"),
+        "s3://mem/k=a%2Fb/x.csv".to_string(),
+    ] {
+        client
+            .simple_query(&format!("COPY (SELECT 7 AS x) TO '{path}'"))
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let read = client
+            .simple_query(&format!("SELECT x FROM '{path}'"))
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        assert_eq!(rows(&read), [["7"]], "{path}");
+    }
+    assert!(dir.path().join("p%20q.csv").exists());
+    assert!(dir.path().join("100%/x.csv").exists());
+}
+
 #[tokio::test]
 async fn copy_reports_what_it_cannot_do() {
     let dir = tempfile::tempdir().unwrap();
@@ -264,10 +291,6 @@ async fn copy_reports_what_it_cannot_do() {
     let d = p(dir.path());
     for (sql, expected) in [
         (format!("COPY (SELECT 1) TO '{d}/*.csv'"), "no wildcards"),
-        (
-            format!("COPY (SELECT 1) TO '{d}/p%20q.csv'"),
-            "may not contain '%'",
-        ),
         (
             format!("COPY (SELECT ARRAY[1, 2] AS a) TO '{d}/x.csv'"),
             "CSV cannot hold column a",

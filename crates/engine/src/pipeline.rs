@@ -8,23 +8,22 @@ use arneb_catalog::{CatalogManager, TablePrivilege};
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::memory_pool::BatchMemorySizer;
 use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
+use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
 use arneb_connectors::ConnectorRegistry;
-use arneb_execution::{ExecutionContext, ExecutionPlan};
+use arneb_execution::{
+    scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
+};
 use arneb_planner::{
     JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect, SrfKind,
 };
-use arrow::array::AsArray;
-use arrow::array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int32Array, Int64Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray,
-};
+use arrow::array::{AsArray, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_recursion::async_recursion;
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 /// Trait for distributed query execution. Implemented by QueryCoordinator
 /// in the server crate and injected into the protocol handler.
@@ -57,6 +56,13 @@ pub trait DistributedExecutor: Send + Sync {
 
     /// Check if workers are available for distributed execution.
     fn has_workers(&self) -> bool;
+
+    /// Whether this cluster's tasks run with distributed dynamic filtering
+    /// (`ARNEB_DISTRIBUTED_DF` on the coordinator), so a join's dynamic
+    /// filter reaches every scan the planner tags. Defaults to `false`.
+    fn dynamic_filtering(&self) -> bool {
+        false
+    }
 
     /// The text plain `EXPLAIN` shows for `plan` on this cluster: the plan
     /// as it would be split into stages, without running any of them.
@@ -145,8 +151,12 @@ pub fn query_planner<'a>(
     catalogs: &'a CatalogManager,
     executor: Option<&dyn DistributedExecutor>,
 ) -> QueryPlanner<'a> {
+    let distributed = executor.is_some_and(|e| e.has_workers());
     QueryPlanner::new(catalogs)
-        .with_distributed_execution(executor.is_some_and(|e| e.has_workers()))
+        .with_distributed_execution(distributed)
+        .with_distributed_dynamic_filters(
+            distributed && executor.is_some_and(|e| e.dynamic_filtering()),
+        )
 }
 
 /// Execute the full query pipeline asynchronously, with no per-query memory
@@ -415,7 +425,7 @@ pub async fn execute_query_capped(
     let (logical_plan, analyzer_ctx) = planner.plan_statement_with_context(&statement).await?;
     let logical_plan = match (&row_cap, &statement) {
         (Some(cap), arneb_sql_parser::ast::Statement::Query { .. }) => {
-            cap_plan_rows(logical_plan, cap.rows)
+            with_planning_stack(|| cap_plan_rows(logical_plan, cap.rows))
         }
         _ => logical_plan,
     };
@@ -498,7 +508,7 @@ pub(crate) async fn execute_logical_plan(
 
     // The plan before its scalar subqueries are resolved: on the distributed
     // path, a local physical plan of it gives the result's schema.
-    let schema_plan = logical_plan.clone();
+    let schema_plan = with_planning_stack(|| logical_plan.clone());
 
     // Step 3.5: Resolve scalar subqueries in expressions (pre-evaluate them)
     let logical_plan = if runs_nothing {
@@ -513,7 +523,8 @@ pub(crate) async fn execute_logical_plan(
         (runs_nothing, distributed_executor, &logical_plan)
     {
         if executor.has_workers() {
-            if let Some(text) = executor.explain((**input).clone(), &exec_ctx)? {
+            let input = with_planning_stack(|| (**input).clone());
+            if let Some(text) = executor.explain(input, &exec_ctx)? {
                 let local_plan = exec_ctx.create_physical_plan(&schema_plan)?;
                 let schema = Arc::new(arrow::datatypes::Schema::new(vec![
                     arrow::datatypes::Field::new("plan", arrow::datatypes::DataType::Utf8, false),
@@ -617,16 +628,20 @@ pub(crate) async fn execution_context(
         // The default build limit is 1 GB. Zero or an invalid byte count
         // disables broadcast. The probe side stays partitioned.
         .with_broadcast_max_build_bytes(match std::env::var("ARNEB_BROADCAST_MAX_BUILD_BYTES") {
-            Ok(value) => value.parse::<usize>().ok().filter(|&bytes| bytes > 0),
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|&bytes: &usize| bytes > 0),
             Err(_) => Some(1_000_000_000),
         });
-    register_data_sources(
+    planning_step(register_data_sources(
         logical_plan,
         catalog_manager,
         connector_registry,
         &mut exec_ctx,
-    )
+    ))
     .await?;
+
     Ok(exec_ctx)
 }
 
@@ -657,12 +672,13 @@ fn pad_char_columns(
     batches: Vec<RecordBatch>,
 ) -> Result<Vec<RecordBatch>, ArnebError> {
     let columns = char_columns(schema);
+
     if columns.is_empty() {
         return Ok(batches);
     }
     batches
         .into_iter()
-        .map(|batch| pad_char_batch(&columns, batch))
+        .map(|batch: RecordBatch| pad_char_batch(&columns, batch))
         .collect()
 }
 
@@ -698,8 +714,9 @@ impl ConversionProfile {
         })
     }
 
-    pub(crate) fn track(&mut self, array: &dyn Array) {
+    pub(crate) fn track(&mut self, array: &dyn arrow::array::Array) {
         let bytes = self.seen.add_array(array);
+
         if bytes > 0 {
             self.guards
                 .push(LiveBytesGuard::new(self.label, bytes as u64));
@@ -721,16 +738,19 @@ pub(crate) fn pad_char_batch(
         .schema()
         .fields()
         .iter()
-        .map(|f| f.as_ref().clone())
+        .map(|f: &Arc<Field>| f.as_ref().clone())
         .collect();
 
     let mut columns = batch.columns().to_vec();
+
     for &(i, length) in char_columns {
         if i >= columns.len() {
             continue;
         }
+
         let strings =
             arrow::compute::cast(&columns[i], &ArrowDataType::Utf8).map_err(arrow_error)?;
+
         if let Some(profile) = &mut profile {
             profile.track(strings.as_ref());
         }
@@ -738,8 +758,9 @@ pub(crate) fn pad_char_batch(
         let padded: StringArray = strings
             .as_string::<i32>()
             .iter()
-            .map(|v| v.map(|s| char_padded_value(s, length)))
+            .map(|v: Option<&str>| v.map(|s: &str| char_padded_value(s, length)))
             .collect();
+
         if let Some(profile) = &mut profile {
             profile.track(&padded);
         }
@@ -763,7 +784,7 @@ async fn resolve_project_set_subqueries(
     srfs: Vec<(SrfKind, PlanExpr)>,
     schema: Vec<arneb_common::types::ColumnInfo>,
 ) -> Result<LogicalPlan, ArnebError> {
-    let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, input)).await?;
+    let input = walk_plan_subqueries(ctx, distributed_executor, input).await?;
     let mut resolved = Vec::with_capacity(srfs.len());
     for (kind, expr) in srfs {
         let expr = resolve_expr_subqueries_distributed(ctx, distributed_executor, expr).await?;
@@ -812,14 +833,25 @@ pub(crate) async fn resolve_plan_subqueries(
         .await
 }
 
-async fn walk_plan_subqueries(
+/// Walks one level of `plan` and those below it, with room on the stack for
+/// each: this runs the subqueries it finds, so it is no [`planning_step`].
+fn walk_plan_subqueries<'a>(
+    ctx: &'a ExecutionContext,
+    distributed_executor: Option<&'a dyn DistributedExecutor>,
+    plan: LogicalPlan,
+) -> BoxFuture<'a, Result<LogicalPlan, ArnebError>> {
+    let level = walk_plan_level(ctx, distributed_executor, plan);
+    Box::pin(step_with_room(Box::pin(level)))
+}
+
+async fn walk_plan_level(
     ctx: &ExecutionContext,
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan, ArnebError> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             let predicate =
                 resolve_expr_subqueries_distributed(ctx, distributed_executor, predicate).await?;
             Ok(LogicalPlan::Filter {
@@ -832,7 +864,7 @@ async fn walk_plan_subqueries(
             exprs,
             schema,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             let mut resolved = Vec::with_capacity(exprs.len());
             for expr in exprs {
                 let r =
@@ -851,7 +883,7 @@ async fn walk_plan_subqueries(
             aggr_exprs,
             schema,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Aggregate {
                 input: Box::new(input),
                 group_by,
@@ -865,7 +897,7 @@ async fn walk_plan_subqueries(
             aggr_exprs,
             schema,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(input),
                 group_by,
@@ -874,7 +906,7 @@ async fn walk_plan_subqueries(
             })
         }
         LogicalPlan::Sort { input, order_by } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Sort {
                 input: Box::new(input),
                 order_by,
@@ -885,7 +917,7 @@ async fn walk_plan_subqueries(
             limit,
             offset,
         } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Limit {
                 input: Box::new(input),
                 limit,
@@ -893,7 +925,7 @@ async fn walk_plan_subqueries(
             })
         }
         LogicalPlan::Window { input, functions } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Window {
                 input: Box::new(input),
                 functions,
@@ -916,13 +948,12 @@ async fn walk_plan_subqueries(
         LogicalPlan::UnionAll { inputs } => {
             let mut resolved = Vec::with_capacity(inputs.len());
             for input in inputs {
-                resolved
-                    .push(Box::pin(walk_plan_subqueries(ctx, distributed_executor, input)).await?);
+                resolved.push(walk_plan_subqueries(ctx, distributed_executor, input).await?);
             }
             Ok(LogicalPlan::UnionAll { inputs: resolved })
         }
         LogicalPlan::Distinct { input } => {
-            let input = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *input)).await?;
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
             Ok(LogicalPlan::Distinct {
                 input: Box::new(input),
             })
@@ -934,8 +965,8 @@ async fn walk_plan_subqueries(
             condition,
             dynamic_filter_ids,
         } => {
-            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
             // A1.5 (2026-05-27): preserve cross-fragment DF
             // annotations. Stripping them here (previous behaviour)
             // silently broke A1.5 producers — the worker's
@@ -964,8 +995,8 @@ async fn walk_plan_subqueries(
             // (TPC-H Q22) never reach `resolve_scalar_subqueries`,
             // and FilterExec then panics with "scalar subquery requires
             // pre-evaluation at operator level".
-            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
             Ok(LogicalPlan::SemiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -985,8 +1016,8 @@ async fn walk_plan_subqueries(
             residual,
             ..
         } => {
-            let left = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *left)).await?;
-            let right = Box::pin(walk_plan_subqueries(ctx, distributed_executor, *right)).await?;
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
             Ok(LogicalPlan::AntiJoin {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -1102,9 +1133,8 @@ fn resolve_expr_subqueries_distributed_inner<'a>(
     ) {
         return resolve_array_contains_subqueries(ctx, executor, expr);
     }
-    Box::pin(resolve_expr_subqueries_distributed_body(
-        ctx, executor, expr,
-    ))
+    let level = resolve_expr_subqueries_distributed_body(ctx, executor, expr);
+    Box::pin(step_with_room(Box::pin(level)))
 }
 
 async fn resolve_expr_subqueries_distributed_body(
@@ -1120,21 +1150,23 @@ async fn resolve_expr_subqueries_distributed_body(
             if let Some(value) = key.as_ref().and_then(|key| {
                 SCALAR_RESULTS.try_with(|cache| cache.borrow().get(key).cloned()).ok().flatten()
             }) {
-                return Ok(PlanExpr::Literal { value, span });
+                return Ok(scalar_subquery_expr(value, &subplan, span));
             }
-            let subplan = Box::pin(walk_plan_subqueries(ctx, executor, *subplan)).await?;
+            let subplan = walk_plan_subqueries(ctx, executor, *subplan).await?;
             let Some(executor) = executor.filter(|_| is_uncorrelated(&subplan)) else {
                 return Ok(PlanExpr::ScalarSubquery {
                     subplan: Box::new(subplan),
                     span,
                 });
             };
-            let batches = executor.execute(subplan.clone(), ctx).await?;
-            let value = scalar_value_from_batches(&batches)?;
+            let batches = executor
+                .execute(with_planning_stack(|| subplan.clone()), ctx)
+                .await?;
+            let value = scalar_subquery_value(&batches)?;
             if let Some(key) = key {
                 let _ = SCALAR_RESULTS.try_with(|cache| cache.borrow_mut().insert(key, value.clone()));
             }
-            Ok(PlanExpr::Literal { value, span })
+            Ok(scalar_subquery_expr(value, &subplan, span))
         }
         PlanExpr::BinaryOp {
             left,
@@ -1384,22 +1416,25 @@ fn scalar_cache_key(plan: &LogicalPlan) -> Option<Vec<u8>> {
             _ => true,
         }
     }
-    let value = serde_json::to_value(plan).ok()?;
-    if !reusable(&value) {
-        return None;
-    }
-    serde_json::to_vec(&value).ok()
+    with_planning_stack(|| {
+        let value = serde_json::to_value(plan).ok()?;
+        if !reusable(&value) {
+            return None;
+        }
+        serde_json::to_vec(&value).ok()
+    })
 }
 
 fn is_uncorrelated(plan: &LogicalPlan) -> bool {
-    plan_columns_in_range(plan)
+    with_planning_stack(|| plan_columns_in_range(plan))
 }
 
 fn plan_columns_in_range(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::TableScan { .. } | LogicalPlan::ExchangeNode { .. } | LogicalPlan::OneRow => {
-            true
-        }
+        LogicalPlan::TableScan { .. }
+        | LogicalPlan::ExchangeNode { .. }
+        | LogicalPlan::EmptyRelation { .. }
+        | LogicalPlan::OneRow => true,
         LogicalPlan::Projection { input, exprs, .. } => {
             let width = input.schema().len();
             plan_columns_in_range(input)
@@ -1599,130 +1634,6 @@ fn expr_columns_in_range(expr: &PlanExpr, input_width: usize) -> bool {
     }
 }
 
-fn scalar_value_from_batches(
-    batches: &[arrow::record_batch::RecordBatch],
-) -> Result<ScalarValue, ArnebError> {
-    let total_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-    if total_rows > 1 {
-        return Err(ArnebError::Execution(ExecutionError::InvalidOperation(
-            "scalar subquery must return at most one row".to_string(),
-        )));
-    }
-    if total_rows == 0 || batches.is_empty() {
-        return Ok(ScalarValue::Null);
-    }
-    let column = batches[0].column(0);
-    if column.is_null(0) {
-        return Ok(ScalarValue::Null);
-    }
-    Ok(arrow_to_scalar_value(column, 0))
-}
-
-fn arrow_to_scalar_value(array: &arrow::array::ArrayRef, row: usize) -> ScalarValue {
-    match array.data_type() {
-        ArrowDataType::Boolean => ScalarValue::Boolean(
-            array
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .expect("BooleanArray")
-                .value(row),
-        ),
-        ArrowDataType::Int32 => ScalarValue::Int32(
-            array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("Int32Array")
-                .value(row),
-        ),
-        ArrowDataType::Int64 => ScalarValue::Int64(
-            array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64Array")
-                .value(row),
-        ),
-        ArrowDataType::Float32 => ScalarValue::Float32(
-            array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .expect("Float32Array")
-                .value(row),
-        ),
-        ArrowDataType::Float64 => ScalarValue::Float64(
-            array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64Array")
-                .value(row),
-        ),
-        ArrowDataType::Utf8 => ScalarValue::Utf8(
-            array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("StringArray")
-                .value(row)
-                .to_string(),
-        ),
-        ArrowDataType::Binary => ScalarValue::Binary(
-            array
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .expect("BinaryArray")
-                .value(row)
-                .to_vec(),
-        ),
-        ArrowDataType::Decimal128(precision, scale) => ScalarValue::Decimal128 {
-            value: array
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .expect("Decimal128Array")
-                .value(row),
-            precision: *precision,
-            scale: *scale,
-        },
-        ArrowDataType::Date32 => ScalarValue::Date32(
-            array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .expect("Date32Array")
-                .value(row),
-        ),
-        ArrowDataType::Timestamp(unit, timezone) => {
-            let value = match unit {
-                arrow::datatypes::TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .expect("TimestampSecondArray")
-                    .value(row),
-                arrow::datatypes::TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .expect("TimestampMillisecondArray")
-                    .value(row),
-                arrow::datatypes::TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .expect("TimestampMicrosecondArray")
-                    .value(row),
-                arrow::datatypes::TimeUnit::Nanosecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .expect("TimestampNanosecondArray")
-                    .value(row),
-            };
-            ScalarValue::Timestamp {
-                value,
-                unit: (*unit).into(),
-                timezone: timezone.as_ref().map(|tz| tz.to_string()),
-            }
-        }
-        _ => {
-            let value = arrow::util::display::array_value_to_string(array, row).unwrap_or_default();
-            ScalarValue::Utf8(value)
-        }
-    }
-}
-
 /// The subplans of the scalar subqueries in `expr`, outermost first.
 fn expr_subplans(expr: &PlanExpr) -> Vec<&LogicalPlan> {
     fn walk<'a>(expr: &'a PlanExpr, out: &mut Vec<&'a LogicalPlan>) {
@@ -1891,6 +1802,7 @@ async fn register_data_sources(
         | LogicalPlan::DropTable { .. }
         | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
+        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow => {}
     }
     Ok(())
@@ -1943,6 +1855,7 @@ mod tests {
         }
 
         let root = single_output_partition(Arc::new(TwoPartitions));
+
         assert_eq!(root.output_partitioning().partition_count(), 1);
 
         let batches = collect_stream(root.execute(0).await.unwrap())
@@ -1951,7 +1864,7 @@ mod tests {
 
         let mut values: Vec<_> = batches
             .iter()
-            .flat_map(|batch| {
+            .flat_map(|batch: &RecordBatch| {
                 batch
                     .column(0)
                     .as_any()
@@ -1969,6 +1882,10 @@ mod tests {
 
     use super::*;
     use arneb_sql_parser::ast;
+    use arrow::array::{
+        BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
+        Int32Array, Int64Array, Int8Array, ListArray, TimestampMillisecondArray,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -2173,6 +2090,132 @@ mod tests {
                 span: None,
             }
         );
+    }
+
+    /// Asserts that `expr` is a NULL of type `data_type`: a NULL literal,
+    /// under the casts that give it the type.
+    fn assert_null_of(expr: &PlanExpr, data_type: &DataType) {
+        assert_eq!(
+            arneb_planner::analyzer::plan_expr_type(expr, &[]).as_ref(),
+            Some(data_type),
+            "{expr:?}"
+        );
+        let mut inner = expr;
+        while let PlanExpr::Cast { expr, .. } = inner {
+            inner = expr;
+        }
+        assert!(
+            matches!(
+                inner,
+                PlanExpr::Literal {
+                    value: ScalarValue::Null,
+                    ..
+                }
+            ),
+            "{expr:?}"
+        );
+    }
+
+    /// A subquery without a value is a NULL of the subquery's type (#594):
+    /// the expression around it was planned with that type.
+    #[tokio::test]
+    async fn distributed_prepass_keeps_the_type_of_a_null_scalar_subquery() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            arrow::datatypes::DataType::Int64,
+            true,
+        )]));
+        let null_row = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![None::<i64>]))],
+        )
+        .unwrap();
+        for batches in [vec![], vec![RecordBatch::new_empty(schema)], vec![null_row]] {
+            let executor = MockDistributedExecutor {
+                has_workers: true,
+                batches,
+                calls: AtomicUsize::new(0),
+            };
+            let resolved = resolve_expr_subqueries_distributed_inner(
+                &ExecutionContext::new(),
+                Some(&executor),
+                scalar_subquery(one_col_plan()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+            assert_null_of(&resolved, &DataType::Int64);
+        }
+    }
+
+    /// A subquery with a value keeps its type too. `ScalarValue` has no
+    /// variant for some types, and those values became text, which the
+    /// expression around the subquery was not planned with.
+    #[tokio::test]
+    async fn distributed_prepass_keeps_the_type_of_a_scalar_subquery_value() {
+        use arrow::datatypes::Int64Type;
+        let values: Vec<arrow::array::ArrayRef> = vec![
+            Arc::new(Int8Array::from(vec![-3])),
+            Arc::new(Int16Array::from(vec![300])),
+            Arc::new(Int32Array::from(vec![70_000])),
+            Arc::new(Int64Array::from(vec![5_000_000_000])),
+            Arc::new(Float32Array::from(vec![1.5])),
+            Arc::new(Float64Array::from(vec![2.5])),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(StringArray::from(vec!["x"])),
+            Arc::new(Date32Array::from(vec![19_000])),
+            Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_123])),
+            Arc::new(
+                Decimal128Array::from(vec![1_234])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ),
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(1), None, Some(3)]),
+            ])),
+        ];
+        for value in values {
+            let data_type = DataType::try_from(value.data_type().clone()).unwrap();
+            let schema = Schema::new(vec![Field::new("v", value.data_type().clone(), true)]);
+            let executor = MockDistributedExecutor {
+                has_workers: true,
+                batches: vec![RecordBatch::try_new(Arc::new(schema), vec![value.clone()]).unwrap()],
+                calls: AtomicUsize::new(0),
+            };
+            let subplan = LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::OneRow),
+                exprs: vec![PlanExpr::Literal {
+                    value: ScalarValue::Int64(1),
+                    span: None,
+                }],
+                schema: vec![col("v", data_type.clone())],
+            };
+            let resolved = resolve_expr_subqueries_distributed_inner(
+                &ExecutionContext::new(),
+                Some(&executor),
+                scalar_subquery(subplan),
+            )
+            .await
+            .unwrap();
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                arneb_planner::analyzer::plan_expr_type(&resolved, &[]).as_ref(),
+                Some(&data_type),
+                "{resolved:?}"
+            );
+            let select = LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::OneRow),
+                exprs: vec![resolved.clone()],
+                schema: vec![col("v", data_type)],
+            };
+            let exec = ExecutionContext::new()
+                .create_physical_plan(&select)
+                .unwrap();
+            let rows = collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(rows[0].column(0).as_ref(), value.as_ref(), "{resolved:?}");
+        }
     }
 
     #[tokio::test]
@@ -2448,11 +2491,11 @@ mod tests {
             let executor = Recording::new(Answer::Empty);
             let resolved = resolve(&executor, union_of(sub(7), sub(7))).await.unwrap();
             assert_eq!(executor.runs(), 1);
-            let null = PlanExpr::Literal {
-                value: ScalarValue::Null,
-                span: None,
-            };
-            assert_eq!(branch_values(&resolved), [null.clone(), null]);
+            let values = branch_values(&resolved);
+            assert_eq!(values.len(), 2);
+            for value in &values {
+                assert_null_of(value, &DataType::Int64);
+            }
         }
 
         #[tokio::test]

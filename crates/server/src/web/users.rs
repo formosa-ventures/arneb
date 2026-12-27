@@ -360,6 +360,11 @@ pub(super) async fn issue_user_token_for(
             .as_deref()
             .map(|n| format!(" named {n:?}"))
             .unwrap_or_default();
+        let kind = if spec.read_only {
+            "a read-only API token"
+        } else {
+            "an API token"
+        };
         let expiry = if spec.expires_at_ms.is_some() {
             "that expires"
         } else {
@@ -367,7 +372,7 @@ pub(super) async fn issue_user_token_for(
         };
         let preview = Preview {
             summary: format!(
-                "issues an API token{label} for user {name:?} {expiry}; the token is \
+                "issues {kind}{label} for user {name:?} {expiry}; the token is \
                  shown once, in the result"
             ),
             changed: true,
@@ -697,7 +702,7 @@ impl ManageAction for DeleteUser {
 /// `?limit=` of the listings.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListParams {
+pub(super) struct ListParams {
     limit: Option<usize>,
 }
 

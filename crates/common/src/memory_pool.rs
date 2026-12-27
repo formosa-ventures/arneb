@@ -69,7 +69,7 @@ impl BatchMemorySizer {
         batch
             .columns()
             .iter()
-            .map(|array| self.add_array(array.as_ref()))
+            .map(|array: &arrow::array::ArrayRef| self.add_array(array.as_ref()))
             .sum()
     }
 
@@ -77,7 +77,7 @@ impl BatchMemorySizer {
     pub fn add_array(&mut self, array: &dyn arrow::array::Array) -> usize {
         let mut total = 0;
         let seen = &mut self.seen;
-        visit_allocation(&array.to_data(), &mut |key, bytes| {
+        visit_allocation(&array.to_data(), &mut |key: usize, bytes: usize| {
             if seen.insert(key) {
                 total += bytes;
             }
@@ -102,9 +102,11 @@ fn visit_allocation(data: &arrow::array::ArrayData, f: &mut impl FnMut(usize, us
         f(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
     };
     data.buffers().iter().for_each(&mut add);
+
     if let Some(nulls) = data.nulls() {
         add(nulls.buffer());
     }
+
     for child in data.child_data() {
         visit_allocation(child, f);
     }
@@ -164,6 +166,16 @@ pub trait MemoryPool: fmt::Debug + Send + Sync + 'static {
     /// is to drive tracked_peak toward RSS so spill decisions are honest).
     fn reserved_peak(&self) -> usize {
         self.reserved()
+    }
+
+    /// Whether [`try_grow`](Self::try_grow) can never fail here: no node
+    /// budget and no per-query cap. A consumer that counts bytes only so
+    /// the pool can refuse them (the batches waiting in in-process
+    /// channels, see `arneb_execution::channel_memory`) skips this pool
+    /// when it returns `true`. Default `false`, so a pool that does not say
+    /// is treated as bounded.
+    fn is_unbounded(&self) -> bool {
+        false
     }
 
     /// Optional read-only diagnostic snapshot for gated memory profiling.
@@ -409,6 +421,10 @@ impl UnboundedMemoryPool {
 impl MemoryPool for UnboundedMemoryPool {
     fn register(&self, _consumer: &MemoryConsumer) {}
     fn unregister(&self, _consumer: &MemoryConsumer) {}
+
+    fn is_unbounded(&self) -> bool {
+        true
+    }
 
     fn try_grow(
         &self,
@@ -661,6 +677,10 @@ impl MemoryPool for TrackConsumersPool {
     fn reserved_peak(&self) -> usize {
         self.inner.reserved_peak()
     }
+
+    fn is_unbounded(&self) -> bool {
+        self.inner.is_unbounded()
+    }
 }
 
 // ===========================================================================
@@ -713,6 +733,23 @@ mod tests {
             + b.values().inner().capacity()
             + arrow::array::Array::nulls(&b).unwrap().buffer().capacity();
         assert_eq!(batch_memory_size(&int64_batch(vec![a, b])), expected);
+    }
+
+    #[test]
+    fn sizer_deduplicates_arrays_and_batches_in_both_orders() {
+        let batch = int64_batch(vec![arrow::array::Int64Array::from_iter_values(0..10)]);
+        let column = batch.column(0).as_ref();
+        let bytes = batch_memory_size(&batch);
+
+        let mut sizer = BatchMemorySizer::default();
+
+        assert_eq!(sizer.add_array(column), bytes);
+        assert_eq!(sizer.add(&batch), 0);
+
+        let mut sizer = BatchMemorySizer::default();
+
+        assert_eq!(sizer.add(&batch), bytes);
+        assert_eq!(sizer.add_array(column), 0);
     }
 
     #[test]

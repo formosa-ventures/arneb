@@ -53,7 +53,8 @@ impl VerifyCache {
     fn new_queue(&mut self) -> Arc<Mutex<InFlight>> {
         let queue = Arc::new(Mutex::new(HashMap::new()));
 
-        self.queues.retain(|q| q.strong_count() > 0);
+        self.queues
+            .retain(|q: &Weak<Mutex<InFlight>>| q.strong_count() > 0);
         self.queues.push(Arc::downgrade(&queue));
         queue
     }
@@ -63,7 +64,7 @@ impl VerifyCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasicVerdict {
     /// The credentials are valid.
-    Valid,
+    Valid { read_only: bool },
     /// Wrong password, unknown user, or a dead token.
     Invalid,
     /// The verification queue is full; the client should retry.
@@ -108,19 +109,23 @@ struct VerificationGuard<'a> {
 impl VerificationGuard<'_> {
     fn current<'a>(&self, map: &'a mut InFlight) -> Option<&'a mut Verification> {
         map.get_mut(self.key)
-            .filter(|entry| Arc::ptr_eq(&entry.cell, &self.cell))
+            .filter(|entry: &&mut Verification| Arc::ptr_eq(&entry.cell, &self.cell))
     }
 }
 
 impl Drop for VerificationGuard<'_> {
     fn drop(&mut self) {
-        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let Some(entry) = self.current(&mut map) else {
             return;
         };
 
         entry.participants -= 1;
+
         if entry.participants == 0 || self.cell.initialized() {
             map.remove(self.key);
         }
@@ -130,7 +135,9 @@ impl Drop for VerificationGuard<'_> {
 impl BasicAuthenticator {
     /// Validate a direct bearer token against the live credential source.
     pub(crate) fn token_owner(&self, token: &str) -> Option<String> {
-        self.creds.verify_token(token)
+        self.creds
+            .verify_token(token)
+            .map(|grant: super::TokenGrant| grant.user)
     }
 
     /// Identify the current password without caching the password itself.
@@ -141,7 +148,8 @@ impl BasicAuthenticator {
     /// Build an authenticator over `creds`.
     pub fn new(creds: Arc<dyn CredentialSource>) -> Result<Self, AuthConfigError> {
         let mut key = [0u8; 32];
-        aws_lc_rs::rand::fill(&mut key).map_err(|_| AuthConfigError::Random)?;
+        aws_lc_rs::rand::fill(&mut key)
+            .map_err(|_: aws_lc_rs::error::Unspecified| AuthConfigError::Random)?;
 
         let mut cache = VerifyCache::default();
         let in_flight = cache.new_queue();
@@ -164,7 +172,7 @@ impl BasicAuthenticator {
         let in_flight = self
             .cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .new_queue();
 
         Self {
@@ -193,6 +201,7 @@ impl BasicAuthenticator {
 
         if self.slot_waiters.fetch_add(1, Ordering::Relaxed) >= MAX_QUEUED_ISSUANCES {
             self.slot_waiters.fetch_sub(1, Ordering::Relaxed);
+
             return Err(SlotError::Overloaded);
         }
 
@@ -200,7 +209,7 @@ impl BasicAuthenticator {
         Arc::clone(&self.limiter)
             .acquire_owned()
             .await
-            .map_err(|_| SlotError::Closed)
+            .map_err(|_: tokio::sync::AcquireError| SlotError::Closed)
     }
 
     /// Size of the PBKDF2 limiter; test hook.
@@ -229,22 +238,32 @@ impl BasicAuthenticator {
     /// Other users' entries are kept. API tokens are never cached, so they
     /// need nothing here.
     pub fn forget_user(&self, user: &str) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.entries.retain(|(u, _), _| u != user);
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .entries
+            .retain(|(u, _): &CredKey, _: &mut Instant| u != user);
 
         // Always take the cache lock before a queue lock, including on completion.
         for queue in cache.queues.iter().filter_map(Weak::upgrade) {
-            let mut map = queue.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|(u, _), _| u != user);
+            let mut map = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|(u, _): &CredKey, _: &mut Verification| u != user);
         }
     }
 
     fn is_cached(&self, key: &CredKey, now: Instant) -> bool {
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache
             .entries
             .get(key)
-            .is_some_and(|at| now.duration_since(*at) < CACHE_TTL)
+            .is_some_and(|at: &Instant| now.duration_since(*at) < CACHE_TTL)
     }
 
     /// Check `user:password`. A cache hit answers at once and never queues;
@@ -258,21 +277,27 @@ impl BasicAuthenticator {
     /// (one SHA-256 compare) and never cached, so revocation is immediate.
     pub async fn check(&self, user: &str, password: &str) -> BasicVerdict {
         if is_token_shaped(password) {
-            return if self.token_owner(password).as_deref() == Some(user) {
-                BasicVerdict::Valid
-            } else {
-                BasicVerdict::Invalid
+            return match self.creds.verify_token(password) {
+                Some(grant) if grant.user == user => BasicVerdict::Valid {
+                    read_only: grant.read_only,
+                },
+                _ => BasicVerdict::Invalid,
             };
         }
 
         let digest = hmac_sha256(&self.cache_key, password.as_bytes());
         let key = (user.to_owned(), digest);
+
         if self.is_cached(&key, Instant::now()) {
-            return BasicVerdict::Valid;
+            return BasicVerdict::Valid { read_only: false };
         }
 
         let cell = {
-            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
             match map.get_mut(&key) {
                 Some(entry) => {
                     entry.participants += 1;
@@ -282,6 +307,7 @@ impl BasicAuthenticator {
                     if map.len() >= MAX_CONCURRENT_VERIFICATIONS + MAX_QUEUED_VERIFICATIONS {
                         return BasicVerdict::Overloaded;
                     }
+
                     let cell = Arc::new(OnceCell::new());
                     map.insert(
                         key.clone(),
@@ -310,7 +336,7 @@ impl BasicAuthenticator {
         drop(guard);
 
         if ok {
-            BasicVerdict::Valid
+            BasicVerdict::Valid { read_only: false }
         } else {
             BasicVerdict::Invalid
         }
@@ -346,25 +372,35 @@ impl BasicAuthenticator {
         }
 
         let now = Instant::now();
-        let mut shared = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // A detached check can finish for its original waiters, but cannot
         // populate the cache after a password change or account removal.
         if guard
-            .current(&mut guard.in_flight.lock().unwrap_or_else(|e| e.into_inner()))
+            .current(
+                &mut guard
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
             .is_none()
         {
             return true;
         }
 
         let cache = &mut shared.entries;
+
         if cache.len() >= CACHE_CAPACITY {
-            cache.retain(|_, at| now.duration_since(*at) < CACHE_TTL);
+            cache.retain(|_: &CredKey, at: &mut Instant| now.duration_since(*at) < CACHE_TTL);
+
             if cache.len() >= CACHE_CAPACITY {
                 if let Some(oldest) = cache
                     .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(k, _)| k.clone())
+                    .min_by_key(|(_, at): &(&CredKey, &Instant)| **at)
+                    .map(|(k, _): (&CredKey, &Instant)| k.clone())
                 {
                     cache.remove(&oldest);
                 }
@@ -383,6 +419,7 @@ pub(crate) fn decode_basic(
     encoding: &impl base64::Engine,
 ) -> Option<(String, String)> {
     let (scheme, encoded) = value.trim().split_once(' ')?;
+
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
@@ -390,6 +427,7 @@ pub(crate) fn decode_basic(
     let decoded = encoding.decode(encoded.trim()).ok()?;
     let decoded = String::from_utf8(decoded).ok()?;
     let (user, password) = decoded.split_once(':')?;
+
     Some((user.to_owned(), password.to_owned()))
 }
 
@@ -401,11 +439,10 @@ mod tests {
 
     fn authenticator() -> (BasicAuthenticator, Arc<AtomicU64>) {
         let users = [("alice", "alice-pw"), ("bob", "bob-pw")];
-        let creds =
-            UserCredentials::new(users.map(|(user, password)| {
-                (user.to_owned(), ScramVerifier::generate(password).unwrap())
-            }))
-            .unwrap();
+        let creds = UserCredentials::new(users.map(|(user, password): (&str, &str)| {
+            (user.to_owned(), ScramVerifier::generate(password).unwrap())
+        }))
+        .unwrap();
 
         let auth = BasicAuthenticator::new(Arc::new(creds)).unwrap();
         let counter = Arc::clone(&auth.verifications);
@@ -429,8 +466,10 @@ mod tests {
         passwords: impl IntoIterator<Item = String>,
     ) -> Vec<futures::future::BoxFuture<'_, BasicVerdict>> {
         let mut checks = Vec::new();
+
         for password in passwords {
             let mut check = async move { auth.check("alice", &password).await }.boxed();
+
             assert!(futures::poll!(&mut check).is_pending());
             checks.push(check);
         }
@@ -449,6 +488,7 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
 
         drop(held);
+
         assert_eq!(pending.await, BasicVerdict::Invalid);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -460,12 +500,17 @@ mod tests {
     #[tokio::test]
     async fn cache_hits_skip_the_limiter() {
         let (auth, counter) = authenticator();
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
 
         let _held = hold_all_slots(&auth);
+
         assert_eq!(
             auth.check("alice", "alice-pw").now_or_never(),
-            Some(BasicVerdict::Valid)
+            Some(BasicVerdict::Valid { read_only: false })
         );
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
@@ -473,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn identical_concurrent_misses_verify_once() {
         for (password, expected) in [
-            ("alice-pw", BasicVerdict::Valid),
+            ("alice-pw", BasicVerdict::Valid { read_only: false }),
             ("wrong", BasicVerdict::Invalid),
         ] {
             let (auth, counter) = authenticator();
@@ -483,9 +528,11 @@ mod tests {
                 vec![password.to_owned(); MAX_CONCURRENT_VERIFICATIONS * 4],
             )
             .await;
+
             assert_eq!(in_flight_len(&auth), 1);
 
             drop(held);
+
             for result in futures::future::join_all(checks).await {
                 assert_eq!(result, expected);
             }
@@ -500,10 +547,11 @@ mod tests {
         let (auth, counter) = authenticator();
         let held = hold_all_slots(&auth);
         let checks = queue_checks(&auth, vec!["alice-pw".to_owned(); 4]).await;
+
         assert_eq!(in_flight_len(&auth), 1);
 
         let barrier = std::sync::Barrier::new(checks.len());
-        std::thread::scope(|scope| {
+        std::thread::scope(|scope: &std::thread::Scope<'_, '_>| {
             for check in checks {
                 let barrier = &barrier;
                 scope.spawn(move || {
@@ -517,7 +565,11 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
 
         drop(held);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
@@ -528,10 +580,15 @@ mod tests {
         let mut checks = queue_checks(&auth, vec!["alice-pw".to_owned(); 2]).await;
 
         drop(checks.remove(0));
+
         assert_eq!(in_flight_len(&auth), 1);
 
         drop(held);
-        assert_eq!(checks.pop().unwrap().await, BasicVerdict::Valid);
+
+        assert_eq!(
+            checks.pop().unwrap().await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         assert_eq!(in_flight_len(&auth), 0);
     }
@@ -539,11 +596,16 @@ mod tests {
     #[tokio::test]
     async fn full_queue_rejects_new_misses_but_not_hits_or_joins() {
         let (auth, counter) = authenticator();
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
 
         let held = hold_all_slots(&auth);
         let bound = MAX_CONCURRENT_VERIFICATIONS + MAX_QUEUED_VERIFICATIONS;
-        let checks = queue_checks(&auth, (0..bound).map(|i| format!("bad-{i}"))).await;
+        let checks = queue_checks(&auth, (0..bound).map(|i: usize| format!("bad-{i}"))).await;
+
         assert_eq!(in_flight_len(&auth), bound);
 
         assert_eq!(
@@ -552,7 +614,7 @@ mod tests {
         );
         assert_eq!(
             auth.check("alice", "alice-pw").now_or_never(),
-            Some(BasicVerdict::Valid)
+            Some(BasicVerdict::Valid { read_only: false })
         );
 
         let join = auth.check("alice", "bad-0");
@@ -560,9 +622,11 @@ mod tests {
         assert!(futures::poll!(&mut join).is_pending());
 
         drop(held);
+
         for result in futures::future::join_all(checks).await {
             assert_eq!(result, BasicVerdict::Invalid);
         }
+
         assert_eq!(join.await, BasicVerdict::Invalid);
         assert_eq!(counter.load(Ordering::Relaxed), 1 + bound as u64);
         assert_eq!(in_flight_len(&auth), 0);
@@ -574,7 +638,8 @@ mod tests {
         let other = auth.sibling();
         let held = hold_all_slots(&auth);
         let bound = MAX_CONCURRENT_VERIFICATIONS + MAX_QUEUED_VERIFICATIONS;
-        let checks = queue_checks(&auth, (0..bound).map(|i| format!("bad-{i}"))).await;
+        let checks = queue_checks(&auth, (0..bound).map(|i: usize| format!("bad-{i}"))).await;
+
         assert_eq!(in_flight_len(&auth), bound);
         assert_eq!(in_flight_len(&other), 0);
 
@@ -585,30 +650,53 @@ mod tests {
 
         drop(checks);
         drop(held);
-        assert_eq!(queued.await, BasicVerdict::Valid);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+
+        assert_eq!(queued.await, BasicVerdict::Valid { read_only: false });
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
     async fn forget_user_drops_only_that_users_entries() {
         let (auth, counter) = authenticator();
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
-        assert_eq!(auth.check("bob", "bob-pw").await, BasicVerdict::Valid);
+
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
+        assert_eq!(
+            auth.check("bob", "bob-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 2);
 
         auth.forget_user("alice");
         // alice verifies again (PBKDF2); bob is still a cache hit.
-        assert_eq!(auth.check("bob", "bob-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("bob", "bob-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 2);
 
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 3);
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 3, "cached again");
 
         auth.forget_user("nobody");
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(counter.load(Ordering::Relaxed), 3);
     }
 
@@ -640,11 +728,11 @@ mod tests {
 
         drop(held);
 
-        assert_eq!(first.await, BasicVerdict::Valid);
-        assert_eq!(second.await, BasicVerdict::Valid);
+        assert_eq!(first.await, BasicVerdict::Valid { read_only: false });
+        assert_eq!(second.await, BasicVerdict::Valid { read_only: false });
         assert_eq!(in_flight_len(&flight), 2);
-        assert_eq!(other.await, BasicVerdict::Valid);
-        assert_eq!(replacement.await, BasicVerdict::Valid);
+        assert_eq!(other.await, BasicVerdict::Valid { read_only: false });
+        assert_eq!(replacement.await, BasicVerdict::Valid { read_only: false });
         assert_eq!(in_flight_len(&flight), 0);
         assert_eq!(
             counter.load(Ordering::Relaxed),
@@ -652,8 +740,14 @@ mod tests {
             "the replacement must verify again"
         );
 
-        assert_eq!(web.check("alice", "alice-pw").await, BasicVerdict::Valid);
-        assert_eq!(web.check("bob", "bob-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            web.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
+        assert_eq!(
+            web.check("bob", "bob-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(
             counter.load(Ordering::Relaxed),
             4,
@@ -679,10 +773,14 @@ mod tests {
         );
 
         drop(held);
-        assert_eq!(task.await, BasicVerdict::Valid);
+
+        assert_eq!(task.await, BasicVerdict::Valid { read_only: false });
         assert_eq!(counter.load(Ordering::Relaxed), 1);
 
-        assert_eq!(auth.check("alice", "alice-pw").await, BasicVerdict::Valid);
+        assert_eq!(
+            auth.check("alice", "alice-pw").await,
+            BasicVerdict::Valid { read_only: false }
+        );
         assert_eq!(
             counter.load(Ordering::Relaxed),
             2,

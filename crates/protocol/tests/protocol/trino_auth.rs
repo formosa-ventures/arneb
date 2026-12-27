@@ -11,6 +11,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use arneb_catalog::CatalogManager;
+use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
 use arneb_connectors::ConnectorRegistry;
 use arneb_protocol::{CredentialSource, ScramVerifier, TrinoConfig, TrinoServer, UserCredentials};
 
@@ -33,13 +34,22 @@ fn creds() -> Arc<dyn CredentialSource> {
 async fn start(auth: Option<Arc<dyn CredentialSource>>) -> (String, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let catalog = Arc::new(MemoryCatalog::new());
+    catalog.register_schema("default", Arc::new(MemorySchema::new()));
+    let catalogs = CatalogManager::new("memory", "default");
+    catalogs.register_catalog("memory", catalog.clone());
+    let registry = ConnectorRegistry::new();
+    registry.register(
+        "memory",
+        Arc::new(MemoryConnectorFactory::new(catalog, "default")),
+    );
     let server = TrinoServer::new(
         TrinoConfig {
             bind_address: format!("127.0.0.1:{port}"),
             ..TrinoConfig::default()
         },
-        Arc::new(CatalogManager::new("memory", "default")),
-        Arc::new(ConnectorRegistry::new()),
+        Arc::new(catalogs),
+        Arc::new(registry),
     )
     .with_password_auth(auth)
     .unwrap();
@@ -403,4 +413,37 @@ async fn trino_basic_refuses_a_web_session_token_as_the_password() {
         list_queries(&base, "alice", "alice-pw").await,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn trino_refuses_writes_with_a_read_only_token() {
+    let source = Arc::new(TokenSource::new(&[("alice", "alice-pw")]));
+    let (base, _) = start(Some(source.clone())).await;
+    let token = source.issue_read_only("alice");
+    let run = |password: String, sql: &'static str| {
+        let base = base.clone();
+        async move {
+            let user = ("alice", password.as_str());
+            let resp = client()
+                .post(format!("{base}/v1/statement"))
+                .basic_auth(user.0, Some(user.1))
+                .body(sql)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{sql}");
+            drain(resp.json().await.unwrap(), user).await
+        }
+    };
+    const CREATE: &str = "CREATE TABLE memory.default.ro_t AS SELECT 1 AS x";
+    let refused = run(token.clone(), CREATE).await;
+    assert_eq!(
+        refused["error"]["errorName"], "PERMISSION_DENIED",
+        "{refused}"
+    );
+    assert!(run("alice-pw".into(), CREATE).await["error"].is_null());
+    let drop = run(token.clone(), "DROP TABLE memory.default.ro_t").await;
+    assert_eq!(drop["error"]["errorName"], "PERMISSION_DENIED", "{drop}");
+    let read = run(token, "SELECT x FROM memory.default.ro_t").await;
+    assert!(read["error"].is_null(), "{read}");
 }

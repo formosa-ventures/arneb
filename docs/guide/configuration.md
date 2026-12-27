@@ -139,7 +139,7 @@ runs the in-binary defaults.
 | Parallel final aggregate | on | `ARNEB_PARALLEL_FINAL_AGG=0` | Hash-partitions the final aggregate across workers instead of a single-partition merge. |
 | Partial aggregate over a join | on | `ARNEB_PARTIAL_AGG_OVER_JOIN=0` | Runs the partial aggregate inside the join's fragment, so each join task sends its aggregated partials instead of every joined row through the exchange (`SELECT count(*)` over a lineitem self-join at SF1: 1.8 billion rows → 1 per task; worker memory 2.7 GB → 0.2 GB). |
 | Flight connection runtime | on | `ARNEB_FLIGHT_IO_THREADS=0` | Outbound Flight connections (exchange reads, task submission, heartbeats) live on a small runtime of their own, so a busy execution runtime cannot make an h2 keep-alive fail a healthy exchange (#512, #530). `0` opens and drives them on the caller's (execution) runtime with no hand-off, as before #530, so both paths can be compared on one image (#557: TPC-H q18 at SF30). It is a switch for A/B runs, not a tuning knob. A value that is not a number keeps the default and logs a warning on `arneb::config`, where the effective value is logged at startup. |
-| ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (DOUBLE)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
+| ROLLUP pre-aggregation | on | `ARNEB_ROLLUP_PARTIAL_AGG=0` | On a cluster, a `GROUP BY ROLLUP` whose aggregates are all `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` (not of a DECIMAL wider than 20 digits)/`BOOL_AND`/`BOOL_OR` first aggregates by all of its keys, split into partial and final steps across the workers. Every rollup level is then computed from those groups in one task, instead of every input row being sent to that task for each level. A `DISTINCT` aggregate keeps the single-task path. |
 | Aggregate pre-size | on | `ARNEB_AGG_PRESIZE=0` | Sizes hash-aggregate tables from the planner's group estimate (capped) to avoid rehash cascades. |
 | Adaptive aggregate pre-size | on | `ARNEB_AGG_PRESIZE_ADAPTIVE=0` | Exact final-from-partials sizing plus data-driven partial growth for high-cardinality `GROUP BY`. |
 | Data-parallel scan | on | `ARNEB_DATA_PARALLEL_SCAN=0` | Splits a fact-table scan across all workers (M×N fan-out) instead of one worker per table. |
@@ -147,6 +147,7 @@ runs the in-binary defaults.
 | Broadcast build cap | `1000000000` bytes | `ARNEB_BROADCAST_MAX_BUILD_BYTES=<bytes>` (`0` disables broadcast) | Largest estimated build side that is broadcast rather than hash-partitioned. |
 | Scan batch size | `16384` rows | `ARNEB_SCAN_BATCH_SIZE=<rows>` | Arrow batch size for file and Hive scans; larger amortises per-batch overhead at the cost of in-flight memory. |
 | Scan back-pressure | on | `ARNEB_SCAN_BACKPRESSURE=0` (or `false`, `off`, `no`) | A Parquet split whose read buffer does not fit in the query's memory pool waits until another split of the same scan reads a batch or finishes, instead of being counted past the cap. Each scan always reads at least one split, and a split that has waited 5 s with no progress from the others is let in anyway (logged on `arneb::mem`). Under a per-query cap the scans' share of the pool stays within the cap plus one row group per scan running at once; without pressure nothing waits. |
+| Channel back-pressure | on | `ARNEB_CHANNEL_BACKPRESSURE=0` (or `false`, `off`, `no`) | Batches waiting in the channels between operators inside a node (the merge of a scan's partitions, the shuffle in front of a partitioned join) are counted on the query's memory pool until the next operator takes them. When the pool is full and a channel already holds a batch, the operator feeding it waits until that batch is taken. An empty channel always takes one batch, and a batch that has waited 5 s without its channel being read is let in anyway (logged on `arneb::mem`); those batches are not counted on the pool, so they never take room from an operator that cannot spill, and each channel holds at most about one batch past the cap. Without a memory limit nothing is counted or waits. `0` sends a batch the pool has no room for at once, uncounted. |
 | Global sort mode | `sort` | `ARNEB_SORT_MODE=merge` | Opt in to parallel, per-partition sorting followed by a streaming global merge for multi-partition `ORDER BY` on column keys. Single-partition input and other sort expressions use the original global sort. Sort concurrency is capped by available CPUs, and finite-limit TopK rewrites take precedence. See [merge mode memory requirements](#merge-mode-memory-requirements) below. The mode is read once per process. To see the effective value in `arneb sql`, enable `RUST_LOG=arneb::config=info`. |
 | Streaming hash probe | on | `ARNEB_STREAM_HASH_PROBE=0` (an empty value also turns it off) | Probes a shared Single-build hash join one batch at a time to avoid buffering the whole probe side. |
 | Probe prefetch | on | `ARNEB_PROBE_PREFETCH=0` | Hash-join probe prefetches the bucket a few rows ahead (CPU hint, no effect on results). |
@@ -236,6 +237,7 @@ read_only          = true
 | `idle_timeout_secs` | `ARNEB_AGENT_IDLE_TIMEOUT_SECS` | 600 | Idle time before a statement is reaped |
 | `max_scan_bytes` | `ARNEB_AGENT_MAX_SCAN_BYTES` | 0 (off) | Scan-byte budget of every statement: one whose table scans are estimated (from table statistics, as `explain` reports `estimated_scan_bytes`) to read more is refused with `exceeded_scan_budget` before it is admitted. Also the ceiling for a request's own `max_scan_bytes` |
 | `read_only` | `ARNEB_AGENT_READ_ONLY` | `false` | Run every agent statement (`/api/v2/statements` and `/mcp`) read-only: writes fail with `forbidden`, whatever the access rules allow. A request can also ask for `read_only` on its own |
+| `audit_statements` | `ARNEB_AGENT_AUDIT_STATEMENTS` | `off` | Record agent statements in the [audit log](#audit-log): `off`, `writes` or `all`. See [Agent guardrails](#agent-guardrails) |
 
 All values must be greater than 0, `default_max_rows <= max_rows`,
 `default_page_bytes <= max_page_bytes`,
@@ -267,6 +269,23 @@ for the request fields:
   `agent=<client name>` unless the call names an `agent`) are shown in
   `system.runtime.queries`, the queries API and `query.cancel` audit
   entries.
+- **Audited statements.** With `audit_statements`, agent statements are
+  recorded in the [audit log](#audit-log) as `statement.run`: who ran which
+  SQL, with which tags, and how it ended. `writes` records every statement
+  that does not only read (SQL that does not parse included), `all` also
+  records queries, table samples and profiles. Statements over pgwire and
+  Trino are not recorded.
+  - The record is synced to disk before the statement runs. If it cannot be
+    written, the statement fails with `audit_unavailable` and does not run.
+  - The outcome is added right after the statement ends, so a client may see
+    the result a moment before the log does. A statement still running when
+    the server stops is `interrupted`.
+  - Each audited statement costs two synced writes and one of the log's
+    `max_entries`. Raise that before using `all` on a busy server, or
+    statements push out the entries of manage actions.
+  - The SQL is kept as sent (cut at 16 KiB), literals included. Managers can
+    read it, and users their own.
+  - Nothing is recorded under `[auth] type = "none"`.
 
 A catalog, schema or table listing returns `default_max_rows` names unless
 the request passes `limit`, which must be in `1..=max_rows`.
@@ -389,12 +408,14 @@ first on the node with the most data. Start around 0.5–0.8 × the node's
 spill budget. Parquet scans cannot spill: when the query is at its limit they
 read fewer splits at once instead of failing, down to one split per scan, so
 a query can go past the limit by about one row group per scan running at
-once (see `ARNEB_SCAN_BACKPRESSURE` above).
+once (see `ARNEB_SCAN_BACKPRESSURE` above). Batches waiting between
+operators are counted too; under the limit their producers wait, and each
+channel can hold one uncounted batch past it (see `ARNEB_CHANNEL_BACKPRESSURE`).
 
 S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
 moves them to a separate runtime, so a response body keeps arriving while
 the query's execution is busy. It is a switch for one known problem (S3
-reads failing because execution stalled for a minute or more, #542) and
+reads failing because execution stalled for a minute or more, #542, fixed in v0.3.5) and
 for A/B runs, not a tuning knob: on 2-CPU SF30 nodes the separate runtime
 made execution stalls about five times as frequent and q23a about 7%
 slower, with 1, 2 or 4 threads alike. With it on, a body the scan has not read yet is
@@ -510,11 +531,37 @@ ORDER BY created DESC;
 | `rows` | Rows returned, once finished |
 | `created`, `started`, `end` | Timestamps (UTC) |
 | `error_message` | Why it failed, including statement timeouts and admission refusals |
-| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. Agent API statements and MCP tool calls set them (see [Agent Query API](#agent-query-api)) |
+| `tags` | The client's query tags as `key=value` pairs in key order, joined by commas (`agent=claude-code,task=report`); `NULL` without tags. See [Query tags](#query-tags) |
 
 The Web UI's query list (`/api/v1/queries`) shows the same history.
 `system.runtime.queries` is a snapshot taken when the statement starts, and
 it cannot be joined with other catalogs' tables.
+
+### Query tags
+
+A client can say who it is and what a query is for. The tags are shown in
+`system.runtime.queries`, the queries API and the audit entry of a kill
+(`query.cancel`):
+
+| Client | How it sets tags |
+|---|---|
+| `/api/v2/statements` | The request's [`tags`](/guide/http-api#submit-and-poll) |
+| MCP | `submit_query`'s `tags`; `agent=<client name>` unless the call names an `agent` |
+| pgwire | `SET arneb.query_tags = 'agent=claude-code,task=report'`. The connection's `application_name` (also with `SET`) is the tag `application_name` |
+| Trino | `X-Trino-Client-Tags` (`trino --client-tags agent=claude-code,etl`); an entry without `=` gets the value `true`. `X-Trino-Source` is the tag `source` |
+
+```sql
+SELECT query_id, "user", tags FROM system.runtime.queries WHERE tags LIKE '%agent=claude-code%';
+```
+
+- At most 16 tags; keys of 1 to 64 ASCII letters, digits, `_`, `-` or `.`;
+  values of 1 to 256 bytes. `SET arneb.query_tags` and the agent API refuse
+  anything else. Trino headers and startup parameters never make a query
+  fail: other characters become `_`, and what is too long or too many is cut.
+- A pgwire session keeps its tags until it sets or resets them (`RESET ALL`
+  included).
+- Clients choose their own tags, so use them to find queries, not to decide
+  who may do what.
 
 ## Table Registration
 
@@ -586,7 +633,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), a PostgreSQL database or a MySQL server:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database or a MySQL server:
 
 ```toml
 [[catalogs]]
@@ -605,9 +652,14 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"postgresql"` or `"mysql"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"` or `"mysql"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
+
+An Iceberg REST catalog takes `uri` (required), `warehouse`,
+`oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
+(or a bearer token) in `user` and `password`, and a `storage` override like a
+Hive catalog. See [REST Catalog](/connectors/iceberg#rest-catalog).
 
 A PostgreSQL catalog takes `connection_url`, `user`, `password` and the pool/split
 knobs `max_connections`, `split_min_rows`, `max_splits`,
@@ -629,8 +681,9 @@ password = "arneb"
 ```
 
 A MySQL catalog takes the same fields except `unconstrained_numeric_scale`
-and `join_pushdown_enabled` (see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown) and
-[TopN pushdown](/connectors/mysql#topn-pushdown) for its two switches). Its
+(see [MySQL aggregate pushdown](/connectors/mysql#aggregate-pushdown),
+[TopN pushdown](/connectors/mysql#topn-pushdown) and
+[join pushdown](/connectors/mysql#join-pushdown) for its three switches; join pushdown is off by default). Its
 `connection_url` (`mysql://host:port`) must not carry the password, and its
 schemas are the server's databases, so set `default_schema`. See
 [MySQL](/connectors/mysql).
@@ -641,7 +694,7 @@ they are added, changed and dropped through
 [`/api/v2/catalog-configs`](/guide/http-api#catalogs) without a restart.
 Workers ignore `[[catalogs]]` and receive the catalogs from the coordinator,
 together with its default catalog and schema and with its global `[storage]`
-merged into each Hive catalog, so a worker needs no catalog or storage
+merged into each Hive and Iceberg catalog, so a worker needs no catalog or storage
 config of its own.
 
 **Default catalog.** Unqualified table names resolve in the default catalog
@@ -1071,7 +1124,7 @@ the source of truth from the config file to the [state store](#state):
   change, and a pull when its heartbeat shows it is behind (after it starts,
   after a missed push, after a coordinator restart). The set carries the
   coordinator's default catalog and schema, which the worker uses for a
-  table named without a catalog or schema, and each Hive catalog arrives
+  table named without a catalog or schema, and each Hive or Iceberg catalog arrives
   with the coordinator's global `[storage]` already merged in, so the
   worker reads object storage with the coordinator's settings and keys (a
   worker whose own `[storage]`, for example IAM-only, differed now uses the
@@ -1100,7 +1153,7 @@ the source of truth from the config file to the [state store](#state):
   shape; a mistyped URL with no password, such as `?sslmod=require`,
   does not stop the start, its catalog fails to build with a WARN),
   an S3 `secret_access_key` or an Azure `access_key`, including the global `[storage]` keys merged into
-  every Hive catalog. The error names each catalog and field (never the
+  every Hive and Iceberg catalog. The error names each catalog and field (never the
   value). The check runs before anything is stored, on every catalog that
   would be served (built or not): on a first start, removing the secret
   from `[[catalogs]]` and restarting is enough; a secret already in the
@@ -1137,7 +1190,8 @@ the source of truth from the config file to the [state store](#state):
   no rules**, not only after a runtime change.
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
-  database, user or parameters of `connection_url`, the `metastore_uri`, or
+  database, user or parameters of `connection_url`, the `metastore_uri`,
+  an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.
 - **Downgrading.** An older binary reads the new state file, but its next
@@ -1256,7 +1310,8 @@ retention_days = 90      # ARNEB_AUDIT_RETENTION_DAYS; 0 = no age limit
 ```
 
 Under `[auth] type = "password"`, the coordinator records every audited
-action (token issue and revoke, and the manage actions) as JSON lines in
+action (token issue and revoke, the manage actions and, with
+[`audit_statements`](#agent-guardrails), agent statements) as JSON lines in
 `<state file name>.audit.jsonl`, in the directory of [`[state] path`](#state)
 and named after its full file name (`/var/lib/arneb/prod.json` →
 `/var/lib/arneb/prod.json.audit.jsonl`), mode `0600`. A log under the

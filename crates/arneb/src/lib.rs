@@ -19,6 +19,12 @@
 //! # }
 //! ```
 //!
+//! [`Connection::open`] opens a database in a directory instead: the
+//! tables `CREATE TABLE` and the other writes make are kept there as
+//! Parquet files plus a manifest, and are there again the next time it is
+//! opened. See [`Connection::open`] for its format, locking and crash
+//! safety.
+//!
 //! With the `blocking` feature, [`blocking::Connection`] offers the same
 //! calls without async, over a private runtime.
 //!
@@ -28,6 +34,7 @@
 
 #![warn(missing_docs)]
 
+mod database;
 mod local;
 mod params;
 mod roots;
@@ -190,29 +197,80 @@ impl Connection {
 
     /// [`Self::open_in_memory`] with `options`.
     pub fn open_in_memory_with(options: OpenOptions) -> Result<Self> {
+        Self::build(options, None)
+    }
+
+    /// Opens the database in the directory `path`, creating it when
+    /// nothing is there. `CREATE TABLE`, `CREATE TABLE ... AS SELECT`,
+    /// `INSERT`, `DELETE` and `DROP TABLE` change its tables, and each
+    /// change is on disk when the statement returns: the tables are there
+    /// again the next time the database is opened, by this process or
+    /// another.
+    ///
+    /// The directory holds one directory of Parquet files per table under
+    /// `data/`, plus `manifest.json`, which lists each table's columns and
+    /// files. A write adds a new Parquet file and then replaces the
+    /// manifest with a rename, so a crash at any point leaves the database
+    /// as it was before the statement or after it: never a table without
+    /// its rows, nor rows a failed statement wrote. Files no manifest lists
+    /// (from such a crash, or replaced by `DELETE` and `DROP TABLE`) are
+    /// deleted when the database is next opened or closed, not before (a
+    /// query may still be reading them): a writer kept open for long that
+    /// rewrites tables again and again grows the directory until then.
+    ///
+    /// One connection may have a database open to write it, or any number
+    /// with [`OpenOptions::with_read_only`], but not both: opening fails at
+    /// once with [`Error::Invalid`] while another connection or process
+    /// holds it. Clones of the connection share it; a `DELETE ... WHERE`
+    /// that another clone's write to the same table overtakes (between
+    /// reading the rows that stay and committing) fails rather than lose
+    /// that write's rows, and can be run again. A read-only open needs
+    /// read access only, so a database on a read-only mount opens. A
+    /// read-only open of a directory with no database fails, as does
+    /// opening a directory that holds other files.
+    ///
+    /// Tables registered with [`Self::register_batches`] and the files
+    /// registered with [`Self::register_parquet`] and
+    /// [`Self::register_csv`] are not kept: they last as long as the
+    /// connection.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::open_with(path, OpenOptions::default())
+    }
+
+    /// [`Self::open`] with `options`.
+    pub fn open_with(path: impl AsRef<std::path::Path>, options: OpenOptions) -> Result<Self> {
+        let db =
+            database::Database::open(path.as_ref(), options.read_only).map_err(Error::Invalid)?;
+        Self::build(options, Some(Arc::new(db)))
+    }
+
+    /// The directory of the database this connection opened, absolute;
+    /// `None` for an in-memory connection.
+    pub fn database_path(&self) -> Option<&std::path::Path> {
+        self.inner.tables.db.as_ref().map(|db| db.dir())
+    }
+
+    fn build(options: OpenOptions, db: Option<Arc<database::Database>>) -> Result<Self> {
         let storage = Arc::new(StorageRegistry::new());
-        let tables = Arc::new(LocalTables::new(Arc::new(FileConnectorFactory::new(
-            Arc::clone(&storage),
-        ))));
+        let tables = Arc::new(LocalTables::new(
+            &storage,
+            Arc::new(FileConnectorFactory::new(Arc::clone(&storage))),
+            db,
+        ));
         // Queries may read files directly (`read_parquet('x.parquet')`,
         // `FROM 'x.csv'`) and write them (`COPY ... TO`): embedded mode runs
         // in the caller's process with the caller's file access, so there
         // is no one else to gate. Read-only refuses the writes.
-        let resolver: Arc<dyn arneb_catalog::FileResolver> = match &options.file_roots {
-            None => Arc::new(FilesResolver::new(Arc::clone(&storage))),
-            Some(roots) => {
-                let roots = Arc::new(
-                    roots::Roots::new(roots)
-                        .map_err(|e| Error::Invalid(format!("file roots: {e}")))?,
-                );
-                let each = Arc::clone(&roots);
-                let files = FilesResolver::new(Arc::clone(&storage))
-                    .with_file_check(Arc::new(move |file: &str| each.check(file, "read")));
-                Arc::new(roots::RootedResolver::new(Arc::new(files), roots))
-            }
-        };
+        let mut files = FilesResolver::new(Arc::clone(&storage));
+        if let Some(roots) = &options.file_roots {
+            let roots =
+                roots::Roots::new(roots).map_err(|e| Error::Invalid(format!("file roots: {e}")))?;
+            files = files.with_file_check(Arc::new(move |path: &str, verb: &str| {
+                roots.check(path, verb)
+            }));
+        }
         let catalogs = CatalogManager::new(local::CATALOG, local::SCHEMA)
-            .with_file_resolver(resolver, None)
+            .with_file_resolver(Arc::new(files), None)
             .with_file_writes(true)
             .with_read_only(options.read_only);
         catalogs.register_catalog(local::CATALOG, tables.catalog());
@@ -241,8 +299,9 @@ impl Connection {
     ///
     /// Queries (`SELECT`, `WITH`, set operations, `VALUES`) and `EXPLAIN`
     /// run as on the server. DDL and DML (`CREATE TABLE`, CTAS, `INSERT`,
-    /// `DELETE`, `DROP TABLE`) write in-memory tables of this connection;
-    /// files are added with [`Self::register_parquet`] and
+    /// `DELETE`, `DROP TABLE`) write the tables of the database
+    /// [`Self::open`] opened, or in-memory tables of this connection
+    /// without one; files are added with [`Self::register_parquet`] and
     /// [`Self::register_csv`].
     pub async fn sql(&self, sql: &str) -> Result<QueryResult> {
         let mut cancelled = self.inner.cancel.subscribe();
@@ -352,13 +411,13 @@ impl Connection {
         self.inner.cancel.send_modify(|generation| *generation += 1);
     }
 
-    /// The names of the tables registered on this connection (in-memory
-    /// tables and registered files), sorted.
+    /// The names of the tables of this connection (in-memory tables, the
+    /// open database's tables and registered files), sorted.
     pub async fn tables(&self) -> Vec<String> {
         self.inner.tables.schema().table_names().await
     }
 
-    /// The columns of the registered table `name`, as an Arrow schema.
+    /// The columns of the table `name`, as an Arrow schema.
     /// Fails with [`Error::Invalid`] when no table has that name.
     pub async fn table_schema(&self, name: &str) -> Result<SchemaRef> {
         let table = self
@@ -426,9 +485,8 @@ impl Connection {
     /// Registers the CSV file at `path` as the table `name`. The first line
     /// names the columns; their types are inferred from the first 8 MiB.
     pub async fn register_csv(&self, name: &str, path: &str) -> Result<()> {
-        let uri = absolute(path);
         let columns = self
-            .csv_columns(&uri)
+            .csv_columns(path)
             .await
             .map_err(|e| Error::Invalid(format!("register_csv({name}, {path}): {e}")))?;
         self.register_file(name, path, FileFormat::Csv, Some(columns))
@@ -446,7 +504,7 @@ impl Connection {
         self.inner
             .tables
             .files
-            .register_table(name, &absolute(path), format, columns)
+            .register_table(name, path, format, columns)
             .await
             .map_err(|e| Error::Invalid(format!("cannot register {name} ({path}): {e}")))
     }
@@ -495,13 +553,17 @@ impl Connection {
         columns_of(&arrow::datatypes::Schema::new(fields))
     }
 
-    /// Fails when `name` is taken by a table of the other kind: in-memory
-    /// tables and registered files share one namespace.
+    /// Fails when `name` is taken by a table of another kind: in-memory
+    /// tables, database tables and registered files share one namespace.
     async fn check_free(&self, name: &str, kind: Kind) -> Result<()> {
         let tables = &self.inner.tables;
-        let taken = match kind {
-            Kind::Memory => tables.has_file_table(name).await.then_some("file"),
-            Kind::File => tables.has_memory_table(name).then_some("in-memory"),
+        let taken = if tables.has_db_table(name) {
+            Some("database")
+        } else {
+            match kind {
+                Kind::Memory => tables.has_file_table(name).await.then_some("file"),
+                Kind::File => tables.has_memory_table(name).then_some("in-memory"),
+            }
         };
         match taken {
             Some(other) => Err(Error::Invalid(format!(
@@ -740,16 +802,4 @@ fn columns_of(schema: &arrow::datatypes::Schema) -> Result<Vec<ColumnInfo>, Stri
             })
         })
         .collect()
-}
-
-/// `path` with a relative local path made absolute against the current
-/// directory; URIs and absolute paths are unchanged.
-fn absolute(path: &str) -> String {
-    if path.contains("://") || path.starts_with('/') {
-        return path.to_string();
-    }
-    match std::env::current_dir() {
-        Ok(dir) => format!("{}/{path}", dir.display()),
-        Err(_) => path.to_string(),
-    }
 }

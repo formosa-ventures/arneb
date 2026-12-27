@@ -13,6 +13,7 @@ pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for Log {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(buf);
+
         Ok(buf.len())
     }
 
@@ -31,6 +32,7 @@ pub(super) fn capture() -> Option<Log> {
     // Other tests can register these same tracing callsites concurrently.
     // Isolate the subscriber without linking another protocol test binary.
     const CHILD: &str = "ARNEB_TEST_FLIGHT_PROFILE_CHILD";
+
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
@@ -39,11 +41,13 @@ pub(super) fn capture() -> Option<Log> {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);
+
         assert!(
             result.status.success() && stdout.contains("1 passed"),
             "{stdout}\n{}",
             String::from_utf8_lossy(&result.stderr)
         );
+
         return None;
     }
 
@@ -61,7 +65,9 @@ pub(super) fn capture() -> Option<Log> {
 
 fn profile_event<'a>(logs: &'a str, name: &str, id: QueryId) -> &'a str {
     let id = format!("query_id={id}");
-    let mut events = logs.lines().filter(|l| l.contains(name) && l.contains(&id));
+    let mut events = logs
+        .lines()
+        .filter(|l: &&str| l.contains(name) && l.contains(&id));
     let line = events
         .next()
         .unwrap_or_else(|| panic!("missing {name} for {id}: {logs}"));
@@ -99,10 +105,13 @@ async fn completed_statements_report_rows_queue_and_peak() {
     let pg_pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let tracker = Arc::new(QueryTracker::new());
 
-    let port = crate::support::pg_server(crate::support::empty_state(), |s| {
-        s.with_memory_pool(pg_pool.clone())
-            .with_query_tracker(tracker.clone())
-    })
+    let port = crate::support::pg_server(
+        crate::support::empty_state(),
+        |s: arneb_protocol::ProtocolServer| {
+            s.with_memory_pool(pg_pool.clone())
+                .with_query_tracker(tracker.clone())
+        },
+    )
     .await;
     let pg = crate::support::pg_connect(port, "user=reader").await;
 
@@ -133,7 +142,7 @@ async fn completed_statements_report_rows_queue_and_peak() {
             event
                 .split_whitespace()
                 .rev()
-                .find_map(|s| s.strip_prefix(key))
+                .find_map(|s: &str| s.strip_prefix(key))
         };
 
         assert_eq!(field("protocol=").unwrap().trim_matches('"'), protocol);
@@ -154,6 +163,7 @@ async fn completed_statements_report_rows_queue_and_peak() {
             assert_eq!(field("rows="), Some("1"));
         } else {
             let completion = profile_event(&logs, "FlightSqlQuery", id);
+
             assert!(completion.contains(&format!("queue_ms={queue} ")));
             assert!(field("planning_ms=").is_some());
         }
@@ -167,7 +177,7 @@ async fn completed_statements_report_rows_queue_and_peak() {
             format!("arneb_protocol_rows_total{{protocol=\"{protocol}\"}} 1"),
             format!("arneb_protocol_query_duration_seconds_count{{protocol=\"{protocol}\",outcome=\"finished\"}} 1"),
         ] {
-            assert!(metrics.lines().any(|l| l == line), "{line}");
+            assert!(metrics.lines().any(|l: &str| l == line), "{line}");
         }
     }
 }
@@ -181,9 +191,10 @@ async fn bound_errors_redact_values_and_report_sqlstate() {
     arneb_common::metrics::set_slow_query_threshold(Some(Duration::from_millis(1)));
 
     let tracker = Arc::new(QueryTracker::new());
-    let port = crate::support::pg_server(crate::support::empty_state(), |s| {
-        s.with_query_tracker(tracker.clone())
-    })
+    let port = crate::support::pg_server(
+        crate::support::empty_state(),
+        |s: arneb_protocol::ProtocolServer| s.with_query_tracker(tracker.clone()),
+    )
     .await;
     let pg = crate::support::pg_connect(port, "user=reader").await;
     let (channel, flight) = flight_client(engine()).await;
@@ -200,6 +211,7 @@ async fn bound_errors_redact_values_and_report_sqlstate() {
     .unwrap();
 
     let info = stmt.execute().await.unwrap();
+
     // The wait for DoGet counts toward the slow-query threshold.
     tokio::time::sleep(Duration::from_millis(5)).await;
     read_stream_error(&mut client, info).await;
@@ -212,6 +224,7 @@ async fn bound_errors_redact_values_and_report_sqlstate() {
         ("FlightSqlQuery", "flight_sql", &flight),
     ] {
         let failed = tracker.list_queries(Some(QueryState::Failed));
+
         assert_eq!(failed.len(), 1);
         let entry = &failed[0];
 
@@ -223,24 +236,26 @@ async fn bound_errors_redact_values_and_report_sqlstate() {
             .starts_with("bound query failed ("));
 
         let event = profile_event(&logs, name, entry.query_id);
+
         assert!(event.contains("outcome=\"failed\""), "{event}");
         assert!(event.contains("sqlstate=\"22012\""), "{event}");
 
         let line =
             format!("arneb_protocol_queries_total{{protocol=\"{protocol}\",outcome=\"failed\"}} 1");
-        assert!(metrics.lines().any(|l| l == line), "{line}");
+        assert!(metrics.lines().any(|l: &str| l == line), "{line}");
     }
 
     let id = flight.list_queries(Some(QueryState::Failed))[0].query_id;
     let slow = profile_event(&logs, "arneb::slow_query", id);
+
     assert!(
         slow.contains("protocol=\"flight_sql\"") && slow.contains(sql),
         "{slow}"
     );
     assert!(!logs
         .lines()
-        .filter(|l| l.contains("arneb::slow_query"))
-        .any(|l| l.contains(SECRET)));
+        .filter(|l: &&str| l.contains("arneb::slow_query"))
+        .any(|l: &str| l.contains(SECRET)));
 }
 
 #[tokio::test]
@@ -252,10 +267,13 @@ async fn cancelled_statements_keep_the_first_terminal_outcome() {
     let admission = AdmissionController::new(1, 1);
     let held = admission.admit("test").unwrap().wait().await;
     let tracker = Arc::new(QueryTracker::new());
-    let port = crate::support::pg_server(crate::support::empty_state(), |s| {
-        s.with_admission(Some(admission.clone()))
-            .with_query_tracker(tracker.clone())
-    })
+    let port = crate::support::pg_server(
+        crate::support::empty_state(),
+        |s: arneb_protocol::ProtocolServer| {
+            s.with_admission(Some(admission.clone()))
+                .with_query_tracker(tracker.clone())
+        },
+    )
     .await;
     let pg = crate::support::pg_connect(port, "user=reader").await;
 
@@ -272,6 +290,7 @@ async fn cancelled_statements_keep_the_first_terminal_outcome() {
     // The tracker wins the race with the protocol's error path.
     let queued = tracker.list_queries(Some(QueryState::Queued));
     let pg_id = queued[0].query_id;
+
     assert_eq!(queued[0].sql, sql);
 
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -279,6 +298,7 @@ async fn cancelled_statements_keep_the_first_terminal_outcome() {
     drop(held);
 
     let err = waiting.await.unwrap().unwrap_err();
+
     assert_eq!(err.code().unwrap().code(), "57014");
 
     let (channel, flight) = flight_client(engine()).await;
@@ -293,6 +313,7 @@ async fn cancelled_statements_keep_the_first_terminal_outcome() {
     let flight_id = flight.list_queries(Some(QueryState::Cancelled))[0].query_id;
     let logs = log.text();
     let slow = profile_event(&logs, "arneb::slow_query", pg_id);
+
     assert!(
         slow.contains("protocol=\"pgwire\"") && slow.contains(sql),
         "{slow}"
@@ -311,6 +332,7 @@ async fn cancelled_statements_keep_the_first_terminal_outcome() {
         ),
     ] {
         let event = profile_event(&logs, name, id);
+
         assert!(
             event.contains("outcome=\"cancelled\"") && event.contains(code),
             "{event}"
@@ -319,14 +341,15 @@ async fn cancelled_statements_keep_the_first_terminal_outcome() {
         let line = format!(
             "arneb_protocol_queries_total{{protocol=\"{protocol}\",outcome=\"cancelled\"}} 1"
         );
-        assert!(metrics.lines().any(|l| l == line), "{line}");
+        assert!(metrics.lines().any(|l: &str| l == line), "{line}");
     }
 }
 
 #[tokio::test]
 async fn catalog_fallback_logs_only_the_template() {
     let Some(log) = capture() else { return };
-    let port = crate::support::pg_server(crate::support::empty_state(), |s| s).await;
+    let port =
+        crate::support::pg_server(crate::support::empty_state(), std::convert::identity).await;
     let pg = crate::support::pg_connect(port, "user=reader").await;
 
     let sql = "SELECT * FROM information_schema.tables WHERE table_name ~~ $1 ESCAPE '\\'";
@@ -337,11 +360,11 @@ async fn catalog_fallback_logs_only_the_template() {
     let logs = log.text();
     let mut fallbacks = logs
         .lines()
-        .filter(|l| l.contains("answered with the fixed result"))
+        .filter(|l: &&str| l.contains("answered with the fixed result"))
         .peekable();
     assert!(fallbacks.peek().is_some(), "{logs}");
     assert!(
-        fallbacks.all(|l| l.contains("table_name ~~ $1") && !l.contains(SECRET)),
+        fallbacks.all(|l: &str| l.contains("table_name ~~ $1") && !l.contains(SECRET)),
         "{logs}"
     );
 }

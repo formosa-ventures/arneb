@@ -18,7 +18,7 @@ use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::metrics::{FlightPhase, FLIGHT_SQL};
 use arneb_engine::{Engine, ReadQuery, Session};
 use arneb_scheduler::QueryState;
-use arrow_flight::sql::{Any, ProstMessageExt, TicketStatementQuery};
+use arrow_flight::sql::{ProstMessageExt, TicketStatementQuery};
 use arrow_flight::{
     CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData, FlightDescriptor,
     FlightEndpoint, FlightInfo, Ticket,
@@ -37,7 +37,7 @@ use uuid::Uuid;
 pub struct Limits {
     /// Maximum outstanding queries across all users.
     pub max_queries: usize,
-    /// Maximum outstanding queries for one user.
+    /// Maximum outstanding queries per authenticated user or anonymous connection.
     pub per_user: usize,
     /// How long a client has to start DoGet.
     pub claim_timeout: Duration,
@@ -60,7 +60,7 @@ impl Default for Limits {
 }
 
 /// Map engine failures at planning, execution startup and stream delivery.
-pub fn execution_status(error: ArnebError) -> Status {
+fn execution_status(error: ArnebError) -> Status {
     let state = error.sqlstate();
     let code = match (&error, state) {
         (ArnebError::Execution(ExecutionError::WorkerLost { .. }), _) | (_, "58030") => {
@@ -94,7 +94,7 @@ async fn demand(
     let _timer = FlightPhase::Demand.timer();
     timeout(idle, requests.recv())
         .await
-        .map_err(|_| Status::deadline_exceeded("result stream idle"))?
+        .map_err(|_: tokio::time::error::Elapsed| Status::deadline_exceeded("result stream idle"))?
         .ok_or_else(|| Status::cancelled("client disconnected"))
 }
 
@@ -142,6 +142,7 @@ pub struct FlightQueries {
     engine: Engine,
     limits: Limits,
     registry: Arc<Mutex<Registry>>,
+    anonymous: bool,
     scope: Option<SessionId>,
     revoked: Option<watch::Receiver<()>>,
     timeout: Option<Duration>,
@@ -163,7 +164,7 @@ fn lookup<'a>(
 ) -> Result<&'a mut Entry, Status> {
     let caller = user(session)?;
     let unknown = || Status::not_found("unknown or expired result");
-    let key = Uuid::from_slice(&ticket.statement_handle).map_err(|_| unknown())?;
+    let key = Uuid::from_slice(&ticket.statement_handle).map_err(|_: uuid::Error| unknown())?;
     let entry = registry.entries.get_mut(&key).ok_or_else(unknown)?;
 
     if caller != entry.owner || scope != entry.scope {
@@ -179,7 +180,7 @@ async fn completion(mut done: Completion) -> Result<(), Status> {
     let result = done
         .wait_for(Option::is_some)
         .await
-        .map_err(|_| Status::internal("query task stopped"))?;
+        .map_err(|_: watch::error::RecvError| Status::internal("query task stopped"))?;
     result.as_ref().unwrap().clone()
 }
 
@@ -190,6 +191,7 @@ impl FlightQueries {
             engine: engine.clone(),
             limits,
             registry: Default::default(),
+            anonymous: false,
             scope: None,
             revoked: None,
             timeout: engine.statement_timeout(),
@@ -198,6 +200,7 @@ impl FlightQueries {
 
     fn scoped(&self, caller: &FlightSqlSession) -> Self {
         Self {
+            anonymous: caller.anonymous,
             scope: Some(caller.owner),
             revoked: Some(caller.revoked.clone()),
             timeout: match (caller.timeout, self.timeout) {
@@ -238,14 +241,22 @@ impl FlightQueries {
 
         let statement = {
             let mut registry = self.registry.lock().unwrap();
+
             if registry.closed {
                 return Err(Status::unavailable("Flight SQL is shutting down"));
             }
+
             if registry.entries.len() >= self.limits.max_queries
                 || registry
                     .entries
                     .values()
-                    .filter(|e| e.owner == owner)
+                    .filter(|e: &&Entry| {
+                        if self.anonymous {
+                            e.scope == self.scope
+                        } else {
+                            e.owner == owner
+                        }
+                    })
                     .count()
                     >= self.limits.per_user
             {
@@ -263,12 +274,13 @@ impl FlightQueries {
                 submitted,
                 &template,
                 Some(owner.to_owned()),
-                Box::new(move |_| {
+                Default::default(),
+                Box::new(move |_: &str| {
                     stop.send_replace(true);
                     Box::pin(async move {
                         completion(done)
                             .await
-                            .is_err_and(|s| s.code() == Code::Cancelled)
+                            .is_err_and(|s: Status| s.code() == Code::Cancelled)
                     })
                 }),
             );
@@ -302,7 +314,7 @@ impl FlightQueries {
         let mut revoked = self.revoked.clone();
         let deadline = self
             .timeout
-            .and_then(|duration| task.statement.submitted.checked_add(duration));
+            .and_then(|duration: Duration| task.statement.submitted.checked_add(duration));
         let session = session.clone();
 
         let span = task.statement.span();
@@ -317,7 +329,9 @@ impl FlightQueries {
                 };
                 let info = FlightInfo::new()
                     .try_with_schema(read.query.schema())
-                    .map_err(|_| Status::internal("could not encode result schema"))?
+                    .map_err(|_: arrow::error::ArrowError| {
+                        Status::internal("could not encode result schema")
+                    })?
                     .with_descriptor(descriptor)
                     .with_endpoint(
                         FlightEndpoint::new()
@@ -336,11 +350,9 @@ impl FlightQueries {
                     FLIGHT_SQL.pending.fetch_add(1, Ordering::Relaxed);
                 }
 
-                response
-                    .take()
-                    .unwrap()
-                    .send(Ok(info))
-                    .map_err(|_| Status::cancelled("client disconnected"))?;
+                response.take().unwrap().send(Ok(info)).map_err(
+                    |_: Result<FlightInfo, Status>| Status::cancelled("client disconnected"),
+                )?;
 
                 task.advance_to(QueryState::Running)?;
 
@@ -357,6 +369,7 @@ impl FlightQueries {
 
             let failure = result.as_ref().err().cloned();
             task.finish(result);
+
             if let (Some(sender), Some(error)) = (response, failure) {
                 let _ = sender.send(Err(error));
             }
@@ -367,7 +380,7 @@ impl FlightQueries {
         let mut guard = SubmissionGuard(Some(abort));
         let result = info
             .await
-            .map_err(|_| Status::internal("query task stopped"))?;
+            .map_err(|_: oneshot::error::RecvError| Status::internal("query task stopped"))?;
         guard.0.take();
         result
     }
@@ -380,9 +393,10 @@ impl FlightQueries {
     ) -> Result<stream::BoxStream<'static, Result<FlightData, Status>>, Status> {
         let mut registry = self.registry.lock().unwrap();
         let entry = lookup(&mut registry, session, ticket, self.scope)?;
+
         if entry
             .expires
-            .is_none_or(|expires| Instant::now() >= expires)
+            .is_none_or(|expires: Instant| Instant::now() >= expires)
         {
             return Err(Status::not_found("expired result"));
         }
@@ -398,7 +412,7 @@ impl FlightQueries {
         let (sender, requests) = mpsc::channel(1);
         claim
             .send(requests)
-            .map_err(|_| Status::not_found("result no longer available"))?;
+            .map_err(|_: Requests| Status::not_found("result no longer available"))?;
         let reader = Reader {
             sender,
             stop: entry.stop.clone(),
@@ -406,14 +420,16 @@ impl FlightQueries {
         };
 
         // A single request per poll keeps the encoder and coordinator backpressured.
-        Ok(stream::try_unfold(reader, |reader| async move {
+        Ok(stream::try_unfold(reader, |reader: Reader| async move {
             let (reply, frame) = oneshot::channel();
+
             if reader.sender.send(reply).await.is_ok() {
                 if let Ok(data) = frame.await {
                     return Ok(Some((data, reader)));
                 }
             }
             completion(reader.done.clone()).await?;
+
             Ok(None)
         })
         .boxed())
@@ -431,11 +447,8 @@ impl FlightQueries {
             return Err(bad());
         };
         let ticket = endpoint.ticket.as_ref().ok_or_else(bad)?;
-        let ticket = Any::decode(ticket.ticket.clone())
-            .map_err(|_| bad())?
-            .unpack::<TicketStatementQuery>()
-            .map_err(|_| bad())?
-            .ok_or_else(bad)?;
+        let ticket =
+            service::unpack::<TicketStatementQuery>(&ticket.ticket).map_err(|_: Status| bad())?;
 
         let done = {
             let mut registry = self.registry.lock().unwrap();
@@ -448,6 +461,7 @@ impl FlightQueries {
             Err(s) if s.code() == Code::Cancelled => CancelStatus::Cancelled,
             _ => CancelStatus::NotCancellable,
         };
+
         Ok(CancelFlightInfoResult::new(status))
     }
 
@@ -459,14 +473,15 @@ impl FlightQueries {
     async fn stop_queries(&self, owner: Option<SessionId>) {
         let pending = {
             let mut registry = self.registry.lock().unwrap();
+
             if owner.is_none() {
                 registry.closed = true;
             }
             registry
                 .entries
                 .values()
-                .filter(|entry| owner.is_none() || entry.scope == owner)
-                .map(|entry| {
+                .filter(|entry: &&Entry| owner.is_none() || entry.scope == owner)
+                .map(|entry: &Entry| {
                     entry.stop.send_replace(true);
                     entry.done.clone()
                 })
@@ -528,7 +543,7 @@ impl Running {
     fn advance_to(&mut self, state: QueryState) -> Result<Duration, Status> {
         self.statement
             .advance_to(state)
-            .map_err(|error| match error {
+            .map_err(|error: AdvanceError| match error {
                 AdvanceError::Cancelled => Status::cancelled("query cancelled"),
                 AdvanceError::Execution(error) => execution_status(error.into()),
             })
@@ -547,8 +562,11 @@ impl Running {
         let claim = async {
             let mut requests = timeout_at(expires, claimed)
                 .await
-                .map_err(|_| Status::deadline_exceeded("unclaimed ticket expired"))?
-                .map_err(|_| Status::cancelled("service closed"))?;
+                .map_err(|_: tokio::time::error::Elapsed| {
+                    Status::deadline_exceeded("unclaimed ticket expired")
+                })?
+                .map_err(|_: oneshot::error::RecvError| Status::cancelled("service closed"))?;
+
             // A stream can be claimed without the client polling it.
             let first = demand(&mut requests, limits.idle_timeout).await?;
             Ok::<_, Status>((requests, first))
@@ -572,7 +590,7 @@ impl Running {
         let count = Arc::new(AtomicU64::new(0));
         let rows = count.clone();
         let batches = batches
-            .inspect_ok(move |batch| {
+            .inspect_ok(move |batch: &arrow::record_batch::RecordBatch| {
                 rows.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
             })
             .map_err(execution_status);
@@ -588,10 +606,11 @@ impl Running {
             let bytes = frame.encoded_len();
             reply
                 .send(frame)
-                .map_err(|_| Status::cancelled("client disconnected"))?;
+                .map_err(|_: FlightData| Status::cancelled("client disconnected"))?;
 
             FLIGHT_SQL.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
             frame_number += 1;
+
             if frame_number == 2 {
                 FLIGHT_SQL.first_batch(self.statement.submitted.elapsed());
             }
@@ -604,9 +623,11 @@ impl Running {
             Ok(rows) => {
                 FLIGHT_SQL.rows.fetch_add(*rows, Ordering::Relaxed);
             }
+
             Err(s) if s.code() == Code::Cancelled => {
                 FLIGHT_SQL.cancelled.fetch_add(1, Ordering::Relaxed);
             }
+
             Err(s) if s.code() == Code::DeadlineExceeded => {
                 FLIGHT_SQL.timeouts.fetch_add(1, Ordering::Relaxed);
             }
@@ -617,8 +638,12 @@ impl Running {
         let sqlstate = result
             .as_ref()
             .err()
-            .and_then(|s| s.metadata().get("x-arneb-sqlstate"))
-            .and_then(|value| value.to_str().ok());
+            .and_then(|s: &Status| s.metadata().get("x-arneb-sqlstate"))
+            .and_then(
+                |value: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>| {
+                    value.to_str().ok()
+                },
+            );
 
         let bound = self.binding.take().is_some();
         let outcome = match &result {
@@ -634,11 +659,15 @@ impl Running {
         // Publish completion and free the quota together. Shutdown must see
         // the entry until the tracker has recorded its terminal state.
         let registry = self.registry.upgrade();
-        let mut entries = registry.as_ref().map(|r| r.lock().unwrap());
+        let mut entries = registry
+            .as_ref()
+            .map(|r: &Arc<Mutex<Registry>>| r.lock().unwrap());
+
         if let Some(registry) = &mut entries {
             registry.entries.remove(&self.key);
         }
-        self.finished.send_replace(Some(result.map(|_| ())));
+
+        self.finished.send_replace(Some(result.map(|_: u64| ())));
     }
 }
 
@@ -647,5 +676,28 @@ impl Drop for Running {
         if self.finished.borrow().is_none() {
             self.finish(Err(Status::cancelled("query task dropped")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_status_preserves_worker_and_memory_failures() {
+        let lost = ExecutionError::WorkerLost {
+            worker_id: "w1".into(),
+            address: "loopback".into(),
+            reason: "lost".into(),
+        };
+
+        assert_eq!(execution_status(lost.into()).code(), Code::Unavailable);
+
+        let full = ExecutionError::ResourceExhausted("query memory limit".into());
+
+        assert_eq!(
+            execution_status(full.into()).code(),
+            Code::ResourceExhausted
+        );
     }
 }

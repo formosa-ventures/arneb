@@ -19,7 +19,9 @@ impl FlightQueries {
         &self,
         work: impl std::future::Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
-        let deadline = self.timeout.and_then(|d| Instant::now().checked_add(d));
+        let deadline = self
+            .timeout
+            .and_then(|d: std::time::Duration| Instant::now().checked_add(d));
         let mut revoked = self.revoked.clone();
 
         tokio::select! {
@@ -41,6 +43,7 @@ impl FlightQueries {
         let result = self
             .with_deadline(async {
                 let read = Self::plan(&self.engine, session, sql, None).await?;
+
                 Ok((
                     read.query.schema().clone(),
                     super::parameters::schema(&read.query, parameter_count)?,
@@ -71,7 +74,7 @@ impl FlightQueries {
 
         StatementResources::acquire(engine.admission(), sql, pool)
             .await
-            .map_err(|e| Status::resource_exhausted(e.to_string()))
+            .map_err(|e: arneb_scheduler::AdmissionError| Status::resource_exhausted(e.to_string()))
     }
 
     pub(super) async fn plan(
@@ -94,20 +97,24 @@ impl FlightQueries {
         // Admission and history use the template. Only planning needs the values.
         let sql = task
             .as_deref()
-            .and_then(|task| task.binding.as_ref())
-            .map_or(template, |binding| binding.sql.as_str());
+            .and_then(|task: &Running| task.binding.as_ref())
+            .map_or(
+                template,
+                |binding: &std::sync::Arc<super::sessions::BoundStatement>| binding.sql.as_str(),
+            );
 
         // Build virtual catalogs only from the caller's authorized view. They
         // hold a local snapshot and are never dispatched to the workers.
         let names = if sql.to_ascii_lowercase().contains("system")
             || metadata::references_virtual_metadata(sql)
         {
-            arneb_sql_parser::qualified_names(sql).map_err(|e| execution_status(e.into()))?
+            arneb_sql_parser::qualified_names(sql)
+                .map_err(|e: arneb_common::error::ParseError| execution_status(e.into()))?
         } else {
             String::new()
         };
         let runtime = runtime_queries::references_runtime_queries(&names);
-        let metadata = names.split_whitespace().any(|name| {
+        let metadata = names.split_whitespace().any(|name: &str| {
             let name = name.to_ascii_lowercase();
             name.starts_with("system.jdbc.")
                 || name.starts_with("system.metadata.")
@@ -122,7 +129,7 @@ impl FlightQueries {
 
             let (cm, registry) = if runtime {
                 runtime_queries::reserved_runtime_catalog(engine.query_tracker(), &root, memory)
-                    .map_err(|e| execution_status(e.into()))?
+                    .map_err(|e: arneb_common::error::ExecutionError| execution_status(e.into()))?
             } else {
                 metadata::readable_virtual_catalogs(&root, &catalog, &names, memory)
                     .await

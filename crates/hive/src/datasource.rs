@@ -33,7 +33,7 @@ use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{adapt_batch, remap_filter, ColumnSource};
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{ConstantColumns, DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::orc;
@@ -284,7 +284,9 @@ impl HiveDataSource {
             };
             let uri = StorageUri::parse(&location)?;
             let store = registry.get_store(&uri)?;
-            let prefix = literal_object_path(&uri);
+            // An escaped partition directory (`ds=a%2Fb`) is a literal key,
+            // and the location names it with the same `%`.
+            let prefix = uri.object_path();
             let paths = list_data_files(&store, &prefix)
                 .await
                 .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
@@ -329,7 +331,8 @@ impl HiveDataSource {
                 Some(p) => ColumnSource::Constant(file.partition_values[p].clone()),
             })
             .collect();
-        // Filters on partition columns stay above the scan.
+        // Filters on partition columns are not for the file: `scan` has
+        // checked them against its partition values.
         let data_filters: Vec<PlanExpr> = ctx
             .filters
             .iter()
@@ -387,6 +390,10 @@ impl DataSource for HiveDataSource {
         self.column_schema.clone()
     }
 
+    fn uses_skip_filters(&self) -> bool {
+        self.partition_column_count > 0
+    }
+
     fn partition_count(&self) -> usize {
         (self.files.len() * self.splits_per_file).max(1)
     }
@@ -428,6 +435,18 @@ impl DataSource for HiveDataSource {
             self.splits_per_file,
         )?;
         let file = &self.files[file_idx];
+
+        // Partition values the filters rule out: the file is not opened. The
+        // scan keeps the partition, empty, so every node numbers them alike.
+        if self.partition_column_count > 0 {
+            let first = self.column_schema.len() - self.partition_column_count;
+            let ruled_out = ConstantColumns::new(first, &file.partition_values)
+                .is_some_and(|values| values.rule_out(ctx));
+            if ruled_out {
+                debug!(path = %file.path, split_idx, "skipped file: partition values filtered out");
+                return Ok(stream_from_batches(output_schema, vec![]));
+            }
+        }
 
         match self.format {
             HiveFileFormat::Orc => {
@@ -677,14 +696,6 @@ fn escape_path_name(s: &str) -> String {
         }
     }
     out
-}
-
-/// The object key prefix of a partition location, taken literally. Hive
-/// writes escaped partition directories (`ds=a%2Fb`) as literal keys and
-/// records the location the same way, so the `%` must not be re-encoded
-/// (as [`StorageUri::object_path`] does).
-fn literal_object_path(uri: &StorageUri) -> ObjectPath {
-    ObjectPath::parse(&uri.path).unwrap_or_else(|_| uri.object_path())
 }
 
 /// Hive's default location of a partition: `<table>/<k1>=<v1>/<k2>=<v2>`.
@@ -1058,6 +1069,56 @@ mod tests {
         assert_eq!(all_batches[0].num_columns(), 1);
         all_names.sort();
         assert_eq!(all_names, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// A scan returns the projected columns in the order asked for, and as
+    /// often as asked for, whatever order the file has them in.
+    #[tokio::test]
+    async fn scan_returns_the_projected_columns_in_order() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store
+            .put(
+                &ObjectPath::from("warehouse/db/table/data.parquet"),
+                PutPayload::from_bytes(write_parquet_bytes(vec![1, 2], vec!["a", "b"]).into()),
+            )
+            .await
+            .unwrap();
+        let ds = HiveDataSource::from_prefix(
+            store,
+            ObjectPath::from("warehouse/db/table"),
+            test_column_schema(),
+        )
+        .await
+        .unwrap();
+
+        for (projection, names, expected) in [
+            (vec![0, 1], "id|name", ["1|a", "2|b"]),
+            (vec![1, 0], "name|id", ["a|1", "b|2"]),
+            (vec![0, 1, 0], "id|name|id", ["1|a|1", "2|b|2"]),
+            (vec![1, 1], "name|name", ["a|a", "b|b"]),
+        ] {
+            let ctx = ScanContext::default().with_projection(projection.clone());
+            let mut rows = Vec::new();
+            for p in 0..ds.partition_count() {
+                let stream = ds.scan(&ctx, p).await.unwrap();
+                for batch in collect_stream(stream).await.unwrap() {
+                    let schema = batch.schema();
+                    let columns: Vec<&str> =
+                        schema.fields().iter().map(|f| f.name().as_str()).collect();
+                    assert_eq!(columns.join("|"), names, "projection {projection:?}");
+                    for r in 0..batch.num_rows() {
+                        let cells: Vec<String> = batch
+                            .columns()
+                            .iter()
+                            .map(|c| arrow::util::display::array_value_to_string(c, r).unwrap())
+                            .collect();
+                        rows.push(cells.join("|"));
+                    }
+                }
+            }
+            rows.sort();
+            assert_eq!(rows, expected, "projection {projection:?}");
+        }
     }
 
     #[tokio::test]

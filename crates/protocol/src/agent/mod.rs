@@ -3,6 +3,7 @@
 //! through [`AgentQueryService`], which runs them on the Trino-protocol
 //! engine; the configurable [`AgentLimits`] bound every request.
 
+pub mod audit;
 pub mod discovery;
 pub mod error;
 pub mod explain;
@@ -11,6 +12,7 @@ pub mod results;
 pub mod service;
 pub mod statement;
 
+pub use audit::{AuditEnd, AuditStatements, AuditedOutcome, AuditedStatement, StatementAudit};
 pub use discovery::{
     ColumnDescription, ColumnProfile, ListRequest, Listing, Named, TableDescription, TableProfile,
     TableStats,

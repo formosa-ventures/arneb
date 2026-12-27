@@ -19,11 +19,14 @@
 
 pub mod ast;
 mod convert;
+mod nesting;
 
 use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
+use arneb_common::stack::with_parser_stack;
 
 pub use ast::*;
 /// Re-export of sqlparser's [`Span`] and [`Location`] so downstream
@@ -40,11 +43,28 @@ pub use sqlparser::tokenizer::{Location, Span};
 ///
 /// Returns [`ParseError::InvalidSyntax`] for syntax errors and
 /// [`ParseError::UnsupportedFeature`] for valid SQL that arneb
-/// does not yet support.
+/// does not yet support, and for a statement that nests too deeply.
 pub fn parse(sql: &str) -> Result<Statement, ParseError> {
-    let dialect = GenericDialect {};
-    let statements =
-        Parser::parse_sql(&dialect, sql).map_err(|e| ParseError::InvalidSyntax(e.to_string()))?;
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize_with_location()
+        .map_err(|e| syntax_error(e.into()))?;
+    let depth = nesting::check_tokens(&tokens)?;
+    with_parser_stack(depth, || parse_tokens(tokens))
+}
+
+fn syntax_error(e: ParserError) -> ParseError {
+    match e {
+        ParserError::RecursionLimitExceeded => nesting::brackets_too_deep(),
+        e => ParseError::InvalidSyntax(e.to_string()),
+    }
+}
+
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
+    let statements = Parser::new(&GenericDialect {})
+        .with_recursion_limit(nesting::PARSER_RECURSION)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(syntax_error)?;
 
     if statements.is_empty() {
         return Err(ParseError::InvalidSyntax("empty SQL statement".to_string()));
@@ -56,6 +76,7 @@ pub fn parse(sql: &str) -> Result<Statement, ParseError> {
         ));
     }
 
+    nesting::start_statement();
     convert::convert_statement(statements.into_iter().next().unwrap())
 }
 
@@ -85,12 +106,17 @@ pub fn dollar_placeholders(sql: &str) -> Result<Vec<DollarPlaceholder>, ParseErr
 /// Returned byte ranges refer to the rewritten SQL.
 pub fn number_question_marks(sql: &str) -> Result<(String, Vec<DollarPlaceholder>), ParseError> {
     let mut positions = placeholders(sql, true)?;
-    if positions.iter().all(|p| &sql[p.range.clone()] != "?") {
+
+    if positions
+        .iter()
+        .all(|p: &DollarPlaceholder| &sql[p.range.clone()] != "?")
+    {
         return Ok((sql.to_owned(), positions));
     }
 
     let mut out = String::with_capacity(sql.len());
     let mut offset = 0;
+
     for p in &mut positions {
         if &sql[p.range.clone()] != "?" {
             return Err(ParseError::InvalidSyntax(
@@ -107,6 +133,7 @@ pub fn number_question_marks(sql: &str) -> Result<(String, Vec<DollarPlaceholder
     }
 
     out.push_str(&sql[offset..]);
+
     Ok((out, positions))
 }
 
@@ -114,17 +141,19 @@ pub fn number_question_marks(sql: &str) -> Result<(String, Vec<DollarPlaceholder
 /// Exclude literals and comments, including values supplied by a prepared client.
 pub fn qualified_names(sql: &str) -> Result<String, ParseError> {
     use sqlparser::tokenizer::{Token, Tokenizer};
-    let tokens = Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize()
-        .map_err(|e| ParseError::InvalidSyntax(e.to_string()))?;
+    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(
+        |e: sqlparser::tokenizer::TokenizerError| ParseError::InvalidSyntax(e.to_string()),
+    )?;
 
     let mut names = String::new();
+
     for token in tokens {
         match token {
             Token::Word(word) => {
                 if !names.ends_with('.') {
                     names.push(' ');
                 }
+
                 names.push_str(&word.value);
             }
             Token::Period => names.push('.'),
@@ -2112,6 +2141,7 @@ mod tests {
         assert_eq!(positions, dollar_placeholders(&sql).unwrap());
 
         let (sql, positions) = number_question_marks("SELECT $2, $1, $2").unwrap();
+
         assert_eq!(positions, dollar_placeholders(&sql).unwrap());
 
         assert!(number_question_marks("SELECT $1, ?").is_err());

@@ -1,0 +1,41 @@
+# Configuration of the Arneb server (arneb.service).
+#
+#   sudo arneb config check --config /etc/arneb/arneb.toml   check this file
+#   sudo systemctl enable --now arneb                        start, now and at boot
+#   sudo systemctl restart arneb                             apply a change
+#
+# All settings:            https://arneb.io/guide/configuration
+# Before others use it:    https://arneb.io/guide/production-checklist
+#
+# This file can hold password hashes and catalog credentials, so only root and
+# the arneb user can read it (root:arneb, mode 640). Package upgrades keep your
+# changes and set that owner and mode again.
+
+# The address to listen on: 127.0.0.1 is this machine only, 0.0.0.0 is every
+# network interface. By default every client is let in without a password, so
+# turn on authentication (below) before you change this.
+bind_address = "127.0.0.1"
+
+# The port for PostgreSQL clients. The Web UI is on this port + 1000, Trino
+# clients use 8080, and the nodes of a cluster talk to each other on 9090.
+port = 5432
+
+# Users, API tokens and the audit log are kept here. Only used with
+# authentication.
+[state]
+path = "/var/lib/arneb/state.json"
+
+# Authentication: remove the "# " from the lines below and put in the output of
+#   arneb hash-password --iterations 100000
+# which asks for the password. Trino clients send passwords only over TLS, so
+# with authentication either turn their port off, as here, or set up [tls].
+#
+# [auth]
+# type = "password"
+#
+# [[auth.users]]
+# name = "alice"
+# password_hash = "SCRAM-SHA-256$..."
+#
+# [trino]
+# enabled = false

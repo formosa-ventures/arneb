@@ -338,7 +338,7 @@ fn dedup_build_side(
 
 /// Walk a [`PlanExpr`] and invoke `cb` once per `Column` leaf with
 /// its `index`.
-fn collect_indices<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
+pub(super) fn collect_indices<F: FnMut(usize)>(expr: &PlanExpr, cb: &mut F) {
     match expr {
         PlanExpr::Column { index, .. } => cb(*index),
         PlanExpr::Literal { .. } | PlanExpr::Parameter { .. } | PlanExpr::Wildcard => {}
@@ -432,7 +432,7 @@ fn remap_residual(
     })
 }
 
-fn walk_remap(expr: PlanExpr, f: &dyn Fn(usize) -> Option<usize>) -> PlanExpr {
+pub(super) fn walk_remap(expr: PlanExpr, f: &dyn Fn(usize) -> Option<usize>) -> PlanExpr {
     match expr {
         PlanExpr::Column { index, name, span } => PlanExpr::Column {
             index: f(index).unwrap_or(index),

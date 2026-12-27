@@ -67,6 +67,8 @@ pub enum FileFormat {
 pub struct CsvDataSource {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// What errors call the file.
+    name: String,
     column_schema: Vec<ColumnInfo>,
     arrow_schema: Arc<Schema>,
 }
@@ -77,6 +79,7 @@ impl CsvDataSource {
         let arrow_schema = column_info_to_arrow_schema(&schema);
         Self {
             store,
+            name: path.to_string(),
             path,
             column_schema: schema,
             arrow_schema,
@@ -103,10 +106,10 @@ impl DataSource for CsvDataSource {
         let _ = partition;
         // Fetch the entire CSV content via ObjectStore.
         let result = self.store.get(&self.path).await.map_err(|e| {
-            ExecutionError::InvalidOperation(format!("failed to read CSV '{}': {}", self.path, e))
+            ExecutionError::InvalidOperation(format!("failed to read CSV '{}': {}", self.name, e))
         })?;
         let bytes = result.bytes().await.map_err(|e| {
-            ExecutionError::InvalidOperation(format!("failed to buffer CSV '{}': {}", self.path, e))
+            ExecutionError::InvalidOperation(format!("failed to buffer CSV '{}': {}", self.name, e))
         })?;
 
         let cursor = std::io::Cursor::new(bytes);
@@ -230,7 +233,6 @@ impl DataSource for ParquetDataSource {
             .await
             .map_err(|e| ExecutionError::InvalidOperation(format!("Parquet reader error: {e}")))?;
 
-        let arrow_schema = builder.schema().clone();
         let buffer_bytes = crate::parquet_scan::row_group_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -250,6 +252,7 @@ impl DataSource for ParquetDataSource {
             0,
             1,
         )?;
+        let arrow_schema = stream.schema().clone();
 
         // Phase 3b.7b (2026-05-21): true streaming. Previously this
         // collected every parquet batch into a `Vec<RecordBatch>`
@@ -276,6 +279,8 @@ impl DataSource for ParquetDataSource {
 struct FileTableEntry {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// The path as it was given, for errors.
+    name: String,
     format: FileFormat,
     schema: Vec<ColumnInfo>,
     /// Total row count, populated at registration time for Parquet files
@@ -413,6 +418,7 @@ impl FileConnectorFactory {
             FileTableEntry {
                 store,
                 path: obj_path,
+                name: path.to_string(),
                 format,
                 schema,
                 row_count,
@@ -492,11 +498,12 @@ impl ConnectorFactory for FileConnectorFactory {
 
         match entry.format {
             FileFormat::Csv => {
-                let ds = CsvDataSource::new(
+                let mut ds = CsvDataSource::new(
                     entry.store.clone(),
                     entry.path.clone(),
                     entry.schema.clone(),
                 );
+                ds.name = entry.name.clone();
                 Ok(Arc::new(ds))
             }
             FileFormat::Parquet => {
@@ -505,6 +512,7 @@ impl ConnectorFactory for FileConnectorFactory {
                 Ok(Arc::new(PreResolvedParquetDataSource {
                     store: entry.store.clone(),
                     path: entry.path.clone(),
+                    name: entry.name.clone(),
                     column_schema: entry.schema.clone(),
                     splits: parquet_file_splits(
                         entry.row_count,
@@ -541,6 +549,8 @@ fn parquet_file_splits(row_count: Option<u64>, target: usize) -> usize {
 struct PreResolvedParquetDataSource {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// What errors call the file.
+    name: String,
     column_schema: Vec<ColumnInfo>,
     splits: usize,
 }
@@ -572,7 +582,7 @@ impl DataSource for PreResolvedParquetDataSource {
         if partition >= self.splits {
             return Err(ExecutionError::InvalidOperation(format!(
                 "Parquet file '{}': partition {partition} out of range (have {} splits)",
-                self.path, self.splits
+                self.name, self.splits
             )));
         }
         // The shared scan Hive and Iceberg use: row-group pruning and
@@ -580,7 +590,9 @@ impl DataSource for PreResolvedParquetDataSource {
         // domains, projection, the scan batch size, and this split's row
         // row groups or row range. Pruning keeps every split's range over
         // the same rows, so the splits still cover the file exactly once.
-        let builder = crate::parquet_scan::open_parquet_builder(&self.store, &self.path).await?;
+        let builder =
+            crate::parquet_scan::open_named_parquet_builder(&self.store, &self.path, &self.name)
+                .await?;
         let buffer_bytes = crate::parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -589,7 +601,7 @@ impl DataSource for PreResolvedParquetDataSource {
         ) + crate::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
         let stream = crate::parquet_scan::build_split_stream(
             builder,
-            &self.path,
+            &self.name,
             &ctx.filters,
             &ctx.dynamic_filter_domains,
             ctx.projection.as_deref(),
@@ -601,11 +613,8 @@ impl DataSource for PreResolvedParquetDataSource {
 
         // Phase 3b.7b (2026-05-21): true streaming. Same change as
         // ParquetDataSource::scan above.
-        let stream = crate::parquet_scan::ParquetBatchStream::new(
-            arrow_schema,
-            stream,
-            self.path.to_string(),
-        );
+        let stream =
+            crate::parquet_scan::ParquetBatchStream::new(arrow_schema, stream, self.name.clone());
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
 }
@@ -1589,6 +1598,60 @@ mod tests {
         }
     }
 
+    /// The path of a configured table starts in the working directory unless
+    /// it is absolute, and may hold `.` and `..`.
+    #[tokio::test]
+    async fn a_registered_local_path_is_the_file_the_system_finds() {
+        use parquet::arrow::arrow_writer::ArrowWriter;
+        let write = |path: &std::path::Path, id: i32| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "id",
+                ArrowDataType::Int32,
+                false,
+            )]));
+            let ids = Arc::new(Int32Array::from(vec![id]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![ids]).unwrap();
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+        // In the working directory of the test, so that a relative path
+        // leads there.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::create_dir(dir.path().join("a~b #1")).unwrap();
+        write(&dir.path().join("p.parquet"), 1);
+        write(&dir.path().join("a~b #1/p.parquet"), 2);
+        let absolute = std::fs::canonicalize(dir.path()).unwrap();
+        let absolute = absolute.to_str().unwrap();
+
+        let factory = FileConnectorFactory::new(Arc::new(StorageRegistry::new()));
+        for (path, id) in [
+            (format!("{absolute}/p.parquet"), 1),
+            (format!("{name}/p.parquet"), 1),
+            (format!("./{name}/p.parquet"), 1),
+            (format!("{name}/sub/../p.parquet"), 1),
+            (format!("{absolute}/sub/.././p.parquet"), 1),
+            (format!("{name}/a~b #1/p.parquet"), 2),
+            (format!("{absolute}/sub/../a~b #1/p.parquet"), 2),
+        ] {
+            factory
+                .register_table("t", &path, FileFormat::Parquet, None)
+                .await
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            let ds = factory
+                .create_data_source(&TableReference::table("t"), &[], &parallelism(1))
+                .await
+                .unwrap();
+            let stream = ds.scan(&ScanContext::default(), 0).await.unwrap();
+            let batches = arneb_common::stream::collect_stream(stream).await.unwrap();
+            let ids = batches[0].column(0).as_any().downcast_ref::<Int32Array>();
+            assert_eq!(ids.unwrap().value(0), id, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn a_registered_parquet_scan_uses_the_scan_batch_size() {
         let factory = register_ids(100_000).await;
@@ -1725,6 +1788,111 @@ mod tests {
     }
 
     // -- Parquet nested type tests --
+
+    /// A scan returns the projected columns in the order asked for, and as
+    /// often as asked for, whatever order the file has them in: read as one
+    /// file, as a registered table and in splits.
+    #[tokio::test]
+    async fn a_parquet_scan_returns_the_projected_columns_in_order() {
+        use arrow::array::{ArrayRef, StructArray};
+        use arrow::datatypes::Fields;
+        use object_store::memory::InMemory;
+        use object_store::PutPayload;
+        use parquet::arrow::arrow_writer::ArrowWriter;
+
+        // A struct has two leaf columns, so a column's leaf number is not
+        // its place in the table.
+        let struct_fields = Fields::from(vec![
+            Field::new("x", ArrowDataType::Int32, false),
+            Field::new("y", ArrowDataType::Int32, false),
+        ]);
+        let ints = |values: [i32; 2]| -> ArrayRef { Arc::new(Int32Array::from(values.to_vec())) };
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int32, false),
+            Field::new("s", ArrowDataType::Struct(struct_fields.clone()), false),
+            Field::new("name", ArrowDataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                ints([1, 2]),
+                Arc::new(StructArray::new(
+                    struct_fields,
+                    vec![ints([10, 20]), ints([11, 21])],
+                    None,
+                )),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = ObjectPath::from("data/t.parquet");
+        store.put(&path, PutPayload::from(buf)).await.unwrap();
+
+        let single = ParquetDataSource::new(store.clone(), path).await.unwrap();
+        let columns = single.schema();
+        let registry = Arc::new(StorageRegistry::new());
+        registry.register_store("s3://order-bucket", store);
+        let factory = FileConnectorFactory::new(registry);
+        factory
+            .register_table(
+                "t",
+                "s3://order-bucket/data/t.parquet",
+                FileFormat::Parquet,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut sources: Vec<(String, Arc<dyn DataSource>)> =
+            vec![("one file".to_string(), Arc::new(single))];
+        for splits in [1, 3] {
+            let table = factory
+                .create_data_source(&TableReference::table("t"), &columns, &parallelism(splits))
+                .await
+                .unwrap();
+            sources.push((format!("a table in {splits} splits"), table));
+        }
+
+        for (source, ds) in &sources {
+            for (projection, names, expected) in [
+                (vec![0, 2], "id|name", ["1|a", "2|b"]),
+                (vec![2, 0], "name|id", ["a|1", "b|2"]),
+                (
+                    vec![2, 1, 0],
+                    "name|s|id",
+                    ["a|{x: 10, y: 11}|1", "b|{x: 20, y: 21}|2"],
+                ),
+                (vec![0, 2, 0], "id|name|id", ["1|a|1", "2|b|2"]),
+                (vec![2, 2], "name|name", ["a|a", "b|b"]),
+            ] {
+                let ctx = ScanContext::default().with_projection(projection.clone());
+                let mut rows = Vec::new();
+                for p in 0..ds.partition_count() {
+                    let stream = ds.scan(&ctx, p).await.unwrap();
+                    for batch in arneb_common::stream::collect_stream(stream).await.unwrap() {
+                        let schema = batch.schema();
+                        let columns: Vec<&str> =
+                            schema.fields().iter().map(|f| f.name().as_str()).collect();
+                        assert_eq!(columns.join("|"), names, "{source}: {projection:?}");
+                        for r in 0..batch.num_rows() {
+                            let cells: Vec<String> = batch
+                                .columns()
+                                .iter()
+                                .map(|c| arrow::util::display::array_value_to_string(c, r).unwrap())
+                                .collect();
+                            rows.push(cells.join("|"));
+                        }
+                    }
+                }
+                rows.sort();
+                assert_eq!(rows, expected, "{source}: {projection:?}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn parquet_scan_with_nested_columns_projection() {

@@ -30,11 +30,12 @@ impl Connection {
 #[pymethods]
 impl Connection {
     #[new]
-    #[pyo3(signature = (memory_limit = None, file_roots = None, read_only = false))]
+    #[pyo3(signature = (memory_limit = None, file_roots = None, read_only = false, database = None))]
     fn new(
         memory_limit: Option<usize>,
         file_roots: Option<Vec<String>>,
         read_only: bool,
+        database: Option<std::path::PathBuf>,
     ) -> PyResult<Self> {
         let mut options = OpenOptions::default().with_read_only(read_only);
         if let Some(bytes) = memory_limit {
@@ -43,7 +44,11 @@ impl Connection {
         if let Some(roots) = file_roots {
             options = options.with_file_roots(roots);
         }
-        let conn = arneb::Connection::open_in_memory_with(options).map_err(errors::from_arneb)?;
+        let conn = match database {
+            Some(path) => arneb::Connection::open_with(path, options),
+            None => arneb::Connection::open_in_memory_with(options),
+        }
+        .map_err(errors::from_arneb)?;
         Ok(Self {
             inner: Mutex::new(Some(conn)),
         })

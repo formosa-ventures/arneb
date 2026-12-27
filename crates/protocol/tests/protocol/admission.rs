@@ -37,7 +37,7 @@ async fn pgwire_does_not_execute_a_statement_cancelled_while_queued() {
     let admission = AdmissionController::new(1, 1);
     let tracker = Arc::new(QueryTracker::new());
 
-    let port = support::pg_server(empty_state(), |s| {
+    let port = support::pg_server(empty_state(), |s: arneb_protocol::ProtocolServer| {
         s.with_admission(Some(admission.clone()))
             .with_query_tracker(tracker.clone())
     })
@@ -68,6 +68,7 @@ async fn pgwire_does_not_execute_a_statement_cancelled_while_queued() {
 
     assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED));
     let entry = tracker.get_query(&id).unwrap();
+
     assert_eq!(entry.state, QueryState::Cancelled);
     assert_eq!(entry.error, None);
     assert_eq!(entry.ended, cancelled.ended);

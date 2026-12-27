@@ -3,10 +3,11 @@ use super::{
     service::command,
     sessions::{BoundStatement, FlightSqlSession, Sessions},
 };
+use crate::parameter_literal::{float4_literal, float_literal};
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_engine::{ParameterTemplate, ReadQuery};
-use arrow::array::{Array, LargeStringArray, StringArray, StringViewArray};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::{decode::FlightRecordBatchStream, sql::Command, FlightData};
 use futures::{stream, StreamExt, TryStreamExt};
@@ -17,20 +18,33 @@ use tonic::Status;
 const MAX_PARAMETERS: usize = 1024;
 const MAX_BIND_BYTES: usize = 2 * 1024 * 1024;
 
+// Only the server's prepared schema decides whether an upload can replace a hint.
+const DEFAULTED_PARAMETER_KEY: &str = "ARNEB:parameter:defaulted";
+
 pub(super) fn schema(query: &ReadQuery, count: usize) -> Result<SchemaRef, Status> {
     if count > MAX_PARAMETERS {
         return Err(Status::resource_exhausted("too many parameters"));
     }
 
     let fields = (1..=count)
-        .map(|index| {
-            Field::new(
-                format!("${}", index),
+        .map(|index: usize| {
+            let field = Field::new(
+                format!("${index}"),
                 query.parameter_type(index).unwrap_or(DataType::Utf8),
                 true,
-            )
+            );
+
+            if query.parameter_is_defaulted(index) {
+                field.with_metadata(std::collections::HashMap::from([(
+                    DEFAULTED_PARAMETER_KEY.to_owned(),
+                    "true".to_owned(),
+                )]))
+            } else {
+                field
+            }
         })
         .collect::<Vec<_>>();
+
     Ok(Schema::new(fields).into())
 }
 
@@ -38,8 +52,36 @@ fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+fn binding_type(field: &Field, actual: &DataType) -> DataType {
+    use DataType::*;
+
+    let hint = field.data_type();
+
+    if actual.is_null() {
+        return hint.clone();
+    }
+
+    if field.metadata().contains_key(DEFAULTED_PARAMETER_KEY) {
+        // SQL has no unsigned integer type. Preserve the full UInt64 range.
+        return match actual {
+            UInt8 | UInt16 | UInt32 => Int64,
+            UInt64 => Decimal128(20, 0),
+            _ => actual.clone(),
+        };
+    }
+
+    // Replan numeric expressions with the uploaded precision. An explicit
+    // SQL cast still runs in the original expression after substitution.
+    match actual {
+        Float32 | Float64 | Decimal128(_, _) if hint.is_numeric() => actual.clone(),
+        Int64 if hint.is_integer() => Int64,
+        _ => hint.clone(),
+    }
+}
+
 fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
     use DataType::*;
+
     let sql_type = match expected {
         Int8 => "TINYINT",
         Int16 => "SMALLINT",
@@ -60,32 +102,23 @@ fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
         "NULL".into()
     } else {
         let text = || {
-            arrow::util::display::array_value_to_string(column, 0)
-                .map_err(|_| Status::invalid_argument("invalid parameter"))
+            arrow::util::display::array_value_to_string(column, 0).map_err(
+                |_: arrow::error::ArrowError| Status::invalid_argument("invalid parameter"),
+            )
         };
 
         match column.data_type() {
-            Utf8 => quoted(
-                column
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap()
-                    .value(0),
-            ),
-            LargeUtf8 => quoted(
-                column
-                    .as_any()
-                    .downcast_ref::<LargeStringArray>()
-                    .unwrap()
-                    .value(0),
-            ),
-            Utf8View => quoted(
-                column
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .unwrap()
-                    .value(0),
-            ),
+            Float32 if expected == &Float32 => {
+                return Ok(float4_literal(
+                    column.as_primitive::<Float32Type>().value(0),
+                ));
+            }
+            Float64 if expected == &Float64 => {
+                return Ok(float_literal(column.as_primitive::<Float64Type>().value(0)));
+            }
+            Utf8 => quoted(column.as_string::<i32>().value(0)),
+            LargeUtf8 => quoted(column.as_string::<i64>().value(0)),
+            Utf8View => quoted(column.as_string_view().value(0)),
             Timestamp(_, None) => quoted(&text()?.replace('T', " ")),
             Date32
             | Boolean
@@ -112,11 +145,11 @@ fn typed_decimal(column: &dyn Array, p: u8, s: i8) -> Result<String, Status> {
         "NULL".to_string()
     } else {
         let text = arrow::util::display::array_value_to_string(column, 0)
-            .map_err(|_| Status::invalid_argument("invalid decimal"))?;
+            .map_err(|_: arrow::error::ArrowError| Status::invalid_argument("invalid decimal"))?;
 
         match column.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => quoted(&text),
-            DataType::Decimal128(_, _) | DataType::Int32 | DataType::Int64 => {
+            DataType::Decimal128(_, _) | DataType::Int32 | DataType::Int64 | DataType::UInt64 => {
                 format!("DECIMAL '{text}'")
             }
             _ => return Err(Status::invalid_argument("expected a decimal parameter")),
@@ -145,16 +178,22 @@ fn bind(
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(a, f)| literal(a.as_ref(), f.data_type()))
+        .map(|(array, field): (&ArrayRef, &FieldRef)| {
+            let expected = binding_type(field, array.data_type());
+            literal(array.as_ref(), &expected)
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
-    template.bind(&values, |size| {
+    template.bind(&values, |size: usize| {
         if size > MAX_BIND_BYTES {
             return Err(Status::resource_exhausted("bound statement too large"));
         }
+
         memory
             .try_resize(size)
-            .map_err(|e| Status::resource_exhausted(e.to_string()))
+            .map_err(|e: arneb_common::error::ExecutionError| {
+                Status::resource_exhausted(e.to_string())
+            })
     })
 }
 
@@ -180,37 +219,44 @@ pub(super) async fn upload_parameters(
     let handle = query.prepared_statement_handle;
 
     // A rejected upload must never leave a previous binding executable.
-    let (template, parameters, _guard) = sessions.with_statement(caller, &handle, |stmt| {
-        let guard = stmt
-            .upload
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Status::aborted("parameter upload already in progress"))?;
-        stmt.bound = None;
-        Ok::<_, Status>((stmt.template.clone(), stmt.parameters.clone(), guard))
-    })??;
+    let (template, parameters, _guard) =
+        sessions.with_statement(
+            caller,
+            &handle,
+            |stmt: &mut super::sessions::PreparedStatement| {
+                let guard = stmt.upload.clone().try_lock_owned().map_err(
+                    |_: tokio::sync::TryLockError| {
+                        Status::aborted("parameter upload already in progress")
+                    },
+                )?;
+                stmt.bound = None;
+                Ok::<_, Status>((stmt.template.clone(), stmt.parameters.clone(), guard))
+            },
+        )??;
 
     let mut upload = MemoryConsumer::new("flight-sql-parameters").register(pool.clone());
     let mut memory = MemoryConsumer::new("flight-sql-binding").register(pool);
     let frames = stream::iter([Ok(first)])
         .chain(input)
         .map_err(arrow_flight::error::FlightError::from)
-        .and_then(move |frame| {
+        .and_then(move |frame: FlightData| {
             let size = upload.size().saturating_add(frame.encoded_len());
             futures::future::ready(if size > MAX_BIND_BYTES {
                 Err(arrow_flight::error::FlightError::from(
                     Status::resource_exhausted("binding too large"),
                 ))
             } else {
-                upload
-                    .try_resize(size)
-                    .map(|_| frame)
-                    .map_err(|e| Status::resource_exhausted(e.to_string()).into())
+                upload.try_resize(size).map(|_: ()| frame).map_err(
+                    |e: arneb_common::error::ExecutionError| {
+                        Status::resource_exhausted(e.to_string()).into()
+                    },
+                )
             })
         });
 
     let mut batches = FlightRecordBatchStream::new_from_flight_data(frames);
     let mut bound = None;
+
     while let Some(batch) = batches.try_next().await.map_err(Status::from)? {
         if bound.is_some() {
             return Err(Status::invalid_argument("expected one parameter batch"));
@@ -223,7 +269,11 @@ pub(super) async fn upload_parameters(
         sql,
         _memory: memory,
     });
-    sessions.with_statement(caller, &handle, |stmt| stmt.bound = Some(binding))
+    sessions.with_statement(
+        caller,
+        &handle,
+        |stmt: &mut super::sessions::PreparedStatement| stmt.bound = Some(binding),
+    )
 }
 
 #[cfg(test)]
@@ -231,6 +281,29 @@ mod tests {
     use super::*;
     use arrow::array::{BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array};
     use tonic::Code;
+
+    #[test]
+    fn binding_type_distinguishes_defaults_from_constraints() {
+        use DataType::*;
+
+        let integer = Field::new("n", Int64, true);
+        let text = Field::new("s", Utf8, true);
+        let defaulted = integer
+            .clone()
+            .with_metadata(std::collections::HashMap::from([(
+                DEFAULTED_PARAMETER_KEY.to_owned(),
+                "true".to_owned(),
+            )]));
+
+        assert_eq!(binding_type(&defaulted, &Null), Int64);
+        assert_eq!(binding_type(&defaulted, &Utf8), Utf8);
+        assert_eq!(binding_type(&defaulted, &UInt32), Int64);
+        assert_eq!(binding_type(&defaulted, &UInt64), Decimal128(20, 0));
+
+        assert_eq!(binding_type(&integer, &Utf8), Int64);
+        assert_eq!(binding_type(&integer, &Float64), Float64);
+        assert_eq!(binding_type(&text, &Int64), Utf8);
+    }
 
     #[test]
     fn typed_parameter_literals() {
@@ -244,7 +317,7 @@ mod tests {
         );
         assert_eq!(
             literal(&Float64Array::from(vec![1.5]), &DataType::Float64).unwrap(),
-            "CAST('1.5' AS DOUBLE)"
+            "1.5e0"
         );
 
         let decimal = DataType::Decimal128(8, 2);
@@ -321,11 +394,11 @@ mod tests {
         assert!(timeout(Duration::from_secs(1), pending).await.is_err());
         assert_eq!(pool.reserved(), 0);
 
-        let upload = |n| {
+        let upload = |n: usize| {
             let frames = FlightDataEncoderBuilder::new()
                 .with_flight_descriptor(Some(descriptor.clone()))
                 .build(stream::iter(
-                    (0..n).map(|_| Ok(batch.clone())).collect::<Vec<_>>(),
+                    (0..n).map(|_: usize| Ok(batch.clone())).collect::<Vec<_>>(),
                 ))
                 .map_err(Status::from);
             upload_parameters(&sessions, &caller, frames, pool.clone())

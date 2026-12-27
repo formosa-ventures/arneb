@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::inflight_budget::InflightBudget;
+use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_planner::{
     estimated_cardinality, pushdown::rewrite_column_indices, simple_column_projection_indices,
     CatalogStats, LogicalPlan, PlanExpr,
 };
 
 use crate::datasource::{AggregatePushdown, DataSource};
+use crate::deep_plan::{nests_deep, DeepPlanExec, SHALLOW_LEVELS};
 use crate::dynamic_filter_collector::DynamicFilterCollector;
 use crate::dynamic_filter_publisher::DynamicFilterPublisherRef;
 use crate::functions::{default_registry, FunctionRegistry};
@@ -23,6 +25,7 @@ use crate::operator::{
     NestedLoopJoinExec, ProjectionExec, RemoteAggregateExec, RollupAggregateExec, ScanExec,
     SortExec, TopKExec,
 };
+use crate::scalar_subquery::{scalar_subquery_expr, scalar_subquery_value};
 use crate::scan_context::ScanContext;
 
 /// Default wait timeout for cross-fragment dynamic filters at the
@@ -551,7 +554,8 @@ impl ExecutionContext {
 
     /// `Filter(p1) → … → Filter(pn) → [Projection(columns)] → TableScan` over
     /// a source that wants every stacked predicate
-    /// ([`DataSource::pushdown_stacked_filters`]): one scan carrying all
+    /// ([`DataSource::pushdown_stacked_filters`] or
+    /// [`DataSource::uses_skip_filters`]): one scan carrying all
     /// predicates, under the same FilterExecs (which keep results exact
     /// whatever the source applies). The optional column-only Projection is
     /// the one the column-pruning pre-pass inserts; the scan then also takes
@@ -623,10 +627,12 @@ impl ExecutionContext {
         else {
             return Ok(None);
         };
-        if !source.pushdown_stacked_filters() {
+        let stacked = source.pushdown_stacked_filters();
+        let skip = source.uses_skip_filters();
+        if !stacked && !skip {
             return Ok(None);
         }
-        let filters = match &projection {
+        let all: Vec<PlanExpr> = match &projection {
             Some((indices, ..)) => {
                 let to_table: HashMap<usize, usize> = indices.iter().copied().enumerate().collect();
                 predicates
@@ -636,8 +642,18 @@ impl ExecutionContext {
             }
             None => predicates.iter().map(|p| (*p).clone()).collect(),
         };
+        // For skipping files only, `filters` holds what the default paths
+        // pass: the predicate directly on the scan, if any.
+        let filters = if stacked {
+            all.clone()
+        } else if projection.is_none() {
+            all.last().cloned().into_iter().collect()
+        } else {
+            Vec::new()
+        };
         let scan_ctx = ScanContext {
             filters,
+            skip_filters: if skip { all.into() } else { Arc::new([]) },
             projection: projection.as_ref().map(|(indices, ..)| indices.clone()),
             ..Default::default()
         };
@@ -669,7 +685,10 @@ impl ExecutionContext {
             });
         }
         // Innermost filter first, as the stack would evaluate them.
-        for p in predicates.into_iter().rev() {
+        for (filters_below, p) in predicates.into_iter().rev().enumerate() {
+            if filters_below >= SHALLOW_LEVELS {
+                plan = Arc::new(DeepPlanExec::new(plan));
+            }
             plan = Arc::new(FilterExec {
                 input: plan,
                 predicate: p.clone(),
@@ -756,7 +775,8 @@ impl ExecutionContext {
                 .iter()
                 .all(|input| Self::all_scans_have_row_count(input, stats)),
             LogicalPlan::ExchangeNode { .. } => false,
-            LogicalPlan::OneRow
+            LogicalPlan::EmptyRelation { .. }
+            | LogicalPlan::OneRow
             | LogicalPlan::CreateTable { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::CreateTableAsSelect { .. }
@@ -805,55 +825,29 @@ impl ExecutionContext {
         Ok(resolved)
     }
 
-    /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with Literal values.
+    /// Pre-evaluate scalar subqueries in a PlanExpr, replacing them with their
+    /// values ([`scalar_subquery_expr`]).
     pub async fn resolve_scalar_subqueries(
+        &self,
+        expr: &PlanExpr,
+    ) -> Result<PlanExpr, ExecutionError> {
+        step_with_room(Box::pin(self.resolve_scalar_subqueries_of_node(expr))).await
+    }
+
+    async fn resolve_scalar_subqueries_of_node(
         &self,
         expr: &PlanExpr,
     ) -> Result<PlanExpr, ExecutionError> {
         match expr {
             PlanExpr::ScalarSubquery { subplan, span } => {
-                let exec = coalesce_if_multi(self.create_physical_plan(subplan)?);
+                let exec =
+                    coalesce_if_multi(self.create_physical_plan(subplan)?, &self.memory_pool);
                 let stream = exec.execute(0).await?;
                 let batches = arneb_common::stream::collect_stream(stream)
                     .await
                     .map_err(|e| ExecutionError::upstream("scalar subquery failed", e))?;
-                let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-                if total_rows > 1 {
-                    return Err(ExecutionError::InvalidOperation(
-                        "scalar subquery must return at most one row".to_string(),
-                    ));
-                }
-                if total_rows == 0 || batches.is_empty() {
-                    return Ok(PlanExpr::Literal {
-                        value: arneb_common::types::ScalarValue::Null,
-                        span: *span,
-                    });
-                }
-                let col = batches[0].column(0);
-                if col.is_null(0) {
-                    return Ok(PlanExpr::Literal {
-                        value: arneb_common::types::ScalarValue::Null,
-                        span: *span,
-                    });
-                }
-                let val = crate::operator::extract_scalar(col, 0)?;
-                let literal = PlanExpr::Literal {
-                    value: val,
-                    span: *span,
-                };
-                // `ScalarValue` has no 8/16-bit integer: a TINYINT or
-                // SMALLINT result comes back as Int32, so cast it back to
-                // the type the analyzer planned the comparison with.
-                let narrow = match col.data_type() {
-                    arrow::datatypes::DataType::Int8 => arneb_common::types::DataType::Int8,
-                    arrow::datatypes::DataType::Int16 => arneb_common::types::DataType::Int16,
-                    _ => return Ok(literal),
-                };
-                Ok(PlanExpr::Cast {
-                    expr: Box::new(literal),
-                    data_type: narrow,
-                    span: *span,
-                })
+                let value = scalar_subquery_value(&batches)?;
+                Ok(scalar_subquery_expr(value, subplan, *span))
             }
             PlanExpr::BinaryOp {
                 left,
@@ -1018,13 +1012,26 @@ impl ExecutionContext {
         // — lineitem's 16 cols typically reduce to 3-5 actually
         // used. Non-INNER joins and unsupported variants bail out
         // (return original subtree + identity mapping).
-        let needed_at_root: std::collections::BTreeSet<usize> =
-            (0..logical.schema().len()).collect();
-        let (pruned, _) = prune_for_columns(logical, &needed_at_root);
-        self.convert(&pruned)
+        with_planning_stack(|| {
+            let needed_at_root: std::collections::BTreeSet<usize> = (0..logical.width()).collect();
+            let (pruned, _) = prune_for_columns(logical, &needed_at_root);
+            self.convert(&pruned)
+        })
     }
 
     fn convert(&self, logical: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
+        let plan = self.convert_node(logical)?;
+        Ok(if nests_deep(logical) {
+            Arc::new(DeepPlanExec::new(plan))
+        } else {
+            plan
+        })
+    }
+
+    fn convert_node(
+        &self,
+        logical: &LogicalPlan,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         // (`wrap_multipartition_scan` lives at module scope — see below.)
         match logical {
             LogicalPlan::TableScan {
@@ -1259,21 +1266,15 @@ impl ExecutionContext {
                         }
                         left_plan = append_join_keys(left_plan, left_exprs, left_schema);
                         right_plan = append_join_keys(right_plan, right_exprs, right_schema);
-                        let residual = residual
-                            .into_iter()
-                            .chain(demoted)
-                            .reduce(|left, right| PlanExpr::BinaryOp {
-                                left: Box::new(left),
-                                op: arneb_sql_parser::ast::BinaryOp::And,
-                                right: Box::new(right),
-                                span: None,
-                            })
-                            .map(|expr| {
-                                let mapping = (left_col_count..left_col_count + right_col_count)
-                                    .map(|index| (index, index + key_pairs.len()))
-                                    .collect();
-                                rewrite_column_indices(&expr, &mapping)
-                            });
+                        let residual =
+                            PlanExpr::conjunction(residual.into_iter().chain(demoted).collect())
+                                .map(|expr| {
+                                    let mapping = (left_col_count
+                                        ..left_col_count + right_col_count)
+                                        .map(|index| (index, index + key_pairs.len()))
+                                        .collect();
+                                    rewrite_column_indices(&expr, &mapping)
+                                });
                         split = Some((key_pairs, residual));
                         expression_keys = true;
                     }
@@ -1307,6 +1308,7 @@ impl ExecutionContext {
                         &right_keys,
                         *join_type,
                         &self.inflight_budget,
+                        &self.memory_pool,
                     );
                     let join = HashJoinExec {
                         left: left_arg,
@@ -1351,8 +1353,8 @@ impl ExecutionContext {
 
                 // Fall back to nested loop for non-equi joins.
                 Ok(Arc::new(NestedLoopJoinExec {
-                    left: coalesce_if_multi(left_plan),
-                    right: coalesce_if_multi(right_plan),
+                    left: coalesce_if_multi(left_plan, &self.memory_pool),
+                    right: coalesce_if_multi(right_plan, &self.memory_pool),
                     join_type: *join_type,
                     condition: condition.clone(),
                     memory_pool: self.memory_pool.clone(),
@@ -1398,7 +1400,7 @@ impl ExecutionContext {
                 // hash-free fold aggregate. Saves the 36-key row-hash
                 // overhead in the F-Perf11c Q21 rewrite.
                 if let Some(unique_idx) = find_unique_key_idx(input.as_ref(), group_by) {
-                    let input_plan = coalesce_if_multi(self.convert(input)?);
+                    let input_plan = coalesce_if_multi(self.convert(input)?, &self.memory_pool);
                     return Ok(Arc::new(crate::operator::StreamingHashAggregateExec {
                         input: input_plan,
                         group_by: group_by.clone(),
@@ -1431,7 +1433,7 @@ impl ExecutionContext {
                 aggr_exprs,
                 schema,
             } => Ok(Arc::new(RollupAggregateExec {
-                input: coalesce_if_multi(self.convert(input)?),
+                input: coalesce_if_multi(self.convert(input)?, &self.memory_pool),
                 group_by: group_by.clone(),
                 aggr_exprs: aggr_exprs.clone(),
                 output_schema: schema.clone(),
@@ -1458,7 +1460,7 @@ impl ExecutionContext {
                 }
                 tracing::info!(target: "arneb::profile", op = "SortExec", partitions, parallelism = 1, "global sort strategy");
                 Ok(Arc::new(SortExec {
-                    input: coalesce_if_multi(input_plan),
+                    input: coalesce_if_multi(input_plan, &self.memory_pool),
                     order_by: order_by.clone(),
                     memory_pool: self.memory_pool.clone(),
                 }))
@@ -1501,7 +1503,7 @@ impl ExecutionContext {
                                 Vec::new(),
                             ));
                             return Ok(Arc::new(LimitExec {
-                                input: coalesce_if_multi(scan),
+                                input: coalesce_if_multi(scan, &self.memory_pool),
                                 limit: *limit,
                                 offset: *offset,
                             }));
@@ -1522,7 +1524,7 @@ impl ExecutionContext {
                         if let Some(remote) = self.try_pushdown_topn(sort_input, order_by, k) {
                             return Ok(remote);
                         }
-                        let inner = coalesce_if_multi(self.convert(sort_input)?);
+                        let inner = coalesce_if_multi(self.convert(sort_input)?, &self.memory_pool);
                         return Ok(Arc::new(TopKExec {
                             input: inner,
                             order_by: order_by.clone(),
@@ -1531,7 +1533,7 @@ impl ExecutionContext {
                         }));
                     }
                 }
-                let input_plan = coalesce_if_multi(self.convert(input)?);
+                let input_plan = coalesce_if_multi(self.convert(input)?, &self.memory_pool);
                 Ok(Arc::new(LimitExec {
                     input: input_plan,
                     limit: *limit,
@@ -1551,8 +1553,6 @@ impl ExecutionContext {
                 }))
             }
 
-            // PartialAggregate and FinalAggregate are treated as regular Aggregate
-            // in single-node mode (no distribution).
             LogicalPlan::PartialAggregate {
                 input,
                 group_by,
@@ -1565,25 +1565,28 @@ impl ExecutionContext {
                 aggr_exprs,
                 schema,
             } => {
-                if matches!(logical, LogicalPlan::PartialAggregate { .. }) {
+                let partial = matches!(logical, LogicalPlan::PartialAggregate { .. });
+                if partial {
                     if let Some(remote) =
                         self.try_pushdown_aggregate(input, group_by, aggr_exprs, schema, true)
                     {
                         return Ok(remote);
                     }
                 }
-                let estimated_groups = self.estimated_groups_for(logical);
-                // Same multi-partition handling as `Aggregate` above.
-                let input_plan = self.convert(input)?;
-                Ok(Arc::new(HashAggregateExec {
-                    input: input_plan,
+                let aggregate = HashAggregateExec {
+                    input: self.convert(input)?,
                     group_by: group_by.clone(),
                     aggr_exprs: aggr_exprs.clone(),
                     output_schema: schema.clone(),
                     output_order: None,
-                    estimated_groups,
+                    estimated_groups: self.estimated_groups_for(logical),
                     memory_pool: self.memory_pool.clone(),
-                }))
+                };
+                if partial {
+                    Ok(aggregate.into_partial())
+                } else {
+                    Ok(Arc::new(aggregate))
+                }
             }
 
             LogicalPlan::ExchangeNode { stage_id, schema } => {
@@ -1652,8 +1655,10 @@ impl ExecutionContext {
                 dynamic_filter_ids,
                 probe_side_filter_ids,
             } => {
-                let left_exec = coalesce_if_multi(self.create_physical_plan(left)?);
-                let right_exec = coalesce_if_multi(self.create_physical_plan(right)?);
+                let left_exec =
+                    coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let right_exec =
+                    coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
                 let build_left = self.semi_mark_join_build_left(left, right);
                 // Same-fragment dynamic-filter targets for the probe key:
                 // its equivalence class within the left subtree (index
@@ -1694,8 +1699,10 @@ impl ExecutionContext {
                 residual,
                 probe_side_filter_ids,
             } => {
-                let left_exec = coalesce_if_multi(self.create_physical_plan(left)?);
-                let right_exec = coalesce_if_multi(self.create_physical_plan(right)?);
+                let left_exec =
+                    coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let right_exec =
+                    coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
                 let build_left = self.semi_mark_join_build_left(left, right);
                 Ok(Arc::new(
                     crate::semi_join::SemiJoinExec::new(
@@ -1720,7 +1727,8 @@ impl ExecutionContext {
             }
 
             LogicalPlan::ScalarSubquery { subplan } => {
-                let sub_exec = coalesce_if_multi(self.create_physical_plan(subplan)?);
+                let sub_exec =
+                    coalesce_if_multi(self.create_physical_plan(subplan)?, &self.memory_pool);
                 Ok(Arc::new(crate::scalar_subquery::ScalarSubqueryExec::new(
                     sub_exec,
                 )))
@@ -1729,26 +1737,40 @@ impl ExecutionContext {
             LogicalPlan::UnionAll { inputs } => {
                 let children: Vec<Arc<dyn ExecutionPlan>> = inputs
                     .iter()
-                    .map(|p| self.create_physical_plan(p).map(coalesce_if_multi))
+                    .map(|p| {
+                        self.create_physical_plan(p)
+                            .map(|c| coalesce_if_multi(c, &self.memory_pool))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Arc::new(crate::set_ops::UnionAllExec::new(children)))
             }
 
             LogicalPlan::Distinct { input } => {
-                let child = coalesce_if_multi(self.create_physical_plan(input)?);
-                Ok(Arc::new(crate::set_ops::DistinctExec::new(child)))
+                let child = coalesce_if_multi(self.create_physical_plan(input)?, &self.memory_pool);
+                Ok(Arc::new(crate::set_ops::DistinctExec::new(
+                    child,
+                    self.memory_pool.clone(),
+                )))
             }
 
             LogicalPlan::Intersect { left, right } => {
-                let l = coalesce_if_multi(self.create_physical_plan(left)?);
-                let r = coalesce_if_multi(self.create_physical_plan(right)?);
-                Ok(Arc::new(crate::set_ops::IntersectExec::new(l, r)))
+                let l = coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let r = coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
+                Ok(Arc::new(crate::set_ops::IntersectExec::new(
+                    l,
+                    r,
+                    self.memory_pool.clone(),
+                )))
             }
 
             LogicalPlan::Except { left, right } => {
-                let l = coalesce_if_multi(self.create_physical_plan(left)?);
-                let r = coalesce_if_multi(self.create_physical_plan(right)?);
-                Ok(Arc::new(crate::set_ops::ExceptExec::new(l, r)))
+                let l = coalesce_if_multi(self.create_physical_plan(left)?, &self.memory_pool);
+                let r = coalesce_if_multi(self.create_physical_plan(right)?, &self.memory_pool);
+                Ok(Arc::new(crate::set_ops::ExceptExec::new(
+                    l,
+                    r,
+                    self.memory_pool.clone(),
+                )))
             }
 
             // DDL/DML plans are handled at the protocol/server level, not here
@@ -1764,7 +1786,7 @@ impl ExecutionContext {
             )),
 
             LogicalPlan::Window { input, functions } => {
-                let child = coalesce_if_multi(self.create_physical_plan(input)?);
+                let child = coalesce_if_multi(self.create_physical_plan(input)?, &self.memory_pool);
                 Ok(Arc::new(crate::window::WindowExec::new(
                     child,
                     functions.clone(),
@@ -1797,6 +1819,9 @@ impl ExecutionContext {
             }
 
             LogicalPlan::OneRow => Ok(Arc::new(crate::operator::OneRowExec)),
+            LogicalPlan::EmptyRelation { schema } => Ok(Arc::new(crate::operator::EmptyExec {
+                schema: schema.clone(),
+            })),
         }
     }
 
@@ -1836,7 +1861,7 @@ impl ExecutionContext {
             return Some(scan);
         }
         Some(Arc::new(TopKExec {
-            input: coalesce_if_multi(scan),
+            input: coalesce_if_multi(scan, &self.memory_pool),
             order_by: order_by.to_vec(),
             fetch: limit,
             memory_pool: self.memory_pool.clone(),
@@ -1999,7 +2024,10 @@ impl ExecutionContext {
         // therefore runs only at the FilterExec level above the
         // ScanExec — we still get the I/O win from reading fewer
         // columns, just not the row-group pruning.
-        let scan_ctx = ScanContext::default().with_projection(indices.clone());
+        let mut scan_ctx = ScanContext::default().with_projection(indices.clone());
+        if let Some(p) = filter_predicate.filter(|_| source.uses_skip_filters()) {
+            scan_ctx = scan_ctx.with_skip_filters([p.clone()]);
+        }
         let rewritten_predicate = filter_predicate.map(|p| rewrite_column_indices(p, &mapping));
         let scan: Arc<dyn ExecutionPlan> =
             Arc::new(self.build_scan_exec(source.clone(), key, scan_ctx, scan_consumed.clone()));
@@ -2234,7 +2262,7 @@ pub fn prune_for_columns_with_exchange_fallback(
     use arneb_sql_parser::ast;
     use std::collections::BTreeSet;
 
-    let n_out = plan.schema().len();
+    let n_out = plan.width();
 
     match plan {
         L::Distinct { input } => {
@@ -2573,7 +2601,7 @@ pub fn prune_for_columns_with_exchange_fallback(
                     *expr = rewrite_column_indices(expr, &mapping);
                 }
             }
-            let new_input_width = new_input.schema().len();
+            let new_input_width = new_input.width();
             for (new, &old) in kept.iter().enumerate() {
                 mapping.insert(input_width + old, new_input_width + new);
             }
@@ -2642,8 +2670,8 @@ pub fn prune_for_columns_with_exchange_fallback(
             ) {
                 return (plan.clone(), identity_map(n_out));
             }
-            let left_n = left.schema().len();
-            let _right_n = right.schema().len();
+            let left_n = left.width();
+            let _right_n = right.width();
 
             // Collect cols used by the join condition. These MUST stay
             // alive in their respective sides regardless of `needed`.
@@ -2676,7 +2704,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             let (new_right, right_mapping) =
                 prune_for_columns_with_exchange_fallback(right, &right_needed, exchange_fallback);
 
-            let new_left_n = new_left.schema().len();
+            let new_left_n = new_left.width();
             let mut combined: HashMap<usize, usize> = HashMap::new();
             for (&old, &new) in &left_mapping {
                 combined.insert(old, new);
@@ -2744,7 +2772,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             // residual predicate's right half. Prune right down to those.
             // Without this, lineitem's 16 cols stay in the build side
             // (Q21: 1 GB build vs ~100 MB needed — kills container bench).
-            let left_width = left.schema().len();
+            let left_width = left.width();
 
             // Parent's `needed` indices refer to SemiJoin output ==
             // left schema, so they map straight into left_needed.
@@ -2771,7 +2799,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             let (new_right, right_mapping) =
                 prune_for_columns_with_exchange_fallback(right, &right_needed, exchange_fallback);
 
-            let new_left_width = new_left.schema().len();
+            let new_left_width = new_left.width();
             let new_left_key = rewrite_column_indices(left_key, &left_mapping);
             let new_right_key = rewrite_column_indices(right_key, &right_mapping);
 
@@ -2982,9 +3010,17 @@ fn find_assign_unique_id_column(plan: &arneb_planner::LogicalPlan) -> Option<Str
 /// etc.) call this on each child so they see a single merged stream;
 /// stateless operators (Projection, Filter) skip the wrap and inherit
 /// their input's partitioning for downstream parallelism.
-fn coalesce_if_multi(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+///
+/// The merge channel's batches are counted on `memory_pool` (the query's
+/// pool; see [`crate::channel_memory`]).
+fn coalesce_if_multi(
+    input: Arc<dyn ExecutionPlan>,
+    memory_pool: &Arc<dyn MemoryPool>,
+) -> Arc<dyn ExecutionPlan> {
     if input.output_partitioning().partition_count() > 1 {
-        Arc::new(crate::CoalescePartitionsExec::new(input))
+        Arc::new(
+            crate::CoalescePartitionsExec::new(input).with_memory_pool(Arc::clone(memory_pool)),
+        )
     } else {
         input
     }
@@ -3098,15 +3134,7 @@ fn extract_expression_join_keys(
     if keys.is_empty() {
         return None;
     }
-    let residual = residuals
-        .into_iter()
-        .reduce(|left, right| PlanExpr::BinaryOp {
-            left: Box::new(left),
-            op: arneb_sql_parser::ast::BinaryOp::And,
-            right: Box::new(right),
-            span: None,
-        });
-    Some((keys, residual))
+    Some((keys, PlanExpr::conjunction(residuals)))
 }
 
 /// Target number of partitions for hash-repartitioned joins. Hardware-
@@ -3128,6 +3156,7 @@ fn hash_repartition(
     key_indices: &[usize],
     n: usize,
     inflight_budget: &Arc<InflightBudget>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> Arc<dyn ExecutionPlan> {
     let schema = input.schema();
     let exprs: Vec<PlanExpr> = key_indices
@@ -3140,7 +3169,8 @@ fn hash_repartition(
         .collect();
     Arc::new(
         crate::RepartitionExec::new(input, crate::partitioning::Partitioning::Hash(exprs, n))
-            .with_inflight_budget(Arc::clone(inflight_budget)),
+            .with_inflight_budget(Arc::clone(inflight_budget))
+            .with_memory_pool(Arc::clone(memory_pool)),
     )
 }
 
@@ -3166,6 +3196,7 @@ fn build_join_inputs(
     right_keys: &[usize],
     join_type: arneb_sql_parser::ast::JoinType,
     inflight_budget: &Arc<InflightBudget>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
     use arneb_sql_parser::ast::JoinType as JT;
     match join_type {
@@ -3181,21 +3212,26 @@ fn build_join_inputs(
                 || right.output_partitioning().partition_count() > 1;
             if leaf_to_leaf && some_multi {
                 let n = target_partitions().max(2);
-                let left_hashed = hash_repartition(left, left_keys, n, inflight_budget);
-                let right_hashed = hash_repartition(right, right_keys, n, inflight_budget);
+                let left_hashed =
+                    hash_repartition(left, left_keys, n, inflight_budget, memory_pool);
+                let right_hashed =
+                    hash_repartition(right, right_keys, n, inflight_budget, memory_pool);
                 (left_hashed, right_hashed)
             } else {
                 (
-                    spread_single_scan_probe(left, inflight_budget),
-                    coalesce_if_multi(right),
+                    spread_single_scan_probe(left, inflight_budget, memory_pool),
+                    coalesce_if_multi(right, memory_pool),
                 )
             }
         }
         JT::Left => (
-            spread_single_scan_probe(left, inflight_budget),
-            coalesce_if_multi(right),
+            spread_single_scan_probe(left, inflight_budget, memory_pool),
+            coalesce_if_multi(right, memory_pool),
         ),
-        _ => (coalesce_if_multi(left), coalesce_if_multi(right)),
+        _ => (
+            coalesce_if_multi(left, memory_pool),
+            coalesce_if_multi(right, memory_pool),
+        ),
     }
 }
 
@@ -3208,6 +3244,7 @@ fn build_join_inputs(
 fn spread_single_scan_probe(
     left: Arc<dyn ExecutionPlan>,
     inflight_budget: &Arc<InflightBudget>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> Arc<dyn ExecutionPlan> {
     let n = target_partitions();
     if n <= 1 || left.output_partitioning().partition_count() != 1 || !left.is_leaf_scan_subtree() {
@@ -3215,7 +3252,8 @@ fn spread_single_scan_probe(
     }
     Arc::new(
         crate::RepartitionExec::new(left, crate::partitioning::Partitioning::RoundRobinBatch(n))
-            .with_inflight_budget(Arc::clone(inflight_budget)),
+            .with_inflight_budget(Arc::clone(inflight_budget))
+            .with_memory_pool(Arc::clone(memory_pool)),
     )
 }
 
@@ -4189,6 +4227,7 @@ mod tests {
                 &[0],
                 ast::JoinType::Inner,
                 &budget,
+                &(Arc::new(crate::memory_pool::UnboundedMemoryPool::new()) as Arc<dyn MemoryPool>),
             );
             assert_eq!(left.display_name(), "RepartitionExec", "{name}");
             assert_eq!(right.display_name(), "RepartitionExec", "{name}");
@@ -4333,6 +4372,126 @@ mod tests {
             let expected = if opt_in { 2 } else { 1 };
             assert_eq!(*source.seen.lock().unwrap(), vec![expected]);
         }
+    }
+
+    /// A source that skips files, and records the filters and skip filters
+    /// it was scanned with.
+    #[derive(Debug)]
+    struct SkippingSource {
+        inner: InMemoryDataSource,
+        seen: std::sync::Mutex<Vec<(Vec<String>, Vec<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for SkippingSource {
+        fn schema(&self) -> Vec<arneb_common::types::ColumnInfo> {
+            self.inner.schema()
+        }
+
+        fn uses_skip_filters(&self) -> bool {
+            true
+        }
+
+        async fn scan(
+            &self,
+            ctx: &ScanContext,
+            partition: usize,
+        ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
+            // The column's table index and the literal of each comparison.
+            let shown = |filters: &[PlanExpr]| -> Vec<String> {
+                filters
+                    .iter()
+                    .map(|f| match f {
+                        PlanExpr::BinaryOp { left, right, .. } => match &**left {
+                            PlanExpr::Column { index, .. } => format!("#{index} > {right}"),
+                            other => panic!("unexpected operand {other:?}"),
+                        },
+                        other => panic!("unexpected filter {other:?}"),
+                    })
+                    .collect()
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push((shown(&ctx.filters), shown(&ctx.skip_filters)));
+            self.inner.scan(ctx, partition).await
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_filters_hold_every_predicate_in_table_indices() {
+        let (ctx, schema) = test_context();
+        let users = ctx.data_sources.get("users").unwrap().clone();
+        let batches = collect_stream(users.scan(&ScanContext::default(), 0).await.unwrap())
+            .await
+            .unwrap();
+        let source = Arc::new(SkippingSource {
+            inner: InMemoryDataSource::new(users.schema(), batches),
+            seen: Default::default(),
+        });
+        let mut ctx = ctx;
+        ctx.register_data_source("users", source.clone());
+        let column = |index: usize, name: &str| PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        };
+        let filter = |input, column, value| LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate: PlanExpr::BinaryOp {
+                left: Box::new(column),
+                op: arneb_sql_parser::ast::BinaryOp::Gt,
+                right: Box::new(PlanExpr::Literal { value, span: None }),
+                span: None,
+            },
+        };
+        let scan = || LogicalPlan::TableScan {
+            table: TableReference::table("users"),
+            schema: schema.clone(),
+            alias: None,
+            properties: Default::default(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        // Four of the five users pass: id > 1 AND value > 150.
+        let over_projection = |input| LogicalPlan::Projection {
+            input: Box::new(input),
+            exprs: vec![column(2, "value"), column(0, "id")],
+            schema: vec![schema[2].clone(), schema[0].clone()],
+        };
+        let stacked = filter(
+            filter(scan(), column(0, "id"), ScalarValue::Int32(1)),
+            column(2, "value"),
+            ScalarValue::Int64(150),
+        );
+        let projected = filter(
+            filter(
+                over_projection(scan()),
+                column(1, "id"),
+                ScalarValue::Int32(1),
+            ),
+            column(0, "value"),
+            ScalarValue::Int64(150),
+        );
+        let aggregated = LogicalPlan::Aggregate {
+            input: Box::new(filter(scan(), column(0, "id"), ScalarValue::Int32(1))),
+            group_by: vec![column(0, "id")],
+            aggr_exprs: vec![],
+            schema: vec![schema[0].clone()],
+        };
+        for plan in [&stacked, &projected, &aggregated] {
+            let exec = ctx.create_physical_plan(plan).unwrap();
+            let out = collect_stream(exec.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        }
+        let ids = || vec!["#0 > 1".to_string()];
+        let both = || vec!["#2 > 150".to_string(), "#0 > 1".to_string()];
+        assert_eq!(
+            *source.seen.lock().unwrap(),
+            // `filters`, which run on rows, are what other sources get.
+            vec![(ids(), both()), (vec![], both()), (vec![], ids())]
+        );
     }
 
     /// A source that records the filters it was scanned with.
@@ -5022,6 +5181,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_relation_reexecutes_with_the_same_schema() {
+        let schema = vec![ColumnInfo {
+            name: "label".into(),
+            data_type: DataType::Utf8,
+            nullable: true,
+        }];
+        let logical = LogicalPlan::EmptyRelation {
+            schema: schema.clone(),
+        };
+        let plan = ExecutionContext::new()
+            .create_physical_plan(&logical)
+            .unwrap();
+
+        assert_eq!(plan.display_name(), "EmptyExec");
+        assert_eq!(plan.schema(), schema);
+        assert!(plan.can_reexecute());
+
+        for _ in 0..2 {
+            let stream = plan.execute(0).await.unwrap();
+
+            assert_eq!(stream.schema(), column_info_to_arrow_schema(&schema));
+            assert!(collect_stream(stream).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn topk_zero_preserves_schema_without_collecting_input() {
+        let (ctx, sort) = partitioned_sort(PlanExpr::Column {
+            index: 1,
+            name: "id".into(),
+            span: None,
+        });
+
+        let schema = column_info_to_arrow_schema(&sort.schema());
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        let ctx = ctx.with_memory_pool(pool.clone());
+
+        let plan = ctx
+            .create_physical_plan(&LogicalPlan::Limit {
+                input: Box::new(sort),
+                limit: Some(0),
+                offset: None,
+            })
+            .unwrap();
+
+        assert_eq!(plan.display_name(), "TopKExec");
+
+        let stream = plan.execute(0).await.unwrap();
+
+        assert_eq!(stream.schema(), schema);
+        assert!(collect_stream(stream).await.unwrap().is_empty());
+        assert_eq!(pool.reserved_peak(), 0);
+    }
+
+    #[tokio::test]
     async fn parallel_sort_matches_global_sort_and_preserves_topk() {
         let (ctx, logical) = partitioned_sort(PlanExpr::Column {
             index: 1,
@@ -5060,6 +5274,64 @@ mod tests {
             })
             .unwrap();
         assert_eq!(topk.display_name(), "TopKExec");
+    }
+
+    /// Pool spy: the names of the consumers that reserved, and the bytes
+    /// still reserved.
+    #[derive(Debug, Default)]
+    struct NamesPool {
+        names: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        used: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MemoryPool for NamesPool {
+        fn register(&self, _c: &crate::memory_pool::MemoryConsumer) {}
+        fn unregister(&self, _c: &crate::memory_pool::MemoryConsumer) {}
+        fn try_grow(
+            &self,
+            c: &crate::memory_pool::MemoryConsumer,
+            additional: usize,
+        ) -> Result<(), ExecutionError> {
+            self.grow(c, additional);
+            Ok(())
+        }
+        fn grow(&self, c: &crate::memory_pool::MemoryConsumer, additional: usize) {
+            self.names.lock().unwrap().insert(c.name().to_string());
+            self.used
+                .fetch_add(additional, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn shrink(&self, _c: &crate::memory_pool::MemoryConsumer, bytes: usize) {
+            self.used
+                .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn reserved(&self) -> usize {
+            self.used.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn planned_merge_channels_count_on_the_query_pool() {
+        let (ctx, logical) = partitioned_sort(PlanExpr::Column {
+            index: 1,
+            name: "id".into(),
+            span: None,
+        });
+        let spy = Arc::new(NamesPool::default());
+        let mut ctx = ctx.with_memory_pool(spy.clone());
+        ctx.sort_mode = SortMode::Sort;
+        let plan = ctx.create_physical_plan(&logical).unwrap();
+        collect_stream(plan.execute(0).await.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            spy.names
+                .lock()
+                .unwrap()
+                .contains("CoalescePartitionsExec.channel"),
+            "{:?}",
+            spy.names.lock().unwrap()
+        );
+        assert_eq!(spy.reserved(), 0);
     }
 
     #[tokio::test]
@@ -6244,3 +6516,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "partial_agg_bound_tests.rs"]
+mod partial_agg_bound_tests;

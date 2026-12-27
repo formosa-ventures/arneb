@@ -52,6 +52,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - run: helm lint charts/arneb -f charts/arneb/ci/kind-values.yaml
+      - name: The default values render and the chart packages
+        run: |
+          helm lint charts/arneb
+          helm template arneb charts/arneb > /dev/null
+          helm package charts/arneb --destination "$RUNNER_TEMP/chart"
       - name: Grace period follows the drain timeout
         run: |
           grace=$(helm template t charts/arneb --set worker.drainTimeoutSecs=300 \

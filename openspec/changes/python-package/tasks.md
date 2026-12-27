@@ -34,13 +34,13 @@
 - [x] 5.3 release-please bumps `python/Cargo.toml`; the release workflow syncs `python/Cargo.lock`
 - [x] 5.4 `docs/guide/python.md` + sidebar, README "Try it", roadmap ("in review")
 - [x] 5.5 `ci.yml` `python-lint`: `ruff check` / `ruff format --check` (pinned ruff; `[tool.ruff]` in `python/pyproject.toml`, `target-version = "py311"`)
-- [x] 5.6 `ci.yml` `python-test-macos`: own maturin wheel, embedded tests on 3.11 and 3.15
+- [x] 5.6 `macos.yml` `python-test` (daily): own maturin wheel, embedded tests on 3.11 and 3.15
 - [x] 5.7 `ci.yml` `python-test-lowest`: `uv pip install --resolution lowest-direct` of the `test` extra on 3.11 (floors pyarrow 15, pandas 1.5, polars 1.0, pytest 7 hold)
 - [x] 5.8 `ci.yml` `python-test-prerelease`: the next CPython pre-release (3.16), allowed to fail
 
 ## 6. Follow-ups (not in this change)
 
-- [ ] 6.1 PyPI: a maintainer creates the `arneb` project on PyPI with a trusted publisher for this repository's release workflow (or a token secret), then a release job runs `python-wheels.yml`'s builds and `pypa/gh-action-pypi-publish`; the first release reserves the name
+- [ ] 6.1 PyPI: a maintainer creates the `arneb` project's trusted publisher on PyPI (workflow `release.yml`, environment `pypi`) and sets the repository variable `PYPI_PUBLISH` to `true`; the release workflow already builds the wheels and the sdist, attaches them to the GitHub release and holds the publishing job. The first release after that reserves the name
 - [x] 6.2 Run the test matrix on every supported CPython, 3.11 to 3.15 (CI)
 - [ ] 6.3 A streaming `Result` over `Connection::sql_stream` for results larger than memory
 - [ ] 6.4 Replace the remote client's HTTP layer with the A5 OpenAPI client when it exists

@@ -272,7 +272,9 @@ impl ColumnRange {
             old.as_ref()
                 .is_none_or(|old| compare(new, old) == Some(than))
         };
-        let lower = lower.and_then(|v| range(v).0);
+        let lower = lower
+            .filter(|_| !may_have_wrapped(transform, lower, upper, data_type))
+            .and_then(|v| range(v).0);
         if let Some(lower) = lower.filter(|l| tighter(&self.lower, l, Ordering::Greater)) {
             self.lower = Some(lower);
         }
@@ -351,6 +353,34 @@ impl ColumnRange {
 fn parameter(transform: &str, name: &str) -> Option<u32> {
     let inner = transform.strip_prefix(name)?.strip_prefix('[')?;
     inner.strip_suffix(']')?.parse().ok().filter(|n| *n > 0)
+}
+
+/// Whether a value near the least of its type may be among those that
+/// `transform` turned into `lower` to `upper`. Truncating one wraps around to
+/// near the greatest, so `lower` then says nothing about it (`upper` holds).
+fn may_have_wrapped(
+    transform: &str,
+    lower: Option<&PartitionValue>,
+    upper: Option<&PartitionValue>,
+    data_type: &DataType,
+) -> bool {
+    let Some(width) = parameter(transform, "truncate") else {
+        return false;
+    };
+    // A `long` may have been an `int` when the file was written.
+    let greatest: &[i64] = match data_type {
+        DataType::Int32 => &[i32::MAX as i64],
+        DataType::Int64 => &[i32::MAX as i64, i64::MAX],
+        _ => return false,
+    };
+    let (Some(PartitionValue::Integer(lower)), Some(PartitionValue::Integer(upper))) =
+        (lower, upper)
+    else {
+        return true;
+    };
+    greatest
+        .iter()
+        .any(|max| lower <= max && *upper > max - i64::from(width))
 }
 
 /// The values of a column that `transform` turns into `value`.
@@ -1161,5 +1191,36 @@ mod tests {
         };
         let nan = range("identity", &nan, &DataType::Float64);
         assert_eq!(nan, ColumnRange::default());
+    }
+
+    /// Truncation wraps around at the least integer. The value it gives need
+    /// not be the greatest of the manifest: with 7, that of `i32::MAX` is.
+    #[test]
+    fn integers_that_wrapped_around_are_not_ruled_out() {
+        let truncate = |v: i32, w: i32| i64::from(v.wrapping_sub(v.rem_euclid(w)));
+        let sources = [i32::MIN, i32::MIN + 8, -5, 0, i32::MAX];
+        for width in [1, 7, 8, 10] {
+            for data_type in [DataType::Int32, DataType::Int64] {
+                for a in sources {
+                    for b in sources {
+                        let values = [a, b].map(|v| PartitionValue::Integer(truncate(v, width)));
+                        let transform = format!("truncate[{width}]");
+                        let summary = summary(&transform, &[&values[0], &values[1]], &data_type);
+                        let mut manifest = ColumnRange::default();
+                        manifest.narrow_to_summary(&transform, &summary, &data_type);
+                        let mut file = ColumnRange::default();
+                        file.narrow(&transform, &values[0], &data_type);
+                        for (range, v) in [(&manifest, a), (&manifest, b), (&file, a)] {
+                            for op in [BinaryOp::Eq, BinaryOp::LtEq, BinaryOp::GtEq] {
+                                assert!(
+                                    !range.excludes(op, &ScalarValue::Int32(v)),
+                                    "{transform} {data_type:?} {a} {b}: {v}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

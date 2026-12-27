@@ -11,24 +11,6 @@ pub(crate) fn signed_literal(text: String) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn float_literals_preserve_width_and_negative_zero() {
-        assert_eq!(float_literal(-2.5), "(-2.5e0)");
-        assert_eq!(float_literal(-0.0), "(-0e0)");
-
-        assert_eq!(float4_literal(-0.0), "CAST((-0e0) AS REAL)");
-        assert_eq!(float4_literal(1.25), "CAST(1.25e0 AS REAL)");
-
-        assert_eq!(float_literal(f64::NAN), "nan()");
-        assert_eq!(float_literal(f64::INFINITY), "infinity()");
-        assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");
-    }
-}
-
 /// SQL exponent literals are doubles. Widen exactly before printing, then
 /// restore the parameter's width in the bound expression.
 pub(crate) fn float4_literal(value: f32) -> String {
@@ -49,5 +31,23 @@ pub(crate) fn float_literal(value: f64) -> String {
         .to_string()
     } else {
         signed_literal(format!("{value:e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_literals_preserve_width_and_negative_zero() {
+        assert_eq!(float_literal(-2.5), "(-2.5e0)");
+        assert_eq!(float_literal(-0.0), "(-0e0)");
+
+        assert_eq!(float4_literal(-0.0), "CAST((-0e0) AS REAL)");
+        assert_eq!(float4_literal(1.25), "CAST(1.25e0 AS REAL)");
+
+        assert_eq!(float_literal(f64::NAN), "nan()");
+        assert_eq!(float_literal(f64::INFINITY), "infinity()");
+        assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");
     }
 }

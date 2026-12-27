@@ -63,7 +63,8 @@ async function freePort(): Promise<number> {
 
 /** A port P with P and P + 1000 free (pgwire and the Web port). */
 async function freePortPair(): Promise<number> {
-  for (let i = 0; i < 50; i++) {
+  // macOS hands out ports in order, so 1,000 in a row can be too high.
+  for (let i = 0; i < 5_000; i++) {
     const port = await freePort();
     if (port + 1000 > 65535) continue;
     const taken = await new Promise<boolean>((ok) => {

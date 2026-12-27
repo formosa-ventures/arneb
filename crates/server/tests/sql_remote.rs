@@ -25,7 +25,8 @@ fn path(p: &Path) -> &str {
 /// A free port `p` with `p + 1000` (the Web port) free too, and a free
 /// cluster RPC port.
 fn free_ports() -> (u16, u16) {
-    for _ in 0..200 {
+    // macOS hands out ports in order, so 1,500 in a row can be too high.
+    for _ in 0..5_000 {
         let pg = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = pg.local_addr().unwrap().port();
         if port > 64_000 {

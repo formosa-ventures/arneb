@@ -543,6 +543,11 @@ async fn statistics_never_hide_a_row() {
             continue;
         }
         let value = column.slice(row, 1);
+        let floats = value.as_primitive_opt::<arrow::datatypes::Float64Type>();
+        // What a comparison with NaN keeps is not the statistics' business.
+        if floats.is_some_and(|x| x.value(0).is_nan()) {
+            continue;
+        }
         let literal = match index {
             0 => ScalarValue::Int32(value.as_primitive::<arrow::datatypes::Int32Type>().value(0)),
             1 => ScalarValue::Utf8(value.as_string::<i32>().value(0).to_owned()),

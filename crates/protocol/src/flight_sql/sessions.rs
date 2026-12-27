@@ -722,6 +722,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_full_listener_replaces_any_users_abandoned_login() {
+        let credentials = Arc::new(Credentials(Mutex::new(Some(
+            ScramVerifier::generate("password").unwrap(),
+        ))));
+        let auth = BasicAuthenticator::new(credentials).unwrap();
+        let sessions = Arc::new(Sessions::default());
+        let mut open = Vec::new();
+        let mut logins = Vec::new();
+
+        for user in 0..MAX_LOGINS / MAX_LOGINS_PER_USER {
+            for _ in 0..MAX_LOGINS_PER_USER {
+                let credentials = STANDARD.encode(format!("user{user}:password"));
+                let mut login = request(format!("Basic {credentials}"));
+                let connection = Arc::new(ConnectionSession::new(sessions.clone()));
+                login.extensions_mut().insert(connection);
+                logins.push(sessions.login(&auth, &login).await.unwrap());
+                open.push(login);
+            }
+        }
+
+        let other = request(format!("Basic {}", STANDARD.encode("other:password")));
+        assert_eq!(
+            sessions.login(&auth, &other).await.unwrap_err().code(),
+            Code::ResourceExhausted,
+            "every session is in use"
+        );
+
+        // user0 leaves the login used last, which is still the only one free.
+        drop(open.remove(MAX_LOGINS_PER_USER - 1));
+        sessions.login(&auth, &other).await.unwrap();
+        let bearer = request(format!("Bearer {}", logins[MAX_LOGINS_PER_USER - 1]));
+        assert!(sessions.caller(Some(&auth), &bearer).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn handles_of_abandoned_logins_make_room() {
         let credentials = Arc::new(Credentials(Mutex::new(Some(
             ScramVerifier::generate("password").unwrap(),

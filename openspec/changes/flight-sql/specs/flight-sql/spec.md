@@ -56,7 +56,7 @@ disable whole-query retries for non-replayable output.
 #### Scenario: Output size limit
 
 - **WHEN** a result cannot fit in a single Flight frame
-- **THEN** the encoder splits at row boundaries or returns RESOURCE_EXHAUSTED if one row exceeds the limit
+- **THEN** the encoder splits at row boundaries or sends a larger row in a frame of its own, or returns RESOURCE_EXHAUSTED if that row exceeds the configured row limit
 
 #### Scenario: List values span multiple frames
 

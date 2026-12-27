@@ -690,7 +690,7 @@ async fn python_adbc() {
         std::env::var_os("ARNEB_FLIGHT_SQL_TEST_PYTHON").unwrap_or_else(|| "python3".into());
     run_driver(
         tokio::process::Command::new(python).arg("tests/protocol/flight_sql/adbc.py"),
-        18,
+        20,
     )
     .await;
 }
@@ -705,7 +705,7 @@ async fn java_jdbc() {
             .args(["--add-opens=java.base/java.nio=ALL-UNNAMED", "-cp"])
             .arg(jar)
             .arg("tests/protocol/flight_sql/Jdbc.java"),
-        5,
+        7,
     )
     .await;
 }

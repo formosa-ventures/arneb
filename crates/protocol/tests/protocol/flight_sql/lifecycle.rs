@@ -476,6 +476,7 @@ async fn failed_delivery_is_reported_without_leaking_a_permit() {
         &engine,
         Limits {
             frame_bytes: 1,
+            row_bytes: 1,
             ..Default::default()
         },
     );

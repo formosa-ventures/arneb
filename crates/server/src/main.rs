@@ -1767,9 +1767,12 @@ async fn run(
         None
     };
 
+    let flight_limits = config.flight_sql.limits()?;
     tracing::info!(target: "arneb::config", flight_sql_enabled = flight_sql_port.is_some(),
         port = ?flight_sql_port, tls = server_tls.is_some(), password_auth = basic_auth.is_some(),
-        "Flight SQL effective settings ([flight_sql] / ARNEB_FLIGHT_SQL_ENABLED / ARNEB_FLIGHT_SQL_PORT)");
+        max_queries = flight_limits.max_queries, max_queries_per_user = flight_limits.per_user,
+        max_row_bytes = flight_limits.row_bytes,
+        "Flight SQL effective settings ([flight_sql] / ARNEB_FLIGHT_SQL_*)");
 
     let flight_sql = if let Some(port) = flight_sql_port {
         let listener = tokio::net::TcpListener::bind((config.server.bind_address.as_str(), port))
@@ -1780,7 +1783,8 @@ async fn run(
             basic_auth
                 .as_ref()
                 .map(arneb_protocol::BasicAuthenticator::sibling),
-        );
+        )
+        .with_limits(flight_limits);
         let (stop, stopping) = tokio::sync::oneshot::channel();
         tracing::info!(address = %listener.local_addr()?, "Flight SQL listening");
 

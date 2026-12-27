@@ -52,6 +52,20 @@ port = 32010
 |---|---|---|
 | `enabled` | `false` | `ARNEB_FLIGHT_SQL_ENABLED` |
 | `port` | Required when enabled | `ARNEB_FLIGHT_SQL_PORT` |
+| `max_queries` | `128` | `ARNEB_FLIGHT_SQL_MAX_QUERIES` |
+| `max_queries_per_user` | `16` | `ARNEB_FLIGHT_SQL_MAX_QUERIES_PER_USER` |
+| `max_row_bytes` | `16777216` (16 MiB) | `ARNEB_FLIGHT_SQL_MAX_ROW_BYTES` |
+
+`max_queries` and `max_queries_per_user` count queries that wait, run or have
+results left to fetch. Without authentication the second one applies to each
+connection. Past a limit the client gets `RESOURCE_EXHAUSTED`.
+`max_running_queries` in [`[admission]`](#admission-control) still decides how
+many run at once.
+
+`max_row_bytes` is the largest result row, from 2 MiB (`2097152`) to 2 GiB
+less one byte (`2147483647`). A larger row fails the query. Before raising it,
+raise the message size the client accepts (see
+[Flight SQL clients](/guide/clients#sessions-and-results)).
 
 Environment variables override the file. Choose a port distinct from pgwire,
 the Web UI, cluster RPC and any enabled Trino listener. Run `arneb config check`

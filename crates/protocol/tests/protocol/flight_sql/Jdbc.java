@@ -55,6 +55,16 @@ class Jdbc {
                 checkEmpty(stmt.executeQuery("SELECT 1 AS a, 2 AS b, 3 AS c WHERE false"), "a", "b", "c");
             }
 
+            // Rows past one 2 MiB frame.
+            for (int size : new int[] {3_000_000, 16_000_000}) {
+                try (var stmt = connection.createStatement();
+                        var rows = stmt.executeQuery("SELECT rpad('x', " + size + ", 'y') AS s")) {
+                    if (!rows.next() || rows.getString("s").length() != size || rows.next()) {
+                        throw new AssertionError("a row of " + size + " bytes did not arrive");
+                    }
+                }
+            }
+
             try (var stmt = connection.prepareStatement("SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d LIMIT 0")) {
                 checkEmpty(stmt.executeQuery(), "a", "b", "c", "d");
             }

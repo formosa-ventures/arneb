@@ -380,7 +380,11 @@ impl<'a> Attempt<'a> {
             }
             if now.main() == base.main() {
                 if refused {
-                    return Err(self.stop(unresolved, &reason));
+                    // A new schema, say, does not make a new snapshot.
+                    return Err(match now.incompatible_with(&base) {
+                        Some(what) if !unresolved => self.changed(what),
+                        _ => self.stop(unresolved, &reason),
+                    });
                 }
                 self.wait(unresolved, &reason).await?;
                 continue;
@@ -402,9 +406,11 @@ impl<'a> Attempt<'a> {
             // Every request so far required the old base: none can succeed.
             unresolved = false;
             if let Some(what) = now.incompatible_with(&base) {
-                return Err(self.not_committed(&format!("the table's {what} has changed")));
+                return Err(self.changed(what));
             }
-            self.wait(unresolved, &reason).await?;
+            if self.wait(unresolved, &reason).await.is_err() {
+                return Err(self.conflict(&reason));
+            }
             request = self.request(&now).await?;
             base = now;
         }
@@ -488,6 +494,18 @@ impl<'a> Attempt<'a> {
 
     fn not_committed(&self, reason: &str) -> Failure {
         Failure::NotCommitted(ConnectorError::WriteError(format!(
+            "cannot commit to Iceberg table '{}.{}': {reason}",
+            self.append.namespace, self.append.table
+        )))
+    }
+
+    fn changed(&self, what: &str) -> Failure {
+        self.conflict(&format!("the table's {what} has changed"))
+    }
+
+    /// Other writers were first, and nothing of ours can be applied.
+    fn conflict(&self, reason: &str) -> Failure {
+        Failure::NotCommitted(ConnectorError::WriteConflict(format!(
             "cannot commit to Iceberg table '{}.{}': {reason}",
             self.append.namespace, self.append.table
         )))

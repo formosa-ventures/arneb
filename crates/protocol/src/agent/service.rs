@@ -606,11 +606,14 @@ impl AgentQueryService {
         // produced; a failed or cancelled statement drops them with the
         // collector.
         let mut collector = self.collector(statement);
-        let run = std::panic::AssertUnwindSafe(self.engine.run_statement_capped(
-            session,
-            &statement.sql,
-            statement.max_rows + 1,
-            &mut collector,
+        let run = std::panic::AssertUnwindSafe(arneb_engine::with_query_id(
+            statement.tracker_id,
+            self.engine.run_statement_capped(
+                session,
+                &statement.sql,
+                statement.max_rows + 1,
+                &mut collector,
+            ),
         ))
         .catch_unwind();
         let output = match with_deadline(exec_deadline, run).await {

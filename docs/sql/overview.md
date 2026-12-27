@@ -98,7 +98,7 @@ SELECT count(*) FROM memory.default.big_orders;
 Arneb supports the following query features:
 
 - **Joins**: INNER, LEFT, RIGHT, FULL OUTER, CROSS, and semi-joins
-- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
+- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` and `GENERATE_SUBSCRIPTS` in the SELECT list, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
 - **CTEs**: Common Table Expressions via `WITH` clauses

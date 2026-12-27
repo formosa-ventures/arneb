@@ -31,7 +31,7 @@ after `sh -s --`:
 ```bash
 # A given release, into another directory
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
-  | sh -s -- --version v0.3.6 --dir /usr/local/bin
+  | sh -s -- --version v0.3.7 --dir /usr/local/bin
 ```
 <!-- x-release-please-end -->
 
@@ -75,12 +75,12 @@ unit. They need the same glibc as the archives above.
 <!-- x-release-please-start-version -->
 ```bash
 # Debian, Ubuntu
-v=0.3.6 arch=$(dpkg --print-architecture)      # amd64 or arm64
+v=0.3.7 arch=$(dpkg --print-architecture)      # amd64 or arm64
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb_$v-1_$arch.deb"
 sudo apt install "./arneb_$v-1_$arch.deb"
 
 # RHEL, AlmaLinux, Rocky Linux, Fedora
-v=0.3.6 arch=$(uname -m)                       # x86_64 or aarch64
+v=0.3.7 arch=$(uname -m)                       # x86_64 or aarch64
 sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
 ```
 <!-- x-release-please-end -->
@@ -143,7 +143,7 @@ Every [release](https://github.com/formosa-ventures/arneb/releases) has
 
 <!-- x-release-please-start-version -->
 ```bash
-tag=v0.3.6 target=aarch64-apple-darwin
+tag=v0.3.7 target=aarch64-apple-darwin
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz.sha256"
 shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux

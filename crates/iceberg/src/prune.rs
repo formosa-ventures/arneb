@@ -1,16 +1,19 @@
 //! Which data files a scan's filters rule out, from what the manifests say
-//! about them: partition values and column statistics.
+//! about them: partition values and column statistics. And which whole
+//! manifests, from the lowest and highest partition values in the manifest
+//! list.
 //!
-//! Both are brought to one form, the range of values a column can have in
-//! the file ([`ColumnRange`]); a partition transform is turned back into the
-//! range of source values it stands for. `bucket` has no range: it only
-//! tells whether a value can be in the file.
+//! All are brought to one form, the range of values a column can have in the
+//! file or files ([`ColumnRange`]); a partition transform is turned back into
+//! the range of source values it stands for. `bucket` has no range: it only
+//! tells whether a value can be in them.
 //!
 //! A filter is NULL or false for every row, or the file is read. Anything
 //! not understood here keeps the file, and the filters still run above the
 //! scan.
 
 use std::cmp::Ordering;
+use std::ops::RangeInclusive;
 
 use arneb_common::stack::with_room;
 use arneb_common::types::{DataType, ScalarValue, TimeUnit};
@@ -19,7 +22,8 @@ use arneb_execution::ScanContext;
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 
-use crate::manifest::{ColumnStats, PartitionValue};
+use crate::manifest::{ColumnStats, ManifestFile, PartitionValue};
+use crate::manifest_writer::FieldSummary;
 use crate::metadata::PartitionField;
 
 /// What a manifest says about the rows of a data file.
@@ -42,8 +46,8 @@ struct ColumnRange {
     lower: Option<ScalarValue>,
     /// No value is greater.
     upper: Option<ScalarValue>,
-    /// Number of buckets and the one every value, of this type, is in.
-    buckets: Vec<(DataType, u32, i64)>,
+    /// Number of buckets and the ones every value, of this type, is in.
+    buckets: Vec<(DataType, u32, RangeInclusive<i64>)>,
 }
 
 impl FileContents {
@@ -71,14 +75,7 @@ impl FileContents {
             let (id, data_type) = columns(index)?;
             Some(self.range(id, &data_type, spec))
         };
-        ctx.filters
-            .iter()
-            .chain(ctx.skip_filters.iter())
-            .any(|f| never_true(f, &range))
-            || ctx
-                .dynamic_filter_domains
-                .iter()
-                .any(|d| range(d.column_index).is_some_and(|r| r.outside(&d.domain)))
+        no_row_passes(ctx, &range)
     }
 
     fn range(&self, id: i32, data_type: &DataType, spec: &[PartitionField]) -> ColumnRange {
@@ -95,6 +92,41 @@ impl FileContents {
         }
         range
     }
+}
+
+/// Whether no live file of `manifest` has a row that passes the filters and
+/// dynamic filter domains of `ctx`, going by the manifest list. `columns` and
+/// `spec` are those of [`FileContents::rule_out`].
+pub(crate) fn manifest_ruled_out(
+    manifest: &ManifestFile,
+    ctx: &ScanContext,
+    columns: &dyn Fn(usize) -> Option<(i32, DataType)>,
+    spec: &[PartitionField],
+) -> bool {
+    if spec.is_empty() || spec.len() != manifest.partitions.len() {
+        return false;
+    }
+    no_row_passes(ctx, &|index| {
+        let (id, data_type) = columns(index)?;
+        let mut range = ColumnRange::default();
+        for (field, summary) in spec.iter().zip(&manifest.partitions) {
+            if field.source_id == id {
+                range.narrow_to_summary(&field.transform, summary, &data_type);
+            }
+        }
+        Some(range)
+    })
+}
+
+fn no_row_passes(ctx: &ScanContext, range: &dyn Fn(usize) -> Option<ColumnRange>) -> bool {
+    ctx.filters
+        .iter()
+        .chain(ctx.skip_filters.iter())
+        .any(|f| never_true(f, range))
+        || ctx
+            .dynamic_filter_domains
+            .iter()
+            .any(|d| range(d.column_index).is_some_and(|r| r.outside(&d.domain)))
 }
 
 /// Whether `filter` is false or NULL for every row.
@@ -198,29 +230,53 @@ impl ColumnRange {
             return;
         }
         self.no_nulls |= known_transform(transform);
-        let parameter = |name: &str| -> Option<u32> {
-            let inner = transform.strip_prefix(name)?.strip_prefix('[')?;
-            inner.strip_suffix(']')?.parse().ok().filter(|n| *n > 0)
-        };
-        if let (Some(n), PartitionValue::Integer(bucket)) = (parameter("bucket"), value) {
-            self.buckets.push((data_type.clone(), n, *bucket));
+        self.narrow_between(transform, Some(value), Some(value), data_type);
+    }
+
+    /// Take into account what the manifest list says about `transform` of
+    /// the values.
+    fn narrow_to_summary(&mut self, transform: &str, summary: &FieldSummary, data_type: &DataType) {
+        // The bounds leave NaN out, and it takes part in comparisons.
+        let float = matches!(data_type, DataType::Float32 | DataType::Float64);
+        if float || !known_transform(transform) {
             return;
         }
-        let (lower, upper) = if let Some(width) = parameter("truncate") {
-            truncated_range(value, width, data_type)
-        } else if transform == "identity" {
-            let value = identity_value(value, data_type);
-            (value.clone(), value)
-        } else {
-            time_range(transform, value, data_type)
-        };
+        self.no_nulls |= !summary.contains_null;
+        // Without a bound, every value is NULL.
+        let (lower, upper) = (&summary.lower_bound, &summary.upper_bound);
+        self.all_null |= summary.contains_null && lower.is_none() && upper.is_none();
+        let decode = |b: &Option<Vec<u8>>| partition_bound(b.as_deref()?, transform, data_type);
+        let (lower, upper) = (decode(lower), decode(upper));
+        self.narrow_between(transform, lower.as_ref(), upper.as_ref(), data_type);
+    }
+
+    /// Take into account that `transform` of every value that is not NULL is
+    /// from `lower` to `upper`. Every transform but `bucket` keeps the order.
+    fn narrow_between(
+        &mut self,
+        transform: &str,
+        lower: Option<&PartitionValue>,
+        upper: Option<&PartitionValue>,
+        data_type: &DataType,
+    ) {
+        if let Some(n) = parameter(transform, "bucket") {
+            if let (Some(PartitionValue::Integer(l)), Some(PartitionValue::Integer(u))) =
+                (lower, upper)
+            {
+                self.buckets.push((data_type.clone(), n, *l..=*u));
+            }
+            return;
+        }
+        let range = |value: &PartitionValue| source_range(transform, value, data_type);
         let tighter = |old: &Option<ScalarValue>, new: &ScalarValue, than: Ordering| {
             old.as_ref()
                 .is_none_or(|old| compare(new, old) == Some(than))
         };
+        let lower = lower.and_then(|v| range(v).0);
         if let Some(lower) = lower.filter(|l| tighter(&self.lower, l, Ordering::Greater)) {
             self.lower = Some(lower);
         }
+        let upper = upper.and_then(|v| range(v).1);
         if let Some(upper) = upper.filter(|u| tighter(&self.upper, u, Ordering::Less)) {
             self.upper = Some(upper);
         }
@@ -255,7 +311,7 @@ impl ColumnRange {
                 lower == Some(Greater)
                     || upper == Some(Less)
                     || self.buckets.iter().any(|(t, n, bucket)| {
-                        bucket_of(literal, t, *n).is_some_and(|b| b != *bucket)
+                        bucket_of(literal, t, *n).is_some_and(|b| !bucket.contains(&b))
                     })
             }
             BinaryOp::NotEq => equal(lower) && equal(upper),
@@ -289,6 +345,48 @@ impl ColumnRange {
             _ => false,
         }
     }
+}
+
+/// The number in `name[number]`.
+fn parameter(transform: &str, name: &str) -> Option<u32> {
+    let inner = transform.strip_prefix(name)?.strip_prefix('[')?;
+    inner.strip_suffix(']')?.parse().ok().filter(|n| *n > 0)
+}
+
+/// The values of a column that `transform` turns into `value`.
+fn source_range(transform: &str, value: &PartitionValue, data_type: &DataType) -> Bounds {
+    if let Some(width) = parameter(transform, "truncate") {
+        truncated_range(value, width, data_type)
+    } else if transform == "identity" {
+        let value = identity_value(value, data_type);
+        (value.clone(), value)
+    } else {
+        time_range(transform, value, data_type)
+    }
+}
+
+/// Decode a bound in the manifest list: `transform` of a value of a column
+/// whose type is now `data_type`. A string is whole, unlike in the bounds of
+/// a file's column.
+fn partition_bound(bytes: &[u8], transform: &str, data_type: &DataType) -> Option<PartitionValue> {
+    let same_type = transform == "identity" || transform.starts_with("truncate[");
+    Some(match data_type {
+        DataType::Utf8 if same_type => {
+            PartitionValue::String(std::str::from_utf8(bytes).ok()?.to_string())
+        }
+        DataType::Decimal128 { .. } if same_type => PartitionValue::Bytes(bytes.to_vec()),
+        DataType::Boolean if same_type => PartitionValue::Integer((*bytes.first()? != 0).into()),
+        // Not a date, from before a promotion.
+        DataType::Timestamp { .. } if same_type => {
+            PartitionValue::Integer(i64::from_le_bytes(bytes.try_into().ok()?))
+        }
+        // Buckets and periods are four bytes, as were values before a
+        // promotion.
+        _ => PartitionValue::Integer(match <[u8; 4]>::try_from(bytes) {
+            Ok(b) => i32::from_le_bytes(b).into(),
+            Err(_) => i64::from_le_bytes(bytes.try_into().ok()?),
+        }),
+    })
 }
 
 fn known_transform(transform: &str) -> bool {
@@ -737,9 +835,43 @@ mod tests {
         }
     }
 
-    /// Values grouped into files by each transform, as a writer would: no
-    /// filter rules out a file with a row that passes it, and equality rules
-    /// out most of the others.
+    /// The single-value encoding of what `transform` gives.
+    fn encoded(transform: &str, value: &PartitionValue, data_type: &DataType) -> Vec<u8> {
+        let same_type = transform == "identity" || transform.starts_with("truncate");
+        match value {
+            PartitionValue::Integer(v) if same_type && *data_type == DataType::Int64 => {
+                v.to_le_bytes().into()
+            }
+            PartitionValue::Integer(v) => (*v as i32).to_le_bytes().into(),
+            PartitionValue::String(s) => s.as_bytes().into(),
+            PartitionValue::Bytes(b) => b.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What a manifest list says about files with these partition values.
+    fn summary(transform: &str, values: &[&PartitionValue], data_type: &DataType) -> FieldSummary {
+        let order = |a: &&&PartitionValue, b: &&&PartitionValue| match (a, b) {
+            (PartitionValue::Integer(a), PartitionValue::Integer(b)) => a.cmp(b),
+            (PartitionValue::String(a), PartitionValue::String(b)) => a.cmp(b),
+            (PartitionValue::Bytes(a), PartitionValue::Bytes(b)) => {
+                big_endian(a).cmp(&big_endian(b))
+            }
+            other => panic!("{other:?}"),
+        };
+        let some = || values.iter().filter(|v| ***v != PartitionValue::Null);
+        let encoded = |v: &&PartitionValue| encoded(transform, v, data_type);
+        FieldSummary {
+            contains_null: some().count() < values.len(),
+            contains_nan: Some(false),
+            lower_bound: some().min_by(order).map(encoded),
+            upper_bound: some().max_by(order).map(encoded),
+        }
+    }
+
+    /// Values grouped into files by each transform, as a writer would, and
+    /// the files into manifests: no filter rules out a file or a manifest
+    /// with a row that passes it, and equality rules out most of the others.
     #[test]
     fn every_transform_rules_out_files_without_a_match() {
         const HOUR: i64 = 3_600_000_000;
@@ -814,10 +946,23 @@ mod tests {
             }
             assert!(files.len() > 1, "{transform}");
             let data_type = value(0).data_type();
-            let (mut ruled_out, mut without) = (0, 0);
+            let mut ranges = Vec::new();
             for (p, values) in &files {
                 let mut range = ColumnRange::default();
                 range.narrow(transform, p, &data_type);
+                ranges.push((false, range, values.clone()));
+            }
+            for files in files.chunks(3) {
+                let partitions: Vec<_> = files.iter().map(|(p, _)| p).collect();
+                let summary = summary(transform, &partitions, &data_type);
+                let mut range = ColumnRange::default();
+                range.narrow_to_summary(transform, &summary, &data_type);
+                let values = files.iter().flat_map(|(_, v)| v.clone()).collect();
+                ranges.push((true, range, values));
+            }
+            // For files and for manifests.
+            let (mut ruled_out, mut without) = ([0; 2], [0; 2]);
+            for (manifest, range, values) in &ranges {
                 assert!(range.no_nulls && !range.all_null);
                 for literal in input.clone().map(value) {
                     for op in ops {
@@ -835,18 +980,24 @@ mod tests {
                         });
                         assert!(
                             !(excluded && passes),
-                            "{transform} {p:?} {op:?} {literal:?}"
+                            "{transform} {range:?} {op:?} {literal:?}"
                         );
                         if op == BinaryOp::Eq && !passes {
-                            without += 1;
-                            ruled_out += usize::from(excluded);
+                            without[usize::from(*manifest)] += 1;
+                            ruled_out[usize::from(*manifest)] += usize::from(excluded);
                         }
                     }
                 }
             }
             assert!(
-                ruled_out * 10 >= without * 5,
-                "{transform}: {ruled_out} of {without}"
+                ruled_out[0] * 10 >= without[0] * 5,
+                "{transform}: {ruled_out:?} of {without:?}"
+            );
+            // The files of neighboring values are in neighboring buckets
+            // only by chance.
+            assert!(
+                ruled_out[1] * 10 >= without[1] * 5 || transform.starts_with("bucket"),
+                "{transform}: {ruled_out:?} of {without:?}"
             );
         }
     }
@@ -947,5 +1098,68 @@ mod tests {
         let mut unknown = ColumnRange::default();
         unknown.narrow("zorder", &PartitionValue::Null, &DataType::Int64);
         assert_eq!(unknown, ColumnRange::default());
+    }
+
+    #[test]
+    fn a_manifest_is_ruled_out_by_its_partition_summaries() {
+        let long = DataType::Int64;
+        let range = |transform: &str, summary: &FieldSummary, data_type: &DataType| {
+            let mut range = ColumnRange::default();
+            range.narrow_to_summary(transform, summary, data_type);
+            range
+        };
+        let of = |transform, values: &[&PartitionValue]| {
+            range(transform, &summary(transform, values, &long), &long)
+        };
+        let (null, two, five) = (
+            &PartitionValue::Null,
+            &PartitionValue::Integer(2),
+            &PartitionValue::Integer(5),
+        );
+        let eq = |r: &ColumnRange, v| r.excludes(BinaryOp::Eq, &ScalarValue::Int64(v));
+
+        let mixed = of("identity", &[null, two, five]);
+        assert!(!mixed.no_nulls && !mixed.all_null);
+        assert_eq!(
+            [1, 2, 4, 6].map(|v| eq(&mixed, v)),
+            [true, false, false, true]
+        );
+        assert!(of("identity", &[null]).all_null);
+        assert_eq!(of("void", &[null]), ColumnRange::default());
+        assert_eq!(of("zorder", &[two]), ColumnRange::default());
+
+        // 34 is in bucket 3 of 16.
+        assert_eq!(bucket_of(&ScalarValue::Int64(34), &long, 16), Some(3));
+        assert!(!eq(&of("bucket[16]", &[two, five]), 34));
+        assert!(eq(&of("bucket[16]", &[five]), 34));
+
+        // Written before the column was widened, and a bound nobody can read.
+        let bounds = |lower: &[u8], upper: &[u8]| FieldSummary {
+            contains_null: false,
+            contains_nan: None,
+            lower_bound: Some(lower.into()),
+            upper_bound: Some(upper.into()),
+        };
+        let four = |v: i32| v.to_le_bytes();
+        let widened = range("identity", &bounds(&four(-3), &four(4)), &long);
+        assert_eq!(
+            [-4, -3, 4, 5].map(|v| eq(&widened, v)),
+            [true, false, false, true]
+        );
+        let odd = range("identity", &bounds(&[1, 2, 3], &four(4)), &long);
+        assert_eq!([-4, 5].map(|v| eq(&odd, v)), [false, true]);
+        // An empty string is a bound too.
+        let text = range("identity", &bounds(b"", b""), &DataType::Utf8);
+        assert!(!text.all_null);
+        assert!(text.excludes(BinaryOp::Eq, &ScalarValue::Utf8("a".into())));
+        // NaN is in no bound.
+        let nan = FieldSummary {
+            contains_null: true,
+            contains_nan: Some(true),
+            lower_bound: None,
+            upper_bound: None,
+        };
+        let nan = range("identity", &nan, &DataType::Float64);
+        assert_eq!(nan, ColumnRange::default());
     }
 }

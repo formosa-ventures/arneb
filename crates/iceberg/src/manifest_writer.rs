@@ -190,7 +190,7 @@ fn bytes_of(value: &Value) -> Result<Vec<u8>, ConnectorError> {
     }
 }
 
-fn summaries(value: &Value) -> Result<Vec<FieldSummary>, ConnectorError> {
+pub(crate) fn summaries(value: &Value) -> Result<Vec<FieldSummary>, ConnectorError> {
     let Value::Array(items) = value else {
         return Err(bad(LIST, "partitions is not a list"));
     };

@@ -1017,6 +1017,99 @@ async fn timestamps_cast_to_varchar_as_trino_writes_them() {
     );
 }
 
+/// `INSERT` stores what `CAST` to the column's type gives, or fails where
+/// `CAST` does and stores nothing.
+#[tokio::test]
+async fn an_insert_converts_values_as_a_cast_does() {
+    let conn = Connection::open_in_memory().unwrap();
+    let values = [
+        "1.7",
+        "-1.5",
+        "2.5",
+        "0.49",
+        "2.7e0",
+        "-0.5e0",
+        "CAST(2.5 AS REAL)",
+        "32767.5",
+        "1e300",
+        "nan()",
+        "3000000000",
+        "7",
+        "true",
+        "'1.7'",
+        "' 7 '",
+        "'abc'",
+        "'2020-01-02 03:04:05.25'",
+        "DATE '2020-01-02'",
+        "TIMESTAMP '2020-01-02 03:04:05'",
+        "TIMESTAMP '1969-12-31 23:59:59.9999995'",
+        "NULL",
+    ];
+    let types = [
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "REAL",
+        "DOUBLE",
+        "DECIMAL(5,1)",
+        "VARCHAR",
+        "BOOLEAN",
+        "DATE",
+        "TIMESTAMP",
+    ];
+    let mut wrong = Vec::new();
+    for ty in types {
+        let sql = format!("CREATE TABLE t (id INTEGER, v {ty})");
+        conn.sql(&sql).await.unwrap();
+        for value in values {
+            let cast =
+                format!("SELECT CAST(CAST(v AS {ty}) AS VARCHAR) FROM (SELECT {value} AS v) s");
+            let cast = conn.sql(&cast).await.map(|r| first_column(&r));
+            // The first row converts in every case.
+            let insert = format!("INSERT INTO t SELECT 1, NULL UNION ALL SELECT 2, {value}");
+            let stored = match conn.sql(&insert).await {
+                Ok(_) => {
+                    let rows = "SELECT CAST(v AS VARCHAR) FROM t WHERE id = 2";
+                    Ok(first_column(&conn.sql(rows).await.unwrap()))
+                }
+                Err(e) => {
+                    let rows = conn.sql("SELECT CAST(count(*) AS VARCHAR) FROM t").await;
+                    assert_eq!(first_column(&rows.unwrap()), ["0"], "{insert}: {e}");
+                    Err(e)
+                }
+            };
+            let same = match (&cast, &stored) {
+                (Ok(cast), Ok(stored)) => cast == stored,
+                (cast, stored) => cast.is_err() == stored.is_err(),
+            };
+            if !same {
+                wrong.push(format!("{value} as {ty}: CAST {cast:?}, INSERT {stored:?}"));
+            }
+            conn.sql("DELETE FROM t").await.unwrap();
+        }
+        conn.sql("DROP TABLE t").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+/// The text of an array goes into an array column element by element, as with
+/// `CAST`.
+#[tokio::test]
+async fn an_insert_reads_the_text_of_an_array() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (n INTEGER[], s VARCHAR[])")
+        .await
+        .unwrap();
+    let insert = "INSERT INTO t VALUES ('{1,2}', '{a,\"b,c\",NULL}'), ('{}', NULL)";
+    conn.sql(insert).await.unwrap();
+    let rows = "SELECT CAST(coalesce(n[2], -1) AS VARCHAR) || ' ' || coalesce(s[2], '-') FROM t";
+    let rows = first_column(&conn.sql(rows).await.unwrap());
+    assert_eq!(rows, ["2 b,c", "-1 -"]);
+    let bad = "INSERT INTO t VALUES ('{1,x}', NULL)";
+    let err = conn.sql(bad).await.unwrap_err().to_string();
+    assert!(err.contains("INSERT into t: column n"), "{err}");
+}
+
 /// Equi-joins on TINYINT, SMALLINT and TIMESTAMP columns run as hash joins
 /// instead of failing with "unsupported key type", NULL keys match
 /// nothing, and integer keys of different widths match by value.

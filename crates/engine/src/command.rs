@@ -403,9 +403,10 @@ fn write_provider(
     Some((factory.write_provider()?, name))
 }
 
-/// `batch` with its columns cast to `target`'s types and named as its
-/// columns, after checking the column count. A value the column's type
-/// cannot hold, or a NULL in a `NOT NULL` column, is a data error.
+/// `batch` with its columns cast to `target`'s types, as `CAST` does it, and
+/// named as its columns, after checking the column count. A value the
+/// column's type cannot hold, or a NULL in a `NOT NULL` column, is a data
+/// error. The length of a VARCHAR(n) or CHAR(n) column is not enforced.
 pub(crate) fn conform(
     batch: RecordBatch,
     target: &[ColumnInfo],
@@ -422,35 +423,33 @@ pub(crate) fn conform(
         ))
         .into());
     }
-    let strict = arrow::compute::CastOptions {
-        safe: false,
-        ..Default::default()
-    };
     let schema = arneb_execution::column_info_to_arrow_schema(target);
     let columns = batch
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(column, field)| {
+        .zip(target)
+        .map(|((column, field), info)| {
             let column = if column.data_type() == field.data_type() {
                 column.clone()
             } else {
-                arrow::compute::cast_with_options(column, field.data_type(), &strict).map_err(
-                    |e| ExecutionError::Data {
-                        kind: DataErrorKind::of_cast_error(
-                            column.data_type(),
-                            field.data_type(),
-                            &e,
-                        ),
+                arneb_execution::cast_array(column, &info.data_type).map_err(|e| {
+                    let (from, to) = (column.data_type(), field.data_type());
+                    let (kind, why) = match e {
+                        ExecutionError::ArrowError(e) => {
+                            (DataErrorKind::of_cast_error(from, to, &e), e.to_string())
+                        }
+                        e => (DataErrorKind::of_cast(from, to), e.to_string()),
+                    };
+                    ExecutionError::Data {
+                        kind,
                         message: format!(
-                            "INSERT into {}: column {} is {}: cannot store {} in it: {e}",
+                            "INSERT into {}: column {} is {to}: cannot store {from} in it: {why}",
                             name.table,
                             field.name(),
-                            field.data_type(),
-                            column.data_type()
                         ),
-                    },
-                )?
+                    }
+                })?
             };
             if !field.is_nullable() && column.null_count() > 0 {
                 return Err(ExecutionError::Data {

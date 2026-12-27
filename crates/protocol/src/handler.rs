@@ -643,7 +643,7 @@ impl ConnectionHandler {
         })
     }
 
-    /// Preserve described binary types and declared integer widths in text results.
+    /// Preserve described binary types and numeric parameter types in text results.
     async fn fields_as_described<C: ClientInfo + Sync>(
         &self,
         client: &C,
@@ -656,14 +656,12 @@ impl ConnectionHandler {
         }
 
         let binary = fields.iter().any(|f| f.format() == FieldFormat::Binary);
-        let declared_integer = portal
-            .statement
-            .parameter_types
-            .iter()
-            .flatten()
-            .any(|ty| matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8));
-
-        if !binary && !declared_integer {
+        if !binary
+            && (0..portal.parameter_len()).all(|i: usize| {
+                matches!(declared_type(&portal.statement, i), Some(ty)
+                if !matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC))
+            })
+        {
             return Ok(fields);
         }
 
@@ -1301,13 +1299,21 @@ async fn plan_for_describe(
 
     // Bare integer and NUMERIC literals can have a different width from
     // their declared input. Explicit SQL casts keep their own result type.
-    if !statement.parameter_types.is_empty() {
+    if !statement.parameter_types.is_empty() || !ctx.param_types.is_empty() {
         for (column, field) in fields.iter_mut().enumerate() {
             if let Some(ty) = projected_parameter(&plan, column)
-                .and_then(|i| declared_type(statement, i))
-                .filter(|ty| matches!(**ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC))
+                .and_then(|i: usize| {
+                    declared_type(statement, i).cloned().or_else(|| {
+                        ctx.param_types
+                            .get(&(i + 1))
+                            .map(arneb_type_to_pg_param_type)
+                    })
+                })
+                .filter(|ty: &Type| {
+                    matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC)
+                })
             {
-                *field = crate::encoding::rebuild_field(field, ty.clone(), FieldFormat::Text);
+                *field = crate::encoding::rebuild_field(field, ty, FieldFormat::Text);
             }
         }
     }

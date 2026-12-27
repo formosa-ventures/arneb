@@ -409,11 +409,12 @@ impl QueryCoordinator {
         let worker_ids: Vec<String> = workers.iter().map(|w| w.worker_id.clone()).collect();
         let run = async {
             // q21 SF30 fix: the root fragment is consumed by the coordinator's own
-            // root plan. Its producers must_drain unless that root can early-stop
-            // (a top-level LIMIT short-circuit); otherwise a mid-stream consumer
-            // drop is a silent truncation and must fail loud.
-            let root_must_drain = !root_fragment.root.may_stop_input_early();
+            // root plan, whose own output is read to its end. The producers of a
+            // child must_drain unless that plan may stop the child's exchange
+            // early (a LIMIT short-circuit); otherwise a mid-stream consumer drop
+            // is a silent truncation and must fail loud.
             for child in &root_fragment.source_fragments {
+                let root_must_drain = !root_fragment.root.may_stop_exchange_early(child.id, false);
                 execute_child_on_worker(
                     child,
                     &workers,
@@ -994,7 +995,8 @@ async fn execute_child_on_worker(
     // q21 SF30 fix: true when THIS fragment's own consumer must drain it fully
     // (so a mid-stream consumer drop = silent truncation → fail loud). Set on
     // this fragment's task descriptors; computed by the caller from the
-    // consumer's root via `may_stop_input_early`.
+    // consumer's root via `may_stop_exchange_early`. When false, this fragment
+    // may be stopped, and then stops what it streams from its own children.
     consumer_must_drain: bool,
     // How many tasks consume this fragment's output: a broadcast producer
     // frees its buffer once all of them have read it (#181).
@@ -1012,11 +1014,23 @@ async fn execute_child_on_worker(
     let (task_count, scan_task_count) =
         fragment_task_counts(fragment, workers.len(), data_parallel_scan_enabled());
 
+    // A task whose reader is gone stops, except one with a broadcast output:
+    // that runs to its end, whoever still reads it.
+    let output_may_stop = !consumer_must_drain
+        && !matches!(
+            fragment.output_partitioning,
+            arneb_planner::PartitioningScheme::Broadcast
+        );
+
     // Recursively execute children first. A child's consumer is THIS fragment,
-    // so its producers must_drain unless this fragment can legitimately
-    // early-stop (a Limit-rooted consumer); every other operator drains fully.
-    let child_must_drain = !fragment.root.may_stop_input_early();
+    // so its producers must_drain unless this fragment may legitimately stop
+    // that child's exchange early: a LIMIT reads from it, here or, when this
+    // fragment's output may stop, in a fragment above. What a join builds from,
+    // a sort or an aggregate reads is drained fully in either case.
     for child in &fragment.source_fragments {
+        let child_must_drain = !fragment
+            .root
+            .may_stop_exchange_early(child.id, output_may_stop);
         step_with_room(Box::pin(execute_child_on_worker(
             child,
             workers,

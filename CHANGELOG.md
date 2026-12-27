@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.3.7](https://github.com/formosa-ventures/arneb/compare/v0.3.6...v0.3.7) (2026-12-27)
+
+
+### Features
+
+* **agent:** record agent statements in the audit log ([#625](https://github.com/formosa-ventures/arneb/issues/625)) ([b8d951f](https://github.com/formosa-ventures/arneb/commit/b8d951f173150a68b041baa2c3ce9d8c62d1b958)), refs [#380](https://github.com/formosa-ventures/arneb/issues/380)
+* **auth:** issue API tokens that can only read ([#623](https://github.com/formosa-ventures/arneb/issues/623)) ([8490784](https://github.com/formosa-ventures/arneb/commit/8490784ae76267fb80874f24be5d99deac319c80)), refs [#380](https://github.com/formosa-ventures/arneb/issues/380)
+* **clickhouse:** read-only ClickHouse connector ([#662](https://github.com/formosa-ventures/arneb/issues/662)) ([2e28100](https://github.com/formosa-ventures/arneb/commit/2e281005516548b95572768f5470a012e9bb9c0a)), refs [#633](https://github.com/formosa-ventures/arneb/issues/633)
+* **connectors:** two-phase write interface and sink back-pressure ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#656](https://github.com/formosa-ventures/arneb/issues/656)) ([1e46f63](https://github.com/formosa-ventures/arneb/commit/1e46f634da434d39f0ec8cbbddcb0662c84a265e))
+* **execution:** add json_extract and approx_distinct ([#661](https://github.com/formosa-ventures/arneb/issues/661)) ([bfbc6bd](https://github.com/formosa-ventures/arneb/commit/bfbc6bdb9eb7db20dad103fe3c437b05fec98a40))
+* **execution:** add LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTILE ([#657](https://github.com/formosa-ventures/arneb/issues/657)) ([20d2fac](https://github.com/formosa-ventures/arneb/commit/20d2facd87c6cacb09429302a17538b21c625b10))
+* **flight-sql:** send rows past 2 MiB and make the limits configurable ([#681](https://github.com/formosa-ventures/arneb/issues/681)) ([5b23dc5](https://github.com/formosa-ventures/arneb/commit/5b23dc50a5a3903572c763a822fab136a36ce5af))
+* **iceberg:** commit appended files to a REST catalog ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#686](https://github.com/formosa-ventures/arneb/issues/686)) ([5e2a09f](https://github.com/formosa-ventures/arneb/commit/5e2a09f1fa2ad5e093d90ae35b4f966c269b9c03))
+* **iceberg:** INSERT into REST catalog tables ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#692](https://github.com/formosa-ventures/arneb/issues/692)) ([b6c3cc6](https://github.com/formosa-ventures/arneb/commit/b6c3cc65d3608effb9070ec89a30aabdd2961baf))
+* **iceberg:** read tables from an Iceberg REST catalog ([#642](https://github.com/formosa-ventures/arneb/issues/642)) ([90b16a9](https://github.com/formosa-ventures/arneb/commit/90b16a904d120480f3bc17ee3598ecc2be903795)), refs [#630](https://github.com/formosa-ventures/arneb/issues/630)
+* **iceberg:** read tables with position and equality delete files ([#643](https://github.com/formosa-ventures/arneb/issues/643)) ([347c744](https://github.com/formosa-ventures/arneb/commit/347c74479f191d751338bfa246d11861ae91b956))
+* **iceberg:** write Parquet data files ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#678](https://github.com/formosa-ventures/arneb/issues/678)) ([71d2ff0](https://github.com/formosa-ventures/arneb/commit/71d2ff0c8389257eec8dd01de026818fe919f679))
+* **iceberg:** write v2 manifests and manifest lists ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#664](https://github.com/formosa-ventures/arneb/issues/664)) ([56a04f7](https://github.com/formosa-ventures/arneb/commit/56a04f7a4405e6ba0eaea99c89766a0b05165f1b))
+* **protocol:** add a read-only Arrow Flight SQL endpoint ([#566](https://github.com/formosa-ventures/arneb/issues/566)) ([569a122](https://github.com/formosa-ventures/arneb/commit/569a1227c31608cd200ca7c1285633b4000f2389))
+* **protocol:** query tags from Trino and pgwire clients ([#624](https://github.com/formosa-ventures/arneb/issues/624)) ([37a0c35](https://github.com/formosa-ventures/arneb/commit/37a0c35f0f59e15cc2c8b3cd58474aa0466229f5)), refs [#380](https://github.com/formosa-ventures/arneb/issues/380)
+* **sql:** CREATE VIEW and DROP VIEW ([#660](https://github.com/formosa-ventures/arneb/issues/660)) ([dcad846](https://github.com/formosa-ventures/arneb/commit/dcad846ded6de59d3acf951fec50d9dfc76afc06)), refs [#371](https://github.com/formosa-ventures/arneb/issues/371)
+* **sql:** FILTER (WHERE ...) on aggregates ([#663](https://github.com/formosa-ventures/arneb/issues/663)) ([9f6c323](https://github.com/formosa-ventures/arneb/commit/9f6c323438edabf4980217a36b0edc281dba8a5c))
+* **sql:** FILTER (WHERE ...) on approx_distinct ([#688](https://github.com/formosa-ventures/arneb/issues/688)) ([dba82bf](https://github.com/formosa-ventures/arneb/commit/dba82bfe43fc4e046e6efc65dec7fad931bdc8ac))
+* **sql:** GROUP BY CUBE and GROUPING SETS ([#658](https://github.com/formosa-ventures/arneb/issues/658)) ([03d9000](https://github.com/formosa-ventures/arneb/commit/03d9000ae5b353ee5b3c7e5ec74d6614f1bca2a5))
+
+
+### Bug Fixes
+
+* **connectors:** merge NOT NULL over Parquet files ([#652](https://github.com/formosa-ventures/arneb/issues/652)) ([e42a599](https://github.com/formosa-ventures/arneb/commit/e42a599f0a7ab41c6fd3e9a618beb10ec1c3e6b6))
+* **connectors:** read INT96 timestamps as micros ([#650](https://github.com/formosa-ventures/arneb/issues/650)) ([00acb00](https://github.com/formosa-ventures/arneb/commit/00acb006313ab8699ddb5a8cec0639e912ec124a))
+* **execution:** keep group keys past 4 GiB apart ([#676](https://github.com/formosa-ventures/arneb/issues/676)) ([f1979c6](https://github.com/formosa-ventures/arneb/commit/f1979c6af20ba718d95c9a60a2251991044fcac6))
+* **execution:** NaN is not equal to, less or greater than any value ([#674](https://github.com/formosa-ventures/arneb/issues/674)) ([e231182](https://github.com/formosa-ventures/arneb/commit/e231182f84c05301fd68c5c946c955599fa028e6))
+* **execution:** spill a GROUP BY with an untyped NULL key ([#622](https://github.com/formosa-ventures/arneb/issues/622)) ([3c128d3](https://github.com/formosa-ventures/arneb/commit/3c128d3fe041642fc958034c9b400b31f00c344b))
+* **execution:** stream ROLLUP output and limit its grouping sets ([#619](https://github.com/formosa-ventures/arneb/issues/619)) ([fb80b5a](https://github.com/formosa-ventures/arneb/commit/fb80b5aa887d46761e724d4d19ed63e2784ab6e3))
+* **execution:** treat -0.0 and 0.0 as one value ([#654](https://github.com/formosa-ventures/arneb/issues/654)) ([028ae34](https://github.com/formosa-ventures/arneb/commit/028ae340267c707203b51761a39987e70ea25cc2)), refs [#602](https://github.com/formosa-ventures/arneb/issues/602)
+* **flight-sql:** JDBC lockout, TLS flood and hidden errors of bound statements ([#675](https://github.com/formosa-ventures/arneb/issues/675)) ([c0a60d5](https://github.com/formosa-ventures/arneb/commit/c0a60d50834598baec6c4024469f65d2cd43a9f9))
+* **hive:** match parquet columns by name ([#627](https://github.com/formosa-ventures/arneb/issues/627)) ([91372db](https://github.com/formosa-ventures/arneb/commit/91372db7d03928ada4059720e7587ab0fc1598f1))
+* **pgwire:** decode inferred numeric text parameters exactly ([#671](https://github.com/formosa-ventures/arneb/issues/671)) ([#683](https://github.com/formosa-ventures/arneb/issues/683)) ([22a17be](https://github.com/formosa-ventures/arneb/commit/22a17be7ad73ddd1a06fb4e505a1ed758c56009c))
+* **pgwire:** preserve FLOAT4 and FLOAT8 parameter types and precision ([#582](https://github.com/formosa-ventures/arneb/issues/582)) ([18472f9](https://github.com/formosa-ventures/arneb/commit/18472f9a2ffe8d56abe242cb537f89d73ac76ffb))
+* **pgwire:** preserve numeric result OIDs across Bind ([#672](https://github.com/formosa-ventures/arneb/issues/672)) ([#682](https://github.com/formosa-ventures/arneb/issues/682)) ([2018896](https://github.com/formosa-ventures/arneb/commit/2018896fc77b836d049ea2bec1f4a3950664d3e6))
+* **pgwire:** reject unsupported Bind format codes ([#673](https://github.com/formosa-ventures/arneb/issues/673)) ([#679](https://github.com/formosa-ventures/arneb/issues/679)) ([c21d85f](https://github.com/formosa-ventures/arneb/commit/c21d85f617e845de4dafc81e36c3c1d270329601))
+* **planner:** apply the length of VARCHAR(n) casts ([#648](https://github.com/formosa-ventures/arneb/issues/648)) ([8607eeb](https://github.com/formosa-ventures/arneb/commit/8607eebe13eec297f174a77b0ec1534d8b3fa27d))
+* **planner:** compare timestamps with and without a time zone ([#647](https://github.com/formosa-ventures/arneb/issues/647)) ([db190d7](https://github.com/formosa-ventures/arneb/commit/db190d78c88aeb9a3fb5532392bb12995f8ae5f5))
+* **planner:** compute random() sort keys once ([#691](https://github.com/formosa-ventures/arneb/issues/691)) ([4d95f92](https://github.com/formosa-ventures/arneb/commit/4d95f92ee5c5b85ebc24f812b7fe1bf7c4002f0d)), refs [#684](https://github.com/formosa-ventures/arneb/issues/684)
+* **planner:** fold LIMIT 0 into an empty relation ([#590](https://github.com/formosa-ventures/arneb/issues/590)) ([dd3795d](https://github.com/formosa-ventures/arneb/commit/dd3795dd2f5be363e0fffcb748c4c725e69c2211))
+* **planner:** keep timestamp literals in the column's unit ([#649](https://github.com/formosa-ventures/arneb/issues/649)) ([67ef96c](https://github.com/formosa-ventures/arneb/commit/67ef96c6140c20f134eb52bb4003be69b1447935))
+* **planner:** let a LIMIT stop only what it reads ([#651](https://github.com/formosa-ventures/arneb/issues/651)) ([8ac504f](https://github.com/formosa-ventures/arneb/commit/8ac504fada11c19fecfb6f12e576985c0fdaa3c7))
+
+
+### Performance Improvements
+
+* **execution:** keep only the best rows of ORDER BY with LIMIT ([#618](https://github.com/formosa-ventures/arneb/issues/618)) ([9449005](https://github.com/formosa-ventures/arneb/commit/9449005d43e400d2325555f1f78864b955f49e8c))
+* **execution:** spill DISTINCT aggregates ([#620](https://github.com/formosa-ventures/arneb/issues/620)) ([f5eb7f0](https://github.com/formosa-ventures/arneb/commit/f5eb7f041a7263411433759de142a3f9a2d3e628))
+* **execution:** spill UNION, INTERSECT and EXCEPT ([#621](https://github.com/formosa-ventures/arneb/issues/621)) ([7b32c81](https://github.com/formosa-ventures/arneb/commit/7b32c814ee736daf761d796841c8e335c064ef5a))
+* **execution:** use top-k for hidden keys and OFFSET ([#677](https://github.com/formosa-ventures/arneb/issues/677)) ([4e68694](https://github.com/formosa-ventures/arneb/commit/4e6869405a2a6575e7bd200edd671e69b9bbbe17))
+* **hive:** skip files of partitions the filters rule out ([#641](https://github.com/formosa-ventures/arneb/issues/641)) ([15b40f8](https://github.com/formosa-ventures/arneb/commit/15b40f8ec7657dac35e13725eb2d062451fe800f)), refs [#638](https://github.com/formosa-ventures/arneb/issues/638)
+* **iceberg:** skip data files using partition values and column bounds ([#645](https://github.com/formosa-ventures/arneb/issues/645)) ([63838be](https://github.com/formosa-ventures/arneb/commit/63838bedc719c08ebf109a6ea2a713bb5fb6ae02)), refs [#639](https://github.com/formosa-ventures/arneb/issues/639)
+* **planner:** plan an outer join as inner when it is one ([#628](https://github.com/formosa-ventures/arneb/issues/628)) ([552d51d](https://github.com/formosa-ventures/arneb/commit/552d51df5b215bc59597713d4b1acedcf0a72c59))
+* **planner:** plan one-sided build joins as semi joins ([#585](https://github.com/formosa-ventures/arneb/issues/585)) ([c92109e](https://github.com/formosa-ventures/arneb/commit/c92109e9252ca38d5094098334e2263017fb13c0))
+
 ## [0.3.6](https://github.com/formosa-ventures/arneb/compare/v0.3.5...v0.3.6) (2026-12-25)
 
 

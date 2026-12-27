@@ -127,8 +127,8 @@ pub fn with_described_types(fields: Vec<FieldInfo>, described: &[FieldInfo]) -> 
         .map(|(f, d)| {
             let integer = matches!(*d.datatype(), Type::INT2 | Type::INT4 | Type::INT8)
                 && matches!(*f.datatype(), Type::INT8 | Type::TEXT);
-
             let numeric_null = *d.datatype() == Type::NUMERIC && *f.datatype() == Type::TEXT;
+
             if f.datatype() != d.datatype()
                 && (f.format() == FieldFormat::Binary || integer || numeric_null)
             {

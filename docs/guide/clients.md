@@ -342,8 +342,10 @@ subscripts, field access, untyped literals) and
   references to the same parameter can use compatible numeric widths.
   Incompatible parameter requirements return SQLSTATE `42P08`. Bind
   rejects missing or extra values with `08P01` before execution.
-  A directly projected integer parameter keeps its declared width for
-  both text and binary results. Describe infers `int4` for an undeclared
+  Direct projections of integer and `numeric` parameters keep their
+  declared or inferred type in text and binary results, including NULLs.
+  Explicit casts keep their own result type.
+  Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
 - **Text parameters.** A declared integer requires an integer value.
   For example, sending `1.5` as `int4` returns `22P02`.

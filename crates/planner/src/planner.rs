@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{CatalogError, PlanError};
-use arneb_common::stack::{join_chain, planning_step};
+use arneb_common::stack::{join_chain, planning_step, step_with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_sql_parser::ast;
 
@@ -18,6 +18,7 @@ use crate::plan::{
 
 mod select_clauses;
 mod select_subquery;
+mod views;
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
 
@@ -59,8 +60,9 @@ pub struct QueryPlanner<'a> {
     /// `plan_query` call.
     cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
     /// How much the statement's plan has been copied. See
-    /// [`Self::copy_plan`].
-    copied_nodes: AtomicUsize,
+    /// [`Self::copy_plan`]. Shared with the planners of the views the
+    /// statement reads.
+    copied_nodes: Arc<AtomicUsize>,
     /// Literal arguments removed during planning leave no parameter node
     /// for the analyzer. Record their input types for Describe.
     literal_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
@@ -68,12 +70,16 @@ pub struct QueryPlanner<'a> {
     /// a registered catalog, so [`Self::collect_catalog_statistics`] cannot
     /// look them up by reference; the provider the resolver returned is
     /// asked when the scan is planned.
-    file_stats: std::sync::Mutex<
-        std::collections::HashMap<
-            arneb_common::types::TableReference,
-            arneb_catalog::TableStatistics,
+    file_stats: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                arneb_common::types::TableReference,
+                arneb_catalog::TableStatistics,
+            >,
         >,
     >,
+    /// The views being planned. See [`views`].
+    views: views::Views,
     /// The parallelism the cost model assumes, seeded into the statistics
     /// snapshot. See [`Self::with_planning_parallelism`].
     planning_parallelism: u64,
@@ -453,9 +459,10 @@ impl<'a> QueryPlanner<'a> {
             describing: false,
             declared_param_types: Default::default(),
             cte_plans: std::sync::Mutex::new(std::collections::HashMap::new()),
-            copied_nodes: AtomicUsize::new(0),
+            copied_nodes: Arc::new(AtomicUsize::new(0)),
+            views: views::Views::default(),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
-            file_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
+            file_stats: Default::default(),
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
             distributed: false,
@@ -805,19 +812,16 @@ impl<'a> QueryPlanner<'a> {
                     keep,
                 })
             }
-            ast::Statement::CreateView { name, query, .. } => {
-                let plan = self.plan_query(query).await?;
-                Ok(LogicalPlan::CreateView {
-                    name: name.clone(),
-                    sql: format!(
-                        "{}",
-                        ast::Statement::Query {
-                            query: query.clone(),
-                            span: stmt.span(),
-                        }
-                    ),
-                    plan: Box::new(plan),
-                })
+            ast::Statement::CreateView {
+                name,
+                columns,
+                sql,
+                query,
+                or_replace,
+                ..
+            } => {
+                self.plan_create_view(name, columns, sql, query, *or_replace)
+                    .await
             }
             ast::Statement::DropView {
                 name, if_exists, ..
@@ -922,9 +926,14 @@ impl<'a> QueryPlanner<'a> {
     /// Copies a plan that the statement's plan reads more than once. Fails
     /// when the copies made so far are too large.
     fn copy_plan(&self, plan: &LogicalPlan) -> Result<LogicalPlan, PlanError> {
-        let nodes = PlanSize::of(plan).nodes;
-        check_copied_nodes(nodes + self.copied_nodes.fetch_add(nodes, Ordering::Relaxed))?;
+        self.count_nodes(plan)?;
         Ok(plan.clone())
+    }
+
+    /// Adds `plan` to what the statement repeats; fails past the limit.
+    fn count_nodes(&self, plan: &LogicalPlan) -> Result<(), PlanError> {
+        let nodes = PlanSize::of(plan).nodes;
+        check_copied_nodes(nodes + self.copied_nodes.fetch_add(nodes, Ordering::Relaxed))
     }
 
     /// Plan a QueryBody (SELECT or set operation) and its ORDER BY.
@@ -2697,6 +2706,18 @@ impl<'a> QueryPlanner<'a> {
                     .map_err(|e| to_plan_error(e, name))?;
                 let schema = table_provider.schema();
                 let qualifier = alias.as_deref().unwrap_or(&name.table);
+
+                if let Some(view) = table_provider.view() {
+                    let plan = step_with_room(Box::pin(self.plan_view(name, &view))).await?;
+                    let plan = apply_table_column_aliases(plan, column_aliases, qualifier)?;
+                    let qualifier = match alias {
+                        Some(alias) => Qualifier::from(alias.as_str()),
+                        None => self.table_qualifier(name),
+                    };
+                    let mut ctx = PlanningContext::new();
+                    ctx.add_table_columns(Some(qualifier), &plan.schema());
+                    return Ok((plan, ctx));
+                }
 
                 let properties = table_provider.properties();
                 // Identity on the server's root catalog manager; on a

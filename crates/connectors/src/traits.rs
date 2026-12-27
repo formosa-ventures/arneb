@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
+use arneb_catalog::ViewDefinition;
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_common::CatalogVersion;
@@ -94,6 +95,28 @@ pub trait DDLProvider: Send + Sync + Debug {
         let before = self.delete_from(table, None)?;
         let kept = self.insert_into(table, batches)?;
         Ok(before.saturating_sub(kept))
+    }
+
+    /// Create the view `name`. Views and tables share one set of names: one
+    /// that is taken is [`ConnectorError::TableAlreadyExists`], unless it is
+    /// a view's and `or_replace` is set. The schema then lists the view
+    /// ([`arneb_catalog::SchemaProvider::views`]). Unsupported by default.
+    fn create_view(
+        &self,
+        name: &TableReference,
+        view: ViewDefinition,
+        or_replace: bool,
+    ) -> Result<(), ConnectorError> {
+        let _ = (view, or_replace);
+        Err(ConnectorError::UnsupportedOperation(format!(
+            "cannot create view {name}: its catalog keeps no views"
+        )))
+    }
+
+    /// Drop an existing view. A table of that name is
+    /// [`ConnectorError::WrongObjectType`].
+    fn drop_view(&self, name: &TableReference) -> Result<(), ConnectorError> {
+        Err(crate::relation_errors::view_not_found(name))
     }
 }
 

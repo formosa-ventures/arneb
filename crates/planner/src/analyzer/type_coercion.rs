@@ -368,9 +368,9 @@ fn analyze_plan(
             table,
             source: Box::new(analyze_plan(*source, ctx)?),
         }),
-        LogicalPlan::CreateView { name, sql, plan } => Ok(LogicalPlan::CreateView {
+        LogicalPlan::CreateView { name, view, plan } => Ok(LogicalPlan::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(analyze_plan(*plan, ctx)?),
         }),
         LogicalPlan::ProjectSet {
@@ -2025,9 +2025,9 @@ pub(super) fn walk_plan_exprs(
             table,
             source: Box::new(walk_plan_exprs(*source, f)),
         },
-        LogicalPlan::CreateView { name, sql, plan } => LogicalPlan::CreateView {
+        LogicalPlan::CreateView { name, view, plan } => LogicalPlan::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(walk_plan_exprs(*plan, f)),
         },
         LogicalPlan::ProjectSet {

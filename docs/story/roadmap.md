@@ -18,7 +18,7 @@ the v0.3.x work.
 | Release | Planned |
 |---|---|
 | next | **Publishing the [Python](/guide/python) package** to PyPI. It shipped in 0.3.2; from the next release on, each release has wheels to install until then. |
-| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC. The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: views, compaction of many small `INSERT` files, and `arneb mcp` over a database. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
+| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC. The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: compaction of many small `INSERT` files, and `arneb mcp` over a database. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
 
 ## After Phase 3
 

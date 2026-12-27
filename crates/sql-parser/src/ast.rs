@@ -107,10 +107,14 @@ pub enum Statement {
         /// Source span.
         span: Span,
     },
-    /// CREATE [OR REPLACE] VIEW name AS query
+    /// CREATE [OR REPLACE] VIEW name [(columns)] AS query
     CreateView {
         /// View name.
         name: TableReference,
+        /// The view's column names; empty to take the query's.
+        columns: Vec<String>,
+        /// The query as SQL, to store.
+        sql: String,
         /// Source query.
         query: Box<Query>,
         /// Whether OR REPLACE was specified.

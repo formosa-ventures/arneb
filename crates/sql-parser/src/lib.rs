@@ -771,6 +771,19 @@ mod tests {
     fn parse_create_view() {
         let stmt = parse("CREATE VIEW v AS SELECT 1").unwrap();
         assert!(matches!(stmt, Statement::CreateView { .. }));
+        let stmt = parse("CREATE OR REPLACE VIEW s.v (a, \"B c\") AS SELECT  x,y FROM t").unwrap();
+        let Statement::CreateView {
+            columns,
+            sql,
+            or_replace,
+            ..
+        } = stmt
+        else {
+            panic!("expected CreateView, got {stmt:?}");
+        };
+        assert_eq!(columns, ["a", "B c"]);
+        assert_eq!(sql, "SELECT x, y FROM t");
+        assert!(or_replace);
     }
 
     #[test]

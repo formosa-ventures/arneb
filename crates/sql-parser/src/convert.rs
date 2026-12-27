@@ -226,10 +226,14 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             })
         }
         sp::Statement::CreateView(cv) => {
+            check_view_options(&cv)?;
             let view_name = object_name_to_table_reference(&cv.name)?;
+            let sql = cv.query.to_string();
             let q = convert_query(*cv.query)?;
             Ok(ast::Statement::CreateView {
                 name: view_name,
+                columns: cv.columns.into_iter().map(|c| c.name.value).collect(),
+                sql,
                 query: Box::new(q),
                 or_replace: cv.or_replace,
                 span,
@@ -238,6 +242,40 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
         other => Err(ParseError::UnsupportedFeature(
             statement_name(&other).to_string(),
         )),
+    }
+}
+
+/// Fails when a `CREATE VIEW` asks for something that would be ignored.
+fn check_view_options(view: &sp::CreateView) -> Result<(), ParseError> {
+    let unsupported = [
+        (view.or_alter, "CREATE OR ALTER VIEW"),
+        (view.materialized, "CREATE MATERIALIZED VIEW"),
+        (view.temporary, "CREATE TEMPORARY VIEW"),
+        (view.secure, "CREATE SECURE VIEW"),
+        (
+            view.if_not_exists,
+            "CREATE VIEW IF NOT EXISTS (use CREATE OR REPLACE VIEW)",
+        ),
+        (
+            !matches!(view.options, sp::CreateTableOptions::None)
+                || view.comment.is_some()
+                || view.with_no_schema_binding
+                || view.copy_grants
+                || view.to.is_some()
+                || view.params.is_some()
+                || !view.cluster_by.is_empty(),
+            "CREATE VIEW with options",
+        ),
+        (
+            view.columns
+                .iter()
+                .any(|c| c.data_type.is_some() || c.options.is_some()),
+            "types and options in the column list of CREATE VIEW",
+        ),
+    ];
+    match unsupported.into_iter().find(|(asked, _)| *asked) {
+        Some((_, what)) => Err(ParseError::UnsupportedFeature(what.to_string())),
+        None => Ok(()),
     }
 }
 

@@ -23,6 +23,7 @@ use std::sync::Arc;
 use arneb_common::error::PlanError;
 use arneb_common::stack::{with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
+pub use arneb_common::SqlDialect;
 use arneb_sql_parser::ast;
 
 use crate::cost::CatalogStats;
@@ -816,20 +817,6 @@ pub struct AnalyzerContext {
     /// The dialect the statement is read in. Defaults to
     /// [`SqlDialect::PostgreSql`].
     pub dialect: SqlDialect,
-}
-
-/// The client dialect a statement is planned for, where Arneb follows
-/// PostgreSQL and Trino differently. Only literal coercion depends on it
-/// today: a quoted literal compared with a `BOOLEAN` operand
-/// (`bool_col = 'f'`) is read as a boolean in PostgreSQL and is a type
-/// mismatch in Trino.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SqlDialect {
-    /// pgwire, the embedded engine and `arneb sql`.
-    #[default]
-    PostgreSql,
-    /// The Trino client protocol (and the agent API, which runs on it).
-    Trino,
 }
 
 impl AnalyzerContext {

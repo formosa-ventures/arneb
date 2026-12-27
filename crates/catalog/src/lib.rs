@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod conformance;
+mod view;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,6 +21,8 @@ pub use access::{
     AccessRules, CatalogAccess, RulesError, RulesHandle, SchemaListing, TableListing,
     TablePrivilege,
 };
+
+pub use view::ViewDefinition;
 
 use arneb_common::error::CatalogError;
 use arneb_common::types::{ColumnInfo, ScalarValue, TableReference};
@@ -163,6 +166,14 @@ pub trait SchemaProvider: fmt::Debug + Send + Sync {
         })
     }
 
+    /// The views of this schema, by name. [`table_names`](Self::table_names)
+    /// lists them too, and [`table`](Self::table) finds each as a provider
+    /// whose [`TableProvider::view`] is set. None by default: a source that
+    /// runs its own views (PostgreSQL, MySQL) serves them as tables.
+    async fn views(&self) -> HashMap<String, Arc<ViewDefinition>> {
+        HashMap::new()
+    }
+
     /// The schema's name as the source stores it. Access rules are checked
     /// on this name as well as on the name as written.
     ///
@@ -199,6 +210,12 @@ pub trait TableProvider: fmt::Debug + Send + Sync {
     /// Connectors that cannot provide statistics return `None`. The cost-based
     /// planner falls back to conservative defaults in that case.
     fn statistics(&self) -> Option<TableStatistics> {
+        None
+    }
+
+    /// The query this name stands for, when it is a view: the planner plans
+    /// that query in its place, and never scans it. `None` for a table.
+    fn view(&self) -> Option<Arc<ViewDefinition>> {
         None
     }
 
@@ -1038,6 +1055,12 @@ impl CatalogManager {
             privileges.schemas.push(schema);
         }
         privileges
+    }
+
+    /// Whether the session user may see the query of the view
+    /// `catalog.schema.view`: only who may read the view.
+    pub fn may_read_view(&self, catalog: &str, schema: &str, view: &str) -> bool {
+        self.can_select(catalog, schema, view)
     }
 
     /// Which of `SELECT`, `INSERT`, `UPDATE` and `DELETE` the session user

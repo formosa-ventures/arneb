@@ -205,8 +205,9 @@ handles, and refuses the request only when there is none. Under the
 per-user limit only that user's logins are candidates. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
 4,096 across the listener. A TLS handshake has 10 seconds to finish. At
-64 pending handshakes the listener replaces the oldest incomplete one
-to accept a new peer. Shutdown stops accepting connections, allows
+512 pending handshakes the listener replaces the oldest one of the IPv4
+address or IPv6 /64 with the most of them, so a flood from one host does not
+push out other clients. Each handshake runs in its own task. Shutdown stops accepting connections, allows
 up to five seconds for draining and cancels outstanding reads.
 
 ## Memory and tracing

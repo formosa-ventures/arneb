@@ -195,8 +195,9 @@ new login replaces the least recently used session with no open connection,
 because some drivers, such as JDBC, close without ending their session. The
 login is refused only when every session is in use. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
-4,096 per listener. TLS handshakes time out after 10 seconds. At 64 pending
-handshakes, the oldest incomplete handshake gives way to a new connection.
+4,096 per listener. TLS handshakes time out after 10 seconds. At 512 pending
+handshakes, one from the address with the most of them gives way to a new
+connection (an IPv6 /64 counts as one address).
 
 If a worker fails midstream, discard
 partial results before resubmitting the query. See [metrics](/guide/observability#flight-sql).

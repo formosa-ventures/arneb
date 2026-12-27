@@ -689,7 +689,7 @@ fn bucket_of(value: &ScalarValue, data_type: &DataType, buckets: u32) -> Option<
 }
 
 /// Murmur3, 32 bits, x86 variant, seed 0.
-fn murmur3(bytes: &[u8]) -> u32 {
+pub(crate) fn murmur3(bytes: &[u8]) -> u32 {
     let mix = |k: u32| {
         k.wrapping_mul(0xCC9E_2D51)
             .rotate_left(15)

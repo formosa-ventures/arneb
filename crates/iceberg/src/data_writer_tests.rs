@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic};
 
 use arneb_common::stream::collect_stream;
-use arneb_common::types::{ScalarValue, TableReference};
+use arneb_common::types::{ScalarValue, TableReference, TimeUnit};
 use arneb_execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
 use arneb_execution::{column_info_to_arrow_schema, ScanContext};
 use arneb_planner::PlanExpr;
@@ -191,7 +191,19 @@ impl Env {
         limits: Limits,
         pool: &Arc<dyn MemoryPool>,
     ) -> Box<IcebergDataWriter> {
-        let mut writer = IcebergDataWriter::new(&self.storage, DATA, fields, pool).unwrap();
+        self.partitioned(&json!([]), fields, limits, pool)
+    }
+
+    fn partitioned(
+        &self,
+        spec: &serde_json::Value,
+        fields: &[IcebergField],
+        limits: Limits,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Box<IcebergDataWriter> {
+        let partitioning = Partitioning::new(&json!({"fields": spec}), fields).unwrap();
+        let mut writer =
+            IcebergDataWriter::new(&self.storage, DATA, fields, partitioning, pool).unwrap();
         writer.limits = limits;
         Box::new(writer)
     }
@@ -217,13 +229,22 @@ impl Env {
         columns: &[serde_json::Value],
         files: &[NewDataFile],
     ) -> HashMap<String, String> {
+        self.commit_partitioned(columns, &json!([]), files).await
+    }
+
+    async fn commit_partitioned(
+        &self,
+        columns: &[serde_json::Value],
+        spec: &serde_json::Value,
+        files: &[NewDataFile],
+    ) -> HashMap<String, String> {
         let put = |uri: String, bytes: Vec<u8>| async move {
             let (store, path) = resolve(&self.storage, &uri).unwrap();
             store.put(&path, bytes.into()).await.unwrap();
             uri
         };
         let schema = json!({"type": "struct", "schema-id": 0, "fields": columns});
-        let spec = json!({"spec-id": 0, "fields": []});
+        let spec = json!({"spec-id": 0, "fields": spec});
         let info = ManifestInfo {
             snapshot_id: 7,
             schema: &schema,
@@ -232,13 +253,13 @@ impl Env {
         let manifest = write_manifest(&info, files).unwrap();
         let length = manifest.len();
         let path = put(format!("{TABLE}/metadata/m0.avro"), manifest).await;
-        let info = ManifestListInfo {
+        let list = ManifestListInfo {
             snapshot_id: 7,
             parent_snapshot_id: None,
             sequence_number: 1,
         };
-        let entry = ManifestListEntry::of_append(path, length, 0, files, &info).unwrap();
-        let list = write_manifest_list(&info, &[entry]).unwrap();
+        let entry = ManifestListEntry::of_append(path, length, &info, files, &list).unwrap();
+        let list = write_manifest_list(&list, &[entry]).unwrap();
         let list = put(format!("{TABLE}/metadata/l.avro"), list).await;
         let metadata = json!({
             "format-version": 2, "location": TABLE, "current-schema-id": 0,
@@ -620,6 +641,7 @@ fn small_limits() -> Limits {
         min_row_group_bytes: 10_000,
         part_bytes: 32_000,
         parts: 2,
+        ..Default::default()
     }
 }
 
@@ -760,7 +782,8 @@ async fn values_and_types_that_do_not_fit_are_refused() {
         json!({"type": "struct", "fields": []}),
     ] {
         let column = json!({"id": 1, "name": "odd", "required": false, "type": ty});
-        let e = IcebergDataWriter::new(&env.storage, DATA, &fields(&[column]), &pool);
+        let none = Partitioning::new(&json!({"fields": []}), &[]).unwrap();
+        let e = IcebergDataWriter::new(&env.storage, DATA, &fields(&[column]), none, &pool);
         let e = e.err().unwrap().to_string();
         assert!(e.contains("'odd'"), "{e}");
     }
@@ -792,4 +815,235 @@ fn a_description_survives_the_wire() {
     };
     let json = serde_json::to_string(&file).unwrap();
     assert_eq!(serde_json::from_str::<NewDataFile>(&json).unwrap(), file);
+}
+
+// ---------------------------------------------------------------------------
+// Partitions
+// ---------------------------------------------------------------------------
+
+fn unbounded() -> Arc<dyn MemoryPool> {
+    Arc::new(UnboundedMemoryPool::new())
+}
+
+fn partition_by(columns: &[(i32, &str)]) -> serde_json::Value {
+    let fields = (1000..).zip(columns).map(|(id, (source, transform))| {
+        json!({"source-id": source, "field-id": id, "name": format!("p{id}"), "transform": transform})
+    });
+    fields.collect()
+}
+
+fn longs(values: impl IntoIterator<Item = i64>) -> RecordBatch {
+    batch(vec![Arc::new(Int64Array::from_iter_values(values))])
+}
+
+/// Rows of every partition come back, and a filter on the column loses none.
+#[tokio::test]
+async fn partitioned_rows_are_read_back_by_every_transform() {
+    let columns = [
+        column(1, "a", "long"),
+        column(2, "b", "string"),
+        column(3, "c", "timestamptz"),
+        column(4, "d", "decimal(9, 2)"),
+        column(5, "e", "date"),
+    ];
+    let longs = [i64::MIN, -11, -10, -1, 0, 1, 9, 10, i64::MAX];
+    let strings = [
+        "",
+        "a",
+        "abc",
+        "abd",
+        "\u{6f22}\u{5b57}\u{1F600}x",
+        "\u{6f22}\u{5b57}\u{1F600}y",
+    ];
+    let hour = 3_600_000_000i64;
+    let times = [-hour * 24 * 400, -1, 0, 1, hour - 1, hour, hour * 24 * 366];
+    let some = |i: usize| !i.is_multiple_of(11);
+    let rows = 120;
+    let column_of = |f: &dyn Fn(usize) -> i64| -> Vec<Option<i64>> {
+        (0..rows).map(|i| some(i).then(|| f(i))).collect()
+    };
+    let all = batch(vec![
+        Arc::new(Int64Array::from(column_of(&|i| longs[i % longs.len()]))),
+        Arc::new(StringArray::from_iter(
+            (0..rows).map(|i| some(i).then(|| strings[i % strings.len()])),
+        )),
+        Arc::new(
+            TimestampMicrosecondArray::from(column_of(&|i| times[i % times.len()]))
+                .with_timezone("UTC"),
+        ),
+        decimals(
+            (0..rows)
+                .map(|i| some(i).then(|| (i as i128 - 60) * 37))
+                .collect(),
+            9,
+        ),
+        Arc::new(Date32Array::from_iter(
+            (0..rows).map(|i| some(i).then(|| (i as i32 - 60) * 40)),
+        )),
+    ]);
+    for (source, transform) in [
+        (1, "identity"),
+        (1, "bucket[4]"),
+        (1, "truncate[10]"),
+        (2, "identity"),
+        (2, "bucket[3]"),
+        (2, "truncate[3]"),
+        (3, "identity"),
+        (3, "year"),
+        (3, "month"),
+        (3, "day"),
+        (3, "hour"),
+        (3, "bucket[5]"),
+        (4, "identity"),
+        (4, "bucket[7]"),
+        (4, "truncate[50]"),
+        (5, "year"),
+        (5, "month"),
+        (5, "day"),
+        (5, "bucket[5]"),
+        (5, "void"),
+    ] {
+        let env = Env::new();
+        let spec = partition_by(&[(source, transform)]);
+        let limits = Limits {
+            open_files: 1000,
+            ..Limits::default()
+        };
+        let mut writer = env.partitioned(&spec, &fields(&columns), limits, &unbounded());
+        for start in (0..rows).step_by(40) {
+            writer.write(all.slice(start, 40)).await.unwrap();
+        }
+        let files = described(&writer.finish().await.unwrap());
+        let partitions: std::collections::HashSet<_> = files.iter().map(|f| &f.partition).collect();
+        assert_eq!(partitions.len(), files.len(), "{transform}");
+        assert_eq!(files.len() == 1, transform == "void");
+        let table = env.commit_partitioned(&columns, &spec, &files).await;
+        assert_eq!(env.scan(&table, Vec::new()).await.num_rows(), rows);
+
+        let index = source as usize - 1;
+        for row in (1..rows).step_by(9) {
+            let value = all.column(index).slice(row, 1);
+            if value.is_null(0) {
+                continue;
+            }
+            let literal = literal(&value);
+            for op in [BinaryOp::Eq, BinaryOp::Lt, BinaryOp::GtEq] {
+                // The filter runs again above a scan, so compare after it.
+                let kept = |rows: &RecordBatch| {
+                    let (column, value) = (rows.column(index), Scalar::new(value.clone()));
+                    let mask = match op {
+                        BinaryOp::Eq => cmp::eq(column, &value),
+                        BinaryOp::Lt => cmp::lt(column, &value),
+                        _ => cmp::gt_eq(column, &value),
+                    };
+                    mask.unwrap().true_count()
+                };
+                let filter = PlanExpr::BinaryOp {
+                    left: Box::new(PlanExpr::Column {
+                        index,
+                        name: "c".into(),
+                        span: None,
+                    }),
+                    op,
+                    right: Box::new(PlanExpr::Literal {
+                        value: literal.clone(),
+                        span: None,
+                    }),
+                    span: None,
+                };
+                let scanned = env.scan(&table, vec![filter]).await;
+                assert_eq!(
+                    kept(&scanned),
+                    kept(&all),
+                    "{transform} of column {source}: {op:?} {literal:?}"
+                );
+            }
+        }
+    }
+}
+
+fn literal(value: &ArrayRef) -> ScalarValue {
+    use arrow::datatypes::{Date32Type, Decimal128Type, Int64Type, TimestampMicrosecondType};
+    match value.data_type() {
+        ArrowDataType::Int64 => ScalarValue::Int64(value.as_primitive::<Int64Type>().value(0)),
+        ArrowDataType::Utf8 => ScalarValue::Utf8(value.as_string::<i32>().value(0).to_owned()),
+        ArrowDataType::Date32 => ScalarValue::Date32(value.as_primitive::<Date32Type>().value(0)),
+        ArrowDataType::Decimal128(precision, scale) => ScalarValue::Decimal128 {
+            value: value.as_primitive::<Decimal128Type>().value(0),
+            precision: *precision,
+            scale: *scale,
+        },
+        _ => ScalarValue::Timestamp {
+            value: value.as_primitive::<TimestampMicrosecondType>().value(0),
+            unit: TimeUnit::Microsecond,
+            timezone: Some("UTC".into()),
+        },
+    }
+}
+
+fn by_a(limits: Limits, env: &Env, pool: &Arc<dyn MemoryPool>) -> Box<IcebergDataWriter> {
+    let columns = fields(&[column(1, "a", "long")]);
+    env.partitioned(&partition_by(&[(1, "identity")]), &columns, limits, pool)
+}
+
+/// The files that have waited longest make room; their partitions may come
+/// again, but not all the time.
+#[tokio::test]
+async fn open_files_are_limited() {
+    let limits = Limits {
+        open_files: 8,
+        reopened: 20,
+        ..Limits::default()
+    };
+    // In order, any number of partitions is fine.
+    let env = Env::new();
+    let mut writer = by_a(limits, &env, &unbounded());
+    for start in 0..50 {
+        let batch = longs(start * 2..start * 2 + 4);
+        writer.write(batch).await.unwrap();
+        assert!(writer.open.len() <= 8);
+    }
+    let files = described(&writer.finish().await.unwrap());
+    let rows: i64 = files.iter().map(|f| f.record_count).sum();
+    assert_eq!(rows, 200);
+    // Two batches share two partitions; those files were still open.
+    assert_eq!(files.len(), 102);
+
+    // Back and forth, it is not.
+    let env = Env::new();
+    let mut writer = by_a(limits, &env, &unbounded());
+    let mut failed = None;
+    for _ in 0..10 {
+        if let Err(e) = writer.write(longs(0..16)).await {
+            failed = Some(e.to_string());
+            break;
+        }
+    }
+    assert!(failed.unwrap().contains("ORDER BY"));
+    writer.abort().await;
+    assert_eq!(env.stored().await, 0);
+}
+
+/// Short of memory, files of partitions end early instead of failing.
+#[tokio::test]
+async fn partitions_share_the_memory() {
+    let env = Env::new();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_500_000));
+    let columns = [column(1, "a", "long"), column(2, "b", "long")];
+    let spec = partition_by(&[(1, "identity")]);
+    let mut writer = env.partitioned(&spec, &fields(&columns), small_limits(), &pool);
+    let mut numbers = Numbers(5);
+    for _ in 0..60 {
+        let a = Int64Array::from_iter_values((0..2000).map(|i| i % 20));
+        let b = noise(2000, &mut numbers).column(0).clone();
+        writer.write(batch(vec![Arc::new(a), b])).await.unwrap();
+        assert!(pool.reserved() <= 1_500_000 && pool.reserved() > 0);
+    }
+    let files = described(&writer.finish().await.unwrap());
+    assert_eq!(pool.reserved(), 0);
+    assert!(files.len() > 20, "{}", files.len());
+    let rows: i64 = files.iter().map(|f| f.record_count).sum();
+    assert_eq!(rows, 120_000);
+    let table = env.commit_partitioned(&columns, &spec, &files).await;
+    assert_eq!(env.scan(&table, Vec::new()).await.num_rows(), 120_000);
 }

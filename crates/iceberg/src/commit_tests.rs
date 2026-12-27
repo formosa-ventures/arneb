@@ -814,7 +814,7 @@ async fn a_history_with_a_gap_leaves_the_outcome_open() {
 }
 
 #[tokio::test]
-async fn a_table_that_cannot_be_appended_to_is_refused_first() {
+async fn a_table_that_does_not_fit_the_files_is_refused_first() {
     let env = Env::new().await;
     env.set("format-version", json!(3));
     refused(env.append("a").await, "format version 3");
@@ -824,7 +824,7 @@ async fn a_table_that_cannot_be_appended_to_is_refused_first() {
         "partition-specs",
         json!([{"spec-id": 0, "fields": [field]}]),
     );
-    refused(env.append("a").await, "partitioned");
+    refused(env.append("a").await, "0 partition values");
     assert_eq!(env.requests(), 0);
     env.no_file_left_over().await;
 }

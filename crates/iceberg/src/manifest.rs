@@ -86,7 +86,7 @@ pub enum EntryStatus {
 
 /// One partition value, in a form that compares equal whatever type the
 /// manifest wrote it with (`int` before a promotion, `long` after it).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PartitionValue {
     /// NULL, or a dropped partition field.
     Null,

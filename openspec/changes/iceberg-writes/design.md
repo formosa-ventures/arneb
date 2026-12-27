@@ -103,13 +103,20 @@ empty table), `assert-current-schema-id` and `assert-default-spec-id`.
 After a reload (`snapshots=all`; `load_table` asks for `refs`, which hides a
 snapshot another writer has already built on):
 
-1. Our snapshot is there: committed.
-2. `main` moved: no request that required S0 can succeed any more. Take the
+0. The table cannot be loaded, is gone, or has another UUID: `Unknown`, and
+   the files stay. This holds after a 409 as well, because a proxy that
+   repeats a request may answer 409 to one that was applied.
+1. Our snapshot is there, or named as a parent: committed.
+2. `main` moved, but the history does not reach back to S0: snapshots have
+   expired, and ours may be one of them. If the current manifest list has a
+   manifest that our snapshot added: committed. If not, and the last outcome
+   was unknown: `Unknown`, as the manifests may have been rewritten.
+3. `main` moved: no request that required S0 can succeed any more. Take the
    new `main` as S0, rewrite the manifest list, send again. If the schema or
    partition spec changed, stop: not committed.
-3. `main` is still S0 and the last outcome was unknown: send the same request
+4. `main` is still S0 and the last outcome was unknown: send the same request
    again. If the first one lands after all, the second gets a 409.
-4. `main` is still S0 after a 409 or another 4xx: stop. Not committed, unless an earlier
+5. `main` is still S0 after a 409 or another 4xx: stop. Not committed, unless an earlier
    request on this S0 is unresolved, in which case the outcome is `Unknown`.
 
 The REST specification defines 500, 502 and 504 as "commit state unknown" and

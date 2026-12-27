@@ -98,6 +98,23 @@ impl TableState {
             .any(|s| s.snapshot_id == id || s.parent_snapshot_id == Some(id))
     }
 
+    /// Whether the table's history shows every commit since `base`, up to
+    /// the current one.
+    fn continues(&self, base: &Self) -> bool {
+        let mut at = self.main();
+        // Bounded, in case the parents form a circle.
+        for _ in 0..=self.snapshots.len() {
+            if at == base.main() {
+                return true;
+            }
+            match at.and_then(|id| self.snapshot(id)) {
+                Some(snapshot) => at = snapshot.parent_snapshot_id,
+                None => return false,
+            }
+        }
+        false
+    }
+
     fn schema(&self) -> Option<&Value> {
         let current = Some(self.current_schema_id);
         self.schemas
@@ -258,12 +275,14 @@ impl Attempt<'_> {
                     (reason, false)
                 }
             };
+            // Only the table can tell: a proxy that repeats a request may
+            // answer 409 to one that was applied.
             let now = loop {
                 match TableState::load(client, namespace, table).await {
                     Ok(Some(now)) => break now,
-                    // Dropped, or the catalog is confused.
-                    Ok(None) => return Err(self.stop(unresolved, &reason)),
-                    Err(e) => self.wait(unresolved, &format!("{reason}; {e}")).await?,
+                    // Dropped, renamed, or the catalog is confused.
+                    Ok(None) => return Err(Failure::Unknown(reason)),
+                    Err(e) => self.wait(true, &format!("{reason}; {e}")).await?,
                 }
             };
             if now.has_had(self.snapshot_id) {
@@ -271,7 +290,10 @@ impl Attempt<'_> {
                 return Ok(ours.and_then(|s| s.manifest_list.clone()));
             }
             if now.table_uuid != base.table_uuid {
-                return Err(self.not_committed("the table was replaced by another one"));
+                // Ours may have been renamed, with the rows or without.
+                return Err(Failure::Unknown(format!(
+                    "{reason}; the table was replaced by another one"
+                )));
             }
             if now.main() == base.main() {
                 if refused {
@@ -279,6 +301,20 @@ impl Attempt<'_> {
                 }
                 self.wait(unresolved, &reason).await?;
                 continue;
+            }
+            // Gaps in the history may have had our snapshot. Its manifest
+            // stays, unless somebody has rewritten the manifests.
+            if !now.continues(&base) {
+                match self.is_carried_by(&now).await {
+                    Ok(true) => return Ok(None),
+                    Ok(false) if unresolved => {
+                        return Err(Failure::Unknown(format!(
+                            "{reason}; the snapshots since then have expired"
+                        )))
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Err(Failure::Unknown(format!("{reason}; {e}"))),
+                }
             }
             // Every request so far required the old base: none can succeed.
             unresolved = false;
@@ -289,6 +325,18 @@ impl Attempt<'_> {
             request = self.request(&now).await?;
             base = now;
         }
+    }
+
+    /// Whether the current snapshot of `now` has the manifest of ours.
+    async fn is_carried_by(&self, now: &TableState) -> Result<bool, ConnectorError> {
+        let current = now.main().and_then(|id| now.snapshot(id));
+        let Some(uri) = current.and_then(|s| s.manifest_list.as_ref()) else {
+            return Ok(false);
+        };
+        let entries = read_manifest_list_entries(&read_object(self.append.storage, uri).await?)?;
+        Ok(entries
+            .iter()
+            .any(|e| e.added_snapshot_id == self.snapshot_id))
     }
 
     fn not_committed(&self, reason: &str) -> Failure {

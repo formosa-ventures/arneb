@@ -41,8 +41,11 @@ enum Fault {
     Overtaken,
     /// The same, and it also changes this field of the metadata.
     Changed(&'static str),
-    /// Applied, built upon by another writer and expired, all before a 504.
-    Expired,
+    /// Applied, built upon this many times by another writer and expired
+    /// with all but the last of those, all before a 504.
+    Expired {
+        after: usize,
+    },
     /// Answered with this status, then applied when the next request comes.
     Late(u16),
 }
@@ -53,6 +56,8 @@ struct Catalog {
     late: Mutex<Option<Value>>,
     /// Bodies of the commits as they came.
     commits: Mutex<Vec<Value>>,
+    /// Manifest list that `Expired` leaves the last snapshot with.
+    rewritten: Mutex<Option<Value>>,
     /// Status of the loads of the table to come, 200 when empty.
     loads: Mutex<VecDeque<u16>>,
 }
@@ -160,12 +165,18 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
                 _ => json!(3),
             };
         }
-        Fault::Expired => {
+        Fault::Expired { after } => {
             assert_eq!(catalog.apply(&commit), 200);
-            catalog.overtake();
+            for _ in 0..after {
+                catalog.overtake();
+            }
             let mut table = catalog.metadata.lock().unwrap();
             let snapshots = table["snapshots"].as_array_mut().unwrap();
-            snapshots.remove(snapshots.len() - 2);
+            let last = snapshots.len() - 1;
+            snapshots.drain(last - after..last);
+            if let Some(list) = catalog.rewritten.lock().unwrap().take() {
+                snapshots.last_mut().unwrap()["manifest-list"] = list;
+            }
             return answer(504, json!({}));
         }
         Fault::Late(status) => {
@@ -215,6 +226,7 @@ impl Env {
             faults: Mutex::default(),
             late: Mutex::default(),
             commits: Mutex::default(),
+            rewritten: Mutex::default(),
             loads: Mutex::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -464,7 +476,6 @@ async fn files_that_no_longer_fit_are_not_committed() {
         ("current-schema-id", "schema has changed"),
         ("default-spec-id", "partition spec has changed"),
         ("format-version", "format version has changed"),
-        ("table-uuid", "replaced by another"),
     ] {
         let env = Env::new().await;
         env.fail([Fault::Changed(field)]);
@@ -573,12 +584,35 @@ async fn a_failed_reload_decides_nothing() {
     let outcome = env.append_to(base, "b").await;
     assert!(matches!(outcome, CommitOutcome::Unknown(_)));
 
-    let base = env.state().await;
-    env.fail([Fault::Overtaken]);
-    env.catalog.loads.lock().unwrap().push_back(404);
-    refused(env.append_to(base, "c").await, "HTTP 409");
     assert_eq!(env.rows_of().await, names(&["a", "b", "seed"]));
     env.no_file_left_over().await;
+}
+
+/// A proxy that repeats a request may answer 409 to one that was applied.
+#[tokio::test]
+async fn a_conflict_decides_nothing_until_the_table_is_seen() {
+    for loads in [vec![404], vec![500; 10], vec![403; 10]] {
+        let env = Env::new().await;
+        let base = env.state().await;
+        env.fail([Fault::Status {
+            applied: true,
+            status: 409,
+        }]);
+        env.catalog.loads.lock().unwrap().extend(&loads);
+        let outcome = env.append_to(base, "a").await;
+        assert!(
+            matches!(outcome, CommitOutcome::Unknown(_)),
+            "{loads:?}: {outcome:?}"
+        );
+        env.catalog.loads.lock().unwrap().clear();
+        assert_eq!(env.rows_of().await, names(&["a", "seed"]));
+        env.no_file_left_over().await;
+    }
+    // Another table may have the name because ours was renamed.
+    let env = Env::new().await;
+    env.fail([Fault::Changed("table-uuid")]);
+    let outcome = env.append("a").await;
+    assert!(matches!(outcome, CommitOutcome::Unknown(_)), "{outcome:?}");
 }
 
 #[tokio::test]
@@ -598,9 +632,42 @@ async fn a_catalog_that_is_gone_has_committed_nothing() {
 #[tokio::test]
 async fn a_snapshot_that_has_expired_was_committed() {
     let env = Env::new().await;
-    env.fail([Fault::Expired]);
+    env.fail([Fault::Expired { after: 1 }]);
     assert!(committed(&env.append("a").await));
     assert_eq!(env.requests(), 1);
+}
+
+/// Nothing names the snapshot any more, but its manifest is still there.
+#[tokio::test]
+async fn a_snapshot_that_expired_with_its_child_is_not_added_twice() {
+    let env = Env::new().await;
+    env.fail([Fault::Expired { after: 2 }]);
+    assert!(committed(&env.append("a").await));
+    assert_eq!(env.requests(), 1);
+}
+
+/// The same after another writer has also rewritten the manifests: the rows
+/// may be there or not.
+#[tokio::test]
+async fn a_history_with_a_gap_leaves_the_outcome_open() {
+    let env = Env::new().await;
+    let list = env.snapshots()[0]["manifest-list"].clone();
+    env.fail([Fault::Expired { after: 2 }]);
+    *env.catalog.rewritten.lock().unwrap() = Some(list);
+    let outcome = env.append("a").await;
+    assert!(matches!(outcome, CommitOutcome::Unknown(_)), "{outcome:?}");
+    assert_eq!(env.requests(), 1);
+
+    // After a plain conflict the gap does not matter.
+    let env = Env::new().await;
+    let base = env.state().await;
+    for other in ["x", "y", "z"] {
+        assert!(committed(&env.append(other).await));
+    }
+    let last = env.snapshots().pop().unwrap();
+    env.catalog.metadata.lock().unwrap()["snapshots"] = json!([last]);
+    assert!(committed(&env.append_to(base, "a").await));
+    assert_eq!(env.snapshots().len(), 2);
 }
 
 #[tokio::test]

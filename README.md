@@ -212,9 +212,12 @@ database in one statement*.
   where its collation compares exactly as Arneb does), plus aggregate and TopN
   pushdown and, off by default, joins between tables of one catalog. With
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
+- **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
+  with filter pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog; S3, GCS and Azure through one storage layer.
+  table redirection or in an Iceberg REST catalog, which also takes `INSERT`
+  and `CREATE TABLE AS` when turned on; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -280,17 +283,21 @@ The last chapter of Phase 3 removes "first, run a server":
   and the same calls against a server over `/api/v2`: `.to_arrow()`, `.df()`,
   `.pl()` and DB-API 2.0.
 - **Guardrails for agents** — statements on `/api/v2` and `/mcp` can run
-  read-only, under a scan-byte budget checked before they are admitted, and
-  with tags (`agent=…`) shown in `system.runtime.queries`.
+  read-only, under a scan-byte budget checked before they are admitted, with
+  tags (`agent=…`) shown in `system.runtime.queries`, and recorded in the audit
+  log. An API token can be read-only on every protocol.
+- **Arrow Flight SQL** — a read-only endpoint for ADBC and Flight SQL JDBC, off
+  by default.
 - **An OpenAPI 3.1 document** of every `/api/v2` route at
   `/api/v2/openapi.json`. The Python remote client and a TypeScript client
   ([`clients/typescript`](clients/typescript), not on npm yet) are checked
   against it in CI.
 - **Prebuilt binaries** for macOS and Linux with each release, through an
-  install script, Homebrew or `cargo binstall`.
+  install script, Homebrew or `cargo binstall`, `.deb` and `.rpm` packages, and
+  Python wheels.
 
 What is left — publishing the Python package to PyPI and the TypeScript client
-to npm, and an Arrow Flight SQL endpoint — is on the [roadmap](https://arneb.io/story/roadmap).
+to npm — is on the [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server
 

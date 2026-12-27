@@ -1218,8 +1218,13 @@ fn remove_dynamic_filter_consumers_for_join(
             name,
             source: Box::new(remove_dynamic_filter_consumers_for_join(*source, producers)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(remove_dynamic_filter_consumers_for_join(*source, producers)),
         },
         L::DeleteFrom {
@@ -4077,8 +4082,13 @@ fn recurse_avg_children(plan: LogicalPlan) -> LogicalPlan {
             name,
             source: Box::new(rewrite_avg_for_split(*source)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(rewrite_avg_for_split(*source)),
         },
         L::CreateView { name, view, plan } => L::CreateView {
@@ -9495,6 +9505,7 @@ mod tests {
         assert_eq!(root_placement(&union), RootPlacement::Pinned);
         let insert = LogicalPlan::InsertInto {
             table: TableReference::table("t"),
+            planned: Default::default(),
             source: Box::new(sort(exchange())),
         };
         assert_eq!(root_placement(&insert), RootPlacement::Pinned);

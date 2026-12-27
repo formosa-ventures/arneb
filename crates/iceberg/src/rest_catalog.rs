@@ -1,4 +1,4 @@
-//! An Arneb catalog over an Iceberg REST catalog (read-only).
+//! An Arneb catalog over an Iceberg REST catalog.
 //!
 //! Every top-level namespace is a schema. Tables are read from their
 //! metadata file, as the ones a Hive Metastore redirects here, with the
@@ -14,12 +14,13 @@ use arneb_catalog::{CatalogProvider, SchemaProvider, TableGate, TableLookup, Tab
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::storage::StorageRegistry;
-use arneb_connectors::ConnectorFactory;
+use arneb_connectors::{ConnectorFactory, TableWriteProvider};
 use arneb_execution::DataSource;
 use tracing::warn;
 
 use crate::catalog::{IcebergTableProvider, METADATA_LOCATION_PARAM, TABLE_TYPE_PARAM};
 use crate::rest::RestClient;
+use crate::write_provider::IcebergWriteProvider;
 
 /// How long a name found in a listing is taken to exist. Only names that
 /// were found are kept, so a new table is visible at once.
@@ -32,7 +33,7 @@ type Name = (String, Option<String>);
 
 #[derive(Debug)]
 struct State {
-    client: RestClient,
+    client: Arc<RestClient>,
     storage: Arc<StorageRegistry>,
     known: Mutex<HashMap<Name, Instant>>,
 }
@@ -81,10 +82,10 @@ pub struct IcebergRestCatalog {
 impl IcebergRestCatalog {
     /// Serve the catalog `client` is connected to, reading table files
     /// through `storage`.
-    pub fn new(client: RestClient, storage: Arc<StorageRegistry>) -> Self {
+    pub fn new(client: impl Into<Arc<RestClient>>, storage: Arc<StorageRegistry>) -> Self {
         Self {
             state: Arc::new(State {
-                client,
+                client: client.into(),
                 storage,
                 known: Mutex::new(HashMap::new()),
             }),
@@ -214,12 +215,23 @@ impl SchemaProvider for IcebergRestSchema {
 #[derive(Debug)]
 pub struct IcebergConnectorFactory {
     storage: Arc<StorageRegistry>,
+    writes: Option<Arc<dyn TableWriteProvider>>,
 }
 
 impl IcebergConnectorFactory {
     /// Read files through `storage`.
     pub fn new(storage: Arc<StorageRegistry>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            writes: None,
+        }
+    }
+
+    /// Also write tables, committing through `client`.
+    pub fn with_writes(mut self, client: Arc<RestClient>) -> Self {
+        let storage = Arc::clone(&self.storage);
+        self.writes = Some(Arc::new(IcebergWriteProvider::new(client, storage)));
+        self
     }
 }
 
@@ -227,6 +239,10 @@ impl IcebergConnectorFactory {
 impl ConnectorFactory for IcebergConnectorFactory {
     fn name(&self) -> &str {
         "iceberg"
+    }
+
+    fn write_provider(&self) -> Option<Arc<dyn TableWriteProvider>> {
+        self.writes.clone()
     }
 
     async fn create_data_source(

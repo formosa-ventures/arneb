@@ -13,7 +13,7 @@ use arneb_common::error::ConnectorError;
 use arneb_connectors::storage::StorageRegistry;
 use arneb_connectors::CommitOutcome;
 use object_store::ObjectStoreExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
@@ -22,6 +22,7 @@ use crate::manifest_writer::{
     read_manifest_list_entries, write_manifest, write_manifest_list, ManifestInfo,
     ManifestListEntry, ManifestListInfo, NewDataFile,
 };
+use crate::metadata::IcebergField;
 use crate::rest::{CommitAnswer, RestClient};
 
 /// Requests after the first one.
@@ -37,11 +38,11 @@ const QUERY_ID_KEY: &str = "arneb.query-id";
 // ---------------------------------------------------------------------------
 
 /// The part of a table's metadata that a commit is built on.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TableState {
-    format_version: u32,
-    table_uuid: String,
+    pub(crate) format_version: u32,
+    pub(crate) table_uuid: String,
     /// Directory of the table.
     pub location: String,
     #[serde(default)]
@@ -61,7 +62,7 @@ pub struct TableState {
     snapshots: Vec<SnapshotState>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct SnapshotState {
     snapshot_id: i64,
@@ -113,6 +114,26 @@ impl TableState {
             }
         }
         false
+    }
+
+    /// The columns of the current schema.
+    pub(crate) fn fields(&self) -> Result<Vec<IcebergField>, ConnectorError> {
+        let schema = self.schema().ok_or_else(|| missing("current schema"))?;
+        Vec::deserialize(&schema["fields"])
+            .map_err(|e| ConnectorError::ReadError(format!("invalid Iceberg schema: {e}")))
+    }
+
+    pub(crate) fn is_partitioned(&self) -> bool {
+        self.partition_spec()
+            .and_then(|spec| spec["fields"].as_array())
+            .is_some_and(|fields| !fields.is_empty())
+    }
+
+    /// The state without the snapshots that a commit on it does not need.
+    pub(crate) fn without_history(mut self) -> Self {
+        let main = self.main();
+        self.snapshots.retain(|s| Some(s.snapshot_id) == main);
+        self
     }
 
     fn schema(&self) -> Option<&Value> {
@@ -222,6 +243,10 @@ impl From<ConnectorError> for Failure {
     fn from(e: ConnectorError) -> Self {
         Self::NotCommitted(e)
     }
+}
+
+fn missing(what: &str) -> ConnectorError {
+    ConnectorError::WriteError(format!("the table metadata has no {what}"))
 }
 
 /// The running commit of an [`Append`].
@@ -376,8 +401,6 @@ impl Attempt<'_> {
                 base.format_version
             )));
         }
-        let missing =
-            |what| ConnectorError::WriteError(format!("the table metadata has no {what}"));
         let spec = base
             .partition_spec()
             .ok_or_else(|| missing("default partition spec"))?;

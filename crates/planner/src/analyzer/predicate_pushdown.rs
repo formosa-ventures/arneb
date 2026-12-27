@@ -303,8 +303,13 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
             name,
             source: Box::new(push_down(*source)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(push_down(*source)),
         },
         L::CreateView { name, view, plan } => L::CreateView {

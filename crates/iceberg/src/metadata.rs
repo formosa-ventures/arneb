@@ -185,7 +185,7 @@ fn de_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IcebergType, D::Err
 pub struct IcebergSchema {
     /// Schema ID (absent in v1 metadata).
     #[serde(rename = "schema-id")]
-    schema_id: Option<i32>,
+    pub schema_id: Option<i32>,
     /// Top-level fields in declaration order.
     pub fields: Vec<IcebergField>,
 }
@@ -249,6 +249,8 @@ impl Snapshot {
 /// Parsed Iceberg table metadata (format v1 or v2; v3 best-effort).
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
+    /// Identity of the table; optional in v1.
+    pub table_uuid: Option<String>,
     /// The current schema.
     pub current_schema: IcebergSchema,
     /// All snapshots still referenced by the metadata.
@@ -270,6 +272,7 @@ pub struct TableMetadata {
 #[serde(rename_all = "kebab-case")]
 struct RawMetadata {
     format_version: Option<u64>,
+    table_uuid: Option<String>,
     /// v2: all schemas plus `current-schema-id`.
     #[serde(default)]
     schemas: Vec<IcebergSchema>,
@@ -365,6 +368,7 @@ impl TableMetadata {
         all_fields.extend(current_schema.fields.iter().map(|f| (f.id, f.clone())));
 
         Ok(Self {
+            table_uuid: raw.table_uuid,
             current_schema,
             all_fields,
             partition_specs: raw

@@ -302,8 +302,13 @@ fn recurse_children(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> Logi
             name,
             source: Box::new(rewrite(*source, alloc)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(rewrite(*source, alloc)),
         },
         L::CreateView { name, view, plan } => L::CreateView {

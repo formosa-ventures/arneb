@@ -18,9 +18,11 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 ## Writing Tables
 
 `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
-`memory` catalog: in-memory tables that live until the server stops. Other
-catalogs (Hive, Iceberg, PostgreSQL, files) are read-only, and writing them
-is an error naming the catalog.
+`memory` catalog: in-memory tables that live until the server stops.
+`INSERT` also writes an Iceberg REST catalog with
+[`writes_enabled`](/connectors/iceberg#writing). Other catalogs (Hive,
+PostgreSQL, files) are read-only, and writing them is an error naming the
+catalog.
 
 ```sql
 CREATE TABLE memory.default.events (id BIGINT NOT NULL, kind VARCHAR, score DOUBLE);

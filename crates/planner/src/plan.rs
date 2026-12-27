@@ -1175,6 +1175,9 @@ pub enum LogicalPlan {
     /// INSERT INTO with a source plan.
     InsertInto {
         table: TableReference,
+        /// With a column list: the target's properties when the list was
+        /// resolved, so that a write can tell whether the table has changed.
+        planned: std::collections::HashMap<String, String>,
         source: Box<LogicalPlan>,
     },
     /// DELETE FROM with optional predicate.
@@ -2064,7 +2067,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             writeln!(f, "{pad}CreateTableAsSelect: {name}")?;
             fmt_plan(source, f, indent + 1)
         }
-        LogicalPlan::InsertInto { table, source } => {
+        LogicalPlan::InsertInto { table, source, .. } => {
             writeln!(f, "{pad}InsertInto: {table}")?;
             fmt_plan(source, f, indent + 1)
         }

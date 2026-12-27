@@ -57,7 +57,10 @@ pub(crate) fn resolve(
 }
 
 /// Read a whole object.
-async fn read_object(storage: &StorageRegistry, uri: &str) -> Result<Bytes, ConnectorError> {
+pub(crate) async fn read_object(
+    storage: &StorageRegistry,
+    uri: &str,
+) -> Result<Bytes, ConnectorError> {
     let (store, path) = resolve(storage, uri)?;
     let read_err = |e| ConnectorError::ReadError(format!("failed to read '{uri}': {e}"));
     store

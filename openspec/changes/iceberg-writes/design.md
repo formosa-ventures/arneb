@@ -95,10 +95,10 @@ empty table), `assert-current-schema-id` and `assert-default-spec-id`.
 | Answer | Action |
 |---|---|
 | 200 | Committed |
-| Connection failed before sending | Send again |
+| Connection failed before sending, 429 | Send again |
 | 401, 419 | Renew the token once, send again |
-| 409, any 5xx, timeout, broken connection | Reload the table (below) |
-| Any other 4xx | Not committed, unless an earlier request on this S0 is unresolved |
+| 409, 408, any 5xx, timeout, broken connection | Reload the table (below) |
+| Any other 4xx | Not committed. If an earlier request on this S0 is unresolved, reload the table first |
 
 After a reload (`snapshots=all`; `load_table` asks for `refs`, which hides a
 snapshot another writer has already built on):
@@ -109,7 +109,7 @@ snapshot another writer has already built on):
    partition spec changed, stop: not committed.
 3. `main` is still S0 and the last outcome was unknown: send the same request
    again. If the first one lands after all, the second gets a 409.
-4. `main` is still S0 after a 409: stop. Not committed, unless an earlier
+4. `main` is still S0 after a 409 or another 4xx: stop. Not committed, unless an earlier
    request on this S0 is unresolved, in which case the outcome is `Unknown`.
 
 The REST specification defines 500, 502 and 504 as "commit state unknown" and

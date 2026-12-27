@@ -107,6 +107,11 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
   taken as UTC. `TIMESTAMP '2026-01-01 08:00:00 +08:00'` and
   `TIMESTAMP '2026-01-01 00:00:00 UTC'` are the same `TIMESTAMP WITH TIME
   ZONE` value; it is held, and shown, in UTC.
+- Timestamps read from files keep their unit: milliseconds, microseconds or
+  nanoseconds. Different units compare exactly, and the finer unit is used
+  where two meet in `CASE`, `COALESCE` or a `UNION`. Nanoseconds reach only
+  from 1677 to 2262: a column value outside that range next to a nanosecond
+  column is an error, a literal is just an earlier or later date.
 
 ## Logical Operators
 

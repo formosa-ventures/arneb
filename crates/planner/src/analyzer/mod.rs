@@ -51,6 +51,7 @@ pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
 mod timestamp_units;
 pub mod type_coercion;
+pub mod volatile_keys;
 
 pub use assign_dynamic_filter_ids::AssignDynamicFilterIds;
 pub use correlated_exists_to_leftjoin::CorrelatedExistsToLeftJoin;
@@ -70,6 +71,7 @@ pub use semi_join_dedup::SemiJoinDedupBuild;
 pub use semi_join_reduction::SemiJoinReduction;
 pub use semi_join_to_inner::SemiJoinToInnerJoin;
 pub use type_coercion::TypeCoercion;
+pub use volatile_keys::VolatileKeys;
 
 #[cfg(test)]
 mod hint_tests {
@@ -1088,6 +1090,8 @@ impl Analyzer {
             // in A1.6); presence of annotations alone must not affect
             // results — trino-diff verifies this.
             Box::new(AssignDynamicFilterIds::new()),
+            // Runs last: a pass after it could put a call back into the key.
+            Box::new(VolatileKeys::new()),
         ];
         if narrow_keys_enabled() {
             passes.insert(2, Box::new(NarrowKeys::new()));

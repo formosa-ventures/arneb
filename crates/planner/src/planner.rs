@@ -648,13 +648,14 @@ impl<'a> QueryPlanner<'a> {
     /// The source of `INSERT INTO table (columns) ...` reshaped to the
     /// table's columns, in table order: each listed column takes the source
     /// column at its position in the list, and an unlisted one is NULL.
+    /// Also returns the table's properties as of now.
     async fn insert_column_list(
         &self,
         table: &arneb_common::types::TableReference,
         columns: &[String],
         source: LogicalPlan,
-    ) -> Result<LogicalPlan, PlanError> {
-        let target = self
+    ) -> Result<(LogicalPlan, std::collections::HashMap<String, String>), PlanError> {
+        let table_provider = self
             .catalog
             .resolve_table_for(table, arneb_catalog::TablePrivilege::Insert, "insert into")
             .await
@@ -662,8 +663,8 @@ impl<'a> QueryPlanner<'a> {
                 CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
                 CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
                 _ => PlanError::TableNotFound(table.to_string()),
-            })?
-            .schema();
+            })?;
+        let target = table_provider.schema();
         let source_schema = source.schema();
         if columns.len() != source_schema.len() {
             return Err(PlanError::invalid_expression(format!(
@@ -718,11 +719,12 @@ impl<'a> QueryPlanner<'a> {
                 },
             )
             .collect();
-        Ok(LogicalPlan::Projection {
+        let reshaped = LogicalPlan::Projection {
             input: Box::new(source),
             exprs,
             schema,
-        })
+        };
+        Ok((reshaped, table_provider.properties()))
     }
 
     /// Raw AST → LogicalPlan translation. Runs the analyzer — callers
@@ -790,13 +792,14 @@ impl<'a> QueryPlanner<'a> {
             } => {
                 let ast::InsertSource::Query(query) = source;
                 let source_plan = self.plan_query(query).await?;
-                let source_plan = if columns.is_empty() {
-                    source_plan
+                let (source_plan, planned) = if columns.is_empty() {
+                    (source_plan, Default::default())
                 } else {
                     self.insert_column_list(table, columns, source_plan).await?
                 };
                 Ok(LogicalPlan::InsertInto {
                     table: table.clone(),
+                    planned,
                     source: Box::new(source_plan),
                 })
             }

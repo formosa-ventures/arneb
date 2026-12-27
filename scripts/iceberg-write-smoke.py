@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Writes to Iceberg tables, checked with Trino and Spark.
+
+Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
+
+  1. rows of every type copied by Arneb read the same in Trino and Spark,
+     also through filters that skip files;
+  2. Arneb, Trino and Spark take turns writing one table;
+  3. a proxy in front of the catalog loses answers, and the server is killed
+     while it writes, before its commit and after it. Trino then checks that
+     the table has all rows of a statement or none, and never twice.
+
+Needs psql, and these services:
+
+  docker compose up -d --wait s3 && docker compose run --rm s3-init
+  docker compose up -d --no-deps iceberg-rest iceberg-spark trino trino-worker-1
+  cargo build --bin arneb && scripts/iceberg-write-smoke.py
+
+Environment:
+  ARNEB_BIN   the binary (default target/debug/arneb)
+  TRINO_CMD   the Trino CLI (default: docker compose exec -T trino trino)
+  SPARK_CMD   spark-sql (default: docker compose exec -T iceberg-spark ...)
+  REST_URL    the catalog (default http://127.0.0.1:8181)
+  S3_URL      the object store (default http://127.0.0.1:9000)
+  TRINO_CATALOG  Trino's name of the catalog (default iceberg_rest)
+"""
+
+import concurrent.futures
+import http.server
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+ENV = os.environ.get
+ARNEB = os.path.abspath(ENV("ARNEB_BIN", "target/debug/arneb"))
+TRINO = shlex.split(ENV("TRINO_CMD", "docker compose exec -T trino trino"))
+SPARK = shlex.split(
+    ENV("SPARK_CMD", "docker compose exec -T iceberg-spark /opt/spark/bin/spark-sql")
+)
+REST = ENV("REST_URL", "http://127.0.0.1:8181").rstrip("/")
+S3 = ENV("S3_URL", "http://127.0.0.1:9000")
+CATALOG = ENV("TRINO_CATALOG", "iceberg_rest")
+
+# Talk to localhost directly, whatever proxy the machine uses.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    """Passes requests on to the catalog, but fails commits as `fault` says."""
+
+    protocol_version = "HTTP/1.1"
+    # "lose": the catalog never sees the commit; "drop answer": it does.
+    # Both answer 504. "hold before" and "hold after" wait for `release`.
+    fault = None
+    held = threading.Event()
+    release = threading.Event()
+
+    def log_message(self, *args):
+        pass
+
+    def forward(self, body):
+        headers = {"Content-Type": "application/json"} if body else {}
+        request = urllib.request.Request(
+            REST + self.path, data=body, headers=headers, method=self.command
+        )
+        try:
+            with OPENER.open(request, timeout=60) as answer:
+                return answer.status, answer.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    def hold(self):
+        Proxy.held.set()
+        Proxy.release.wait(60)
+
+    def handle_request(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))) or None
+        fault = None
+        if self.command == "POST":
+            fault, Proxy.fault = Proxy.fault, None
+        if fault == "hold before":
+            self.hold()
+        status, answer = (504, b"{}") if fault == "lose" else self.forward(body)
+        if fault == "hold after":
+            self.hold()
+        if fault == "drop answer":
+            assert status == 200, (status, answer)
+            status, answer = 504, b"{}"
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+        except OSError:
+            pass  # The server was killed meanwhile.
+
+    do_GET = do_POST = do_HEAD = do_DELETE = handle_request
+
+    @classmethod
+    def inject(cls, fault):
+        cls.held.clear()
+        cls.release.clear()
+        cls.fault = fault
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Arneb:
+    def __init__(self, directory, catalog_url):
+        self.directory = directory
+        self.port = free_port()
+        self.config = os.path.join(directory, "arneb.toml")
+        catalog = f"""
+[[catalogs]]
+name = "%s"
+type = "iceberg"
+uri = "{catalog_url}"
+writes_enabled = %s
+"""
+        with open(self.config, "w") as f:
+            f.write(
+                f"""bind_address = "127.0.0.1"
+port = {self.port}
+[storage.s3]
+region = "us-east-1"
+endpoint = "{S3}"
+allow_http = true
+access_key_id = "s3admin"
+secret_access_key = "s3adminsecret"
+[cluster]
+rpc_port = {free_port()}
+"""
+                + catalog % ("lake", "true")
+                + catalog % ("readonly", "false")
+            )
+        self.start()
+
+    def start(self):
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env["RUST_LOG"] = "warn,arneb_engine=info"
+        self.log = open(os.path.join(self.directory, "arneb.log"), "a")
+        self.process = subprocess.Popen(
+            [ARNEB, "serve", "--config", self.config, "--no-trino"],
+            cwd=self.directory,
+            env=env,
+            stdout=self.log,
+            stderr=self.log,
+        )
+        for _ in range(120):
+            if self.psql("SELECT 1").returncode == 0:
+                return
+            assert self.process.poll() is None, "arneb has stopped"
+            time.sleep(0.5)
+        raise AssertionError("arneb does not start")
+
+    def kill(self):
+        self.process.send_signal(signal.SIGKILL)
+        self.process.wait()
+
+    def command(self, sql):
+        url = f"postgresql://smoke@127.0.0.1:{self.port}/lake"
+        return ["psql", url, "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql]
+
+    def psql(self, sql):
+        return subprocess.run(self.command(sql), capture_output=True, text=True)
+
+    def begin(self, sql):
+        """Starts a statement and does not wait for it."""
+        return subprocess.Popen(
+            self.command(sql), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    def sql(self, sql):
+        done = self.psql(sql)
+        assert done.returncode == 0, f"{sql}: {done.stderr}"
+        return done.stdout.strip()
+
+    def refuses(self, sql, reason):
+        done = self.psql(sql)
+        assert done.returncode != 0 and reason in done.stderr, f"{sql}: {done}"
+
+
+def run(command):
+    done = subprocess.run(command, capture_output=True, text=True)
+    assert done.returncode == 0, f"{command}: {done.stdout}{done.stderr}"
+    return done.stdout
+
+
+def trino(sql):
+    out = run([*TRINO, "--catalog", CATALOG, "--schema", "smoke", "--execute", sql])
+    return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
+
+
+def spark(*statements):
+    out = run([*SPARK, "-e", "USE lake.smoke; " + "; ".join(statements)])
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def check(what, got, expected):
+    assert got == expected, f"FAIL {what}: got {got}, expected {expected}"
+    print(f"PASS {what}", flush=True)
+
+
+TYPES = """
+CREATE TABLE src (id bigint NOT NULL, b boolean, i integer, r real, d double,
+    d9 decimal(9,2), d18 decimal(18,4), d38 decimal(38,10), day date,
+    ts timestamp(6), tz timestamp(6) with time zone, s varchar, bin varbinary, u uuid);
+INSERT INTO src VALUES
+(1, true, 2147483647, 1.5, 2.5, 9999999.99, 99999999999999.9999,
+ DECIMAL '9999999999999999999999999999.9999999999', DATE '9999-12-31',
+ TIMESTAMP '9999-12-31 23:59:59.999999', TIMESTAMP '9999-12-31 23:59:59.999999 UTC',
+ 'a string longer than sixteen characters', X'00ff', UUID '00000000-0000-0000-0000-000000000001'),
+(2, false, -2147483648, -0.0, -infinity(), -9999999.99, -99999999999999.9999,
+ DECIMAL '-9999999999999999999999999999.9999999999', DATE '0001-01-01',
+ TIMESTAMP '1969-12-31 23:59:59.999999', TIMESTAMP '1500-01-01 00:00:00.000001 UTC',
+ '', X'', UUID 'ffffffff-ffff-ffff-ffff-ffffffffffff'),
+(3, NULL, NULL, nan(), nan(), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(4, true, 0, infinity(), 1e308, 0, 0, 0, DATE '1970-01-01', TIMESTAMP '1970-01-01 00:00:00',
+ TIMESTAMP '1970-01-01 00:00:00 UTC', U&'\\6F22\\5B57\\6F22\\5B57\\6F22\\5B57\\6F22\\5B57\\6F22\\5B57\\6F22\\5B57\\6F22\\5B57\\6F22\\5B57\\+01F600\\+01F600', X'41',
+ UUID '12151fd2-7586-11e9-8f9e-2a86e4085a59');
+CREATE TABLE dst AS SELECT * FROM src WITH NO DATA
+"""
+NO_VECTORS = "SET spark.sql.iceberg.vectorization.enabled=false"
+COLUMNS = "b i r d d9 d18 d38 day ts tz s bin u".split()
+
+
+def same_values(arneb):
+    trino("DROP TABLE IF EXISTS src; DROP TABLE IF EXISTS dst;" + TYPES)
+    # One file for each row: every filter below can skip some.
+    for n in range(1, 5):
+        arneb.sql(f"INSERT INTO lake.smoke.dst SELECT * FROM lake.smoke.src WHERE id = {n}")
+    differences = (
+        "SELECT count(*) FROM ((SELECT * FROM src EXCEPT SELECT * FROM dst) "
+        "UNION ALL (SELECT * FROM dst EXCEPT SELECT * FROM src))"
+    )
+    check("every type reads the same in Trino", trino(differences), ["0"])
+    # Spark's default (vectorized) reader takes Arneb's files, but not the
+    # encoding Trino gives strings, so only the comparison is without it.
+    spark("DROP TABLE IF EXISTS copy", "CREATE TABLE copy USING iceberg AS SELECT * FROM dst")
+    got = spark(NO_VECTORS, differences.replace("dst", "copy"))
+    check("every type reads the same in Spark", got[-1:], ["0"])
+    found = " + ".join(
+        f"(SELECT count(*) FROM src JOIN dst USING ({c}) WHERE src.id = dst.id)" for c in COLUMNS
+    )
+    # Three rows with a value in each column, less two NaNs.
+    check("Trino finds each value", trino(f"SELECT {found}"), [str(3 * len(COLUMNS))])
+    for n in (1, 2, 4):
+        where = " AND ".join(
+            f"{c} = (SELECT {c} FROM src WHERE id = {n})" for c in COLUMNS
+        )
+        check(
+            f"Trino finds row {n} by all its columns",
+            trino(f"SELECT id FROM dst WHERE {where}"),
+            [str(n)],
+        )
+
+
+def taking_turns(arneb):
+    spark(
+        "DROP TABLE IF EXISTS turns",
+        "CREATE TABLE turns (w string, n bigint) USING iceberg TBLPROPERTIES "
+        "('format-version'='2', 'write.delete.mode'='merge-on-read')",
+        "INSERT INTO turns VALUES ('spark', 1), ('spark', 2)",
+    )
+    arneb.sql("INSERT INTO lake.smoke.turns VALUES ('arneb', 1), ('arneb', 2)")
+    trino("INSERT INTO turns VALUES ('trino', 1), ('trino', 2)")
+    spark(NO_VECTORS, "DELETE FROM turns WHERE n = 1 AND w <> 'trino'")
+    arneb.sql("INSERT INTO lake.smoke.turns (n) SELECT n + 2 FROM lake.smoke.turns")
+    rows = "SELECT count(*), count(w), sum(n) FROM turns"
+    # 4 rows are left (arneb 2, spark 2, trino 1 and 2: 7), then 4 more.
+    check("three writers, read by Trino", trino(rows), ['8","4","22'])
+    check("three writers, read by Spark", spark(NO_VECTORS, rows)[-1:], ["8\t4\t22"])
+    arneb_rows = arneb.sql("SELECT count(*), count(w), sum(n) FROM lake.smoke.turns")
+    check("three writers, read by Arneb", arneb_rows, "8|4|22")
+    spark(NO_VECTORS, "CALL lake.system.rewrite_data_files(table => 'smoke.turns', options => map('min-input-files', '1'))")
+    trino("ALTER TABLE turns EXECUTE optimize")
+    check("the table can be compacted", trino(rows), ['8","4","22'])
+
+
+def refusals(arneb):
+    arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
+    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
+    trino(
+        "DROP TABLE IF EXISTS nested; CREATE TABLE nested (n bigint, r row(a bigint));"
+        "DROP TABLE IF EXISTS parted; CREATE TABLE parted (n bigint) "
+        "WITH (partitioning = ARRAY['n'])"
+    )
+    arneb.refuses("INSERT INTO lake.smoke.nested VALUES (1)", "column 'r'")
+    arneb.refuses("INSERT INTO lake.smoke.parted VALUES (1)", "partitioned")
+    check("refused tables are unchanged", trino("SELECT count(*) FROM nested"), ["0"])
+
+
+def faults(arneb):
+    trino("DROP TABLE IF EXISTS faults; CREATE TABLE faults (statement bigint, n bigint)")
+    expected = {}
+    rows = 1000
+
+    def insert(statement):
+        return (
+            f"INSERT INTO lake.smoke.faults SELECT {statement}, a.n FROM lake.smoke.numbers a "
+            f"WHERE a.n < {rows}"
+        )
+
+    def table_is(what):
+        got = trino("SELECT statement, count(*), count(DISTINCT n) FROM faults GROUP BY 1 ORDER BY 1")
+        check(what, got, [f'{s}","{n}","{n}' for s, n in sorted(expected.items())])
+
+    trino(
+        "DROP TABLE IF EXISTS numbers; CREATE TABLE numbers AS SELECT n FROM "
+        "UNNEST(sequence(0, 9999)) t(n)"
+    )
+    Proxy.inject("lose")
+    arneb.sql(insert(1))
+    expected[1] = rows
+    table_is("a commit that got lost is sent again")
+
+    Proxy.inject("drop answer")
+    arneb.sql(insert(2))
+    expected[2] = rows
+    table_is("a commit whose answer got lost is not")
+
+    Proxy.inject("hold before")
+    client = arneb.begin(insert(3))
+    assert Proxy.held.wait(60)
+    client.kill()
+    client.wait()
+    time.sleep(1)
+    Proxy.release.set()
+    expected[3] = rows
+    for _ in range(50):
+        if arneb.sql("SELECT count(*) FROM lake.smoke.faults") == str(3 * rows):
+            break
+        time.sleep(0.2)
+    table_is("a commit goes on when the client leaves")
+
+    client = arneb.begin(
+        "INSERT INTO lake.smoke.faults SELECT 4, a.n * b.n FROM lake.smoke.numbers a "
+        "CROSS JOIN lake.smoke.numbers b"
+    )
+    time.sleep(3)
+    assert client.poll() is None, "the statement is over already"
+    arneb.kill()
+    client.wait()
+    table_is("killed while writing")
+
+    for statement, fault in ((5, "hold after"), (6, "hold before")):
+        arneb.start()
+        Proxy.inject(fault)
+        client = arneb.begin(insert(statement))
+        assert Proxy.held.wait(60)
+        arneb.kill()
+        client.wait()
+        if fault == "hold after":
+            expected[statement] = rows
+            Proxy.release.set()
+            table_is("killed after the catalog applied the commit")
+        else:
+            table_is("killed before the catalog got the commit")
+            # The request is on its way still: all of it or nothing.
+            Proxy.release.set()
+            time.sleep(2)
+            expected[statement] = rows
+            table_is("the commit arrives after the server is gone")
+
+    arneb.start()
+    arneb.sql(insert(7))
+    expected[7] = rows
+    table_is("writes go on after a restart")
+
+
+def on_server(catalog_url, *parts):
+    """Runs the parts one after the other on an Arneb of their own."""
+    with tempfile.TemporaryDirectory(prefix="arneb-iceberg-") as directory:
+        arneb = None
+        try:
+            arneb = Arneb(directory, catalog_url)
+            for part in parts:
+                part(arneb)
+        except BaseException:
+            with open(os.path.join(directory, "arneb.log")) as log:
+                print("arneb.log:\n" + "".join(log.readlines()[-40:]), flush=True)
+            raise
+        finally:
+            if arneb:
+                arneb.kill()
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    run([*TRINO, "--execute", f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.smoke"])
+    # The groups share no table, and only `faults` goes through the proxy and
+    # kills its server, so they run at the same time.
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        groups = [
+            pool.submit(on_server, REST, same_values),
+            pool.submit(on_server, REST, taking_turns, refusals),
+            pool.submit(on_server, f"http://127.0.0.1:{server.server_port}", faults),
+        ]
+    for group in groups:
+        group.result()
+
+
+if __name__ == "__main__":
+    main()

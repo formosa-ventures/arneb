@@ -385,8 +385,13 @@ fn analyze_plan(
             name,
             source: Box::new(analyze_plan(*source, ctx)?),
         }),
-        LogicalPlan::InsertInto { table, source } => Ok(LogicalPlan::InsertInto {
+        LogicalPlan::InsertInto {
             table,
+            planned,
+            source,
+        } => Ok(LogicalPlan::InsertInto {
+            table,
+            planned,
             source: Box::new(analyze_plan(*source, ctx)?),
         }),
         LogicalPlan::CreateView { name, view, plan } => Ok(LogicalPlan::CreateView {
@@ -2154,8 +2159,13 @@ pub(super) fn walk_plan_exprs(
             name,
             source: Box::new(walk_plan_exprs(*source, f)),
         },
-        LogicalPlan::InsertInto { table, source } => LogicalPlan::InsertInto {
+        LogicalPlan::InsertInto {
             table,
+            planned,
+            source,
+        } => LogicalPlan::InsertInto {
+            table,
+            planned,
             source: Box::new(walk_plan_exprs(*source, f)),
         },
         LogicalPlan::CreateView { name, view, plan } => LogicalPlan::CreateView {

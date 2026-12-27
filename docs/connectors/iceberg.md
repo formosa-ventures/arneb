@@ -8,7 +8,8 @@ engine (Trino, Spark, Flink) writes, in place. It finds them through:
 - an **[Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)**:
   `iceberg.catalog.type=rest` in Trino.
 
-Reads are **read-only** and use the table's **current snapshot**.
+Reads use the table's **current snapshot**. Tables in a REST catalog can also
+take [`INSERT`](#writing), if you turn that on. Everything else is read-only.
 
 ## Hive Metastore
 
@@ -65,7 +66,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow writes to the catalog's tables (default `false`). Writes are being built ([#640](https://github.com/formosa-ventures/arneb/issues/640)): this version accepts the setting, but the tables are still read-only |
+| `writes_enabled` | no | Allow [`INSERT`](#writing) into the catalog's tables (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -91,6 +92,82 @@ SELECT count(*) FROM lake.sales.orders;
   WARN at startup. Redirects are not followed, nor is a different `uri` in the
   server's configuration answer, so the credential goes only where the
   configuration says.
+
+## Writing
+
+`INSERT INTO` appends to a table of a REST catalog that has
+`writes_enabled = true`:
+
+```toml
+[[catalogs]]
+name = "lake"
+type = "iceberg"
+uri = "https://catalog.example.com/api/catalog"
+writes_enabled = true
+```
+
+```sql
+INSERT INTO lake.sales.orders SELECT * FROM postgresql.public.new_orders;
+INSERT INTO lake.sales.orders (id, note) VALUES (7, 'by hand');
+```
+
+The storage credentials need to create, list and delete objects under the
+table's location, and the catalog's credential needs to be allowed to change
+the table. [Access rules](/guide/configuration) and read-only API tokens apply
+as for any other write. `DELETE`, `CREATE TABLE` (also `AS SELECT`) and
+`DROP TABLE` are refused.
+
+### What a statement guarantees
+
+- **All rows or none.** The rows of a statement appear in one new snapshot.
+  Each statement commits on its own.
+- **Other writers are safe.** If Trino, Spark or another Arneb changes the
+  table meanwhile, Arneb puts its rows on top of the new state and tries
+  again, up to four times. After that the statement fails and has written
+  nothing.
+- **A commit that has started finishes.** Cancelling the query or closing the
+  connection before that point discards the statement. Afterwards it no longer
+  stops it.
+- **An unknown outcome is reported as one.** If the catalog's answer is lost,
+  Arneb looks in the table's history for its snapshot. If it cannot find out
+  even so, the error says that the outcome is unknown and names the snapshot
+  ID. **Look for it before you run the statement again**, or the rows may be
+  there twice. In Trino:
+
+  ```sql
+  SELECT * FROM "orders$snapshots" WHERE snapshot_id = 1234567890;
+  ```
+
+### Files left behind
+
+A statement that fails deletes its files. If the server is killed while it
+writes, or the outcome of a commit is unknown, files can stay behind. They are
+not part of the table and no query reads them. Remove them from time to time
+with Trino's `ALTER TABLE t EXECUTE remove_orphan_files` or Spark's
+`remove_orphan_files`. **Keep the retention longer than your longest
+`INSERT`**: files of a statement that still runs look the same.
+
+Also give the bucket a lifecycle rule that aborts incomplete multipart
+uploads. A killed server cannot do so, and object stores bill their parts
+without listing them.
+
+Small statements make small files. Compact a table that gets many of them with
+Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
+
+### Tables that are refused
+
+Arneb refuses a table it could not write correctly, before it writes a file:
+
+- a format version other than 2;
+- a partitioned table;
+- a table with a column of a type Arneb does not read (`time`, `struct`,
+  `list`, `map`) or cannot write;
+- a table whose `write.format.default` is not Parquet;
+- a table whose schema changed between planning and writing. Run the statement
+  again.
+
+A sort order is not applied: the rows are correct, but filters skip fewer
+files until the table is compacted.
 
 ## Schema Evolution
 
@@ -140,7 +217,9 @@ property isn't set, it matches columns by their current names.
 | Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
 | Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
-| Writes (`INSERT`, `CTAS`, `DELETE`, `MERGE`) | ❌ Read-only |
+| `INSERT` into tables of a REST catalog | ✅ Off by default, see [Writing](#writing) |
+| `INSERT` into tables in a Hive Metastore | ❌ Read-only |
+| `CTAS`, `DELETE`, `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
 

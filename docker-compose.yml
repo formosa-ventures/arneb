@@ -237,6 +237,22 @@ services:
     profiles:
       - iceberg-rest-seed
 
+  # Spark on the Iceberg REST catalog, to check tables that Arneb writes
+  # (scripts/iceberg-write-smoke.py):
+  #   docker compose exec iceberg-spark /opt/spark/bin/spark-sql
+  iceberg-spark:
+    image: apache/spark:4.0.1
+    command: ["sleep", "infinity"]
+    environment:
+      AWS_REGION: us-east-1
+    volumes:
+      - ./docker/iceberg-spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    depends_on:
+      iceberg-rest:
+        condition: service_started
+    profiles:
+      - iceberg-spark
+
   tpcds-seed:
     image: trinodb/trino:484
     volumes:

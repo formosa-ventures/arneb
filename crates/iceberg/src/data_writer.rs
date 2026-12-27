@@ -185,6 +185,11 @@ impl FileSchema {
     }
 }
 
+/// Fails for a column whose type cannot be written.
+pub(crate) fn check_writable(fields: &[IcebergField]) -> Result<(), ConnectorError> {
+    FileSchema::new(fields).map(|_| ())
+}
+
 // ---------------------------------------------------------------------------
 // Statistics
 // ---------------------------------------------------------------------------

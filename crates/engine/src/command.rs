@@ -1,7 +1,9 @@
 //! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `CREATE VIEW`,
 //! `DROP VIEW`, `INSERT INTO` and `DELETE FROM`, run against the target
-//! catalog's connector through its [`DDLProvider`]. A source query (`INSERT ... SELECT`, CTAS) runs through
-//! the same pipeline as any query.
+//! catalog's connector through its [`DDLProvider`], or for an `INSERT` into
+//! an external catalog through its `TableWriteProvider`
+//! ([`write_table`](crate::write_table)). A source query (`INSERT ... SELECT`,
+//! CTAS) runs through the same pipeline as any query.
 //!
 //! The result is a [`CommandExec`]: pgwire answers it with a command tag
 //! (`CREATE TABLE`, `INSERT 0 3`, ...); other entry points see its rows
@@ -10,14 +12,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arneb_catalog::CatalogManager;
-use arneb_catalog::TablePrivilege;
+use arneb_catalog::{CatalogManager, TablePrivilege, TableProvider};
 use arneb_common::error::{
     ArnebError, CatalogError, ConnectorError, DataErrorKind, ExecutionError, PlanError,
 };
+use arneb_common::identifiers::QueryId;
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
-use arneb_connectors::{ConnectorRegistry, DDLProvider};
+use arneb_connectors::{ConnectorRegistry, DDLProvider, TableWriteProvider};
 use arneb_execution::ExecutionPlan;
 use arneb_planner::{Analyzer, AnalyzerContext, LogicalPlan};
 use arrow::array::{ArrayRef, Int64Array};
@@ -208,20 +210,34 @@ async fn run(
         }
         LogicalPlan::InsertInto {
             table: name,
+            planned,
             source,
         } => {
-            let (provider, table) = writable(&name, catalogs, connectors, "INSERT")?;
-            let target = catalogs
-                .resolve_table_for(&name, TablePrivilege::Insert, "insert into")
-                .await
-                .map_err(|e| match e {
-                    CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
-                    CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
-                    _ => PlanError::TableNotFound(name.to_string()),
-                })?;
-            if target.view().is_some() {
-                return Err(arneb_connectors::relation_errors::is_a_view(&name).into());
+            if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
+                let target = insert_target(&name, catalogs).await?;
+                let planned = match planned.is_empty() {
+                    true => target.properties(),
+                    false => planned,
+                };
+                let handle = provider
+                    .begin_insert(QueryId::new(), &table, &planned)
+                    .await?;
+                let rows = Box::pin(crate::write_table::append(
+                    provider,
+                    handle,
+                    &name,
+                    *source,
+                    analyzer_ctx,
+                    catalogs,
+                    connectors,
+                    distributed_executor,
+                    memory_pool,
+                ))
+                .await?;
+                return done("INSERT", Some(rows));
             }
+            let (provider, table) = writable(&name, catalogs, connectors, "INSERT")?;
+            let target = insert_target(&name, catalogs).await?;
             let target = target.schema();
             let (_, batches) = Box::pin(run_source(*source)).await?;
             let batches = batches
@@ -290,6 +306,25 @@ async fn run(
     }
 }
 
+/// The table an `INSERT` names, which cannot be a view.
+async fn insert_target(
+    name: &TableReference,
+    catalogs: &CatalogManager,
+) -> Result<Arc<dyn TableProvider>, ArnebError> {
+    let target = catalogs
+        .resolve_table_for(name, TablePrivilege::Insert, "insert into")
+        .await
+        .map_err(|e| match e {
+            CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+            CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+            _ => PlanError::TableNotFound(name.to_string()),
+        })?;
+    if target.view().is_some() {
+        return Err(arneb_connectors::relation_errors::is_a_view(name).into());
+    }
+    Ok(target)
+}
+
 /// The planned properties of the scan of `table` under the unanalyzed
 /// kept-rows query of a `DELETE` (`SELECT * FROM table WHERE ...`: a
 /// projection over a filter over the scan); empty when there is none.
@@ -334,23 +369,44 @@ fn writable(
 ) -> Result<(Arc<dyn DDLProvider>, TableReference), ArnebError> {
     let name = catalogs.qualify_table_reference(&qualified(name, catalogs));
     let catalog = name.catalog.clone().unwrap_or_default();
-    connectors
-        .get(&catalog)
+    let factory = connectors.get(&catalog);
+    if factory
+        .as_ref()
+        .is_some_and(|f| f.write_provider().is_some())
+    {
+        return Err(ConnectorError::UnsupportedOperation(format!(
+            "{statement}: catalog {catalog} takes only INSERT"
+        ))
+        .into());
+    }
+    factory
         .and_then(|factory| factory.ddl_provider())
         .map(|provider| (provider, name))
         .ok_or_else(|| {
             ExecutionError::InvalidOperation(format!(
-                "{statement}: catalog {catalog} is read-only (only the memory catalog \
-                 takes writes)"
+                "{statement}: catalog {catalog} is read-only (the memory catalog \
+                 takes writes, and an Iceberg REST catalog with writes_enabled)"
             ))
             .into()
         })
 }
 
+/// The two-phase write provider of the catalog `name` is in, if it has one,
+/// and `name` with its catalog and schema filled in.
+fn write_provider(
+    name: &TableReference,
+    catalogs: &CatalogManager,
+    connectors: &ConnectorRegistry,
+) -> Option<(Arc<dyn TableWriteProvider>, TableReference)> {
+    let name = catalogs.qualify_table_reference(&qualified(name, catalogs));
+    let factory = connectors.get(name.catalog.as_deref()?)?;
+    Some((factory.write_provider()?, name))
+}
+
 /// `batch` with its columns cast to `target`'s types and named as its
 /// columns, after checking the column count. A value the column's type
 /// cannot hold, or a NULL in a `NOT NULL` column, is a data error.
-fn conform(
+pub(crate) fn conform(
     batch: RecordBatch,
     target: &[ColumnInfo],
     name: &TableReference,

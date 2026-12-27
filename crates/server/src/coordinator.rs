@@ -2274,6 +2274,7 @@ mod tests {
     fn writes_are_never_retried_and_delays_double_up_to_the_cap() {
         let insert = LogicalPlan::InsertInto {
             table: TableReference::table("t"),
+            planned: Default::default(),
             source: Box::new(scan()),
         };
         assert!(insert.writes_data());

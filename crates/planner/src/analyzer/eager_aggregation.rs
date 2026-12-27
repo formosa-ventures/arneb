@@ -250,8 +250,13 @@ fn rewrite(plan: LogicalPlan, stats: &CatalogStats) -> LogicalPlan {
             name,
             source: Box::new(rewrite(*source, stats)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(rewrite(*source, stats)),
         },
         L::CreateView { name, view, plan } => L::CreateView {

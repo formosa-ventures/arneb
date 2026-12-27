@@ -29,12 +29,12 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 5. INSERT
 
-- [ ] 5.1 Route `INSERT` through the interface; table checks (D3); schema ID check
-- [ ] 5.2 Cleanup, cancel, detached commit, `reset`
-- [ ] 5.3 Tests: switch off, read-only token, denied by rules, audit entry
-- [ ] 5.4 Spark in Compose; cross-engine workflow (daily, and when `crates/iceberg` changes)
-- [ ] 5.5 Fault script: kill the coordinator while writing, before and after the commit; Trino checks the table
-- [ ] 5.6 Docs: setup, guarantees, unknown outcomes, orphan files
+- [x] 5.1 Route `INSERT` through the interface; table checks (D3); schema ID check
+- [x] 5.2 Cleanup, cancel, detached commit, `reset`
+- [x] 5.3 Tests: switch off, read-only token, denied by rules, audit entry
+- [x] 5.4 Spark in Compose; cross-engine workflow (daily, and when `crates/iceberg` changes)
+- [x] 5.5 Fault script: kill the coordinator while writing, before and after the commit; Trino checks the table
+- [x] 5.6 Docs: setup, guarantees, unknown outcomes, orphan files
 
 ## 6. CREATE TABLE AS SELECT
 

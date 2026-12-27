@@ -1,4 +1,4 @@
-//! Apache Iceberg reader for Arneb (read-only).
+//! Apache Iceberg tables for Arneb.
 //!
 //! Iceberg tables live in a Hive Metastore (`table_type=ICEBERG`,
 //! `metadata_location=...`); the Hive catalog redirects them here, the
@@ -11,7 +11,10 @@
 //! ([`IcebergRestCatalog`]); its tables go through the same reader.
 //!
 //! Out of scope (fails clearly rather than returning wrong results):
-//! deletion vectors (format v3), files that are not Parquet, writes.
+//! deletion vectors (format v3), files that are not Parquet.
+//!
+//! Tables of a REST catalog can be appended to
+//! ([`IcebergWriteProvider`](write_provider::IcebergWriteProvider)).
 
 pub mod catalog;
 pub mod commit;
@@ -24,6 +27,7 @@ pub mod metadata;
 pub(crate) mod prune;
 pub mod rest;
 pub mod rest_catalog;
+pub mod write_provider;
 
 pub use catalog::{is_iceberg_table, IcebergTableProvider, TABLE_TYPE_PARAM};
 pub use datasource::{create_data_source, IcebergDataSource};
@@ -41,3 +45,5 @@ mod scan_tests;
 mod scan_tests_deletes;
 #[cfg(test)]
 mod scan_tests_pruning;
+#[cfg(test)]
+mod write_provider_tests;

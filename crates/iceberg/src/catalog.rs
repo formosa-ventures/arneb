@@ -28,6 +28,12 @@ pub const METADATA_LOCATION_PARAM: &str = "metadata_location";
 /// read the same snapshot as the coordinator.
 pub const SNAPSHOT_ID_PROP: &str = "snapshot_id";
 
+/// Table property carrying the UUID of the table that was planned.
+pub const TABLE_UUID_PROP: &str = "table_uuid";
+/// Table property carrying the ID of the schema that was planned. A write
+/// is refused when the table has another one by then.
+pub const SCHEMA_ID_PROP: &str = "schema_id";
+
 /// `true` when HMS table parameters (or table properties) mark an
 /// Iceberg table.
 pub fn is_iceberg_table(parameters: &HashMap<String, String>) -> bool {
@@ -78,6 +84,12 @@ impl IcebergTableProvider {
             (TABLE_TYPE_PARAM.to_string(), "ICEBERG".to_string()),
             (METADATA_LOCATION_PARAM.to_string(), location.clone()),
         ]);
+        if let Some(uuid) = &md.table_uuid {
+            properties.insert(TABLE_UUID_PROP.to_string(), uuid.clone());
+        }
+        if let Some(id) = md.current_schema.schema_id {
+            properties.insert(SCHEMA_ID_PROP.to_string(), id.to_string());
+        }
         let statistics = match md.current_snapshot_id {
             Some(id) => {
                 properties.insert(SNAPSHOT_ID_PROP.to_string(), id.to_string());

@@ -188,16 +188,16 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
     answer(status, json!({"error": {"message": "requirement failed"}}))
 }
 
-struct Env {
+pub(crate) struct Env {
     catalog: Arc<Catalog>,
-    uri: String,
+    pub(crate) uri: String,
     client: RestClient,
     storage: StorageRegistry,
-    store: Arc<InMemory>,
+    pub(crate) store: Arc<InMemory>,
     server: tokio::task::JoinHandle<()>,
 }
 
-async fn connect(uri: &str) -> RestClient {
+pub(crate) async fn connect(uri: &str) -> RestClient {
     let config = RestCatalogConfig::new(uri);
     let mut client = RestClient::connect(config).await.unwrap();
     client.commit_timeout = Duration::from_millis(500);
@@ -206,14 +206,14 @@ async fn connect(uri: &str) -> RestClient {
 
 impl Env {
     /// A table with one snapshot, made by a commit of its own.
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let env = Self::empty().await;
         assert!(matches!(env.append("seed").await, CommitOutcome::Committed));
         env.catalog.commits.lock().unwrap().clear();
         env
     }
 
-    async fn empty() -> Self {
+    pub(crate) async fn empty() -> Self {
         let catalog = Arc::new(Catalog {
             metadata: Mutex::new(json!({
                 "format-version": 2, "table-uuid": "u", "location": "s3://lake/t",
@@ -246,6 +246,11 @@ impl Env {
         }
     }
 
+    /// Changes the table's metadata, as another engine would.
+    pub(crate) fn set(&self, field: &str, value: Value) {
+        self.catalog.metadata.lock().unwrap()[field] = value;
+    }
+
     fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
         self.catalog.faults.lock().unwrap().extend(faults);
     }
@@ -256,7 +261,7 @@ impl Env {
     }
 
     /// Appends one file of two rows, named after the query.
-    async fn append(&self, query_id: &str) -> CommitOutcome {
+    pub(crate) async fn append(&self, query_id: &str) -> CommitOutcome {
         self.append_to(self.state().await, query_id).await
     }
 
@@ -278,7 +283,7 @@ impl Env {
         append.commit(base).await
     }
 
-    fn snapshots(&self) -> Vec<Value> {
+    pub(crate) fn snapshots(&self) -> Vec<Value> {
         let table = self.catalog.metadata.lock().unwrap();
         table["snapshots"].as_array().unwrap().clone()
     }
@@ -327,7 +332,7 @@ impl Env {
         assert_eq!(self.stored().await, named);
     }
 
-    async fn stored(&self) -> BTreeSet<String> {
+    pub(crate) async fn stored(&self) -> BTreeSet<String> {
         let files: Vec<_> = self.store.list(None).try_collect().await.unwrap();
         let uri = |f: object_store::ObjectMeta| format!("s3://lake/{}", f.location);
         files.into_iter().map(uri).collect()
@@ -672,16 +677,12 @@ async fn a_history_with_a_gap_leaves_the_outcome_open() {
 
 #[tokio::test]
 async fn a_table_that_cannot_be_appended_to_is_refused_first() {
-    let set = |env: &Env, field: &str, value: Value| {
-        env.catalog.metadata.lock().unwrap()[field] = value;
-    };
     let env = Env::new().await;
-    set(&env, "format-version", json!(3));
+    env.set("format-version", json!(3));
     refused(env.append("a").await, "format version 3");
-    set(&env, "format-version", json!(2));
+    env.set("format-version", json!(2));
     let field = json!({"source-id": 1, "field-id": 1000, "name": "n", "transform": "identity"});
-    set(
-        &env,
+    env.set(
         "partition-specs",
         json!([{"spec-id": 0, "fields": [field]}]),
     );

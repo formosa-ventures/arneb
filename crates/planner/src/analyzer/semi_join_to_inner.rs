@@ -269,8 +269,13 @@ fn recurse_children<F: FnMut(LogicalPlan) -> LogicalPlan>(
             name,
             source: Box::new(f(*source)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(f(*source)),
         },
         L::CreateView { name, view, plan } => L::CreateView {

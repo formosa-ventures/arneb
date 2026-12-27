@@ -17,7 +17,7 @@ arneb-connectors = { path = "../connectors" }
 arneb-scheduler = { path = "../scheduler" }
 
 arrow = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 async-trait = { workspace = true }
 async-recursion = { workspace = true }
 futures = { workspace = true }

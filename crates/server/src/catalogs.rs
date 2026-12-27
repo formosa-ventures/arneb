@@ -654,6 +654,7 @@ impl LiveCatalogs {
         let client = arneb_iceberg::RestClient::connect(config)
             .await
             .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+        let client = Arc::new(client);
         tracing::info!(
             catalog = %spec.name,
             %uri,
@@ -662,12 +663,13 @@ impl LiveCatalogs {
             writes_enabled = spec.writes_enabled(),
             "connected to iceberg rest catalog"
         );
+        let mut connector = arneb_iceberg::IcebergConnectorFactory::new(storage.clone());
+        if spec.writes_enabled() {
+            connector = connector.with_writes(Arc::clone(&client));
+        }
         Ok(BuiltCatalog {
-            provider: Arc::new(arneb_iceberg::IcebergRestCatalog::new(
-                client,
-                storage.clone(),
-            )),
-            connector: Arc::new(arneb_iceberg::IcebergConnectorFactory::new(storage)),
+            provider: Arc::new(arneb_iceberg::IcebergRestCatalog::new(client, storage)),
+            connector: Arc::new(connector),
         })
     }
 

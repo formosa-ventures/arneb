@@ -10,6 +10,7 @@ mod params;
 mod pipeline;
 mod read_query;
 pub mod runtime_queries;
+mod write_table;
 
 pub use command::CommandExec;
 pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};

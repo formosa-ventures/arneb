@@ -22,6 +22,7 @@ use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::DEFAULT_NAME;
 use pgwire::api::{ClientInfo, ClientPortalStore, NoopHandler, PgWireServerHandlers, Type};
 use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::messages::data::{FORMAT_CODE_BINARY, FORMAT_CODE_TEXT};
 use pgwire::messages::extendedquery::{Bind, BindComplete};
 use pgwire::messages::PgWireBackendMessage;
 
@@ -530,19 +531,11 @@ impl ConnectionHandler {
 
         let param_count = parameter_slots(statement)?;
 
-        let describe = |fields, param_type_map: InferredTypes| {
+        let describe = |fields: Vec<FieldInfo>, inferred: InferredTypes| {
             let param_types = (0..param_count)
-                .map(|i| {
-                    declared_type(statement, i)
-                        .cloned()
-                        .or_else(|| {
-                            param_type_map
-                                .get(&(i + 1))
-                                .map(arneb_type_to_pg_param_type)
-                        })
-                        .unwrap_or(Type::TEXT)
-                })
+                .map(|i: usize| parameter_type(statement, &inferred, i))
                 .collect();
+
             DescribeStatementResponse::new(param_types, fields)
         };
 
@@ -612,19 +605,8 @@ impl ConnectionHandler {
             });
         }
 
-        // In $1 + $2 a declared float can determine the other input's
-        // precision, including for text and NULL parameters.
-        let has_declared_float = portal
-            .statement
-            .parameter_types
-            .iter()
-            .any(|ty: &Option<Type>| matches!(ty, Some(Type::FLOAT4 | Type::FLOAT8)));
-
-        let needs_inference = (0..portal.parameter_len()).any(|i: usize| {
-            declared_type(&portal.statement, i).is_none()
-                && (has_declared_float
-                    || (portal.parameter_format.is_binary(i) && portal.parameters[i].is_some()))
-        });
+        let needs_inference = (0..portal.parameter_len())
+            .any(|i: usize| declared_type(&portal.statement, i).is_none());
 
         // Reuse the description for input and result types. Keep the
         // planner future off the Execute stack.
@@ -647,7 +629,7 @@ impl ConnectionHandler {
         })
     }
 
-    /// Preserve described binary types and declared integer widths in text results.
+    /// Preserve described binary types and numeric parameter types in text results.
     async fn fields_as_described<C: ClientInfo + Sync>(
         &self,
         client: &C,
@@ -659,15 +641,13 @@ impl ConnectionHandler {
             return Ok(fields);
         }
 
-        let binary = fields.iter().any(|f| f.format() == FieldFormat::Binary);
-        let declared_integer = portal
-            .statement
-            .parameter_types
+        let binary = fields
             .iter()
-            .flatten()
-            .any(|ty| matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8));
+            .any(|f: &FieldInfo| f.format() == FieldFormat::Binary);
+        let needs_numeric_type = (0..portal.parameter_len())
+            .any(|i: usize| declared_type(&portal.statement, i).is_none_or(is_exact_numeric));
 
-        if !binary && !declared_integer {
+        if !binary && !needs_numeric_type {
             return Ok(fields);
         }
 
@@ -840,6 +820,21 @@ fn declared_type(
         .filter(|ty| **ty != Type::UNKNOWN)
 }
 
+fn parameter_type(
+    statement: &StoredStatement<Arc<ParameterTemplate>>,
+    inferred: &InferredTypes,
+    index: usize,
+) -> Type {
+    declared_type(statement, index)
+        .cloned()
+        .or_else(|| inferred.get(&(index + 1)).map(arneb_type_to_pg_param_type))
+        .unwrap_or(Type::TEXT)
+}
+
+fn is_exact_numeric(ty: &Type) -> bool {
+    matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC)
+}
+
 /// Portal values and described parameter types follow the same wire order.
 fn extract_params(
     portal: &Portal<Arc<ParameterTemplate>>,
@@ -851,7 +846,15 @@ fn extract_params(
                 .or_else(|| {
                     inferred.get(i).filter(|ty: &&Type| {
                         portal.parameter_format.is_binary(i)
-                            || matches!(**ty, Type::FLOAT4 | Type::FLOAT8)
+                            || matches!(
+                                **ty,
+                                Type::FLOAT4
+                                    | Type::FLOAT8
+                                    | Type::NUMERIC
+                                    | Type::INT2
+                                    | Type::INT4
+                                    | Type::INT8
+                            )
                     })
                 })
                 .unwrap_or(&Type::UNKNOWN);
@@ -988,6 +991,23 @@ fn parameter_error(code: &str, message: String) -> PgWireError {
         code.into(),
         message,
     )))
+}
+
+fn is_supported_format_code(code: i16) -> bool {
+    matches!(code, FORMAT_CODE_TEXT | FORMAT_CODE_BINARY)
+}
+
+fn validate_format_codes(codes: &[i16], kind: &str) -> PgWireResult<()> {
+    for &code in codes {
+        if !is_supported_format_code(code) {
+            return Err(parameter_error(
+                "22023",
+                format!("unsupported {kind} format code: {code}"),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn binary_numeric_literal(bytes: &[u8]) -> PgWireResult<String> {
@@ -1303,15 +1323,18 @@ async fn plan_for_describe(
 
     let mut fields = column_info_to_field_info(&plan.schema());
 
-    // Bare integer and NUMERIC literals can have a different width from
-    // their declared input. Explicit SQL casts keep their own result type.
-    if !statement.parameter_types.is_empty() {
+    // A later use of a parameter can determine its type. Only restore
+    // direct projections so explicit SQL casts keep their result types.
+    if !statement.parameter_types.is_empty() || !ctx.param_types.is_empty() {
         for (column, field) in fields.iter_mut().enumerate() {
-            if let Some(ty) = projected_parameter(&plan, column)
-                .and_then(|i| declared_type(statement, i))
-                .filter(|ty| matches!(**ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC))
-            {
-                *field = crate::encoding::rebuild_field(field, ty.clone(), FieldFormat::Text);
+            let Some(index) = projected_parameter(&plan, column) else {
+                continue;
+            };
+
+            let ty = parameter_type(statement, &ctx.param_types, index);
+
+            if is_exact_numeric(&ty) && field.datatype() != &ty {
+                *field = crate::encoding::rebuild_field(field, ty, FieldFormat::Text);
             }
         }
     }
@@ -1442,9 +1465,20 @@ impl ExtendedQueryHandler for ConnectionHandler {
             )));
         }
 
+        validate_format_codes(&message.parameter_format_codes, "parameter")?;
+
         match entry {
             Entry::Value(statement) => {
-                let portal = Portal::try_new(&message, statement)?;
+                let mut portal = Portal::try_new(&message, statement)?;
+
+                // pgwire converts a single unknown result code to text.
+                // Keep the original code so Execute can report 22023.
+                if let [code] = message.result_column_format_codes.as_slice() {
+                    if !is_supported_format_code(*code) {
+                        portal.result_column_format =
+                            Format::Individual(message.result_column_format_codes);
+                    }
+                }
 
                 client.portal_store().put_portal(Arc::new(portal));
             }
@@ -1474,6 +1508,12 @@ impl ExtendedQueryHandler for ConnectionHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        let format = &portal.result_column_format;
+
+        if let Format::Individual(codes) = format {
+            validate_format_codes(codes, "result")?;
+        }
+
         let catalog_manager = self.session_catalog(client)?;
 
         let bound = self.bind_portal(&*client, portal).await?;
@@ -1487,7 +1527,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
             query = bound.template.unwrap_or(trimmed),
             "processing extended query"
         );
-        let format = &portal.result_column_format;
+
         if let Some(response) = self.session_command(client, trimmed, format) {
             return response;
         }

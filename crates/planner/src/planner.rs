@@ -5585,7 +5585,7 @@ fn odd_json_build_object_args(span: Option<arneb_sql_parser::Span>) -> PlanError
 
 impl QueryPlanner<'_> {
     /// `<expr>::regclass`. A string literal folds to its oid at plan time
-    /// (no existence check). A text expression becomes
+    /// (no existence check). A text expression or untyped parameter becomes
     /// `__regclass_oid(name, ...)`, which checks the name exists when it
     /// runs; anything else is already the oid.
     #[inline(never)]
@@ -5610,8 +5610,16 @@ impl QueryPlanner<'_> {
         ) {
             return regclass_literal(self.catalog, args, span);
         }
-        let planned = self.plan_expr(operand, ctx).await?;
+
+        let mut planned = self.plan_expr(operand, ctx).await?;
+
+        // A relation name is text even though regclass returns an Int64 OID.
+        if let PlanExpr::Parameter { type_hint, .. } = &mut planned {
+            type_hint.get_or_insert(DataType::Utf8);
+        }
+
         let ctx_schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+
         match plan_expr_type(&planned, &ctx_schema) {
             Some(DataType::Utf8 | DataType::LargeUtf8) => {
                 let mut call_args = vec![planned];

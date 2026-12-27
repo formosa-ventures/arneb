@@ -54,7 +54,7 @@ jobs:
           name: frontend-assets
           path: crates/server/frontend/
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   embedded:
     name: Embedded crate (arneb)

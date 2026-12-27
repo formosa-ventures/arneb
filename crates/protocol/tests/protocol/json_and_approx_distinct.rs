@@ -355,10 +355,17 @@ async fn approx_distinct_checks_its_arguments() {
         ("approx_distinct(u, g)", "must be a constant number"),
         ("approx_distinct(u, 0.1, 2)", "one or two arguments"),
     ] {
-        let error = run(&format!("SELECT {call} FROM t"), None)
-            .await
-            .unwrap_err();
-        assert!(error.contains(message), "{call}: {error}");
+        let mut calls = vec![call.to_string()];
+        // With FILTER the parser refuses `*` itself.
+        if call != "approx_distinct(*)" {
+            calls.push(format!("{call} FILTER (WHERE id > 1)"));
+        }
+        for call in calls {
+            let error = run(&format!("SELECT {call} FROM t"), None)
+                .await
+                .expect_err(&call);
+            assert!(error.contains(message), "{call}: {error}");
+        }
     }
 }
 

@@ -411,9 +411,10 @@ GROUP BY region;
 ```
 
 A group whose rows are all rejected stays in the result, with a count of 0 and
-NULL for the other aggregates. The condition cannot contain a subquery or a
-window function. FILTER also works on an aggregate window function (`SUM(x)
-FILTER (WHERE ...) OVER (...)`), as in PostgreSQL; Trino has no FILTER there.
+NULL for the other aggregates (`APPROX_DISTINCT` counts, so it gives 0). The
+condition cannot contain a subquery or a window function. FILTER also works on
+an aggregate window function (`SUM(x) FILTER (WHERE ...) OVER (...)`), as in
+PostgreSQL; Trino has no FILTER there.
 `PERCENTILE_CONT` and `PERCENTILE_DISC` do not take one.
 
 ### Variance

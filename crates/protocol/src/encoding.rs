@@ -108,7 +108,7 @@ pub(crate) fn rebuild_field(f: &FieldInfo, datatype: Type, format: FieldFormat) 
     .with_type_modifier(f.type_modifier())
 }
 
-/// Restore described binary types and integer widths lost when a bound
+/// Restore described binary and numeric types lost when a bound
 /// parameter is planned as a BIGINT literal or an untyped NULL.
 ///
 /// A statement with `$N` placeholders is described before its parameters
@@ -128,8 +128,11 @@ pub fn with_described_types(fields: Vec<FieldInfo>, described: &[FieldInfo]) -> 
         .map(|(f, d)| {
             let integer = matches!(*d.datatype(), Type::INT2 | Type::INT4 | Type::INT8)
                 && matches!(*f.datatype(), Type::INT8 | Type::TEXT);
+            let numeric_null = *d.datatype() == Type::NUMERIC && *f.datatype() == Type::TEXT;
 
-            if f.datatype() != d.datatype() && (f.format() == FieldFormat::Binary || integer) {
+            if f.datatype() != d.datatype()
+                && (f.format() == FieldFormat::Binary || integer || numeric_null)
+            {
                 rebuild_field(&f, d.datatype().clone(), f.format())
             } else {
                 f

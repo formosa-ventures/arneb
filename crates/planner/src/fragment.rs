@@ -1229,9 +1229,9 @@ fn remove_dynamic_filter_consumers_for_join(
             predicate,
             keep,
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(remove_dynamic_filter_consumers_for_join(*plan, producers)),
         },
         L::DropView { name, if_exists } => L::DropView { name, if_exists },
@@ -4068,9 +4068,9 @@ fn recurse_avg_children(plan: LogicalPlan) -> LogicalPlan {
             table,
             source: Box::new(rewrite_avg_for_split(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(rewrite_avg_for_split(*plan)),
         },
         L::CreateTable { .. } | L::DropTable { .. } | L::DeleteFrom { .. } | L::DropView { .. } => {

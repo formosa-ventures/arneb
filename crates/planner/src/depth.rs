@@ -51,7 +51,7 @@ pub(crate) fn check_copied_nodes(nodes: usize) -> Result<(), PlanError> {
     if nodes > MAX_COPIED_NODES {
         return Err(too_deep(format!(
             "the limit is {MAX_COPIED_NODES} operators and expressions repeated by references to \
-             WITH queries and by subqueries under OR and NOT"
+             WITH queries and views and by subqueries under OR and NOT"
         )));
     }
     Ok(())

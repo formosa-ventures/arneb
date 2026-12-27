@@ -58,7 +58,40 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
 - A `DELETE` with a condition reads the rows to keep, empties the table and
   writes them back. A row another session inserts in between is lost,
   without an error, so don't run it alongside other writers to the table.
-- `CREATE VIEW` and `DROP VIEW` are parsed but not supported yet.
+
+### Views
+
+`CREATE [OR REPLACE] VIEW name [(columns)] AS query` stores a query under a
+name, and `DROP VIEW [IF EXISTS] name` removes it, in the same catalogs that
+take `CREATE TABLE`. The query may read any catalog:
+
+```sql
+CREATE VIEW memory.default.big_orders AS
+SELECT o_orderkey, o_totalprice FROM datalake.tpch.orders WHERE o_totalprice > 400000;
+
+SELECT count(*) FROM memory.default.big_orders;
+```
+
+- A view holds no rows: its query runs each time the view is read, as part
+  of the statement that reads it. Views may read other views.
+- Unqualified names in the query are looked up in the catalog and schema the
+  session used when it created the view, whoever reads it later.
+- A view keeps the columns it was created with. When a table under it
+  changes so that the query gives other columns (a `SELECT *` over a table
+  that gained one), reading the view fails with `view ... is stale` until
+  `CREATE OR REPLACE VIEW` runs again.
+- Creating or dropping a view needs `OWNERSHIP` on it. Reading one needs
+  `SELECT` on the view **and** on every table it reads: a view does not give
+  access to a table its reader may not read (`SECURITY INVOKER` in Trino and
+  PostgreSQL, where the owner's rights are the default).
+- Dropping a table leaves the views that read it, which then fail.
+- `INSERT` and `DELETE` do not write through a view. Materialized and
+  temporary views, `IF NOT EXISTS` and view options are refused.
+- `information_schema.tables` and `views`, `pg_class`, `pg_views` and Trino's
+  `system.jdbc.tables` list views.
+- Like its tables, the views of a server's memory catalog are gone when the
+  server stops. A [database on disk](/guide/embedding#databases-on-disk)
+  keeps them.
 
 ## Query Capabilities
 

@@ -33,6 +33,9 @@ struct TableMeta {
     table: String,
     /// Loaded only when the query touches a `columns` table.
     columns: Vec<ColumnInfo>,
+    /// Set for a view Arneb keeps: its query, `None` when the user may not
+    /// read the view.
+    view: Option<Option<String>>,
 }
 
 /// Lists the catalogs visible to Trino clients (registered ones the
@@ -172,6 +175,7 @@ async fn collect_tables(
             };
             let mut tables = cm.visible_table_names(catalog, &schema).await;
             tables.sort();
+            let mut views = schema_provider.views().await;
             for table in tables {
                 let columns = if with_columns {
                     match schema_provider.table(&table).await {
@@ -181,7 +185,12 @@ async fn collect_tables(
                 } else {
                     Vec::new()
                 };
+                let view = views.remove(&table).map(|view| {
+                    cm.may_read_view(catalog, &schema, &table)
+                        .then(|| view.sql.clone())
+                });
                 out.push(TableMeta {
+                    view,
                     catalog: catalog.clone(),
                     schema: schema.clone(),
                     table,
@@ -293,7 +302,10 @@ pub(crate) async fn build_virtual_catalogs(
                 s(catalog.clone()),
                 s(meta.schema.clone()),
                 s(meta.table.clone()),
-                s("BASE TABLE"),
+                s(match meta.view {
+                    Some(_) => "VIEW",
+                    None => "BASE TABLE",
+                }),
                 NULL_STR,
             ]);
         }
@@ -338,13 +350,24 @@ pub(crate) async fn build_virtual_catalogs(
         }
         info.register_table("columns", c.into_memory_table());
 
-        let views = TableBuilder::new(&[
+        let mut views = TableBuilder::new(&[
             "table_catalog",
             "table_schema",
             "table_name",
             "view_owner",
             "view_definition",
         ]);
+        for meta in &in_catalog {
+            if let Some(definition) = &meta.view {
+                views.push(vec![
+                    s(catalog.clone()),
+                    s(meta.schema.clone()),
+                    s(meta.table.clone()),
+                    NULL_STR,
+                    definition.clone().map_or(NULL_STR, s),
+                ]);
+            }
+        }
         info.register_table("views", views.into_memory_table());
 
         mem.register_schema(INFORMATION_SCHEMA, info);
@@ -403,7 +426,10 @@ async fn jdbc_schema(root: &CatalogManager, tables: &[TableMeta]) -> MemorySchem
             s(meta.catalog.clone()),
             s(meta.schema.clone()),
             s(meta.table.clone()),
-            s("TABLE"),
+            s(match meta.view {
+                Some(_) => "VIEW",
+                None => "TABLE",
+            }),
             NULL_STR,
             NULL_STR,
             NULL_STR,

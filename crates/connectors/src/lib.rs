@@ -14,6 +14,7 @@ pub mod files;
 pub mod memory;
 pub mod parquet_pushdown;
 pub mod parquet_scan;
+pub mod relation_errors;
 pub mod scan_adapter;
 pub mod storage;
 mod traits;

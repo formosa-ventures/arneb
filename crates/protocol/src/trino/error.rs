@@ -190,6 +190,9 @@ impl TrinoError {
             ArnebError::Connector(ConnectorError::UnsupportedOperation(_)) => {
                 (13, "NOT_SUPPORTED", USER_ERROR)
             }
+            ArnebError::Connector(ConnectorError::WrongObjectType(_)) => {
+                (0, "GENERIC_USER_ERROR", USER_ERROR)
+            }
             // Trino reserves 0x0100_0000+ for connector-specific codes.
             ArnebError::Connector(_) => SOURCE_UNAVAILABLE,
             _ => (65536, "GENERIC_INTERNAL_ERROR", INTERNAL_ERROR),

@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use arneb_catalog::ViewDefinition;
 use arneb_common::identifiers::StageId;
 use arneb_common::stack::{join_chain, with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
@@ -912,6 +913,30 @@ impl SortExpr {
     }
 }
 
+/// What `CREATE VIEW` stores.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NewView {
+    /// The view.
+    pub definition: ViewDefinition,
+    /// `OR REPLACE`: an existing view of that name is replaced.
+    pub or_replace: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn new_view_for_tests() -> Box<NewView> {
+    Box::new(NewView {
+        definition: ViewDefinition {
+            sql: String::new(),
+            catalog: String::new(),
+            schema: String::new(),
+            dialect: Default::default(),
+            columns: Vec::new(),
+            query_columns: Vec::new(),
+        },
+        or_replace: false,
+    })
+}
+
 /// A logical query plan node.
 ///
 /// Each node represents a relational algebra operation and carries
@@ -1157,7 +1182,8 @@ pub enum LogicalPlan {
     /// CREATE VIEW.
     CreateView {
         name: TableReference,
-        sql: String,
+        view: Box<NewView>,
+        /// The view's query, planned to check it.
         plan: Box<LogicalPlan>,
     },
     /// DROP VIEW.

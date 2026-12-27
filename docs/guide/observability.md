@@ -135,10 +135,13 @@ log off) are logged at `warn` on the
 `arneb::slow_query` target. Use `protocol` and `query_id` to match an entry
 to its profile and query history. The duration follows the query histogram.
 For bound pgwire and Flight SQL reads, the tracker keeps the SQL template
-and omits bound values from the error text. The log includes up to 2000
-characters of SQL. When a bound pgwire catalog query falls back to a fixed
-result, the warning logs the template and omits the engine error, which
-may contain parameter values.
+and an error text without bound values. An error that quotes none, such as
+`Division by zero` or `column not found: nme`, is recorded as the client sees
+it. For any other, only its kind and SQLSTATE are recorded, such as `invalid
+text for the target type (SQLSTATE 22P02, details withheld: bound
+parameters)`. The client still gets the full message. The log includes up to
+2000 characters of SQL. When a bound pgwire catalog query falls back to a
+fixed result, the warning logs the template and the error in the same way.
 
 ```text
 WARN arneb::slow_query: slow query protocol="pgwire" query_id=... duration_ms=12731 outcome="finished" rows=175 sql="SELECT ..."

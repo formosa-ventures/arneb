@@ -358,22 +358,34 @@ async fn raw_connect(port: u16) -> TcpStream {
 }
 
 fn parse_and_bind(sql: &str, oids: &[u32], formats: &[i16], params: &[&[u8]]) -> BytesMut {
+    parse_and_bind_with_result_formats(sql, oids, formats, params, &[])
+}
+
+fn parse_and_bind_with_result_formats(
+    sql: &str,
+    oids: &[u32],
+    parameter_formats: &[i16],
+    params: &[&[u8]],
+    result_formats: &[i16],
+) -> BytesMut {
     let mut out = BytesMut::new();
+
     frontend::parse("", sql, oids.iter().copied(), &mut out).unwrap();
     frontend::bind(
         "",
         "",
-        formats.iter().copied(),
+        parameter_formats.iter().copied(),
         params.iter(),
-        |value, buf| {
+        |value: &&[u8], buf: &mut BytesMut| {
             buf.extend_from_slice(value);
             Ok(postgres_protocol::IsNull::No)
         },
-        std::iter::empty(),
+        result_formats.iter().copied(),
         &mut out,
     )
-    .map_err(|_| "bind")
+    .map_err(|_: frontend::BindError| "bind")
     .unwrap();
+
     out
 }
 
@@ -759,6 +771,42 @@ async fn declared_text_inputs_are_checked_before_sql_coercion() {
 }
 
 #[tokio::test]
+async fn invalid_formats_fail_at_bind_for_parameters_and_execute_for_results() {
+    use backend::Message::*;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for formats in [&[2][..], &[0, -1]] {
+        let messages = bind_only(&mut stream, "SELECT $1, $2", formats, &[b"1", b"2"]).await;
+
+        assert!(matches!(
+            messages.as_slice(),
+            [ParseComplete, ErrorResponse(_), ReadyForQuery(_)]
+        ));
+        assert_eq!(single_text_result(&messages).unwrap_err(), "22023");
+
+        let out = parse_and_bind_with_result_formats("SELECT 1, 2", &[], &[], &[], formats);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                ParseComplete,
+                BindComplete,
+                RowDescription(_),
+                ErrorResponse(_),
+                ReadyForQuery(_)
+            ]
+        ));
+        assert_eq!(single_text_result(&messages).unwrap_err(), "22023");
+
+        let (_, row) = bound_query(&mut stream, "SELECT 1", &[0]).await.unwrap();
+
+        assert_eq!(row, [Some(b"1".to_vec())]);
+    }
+}
+
+#[tokio::test]
 async fn bind_rejects_missing_and_extra_parameters_before_execution() {
     use fallible_iterator::FallibleIterator;
 
@@ -813,23 +861,7 @@ async fn bound_query(
     sql: &str,
     result_formats: &[i16],
 ) -> Result<(Vec<i16>, Vec<Option<Vec<u8>>>), String> {
-    let mut out = BytesMut::new();
-    frontend::parse("", sql, std::iter::empty(), &mut out).unwrap();
-    frontend::bind(
-        "",
-        "",
-        std::iter::empty::<i16>(),
-        std::iter::empty::<()>(),
-        |_: (),
-         _: &mut BytesMut|
-         -> Result<postgres_protocol::IsNull, Box<dyn Error + Sync + Send>> {
-            unreachable!()
-        },
-        result_formats.iter().copied(),
-        &mut out,
-    )
-    .map_err(|_| "bind")
-    .unwrap();
+    let out = parse_and_bind_with_result_formats(sql, &[], &[], &[], result_formats);
 
     portal_result(stream, out).await
 }

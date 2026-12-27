@@ -323,6 +323,7 @@ fn rewrite_plan(plan: LogicalPlan, candidates: &HashSet<ColumnSource>) -> Logica
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => {
@@ -331,6 +332,7 @@ fn rewrite_plan(plan: LogicalPlan, candidates: &HashSet<ColumnSource>) -> Logica
             LogicalPlan::RollupAggregate {
                 input: Box::new(input),
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             }

@@ -1433,11 +1433,13 @@ impl ExecutionContext {
             LogicalPlan::RollupAggregate {
                 input,
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             } => Ok(Arc::new(RollupAggregateExec {
                 input: coalesce_if_multi(self.convert(input)?, &self.memory_pool),
                 group_by: group_by.clone(),
+                grouping_sets: grouping_sets.clone(),
                 aggr_exprs: aggr_exprs.clone(),
                 output_schema: schema.clone(),
                 memory_pool: self.memory_pool.clone(),
@@ -2495,6 +2497,7 @@ pub fn prune_for_columns_with_exchange_fallback(
             group_by,
             aggr_exprs,
             schema,
+            ..
         }
         | L::PartialAggregate {
             input,
@@ -2523,9 +2526,10 @@ pub fn prune_for_columns_with_exchange_fallback(
                 .map(|e| rewrite_column_indices(e, &child_mapping))
                 .collect();
             let rebuilt = match plan {
-                L::RollupAggregate { .. } => L::RollupAggregate {
+                L::RollupAggregate { grouping_sets, .. } => L::RollupAggregate {
                     input: Box::new(new_input),
                     group_by: new_group_by,
+                    grouping_sets: grouping_sets.clone(),
                     aggr_exprs: new_aggr_exprs,
                     schema: schema.clone(),
                 },

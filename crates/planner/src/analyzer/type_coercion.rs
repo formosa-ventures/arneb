@@ -158,6 +158,7 @@ fn analyze_plan(
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => {
@@ -174,6 +175,7 @@ fn analyze_plan(
             Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(input),
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             })
@@ -1978,11 +1980,13 @@ pub(super) fn walk_plan_exprs(
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => LogicalPlan::RollupAggregate {
             input: Box::new(walk_plan_exprs(*input, f)),
             group_by: group_by.into_iter().map(|e| walk_expr(e, f)).collect(),
+            grouping_sets,
             aggr_exprs: aggr_exprs.into_iter().map(|e| walk_expr(e, f)).collect(),
             schema,
         },

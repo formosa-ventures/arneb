@@ -322,34 +322,46 @@ name and compute different values, it is an error (`ambiguous column
 reference`): give one of them another name, or write `x.v`, or its position
 (`ORDER BY 1`).
 
-## GROUP BY ROLLUP
+## GROUP BY ROLLUP, CUBE and GROUPING SETS
 
-`GROUP BY ROLLUP(a, b)` adds subtotal rows: it groups by `(a, b)`, then by
-`(a)`, then over all rows, with the rolled-up keys set to NULL.
-`GROUPING(x)` is 1 on rows where `x` was rolled up and 0 otherwise, which
-tells a subtotal's NULL apart from a NULL key value. With several arguments,
+These group the same rows in several ways in one query. Each way is a
+grouping set, and a key that a row's grouping set lacks is NULL in that row:
+
+| Clause | Grouping sets |
+|--------|---------------|
+| `GROUPING SETS ((a, b), (a), ())` | Those written; `()` is the grand total |
+| `ROLLUP(a, b)` | `(a, b)`, `(a)`, `()`: subtotals and the grand total |
+| `CUBE(a, b)` | Every combination: `(a, b)`, `(a)`, `(b)`, `()` |
+
+`GROUPING(x)` is 1 on rows whose grouping set lacks `x` and 0 otherwise, which
+tells a subtotal from a NULL in the data. With several arguments,
 `GROUPING(x, y)` is Trino's bit set: one bit per argument, the first
 argument the most significant, so it equals `GROUPING(x) * 2 + GROUPING(y)`.
-Under a plain `GROUP BY` every key is grouped and `GROUPING` is 0. Each
-argument must be a grouping key.
+Its type is INTEGER, or BIGINT with more than 31 arguments. Under a plain
+`GROUP BY` every key is grouped and `GROUPING` is 0. Each argument must be a
+grouping key.
 
 ```sql
 SELECT
     region,
     category,
-    SUM(revenue) AS total_revenue,
-    GROUPING(category) AS is_region_total
+    SUM(amount) AS total,
+    GROUPING(region, category) AS level
 FROM sales
-GROUP BY ROLLUP(region, category)
-ORDER BY region, is_region_total, category;
+GROUP BY CUBE(region, category)
+ORDER BY level, region, category;
 ```
 
-Limits:
-
-- `ROLLUP(...)` must be the whole GROUP BY clause: one ROLLUP, not mixed
-  with plain keys, and no composite elements such as `ROLLUP((a, b), c)`.
-- At most 255 keys (256 grouping sets).
-- `CUBE` and `GROUPING SETS` are not supported.
+- Keys in parentheses go together: `ROLLUP((year, month), day)` groups by
+  `(year, month, day)`, `(year, month)` and `()`.
+- Several elements combine, each set of one with each set of the other:
+  `GROUP BY region, ROLLUP(year, month)` groups by `(region, year, month)`,
+  `(region, year)` and `(region)`.
+- A grouping set that occurs twice gives its rows twice. An element repeated
+  inside one `CUBE` counts once: `CUBE(a, a)` is `CUBE(a)`.
+- A number is the position of a SELECT item, as in a plain `GROUP BY`.
+- A `GROUP BY` may have at most 256 grouping sets, so a `CUBE` at most 8 keys.
+- `GROUPING SETS` cannot contain `ROLLUP` or `CUBE`.
 
 ## Arrays
 

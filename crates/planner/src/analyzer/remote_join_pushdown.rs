@@ -604,11 +604,13 @@ where
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(f(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },

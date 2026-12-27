@@ -542,9 +542,15 @@ fn convert_select(select: sp::Select) -> Result<ast::SelectBody, ParseError> {
     };
 
     let group_by = match select.group_by {
+        sp::GroupByExpr::Expressions(_, modifiers) if !modifiers.is_empty() => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "GROUP BY ... {}",
+                modifiers[0]
+            )));
+        }
         sp::GroupByExpr::Expressions(exprs, _) => exprs
             .into_iter()
-            .map(convert_expr)
+            .map(convert_grouping_element)
             .collect::<Result<Vec<_>, _>>()?,
         sp::GroupByExpr::All(_) => {
             return Err(ParseError::UnsupportedFeature("GROUP BY ALL".to_string()));
@@ -563,6 +569,23 @@ fn convert_select(select: sp::Select) -> Result<ast::SelectBody, ParseError> {
         selection,
         group_by,
         having,
+    })
+}
+
+fn convert_grouping_element(expr: sp::Expr) -> Result<ast::GroupingElement, ParseError> {
+    let lists = |lists: Vec<Vec<sp::Expr>>| {
+        lists
+            .into_iter()
+            .map(|list| list.into_iter().map(convert_expr).collect())
+            .collect::<Result<Vec<Vec<_>>, _>>()
+    };
+    Ok(match expr {
+        sp::Expr::Rollup(elements) => ast::GroupingElement::Rollup(lists(elements)?),
+        sp::Expr::Cube(elements) => ast::GroupingElement::Cube(lists(elements)?),
+        sp::Expr::GroupingSets(sets) => ast::GroupingElement::GroupingSets(lists(sets)?),
+        // `GROUP BY (a, b)` and `GROUP BY ()`: one grouping set.
+        sp::Expr::Tuple(exprs) => ast::GroupingElement::GroupingSets(lists(vec![exprs])?),
+        expr => ast::GroupingElement::Expr(convert_expr(expr)?),
     })
 }
 
@@ -1119,26 +1142,6 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             })
         }
         sp::Expr::Function(func) => convert_function(func, span),
-        sp::Expr::Rollup(sets) => {
-            let mut args = Vec::with_capacity(sets.len());
-            for set in sets {
-                if set.len() != 1 {
-                    return Err(ParseError::UnsupportedFeature(
-                        "ROLLUP with composite grouping elements".to_string(),
-                    ));
-                }
-                args.push(ast::FunctionArg::Unnamed(convert_expr(
-                    set.into_iter().next().unwrap(),
-                )?));
-            }
-            Ok(ast::Expr::Function {
-                order_by: vec![],
-                name: "ROLLUP".to_string(),
-                args,
-                distinct: false,
-                span,
-            })
-        }
         sp::Expr::Exists { subquery, negated } => {
             let q = convert_query(*subquery)?;
             Ok(ast::Expr::Exists {

@@ -82,6 +82,12 @@ and a shared limit per authenticated user or per anonymous connection.
 - **THEN** another connection can submit while the listener has capacity
 - **AND** authenticated sessions and API tokens for the same user share query and prepared handle limits
 
+#### Scenario: Clients that close without ending their session
+
+- **WHEN** a user at the session limit logs in again and some of the user's sessions have no open connection
+- **THEN** the login replaces the least recently used of those sessions
+- **AND** sessions with an open connection and other users' sessions stay valid
+
 #### Scenario: Idle TLS peers
 
 - **WHEN** all pending handshake slots are occupied by idle peers

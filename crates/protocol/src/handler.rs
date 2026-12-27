@@ -392,7 +392,7 @@ impl ConnectionHandler {
             ),
             Ok(Err(e)) => {
                 let message = if template.is_some() {
-                    format!("bound query failed ({})", e.sqlstate())
+                    e.without_values()
                 } else {
                     e.to_string()
                 };
@@ -474,9 +474,13 @@ impl ConnectionHandler {
                 return Some(Err(error.to_string()));
             };
             arneb_common::metrics::pg_catalog_fallback();
+            let error_text = match template {
+                Some(_) => error.without_values(),
+                None => error.to_string(),
+            };
             tracing::warn!(
                 target: "arneb::protocol",
-                error = template.is_none().then(|| tracing::field::display(&error)),
+                error = %error_text,
                 sql = template.unwrap_or(sql),
                 "pg_catalog statement answered with the fixed result"
             );

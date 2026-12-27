@@ -23,7 +23,7 @@ use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::{BinaryOp, UnaryOp};
 
-use crate::{Dialect, RemoteTable};
+use crate::{Dialect, RemoteColumn, RemoteTable};
 
 /// The translatable part of a scan's filters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -232,10 +232,11 @@ fn flatten_and<'a>(expr: &'a PlanExpr, out: &mut Vec<&'a PlanExpr>) {
 }
 
 /// A translated operand and the Arneb type it has.
-struct Operand {
+struct Operand<'a> {
     sql: String,
     data_type: DataType,
-    is_column: bool,
+    /// The remote column, unless the operand is a literal.
+    column: Option<&'a RemoteColumn>,
 }
 
 struct Ctx<'a> {
@@ -244,7 +245,7 @@ struct Ctx<'a> {
     dialect: &'a dyn Dialect,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     /// A boolean-valued expression.
     fn predicate(&self, expr: &PlanExpr) -> Option<String> {
         with_room(|| self.predicate_node(expr))
@@ -282,11 +283,7 @@ impl Ctx<'_> {
                 }
                 _ => {
                     let sym = comparison_symbol(*op)?;
-                    let l = self.operand(left)?;
-                    let r = self.operand(right)?;
-                    if !l.is_column && !r.is_column {
-                        return None;
-                    }
+                    let (l, r) = self.operands(left, right)?;
                     let range = !matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
                     if !comparable(&l, &r, range) {
                         return None;
@@ -310,14 +307,16 @@ impl Ctx<'_> {
                 let col = self.column(expr)?;
                 let mut items = Vec::with_capacity(list.len());
                 for item in list {
-                    let lit = self.literal(item)?;
+                    let lit = self.literal_for(&col, item)?;
                     if !comparable(&col, &lit, false) {
                         return None;
                     }
                     items.push(lit.sql);
                 }
-                let not = if *negated { "NOT " } else { "" };
-                Some(format!("({} {not}IN ({}))", col.sql, items.join(", ")))
+                Some(
+                    self.dialect
+                        .render_in_list(col.column?, &col.sql, &items, *negated),
+                )
             }
             PlanExpr::Between {
                 expr,
@@ -327,8 +326,8 @@ impl Ctx<'_> {
                 ..
             } => {
                 let col = self.column(expr)?;
-                let lo = self.literal(low)?;
-                let hi = self.literal(high)?;
+                let lo = self.literal_for(&col, low)?;
+                let hi = self.literal_for(&col, high)?;
                 if !comparable(&col, &lo, true) || !comparable(&col, &hi, true) {
                     return None;
                 }
@@ -342,11 +341,23 @@ impl Ctx<'_> {
         }
     }
 
-    fn operand(&self, expr: &PlanExpr) -> Option<Operand> {
-        self.column(expr).or_else(|| self.literal(expr))
+    /// Both sides of a comparison, at least one of them a column.
+    fn operands(&self, left: &PlanExpr, right: &PlanExpr) -> Option<(Operand<'a>, Operand<'a>)> {
+        match (self.column(left), self.column(right)) {
+            (Some(l), Some(r)) => self
+                .dialect
+                .comparable_columns(l.column?, r.column?)
+                .then_some((l, r)),
+            (Some(l), None) => {
+                let r = self.literal_for(&l, right)?;
+                Some((l, r))
+            }
+            (None, Some(r)) => Some((self.literal_for(&r, left)?, r)),
+            (None, None) => None,
+        }
     }
 
-    fn column(&self, expr: &PlanExpr) -> Option<Operand> {
+    fn column(&self, expr: &PlanExpr) -> Option<Operand<'a>> {
         // A lossless widening cast of a column (the analyzer's coercion of
         // `int4_col IN (1, 3)` to `CAST(int4_col AS BIGINT) IN …`) compares
         // the same values remotely without it.
@@ -376,11 +387,25 @@ impl Ctx<'_> {
         Some(Operand {
             sql: self.dialect.quote_identifier(&remote.name),
             data_type: info.data_type.clone(),
-            is_column: true,
+            column: Some(remote),
         })
     }
 
-    fn literal(&self, expr: &PlanExpr) -> Option<Operand> {
+    fn literal(&self, expr: &PlanExpr) -> Option<Operand<'a>> {
+        self.rendered(expr, |value| self.dialect.render_literal(value))
+    }
+
+    /// A literal that is compared with `other`, a column.
+    fn literal_for(&self, other: &Operand<'_>, expr: &PlanExpr) -> Option<Operand<'a>> {
+        let column = other.column?;
+        self.rendered(expr, |value| self.dialect.render_literal_for(column, value))
+    }
+
+    fn rendered(
+        &self,
+        expr: &PlanExpr,
+        render: impl FnOnce(&ScalarValue) -> Option<String>,
+    ) -> Option<Operand<'a>> {
         let PlanExpr::Literal { value, .. } = expr else {
             return None;
         };
@@ -388,9 +413,9 @@ impl Ctx<'_> {
             return None;
         }
         Some(Operand {
-            sql: self.dialect.render_literal(value)?,
+            sql: render(value)?,
             data_type: value.data_type(),
-            is_column: false,
+            column: None,
         })
     }
 }
@@ -471,7 +496,7 @@ fn family(t: &DataType) -> Option<Family> {
 /// Integers and decimals compare exactly with each other on both sides;
 /// text, booleans, dates and timestamps (with matching time-zone-ness) only
 /// with themselves. Floats never (see the module docs).
-fn comparable(a: &Operand, b: &Operand, range: bool) -> bool {
+fn comparable(a: &Operand<'_>, b: &Operand<'_>, range: bool) -> bool {
     let (Some(fa), Some(fb)) = (family(&a.data_type), family(&b.data_type)) else {
         return false;
     };

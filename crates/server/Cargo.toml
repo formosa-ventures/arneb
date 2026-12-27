@@ -44,6 +44,7 @@ arneb-hive = { path = "../hive" }
 arneb-iceberg = { path = "../iceberg" }
 arneb-postgresql = { path = "../postgresql" }
 arneb-mysql = { path = "../mysql" }
+arneb-clickhouse = { path = "../clickhouse" }
 arrow = { workspace = true, features = ["prettyprint"] }
 arrow-csv = { workspace = true }
 arrow-json = { workspace = true }

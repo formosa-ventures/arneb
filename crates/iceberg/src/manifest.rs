@@ -210,19 +210,19 @@ impl ManifestEntry {
 // Decoding
 // ---------------------------------------------------------------------------
 
-fn bad(what: &str, msg: impl std::fmt::Display) -> ConnectorError {
+pub(crate) fn bad(what: &str, msg: impl std::fmt::Display) -> ConnectorError {
     ConnectorError::ReadError(format!("invalid Iceberg {what}: {msg}"))
 }
 
 /// Strip an Avro `union` wrapper (optional fields are `["null", T]`).
-fn unwrap_union(v: &Value) -> &Value {
+pub(crate) fn unwrap_union(v: &Value) -> &Value {
     match v {
         Value::Union(_, inner) => unwrap_union(inner),
         other => other,
     }
 }
 
-fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+pub(crate) fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
     record
         .iter()
         .find(|(k, _)| k == name)
@@ -230,7 +230,7 @@ fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
         .filter(|v| !matches!(v, Value::Null))
 }
 
-fn as_i64(v: &Value) -> Option<i64> {
+pub(crate) fn as_i64(v: &Value) -> Option<i64> {
     match v {
         Value::Int(i) => Some(*i as i64),
         Value::Long(l) => Some(*l),
@@ -238,7 +238,7 @@ fn as_i64(v: &Value) -> Option<i64> {
     }
 }
 
-fn as_string(v: &Value) -> Option<String> {
+pub(crate) fn as_string(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
@@ -305,7 +305,10 @@ fn column_stats(df: &[(String, Value)]) -> Vec<ColumnStats> {
         .collect()
 }
 
-fn read_records(bytes: &[u8], what: &str) -> Result<Vec<Vec<(String, Value)>>, ConnectorError> {
+pub(crate) fn read_records(
+    bytes: &[u8],
+    what: &str,
+) -> Result<Vec<Vec<(String, Value)>>, ConnectorError> {
     let reader = Reader::new(bytes).map_err(|e| bad(what, e))?;
     let mut out = Vec::new();
     for value in reader {

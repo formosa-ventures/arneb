@@ -511,7 +511,8 @@ SELECT r, unnest(a), generate_subscripts(a, 1) FROM (SELECT 1 r, ARRAY[10, 20] a
 Rules and limits:
 - `array_agg` is the only aggregate that accepts `ORDER BY`, and the
   [percentiles](#ordered-set-aggregates) the only ones that accept
-  `WITHIN GROUP`. `FILTER` is refused on every function. `array_agg` runs in a single phase
+  `WITHIN GROUP`. Every aggregate but the percentiles takes
+  [`FILTER (WHERE ...)`](/sql/advanced#filter). `array_agg` runs in a single phase
   (no partial aggregation on workers), and fails at run time over `smallint`,
   `tinyint`, `bytea` and `decimal64` values.
 - `UNNEST` and `GENERATE_SUBSCRIPTS` are accepted only as whole `SELECT`

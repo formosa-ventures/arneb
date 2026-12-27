@@ -106,6 +106,53 @@ impl ArnebError {
             ArnebError::Config(_) => "F0000",
         }
     }
+
+    /// The error as logs and the query history record it for a statement
+    /// with bound parameters, which must stay out of both. An error that
+    /// only names tables, columns, functions, types or resources reads as
+    /// the client sees it. Any other text can quote a value, so only what
+    /// kind of error it is and the SQLSTATE are kept.
+    pub fn without_values(&self) -> String {
+        let kind = match self {
+            ArnebError::Plan(
+                PlanError::TableNotFound(_)
+                | PlanError::AccessDenied(_)
+                | PlanError::ColumnNotFound { .. }
+                | PlanError::TypeMismatch { .. }
+                | PlanError::FunctionNotFound { .. }
+                | PlanError::AmbiguousReference { .. }
+                | PlanError::ParameterTypeConflict { .. },
+            )
+            | ArnebError::Execution(ExecutionError::ResourceExhausted(_))
+            | ArnebError::Catalog(
+                CatalogError::CatalogNotFound(_)
+                | CatalogError::SchemaNotFound(_)
+                | CatalogError::AccessDenied(_),
+            ) => return self.to_string(),
+            ArnebError::Plan(PlanError::Data { kind, .. })
+            | ArnebError::Execution(ExecutionError::Data { kind, .. }) => match kind {
+                DataErrorKind::DivisionByZero => return "Division by zero".to_string(),
+                kind => kind.description(),
+            },
+            // The reason can quote the transport's or the worker's error.
+            ArnebError::Execution(ExecutionError::WorkerLost {
+                worker_id, address, ..
+            }) => return format!("worker '{worker_id}' ({address}) was lost"),
+            ArnebError::Parse(ParseError::InvalidSyntax(_)) => "invalid syntax",
+            ArnebError::Parse(ParseError::UnsupportedFeature(_)) => "unsupported feature",
+            ArnebError::Plan(PlanError::InvalidExpression { .. }) => "invalid expression",
+            ArnebError::Plan(PlanError::UnsupportedExpression { .. }) => "unsupported expression",
+            ArnebError::Plan(PlanError::InvalidLiteral { .. }) => "invalid literal",
+            ArnebError::Plan(PlanError::SourceUnavailable(_)) => "source unavailable",
+            ArnebError::Plan(_) => "planning failed",
+            ArnebError::Execution(_) => "execution failed",
+            ArnebError::Connector(_) => "data source error",
+            ArnebError::Catalog(_) => "catalog error",
+            ArnebError::Config(_) => "configuration error",
+        };
+        let sqlstate = self.sqlstate();
+        format!("{kind} (SQLSTATE {sqlstate}, details withheld: bound parameters)")
+    }
 }
 
 /// Errors from SQL parsing.
@@ -475,6 +522,19 @@ impl DataErrorKind {
         }
     }
 
+    /// What is wrong, without the value.
+    fn description(self) -> &'static str {
+        match self {
+            Self::NumericValueOutOfRange => "numeric value out of range",
+            Self::InvalidTextRepresentation => "invalid text for the target type",
+            Self::InvalidDatetimeFormat => "invalid date, time or timestamp",
+            Self::DivisionByZero => "division by zero",
+            Self::NanToInteger => "NaN cast to an integer",
+            Self::NotNullViolation => "NULL in a NOT NULL column",
+            Self::InvalidFunctionArgument => "invalid function argument",
+        }
+    }
+
     /// Stable name of the kind, used to carry it across the exchange wire.
     pub fn tag(self) -> &'static str {
         match self {
@@ -656,6 +716,64 @@ pub fn is_resource_exhausted(err: &ArnebError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn without_values_keeps_only_messages_that_quote_no_value() {
+        let data = |kind| ExecutionError::Data {
+            kind,
+            message: "Cannot cast 'secret' to INTEGER".into(),
+        };
+        let kept: [(ArnebError, &str); 4] = [
+            (
+                PlanError::column_not_found("nme").into(),
+                "column not found: nme",
+            ),
+            (
+                ExecutionError::ResourceExhausted("query memory limit exceeded".into()).into(),
+                "resource exhausted: query memory limit exceeded",
+            ),
+            (
+                data(DataErrorKind::DivisionByZero).into(),
+                "Division by zero",
+            ),
+            (
+                ExecutionError::WorkerLost {
+                    worker_id: "w1".into(),
+                    address: "10.0.0.1:9091".into(),
+                    reason: "failed: secret".into(),
+                }
+                .into(),
+                "worker 'w1' (10.0.0.1:9091) was lost",
+            ),
+        ];
+        for (error, text) in kept {
+            assert_eq!(error.without_values(), text);
+        }
+
+        let withheld: [(ArnebError, &str); 4] = [
+            (
+                data(DataErrorKind::InvalidTextRepresentation).into(),
+                "invalid text for the target type (SQLSTATE 22P02,",
+            ),
+            (
+                PlanError::invalid_expression("bad 'secret'").into(),
+                "invalid expression (SQLSTATE 42601,",
+            ),
+            (
+                ExecutionError::InvalidOperation("secret".into()).into(),
+                "execution failed (SQLSTATE XX000,",
+            ),
+            (
+                ConnectorError::ReadError("secret".into()).into(),
+                "data source error (SQLSTATE 58030,",
+            ),
+        ];
+        for (error, start) in withheld {
+            let text = error.without_values();
+            assert!(text.starts_with(start), "{text}");
+            assert!(!text.contains("secret"), "{text}");
+        }
+    }
+
     #[test]
     fn resource_exhausted_survives_upstream_wrapping() {
         let root = ExecutionError::ResourceExhausted("query memory limit exceeded: x".into());

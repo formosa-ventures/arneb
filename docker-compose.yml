@@ -15,6 +15,8 @@
 #   docker compose run --rm pg-tpch-seed    # TPC-H dimensions into postgresql.tpch_mixed
 #   docker compose up -d mysql              # MySQL for the mysql connector
 #   docker compose run --rm mysql-tpch-seed # TPC-H dimensions into mysql.tpch_mixed
+#   docker compose up -d clickhouse         # ClickHouse for the clickhouse connector
+#   docker compose run --rm clickhouse-tpch-seed # TPC-H dimensions into clickhouse.tpch_mixed
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -341,6 +343,51 @@ services:
       retries: 24
       start_period: 30s
 
+  # TPC-H dimension tables in ClickHouse (clickhouse.tpch_mixed) for the mixed
+  # layout with ClickHouse in place of PostgreSQL. Run the Hive seed at the
+  # same TPCH_SF / TPCH_DECIMAL. See docker/clickhouse-tpch-seed/seed.sh.
+  clickhouse-tpch-seed:
+    image: trinodb/trino:484
+    volumes:
+      - ./docker/clickhouse-tpch-seed:/seed
+      - ./docker/tpch-seed:/tables:ro
+    entrypoint: ["/bin/bash", "/seed/seed.sh"]
+    environment:
+      TPCH_SF: ${TPCH_SF:-sf1}
+      TPCH_DECIMAL: ${TPCH_DECIMAL:-0}
+      TRINO_SERVER: trino:8080
+    depends_on:
+      trino:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    profiles:
+      - clickhouse-tpch-seed
+
+  # ClickHouse for Arneb's `clickhouse` catalog (crates/clickhouse, over HTTP)
+  # and the bundled Trino's `clickhouse` catalog over the same server. The
+  # fixture in docker/clickhouse/init loads once, when the `clickhouse-data`
+  # volume is empty. Every statement is in `system.query_log`, so pushdown is
+  # visible from the remote side.
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8.77.10
+    environment:
+      CLICKHOUSE_USER: arneb
+      CLICKHOUSE_PASSWORD: arneb
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "${CLICKHOUSE_HOST_PORT:-8124}:8123"
+    volumes:
+      - ./docker/clickhouse/init:/docker-entrypoint-initdb.d:ro
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      # By host name: the server that loads the fixture listens on 127.0.0.1.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://$$(hostname):8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login
   # and the realm users' passwords are public, and the realm allows plain http.
@@ -364,3 +411,4 @@ volumes:
   hms-db:
   pg-data:
   mysql-data:
+  clickhouse-data:

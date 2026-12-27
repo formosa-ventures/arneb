@@ -72,14 +72,14 @@ pub(crate) fn select_from(
             .map(|&i| {
                 columns
                     .get(i)
-                    .map(|c| dialect.quote_identifier(&c.name))
+                    .map(|c| dialect.select_expression(c))
                     .ok_or_else(|| format!("projection index {i} out of range"))
             })
             .collect::<Result<Vec<_>, _>>()?
             .join(", "),
         None => columns
             .iter()
-            .map(|c| dialect.quote_identifier(&c.name))
+            .map(|c| dialect.select_expression(c))
             .collect::<Vec<_>>()
             .join(", "),
     };

@@ -201,6 +201,83 @@ async fn connect(port: u16) -> tokio_postgres::Client {
     client
 }
 
+async fn single_row(
+    client: &tokio_postgres::Client,
+    query: &str,
+) -> tokio_postgres::SimpleQueryRow {
+    let messages = client.simple_query(query).await.unwrap();
+    let mut rows = messages.into_iter().filter_map(
+        |message: tokio_postgres::SimpleQueryMessage| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row),
+            _ => None,
+        },
+    );
+
+    let row = rows.next().expect("expected one row");
+
+    assert!(rows.next().is_none(), "{query}");
+
+    row
+}
+
+#[tokio::test]
+async fn metadata_names_in_values_and_comments_do_not_redirect_reads() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT n_name FROM nation WHERE n_nationkey = 1";
+
+    let statement = client
+        .prepare_typed(&format!("{sql} AND n_name <> $1"), &[Type::TEXT])
+        .await
+        .unwrap();
+
+    for value in [
+        "ordinary",
+        "information_schema.tables",
+        "pg_catalog.pg_class",
+        "version()",
+        "system.runtime.queries",
+        "ordinary again",
+    ] {
+        for suffix in [
+            format!("AND n_name <> '{value}'"),
+            format!("/* {value} */"),
+            format!("-- {value}"),
+        ] {
+            let query = format!("{sql} {suffix}");
+            let row = single_row(&client, &query).await;
+
+            assert_eq!(row.len(), 1, "{query}");
+            assert_eq!(row.get("n_name"), Some("ARGENTINA"), "{query}");
+        }
+
+        let row = client.query_one(&statement, &[&value]).await.unwrap();
+
+        assert_eq!(row.len(), 1, "{value}");
+        assert_eq!(row.get::<_, String>("n_name"), "ARGENTINA", "{value}");
+    }
+
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn runtime_table_accepts_comments_and_spaces_between_identifiers() {
+    let client = connect(pg_server().await).await;
+
+    for name in [
+        "system.runtime.queries",
+        "system . runtime . queries",
+        "system./*test*/runtime.queries",
+        r#""system"."runtime"."queries""#,
+    ] {
+        let query = format!("SELECT 1 FROM {name} LIMIT 1");
+        let row = single_row(&client, &query).await;
+
+        assert_eq!(row.get(0), Some("1"), "{query}");
+    }
+}
+
 /// The raw binary bytes of a `numeric` value, for a value past
 /// `rust_decimal`'s range: decoding succeeds and yields the base-10000
 /// digits.
@@ -927,18 +1004,13 @@ async fn mixed_formats_per_column() {
 #[tokio::test]
 async fn simple_query_stays_text() {
     let client = connect(pg_server().await).await;
-    let messages = client
-        .simple_query("SELECT l, n, dt, ts, la, b FROM typed WHERE s = -7")
-        .await
-        .unwrap();
-    let row = messages
-        .iter()
-        .find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
-            _ => None,
-        })
-        .unwrap();
-    let cells: Vec<_> = (0..row.len()).map(|i| row.get(i).unwrap()).collect();
+    let row = single_row(
+        &client,
+        "SELECT l, n, dt, ts, la, b FROM typed WHERE s = -7",
+    )
+    .await;
+    let cells: Vec<_> = (0..row.len()).map(|i: usize| row.get(i).unwrap()).collect();
+
     assert_eq!(
         cells,
         vec![
@@ -959,17 +1031,8 @@ async fn simple_query_stays_text() {
 async fn struct_columns_go_as_text_and_refuse_binary() {
     let port = pg_server().await;
     let client = connect(port).await;
-    let messages = client
-        .simple_query("SELECT p FROM composite")
-        .await
-        .unwrap();
-    let row = messages
-        .iter()
-        .find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
-            _ => None,
-        })
-        .unwrap();
+    let row = single_row(&client, "SELECT p FROM composite").await;
+
     assert_eq!(row.get(0), Some("{x: 1, n: a}"));
 
     let mut stream = raw_connect(port).await;

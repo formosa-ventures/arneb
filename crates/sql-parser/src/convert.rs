@@ -2611,7 +2611,9 @@ fn convert_unary_op(op: sp::UnaryOperator) -> Result<ast::UnaryOp, ParseError> {
 }
 
 /// Convert a `sqlparser` [`sp::ObjectName`] into a arneb [`TableReference`].
-fn object_name_to_table_reference(name: &sp::ObjectName) -> Result<TableReference, ParseError> {
+pub(super) fn object_name_to_table_reference(
+    name: &sp::ObjectName,
+) -> Result<TableReference, ParseError> {
     // Use Ident.value to get unquoted identifier names (not .to_string() which preserves quotes)
     let parts: Vec<String> = name
         .0

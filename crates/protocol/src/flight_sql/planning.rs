@@ -113,7 +113,9 @@ impl FlightQueries {
         } else {
             String::new()
         };
-        let runtime = runtime_queries::references_runtime_queries(&names);
+        let runtime = names
+            .split_whitespace()
+            .any(|name: &str| name.eq_ignore_ascii_case("system.runtime.queries"));
         let metadata = names.split_whitespace().any(|name: &str| {
             let name = name.to_ascii_lowercase();
             name.starts_with("system.jdbc.")

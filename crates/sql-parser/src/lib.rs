@@ -45,11 +45,24 @@ pub use sqlparser::tokenizer::{Location, Span};
 /// [`ParseError::UnsupportedFeature`] for valid SQL that arneb
 /// does not yet support, and for a statement that nests too deeply.
 pub fn parse(sql: &str) -> Result<Statement, ParseError> {
+    with_tokens(sql, |tokens: Vec<TokenWithSpan>| {
+        let statement = parse_tokens(tokens)?;
+
+        nesting::start_statement();
+        convert::convert_statement(statement)
+    })
+}
+
+fn with_tokens<T>(
+    sql: &str,
+    consume: impl FnOnce(Vec<TokenWithSpan>) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()
         .map_err(|e| syntax_error(e.into()))?;
     let depth = nesting::check_tokens(&tokens)?;
-    with_parser_stack(depth, || parse_tokens(tokens))
+
+    with_parser_stack(depth, || consume(tokens))
 }
 
 fn syntax_error(e: ParserError) -> ParseError {
@@ -59,7 +72,7 @@ fn syntax_error(e: ParserError) -> ParseError {
     }
 }
 
-fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
     let statements = Parser::new(&GenericDialect {})
         .with_recursion_limit(nesting::PARSER_RECURSION)
         .with_tokens_with_locations(tokens)
@@ -76,8 +89,89 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
         ));
     }
 
-    nesting::start_statement();
-    convert::convert_statement(statements.into_iter().next().unwrap())
+    Ok(statements.into_iter().next().unwrap())
+}
+
+/// References used to route queries before conversion to Arneb's SQL subset.
+#[derive(Default)]
+pub struct QueryReferences {
+    /// Table references in traversal order, including joins and subqueries.
+    pub tables: Vec<arneb_common::types::TableReference>,
+    /// Whether a standalone `SELECT version()` can use the fixed pgwire response.
+    pub is_version_query: bool,
+}
+
+/// Inspect the parsed statement so literals, aliases and comments cannot
+/// be mistaken for references to virtual tables or functions.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
+pub fn query_references(sql: &str) -> Result<QueryReferences, ParseError> {
+    use sqlparser::ast::{visit_relations, ObjectName, Statement};
+    use sqlparser::tokenizer::Token;
+    use std::ops::ControlFlow;
+
+    with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
+        // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
+        // accepts ESCAPE after LIKE. Normalize the operator for routing only.
+        for token in &mut tokens {
+            if token.token == Token::DoubleTilde {
+                token.token = Token::make_keyword("LIKE");
+            }
+        }
+
+        let statement = parse_tokens(tokens)?;
+        let mut refs = QueryReferences::default();
+
+        let _ = visit_relations(&statement, |name: &ObjectName| {
+            if let Ok(table) = convert::object_name_to_table_reference(name) {
+                refs.tables.push(table);
+            }
+
+            ControlFlow::<()>::Continue(())
+        });
+
+        if let Statement::Query(query) = &statement {
+            refs.is_version_query = query.limit_clause.is_none()
+                && query.fetch.is_none()
+                && query.body.as_select().is_some_and(is_version_select);
+        }
+
+        Ok(refs)
+    })
+}
+
+fn is_version_select(select: &sqlparser::ast::Select) -> bool {
+    use sqlparser::ast::{Expr, FunctionArguments, ObjectNamePart, SelectItem};
+
+    if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() {
+        return false;
+    }
+
+    let function = match select.projection.as_slice() {
+        [SelectItem::UnnamedExpr(Expr::Function(f))
+        | SelectItem::ExprWithAlias {
+            expr: Expr::Function(f),
+            ..
+        }] => f,
+        _ => return false,
+    };
+
+    if !matches!(&function.args, FunctionArguments::List(args) if args.args.is_empty()) {
+        return false;
+    }
+
+    let named = |part: &ObjectNamePart, name: &str| {
+        part.as_ident()
+            .is_some_and(|ident: &sqlparser::ast::Ident| ident.value.eq_ignore_ascii_case(name))
+    };
+
+    match function.name.0.as_slice() {
+        [name] => named(name, "version"),
+        [schema, name] => named(schema, "pg_catalog") && named(name, "version"),
+        _ => false,
+    }
 }
 
 /// A `$N` parameter placeholder in a SQL string, as the tokenizer sees it.
@@ -2301,6 +2395,53 @@ mod tests {
 
         assert!(number_question_marks("SELECT $1, ?").is_err());
         assert!(number_question_marks("SELECT 'broken").is_err());
+    }
+
+    #[test]
+    fn query_references_distinguish_calls_tables_and_data() {
+        for sql in [
+            "SELECT version()",
+            "SELECT pg_catalog.version /* v */ () AS v",
+            r#"SELECT "pg_catalog"."version"()"#,
+        ] {
+            assert!(query_references(sql).unwrap().is_version_query, "{sql}");
+        }
+
+        for sql in [
+            "SELECT 'version()'",
+            "SELECT 1 /* version() */",
+            "SELECT other.version()",
+            "SELECT version(1)",
+            "SELECT version() WHERE false",
+            "SELECT version() LIMIT 0",
+            "SELECT version(), 1",
+            "SELECT version() FROM nation",
+            r#"SELECT "pg_catalog.version"()"#,
+        ] {
+            assert!(!query_references(sql).unwrap().is_version_query, "{sql}");
+        }
+
+        let refs = query_references(
+            "SELECT 'pg_class' FROM example \
+             JOIN (SELECT * FROM system./*x*/runtime.queries) q ON true",
+        )
+        .unwrap();
+
+        assert_eq!(refs.tables.len(), 2);
+        assert_eq!(refs.tables[0].table, "example");
+        assert_eq!(refs.tables[1].table, "queries");
+        assert_eq!(refs.tables[1].schema.as_deref(), Some("runtime"));
+        assert_eq!(refs.tables[1].catalog.as_deref(), Some("system"));
+    }
+
+    #[test]
+    fn routing_accepts_driver_like_syntax_without_changing_execution() {
+        let sql = "SELECT * FROM information_schema.tables WHERE table_name ~~ 'n%' ESCAPE '\\'";
+        let refs = query_references(sql).unwrap();
+
+        assert_eq!(refs.tables[0].table, "tables");
+        assert!(parse(sql).is_err());
+        assert!(query_references("SELECT 1; SELECT version()").is_err());
     }
 
     #[test]

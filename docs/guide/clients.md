@@ -295,6 +295,11 @@ subscripts, field access, untyped literals) and
   `incremental` need `CREATE TABLE AS` / `CREATE VIEW` on a writable
   connector. `dbt seed` and snapshots need writes too.
 - **PostgreSQL catalog introspection** is partial.
+  - pgwire identifies catalog reads by table references. Names in comments,
+    string literals and bound values do not trigger metadata queries.
+    Spaces and comments between identifiers are allowed, including in
+    `system . runtime . queries`. A standalone `SELECT version()` or
+    `SELECT pg_catalog.version()` returns the server version.
   - Over pgwire, `pg_catalog` reads run in the engine over tables that
     describe the session's catalog: `pg_namespace`, `pg_class`,
     `pg_attribute`, `pg_type`, `pg_database`, `pg_roles`, `pg_am` and
@@ -319,10 +324,11 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - A statement the engine cannot plan still gets the old fixed answer:
-    the whole first `pg_catalog` table it names (or the whole of
-    `information_schema.tables`, `columns` or `schemata` across every
-    visible catalog), whatever it asks for. Each
+  - When the engine cannot run a recognized catalog query, pgwire can
+    return the entire first referenced `pg_catalog` table for `pg_type`,
+    `pg_class`, `pg_attribute`, `pg_namespace` and `pg_database`. The
+    fallback for `information_schema.tables`, `columns` and `schemata`
+    includes every visible catalog. Each
     such answer is logged at `warn` on `arneb::protocol` with its SQL and
     counted in `arneb_pg_catalog_fallbacks_total`.
   - So an `information_schema` statement answered by that fallback lists

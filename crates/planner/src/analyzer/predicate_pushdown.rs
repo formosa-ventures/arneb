@@ -177,11 +177,13 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(push_down(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -305,9 +307,9 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
             table,
             source: Box::new(push_down(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(push_down(*plan)),
         },
         // Leaves pass through unchanged.
@@ -999,14 +1001,15 @@ fn can_fail_on_a_row(expr: &PlanExpr, schema: &[ColumnInfo]) -> bool {
 fn static_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
     match expr {
         PlanExpr::Column { index, .. } => schema.get(*index).map(|c| c.data_type.clone()),
-        PlanExpr::Cast { data_type, .. } => Some(data_type.clone()),
+        PlanExpr::Cast { data_type, .. } => Some(data_type.cast_result_type()),
         _ => None,
     }
 }
 
 /// Whether every value of `from` has a value in `to`: the widening casts
-/// type coercion adds (INTEGER to BIGINT or DECIMAL, a wider DECIMAL) and
-/// any cast to a string.
+/// type coercion adds (INTEGER to BIGINT or DECIMAL, a wider DECIMAL), any
+/// cast to a string without a length, and the casts to VARCHAR(n) of a
+/// string (cut to `n`) or of an integer whose digits and sign fit.
 fn cast_cannot_fail(from: &DataType, to: &DataType) -> bool {
     use DataType as T;
     let int_digits = |t: &T| match t {
@@ -1024,6 +1027,10 @@ fn cast_cannot_fail(from: &DataType, to: &DataType) -> bool {
     };
     if from == to || matches!(to, T::Utf8 | T::LargeUtf8) {
         return true;
+    }
+    if let T::Varchar(length) = to {
+        return matches!(from, T::Utf8 | T::LargeUtf8 | T::Char(_))
+            || int_digits(from).is_some_and(|digits| *length > digits as u32);
     }
     match (int_digits(from), int_digits(to)) {
         (Some(f), Some(t)) => return f <= t,
@@ -2786,6 +2793,7 @@ mod tests {
             let rollup = LogicalPlan::RollupAggregate {
                 input: Box::new(scan("t", &["a", "b", "v"])),
                 group_by: vec![col("b", 1)],
+                grouping_sets: vec![vec![0], vec![]],
                 aggr_exprs: vec![sum(col("v", 2))],
                 schema: vec![int("b"), int("s")],
             };

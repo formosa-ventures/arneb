@@ -402,7 +402,7 @@ fn memory_limit_takes_a_size() {
 /// fails at the timeout instead of hanging.
 #[test]
 fn a_huge_result_starts_printing_at_once() {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("k.csv");
@@ -429,17 +429,22 @@ fn a_huge_result_starts_printing_at_once() {
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let first: Vec<String> = std::io::BufReader::new(stdout)
+        let mut stdout = std::io::BufReader::new(stdout);
+        let first: Vec<String> = stdout
+            .by_ref()
             .lines()
             .take(2)
             .map(|line| line.unwrap_or_default())
             .collect();
-        let _ = tx.send(first);
+        let _ = tx.send((first, stdout));
     });
-    let first = rx.recv_timeout(Duration::from_secs(120));
+    // Holds the pipe open until the child is dead. Closing it first makes
+    // the child exit by itself, and a kill during that exit can cut off the
+    // coverage profile it is writing, which fails `cargo llvm-cov`.
+    let received = rx.recv_timeout(Duration::from_secs(120));
     let _ = child.kill();
     let _ = child.wait();
-    let first = first.expect("no rows within 120 s: the result was not streamed");
+    let (first, _stdout) = received.expect("no rows within 120 s: the result was not streamed");
     assert_eq!(first[0], "k,k2,k3");
     assert_eq!(first[1].split(',').count(), 3, "{first:?}");
 }

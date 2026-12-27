@@ -590,6 +590,8 @@ impl LiveCatalogs {
     }
 
     async fn build_inner(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+        spec.check_writes_enabled()
+            .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
         match spec.catalog_type.as_str() {
             "hive" => self.build_hive(spec).await,
             "iceberg" => self.build_iceberg(spec).await,
@@ -656,6 +658,7 @@ impl LiveCatalogs {
             %uri,
             warehouse = spec.warehouse.as_deref().unwrap_or_default(),
             auth,
+            writes_enabled = spec.writes_enabled(),
             "connected to iceberg rest catalog"
         );
         Ok(BuiltCatalog {
@@ -1307,6 +1310,7 @@ pub fn validate_spec(spec: &CatalogConfig) -> Result<(), String> {
 /// an update of a catalog that already exists under its name.
 pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
     let name = spec.name.as_str();
+    spec.check_writes_enabled().map_err(|e| e.to_string())?;
     match spec.catalog_type.as_str() {
         "hive" => {
             if spec.metastore_uri.as_deref().is_none_or(str::is_empty) {
@@ -3397,6 +3401,14 @@ mod tests {
         };
         let ok = with(serde_json::json!({}));
         assert_eq!(validate_spec(&ok), Ok(()));
+        let writable = with(serde_json::json!({"writes_enabled": true}));
+        assert_eq!(validate_spec(&writable), Ok(()));
+        assert_eq!(redacted_spec(&writable)["writes_enabled"], true);
+        let hive_writes = spec(serde_json::json!({
+            "name": "h", "type": "hive", "metastore_uri": "h:9083", "writes_enabled": true
+        }));
+        let e = validate_spec(&hive_writes).unwrap_err();
+        assert!(e.contains("writes_enabled"), "{e}");
         let shown = redacted_spec(&ok);
         assert_eq!(shown["uri"], "https://catalog.example.com/api");
         assert_eq!(shown["password"], REDACTED);

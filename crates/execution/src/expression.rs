@@ -10,6 +10,7 @@ use arneb_common::float_zero::{f32_key_bits, f64_key_bits, unify_zeros};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::stack::with_room;
 use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
+use arneb_common::varchar_length::apply_varchar_length;
 use arneb_planner::analyzer::coercion_matrix::decimal_arithmetic_type;
 use arneb_planner::analyzer::plan_expr_type;
 use arneb_planner::PlanExpr;
@@ -41,6 +42,19 @@ fn char_storage_array(array: &ArrayRef, length: u32) -> Result<ArrayRef, Executi
         .map(|v| v.map(|s| char_storage_value(s, length)))
         .collect();
     Ok(Arc::new(stored))
+}
+
+/// `cast`, the values of `source` cast to the Arrow type of `target`, with
+/// the length of a VARCHAR(n) target applied.
+fn varchar_array(
+    source: &ArrayRef,
+    cast: ArrayRef,
+    target: &DataType,
+) -> Result<ArrayRef, ExecutionError> {
+    apply_varchar_length(source.data_type(), cast, target).map_err(|message| ExecutionError::Data {
+        kind: DataErrorKind::InvalidTextRepresentation,
+        message,
+    })
 }
 
 /// Process-wide default registry, lazily initialised on first use.
@@ -150,7 +164,7 @@ fn evaluate_node(
             let arr = evaluate(expr, batch, registry)?;
             if let DataType::List(element) = data_type {
                 if matches!(arr.data_type(), ArrowDataType::Utf8 | ArrowDataType::LargeUtf8) {
-                    return text_to_list(&arr, element);
+                    return varchar_array(&arr, text_to_list(&arr, element)?, data_type);
                 }
             }
             let arrow_type: ArrowDataType = data_type.clone().into();
@@ -185,7 +199,7 @@ fn evaluate_node(
                 })?;
             match data_type {
                 DataType::Char(length) => char_storage_array(&result, *length),
-                _ => Ok(result),
+                _ => varchar_array(&arr, result, data_type),
             }
         }
 
@@ -1444,7 +1458,7 @@ fn data_error(err: arrow::error::ArrowError, kind: DataErrorKind) -> ExecutionEr
 }
 
 /// Casts that fail on overflow instead of yielding NULL.
-const CHECKED_CAST: arrow::compute::CastOptions<'static> = arrow::compute::CastOptions {
+pub(crate) const CHECKED_CAST: arrow::compute::CastOptions<'static> = arrow::compute::CastOptions {
     safe: false,
     format_options: arrow::util::display::FormatOptions::new(),
 };
@@ -2387,6 +2401,37 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    #[test]
+    fn long_in_list_of_a_type_without_a_hash_set() {
+        // Timestamps are not hashed, however long the list is.
+        let ts = |value| ScalarValue::Timestamp {
+            value,
+            unit: arneb_common::types::TimeUnit::Nanosecond,
+            timezone: None,
+        };
+        let column = arrow::array::TimestampNanosecondArray::from(vec![Some(3), Some(-3), None]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "x",
+            column.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap();
+        for negated in [false, true] {
+            let expr = PlanExpr::InList {
+                expr: Box::new(col_ref(0, "x")),
+                list: (0..2 * INLIST_HASHSET_THRESHOLD as i64)
+                    .map(|v| lit(ts(v)))
+                    .collect(),
+                negated,
+                span: None,
+            };
+            assert_eq!(
+                eval_bool(&expr, &batch),
+                vec![Some(!negated), Some(negated), None]
+            );
+        }
     }
 
     #[test]

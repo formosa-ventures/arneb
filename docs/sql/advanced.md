@@ -53,9 +53,10 @@ Window functions compute values across a set of rows related to the current row 
 ### Syntax
 
 ```sql
-function_name() OVER (
+function_name(...) [IGNORE NULLS] OVER (
     [PARTITION BY column1, column2, ...]
     [ORDER BY column3, column4, ...]
+    [frame]
 )
 ```
 
@@ -100,6 +101,72 @@ FROM students;
 -- Scores: 95, 90, 90, 85 → Ranks: 1, 2, 2, 3
 ```
 
+#### NTILE
+
+`NTILE(n)` cuts each partition into `n` buckets, numbered from 1, whose sizes
+differ by at most one row; the larger ones come first.
+
+```sql
+SELECT
+    name,
+    score,
+    NTILE(4) OVER (ORDER BY score DESC) AS quartile
+FROM students;
+```
+
+### Values from Other Rows
+
+#### LAG and LEAD
+
+`LAG(x [, offset [, default]])` is the value of `x` in the row `offset` rows
+before the current one in its partition, and `LEAD` in the row that many rows
+after. `offset` is 1 if omitted. If there is no such row, the result is
+`default`, or NULL without one.
+
+```sql
+SELECT
+    month,
+    revenue,
+    revenue - LAG(revenue) OVER (ORDER BY month) AS change,
+    LEAD(revenue, 1, 0) OVER (ORDER BY month) AS next_month
+FROM monthly_revenue;
+```
+
+As in Trino, both need an `ORDER BY` and take no frame clause, `offset` must
+be at least 0 and not NULL. Unlike in Trino, `offset` must be a constant, not a
+column.
+
+#### FIRST_VALUE and LAST_VALUE
+
+The value in the first or the last row of the [frame](#frames). The default
+frame ends at the current row and its ties, so for the last value of the
+partition, write the frame out:
+
+```sql
+SELECT
+    order_date,
+    amount,
+    FIRST_VALUE(amount) OVER (ORDER BY order_date) AS first_amount,
+    LAST_VALUE(amount) OVER (
+        ORDER BY order_date
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS last_amount
+FROM orders;
+```
+
+#### IGNORE NULLS
+
+`LAG`, `LEAD`, `FIRST_VALUE` and `LAST_VALUE` skip rows where the value is
+NULL with `IGNORE NULLS` after the arguments. This fills gaps with the last
+known value:
+
+```sql
+SELECT
+    ts,
+    LAST_VALUE(reading) IGNORE NULLS OVER (ORDER BY ts) AS reading
+FROM sensor;
+```
+
 ### Aggregate Window Functions
 
 Standard aggregate functions can be used as window functions:
@@ -129,11 +196,20 @@ SELECT
 FROM orders;
 ```
 
-### ROWS Frame
+### Frames
 
-The default frame above is a RANGE frame: rows that tie on the ORDER BY key
-all get the same running total. A ROWS frame stops at the current row
-instead, even when later rows tie:
+Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame, which
+starts at the start of the partition. Three frames are supported; others are
+rejected:
+
+| Frame | Ends at |
+|-------|---------|
+| `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | The last row that ties with the current one on the `ORDER BY` key |
+| `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | The current row, even when later rows tie |
+| `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The end of the partition |
+
+With the default frame, rows that tie all get the same running total. A
+`ROWS` frame gives each its own:
 
 ```sql
 SELECT
@@ -143,8 +219,7 @@ SELECT
 FROM orders;
 ```
 
-`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` is the same frame. This is
-the only ROWS frame supported; other frame bounds are rejected.
+`ROWS UNBOUNDED PRECEDING` is short for the second frame.
 
 ## Set Operations
 
@@ -247,34 +322,46 @@ name and compute different values, it is an error (`ambiguous column
 reference`): give one of them another name, or write `x.v`, or its position
 (`ORDER BY 1`).
 
-## GROUP BY ROLLUP
+## GROUP BY ROLLUP, CUBE and GROUPING SETS
 
-`GROUP BY ROLLUP(a, b)` adds subtotal rows: it groups by `(a, b)`, then by
-`(a)`, then over all rows, with the rolled-up keys set to NULL.
-`GROUPING(x)` is 1 on rows where `x` was rolled up and 0 otherwise, which
-tells a subtotal's NULL apart from a NULL key value. With several arguments,
+These group the same rows in several ways in one query. Each way is a
+grouping set, and a key that a row's grouping set lacks is NULL in that row:
+
+| Clause | Grouping sets |
+|--------|---------------|
+| `GROUPING SETS ((a, b), (a), ())` | Those written; `()` is the grand total |
+| `ROLLUP(a, b)` | `(a, b)`, `(a)`, `()`: subtotals and the grand total |
+| `CUBE(a, b)` | Every combination: `(a, b)`, `(a)`, `(b)`, `()` |
+
+`GROUPING(x)` is 1 on rows whose grouping set lacks `x` and 0 otherwise, which
+tells a subtotal from a NULL in the data. With several arguments,
 `GROUPING(x, y)` is Trino's bit set: one bit per argument, the first
 argument the most significant, so it equals `GROUPING(x) * 2 + GROUPING(y)`.
-Under a plain `GROUP BY` every key is grouped and `GROUPING` is 0. Each
-argument must be a grouping key.
+Its type is INTEGER, or BIGINT with more than 31 arguments. Under a plain
+`GROUP BY` every key is grouped and `GROUPING` is 0. Each argument must be a
+grouping key.
 
 ```sql
 SELECT
     region,
     category,
-    SUM(revenue) AS total_revenue,
-    GROUPING(category) AS is_region_total
+    SUM(amount) AS total,
+    GROUPING(region, category) AS level
 FROM sales
-GROUP BY ROLLUP(region, category)
-ORDER BY region, is_region_total, category;
+GROUP BY CUBE(region, category)
+ORDER BY level, region, category;
 ```
 
-Limits:
-
-- `ROLLUP(...)` must be the whole GROUP BY clause: one ROLLUP, not mixed
-  with plain keys, and no composite elements such as `ROLLUP((a, b), c)`.
-- At most 255 keys (256 grouping sets).
-- `CUBE` and `GROUPING SETS` are not supported.
+- Keys in parentheses go together: `ROLLUP((year, month), day)` groups by
+  `(year, month, day)`, `(year, month)` and `()`.
+- Several elements combine, each set of one with each set of the other:
+  `GROUP BY region, ROLLUP(year, month)` groups by `(region, year, month)`,
+  `(region, year)` and `(region)`.
+- A grouping set that occurs twice gives its rows twice. An element repeated
+  inside one `CUBE` counts once: `CUBE(a, a)` is `CUBE(a)`.
+- A number is the position of a SELECT item, as in a plain `GROUP BY`.
+- A `GROUP BY` may have at most 256 grouping sets, so a `CUBE` at most 8 keys.
+- `GROUPING SETS` cannot contain `ROLLUP` or `CUBE`.
 
 ## Arrays
 

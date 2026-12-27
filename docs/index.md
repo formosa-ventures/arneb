@@ -80,9 +80,10 @@ See [Cross-source joins](/connectors/postgresql#cross-source-joins).
 | | Arneb vs Trino |
 |---|---|
 | TPC-H correctness | **22/22 cell-identical**, single-node, distributed and federated |
-| TPC-DS correctness | **103/103 cell-identical** at SF1 |
+| TPC-DS correctness | **103/103 cell-identical** at SF1 and SF30 |
 | TPC-H SF10, warm | **2.3× faster**, at **0.14×** the peak memory |
-| TPC-H SF30, cold | **3.5× faster**, at **0.22×** the peak memory |
+| TPC-H SF30, cold | **4.3× faster**, at **0.20×** the peak memory |
+| TPC-DS SF30, cold | **6.1× faster**, at **0.16×** the peak memory |
 | Idle three-node cluster | **0.07 GB** against 1.99 GB of JVM heap |
 
 See [Performance](/guide/performance) for every query and the method.

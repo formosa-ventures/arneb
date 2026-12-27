@@ -14,11 +14,14 @@ pub mod files;
 pub mod memory;
 pub mod parquet_pushdown;
 pub mod parquet_scan;
+pub mod relation_errors;
 pub mod scan_adapter;
 pub mod storage;
 mod traits;
+mod write;
 
 pub use storage::{
     CloudStorageConfig, S3StorageConfig, StorageRegistry, StorageScheme, StorageUri,
 };
 pub use traits::{ConnectorFactory, ConnectorRegistry, DDLProvider};
+pub use write::{CommitOutcome, TableWriteProvider, TableWriter, WriteHandle, WrittenFile};

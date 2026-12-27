@@ -142,11 +142,13 @@ fn rewrite(plan: LogicalPlan, stats: &CatalogStats) -> LogicalPlan {
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(rewrite(*input, stats)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -252,9 +254,9 @@ fn rewrite(plan: LogicalPlan, stats: &CatalogStats) -> LogicalPlan {
             table,
             source: Box::new(rewrite(*source, stats)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(rewrite(*plan, stats)),
         },
         other => other,

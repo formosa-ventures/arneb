@@ -29,12 +29,14 @@ Start here: [Quickstart](/guide/quickstart), [Configuration](/guide/configuratio
   broadcast and hash-partitioned joins, partitioned aggregates, and dynamic
   filters published across fragments.
 - **The SQL real workloads use** — joins of every kind, CTEs, set operations,
-  window functions, correlated subqueries, `GROUP BY ROLLUP`, arrays,
+  window functions, correlated subqueries, `GROUP BY` with `ROLLUP`,
+  `CUBE` and `GROUPING SETS`, arrays,
   DDL/DML, and [90 scalar functions](/sql/functions) with Trino's semantics.
 - **Trino's client protocol** — the `trino` CLI, Trino JDBC,
   `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino.
 - **Measured against Trino** on the same hardware: TPC-H 2.3× faster at SF10
-  at 0.14× the memory, and 3.5× faster at SF30 cold.
+  at 0.14× the memory, and 4.3× faster at SF30 cold; TPC-DS 6.1× faster at
+  SF30 cold.
 
 Read: [Distributed Mode](/guide/distributed), [SQL Reference](/sql/overview),
 [Trino Clients](/guide/trino-clients), [Performance](/guide/performance).

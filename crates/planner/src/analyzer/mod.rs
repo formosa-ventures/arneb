@@ -23,6 +23,7 @@ use std::sync::Arc;
 use arneb_common::error::PlanError;
 use arneb_common::stack::{with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
+pub use arneb_common::SqlDialect;
 use arneb_sql_parser::ast;
 
 use crate::cost::CatalogStats;
@@ -39,6 +40,7 @@ pub mod join_reorder;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
 pub mod narrow_keys;
+pub mod outer_to_inner_join;
 pub mod predicate_pushdown;
 pub mod pullup_semi_anti;
 pub mod remote_join_pushdown;
@@ -46,6 +48,7 @@ pub mod semi_join_build_one_side;
 pub mod semi_join_dedup;
 pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
+mod timestamp_units;
 pub mod type_coercion;
 
 pub use assign_dynamic_filter_ids::AssignDynamicFilterIds;
@@ -57,6 +60,7 @@ pub use join_reorder::{JoinReorder, ReorderAnnotation, ReorderConfig};
 pub use minimal_join_carry::{minimal_join_carry_enabled, MinimalJoinCarry};
 pub use narrow_decimals::{narrow_decimals_enabled, NarrowDecimals};
 pub use narrow_keys::{narrow_keys_enabled, NarrowKeys};
+pub use outer_to_inner_join::OuterToInnerJoin;
 pub use predicate_pushdown::PredicatePushdown;
 pub use pullup_semi_anti::PullupSemiAnti;
 pub use remote_join_pushdown::RemoteJoinPushdown;
@@ -192,7 +196,7 @@ fn plan_node_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
         PlanExpr::Between { .. } | PlanExpr::InList { .. } | PlanExpr::ArrayContains { .. } => {
             Some(DataType::Boolean)
         }
-        PlanExpr::Cast { data_type, .. } => Some(data_type.clone()),
+        PlanExpr::Cast { data_type, .. } => Some(data_type.cast_result_type()),
         PlanExpr::Function { name, args, .. } => function_return_type(name, args, schema),
         PlanExpr::CaseExpr {
             when_clauses,
@@ -473,6 +477,33 @@ pub fn is_literal_like(expr: &PlanExpr) -> bool {
 /// not be moved past rows it would sample, or reused across runs.
 pub fn is_volatile_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("random") || name.eq_ignore_ascii_case("rand")
+}
+
+/// Result type of `LAG` / `LEAD` over `args` (value, offset, default): the
+/// value's type, or the type a CASE with the value and the default as its
+/// arms has.
+pub(crate) fn lag_type(args: &[PlanExpr], schema: &[ColumnInfo]) -> DataType {
+    let ty = match args {
+        [value, _, default] => plan_expr_type(&lag_case(value.clone(), default.clone()), schema),
+        [value, ..] => plan_expr_type(value, schema),
+        [] => None,
+    };
+    ty.unwrap_or(DataType::Null)
+}
+
+/// A CASE whose arms are the value and the default of a `LAG` / `LEAD`; only
+/// its type matters.
+fn lag_case(value: PlanExpr, default: PlanExpr) -> PlanExpr {
+    let condition = PlanExpr::Literal {
+        value: ScalarValue::Boolean(true),
+        span: None,
+    };
+    PlanExpr::CaseExpr {
+        operand: None,
+        when_clauses: vec![(condition, value)],
+        else_result: Some(Box::new(default)),
+        span: None,
+    }
 }
 
 /// Minimal function return-type rules, mirroring
@@ -815,20 +846,6 @@ pub struct AnalyzerContext {
     pub dialect: SqlDialect,
 }
 
-/// The client dialect a statement is planned for, where Arneb follows
-/// PostgreSQL and Trino differently. Only literal coercion depends on it
-/// today: a quoted literal compared with a `BOOLEAN` operand
-/// (`bool_col = 'f'`) is read as a boolean in PostgreSQL and is a type
-/// mismatch in Trino.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SqlDialect {
-    /// pgwire, the embedded engine and `arneb sql`.
-    #[default]
-    PostgreSql,
-    /// The Trino client protocol (and the agent API, which runs on it).
-    Trino,
-}
-
 impl AnalyzerContext {
     /// Construct an empty context.
     pub fn new() -> Self {
@@ -983,7 +1000,9 @@ impl Analyzer {
     }
 
     /// Build the production pipeline. Runs [`TypeCoercion`] →
-    /// [`PredicatePushdown`] → [`JoinReorder`]. Pushdown precedes
+    /// [`OuterToInnerJoin`] → [`PredicatePushdown`] → [`JoinReorder`].
+    /// [`OuterToInnerJoin`] comes before every pass that treats inner
+    /// joins in a way of its own. Pushdown precedes
     /// JoinReorder so the cost-based DP sees post-pushdown leaf
     /// cardinalities (e.g., `WHERE r_name = 'AMERICA'` collapses
     /// `region` from 5 rows to 1 before the reorder picks an order).
@@ -995,21 +1014,24 @@ impl Analyzer {
     pub fn default_pipeline() -> Self {
         // Pipeline ordering:
         //   1. TypeCoercion              — align operand types
-        //   2. PredicatePushdown         — push filters down so
+        //   2. OuterToInnerJoin          — an outer join whose NULL-filled
+        //                                   rows are dropped above it is an
+        //                                   inner join for all later passes
+        //   3. PredicatePushdown         — push filters down so
         //                                   JoinReorder sees post-pushdown
         //                                   leaf cardinalities
-        //   3. SemiJoinToInnerJoin       — when right side is unique on
+        //   4. SemiJoinToInnerJoin       — when right side is unique on
         //                                   right_key (Q18 GROUP BY),
         //                                   collapse SemiJoin → InnerJoin
         //                                   so the new Inner can join the
-        //                                   reorder chain in step 4
-        //   4. JoinReorder               — cost-based Selinger DP on the
+        //                                   reorder chain in step 5
+        //   5. JoinReorder               — cost-based Selinger DP on the
         //                                   (now possibly enlarged) inner-
         //                                   join chain
-        //   5. SemiJoinBuildOneSide      — after JoinReorder: an inner join
+        //   6. SemiJoinBuildOneSide      — after JoinReorder: an inner join
         //                                   in a semi or anti join build with
         //                                   one side read becomes a semi join
-        //   6. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
+        //   7. SemiJoinDedupBuild        — after MinimalJoinCarry: a semi
         //                                   or anti join build that reads a
         //                                   join becomes the distinct rows
         //                                   of the columns the join reads
@@ -1026,6 +1048,7 @@ impl Analyzer {
         // residual probe gets a separate optimisation.
         let mut passes: Vec<Box<dyn AnalysisPass>> = vec![
             Box::new(TypeCoercion::new()),
+            Box::new(OuterToInnerJoin::new()),
             Box::new(PredicatePushdown::new()),
             Box::new(SemiJoinReduction::new()),
             Box::new(EagerAggregation::new()),
@@ -1051,12 +1074,12 @@ impl Analyzer {
             Box::new(AssignDynamicFilterIds::new()),
         ];
         if narrow_keys_enabled() {
-            passes.insert(1, Box::new(NarrowKeys::new()));
+            passes.insert(2, Box::new(NarrowKeys::new()));
             if narrow_decimals_enabled() {
-                passes.insert(2, Box::new(NarrowDecimals::new()));
+                passes.insert(3, Box::new(NarrowDecimals::new()));
             }
         } else if narrow_decimals_enabled() {
-            passes.insert(1, Box::new(NarrowDecimals::new()));
+            passes.insert(2, Box::new(NarrowDecimals::new()));
         }
         Self::new(passes)
     }

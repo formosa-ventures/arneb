@@ -175,11 +175,13 @@ fn recurse_children<F: FnMut(LogicalPlan) -> LogicalPlan>(
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(f(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -271,9 +273,9 @@ fn recurse_children<F: FnMut(LogicalPlan) -> LogicalPlan>(
             table,
             source: Box::new(f(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(f(*plan)),
         },
         L::TableScan { .. }

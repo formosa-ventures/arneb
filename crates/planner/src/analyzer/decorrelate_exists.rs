@@ -644,11 +644,13 @@ where
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(f(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -740,9 +742,9 @@ where
             table,
             source: Box::new(f(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(f(*plan)),
         },
     }

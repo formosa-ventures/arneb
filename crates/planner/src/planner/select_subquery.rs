@@ -572,6 +572,7 @@ impl QueryPlanner<'_> {
                     ast::Expr::Cast {
                         expr: Box::new(col.clone()),
                         data_type: DataType::Int32,
+                        length: None,
                         span,
                     },
                     Some(info.data_type.clone()),
@@ -660,6 +661,7 @@ impl QueryPlanner<'_> {
                 Some(data_type) => ast::Expr::Cast {
                     expr: Box::new(carrier),
                     data_type: data_type.clone(),
+                    length: None,
                     span,
                 },
                 None => carrier,
@@ -797,7 +799,7 @@ fn query_clause_exprs(query: &ast::Query) -> Vec<&ast::Expr> {
             }
         }
         out.extend(body.selection.as_deref());
-        out.extend(&body.group_by);
+        out.extend(body.group_by.iter().flat_map(ast::GroupingElement::exprs));
         out.extend(body.having.as_deref());
     }
     out.extend(query.order_by.iter().map(|o| &o.expr));

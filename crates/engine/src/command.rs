@@ -1,6 +1,6 @@
-//! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `INSERT INTO` and
-//! `DELETE FROM`, run against the target catalog's connector through its
-//! [`DDLProvider`]. A source query (`INSERT ... SELECT`, CTAS) runs through
+//! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `CREATE VIEW`,
+//! `DROP VIEW`, `INSERT INTO` and `DELETE FROM`, run against the target
+//! catalog's connector through its [`DDLProvider`]. A source query (`INSERT ... SELECT`, CTAS) runs through
 //! the same pipeline as any query.
 //!
 //! The result is a [`CommandExec`]: pgwire answers it with a command tag
@@ -218,8 +218,11 @@ async fn run(
                     CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
                     CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
                     _ => PlanError::TableNotFound(name.to_string()),
-                })?
-                .schema();
+                })?;
+            if target.view().is_some() {
+                return Err(arneb_connectors::relation_errors::is_a_view(&name).into());
+            }
+            let target = target.schema();
             let (_, batches) = Box::pin(run_source(*source)).await?;
             let batches = batches
                 .into_iter()
@@ -232,6 +235,13 @@ async fn run(
             table: name, keep, ..
         } => {
             let (provider, table) = writable(&name, catalogs, connectors, "DELETE")?;
+            // Before the rows that stay are read, through the view.
+            let target = catalogs
+                .resolve_table_for(&name, TablePrivilege::Delete, "delete from")
+                .await;
+            if target.is_ok_and(|target| target.view().is_some()) {
+                return Err(arneb_connectors::relation_errors::is_a_view(&name).into());
+            }
             let rows = match keep {
                 None => provider.delete_from(&table, None)?,
                 Some(keep) => {
@@ -262,11 +272,19 @@ async fn run(
             };
             done("DELETE", Some(rows))
         }
-        LogicalPlan::CreateView { .. } | LogicalPlan::DropView { .. } => {
-            Err(ExecutionError::InvalidOperation(
-                "CREATE VIEW and DROP VIEW are not supported yet".to_string(),
-            )
-            .into())
+        // Planning the query checked it; it runs when the view is read.
+        LogicalPlan::CreateView { name, view, .. } => {
+            let (provider, name) = writable(&name, catalogs, connectors, "CREATE VIEW")?;
+            provider.create_view(&name, view.definition, view.or_replace)?;
+            done("CREATE VIEW", None)
+        }
+        LogicalPlan::DropView { name, if_exists } => {
+            let (provider, name) = writable(&name, catalogs, connectors, "DROP VIEW")?;
+            match provider.drop_view(&name) {
+                Err(ConnectorError::TableNotFound(_)) if if_exists => {}
+                result => result?,
+            }
+            done("DROP VIEW", None)
         }
         _ => Err(ExecutionError::InvalidOperation("not a DDL or DML statement".to_string()).into()),
     }

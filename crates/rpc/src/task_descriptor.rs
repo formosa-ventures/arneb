@@ -61,16 +61,19 @@ pub struct TaskDescriptor {
     #[serde(default = "default_scan_task_count")]
     pub scan_task_count: usize,
     /// q21 SF30 silent-truncation fix (2026-06-12): when `true`, this task's
-    /// CONSUMER is a must-drain operator (join / aggregate / sort / …) that
-    /// never legitimately stops reading mid-stream. If the consumer's receiver
-    /// is dropped while this producer still has rows (an upstream stall/reset
-    /// under SF30 load), returning `Ok` would SILENTLY truncate the partition →
-    /// wrong results (q21 returned ~62/100 wrong suppliers, non-deterministic).
-    /// With `must_drain` the producer fails loud (the query errors, like q18's
-    /// broken pipe) instead. `false` (the default) for producers feeding a
-    /// `Limit`-rooted consumer or the coordinator's gather, where an early
-    /// consumer-drop is a legitimate `LIMIT` short-circuit. Computed by the
-    /// coordinator via `arneb_planner::LogicalPlan::may_stop_input_early`.
+    /// CONSUMER reads this output to its end, whatever happens above it: no
+    /// `LIMIT` reads from it, or an operator that reads its whole input before
+    /// it returns a row (a sort, an aggregate, the build side of a join) stands
+    /// between them. If the consumer's receiver is dropped while this producer
+    /// still has rows (an upstream stall/reset under SF30 load), returning `Ok`
+    /// would SILENTLY truncate the partition → wrong results (q21 returned
+    /// ~62/100 wrong suppliers, non-deterministic). With `must_drain` the
+    /// producer fails loud (the query errors, like q18's broken pipe) instead.
+    /// `false` (the default) when the consumer may stop reading early: a
+    /// `LIMIT` in it has enough rows, or a `LIMIT` in a fragment above has and
+    /// the consumer, whose own reader is gone, streams from this output (the
+    /// probe side of a join). Decided per exchange, not per consumer, by the
+    /// coordinator via `arneb_planner::LogicalPlan::may_stop_exchange_early`.
     #[serde(default)]
     pub must_drain: bool,
     /// runtime-config: the coordinator's catalog set the query was planned

@@ -802,6 +802,8 @@ export interface components {
             uri?: string;
             user?: string;
             warehouse?: string;
+            /** @description `iceberg`: allow writes to the catalog's tables (default `false`). */
+            writes_enabled?: boolean;
         };
         Cluster: {
             max_queued_queries: number;

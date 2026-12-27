@@ -816,6 +816,7 @@ async fn walk_plan_level(
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => {
@@ -823,6 +824,7 @@ async fn walk_plan_level(
             Ok(LogicalPlan::RollupAggregate {
                 input: Box::new(input),
                 group_by,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             })

@@ -396,7 +396,8 @@ pub enum DataErrorKind {
     /// A number does not fit the target type (a narrowing cast, an
     /// arithmetic overflow). pgwire `22003`, Trino `NUMERIC_VALUE_OUT_OF_RANGE`.
     NumericValueOutOfRange,
-    /// A string is not a valid number or boolean. pgwire `22P02`, Trino
+    /// A string is not a valid number or boolean, or the text of a value is
+    /// longer than the `VARCHAR(n)` it is cast to. pgwire `22P02`, Trino
     /// `INVALID_CAST_ARGUMENT`.
     InvalidTextRepresentation,
     /// A string is not a valid date, time or timestamp. pgwire `22007`,

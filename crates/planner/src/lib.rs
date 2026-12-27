@@ -41,7 +41,7 @@ pub use plan::{
     map_get_field, map_get_field_ref, null_extend, simple_column_projection_indices,
     try_map_array_contains, try_map_array_contains_ref, try_map_array_element,
     try_map_array_element_ref, try_map_get_field, try_map_get_field_ref, DynamicFilterConsumer,
-    DynamicFilterProducer, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind,
+    DynamicFilterProducer, JoinCondition, LogicalPlan, NewView, PlanExpr, SortExpr, SrfKind,
     WindowFunctionDef,
 };
 pub use planner::{QueryPlanner, APPROX_DISTINCT_MAX_ERROR, APPROX_DISTINCT_MIN_ERROR};

@@ -78,6 +78,8 @@ impl ArnebError {
                 // server): retryable, and not 08xxx, which drivers read as
                 // the client connection itself having failed.
                 PlanError::SourceUnavailable(_) => "58030",
+                // invalid_object_definition
+                PlanError::View(_) => "42P17",
                 _ => "42P01",
             },
             // A query over its memory limit is `out_of_memory`, which clients
@@ -90,6 +92,7 @@ impl ArnebError {
             // A table that cannot be written: read_only_sql_transaction, the
             // class PostgreSQL uses for writes refused as read-only.
             ArnebError::Connector(ConnectorError::ReadOnly(_)) => "25006",
+            ArnebError::Connector(ConnectorError::WrongObjectType(_)) => "42809",
             ArnebError::Connector(_) => "58030",
             ArnebError::Catalog(CatalogError::AccessDenied(_)) => "42501",
             ArnebError::Catalog(CatalogError::Unavailable(_)) => "58030",
@@ -251,6 +254,13 @@ pub enum PlanError {
         location: Option<Location>,
     },
 
+    /// A view that cannot be created as written, or no longer read: its
+    /// query fails or gives other columns than when it was created. The
+    /// message names the view. It has no location: a position would be in
+    /// the view's stored query, not in the statement.
+    #[error("{0}")]
+    View(String),
+
     /// A source the query reads could not be asked about a table (e.g. its
     /// metastore is unreachable). Not a missing table and not an engine
     /// bug: clients see it as an external failure to retry.
@@ -287,6 +297,7 @@ impl PlanError {
             | PlanError::ParameterTypeConflict { location, .. } => *location,
             PlanError::TableNotFound(_)
             | PlanError::AccessDenied(_)
+            | PlanError::View(_)
             | PlanError::SourceUnavailable(_)
             | PlanError::Files(_)
             | PlanError::InternalError(_) => None,
@@ -412,6 +423,9 @@ pub enum DataErrorKind {
     /// A floating-point NaN cast to an integer type. pgwire `22003`, as
     /// PostgreSQL reports `'NaN'::float8::int`; Trino `INVALID_CAST_ARGUMENT`.
     NanToInteger,
+    /// A function argument outside its domain, such as `NTILE(0)`. pgwire
+    /// `22023`, Trino `INVALID_FUNCTION_ARGUMENT`.
+    InvalidFunctionArgument,
 }
 
 impl DataErrorKind {
@@ -457,6 +471,7 @@ impl DataErrorKind {
             Self::InvalidDatetimeFormat => "22007",
             Self::DivisionByZero => "22012",
             Self::NotNullViolation => "23502",
+            Self::InvalidFunctionArgument => "22023",
         }
     }
 
@@ -469,6 +484,7 @@ impl DataErrorKind {
             Self::DivisionByZero => "division-by-zero",
             Self::NanToInteger => "nan-to-integer",
             Self::NotNullViolation => "not-null-violation",
+            Self::InvalidFunctionArgument => "invalid-function-argument",
         }
     }
 
@@ -481,6 +497,7 @@ impl DataErrorKind {
             Self::DivisionByZero,
             Self::NanToInteger,
             Self::NotNullViolation,
+            Self::InvalidFunctionArgument,
         ]
         .into_iter()
         .find(|kind| kind.tag() == tag)
@@ -520,6 +537,11 @@ pub enum ConnectorError {
     /// message names the table and what to do instead.
     #[error("{0}")]
     ReadOnly(String),
+
+    /// The statement is for a table and the name is a view's, or the other
+    /// way round. The message names the object and what it is.
+    #[error("{0}")]
+    WrongObjectType(String),
 }
 
 /// Errors from the catalog system.

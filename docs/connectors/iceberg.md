@@ -65,6 +65,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
+| `writes_enabled` | no | Allow writes to the catalog's tables (default `false`). Writes are being built ([#640](https://github.com/formosa-ventures/arneb/issues/640)): this version accepts the setting, but the tables are still read-only |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.

@@ -25,7 +25,7 @@ The SQL parser SHALL recognize `DROP VIEW name` and `DROP VIEW IF EXISTS name` s
 - **THEN** the parser produces a DropView AST node with `if_exists` flag set to true.
 
 ### Requirement: Register view in catalog
-The execution engine SHALL store the view definition (name, SQL, and pre-planned logical plan) in the catalog's view registry.
+The execution engine SHALL store the view definition (SQL, dialect, the catalog and schema its unqualified names are looked up in, and its columns) with the connector that owns the schema.
 
 #### Scenario: View created successfully
 - **WHEN** `CREATE VIEW v AS SELECT id, name FROM users` is executed
@@ -40,7 +40,7 @@ The execution engine SHALL store the view definition (name, SQL, and pre-planned
 - **THEN** the existing view definition is replaced.
 
 ### Requirement: Resolve view references during planning
-The query planner SHALL recognize view names in FROM clauses and substitute the view's logical plan.
+The query planner SHALL recognize view names in FROM clauses and substitute the plan of the view's query, planned with the definition's catalog, schema and dialect and the reader's access rights. A query that no longer gives the view's columns SHALL fail as stale, and a view SHALL NOT read itself.
 
 #### Scenario: Query a view
 - **WHEN** `SELECT * FROM active_users` is executed and "active_users" is a registered view

@@ -207,11 +207,13 @@ fn recurse_children(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> Logi
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(rewrite(*input, alloc)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -304,9 +306,9 @@ fn recurse_children(plan: LogicalPlan, alloc: &DynamicFilterIdAllocator) -> Logi
             table,
             source: Box::new(rewrite(*source, alloc)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(rewrite(*plan, alloc)),
         },
         L::CreateTable { .. } | L::DropTable { .. } | L::DeleteFrom { .. } | L::DropView { .. } => {
@@ -852,6 +854,7 @@ mod tests {
         LogicalPlan::RollupAggregate {
             input,
             group_by,
+            grouping_sets: vec![vec![0], vec![]],
             aggr_exprs,
             schema,
         }

@@ -63,15 +63,20 @@ Views are non-materialized. They are expanded inline at planning time on every q
 
 ### View Storage
 
-Views are stored in the catalog as:
+A view is stored by the connector that owns the schema (`DDLProvider::create_view` / `drop_view`) and found like a table: `SchemaProvider::table` returns a provider whose `TableProvider::view` is set, and `SchemaProvider::views` lists them. What is stored is the SQL, not a plan, so it can be kept on disk and follows the tables as they change:
 
 ```rust
 struct ViewDefinition {
-    name: String,
-    sql: String,           // Original SQL for display
-    plan: LogicalPlan,     // Pre-planned logical plan for substitution
+    sql: String,
+    catalog: String,             // where unqualified names are looked up
+    schema: String,
+    dialect: SqlDialect,
+    columns: Vec<ColumnInfo>,    // fixed at creation; others make it stale
+    query_columns: Vec<String>,  // the query's own names, under a column list
 }
 ```
+
+Reading a view plans its SQL with a planner of its own (`planner/views.rs`): the definition's catalog, schema and dialect, the reader's user and access rules (`SECURITY INVOKER`), and none of the statement's `WITH` queries.
 
 ## Planning Phase
 

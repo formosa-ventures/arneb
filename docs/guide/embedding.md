@@ -95,7 +95,11 @@ analytics.arneb/
   and arrays included.
 - **Not kept.** Tables from `register_batches` and the files from
   `register_parquet` and `register_csv` last as long as the connection; they
-  share names with the database's tables. Views are not supported yet.
+  share names with the database's tables.
+- **Views.** `CREATE VIEW` is kept in the manifest. A view over a table that
+  is not kept (above) fails after a reopen until that table is registered
+  again. A database with views has format version 2, which Arneb 0.3.6
+  refuses to open; without views it stays at version 1.
 - **Refused.** A path that is a file, a non-empty directory without a
   manifest, and a manifest from a newer database format. A read-only open
   never creates a database.

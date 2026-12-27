@@ -3,14 +3,14 @@
 //!
 //! ```text
 //! analytics.arneb/
-//!   manifest.json             the committed state: tables, columns, files
+//!   manifest.json             the committed state: tables, columns, files, views
 //!   lock                      held while a connection has the database open
 //!   data/<table>-<id>/<n>.parquet
 //! ```
 //!
 //! **Commits.** Every write (`CREATE TABLE`, CTAS, `INSERT`, `DELETE`,
-//! `DROP TABLE`) first writes its new Parquet file, if any, and syncs it;
-//! then writes the next manifest to `manifest.json.tmp`, syncs it, and
+//! `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`) first writes its new Parquet
+//! file, if any, and syncs it; then writes the next manifest to `manifest.json.tmp`, syncs it, and
 //! renames it over `manifest.json`. The rename is the commit: until it, the
 //! previous manifest is the database, so a crash leaves either the old
 //! state or the new one, never a table without its rows. Files no manifest
@@ -42,9 +42,10 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use arneb_catalog::{TableProvider, TableStatistics};
+use arneb_catalog::{TableProvider, TableStatistics, ViewDefinition};
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_connectors::relation_errors::{is_a_table, is_a_view, view_exists, view_not_found};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -61,8 +62,12 @@ const LOCK: &str = "lock";
 const DATA: &str = "data";
 /// What [`Manifest::format`] says.
 const FORMAT: &str = "arneb-database";
-/// The manifest layout this build reads and writes.
-const FORMAT_VERSION: u32 = 1;
+/// The newest manifest layout this build reads and writes: 2 added views.
+const FORMAT_VERSION: u32 = 2;
+/// The layout of a database without views. Builds that only know this one
+/// would drop the views at their next write, so they must refuse a database
+/// that has some; one that has none stays open to them.
+const FORMAT_VERSION_WITHOUT_VIEWS: u32 = 1;
 /// [`DbTable`]'s property listing the files it was read from (a JSON
 /// array of their paths relative to the database): what `DELETE ... WHERE`
 /// read, checked when it commits.
@@ -78,17 +83,43 @@ struct Manifest {
     /// The next number for a table directory or a data file.
     next_id: u64,
     tables: BTreeMap<String, TableEntry>,
+    /// No name is both here and in `tables`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    views: BTreeMap<String, ViewDefinition>,
 }
 
 impl Manifest {
     fn empty() -> Self {
         Self {
             format: FORMAT.to_string(),
-            format_version: FORMAT_VERSION,
+            format_version: FORMAT_VERSION_WITHOUT_VIEWS,
             version: 0,
             next_id: 1,
             tables: BTreeMap::new(),
+            views: BTreeMap::new(),
         }
+    }
+
+    /// The table `table`, or why a statement for a table cannot have it.
+    fn table(&self, table: &TableReference) -> Result<&TableEntry, ConnectorError> {
+        self.tables.get(&table.table).ok_or_else(|| {
+            if self.views.contains_key(&table.table) {
+                is_a_view(table)
+            } else {
+                not_found(table)
+            }
+        })
+    }
+
+    /// Fails when a table or a view has the name of `new`.
+    fn check_free(&self, new: &TableReference) -> Result<(), ConnectorError> {
+        if self.tables.contains_key(&new.table) {
+            return Err(exists(new));
+        }
+        if self.views.contains_key(&new.table) {
+            return Err(view_exists(new));
+        }
+        Ok(())
     }
 
     fn take_id(&mut self) -> u64 {
@@ -253,7 +284,7 @@ impl Database {
                         manifest.format_version
                     ));
                 }
-                if manifest.format_version != FORMAT_VERSION {
+                if manifest.format_version < FORMAT_VERSION_WITHOUT_VIEWS {
                     return Err(format!(
                         "{shown}: {MANIFEST} has an unknown database format {}",
                         manifest.format_version
@@ -304,8 +335,32 @@ impl Database {
         self.state().version
     }
 
+    /// The names of its tables and views.
     pub(crate) fn table_names(&self) -> Vec<String> {
-        self.state().tables.keys().cloned().collect()
+        let state = self.state();
+        state
+            .tables
+            .keys()
+            .chain(state.views.keys())
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn has_view(&self, name: &str) -> bool {
+        self.state().views.contains_key(name)
+    }
+
+    /// The view `name` as last committed.
+    pub(crate) fn view(&self, name: &str) -> Option<Arc<ViewDefinition>> {
+        self.state().views.get(name).cloned().map(Arc::new)
+    }
+
+    pub(crate) fn views(&self) -> HashMap<String, Arc<ViewDefinition>> {
+        self.state()
+            .views
+            .iter()
+            .map(|(name, view)| (name.clone(), Arc::new(view.clone())))
+            .collect()
     }
 
     pub(crate) fn has_table(&self, name: &str) -> bool {
@@ -396,6 +451,11 @@ impl Database {
             return Ok(out);
         }
         next.version += 1;
+        next.format_version = if next.views.is_empty() {
+            FORMAT_VERSION_WITHOUT_VIEWS
+        } else {
+            FORMAT_VERSION
+        };
         #[cfg(test)]
         let fail = self
             .fail_next_commit
@@ -517,9 +577,7 @@ impl Database {
         batches: Vec<RecordBatch>,
     ) -> Result<u64, ConnectorError> {
         self.write(|db, manifest| {
-            if manifest.tables.contains_key(&table.table) {
-                return Err(exists(table));
-            }
+            manifest.check_free(table)?;
             let mut entry = Self::new_entry(manifest, &table.table, columns);
             let mut rows = 0;
             if let Some(file) =
@@ -535,11 +593,37 @@ impl Database {
 
     pub(crate) fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
         self.write(|_, manifest| {
+            manifest.table(table)?;
+            manifest.tables.remove(&table.table);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn create_view(
+        &self,
+        name: &TableReference,
+        view: ViewDefinition,
+        or_replace: bool,
+    ) -> Result<(), ConnectorError> {
+        self.write(|_, manifest| {
+            if !(or_replace && manifest.views.contains_key(&name.table)) {
+                manifest.check_free(name)?;
+            }
+            manifest.views.insert(name.table.clone(), view);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn drop_view(&self, name: &TableReference) -> Result<(), ConnectorError> {
+        self.write(|_, manifest| {
+            if manifest.tables.contains_key(&name.table) {
+                return Err(is_a_table(name));
+            }
             manifest
-                .tables
-                .remove(&table.table)
+                .views
+                .remove(&name.table)
                 .map(|_| ())
-                .ok_or_else(|| not_found(table))
+                .ok_or_else(|| view_not_found(name))
         })
     }
 
@@ -549,10 +633,7 @@ impl Database {
         batches: Vec<RecordBatch>,
     ) -> Result<u64, ConnectorError> {
         self.write(|db, manifest| {
-            let entry = manifest
-                .tables
-                .get(&table.table)
-                .ok_or_else(|| not_found(table))?;
+            let entry = manifest.table(table)?;
             let (dir, columns) = (entry.dir.clone(), entry.columns.clone());
             let Some(file) = db.write_file(manifest, &table.table, &dir, &columns, batches)? else {
                 return Ok(0);
@@ -613,10 +694,7 @@ impl Database {
         batches: Vec<RecordBatch>,
     ) -> Result<u64, ConnectorError> {
         self.write_if_changed(|db, manifest| {
-            let entry = manifest
-                .tables
-                .get(&table.table)
-                .ok_or_else(|| not_found(table))?;
+            let entry = manifest.table(table)?;
             if read.is_some_and(|read| read != entry.files_token()) {
                 return Err(ConnectorError::WriteError(format!(
                     "table {} changed while the statement was reading it (another \
@@ -843,6 +921,7 @@ mod tests {
             "DROP TABLE t",
             "CREATE TABLE u AS SELECT 1 AS y",
             "CREATE TABLE v (z INTEGER)",
+            "CREATE VIEW v AS SELECT 1 AS z",
         ] {
             fail_next_commit(&conn);
             let err = conn.sql(statement).await.unwrap_err().to_string();
@@ -1025,9 +1104,9 @@ mod tests {
                 &format!("\"format_version\": {format_version},"),
             )
         };
-        let err = open_with_manifest(with(2).as_bytes());
+        let err = open_with_manifest(with(3).as_bytes());
         assert!(err.contains("written by a newer Arneb"), "{err}");
-        assert!(err.contains("database format 2"), "{err}");
+        assert!(err.contains("database format 3"), "{err}");
         let err = open_with_manifest(with(0).as_bytes());
         assert!(err.contains("unknown database format 0"), "{err}");
     }

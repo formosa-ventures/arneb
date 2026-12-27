@@ -280,14 +280,20 @@ async fn handle_pg_class(catalog_manager: &CatalogManager) -> MetaResult {
             for schema_name in catalog_manager.visible_schema_names(&cat_name).await {
                 let ns_oid = pg_oid::namespace_oid(&cat_name, &schema_name);
                 if let Some(schema) = catalog.schema(&schema_name).await {
+                    let views = schema.views().await;
                     for table_name in catalog_manager
                         .visible_table_names(&cat_name, &schema_name)
                         .await
                     {
+                        let kind = if views.contains_key(&table_name) {
+                            "v"
+                        } else {
+                            "r"
+                        };
                         oids.push(pg_oid::relation_oid(&cat_name, &schema_name, &table_name));
                         relnames.push(table_name.clone());
                         relnamespaces.push(ns_oid);
-                        relkinds.push("r".to_string());
+                        relkinds.push(kind.to_string());
                         let ncols = schema
                             .table(&table_name)
                             .await
@@ -421,15 +427,20 @@ async fn handle_info_tables(catalog_manager: &CatalogManager) -> MetaResult {
     for cat_name in catalog_manager.visible_catalog_names() {
         if let Some(catalog) = catalog_manager.catalog(&cat_name) {
             for schema_name in catalog_manager.visible_schema_names(&cat_name).await {
-                if catalog.schema(&schema_name).await.is_some() {
+                if let Some(schema) = catalog.schema(&schema_name).await {
+                    let views = schema.views().await;
                     for table_name in catalog_manager
                         .visible_table_names(&cat_name, &schema_name)
                         .await
                     {
                         catalogs.push(cat_name.clone());
                         schemas.push(schema_name.clone());
+                        types.push(if views.contains_key(&table_name) {
+                            "VIEW".to_string()
+                        } else {
+                            "BASE TABLE".to_string()
+                        });
                         tables.push(table_name);
-                        types.push("BASE TABLE".to_string());
                     }
                 }
             }

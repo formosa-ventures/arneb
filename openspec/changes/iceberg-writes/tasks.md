@@ -2,10 +2,10 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 1. Write interface
 
-- [ ] 1.1 `TableWriteProvider` and its handle, file description and commit outcome types; optional method on `ConnectorFactory`
-- [ ] 1.2 `writes_enabled` in `CatalogConfig`: validation, startup log, state store, manage API
-- [ ] 1.3 `QueryCoordinator::execute_once` awaits `BatchSink::ready` without holding the sink lock across the await
-- [ ] 1.4 Tests: slow sink stays bounded in distributed mode; worker loss while waiting; `COPY` and memory tables unchanged
+- [x] 1.1 `TableWriteProvider` and its handle, file description and commit outcome types; optional method on `ConnectorFactory`
+- [x] 1.2 `writes_enabled` in `CatalogConfig`: validation, startup log, state store, manage API
+- [x] 1.3 `QueryCoordinator::execute_once` awaits `BatchSink::ready`, behind an async lock that a dropped run releases
+- [x] 1.4 Tests: slow sink stays bounded in distributed mode; worker loss while waiting; `COPY` and memory tables unchanged
 
 ## 2. Manifest writers
 

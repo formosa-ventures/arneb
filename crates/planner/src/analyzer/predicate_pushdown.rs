@@ -177,11 +177,13 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(push_down(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -305,9 +307,9 @@ fn push_down(plan: LogicalPlan) -> LogicalPlan {
             table,
             source: Box::new(push_down(*source)),
         },
-        L::CreateView { name, sql, plan } => L::CreateView {
+        L::CreateView { name, view, plan } => L::CreateView {
             name,
-            sql,
+            view,
             plan: Box::new(push_down(*plan)),
         },
         // Leaves pass through unchanged.
@@ -2791,6 +2793,7 @@ mod tests {
             let rollup = LogicalPlan::RollupAggregate {
                 input: Box::new(scan("t", &["a", "b", "v"])),
                 group_by: vec![col("b", 1)],
+                grouping_sets: vec![vec![0], vec![]],
                 aggr_exprs: vec![sum(col("v", 2))],
                 schema: vec![int("b"), int("s")],
             };

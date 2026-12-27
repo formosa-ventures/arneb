@@ -58,19 +58,52 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
 - A `DELETE` with a condition reads the rows to keep, empties the table and
   writes them back. A row another session inserts in between is lost,
   without an error, so don't run it alongside other writers to the table.
-- `CREATE VIEW` and `DROP VIEW` are parsed but not supported yet.
+
+### Views
+
+`CREATE [OR REPLACE] VIEW name [(columns)] AS query` stores a query under a
+name, and `DROP VIEW [IF EXISTS] name` removes it, in the same catalogs that
+take `CREATE TABLE`. The query may read any catalog:
+
+```sql
+CREATE VIEW memory.default.big_orders AS
+SELECT o_orderkey, o_totalprice FROM datalake.tpch.orders WHERE o_totalprice > 400000;
+
+SELECT count(*) FROM memory.default.big_orders;
+```
+
+- A view holds no rows: its query runs each time the view is read, as part
+  of the statement that reads it. Views may read other views.
+- Unqualified names in the query are looked up in the catalog and schema the
+  session used when it created the view, whoever reads it later.
+- A view keeps the columns it was created with. When a table under it
+  changes so that the query gives other columns (a `SELECT *` over a table
+  that gained one), reading the view fails with `view ... is stale` until
+  `CREATE OR REPLACE VIEW` runs again.
+- Creating or dropping a view needs `OWNERSHIP` on it. Reading one needs
+  `SELECT` on the view **and** on every table it reads: a view does not give
+  access to a table its reader may not read (`SECURITY INVOKER` in Trino and
+  PostgreSQL, where the owner's rights are the default).
+- Dropping a table leaves the views that read it, which then fail.
+- `INSERT` and `DELETE` do not write through a view. Materialized and
+  temporary views, `IF NOT EXISTS` and view options are refused.
+- `information_schema.tables` and `views`, `pg_class`, `pg_views` and Trino's
+  `system.jdbc.tables` list views.
+- Like its tables, the views of a server's memory catalog are gone when the
+  server stops. A [database on disk](/guide/embedding#databases-on-disk)
+  keeps them.
 
 ## Query Capabilities
 
 Arneb supports the following query features:
 
 - **Joins**: INNER, LEFT, RIGHT, FULL OUTER, CROSS, and semi-joins
-- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP(...)` with `GROUPING(...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
+- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` and `GENERATE_SUBSCRIPTS` in the SELECT list, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
 - **CTEs**: Common Table Expressions via `WITH` clauses
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
-- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, and aggregate window functions with PARTITION BY and ORDER BY, plus the `ROWS UNBOUNDED PRECEDING` frame
+- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus frames up to the current row or over the whole partition — see [Window Functions](/sql/advanced#window-functions)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
 - **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column)
 
@@ -138,6 +171,7 @@ evaluates it. [`TRY`](/sql/functions#try) turns any of these into `NULL`.
 | `22P02` | `INVALID_CAST_ARGUMENT` (9) | `CAST('abc' AS INTEGER)`, and a numeric string too large for the type, `CAST('99999999999' AS INTEGER)` (see below) |
 | `22007` | `INVALID_CAST_ARGUMENT` (9) | `CAST('2024-13-45' AS DATE)` |
 | `22012` | `DIVISION_BY_ZERO` (8) | `x / 0`, `x % 0` on integers |
+| `22023` | `INVALID_FUNCTION_ARGUMENT` (7) | `NTILE(0)`, a negative or NULL `offset` of `LAG` / `LEAD` |
 
 A string that is a number too large for the target type is `22P02` here,
 where PostgreSQL reports `22003`. The cast library gives the same error for a

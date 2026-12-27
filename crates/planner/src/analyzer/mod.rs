@@ -23,6 +23,7 @@ use std::sync::Arc;
 use arneb_common::error::PlanError;
 use arneb_common::stack::{with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
+pub use arneb_common::SqlDialect;
 use arneb_sql_parser::ast;
 
 use crate::cost::CatalogStats;
@@ -479,6 +480,33 @@ pub fn is_volatile_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("random") || name.eq_ignore_ascii_case("rand")
 }
 
+/// Result type of `LAG` / `LEAD` over `args` (value, offset, default): the
+/// value's type, or the type a CASE with the value and the default as its
+/// arms has.
+pub(crate) fn lag_type(args: &[PlanExpr], schema: &[ColumnInfo]) -> DataType {
+    let ty = match args {
+        [value, _, default] => plan_expr_type(&lag_case(value.clone(), default.clone()), schema),
+        [value, ..] => plan_expr_type(value, schema),
+        [] => None,
+    };
+    ty.unwrap_or(DataType::Null)
+}
+
+/// A CASE whose arms are the value and the default of a `LAG` / `LEAD`; only
+/// its type matters.
+fn lag_case(value: PlanExpr, default: PlanExpr) -> PlanExpr {
+    let condition = PlanExpr::Literal {
+        value: ScalarValue::Boolean(true),
+        span: None,
+    };
+    PlanExpr::CaseExpr {
+        operand: None,
+        when_clauses: vec![(condition, value)],
+        else_result: Some(Box::new(default)),
+        span: None,
+    }
+}
+
 /// Minimal function return-type rules, mirroring
 /// `QueryPlanner::expr_to_column_info`. Only covers aggregates whose
 /// return type differs from the argument; scalar built-ins either
@@ -830,20 +858,6 @@ pub struct AnalyzerContext {
     /// The dialect the statement is read in. Defaults to
     /// [`SqlDialect::PostgreSql`].
     pub dialect: SqlDialect,
-}
-
-/// The client dialect a statement is planned for, where Arneb follows
-/// PostgreSQL and Trino differently. Only literal coercion depends on it
-/// today: a quoted literal compared with a `BOOLEAN` operand
-/// (`bool_col = 'f'`) is read as a boolean in PostgreSQL and is a type
-/// mismatch in Trino.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SqlDialect {
-    /// pgwire, the embedded engine and `arneb sql`.
-    #[default]
-    PostgreSql,
-    /// The Trino client protocol (and the agent API, which runs on it).
-    Trino,
 }
 
 impl AnalyzerContext {

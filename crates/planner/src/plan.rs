@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use arneb_catalog::ViewDefinition;
 use arneb_common::identifiers::StageId;
 use arneb_common::stack::{join_chain, with_planning_stack, with_room};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
@@ -912,6 +913,30 @@ impl SortExpr {
     }
 }
 
+/// What `CREATE VIEW` stores.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NewView {
+    /// The view.
+    pub definition: ViewDefinition,
+    /// `OR REPLACE`: an existing view of that name is replaced.
+    pub or_replace: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn new_view_for_tests() -> Box<NewView> {
+    Box::new(NewView {
+        definition: ViewDefinition {
+            sql: String::new(),
+            catalog: String::new(),
+            schema: String::new(),
+            dialect: Default::default(),
+            columns: Vec::new(),
+            query_columns: Vec::new(),
+        },
+        or_replace: false,
+    })
+}
+
 /// A logical query plan node.
 ///
 /// Each node represents a relational algebra operation and carries
@@ -981,11 +1006,18 @@ pub enum LogicalPlan {
         /// Output schema.
         schema: Vec<ColumnInfo>,
     },
-    /// Aggregates all ROLLUP grouping levels from one input stream.
+    /// Aggregates every grouping set of a ROLLUP, CUBE or GROUPING SETS from
+    /// one input stream.
     RollupAggregate {
         input: Box<LogicalPlan>,
+        /// The keys of all grouping sets.
         group_by: Vec<PlanExpr>,
+        /// The keys of each grouping set, as ascending positions in
+        /// `group_by`. The keys a set lacks are NULL in its rows.
+        grouping_sets: Vec<Vec<usize>>,
         aggr_exprs: Vec<PlanExpr>,
+        /// The keys, the aggregates, then one marker per key: 1 in the rows
+        /// of the sets that lack it, else 0.
         schema: Vec<ColumnInfo>,
     },
     /// Orders rows.
@@ -1157,7 +1189,8 @@ pub enum LogicalPlan {
     /// CREATE VIEW.
     CreateView {
         name: TableReference,
-        sql: String,
+        view: Box<NewView>,
+        /// The view's query, planned to check it.
         plan: Box<LogicalPlan>,
     },
     /// DROP VIEW.
@@ -1306,8 +1339,11 @@ pub struct WindowFunctionDef {
     pub partition_by: Vec<PlanExpr>,
     /// ORDER BY expressions with direction.
     pub order_by: Vec<SortExpr>,
-    /// Whether the frame ends at the current physical row.
-    pub rows_frame: bool,
+    /// The rows of the partition the function reads for each row. LAG, LEAD,
+    /// NTILE and the ranking functions read the partition whatever it says.
+    pub frame: ast::WindowFrame,
+    /// Whether LAG, LEAD, FIRST_VALUE and LAST_VALUE skip NULL values.
+    pub ignore_nulls: bool,
     /// Output column name.
     pub output_name: String,
 }
@@ -1318,10 +1354,18 @@ impl WindowFunctionDef {
     /// Trino result types of their GROUP BY form (`function_return_type`),
     /// e.g. `SUM(bigint)` → BIGINT, `SUM(decimal(p,s))` → DECIMAL(38,s),
     /// `AVG(decimal(p,s))` → DECIMAL(p,s), MIN/MAX → the argument type.
+    /// FIRST_VALUE and LAST_VALUE have the argument's type, LAG and LEAD the
+    /// common type of the value and the default.
     /// `input_schema` is the schema the arguments are evaluated against.
     pub fn output_type(&self, input_schema: &[ColumnInfo]) -> DataType {
         match self.name.to_ascii_uppercase().as_str() {
-            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "COUNT" => DataType::Int64,
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => DataType::Int64,
+            "FIRST_VALUE" | "LAST_VALUE" => self
+                .args
+                .first()
+                .and_then(|value| crate::analyzer::plan_expr_type(value, input_schema))
+                .unwrap_or(DataType::Null),
+            "LAG" | "LEAD" => crate::analyzer::lag_type(&self.args, input_schema),
             // Same Trino result types as the GROUP BY form; WindowExec
             // evaluates them with the same accumulators.
             name => crate::analyzer::function_return_type(name, &self.args, input_schema)
@@ -1885,9 +1929,17 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             fmt_plan(input, f, indent + 1)
         }
         LogicalPlan::RollupAggregate {
-            input, group_by, ..
+            input,
+            group_by,
+            grouping_sets,
+            ..
         } => {
-            writeln!(f, "{pad}RollupAggregate: {} keys", group_by.len())?;
+            writeln!(
+                f,
+                "{pad}RollupAggregate: {} keys, {} grouping sets",
+                group_by.len(),
+                grouping_sets.len()
+            )?;
             fmt_plan(input, f, indent + 1)
         }
         LogicalPlan::Sort { input, order_by } => {

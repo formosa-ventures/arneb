@@ -299,11 +299,13 @@ fn collapse_exchange_projections(
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(collapse_exchange_projections(*input, pushed)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },
@@ -775,7 +777,8 @@ mod tests {
                 args: vec![],
                 partition_by: vec![column(0, "c1")],
                 order_by: vec![],
-                rows_frame: false,
+                frame: arneb_sql_parser::ast::WindowFrame::Range,
+                ignore_nulls: false,
                 output_name: "rn".into(),
             }],
         };

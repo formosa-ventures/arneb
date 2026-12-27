@@ -577,6 +577,24 @@ async fn another_commit_is_built_upon() {
 }
 
 #[tokio::test]
+async fn the_branch_keeps_how_long_its_snapshots_live() {
+    let env = Env::new().await;
+    let main = json!({"type": "branch", "snapshot-id": 1, "min-snapshots-to-keep": 3,
+                      "max-snapshot-age-ms": 5, "max-ref-age-ms": 7});
+    env.set(
+        "refs",
+        json!({"main": main, "audit": {"type": "tag", "snapshot-id": 1}}),
+    );
+    assert!(committed(&env.append("q").await));
+    let commits = env.catalog.commits.lock().unwrap();
+    let mut expected = main.clone();
+    expected["action"] = "set-snapshot-ref".into();
+    expected["ref-name"] = "main".into();
+    expected["snapshot-id"] = env.table()["current-snapshot-id"].clone();
+    assert_eq!(commits[0]["updates"][1], expected);
+}
+
+#[tokio::test]
 async fn files_that_no_longer_fit_are_not_committed() {
     for (field, reason) in [
         ("current-schema-id", "schema has changed"),

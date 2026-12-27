@@ -67,6 +67,9 @@ pub struct TableState {
     current_snapshot_id: Option<i64>,
     #[serde(default)]
     snapshots: Vec<SnapshotState>,
+    /// Branches and tags.
+    #[serde(default)]
+    refs: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,7 +444,7 @@ impl<'a> Attempt<'a> {
         // A table without rows has no snapshot.
         if !self.append.files.is_empty() {
             let snapshot = self.snapshot(staged).await?;
-            updates.extend(self.add_snapshot(snapshot));
+            updates.extend(self.add_snapshot(staged, snapshot));
         }
         let request = json!({
             "identifier": {"namespace": [namespace], "name": table},
@@ -543,16 +546,24 @@ impl<'a> Attempt<'a> {
                 {"type": "assert-current-schema-id", "current-schema-id": base.current_schema_id},
                 {"type": "assert-default-spec-id", "default-spec-id": base.default_spec_id},
             ],
-            "updates": self.add_snapshot(snapshot),
+            "updates": self.add_snapshot(base, snapshot),
         }))
     }
 
     /// The updates that make `snapshot` the table's current one.
-    fn add_snapshot(&self, snapshot: Value) -> [Value; 2] {
+    fn add_snapshot(&self, base: &TableState, snapshot: Value) -> [Value; 2] {
+        // The update replaces all of the branch, with how long to keep its
+        // snapshots.
+        let mut branch = match base.refs.get("main") {
+            Some(main @ Value::Object(_)) => main.clone(),
+            _ => json!({"type": "branch"}),
+        };
+        branch["action"] = "set-snapshot-ref".into();
+        branch["ref-name"] = "main".into();
+        branch["snapshot-id"] = self.snapshot_id.into();
         [
             json!({"action": "add-snapshot", "snapshot": snapshot}),
-            json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch",
-                   "snapshot-id": self.snapshot_id}),
+            branch,
         ]
     }
 

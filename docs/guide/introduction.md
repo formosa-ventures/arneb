@@ -60,14 +60,19 @@ one statement.
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
 [Prometheus metrics, a slow-query log](/guide/observability) and
-`system.runtime.queries`; [images and a Helm chart](/guide/kubernetes) on GHCR.
+`system.runtime.queries`; [images and a Helm chart](/guide/kubernetes) on GHCR,
+and [`.deb` and `.rpm` packages](/guide/install#debian-ubuntu-rhel-and-fedora-packages).
+Besides pgwire and Trino's protocol, a read-only
+[Arrow Flight SQL](/guide/clients#arrow-flight-sql) endpoint serves ADBC and
+JDBC, off by default.
 
 **Driven by agents.** Every operation is a versioned [HTTP API](/guide/http-api)
 and an [MCP](/guide/mcp) tool, with API tokens or OAuth, described by an
 [OpenAPI 3.1 document](/guide/http-api#openapi) and driven from a terminal
 with [`arneb admin`](/guide/admin-cli) or a
 [typed client](/guide/http-api#typed-clients). Agent statements can run read-only,
-under a scan-byte budget and with query tags
+with read-only API tokens, under a scan-byte budget, and with query tags and
+an audit record
 ([agent guardrails](/guide/configuration#agent-guardrails)).
 
 **Everywhere.** The same engine without a server:
@@ -87,7 +92,7 @@ under a scan-byte budget and with query tags
 | Local files | Parquet, CSV, NDJSON | Registered as tables, or read directly by path. See [File Connector](/connectors/file), [Reading Files](/sql/files) |
 | S3, GCS, Azure | Parquet, CSV, NDJSON | S3-compatible stores (MinIO, RustFS, LocalStack) included. See [Object Store](/connectors/object-store) |
 | Hive Metastore | Parquet, ORC | HMS 4.x; partitioned tables read the partitions registered in HMS. See [Hive](/connectors/hive) |
-| Iceberg (via HMS or a REST catalog) | Parquet | Read-only, current snapshot. See [Iceberg](/connectors/iceberg) |
+| Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot; `INSERT` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |

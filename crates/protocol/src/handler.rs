@@ -2,6 +2,7 @@ use arneb_engine::ParameterTemplate;
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
+use tracing::Instrument;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ExecutionError};
@@ -28,7 +29,10 @@ use crate::auth::{AuthMethod, AuthStartupHandler};
 use crate::encoding::{
     column_info_to_field_info, encode_record_batches, with_described_types, with_result_formats,
 };
+use crate::parameter_literal::{float4_literal, float_literal, signed_literal};
 use crate::session::{handle_search_path, SearchPath};
+use crate::statement::{AdvanceError, Outcome, Protocol, StatementResources, TrackedStatement};
+use arneb_scheduler::{KillSwitch, QueryState};
 use pgwire::api::portal::Format;
 
 use crate::error::{arneb_error_to_pg_error, arneb_error_to_pg_error_with_source};
@@ -108,76 +112,25 @@ impl PgWireServerHandlers for HandlerFactory {
     }
 }
 
-/// One pgwire statement's entry in the query tracker: `Queued` at receipt,
-/// `Running` once admitted, then finished or failed. Dropped before either
-/// (the client went away mid-statement) it is recorded as cancelled.
-///
-/// A kill through the tracker (manage-api D7) goes through the statement's
-/// [`arneb_scheduler::KillSwitch`], registered at receipt, before any work:
-/// it stops the work if it has not completed, and is otherwise not applied,
-/// so a statement whose work completed (a committed write included) always
-/// reports its real result.
-struct TrackedStatement(Option<Tracked>, arneb_scheduler::KillSwitch);
+// A kill after the work completes must not replace a committed write's result.
+fn start_statement(
+    engine: &arneb_engine::Engine,
+    sql: &str,
+    user: Option<String>,
+    tags: arneb_scheduler::QueryTags,
+) -> (TrackedStatement, KillSwitch) {
+    let switch = KillSwitch::new();
+    let statement = TrackedStatement::start(
+        engine,
+        Protocol::Pgwire,
+        tokio::time::Instant::now(),
+        sql,
+        user,
+        tags,
+        switch.canceller(|_: &str| {}),
+    );
 
-type Tracked = (
-    Arc<arneb_scheduler::QueryTracker>,
-    arneb_common::identifiers::QueryId,
-);
-
-impl TrackedStatement {
-    fn start(
-        tracker: &Arc<arneb_scheduler::QueryTracker>,
-        sql: &str,
-        user: Option<String>,
-        tags: arneb_scheduler::QueryTags,
-    ) -> Self {
-        let id = tracker.create_query_tagged(sql.to_string(), "pgwire", user, tags);
-        let switch = arneb_scheduler::KillSwitch::new();
-        // Nothing else to stop: the guard drops the work on the kill.
-        tracker.set_canceller(&id, switch.canceller(|_by| {}));
-        Self(Some((Arc::clone(tracker), id)), switch)
-    }
-
-    /// Run the statement's work under its kill switch: `None` when a kill
-    /// stopped it before it completed.
-    async fn guard<F: std::future::Future>(&self, work: F) -> Option<F::Output> {
-        self.1.guard(work).await
-    }
-
-    fn running(&self) {
-        if let Some((t, id)) = &self.0 {
-            let _ = t.advance_to(id, arneb_scheduler::QueryState::Running);
-        }
-    }
-
-    /// Records `rows` and marks the query finished.
-    fn finish(&mut self, rows: u64) {
-        if let Some((t, id)) = self.0.take() {
-            let _ = t.finish_query(&id, rows);
-        }
-    }
-
-    fn fail(&mut self, error: String) {
-        if let Some((t, id)) = self.0.take() {
-            let _ = t.fail_query(&id, error);
-        }
-    }
-
-    /// Killed through the tracker: record it as cancelled (a no-op when the
-    /// kill already did).
-    fn cancel(&mut self) {
-        if let Some((t, id)) = self.0.take() {
-            let _ = t.cancel_query(&id);
-        }
-    }
-}
-
-impl Drop for TrackedStatement {
-    fn drop(&mut self) {
-        if let Some((t, id)) = self.0.take() {
-            let _ = t.cancel_query(&id);
-        }
-    }
+    (statement, switch)
 }
 
 /// The query tags `client` has `SET`.
@@ -330,23 +283,26 @@ impl ConnectionHandler {
     /// Wait for an admission slot when `sql` executes a plan. The permit is
     /// held until the statement's results are produced; a full queue is
     /// `ERROR 53000`.
-    async fn admit(&self, sql: &str) -> PgWireResult<Option<arneb_scheduler::AdmissionPermit>> {
-        let Some(controller) = self.engine.admission() else {
-            return Ok(None);
-        };
-        if !needs_admission(sql) {
-            return Ok(None);
-        }
-        match controller.admit_with(|| admission_label(sql)) {
-            Ok(pending) => Ok(Some(pending.wait().await)),
-            Err(e) => Err(PgWireError::UserError(Box::new(
-                pgwire::error::ErrorInfo::new(
+    async fn admit(
+        &self,
+        sql: &str,
+        template: &str,
+        tracked: &TrackedStatement,
+    ) -> PgWireResult<StatementResources> {
+        let controller = self
+            .engine
+            .admission()
+            .filter(|_: &&arneb_scheduler::AdmissionController| needs_admission(sql));
+
+        StatementResources::acquire(controller, template, tracked.memory_pool())
+            .await
+            .map_err(|e: arneb_scheduler::AdmissionError| {
+                PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
                     "ERROR".to_owned(),
                     "53000".to_owned(),
                     e.to_string(),
-                ),
-            ))),
-        }
+                )))
+            })
     }
 
     /// Admit and execute one statement under the session's timeout,
@@ -356,6 +312,7 @@ impl ConnectionHandler {
         &self,
         client: &C,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &Arc<CatalogManager>,
     ) -> PgWireResult<
         Result<
@@ -367,20 +324,44 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let tags = session_tags(client).effective(client.metadata());
-        let mut tracked = TrackedStatement::start(self.engine.query_tracker(), sql, user, tags);
+        let label = template.unwrap_or(sql);
+
+        let (mut tracked, switch) = start_statement(
+            &self.engine,
+            label,
+            user,
+            session_tags(client).effective(client.metadata()),
+        );
+        let span = tracked.span();
+
         let work = self.with_timeout(client, async {
-            let _admission = self.admit(sql).await?;
-            tracked.running();
-            // Snapshot after admission, so the reading statement shows
-            // itself as RUNNING.
-            let runtime =
-                arneb_engine::runtime_queries::references_runtime_queries(sql).then(|| {
-                    arneb_engine::runtime_queries::runtime_catalog(
-                        self.engine.query_tracker(),
-                        catalog_manager,
-                    )
-                });
+            let mut resources = self.admit(sql, label, &tracked).await?;
+
+            // A tracker cancellation can land while the statement waits for a slot.
+            if let Err(error) = tracked.advance_to(QueryState::Running) {
+                return match error {
+                    AdvanceError::Cancelled => Err(user_cancelled()),
+                    AdvanceError::Execution(error) => Ok(Err(ArnebError::Execution(error))),
+                };
+            }
+
+            // Snapshot after admission so this statement sees itself as RUNNING.
+            // Keep its reservation through execution, alongside the operators.
+            let runtime = if arneb_engine::runtime_queries::references_runtime_queries(sql) {
+                let catalog = arneb_engine::runtime_queries::reserved_runtime_catalog(
+                    self.engine.query_tracker(),
+                    catalog_manager,
+                    resources.snapshot("pgwire-runtime-queries"),
+                );
+
+                match catalog {
+                    Ok(catalog) => Some(catalog),
+                    Err(error) => return Ok(Err(ArnebError::Execution(error))),
+                }
+            } else {
+                None
+            };
+
             let (cm, registry, executor) = match &runtime {
                 Some((cm, registry)) => (cm, registry, None),
                 None => (
@@ -389,30 +370,42 @@ impl ConnectionHandler {
                     self.engine.distributed_executor().map(|e| e.as_ref()),
                 ),
             };
-            Ok(execute_query_with_limit(
-                sql,
-                cm,
-                registry,
-                executor,
-                self.engine.memory_pool(),
-                self.engine.query_memory_limit(),
-            )
-            .await)
+
+            Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
         });
-        let Some(result) = tracked.guard(work).await else {
-            tracked.cancel();
+
+        let Some(result) = switch.guard(work).instrument(span).await else {
+            tracked.complete_with_status(Outcome::Cancelled, Some("57014"), None);
             return Err(user_cancelled());
         };
-        // The work completed: a kill from here on is not applied, so the
-        // statement reports this result, rows or committed write alike.
-        match &result {
-            Ok(Ok((_, batches))) => {
-                tracked.finish(batches.iter().map(|b| b.num_rows() as u64).sum());
+
+        let (outcome, sqlstate) = match &result {
+            Ok(Ok((_, batches))) => (
+                Outcome::Finished(
+                    batches
+                        .iter()
+                        .map(|b: &arrow::record_batch::RecordBatch| b.num_rows() as u64)
+                        .sum(),
+                ),
+                None,
+            ),
+            Ok(Err(e)) => {
+                let message = if template.is_some() {
+                    format!("bound query failed ({})", e.sqlstate())
+                } else {
+                    e.to_string()
+                };
+
+                (Outcome::Failed(message), Some(e.sqlstate()))
             }
-            Ok(Err(e)) => tracked.fail(e.to_string()),
-            // Admission refusal or statement timeout.
-            Err(e) => tracked.fail(e.to_string()),
-        }
+            Err(PgWireError::UserError(e)) => {
+                (Outcome::Failed(e.to_string()), Some(e.code.as_str()))
+            }
+
+            Err(e) => (Outcome::Failed(e.to_string()), None),
+        };
+
+        tracked.complete_with_status(outcome, sqlstate, None);
         result
     }
 
@@ -452,6 +445,7 @@ impl ConnectionHandler {
     async fn metadata(
         &self,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
     ) -> Option<crate::metadata::MetadataResult> {
@@ -481,8 +475,8 @@ impl ConnectionHandler {
             arneb_common::metrics::pg_catalog_fallback();
             tracing::warn!(
                 target: "arneb::protocol",
-                %error,
-                sql,
+                error = template.is_none().then(|| tracing::field::display(&error)),
+                sql = template.unwrap_or(sql),
                 "pg_catalog statement answered with the fixed result"
             );
             return Some(fixed);
@@ -496,6 +490,7 @@ impl ConnectionHandler {
         &self,
         client: &C,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
         let current = client.session_extensions().get::<SearchPath>();
@@ -512,7 +507,7 @@ impl ConnectionHandler {
             }
             return Some(result);
         }
-        self.metadata(sql, catalog_manager, &catalog_cache(client))
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
             .await
     }
 
@@ -565,7 +560,7 @@ impl ConnectionHandler {
 
         // Intercept metadata queries for Describe too
         match self
-            .describe_intercept(client, sql.trim(), &catalog_manager)
+            .describe_intercept(client, sql.trim(), None, &catalog_manager)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
@@ -608,6 +603,7 @@ impl ConnectionHandler {
         if portal.parameter_len() == 0 {
             return Ok(BoundPortal {
                 sql: Cow::Borrowed(sql),
+                template: None,
                 description: None,
             });
         }
@@ -642,6 +638,7 @@ impl ConnectionHandler {
 
         Ok(BoundPortal {
             sql: Cow::Owned(portal.statement.statement.bind_literals(&params)),
+            template: Some(sql),
             description,
         })
     }
@@ -683,6 +680,7 @@ impl ConnectionHandler {
         &self,
         client: &C,
         sql: &str,
+        template: Option<&str>,
         catalog_manager: &CatalogManager,
     ) -> Option<crate::metadata::MetadataResult> {
         match crate::client_tags::parse(sql) {
@@ -724,7 +722,7 @@ impl ConnectionHandler {
         {
             return Some(result);
         }
-        self.metadata(sql, catalog_manager, &catalog_cache(client))
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
             .await
     }
 }
@@ -750,7 +748,10 @@ impl SimpleQueryHandler for ConnectionHandler {
         // Intercept session commands and metadata queries (pg_catalog,
         // information_schema, version()).
         let catalog_manager = self.session_catalog(client)?;
-        if let Some(meta_result) = self.intercept(client, trimmed, &catalog_manager).await {
+        if let Some(meta_result) = self
+            .intercept(client, trimmed, None, &catalog_manager)
+            .await
+        {
             return match meta_result {
                 Ok(resp) => metadata_to_response(resp, &Format::UnifiedText).map(|r| vec![r]),
                 Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
@@ -766,7 +767,7 @@ impl SimpleQueryHandler for ConnectionHandler {
         let source = SourceFile::new("<query>", trimmed);
 
         let result = self
-            .run_statement(client, trimmed, &catalog_manager)
+            .run_statement(client, trimmed, None, &catalog_manager)
             .await?;
 
         match result {
@@ -796,6 +797,7 @@ impl SimpleQueryHandler for ConnectionHandler {
 // ---------------------------------------------------------------------------
 
 struct BoundPortal<'a> {
+    template: Option<&'a str>,
     sql: Cow<'a, str>,
     description: Option<DescribeStatementResponse>,
 }
@@ -1214,17 +1216,6 @@ fn numeric_literal(text: &str) -> Option<String> {
     }
 }
 
-/// A negative number goes in parentheses: inlined after a minus sign
-/// (`5-$1` with `$1 = -1`) it would otherwise start a `--` comment and
-/// drop the rest of the statement.
-fn signed_literal(text: String) -> String {
-    if text.starts_with('-') {
-        format!("({text})")
-    } else {
-        text
-    }
-}
-
 /// Parse at the declared precision so rounding happens once, including
 /// near the smallest subnormal and the largest finite value.
 fn parse_float<T: std::str::FromStr + Copy + Into<f64>>(text: &str, ty: &Type) -> PgWireResult<T> {
@@ -1252,29 +1243,6 @@ fn parse_float<T: std::str::FromStr + Copy + Into<f64>>(text: &str, ty: &Type) -
     }
 
     Ok(value)
-}
-
-/// SQL exponent literals are doubles. Widen exactly before printing, then
-/// restore the parameter's width in the bound expression.
-fn float4_literal(value: f32) -> String {
-    format!("CAST({} AS REAL)", float_literal(f64::from(value)))
-}
-
-/// Exponent notation forces a DOUBLE literal even for whole numbers,
-/// avoiding integer overflow and preserving the sign of negative zero.
-fn float_literal(value: f64) -> String {
-    if value.is_nan() {
-        "nan()".to_string()
-    } else if value.is_infinite() {
-        if value > 0.0 {
-            "infinity()"
-        } else {
-            "(-infinity())"
-        }
-        .to_string()
-    } else {
-        signed_literal(format!("{value:e}"))
-    }
 }
 
 fn bool_literal(value: bool) -> String {
@@ -1511,14 +1479,20 @@ impl ExtendedQueryHandler for ConnectionHandler {
             return Ok(Response::EmptyQuery);
         }
 
-        tracing::debug!(query = trimmed, "processing extended query");
+        tracing::debug!(
+            query = bound.template.unwrap_or(trimmed),
+            "processing extended query"
+        );
         let format = &portal.result_column_format;
         if let Some(response) = self.session_command(client, trimmed, format) {
             return response;
         }
 
         // Intercept session commands and metadata queries
-        if let Some(meta_result) = self.intercept(client, trimmed, &catalog_manager).await {
+        if let Some(meta_result) = self
+            .intercept(client, trimmed, bound.template, &catalog_manager)
+            .await
+        {
             return match meta_result {
                 Ok(resp) => metadata_to_response(resp, format),
                 Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
@@ -1529,7 +1503,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
 
         let source = SourceFile::new("<query>", trimmed);
         let result = self
-            .run_statement(client, trimmed, &catalog_manager)
+            .run_statement(client, trimmed, bound.template, &catalog_manager)
             .await?;
 
         match result {
@@ -1589,7 +1563,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
 
         // Intercept metadata queries
         match self
-            .describe_intercept(client, trimmed, &catalog_manager)
+            .describe_intercept(client, trimmed, bound.template, &catalog_manager)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
@@ -1760,27 +1734,30 @@ mod tests {
     #[tokio::test]
     async fn a_kill_after_a_write_completed_is_not_applied() {
         use arneb_scheduler::{KillOutcome, QueryState};
-        let tracker = Arc::new(arneb_scheduler::QueryTracker::new());
-        let mut tracked = TrackedStatement::start(
-            &tracker,
+
+        let engine = crate::test_support::statement_engine(None);
+        let tracker = engine.query_tracker();
+        let (mut tracked, switch) = start_statement(
+            &engine,
             "INSERT INTO t SELECT 1",
             Some("bob".into()),
             Default::default(),
         );
-        tracked.running();
-        let id = tracked.0.as_ref().unwrap().1;
-        assert_eq!(
-            tracked.guard(async { "committed" }).await,
-            Some("committed")
-        );
-        // The window between the completed work and `finish`.
+
+        tracked.advance_to(QueryState::Running).unwrap();
+        let id = tracked.id;
+
+        assert_eq!(switch.guard(async { "committed" }).await, Some("committed"));
+
+        // The window between completed work and recording its outcome.
         assert_eq!(
             tracker.kill_query(&id, "root").await.unwrap(),
             KillOutcome::NotApplied {
                 state: QueryState::Running
             }
         );
-        tracked.finish(1);
+
+        tracked.complete(Outcome::Finished(1));
         let info = tracker.get_query(&id).unwrap();
         assert_eq!(info.state, QueryState::Finished);
         assert_eq!(info.rows, Some(1));
@@ -1791,14 +1768,17 @@ mod tests {
     #[tokio::test]
     async fn a_kill_before_the_work_starts_stops_it() {
         use arneb_scheduler::{KillOutcome, QueryState};
-        let tracker = Arc::new(arneb_scheduler::QueryTracker::new());
-        let mut tracked = TrackedStatement::start(
-            &tracker,
+
+        let engine = crate::test_support::statement_engine(None);
+        let tracker = engine.query_tracker();
+        let (mut tracked, switch) = start_statement(
+            &engine,
             "INSERT INTO t SELECT 1",
             Some("bob".into()),
             Default::default(),
         );
-        let id = tracked.0.as_ref().unwrap().1;
+        let id = tracked.id;
+
         assert_eq!(
             tracker.kill_query(&id, "root").await.unwrap(),
             KillOutcome::Killed {
@@ -1806,7 +1786,8 @@ mod tests {
             }
         );
         let ran = std::sync::atomic::AtomicBool::new(false);
-        let out = tracked
+
+        let out = switch
             .guard(async { ran.store(true, std::sync::atomic::Ordering::SeqCst) })
             .await;
         assert_eq!(out, None);
@@ -1814,7 +1795,8 @@ mod tests {
             !ran.load(std::sync::atomic::Ordering::SeqCst),
             "the work ran"
         );
-        tracked.cancel();
+
+        tracked.complete(Outcome::Cancelled);
         assert_eq!(tracker.get_query(&id).unwrap().state, QueryState::Cancelled);
         match user_cancelled() {
             PgWireError::UserError(e) => assert_eq!(e.code, "57014"),
@@ -1873,18 +1855,6 @@ mod tests {
         assert_eq!(signed_literal("-7".to_string()), "(-7)");
     }
 
-    #[test]
-    fn float_literals_preserve_width_and_negative_zero() {
-        assert_eq!(float_literal(-2.5), "(-2.5e0)");
-        assert_eq!(float_literal(-0.0), "(-0e0)");
-
-        assert_eq!(float4_literal(-0.0), "CAST((-0e0) AS REAL)");
-        assert_eq!(float4_literal(1.25), "CAST(1.25e0 AS REAL)");
-
-        assert_eq!(float_literal(f64::NAN), "nan()");
-        assert_eq!(float_literal(f64::INFINITY), "infinity()");
-        assert_eq!(float_literal(f64::NEG_INFINITY), "(-infinity())");
-    }
     use arneb_common::types::{ColumnInfo, DataType};
     use arrow::array::Int64Array;
     use arrow::datatypes::{Field, Schema};

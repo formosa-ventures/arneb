@@ -1982,7 +1982,8 @@ pub struct CatalogConfig {
     /// OAuth2 scope (default `catalog`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth2_scope: Option<String>,
-    /// Allow writes to this catalog's tables (default false; iceberg only).
+    /// Allow writes to this catalog's Iceberg tables (default false;
+    /// iceberg and hive only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writes_enabled: Option<bool>,
 
@@ -2061,7 +2062,7 @@ impl CatalogConfig {
     /// `sqlserver`, rather than ignoring them.
     pub fn check_type_settings(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.writes_enabled() || self.catalog_type == "iceberg",
+            !self.writes_enabled() || matches!(self.catalog_type.as_str(), "iceberg" | "hive"),
             "catalog '{}': writes_enabled is not supported for {} catalogs",
             self.name,
             self.catalog_type
@@ -4680,7 +4681,7 @@ domain_compaction_threshold = 250
     }
 
     #[test]
-    fn writes_enabled_is_off_by_default_and_iceberg_only() {
+    fn writes_enabled_is_off_by_default_and_for_iceberg_tables_only() {
         let of = |kind: &str, extra: &str| -> CatalogConfig {
             toml::from_str(&format!("name = \"c\"\ntype = \"{kind}\"\n{extra}")).unwrap()
         };
@@ -4697,7 +4698,10 @@ domain_compaction_threshold = 250
             serde_json::from_value(serde_json::to_value(on).unwrap()).unwrap();
         assert!(restored.writes_enabled());
 
-        for kind in ["hive", "postgresql", "mysql"] {
+        of("hive", "writes_enabled = true\n")
+            .check_type_settings()
+            .unwrap();
+        for kind in ["postgresql", "mysql"] {
             let e = of(kind, "writes_enabled = true\n")
                 .check_type_settings()
                 .unwrap_err()

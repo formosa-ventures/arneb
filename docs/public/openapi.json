@@ -501,7 +501,7 @@
             "type": "string"
           },
           "writes_enabled": {
-            "description": "`iceberg`: allow writes to the catalog's tables (default `false`).",
+            "description": "`iceberg` and `hive`: allow writes to the catalog's Iceberg tables (default `false`).",
             "type": "boolean"
           }
         },

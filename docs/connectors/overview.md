@@ -24,7 +24,7 @@ Connectors are registered through the `ConnectorFactory` and `ConnectorRegistry`
 - **File connector**: Activated for `[[tables]]` entries with local paths
 - **Object store connector**: Activated for `[[tables]]` entries with `s3://`, `gs://`, or `az://` paths
 - **Hive connector**: Activated for `[[catalogs]]` entries with `type = "hive"`
-- **Iceberg reader**: Used automatically by a `hive` catalog for tables with `table_type=ICEBERG` (read-only)
+- **Iceberg reader**: Used automatically by a `hive` catalog for tables with `table_type=ICEBERG` (`INSERT` if `writes_enabled`)
 - **Iceberg REST catalog**: Activated for `[[catalogs]]` entries with `type = "iceberg"` (`INSERT`, `CREATE TABLE` and `DROP TABLE` if `writes_enabled`)
 - **Delta Lake reader**: Activated for `[[tables]]` entries with `format = "delta"`, and for Delta tables in a Hive Metastore (read-only)
 - **PostgreSQL connector**: Activated for `[[catalogs]]` entries with `type = "postgresql"` (read-only)
@@ -49,7 +49,7 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [File Connector](/connectors/file) — CSV and Parquet from local filesystem
 - [Object Store](/connectors/object-store) — S3, GCS, and Azure Blob Storage
 - [Hive](/connectors/hive) — Hive Metastore catalog with automatic table discovery
-- [Iceberg](/connectors/iceberg) — Apache Iceberg tables tracked by a Hive Metastore or an Iceberg REST catalog (current snapshot; `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog)
+- [Iceberg](/connectors/iceberg) — Apache Iceberg tables tracked by a Hive Metastore or an Iceberg REST catalog (current snapshot; `INSERT`, and with a REST catalog `CREATE TABLE` and `DROP TABLE`)
 - [Delta Lake](/connectors/delta) — Delta tables by their directory or in a Hive Metastore, local or in an object store (latest version, read-only)
 - [PostgreSQL](/connectors/postgresql) — a PostgreSQL database as a read-only catalog, with filter/projection/limit pushdown and parallel key-range reads
 - [MySQL](/connectors/mysql) — a MySQL server (or [MariaDB, StarRocks or Doris](/connectors/mysql#mariadb-starrocks-and-doris)) as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads

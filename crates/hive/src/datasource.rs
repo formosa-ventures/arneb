@@ -34,12 +34,15 @@ use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{adapt_batch, remap_filter, ColumnSource};
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
-use arneb_connectors::ConnectorFactory;
+use arneb_connectors::{ConnectorFactory, TableWriteProvider};
 use arneb_delta::DeltaTables;
 use arneb_execution::{ConstantColumns, DataSource, DynamicFilterDomain, ScanContext};
+use arneb_iceberg::write_provider::IcebergWriteProvider;
 use arneb_planner::PlanExpr;
 
+use crate::catalog::HmsClient;
 use crate::orc;
+use crate::writes::HiveIcebergTables;
 
 /// Table-scan property keys set by
 /// [`HiveTableProvider`](crate::catalog::HiveTableProvider) and read by
@@ -779,6 +782,7 @@ pub struct HiveConnectorFactory {
     /// Storage registry for resolving object stores.
     storage_registry: Arc<StorageRegistry>,
     delta: Arc<DeltaTables>,
+    writes: Option<Arc<dyn TableWriteProvider>>,
 }
 
 impl HiveConnectorFactory {
@@ -796,7 +800,19 @@ impl HiveConnectorFactory {
         Self {
             storage_registry,
             delta,
+            writes: None,
         }
+    }
+
+    /// Also append to Iceberg tables, committing through `client`.
+    pub fn with_writes(mut self, client: Arc<HmsClient>) -> Self {
+        let storage = Arc::clone(&self.storage_registry);
+        let tables = HiveIcebergTables::new(client, Arc::clone(&storage));
+        self.writes = Some(Arc::new(IcebergWriteProvider::new(
+            Arc::new(tables),
+            storage,
+        )));
+        self
     }
 }
 
@@ -811,6 +827,10 @@ impl fmt::Debug for HiveConnectorFactory {
 impl ConnectorFactory for HiveConnectorFactory {
     fn name(&self) -> &str {
         "hive"
+    }
+
+    fn write_provider(&self) -> Option<Arc<dyn TableWriteProvider>> {
+        self.writes.clone()
     }
 
     async fn create_data_source(

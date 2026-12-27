@@ -124,8 +124,9 @@ table is loaded.
 
 Iceberg tables registered in the same metastore (`table_type=ICEBERG`) are
 read through the Hive catalog automatically, using their current Iceberg
-snapshot rather than a listing of the table location. See
-[Iceberg](/connectors/iceberg).
+snapshot rather than a listing of the table location. With
+`writes_enabled = true` they also take [`INSERT`](/connectors/iceberg#tables-in-a-hive-metastore).
+See [Iceberg](/connectors/iceberg).
 
 ## Delta Lake Tables
 

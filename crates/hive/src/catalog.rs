@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hive_metastore::{
-    ColumnStatisticsData, Database, GetTableRequest, MetaException, PartitionsRequest,
+    ColumnStatisticsData, Database, GetTableRequest, MetaException, PartitionsRequest, Table,
     TableStatsRequest, ThriftHiveMetastoreClient, ThriftHiveMetastoreClientBuilder,
     ThriftHiveMetastoreGetAllDatabasesException, ThriftHiveMetastoreGetAllTablesException,
     ThriftHiveMetastoreGetDatabaseException, ThriftHiveMetastoreGetPartitionsReqException,
@@ -105,7 +105,7 @@ fn delta_location(
 /// All methods translate Thrift errors and HMS exceptions into
 /// [`ConnectorError`] for uniform error handling.
 pub struct HmsClient {
-    client: ThriftHiveMetastoreClient,
+    pub(crate) client: ThriftHiveMetastoreClient,
 }
 
 impl fmt::Debug for HmsClient {
@@ -236,6 +236,13 @@ impl HmsClient {
     /// legacy `get_table(dbname, tbl_name)` method was removed in HMS 4.0
     /// (HIVE-26537), so Arneb must use this form to support HMS 4.x and 5.x.
     pub async fn get_table(&self, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError> {
+        self.fetch_table(db, table)
+            .await
+            .and_then(|stored| table_meta(stored, db, table))
+    }
+
+    /// A table as HMS stores it.
+    pub(crate) async fn fetch_table(&self, db: &str, table: &str) -> Result<Table, ConnectorError> {
         let req = GetTableRequest {
             db_name: FastStr::from(db.to_string()),
             tbl_name: FastStr::from(table.to_string()),
@@ -253,89 +260,24 @@ impl HmsClient {
             ConnectorError::ConnectionFailed(format!("HMS get_table_req({db}.{table}) failed: {e}"))
         })?;
 
-        let hms_table = match result {
-            MaybeException::Ok(resp) => resp.table,
-            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(ex)) => {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "HMS get_table_req({db}.{table}): {ex:?}"
-                )));
-            }
+        match result {
+            MaybeException::Ok(resp) => Ok(resp.table),
+            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(ex)) => Err(
+                ConnectorError::TableNotFound(format!("HMS get_table_req({db}.{table}): {ex:?}")),
+            ),
             MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O1(ex))
                 if is_authorization_denial(&ex) =>
             {
-                return Err(ConnectorError::TableNotFound(format!(
+                Err(ConnectorError::TableNotFound(format!(
                     "HMS refused get_table_req({db}.{table}): {ex:?}"
-                )));
+                )))
             }
             // Any other `MetaException`: HMS failed to answer, which is
             // not a missing table.
-            MaybeException::Exception(ex) => {
-                return Err(ConnectorError::ConnectionFailed(format!(
-                    "HMS get_table_req({db}.{table}) exception: {ex:?}"
-                )));
-            }
-        };
-
-        // The stored names are the identity access rules are checked on:
-        // refuse a response without them rather than guess at how HMS
-        // normalized the requested ones.
-        let stored = |name: Option<&FastStr>, what: &str| {
-            name.map(|n| n.to_string())
-                .filter(|n| !n.is_empty())
-                .ok_or_else(|| {
-                    ConnectorError::ReadError(format!(
-                        "HMS table {db}.{table} came back without a {what}"
-                    ))
-                })
-        };
-        let db_name = stored(hms_table.db_name.as_ref(), "db_name")?;
-        let table_name = stored(hms_table.table_name.as_ref(), "tbl_name")?;
-        let parameters = hms_table.parameters.clone();
-        let sd = hms_table.sd.ok_or_else(|| {
-            ConnectorError::ReadError(format!("table {db}.{table} has no storage descriptor"))
-        })?;
-
-        let location = sd.location.map(|s| s.to_string()).unwrap_or_default();
-        let input_format = sd.input_format.map(|s| s.to_string()).unwrap_or_default();
-        let path = sd
-            .serde_info
-            .as_ref()
-            .and_then(|s| s.parameters.as_ref()?.get("path"))
-            .map(|s| s.to_string());
-        let serde_lib = sd
-            .serde_info
-            .and_then(|s| s.serialization_lib)
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-
-        let hms_cols = sd.cols.unwrap_or_default();
-        let columns = convert_field_schemas(&hms_cols, db, table)?;
-        let partition_columns =
-            convert_field_schemas(&hms_table.partition_keys.unwrap_or_default(), db, table)?;
-
-        let (row_count, size_bytes) = extract_table_stats(parameters.as_ref());
-        let parameters: HashMap<String, String> = parameters
-            .map(|p| {
-                p.iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(HiveTableMeta {
-            delta_location: delta_location(&parameters, path, &location),
-            db_name,
-            table_name,
-            columns,
-            location,
-            input_format,
-            serde_lib,
-            partition_columns,
-            row_count,
-            size_bytes,
-            column_stats: HashMap::new(),
-            parameters,
-        })
+            MaybeException::Exception(ex) => Err(ConnectorError::ConnectionFailed(format!(
+                "HMS get_table_req({db}.{table}) exception: {ex:?}"
+            ))),
+        }
     }
 
     /// Fetch every registered partition of a table: its values (one per
@@ -778,6 +720,70 @@ impl SchemaProvider for HiveSchemaProvider {
     ) -> Result<TableLookup, CatalogError> {
         self.load(name, allowed).await
     }
+}
+
+/// What reading needs of `hms_table`, requested as `db.table`.
+fn table_meta(hms_table: Table, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError> {
+    // The stored names are the identity access rules are checked on:
+    // refuse a response without them rather than guess at how HMS
+    // normalized the requested ones.
+    let stored = |name: Option<&FastStr>, what: &str| {
+        name.map(|n| n.to_string())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                ConnectorError::ReadError(format!(
+                    "HMS table {db}.{table} came back without a {what}"
+                ))
+            })
+    };
+    let db_name = stored(hms_table.db_name.as_ref(), "db_name")?;
+    let table_name = stored(hms_table.table_name.as_ref(), "tbl_name")?;
+    let parameters = hms_table.parameters.clone();
+    let sd = hms_table.sd.ok_or_else(|| {
+        ConnectorError::ReadError(format!("table {db}.{table} has no storage descriptor"))
+    })?;
+
+    let location = sd.location.map(|s| s.to_string()).unwrap_or_default();
+    let input_format = sd.input_format.map(|s| s.to_string()).unwrap_or_default();
+    let path = sd
+        .serde_info
+        .as_ref()
+        .and_then(|s| s.parameters.as_ref()?.get("path"))
+        .map(|s| s.to_string());
+    let serde_lib = sd
+        .serde_info
+        .and_then(|s| s.serialization_lib)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    let hms_cols = sd.cols.unwrap_or_default();
+    let columns = convert_field_schemas(&hms_cols, db, table)?;
+    let partition_columns =
+        convert_field_schemas(&hms_table.partition_keys.unwrap_or_default(), db, table)?;
+
+    let (row_count, size_bytes) = extract_table_stats(parameters.as_ref());
+    let parameters: HashMap<String, String> = parameters
+        .map(|p| {
+            p.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(HiveTableMeta {
+        delta_location: delta_location(&parameters, path, &location),
+        db_name,
+        table_name,
+        columns,
+        location,
+        input_format,
+        serde_lib,
+        partition_columns,
+        row_count,
+        size_bytes,
+        column_stats: HashMap::new(),
+        parameters,
+    })
 }
 
 /// `Err(Unavailable)` for an HMS call that failed to get an answer;

@@ -796,7 +796,7 @@ export interface components {
             split_min_rows?: number;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
-            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql` or `mysql` (need `connection_url`). */
+            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`). */
             type: string;
             /** @description `iceberg`: base URL of the REST catalog, without `/v1`. */
             uri?: string;

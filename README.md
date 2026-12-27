@@ -12,7 +12,7 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL and MySQL.**
+PostgreSQL, MySQL and ClickHouse.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -375,7 +375,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · PostgreSQL · MySQL   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · PostgreSQL · MySQL · ClickHouse   (Arrow Flight)
 ```
 
 ```
@@ -395,6 +395,7 @@ crates/
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
+├── clickhouse/      Read-only ClickHouse catalogs                         Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)
 ├── arneb/           The embedding crate: no network listeners             Phase 3 (v0.3)

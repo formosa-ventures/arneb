@@ -28,6 +28,7 @@ Connectors are registered through the `ConnectorFactory` and `ConnectorRegistry`
 - **Iceberg REST catalog**: Activated for `[[catalogs]]` entries with `type = "iceberg"` (read-only)
 - **PostgreSQL connector**: Activated for `[[catalogs]]` entries with `type = "postgresql"` (read-only)
 - **MySQL connector**: Activated for `[[catalogs]]` entries with `type = "mysql"` (read-only)
+- **ClickHouse connector**: Activated for `[[catalogs]]` entries with `type = "clickhouse"` (read-only)
 
 ## Pushdown Optimization
 
@@ -49,3 +50,4 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [Iceberg](/connectors/iceberg) — Apache Iceberg tables tracked by a Hive Metastore or an Iceberg REST catalog (read-only, current snapshot)
 - [PostgreSQL](/connectors/postgresql) — a PostgreSQL database as a read-only catalog, with filter/projection/limit pushdown and parallel key-range reads
 - [MySQL](/connectors/mysql) — a MySQL server as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads
+- [ClickHouse](/connectors/clickhouse) — a ClickHouse server as a read-only catalog (one schema per database), read as Arrow over HTTP, with filter pushdown

@@ -311,6 +311,37 @@ def creating(arneb):
     check("a table made empty takes rows", trino("SELECT sum(id) FROM made_empty"), ["3"])
 
 
+def bare(arneb):
+    """CREATE TABLE without a query, and DROP TABLE."""
+    trino("DROP TABLE IF EXISTS bare")
+    columns = ("id BIGINT NOT NULL, b BOOLEAN, i INTEGER, r REAL, d DOUBLE, p DECIMAL(20, 4), "
+               "day DATE, ts TIMESTAMP, s VARCHAR, bin VARBINARY")
+    arneb.sql(f"CREATE TABLE lake.smoke.bare ({columns})")
+    check("a created table has the types", trino("DESCRIBE bare"), [
+        f'{name}","{kind}","",' for name, kind in (
+            ("id", "bigint"), ("b", "boolean"), ("i", "integer"), ("r", "real"), ("d", "double"),
+            ("p", "decimal(20,4)"), ("day", "date"), ("ts", "timestamp(6)"), ("s", "varchar"),
+            ("bin", "varbinary"))
+    ])
+    check("a created table is empty", trino("SELECT count(*) FROM bare"), ["0"])
+    arneb.refuses(f"CREATE TABLE lake.smoke.bare ({columns})", "already exists")
+    arneb.sql("CREATE TABLE IF NOT EXISTS lake.smoke.bare (other BIGINT)")
+    arneb.refuses("INSERT INTO lake.smoke.bare (i) VALUES (1)", "null")
+    arneb.sql("INSERT INTO lake.smoke.bare (id, s, p) VALUES (1, 'x', 1.5)")
+    trino("INSERT INTO bare (id) VALUES (2)")
+    check("a created table takes rows of both", spark("SELECT count(*), max(p) FROM bare"), ["2\t1.5000"])
+    arneb.refuses("CREATE TABLE lake.smoke.parts (n BIGINT) WITH (format = 'ORC')", "options")
+    arneb.refuses("DROP TABLE lake.smoke.\"BARE\"", "BARE")
+    arneb.sql("DROP TABLE lake.smoke.bare")
+    check("a dropped table is gone", trino("SHOW TABLES LIKE 'bare'"), [])
+    arneb.refuses("SELECT * FROM lake.smoke.bare", "bare")
+    arneb.refuses("DROP TABLE lake.smoke.bare", "bare")
+    arneb.sql("DROP TABLE IF EXISTS lake.smoke.bare")
+    arneb.sql("CREATE TABLE lake.smoke.bare (n BIGINT)")
+    arneb.sql("INSERT INTO lake.smoke.bare VALUES (7)")
+    check("the name can be used again", trino("SELECT * FROM bare"), ["7"])
+
+
 # Each list is the partitioning of one table; between them every transform
 # meets every type it takes.
 PARTITIONINGS = """
@@ -407,7 +438,7 @@ def taking_turns(arneb):
 
 def refusals(arneb):
     arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
-    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT and")
+    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
     trino(
         "DROP TABLE IF EXISTS nested; CREATE TABLE nested (n bigint, r row(a bigint));"
         "DROP TABLE IF EXISTS parted; CREATE TABLE parted (u uuid) "
@@ -554,7 +585,7 @@ def main():
     # time.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
-            pool.submit(on_server, REST, same_values, creating, partitioning),
+            pool.submit(on_server, REST, same_values, creating, bare, partitioning),
             pool.submit(on_server, REST, taking_turns, refusals),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),

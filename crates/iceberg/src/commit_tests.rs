@@ -23,7 +23,7 @@ use crate::rest::{RestCatalogConfig, RestClient};
 
 /// What happens to one commit request.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Fault {
+pub(crate) enum Fault {
     None,
     /// The request is applied (or not) and answered with this status.
     Status {
@@ -164,13 +164,19 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
         staged["properties"] = json!({"from": "the catalog"});
         return answer(200, json!({"metadata": staged}));
     }
+    if path.ends_with("/tables") {
+        let tables = match catalog.metadata.lock().unwrap().is_null() {
+            true => json!([]),
+            false => json!([{"namespace": ["s"], "name": "t"}]),
+        };
+        return answer(200, json!({"identifiers": tables}));
+    }
     if !path.ends_with("/tables/t") {
         // Closed so that a client starts without an open connection.
         let close = [(header::CONNECTION, "close")];
-        return (close, axum::Json(json!({"namespaces": []}))).into_response();
+        return (close, axum::Json(json!({"namespaces": [["s"]]}))).into_response();
     }
     if parts.method == Method::GET {
-        assert_eq!(parts.uri.query(), Some("snapshots=all"));
         return match catalog.loads.lock().unwrap().pop_front() {
             None => {
                 let table = catalog.metadata.lock().unwrap().clone();
@@ -184,6 +190,23 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
             }
             Some(status) => answer(status, json!({})),
         };
+    }
+    if parts.method == Method::DELETE {
+        assert_eq!(parts.uri.query(), Some("purgeRequested=false"));
+        let fault = catalog.faults.lock().unwrap().pop_front();
+        let (status, applied) = match fault {
+            None => (204, true),
+            Some(Fault::Status { status, applied }) => (status, applied),
+            Some(other) => panic!("{other:?}"),
+        };
+        let mut table = catalog.metadata.lock().unwrap();
+        if fault.is_none() && table.is_null() {
+            return answer(404, json!({}));
+        }
+        if applied {
+            *table = Value::Null;
+        }
+        return answer(status, json!({"error": {"message": "no"}}));
     }
     let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     let commit: Value = serde_json::from_slice(&body).unwrap();
@@ -333,7 +356,7 @@ impl Env {
         self.catalog.metadata.lock().unwrap()[field] = value;
     }
 
-    fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
+    pub(crate) fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
         self.catalog.faults.lock().unwrap().extend(faults);
     }
 

@@ -169,6 +169,14 @@ async fn run(
             schema,
             if_not_exists,
         } => {
+            if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
+                match crate::write_table::create(provider, &table, &schema).await {
+                    Err(ArnebError::Connector(ConnectorError::TableAlreadyExists(_)))
+                        if if_not_exists => {}
+                    result => result?,
+                }
+                return done("CREATE TABLE", None);
+            }
             let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE")?;
             match provider.create_table(&table, &schema) {
                 Err(ConnectorError::TableAlreadyExists(_)) if if_not_exists => {}
@@ -177,8 +185,14 @@ async fn run(
             done("CREATE TABLE", None)
         }
         LogicalPlan::DropTable { name, if_exists } => {
-            let (provider, table) = writable(&name, catalogs, connectors, "DROP TABLE")?;
-            match provider.drop_table(&table) {
+            let dropped = match write_provider(&name, catalogs, connectors) {
+                Some((provider, table)) => provider.drop_table(&table).await,
+                None => {
+                    let (provider, table) = writable(&name, catalogs, connectors, "DROP TABLE")?;
+                    provider.drop_table(&table)
+                }
+            };
+            match dropped {
                 Err(ConnectorError::TableNotFound(_)) if if_exists => {}
                 result => result?,
             }
@@ -394,7 +408,7 @@ fn writable(
         .is_some_and(|f| f.write_provider().is_some())
     {
         return Err(ConnectorError::UnsupportedOperation(format!(
-            "{statement}: catalog {catalog} takes only INSERT and CREATE TABLE AS"
+            "{statement}: catalog {catalog} takes only INSERT, CREATE TABLE [AS] and DROP TABLE"
         ))
         .into());
     }

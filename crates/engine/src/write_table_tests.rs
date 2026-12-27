@@ -90,7 +90,10 @@ impl TableWriteProvider for Provider {
     ) -> Result<WriteHandle, ConnectorError> {
         self.0.note(format!("create {table}"));
         self.0.query_ids.lock().unwrap().push(query_id);
-        assert!(schema.iter().all(|c| c.nullable));
+        if table.table == "taken" {
+            return Err(ConnectorError::TableAlreadyExists(table.to_string()));
+        }
+        assert_eq!(schema[0].nullable, table.table != "strict");
         // A format without SMALLINT.
         let mut schema = schema.to_vec();
         schema[0].data_type = DataType::Int64;
@@ -100,6 +103,14 @@ impl TableWriteProvider for Provider {
             schema,
             state: Default::default(),
         })
+    }
+
+    async fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        self.0.note(format!("drop {table}"));
+        match table.table.as_str() {
+            "gone" => Err(ConnectorError::TableNotFound(table.to_string())),
+            _ => Ok(()),
+        }
     }
 
     async fn writer(
@@ -464,17 +475,54 @@ async fn a_statement_dropped_while_it_writes_deletes_its_files() {
 }
 
 #[tokio::test]
+async fn tables_are_created_and_dropped() {
+    let lake = Arc::new(Lake::default());
+    let sql = "CREATE TABLE lake.s.strict (n SMALLINT NOT NULL)";
+    assert_eq!(run(&lake, sql, None).await, Ok(None));
+    assert_eq!(
+        lake.log(),
+        ["create lake.s.strict", "commit begins", "commit 0 files"]
+    );
+    lake.log.lock().unwrap().clear();
+    run(&lake, "DROP TABLE lake.s.t", None).await.unwrap();
+    assert_eq!(lake.log(), ["drop lake.s.t"]);
+
+    for (statement, condition, reason) in [
+        (
+            "CREATE TABLE lake.s.taken (n BIGINT)",
+            "IF NOT EXISTS ",
+            "already exists",
+        ),
+        ("DROP TABLE lake.s.gone", "IF EXISTS ", "not found"),
+    ] {
+        let e = run(&lake, statement, None).await.unwrap_err();
+        assert!(e.contains(reason), "{e}");
+        let excused = statement.replace("TABLE ", &format!("TABLE {condition}"));
+        run(&lake, &excused, None).await.unwrap();
+    }
+
+    // Lost to a table that somebody else has made meanwhile.
+    for (sql, excused) in [
+        ("CREATE TABLE lake.s.u (n BIGINT)", false),
+        ("CREATE TABLE IF NOT EXISTS lake.s.u (n BIGINT)", true),
+    ] {
+        let taken = ConnectorError::TableAlreadyExists("s.u".into());
+        *lake.outcome.lock().unwrap() = Some(CommitOutcome::NotCommitted(taken));
+        assert_eq!(run(&lake, sql, None).await.is_ok(), excused, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn other_statements_are_refused() {
     let lake = Arc::new(Lake::default());
     for sql in [
         "DELETE FROM lake.s.t",
-        "DROP TABLE lake.s.t",
-        "CREATE TABLE lake.s.u (n BIGINT)",
+        "DROP VIEW lake.s.v",
         "CREATE VIEW lake.s.v AS SELECT 1 AS n",
     ] {
         let e = run(&lake, sql, None).await.unwrap_err();
         assert!(
-            e.contains("takes only INSERT and CREATE TABLE AS"),
+            e.contains("takes only INSERT, CREATE TABLE [AS] and DROP TABLE"),
             "{sql}: {e}"
         );
     }
@@ -491,8 +539,18 @@ async fn a_session_that_may_not_write_begins_nothing() {
     let lake = Arc::new(Lake::default());
     let read_only = run_as(&lake, INSERT, None, |c| c.with_read_only(true)).await;
     assert!(read_only.unwrap_err().contains("read-only"));
-    let denied = run_as(&lake, INSERT, None, |c| c.with_access("ann", rules)).await;
+    let denied = {
+        let rules = Arc::clone(&rules);
+        run_as(&lake, INSERT, None, |c| c.with_access("ann", rules)).await
+    };
     assert!(denied.unwrap_err().contains("Access Denied"));
+    for sql in ["CREATE TABLE lake.s.u (n BIGINT)", "DROP TABLE lake.s.t"] {
+        let read_only = run_as(&lake, sql, None, |c| c.with_read_only(true)).await;
+        assert!(read_only.unwrap_err().contains("read-only"));
+        let rules = Arc::clone(&rules);
+        let denied = run_as(&lake, sql, None, |c| c.with_access("ann", rules)).await;
+        assert!(denied.unwrap_err().contains("Access Denied"));
+    }
     assert_eq!(lake.log(), [""; 0]);
 }
 

@@ -73,7 +73,21 @@ impl Server {
         Self::start_with(false)
     }
 
+    /// `free_port` releases its port before the server binds it, so a test
+    /// running alongside can take it in between. A server that exits on
+    /// "Address already in use" is started again on new ports.
     fn start_with(worker: bool) -> Self {
+        for _ in 0..5 {
+            if let Some(server) = Self::try_start(worker) {
+                return server;
+            }
+        }
+        panic!("no free ports after 5 attempts");
+    }
+
+    /// `None` when the server lost one of its ports to another process
+    /// (dropping it stops the server).
+    fn try_start(worker: bool) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let port = free_pg_port();
         let rpc_port = free_port();
@@ -137,15 +151,30 @@ admin_users = ["alice"]
             web_port: port + 1000,
             dir,
         };
-        server.wait_ready();
-        server
+        server.wait_ready().then_some(server)
     }
 
-    fn wait_ready(&mut self) {
+    /// `false` when the server lost a port: pgwire or Flight (the server
+    /// exits) or the Web port (it keeps running without the Web UI, and
+    /// whatever else holds that port may answer the health check, so its
+    /// own "web UI listening" line has to come first).
+    fn wait_ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if let Some(status) = self.children[0].try_wait().unwrap() {
-                panic!("the server exited ({status}): {}", self.log());
+                let log = self.log();
+                if log.contains("Address already in use") {
+                    return false;
+                }
+                panic!("the server exited ({status}): {log}");
+            }
+            let log = self.log();
+            if log.contains("web UI listener failed") {
+                return false;
+            }
+            if !log.contains("web UI listening") {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", self.web_port)) {
                 use std::io::Read;
@@ -153,7 +182,7 @@ admin_users = ["alice"]
                 let mut reply = String::new();
                 let _ = stream.read_to_string(&mut reply);
                 if reply.contains("200 OK") {
-                    return;
+                    return true;
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -196,8 +225,10 @@ fn spawn(dir: &Path, name: &str, config: &Path, coordinator: bool) -> Child {
         command.args(["--role", "coordinator"]);
     }
     command
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
+        // `arneb=info` for the "web UI listening" line `wait_ready` waits for.
+        .env("RUST_LOG", "warn,arneb=info")
+        // Tracing goes to stdout, a fatal error to stderr: both to the log.
+        .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
         .unwrap()

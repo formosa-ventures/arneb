@@ -2671,6 +2671,7 @@ mod tests {
         LogicalPlan::RollupAggregate {
             input: Box::new(input),
             group_by: Vec::new(),
+            grouping_sets: vec![vec![]],
             aggr_exprs: Vec::new(),
             schema: schema(),
         }

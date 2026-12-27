@@ -243,10 +243,38 @@ pub struct SelectBody {
     pub from: Vec<TableWithJoins>,
     /// The WHERE clause filter.
     pub selection: Option<Box<Expr>>,
-    /// GROUP BY expressions.
-    pub group_by: Vec<Expr>,
+    /// GROUP BY elements. Several of them group by every combination of
+    /// their grouping sets.
+    pub group_by: Vec<GroupingElement>,
     /// HAVING clause filter (applied after GROUP BY).
     pub having: Option<Box<Expr>>,
+}
+
+/// An element of a GROUP BY clause. The inner lists are composite elements,
+/// such as `(a, b)`, whose expressions are grouped by together.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupingElement {
+    /// A plain expression.
+    Expr(Expr),
+    /// `ROLLUP(a, b)`: the grouping sets `(a, b)`, `(a)` and `()`.
+    Rollup(Vec<Vec<Expr>>),
+    /// `CUBE(a, b)`: every subset, `(a, b)`, `(a)`, `(b)` and `()`.
+    Cube(Vec<Vec<Expr>>),
+    /// `GROUPING SETS ((a, b), (a), ())`: the sets as written.
+    GroupingSets(Vec<Vec<Expr>>),
+}
+
+impl GroupingElement {
+    /// The expressions of the element, in the order written.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let (expr, lists) = match self {
+            GroupingElement::Expr(expr) => (Some(expr), &[][..]),
+            GroupingElement::Rollup(lists)
+            | GroupingElement::Cube(lists)
+            | GroupingElement::GroupingSets(lists) => (None, &lists[..]),
+        };
+        expr.into_iter().chain(lists.iter().flatten())
+    }
 }
 
 /// An item in the SELECT projection list.

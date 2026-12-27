@@ -299,11 +299,13 @@ fn collapse_exchange_projections(
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(collapse_exchange_projections(*input, pushed)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },

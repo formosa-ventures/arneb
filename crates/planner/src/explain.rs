@@ -82,8 +82,8 @@ fn summarize_node(plan: &LogicalPlan) -> String {
             group_by.len(),
             aggr_exprs.len()
         ),
-        L::RollupAggregate { group_by, .. } => {
-            format!("RollupAggregate (levels={})", group_by.len() + 1)
+        L::RollupAggregate { grouping_sets, .. } => {
+            format!("RollupAggregate (levels={})", grouping_sets.len())
         }
         L::PartialAggregate {
             group_by,

@@ -625,6 +625,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_grouping_elements() {
+        use crate::ast::GroupingElement as G;
+        let sizes = |sets: &[Vec<_>]| sets.iter().map(Vec::len).collect::<Vec<_>>();
+        let stmt = parse(
+            "SELECT 1 FROM t GROUP BY a, ROLLUP((a, b), c), CUBE(a, b), \
+             GROUPING SETS ((a, b), c, ()), (a, b), ()",
+        )
+        .unwrap();
+        let Statement::Query { query, .. } = stmt else {
+            panic!("expected Query");
+        };
+        let elements = &select_body(&query).group_by;
+        assert_eq!(elements.len(), 6);
+        assert!(matches!(&elements[0], G::Expr(_)));
+        assert!(matches!(&elements[1], G::Rollup(e) if sizes(e) == [2, 1]));
+        assert!(matches!(&elements[2], G::Cube(e) if sizes(e) == [1, 1]));
+        assert!(matches!(&elements[3], G::GroupingSets(e) if sizes(e) == [2, 1, 0]));
+        assert!(matches!(&elements[4], G::GroupingSets(e) if sizes(e) == [2]));
+        assert!(matches!(&elements[5], G::GroupingSets(e) if sizes(e) == [0]));
+    }
+
+    #[test]
+    fn group_by_modifiers_are_rejected() {
+        let err = parse("SELECT a FROM t GROUP BY a WITH ROLLUP").unwrap_err();
+        assert!(err.to_string().contains("WITH ROLLUP"), "{err}");
+    }
+
+    #[test]
     fn parse_having() {
         let stmt = parse("SELECT a, COUNT(*) FROM t GROUP BY a HAVING COUNT(*) > 1").unwrap();
         let Statement::Query { query, .. } = stmt else {

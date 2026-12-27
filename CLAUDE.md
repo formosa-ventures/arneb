@@ -288,7 +288,7 @@ CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, B
 SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog, run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE [OR REPLACE] VIEW / DROP VIEW on the same catalogs: expanded by the planner (`planner/views.rs`), kept in a database's manifest, `SECURITY INVOKER`
 
 ### Advanced DQL
-CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
+CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
 Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as window functions
 

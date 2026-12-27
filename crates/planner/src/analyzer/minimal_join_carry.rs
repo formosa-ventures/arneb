@@ -402,6 +402,7 @@ fn prune_for_columns(
             group_by,
             aggr_exprs,
             schema,
+            ..
         }
         | L::PartialAggregate {
             input,
@@ -429,9 +430,10 @@ fn prune_for_columns(
                 .map(|e| rewrite_expr(e, &child_map))
                 .collect();
             let rebuilt = match plan {
-                L::RollupAggregate { .. } => L::RollupAggregate {
+                L::RollupAggregate { grouping_sets, .. } => L::RollupAggregate {
                     input: Box::new(new_input),
                     group_by,
+                    grouping_sets: grouping_sets.clone(),
                     aggr_exprs,
                     schema: schema.clone(),
                 },
@@ -759,11 +761,13 @@ where
         L::RollupAggregate {
             input,
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         } => L::RollupAggregate {
             input: Box::new(f(*input)),
             group_by,
+            grouping_sets,
             aggr_exprs,
             schema,
         },

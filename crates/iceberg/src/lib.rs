@@ -14,6 +14,7 @@
 //! deletion vectors (format v3), files that are not Parquet, writes.
 
 pub mod catalog;
+pub mod data_writer;
 pub mod datasource;
 pub(crate) mod deletes;
 pub mod manifest;

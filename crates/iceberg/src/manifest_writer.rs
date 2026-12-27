@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use apache_avro::types::Value;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
 use arneb_common::error::ConnectorError;
+use serde::{Deserialize, Serialize};
 
 use crate::manifest::{
     as_i64, as_string, bad, field, read_records, unwrap_union, ColumnStats, ManifestContent,
@@ -101,7 +102,7 @@ pub struct ManifestInfo<'a> {
 }
 
 /// A data file an append adds.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NewDataFile {
     /// Full URI.
     pub file_path: String,

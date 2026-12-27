@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use apache_avro::types::Value;
 use apache_avro::Reader;
+use serde::{Deserialize, Serialize};
 
 use arneb_common::error::ConnectorError;
 
@@ -119,7 +120,7 @@ impl PartitionValue {
 }
 
 /// What a manifest says about the values of one column of a file.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ColumnStats {
     /// The column.
     pub field_id: i32,
@@ -138,7 +139,7 @@ pub struct ColumnStats {
 
 /// `bytes` (big-endian two's complement) without the leading bytes that only
 /// repeat the sign.
-fn minimal_twos_complement(mut bytes: &[u8]) -> &[u8] {
+pub(crate) fn minimal_twos_complement(mut bytes: &[u8]) -> &[u8] {
     while let [first, rest @ ..] = bytes {
         let repeats = match rest.first() {
             Some(next) => (*first == 0 && *next < 0x80) || (*first == 0xFF && *next >= 0x80),

@@ -291,6 +291,9 @@ fn a_profile_is_found_in_the_windows_home_directory() {
         .env_remove("HOME")
         .env_remove("XDG_CONFIG_HOME")
         .env("USERPROFILE", home.path())
+        // Without it the password is asked for on the console, which a
+        // Windows runner has.
+        .env("ARNEB_PASSWORD", "x")
         .stdin(Stdio::null())
         .output()
         .unwrap();

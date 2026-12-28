@@ -68,6 +68,8 @@ name (`read_parquet`) or the file name up to its first `.` (`events` for
 `'data/events.parquet'`).
 
 Every Parquet file a glob matches must have the same column names and types.
+A column of a type SQL does not have is read as one that holds its values
+([Parquet column types](#parquet-column-types)).
 CSV column names and types are inferred from the first file, and the other
 files are read with them; a value that does not fit its column fails the
 query. Columns are matched by position, so with `header => true` every file's
@@ -120,6 +122,28 @@ FROM read_parquet('events/*.parquet', union_by_name => true);
 - For JSON, the keys and types of every file's sample are merged, so
   planning reads the start of every file. Files are always read by key, so
   only the columns change.
+
+### Parquet column types
+
+Files written by pandas, pyarrow and other Arrow-based tools can hold types
+that SQL has no counterpart of. They are read as:
+
+| Type in the file | SQL type |
+|---|---|
+| `uint8`, `uint16`, `uint32` | `SMALLINT`, `INTEGER`, `BIGINT` |
+| `uint64` | `DECIMAL(20,0)` |
+| `float16` | `REAL` |
+| `large_string`, `string_view` | `VARCHAR` |
+| `large_binary`, `binary_view`, `fixed_size_binary` | `VARBINARY` |
+| `dictionary` (a pandas `category`) | the type of its values |
+| `decimal32`, `decimal64`, `decimal256` up to 38 digits | `DECIMAL` |
+| `date64` | `DATE` |
+| `large_list`, `fixed_size_list` | `ARRAY` |
+
+A filter on a column that is converted after it is read (`uint8` to `uint64`,
+`float16`, `fixed_size_binary`, `date64`) does not skip row groups. A file with
+a column of another type, such as `time64` or `duration`, cannot be read; the
+error names the column.
 
 ### CSV options
 

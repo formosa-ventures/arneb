@@ -9,6 +9,7 @@
 //! worker reads exactly the files the coordinator planned without listing
 //! them again.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path};
@@ -18,7 +19,8 @@ use arneb_catalog::{FileResolver, FileScanRequest, TableProvider, TableStatistic
 use arneb_common::error::{CatalogError, ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{DataSource, DynamicFilterDomain, ScanContext};
+use arneb_planner::PlanExpr;
 use arrow::array::AsArray;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -1185,25 +1187,62 @@ impl DataSource for ParquetFilesDataSource {
                 .scan_by_name(ctx, builder, name, output_schema, split_idx)
                 .await;
         }
+        // The file has the table's columns, but a table can say `LargeUtf8`
+        // or `Decimal64` for one that is read as `Utf8` or `Decimal128`: a
+        // database on disk keeps the types it was created with. Such a
+        // column is cast, and filters on it stay above the scan.
+        let file_schema = builder.schema().clone();
+        let same_type = |i: usize| -> Option<usize> {
+            let file = parquet_scan::sql_type(file_schema.fields().get(i)?.data_type());
+            let file = DataType::try_from(file).ok()?;
+            (file == self.schema.get(i)?.data_type).then_some(i)
+        };
+        let casts = (0..self.schema.len()).any(|i| same_type(i).is_none());
+        let (filters, domains): (Cow<[PlanExpr]>, Cow<[DynamicFilterDomain]>) = if casts {
+            let filters = ctx
+                .filters
+                .iter()
+                .filter_map(|f| remap_filter(f, &same_type));
+            let domains = ctx
+                .dynamic_filter_domains
+                .iter()
+                .filter(|d| same_type(d.column_index).is_some());
+            (filters.collect(), domains.cloned().collect())
+        } else {
+            (
+                Cow::from(&ctx.filters),
+                Cow::from(&ctx.dynamic_filter_domains),
+            )
+        };
         let buffer_bytes = parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
             split_idx,
             self.splits_per_file,
-        ) + crate::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
+        ) + crate::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
             name,
-            &ctx.filters,
-            &ctx.dynamic_filter_domains,
+            &filters,
+            &domains,
             ctx.projection.as_deref(),
             ctx.batch_size,
             split_idx,
             self.splits_per_file,
         )?;
         let schema = output_schema.clone();
-        let stream = ParquetBatchStream::new(output_schema, stream, name.clone())
-            .with_adapter(Box::new(move |batch| allow_nulls_of(&schema, batch)));
+        let file = name.clone();
+        let sources: Vec<ColumnSource> =
+            (0..schema.fields().len()).map(ColumnSource::File).collect();
+        let stream = ParquetBatchStream::new(output_schema, stream, name.clone()).with_adapter(
+            Box::new(move |batch| {
+                if casts {
+                    adapt_batch(&schema, &sources, &file, batch)
+                } else {
+                    allow_nulls_of(&schema, batch)
+                }
+            }),
+        );
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
 }

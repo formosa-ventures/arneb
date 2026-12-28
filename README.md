@@ -216,8 +216,8 @@ database in one statement*.
   with filter pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog, which also takes `INSERT` when
-  turned on; S3, GCS and Azure through one storage layer.
+  table redirection or in an Iceberg REST catalog, which also takes `INSERT`
+  and `CREATE TABLE AS` when turned on; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -398,7 +398,7 @@ crates/
 ├── rpc/             Arrow Flight between coordinator and workers          Phase 2
 ├── hive/            Hive Metastore catalog (Parquet, ORC, partitions)     Phase 2–3
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
-├── iceberg/         Iceberg (HMS or REST catalog; INSERT with REST)       Phase 3
+├── iceberg/         Iceberg (HMS or REST catalog; INSERT, CTAS with REST) Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3

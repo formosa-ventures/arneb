@@ -74,7 +74,7 @@ same-catalog join pushdown that is off by default. Since v0.3.7 a read-only
 [ClickHouse](/connectors/clickhouse) connector reads tables as Arrow, with
 filter pushdown, and Iceberg tables in a
 [REST catalog](/connectors/iceberg#rest-catalog) take `INSERT` when it is
-turned on.
+turned on. `CREATE TABLE AS` follows in the next release.
 
 ## Path to production — v0.1.6 to v0.2.x
 

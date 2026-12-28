@@ -186,7 +186,6 @@ async fn run(
             done("DROP TABLE", None)
         }
         LogicalPlan::CreateTableAsSelect { name, source } => {
-            let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE AS")?;
             // As in PostgreSQL, a created table's columns all take NULL,
             // whatever the query's column nullability.
             let schema: Vec<ColumnInfo> = source
@@ -197,6 +196,26 @@ async fn run(
                     ..column
                 })
                 .collect();
+            if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
+                let handle = provider
+                    .begin_create(QueryId::new(), &table, &schema)
+                    .await?;
+                let rows = Box::pin(crate::write_table::write(
+                    provider,
+                    handle,
+                    true,
+                    &name,
+                    *source,
+                    analyzer_ctx,
+                    catalogs,
+                    connectors,
+                    distributed_executor,
+                    memory_pool,
+                ))
+                .await?;
+                return done("SELECT", Some(rows));
+            }
+            let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE AS")?;
             let (_, batches) = Box::pin(run_source(*source)).await?;
             let batches = batches
                 .into_iter()
@@ -222,9 +241,10 @@ async fn run(
                 let handle = provider
                     .begin_insert(QueryId::new(), &table, &planned)
                     .await?;
-                let rows = Box::pin(crate::write_table::append(
+                let rows = Box::pin(crate::write_table::write(
                     provider,
                     handle,
+                    false,
                     &name,
                     *source,
                     analyzer_ctx,
@@ -375,7 +395,7 @@ fn writable(
         .is_some_and(|f| f.write_provider().is_some())
     {
         return Err(ConnectorError::UnsupportedOperation(format!(
-            "{statement}: catalog {catalog} takes only INSERT"
+            "{statement}: catalog {catalog} takes only INSERT and CREATE TABLE AS"
         ))
         .into());
     }

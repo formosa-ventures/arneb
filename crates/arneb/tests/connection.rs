@@ -2038,3 +2038,18 @@ async fn deeply_nested_set_operations_fail_cleanly() {
     let result = conn.sql("SELECT 1").await.unwrap();
     assert_eq!(first_column(&result), ["1"]);
 }
+
+/// `register_csv` reads a column of codes such as `01234` as text, as
+/// `read_csv` does.
+#[tokio::test]
+async fn a_registered_csv_keeps_leading_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zips.csv");
+    std::fs::write(&path, "zip,n\n94110,1\n01234,2\n").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_csv("zips", path.to_str().unwrap())
+        .await
+        .unwrap();
+    let result = conn.sql("SELECT zip FROM zips ORDER BY n").await.unwrap();
+    assert_eq!(first_column(&result), ["94110", "01234"]);
+}

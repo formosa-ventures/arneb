@@ -323,6 +323,40 @@ async fn read_csv_infers_types_and_honors_its_options() {
     assert_eq!(rows(&got), [["b"]]);
 }
 
+/// A column of codes such as `01234` is text, so it keeps its zeros (#707).
+#[tokio::test]
+async fn read_csv_keeps_leading_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.csv"), "zip,n\n94110,1\n10001,2\n").unwrap();
+    std::fs::write(dir.path().join("b.csv"), "ZIP,n\n01234,0\n1234,4\n").unwrap();
+    let client = client(true).await;
+    let dir = dir.path().display();
+
+    for (sql, expected) in [
+        (
+            format!("SELECT zip FROM '{dir}/b.csv' ORDER BY n"),
+            vec!["01234", "1234"],
+        ),
+        (
+            format!("SELECT n FROM '{dir}/b.csv' WHERE zip = '01234'"),
+            vec!["0"],
+        ),
+        (
+            format!("SELECT sum(zip) FROM '{dir}/a.csv'"),
+            vec!["104111"],
+        ),
+        // One file with a code makes the column text in every file.
+        (
+            format!("SELECT zip FROM read_csv('{dir}/*.csv', union_by_name => true) ORDER BY zip"),
+            vec!["01234", "10001", "1234", "94110"],
+        ),
+    ] {
+        let got = client.simple_query(&sql).await.unwrap();
+        let expected: Vec<_> = expected.into_iter().map(|v| vec![v]).collect();
+        assert_eq!(rows(&got), expected, "{sql}");
+    }
+}
+
 /// Files are decoded by position, so CSV files whose headers name the
 /// columns in another order are rejected at planning, naming both files.
 #[tokio::test]

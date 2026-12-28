@@ -846,14 +846,14 @@ fn extract_params(
                 .or_else(|| {
                     inferred.get(i).filter(|ty: &&Type| {
                         portal.parameter_format.is_binary(i)
+                            || is_exact_numeric(ty)
                             || matches!(
                                 **ty,
-                                Type::FLOAT4
+                                Type::TEXT
+                                    | Type::VARCHAR
+                                    | Type::BPCHAR
+                                    | Type::FLOAT4
                                     | Type::FLOAT8
-                                    | Type::NUMERIC
-                                    | Type::INT2
-                                    | Type::INT4
-                                    | Type::INT8
                             )
                     })
                 })

@@ -702,6 +702,33 @@ async fn sqlalchemy_pk_reflection_binds_regclass_with_binary_integers() {
 }
 
 #[tokio::test]
+async fn unspecified_text_preserves_numeric_looking_strings() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, input, expected) in [
+        ("SELECT $1", "01", "01"),
+        ("SELECT $1 || 'x'", "007", "007x"),
+        ("SELECT $1::VARCHAR", "+1.00e2", "+1.00e2"),
+        (
+            "SELECT code FROM (VALUES ('017'), ('17')) AS t(code) WHERE code = $1",
+            "017",
+            "017",
+        ),
+    ] {
+        for oids in [&[][..], &[0], &[Type::UNKNOWN.oid()]] {
+            let out = parse_and_bind(sql, oids, &[0], &[input.as_bytes()]);
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                Ok(expected),
+                "{sql} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn inferred_numeric_text_matches_explicit_parameter_types() {
     let mut stream = raw_connect(pg_server().await).await;
     let digits = "12345678901234567890123456789012345678";

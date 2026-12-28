@@ -357,7 +357,10 @@ subscripts, field access, untyped literals) and
   Explicit casts keep their own result type.
   Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
-- **Text parameters.** Declared and inferred integer types require integer
+- **Text parameters.** When Describe infers a string type or defaults to
+  `text`, Bind preserves the original string. For example, `SELECT $1`
+  with the text value `017` keeps the leading zero.
+  Declared and inferred integer types require integer
   values. For example, sending `1.5` as `int4` returns `22P02`. For
   `CAST($1 AS regclass)` or `$1::regclass`, an undeclared parameter accepts
   a relation name such as `pg_catalog.pg_constraint`.

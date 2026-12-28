@@ -43,7 +43,8 @@ def _binary():
 
 def _free_port_pair():
     """A port P with P and P + 1000 free (pgwire and the Web port)."""
-    for _ in range(50):
+    # macOS hands out ports in order, so 1,000 in a row can be too high.
+    for _ in range(5_000):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]

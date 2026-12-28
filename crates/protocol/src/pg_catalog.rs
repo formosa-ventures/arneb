@@ -304,12 +304,43 @@ const INFO_SCHEMA_TABLES: &[(&str, &[&str])] = &[
 
 const INFORMATION_SCHEMA: &str = "information_schema";
 
+/// Declaration order defines fallback priority. Keep `None` last so that
+/// `min` prefers any supported table, regardless of AST traversal order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CatalogFallback {
+    PgType,
+    PgClass,
+    PgAttribute,
+    PgNamespace,
+    PgDatabase,
+    Tables,
+    Columns,
+    Schemata,
+    #[default]
+    None,
+}
+
+impl CatalogFallback {
+    fn for_table(name: &str) -> Self {
+        match name {
+            "pg_type" => Self::PgType,
+            "pg_class" => Self::PgClass,
+            "pg_attribute" => Self::PgAttribute,
+            "pg_namespace" => Self::PgNamespace,
+            "pg_database" => Self::PgDatabase,
+            "tables" => Self::Tables,
+            "columns" => Self::Columns,
+            "schemata" => Self::Schemata,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Catalog selection and fixed-result fallback for one statement.
 #[derive(Default)]
 pub(crate) struct CatalogRead {
     pub(crate) has_tables: bool,
-    pub(crate) pg_fallback: Option<&'static str>,
-    pub(crate) info_fallback: Option<&'static str>,
+    pub(crate) fallback: CatalogFallback,
     pub(crate) is_version_query: bool,
     with_columns: bool,
 }
@@ -329,15 +360,12 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
     read.is_version_query = refs.is_version_query;
 
     for table in refs.tables {
-        let (tables, fallback) = match table.schema.as_deref() {
+        let (tables, qualified) = match table.schema.as_deref() {
             Some(schema) if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) => {
-                (INFO_SCHEMA_TABLES, Some(&mut read.info_fallback))
+                (INFO_SCHEMA_TABLES, true)
             }
-            Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => {
-                (TABLES, Some(&mut read.pg_fallback))
-            }
-            // Bare pg_* names use the catalog but cannot trigger a fixed result.
-            None => (TABLES, None),
+            Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => (TABLES, true),
+            None => (TABLES, false),
             _ => continue,
         };
 
@@ -349,8 +377,8 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
             read.has_tables = true;
             read.with_columns |= matches!(name, "pg_attribute" | "columns");
 
-            if let Some(first) = fallback {
-                first.get_or_insert(name);
+            if qualified {
+                read.fallback = read.fallback.min(CatalogFallback::for_table(name));
             }
 
             break;
@@ -1004,11 +1032,11 @@ mod tests {
         let read = catalog_read("SELECT relname FROM PG_CLASS");
 
         assert!(read.has_tables);
-        assert_eq!(read.pg_fallback, None);
+        assert_eq!(read.fallback, CatalogFallback::None);
 
         assert_eq!(
-            catalog_read("select * from pg_catalog.pg_type t").pg_fallback,
-            Some("pg_type")
+            catalog_read("select * from pg_catalog.pg_type t").fallback,
+            CatalogFallback::PgType
         );
 
         for sql in [
@@ -1028,20 +1056,67 @@ mod tests {
         let read =
             catalog_read("SELECT 'pg_catalog.pg_type', 'columns' FROM pg_class /* pg_attribute */");
 
-        assert_eq!(read.pg_fallback, None);
+        assert_eq!(read.fallback, CatalogFallback::None);
         assert!(!read.with_columns);
 
         let read = catalog_read("SELECT * FROM pg_class JOIN pg_attribute ON true");
 
-        assert_eq!(read.pg_fallback, None);
+        assert_eq!(read.fallback, CatalogFallback::None);
         assert!(read.with_columns);
 
         let read = catalog_read(
             r#"SELECT * FROM pg_attribute JOIN "pg_catalog" /* schema */ . "pg_class" ON true"#,
         );
 
-        assert_eq!(read.pg_fallback, Some("pg_class"));
+        assert_eq!(read.fallback, CatalogFallback::PgClass);
         assert!(read.with_columns);
+    }
+
+    #[test]
+    fn fallback_precedence_is_independent_of_reference_order() {
+        let priority = [
+            ("pg_catalog.pg_type", CatalogFallback::PgType),
+            ("pg_catalog.pg_class", CatalogFallback::PgClass),
+            ("pg_catalog.pg_attribute", CatalogFallback::PgAttribute),
+            ("pg_catalog.pg_namespace", CatalogFallback::PgNamespace),
+            ("pg_catalog.pg_database", CatalogFallback::PgDatabase),
+            ("information_schema.tables", CatalogFallback::Tables),
+            ("information_schema.columns", CatalogFallback::Columns),
+            ("information_schema.schemata", CatalogFallback::Schemata),
+        ];
+
+        for (index, (higher, expected)) in priority.iter().copied().enumerate() {
+            let sql = format!("SELECT * FROM {higher}");
+
+            assert_eq!(catalog_read(&sql).fallback, expected, "{sql}");
+
+            for &(lower, _) in &priority[index + 1..] {
+                for (left, right) in [(higher, lower), (lower, higher)] {
+                    let sql = format!("SELECT * FROM {left} JOIN {right} ON true");
+
+                    assert_eq!(catalog_read(&sql).fallback, expected, "{sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_tables_without_fixed_results_do_not_mask_fallbacks() {
+        for table in ["pg_catalog.pg_roles", "information_schema.key_column_usage"] {
+            let sql = format!("SELECT * FROM {table}");
+            let read = catalog_read(&sql);
+
+            assert!(read.has_tables, "{sql}");
+            assert_eq!(read.fallback, CatalogFallback::None, "{sql}");
+
+            let sql = format!("SELECT * FROM {table} JOIN pg_catalog.pg_class ON true");
+
+            assert_eq!(
+                catalog_read(&sql).fallback,
+                CatalogFallback::PgClass,
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -1052,7 +1127,7 @@ mod tests {
             "select * from INFORMATION_SCHEMA . TABLES",
             "SELECT * FROM file.information_schema.key_column_usage",
         ] {
-            assert!(catalog_read(sql).info_fallback.is_some(), "{sql}");
+            assert!(catalog_read(sql).has_tables, "{sql}");
         }
 
         for sql in [

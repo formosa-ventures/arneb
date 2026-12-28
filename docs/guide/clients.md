@@ -328,15 +328,18 @@ subscripts, field access, untyped literals) and
     table only if the query names it with its schema. For example,
     `pg_catalog.pg_class` can trigger this fallback, while `pg_class` alone
     preserves the error. A reference to a visible CTE named `pg_class`
-    resolves to the CTE. The supported `pg_catalog` fallback tables are
-    `pg_type`, `pg_class`, `pg_attribute`, `pg_namespace` and `pg_database`.
-    The fallback for `information_schema.tables`, `columns` and `schemata`
-    includes every visible catalog. Each
-    such answer is logged at `warn` on `arneb::protocol` with its SQL and
-    counted in `arneb_pg_catalog_fallbacks_total`.
-  - So an `information_schema` statement answered by that fallback lists
-    every visible catalog, while the same statement run in the engine
-    lists only the session's catalog.
+    resolves to the CTE.
+  - Fallback priority is independent of the order tables appear in SQL.
+    Within `pg_catalog`, the order is `pg_type`, `pg_class`, `pg_attribute`,
+    `pg_namespace`, then `pg_database`. For example, psql's `\dp` lists
+    relations even though its column privileges subquery mentions
+    `pg_attribute` before `pg_class`.
+  - The `information_schema` fallbacks have lower priority and cover
+    `tables`, `columns` and `schemata` in that order. They include every
+    visible catalog, while the same query run in the engine lists only
+    the session's catalog.
+  - Each fallback is logged at `warn` on `arneb::protocol` with its SQL
+    and counted in `arneb_pg_catalog_fallbacks_total`.
   - Array and correlated-subquery limits (see the expression and function
     pages for the full rules):
     - `array_agg` over `smallint`, `tinyint`, `bytea` and `decimal64`

@@ -60,16 +60,18 @@ pub(crate) async fn fixed_catalog(
     read: &crate::pg_catalog::CatalogRead,
     catalog_manager: &CatalogManager,
 ) -> Option<MetadataResult> {
-    Some(match (read.pg_fallback, read.info_fallback) {
-        (Some("pg_type"), _) => handle_pg_type(),
-        (Some("pg_class"), _) => handle_pg_class(catalog_manager).await,
-        (Some("pg_attribute"), _) => handle_pg_attribute(catalog_manager).await,
-        (Some("pg_namespace"), _) => handle_pg_namespace(catalog_manager).await,
-        (Some("pg_database"), _) => handle_pg_database(catalog_manager),
-        (_, Some("tables")) => handle_info_tables(catalog_manager).await,
-        (_, Some("columns")) => handle_info_columns(catalog_manager).await,
-        (_, Some("schemata")) => handle_info_schemata(catalog_manager).await,
-        _ => return None,
+    use crate::pg_catalog::CatalogFallback;
+
+    Some(match read.fallback {
+        CatalogFallback::PgType => handle_pg_type(),
+        CatalogFallback::PgClass => handle_pg_class(catalog_manager).await,
+        CatalogFallback::PgAttribute => handle_pg_attribute(catalog_manager).await,
+        CatalogFallback::PgNamespace => handle_pg_namespace(catalog_manager).await,
+        CatalogFallback::PgDatabase => handle_pg_database(catalog_manager),
+        CatalogFallback::Tables => handle_info_tables(catalog_manager).await,
+        CatalogFallback::Columns => handle_info_columns(catalog_manager).await,
+        CatalogFallback::Schemata => handle_info_schemata(catalog_manager).await,
+        CatalogFallback::None => return None,
     })
 }
 

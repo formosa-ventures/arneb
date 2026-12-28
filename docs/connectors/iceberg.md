@@ -248,7 +248,7 @@ property isn't set, it matches columns by their current names.
 | Schema evolution resolved by field ID | ✅ |
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
-| File pruning from manifest column bounds / partition values | ✅ See [below](#file-pruning) |
+| File pruning from manifest column bounds / partition values, and manifest pruning from partition summaries | ✅ See [below](#file-pruning) |
 | Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
 | Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
@@ -275,10 +275,23 @@ delete files that only apply to such files.
 - **Not used**: bounds of a floating-point column unless the manifest says the
   file has no NaN in it, and conditions that apply a function to the column.
 
-All manifests of the snapshot are still read when the scan is set up. With
-`--profile`, a scan that skipped files logs an `arneb::profile` event with
-`op="IcebergScan"`, `files`, and `skipped_files`. In distributed mode each
-worker logs the files it skipped itself.
+Whole manifests are skipped the same way. The manifest list holds the lowest
+and highest partition value of each manifest, so for a filter on a partition
+column, a manifest that has none of the wanted partitions is not read. This
+works best when each manifest covers few partitions, as after daily loads into
+a table partitioned by day. Spark's `rewrite_manifests` and Trino's `ALTER
+TABLE t EXECUTE optimize_manifests` regroup the manifests of a table where they
+do not. Manifests of delete files are not skipped.
+
+The other manifests are read when the first of their files is scanned, so in
+distributed mode the coordinator reads none, and a worker only those of the
+files it scans. In a table with delete files, a scan reads all the manifests
+it needs at once.
+
+With `--profile`, a scan that skipped files logs an `arneb::profile` event with
+`op="IcebergScan"`, `files`, `skipped_files`, `manifests` and
+`skipped_manifests`. In distributed mode each worker logs what it skipped
+itself.
 
 ### Row-level deletes
 

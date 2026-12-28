@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use apache_avro::types::Value;
 use arrow::array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use object_store::memory::InMemory;
@@ -371,4 +372,52 @@ async fn empty_table_scans_no_rows() {
     assert_eq!(p.statistics().unwrap().row_count, Some(0));
     let ds = f.source("00000.metadata.json").await.unwrap();
     assert!(scan_rows(&ds, ScanContext::default()).await.is_empty());
+}
+
+/// The manifest list numbers the files, so what it says has to hold.
+#[tokio::test]
+async fn a_manifest_with_another_number_of_files_is_an_error() {
+    let f = Fixture::new().await;
+    let entry = Entry {
+        status: 0,
+        content: 0,
+        path: "s3://warehouse/db/t/data/a.parquet",
+    };
+    let m0 = format!("{BASE}/metadata/m0.avro");
+    f.put(&m0, manifest_bytes(&[entry])).await;
+    let ds = f.source("00001.metadata.json").await.unwrap();
+    let error = ds.scan(&ScanContext::default(), 0).await.err().unwrap();
+    let error = error.to_string();
+    assert!(error.contains("has 1 live files"), "{error}");
+}
+
+/// Format v1 may leave the counts out of the manifest list.
+#[tokio::test]
+async fn files_are_counted_when_the_manifest_list_does_not() {
+    let f = Fixture::new().await;
+    let schema = r#"{"type": "record", "name": "manifest_file", "fields": [
+        {"name": "manifest_path", "type": "string"},
+        {"name": "manifest_length", "type": "long"},
+        {"name": "partition_spec_id", "type": "int"}]}"#;
+    let row = |path: String| {
+        Value::Record(vec![
+            ("manifest_path".into(), Value::String(path)),
+            ("manifest_length".into(), Value::Long(1)),
+            ("partition_spec_id".into(), Value::Int(0)),
+        ])
+    };
+    // The first and the last one have no live file.
+    let gone = Entry {
+        status: 2,
+        content: 0,
+        path: "s3://warehouse/db/t/data/gone.parquet",
+    };
+    let m1 = format!("{BASE}/metadata/m1.avro");
+    f.put(&m1, manifest_bytes(&[gone])).await;
+    let m0 = format!("{BASE}/metadata/m0.avro");
+    let rows = [&m1, &m0, &m1].map(|m| row(m.clone())).to_vec();
+    let list = format!("{BASE}/metadata/snap-7.avro");
+    f.put(&list, avro_file(schema, rows)).await;
+    let ds = f.source("00001.metadata.json").await.unwrap();
+    assert_eq!(scan_rows(&ds, ScanContext::default()).await.len(), 6);
 }

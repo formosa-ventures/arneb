@@ -174,7 +174,7 @@ The limits below are what keep one query from taking a node with it.
 ## 7. Deployment
 
 - [ ] **Pin the image version.** Use `ghcr.io/formosa-ventures/arneb:<version>` (amd64 and arm64), not `latest`.
-- [ ] **Upgrade notes are read.** For v0.3.7, see [Upgrading to v0.3.7](/guide/install#upgrading-to-v0-3-7); coming from v0.3.5 or earlier, also [Upgrading to v0.3.6](/guide/install#upgrading-to-v0-3-6).
+- [ ] **Upgrade notes are read.** For v0.3.8, see [Upgrading to v0.3.8](/guide/install#upgrading-to-v0-3-8); coming from an earlier release than v0.3.7, also the sections below it.
 - [ ] **The configuration passes `arneb config check`.** Run `arneb config check --config <file> --role coordinator` (and `--role worker` for the worker config) before rolling out a change. It runs the checks a start runs, without starting anything.
 - [ ] **Configuration secrets live in a Secret.** Put `[auth]` users and catalog credentials in `existingConfigSecret`, not in values files.
 - [ ] **The coordinator's state is on a volume you keep.**
@@ -249,7 +249,6 @@ before relying on the cluster.
   - At SF30 on a coordinator and two workers, the queries that used to fail under a limit now pass and match Trino, in one cold run each: TPC-DS q23a and q23b at 2 GiB, 1 GiB and 512 MiB, q67 and TPC-H q18 at 1 GiB and 512 MiB, and TPC-DS q04 at 512 MiB (#513). The other queries have not been run under a limit at SF30.
   - Under a small limit at SF30, grace join pass 2 and a spilling aggregate's merge used to hold an execution thread for up to minutes, long enough for an S3 read on that thread to fail the query (#542). Since v0.3.5 both give the thread back (#548, #554), and q04 under 256 MiB passed four of four cold runs; stalls of 10-15 s still occur there. `ARNEB_S3_IO_THREADS` is a switch for that case, off by default (see [Configuration](/guide/configuration)).
 - **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`. v0.3.4 adds the crate that will spool exchange output for it (#527), but nothing uses it yet.
-- **`INSERT` cuts off fractions (#693).** `1.7` goes into an integer column as `1`, where `CAST(1.7 AS INTEGER)` gives `2`. This also holds for Iceberg tables, which take `INSERT` since v0.3.7 if you turn it on. Write the `CAST` in the query.
 - **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
 - **Large-scale validation.** TPC-H is cell-identical to Trino at SF10 and SF30, and TPC-DS at SF1 and SF30. Nothing larger than SF30 has been run.
 - **Results are materialized for Trino clients.** A Trino-protocol query's result is collected in full before the first page is served, so very large results cost coordinator memory.

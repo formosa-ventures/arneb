@@ -500,3 +500,9 @@ a read-only ClickHouse connector (#662), Iceberg REST catalogs (#642) and
 `INSERT` into their tables, off by default (#692; #640 has the plan), landed.
 Left for M1: the SF100 spill smoke. Task-level retry (#248) and walking the
 production checklist on a real deployment are unchanged.
+
+**Status (2026-12-28, v0.3.8):** for M4, Iceberg REST catalogs take
+`CREATE TABLE AS` (#694), which completes the first version of #640, and scans
+skip whole manifests (#699, closing #639). Left for M1: the SF100 spill smoke.
+Task-level retry (#248) and walking the production checklist on a real
+deployment are unchanged.

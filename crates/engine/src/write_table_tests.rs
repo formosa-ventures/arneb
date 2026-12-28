@@ -20,6 +20,7 @@ use crate::{execute_query_capped, SqlDialect};
 #[derive(Debug, Default)]
 struct Lake {
     log: Mutex<Vec<String>>,
+    query_ids: Mutex<Vec<arneb_common::identifiers::QueryId>>,
     /// Batches a writer takes before it fails.
     writes_left: Option<AtomicUsize>,
     outcome: Mutex<Option<CommitOutcome>>,
@@ -72,6 +73,7 @@ impl TableWriteProvider for Provider {
         planned: &HashMap<String, String>,
     ) -> Result<WriteHandle, ConnectorError> {
         self.0.note(format!("begin {table} {}", planned.len()));
+        self.0.query_ids.lock().unwrap().push(query_id);
         Ok(WriteHandle {
             query_id,
             table: table.clone(),
@@ -87,6 +89,7 @@ impl TableWriteProvider for Provider {
         schema: &[ColumnInfo],
     ) -> Result<WriteHandle, ConnectorError> {
         self.0.note(format!("create {table}"));
+        self.0.query_ids.lock().unwrap().push(query_id);
         assert!(schema.iter().all(|c| c.nullable));
         // A format without SMALLINT.
         let mut schema = schema.to_vec();
@@ -258,6 +261,21 @@ async fn rows_are_written_as_they_come_and_committed_once() {
         log[log.len() - 3..],
         ["finish", "commit begins", "commit 1 files"]
     );
+}
+
+#[tokio::test]
+async fn a_write_has_the_id_its_statement_is_tracked_by() {
+    let lake = Arc::new(Lake::default());
+    let id = arneb_common::identifiers::QueryId::new();
+    for sql in [INSERT, "CREATE TABLE lake.s.u AS SELECT n FROM src"] {
+        crate::with_query_id(id, run(&lake, sql, None))
+            .await
+            .unwrap();
+    }
+    run(&lake, INSERT, None).await.unwrap();
+    let ids = lake.query_ids.lock().unwrap();
+    assert_eq!(ids[..2], [id, id]);
+    assert_ne!(ids[2], id);
 }
 
 #[tokio::test]

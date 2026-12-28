@@ -97,32 +97,17 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                 span,
             })
         }
-        sp::Statement::CreateTable(ct) => {
+        sp::Statement::CreateTable(mut ct) => {
+            let columns = std::mem::take(&mut ct.columns);
+            let query = ct.query.take();
+            check_table_options(&ct, query.is_some())?;
             let name = object_name_to_table_reference(&ct.name)?;
-            let columns = ct
-                .columns
-                .into_iter()
-                .map(|col| {
-                    // CHAR semantics apply to catalog-provided columns
-                    // only; a CHAR column in DDL is stored as varchar.
-                    let dt = match convert_data_type(col.data_type)? {
-                        DataType::Char(_) => DataType::Utf8,
-                        dt => dt,
-                    };
-                    let not_null = col
-                        .options
-                        .iter()
-                        .any(|o| matches!(o.option, sp::ColumnOption::NotNull));
-                    Ok(ast::ColumnDef {
-                        name: col.name.value,
-                        data_type: dt,
-                        nullable: !not_null,
-                    })
-                })
-                .collect::<Result<Vec<_>, ParseError>>()?;
-
-            // Check if it's a CTAS
-            if let Some(query) = ct.query {
+            if let Some(query) = query {
+                if !columns.is_empty() {
+                    return Err(ParseError::UnsupportedFeature(
+                        "column list in CREATE TABLE AS SELECT".to_string(),
+                    ));
+                }
                 let q = convert_query(*query)?;
                 return Ok(ast::Statement::CreateTableAsSelect {
                     name,
@@ -133,7 +118,10 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
 
             Ok(ast::Statement::CreateTable {
                 name,
-                columns,
+                columns: columns
+                    .into_iter()
+                    .map(convert_table_column)
+                    .collect::<Result<_, _>>()?,
                 if_not_exists: ct.if_not_exists,
                 span,
             })
@@ -243,6 +231,77 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             statement_name(&other).to_string(),
         )),
     }
+}
+
+/// With columns and query moved out, compare all remaining options against
+/// a plain table so new sqlparser fields are rejected by default.
+fn check_table_options(table: &sp::CreateTable, as_select: bool) -> Result<(), ParseError> {
+    let unsupported = [
+        (table.temporary, "CREATE TEMPORARY TABLE"),
+        (table.unlogged, "CREATE UNLOGGED TABLE"),
+        (table.external, "CREATE EXTERNAL TABLE"),
+        (table.like.is_some(), "CREATE TABLE LIKE"),
+        (table.clone.is_some(), "CREATE TABLE CLONE"),
+    ];
+    if let Some((_, clause)) = unsupported.into_iter().find(|(asked, _)| *asked) {
+        return Err(ParseError::UnsupportedFeature(clause.to_string()));
+    }
+    if let Some(constraint) = table.constraints.first() {
+        return Err(ParseError::UnsupportedFeature(format!(
+            "CREATE TABLE constraint: {constraint}"
+        )));
+    }
+    match table.with_data {
+        None => {}
+        Some(sp::WithData {
+            data: true,
+            statistics: None,
+        }) if as_select => {}
+        Some(clause) => return Err(ParseError::UnsupportedFeature(clause.to_string())),
+    }
+
+    let supported = sp::helpers::stmt_create_table::CreateTableBuilder::new(table.name.clone())
+        .if_not_exists(table.if_not_exists)
+        .or_replace(table.or_replace)
+        .with_data(table.with_data)
+        .build();
+    if *table != supported {
+        return Err(ParseError::UnsupportedFeature(
+            "CREATE TABLE options".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn convert_table_column(column: sp::ColumnDef) -> Result<ast::ColumnDef, ParseError> {
+    let sp::ColumnDef {
+        name,
+        data_type,
+        options,
+    } = column;
+    let mut nullable = None;
+    for sp::ColumnOptionDef { name: _, option } in options {
+        match option {
+            sp::ColumnOption::Null if nullable.is_none() => nullable = Some(true),
+            sp::ColumnOption::NotNull if nullable.is_none() => nullable = Some(false),
+            other => {
+                return Err(ParseError::UnsupportedFeature(format!(
+                    "CREATE TABLE column {name}: {other}"
+                )))
+            }
+        }
+    }
+    // CHAR semantics apply to catalog-provided columns only. A CHAR column
+    // in DDL is stored as varchar.
+    let data_type = match convert_data_type(data_type)? {
+        DataType::Char(_) => DataType::Utf8,
+        dt => dt,
+    };
+    Ok(ast::ColumnDef {
+        name: name.value,
+        data_type,
+        nullable: nullable.unwrap_or(true),
+    })
 }
 
 /// Fails when a `CREATE VIEW` asks for something that would be ignored.

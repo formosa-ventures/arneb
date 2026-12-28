@@ -36,6 +36,10 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
 - A table goes in the schema its name gives (`memory.s2.t`, `s2.t`), or
   the default schema; the schema must exist. `CREATE TABLE IF NOT EXISTS`
   and `DROP TABLE IF EXISTS` leave an existing (or missing) table alone.
+- `CREATE TABLE` refuses what it cannot do: temporary tables, `DEFAULT`,
+  constraints other than `NOT NULL`, options such as `WITH (...)` and
+  `PARTITION BY`, and `WITH NO DATA`. For a table without rows, add
+  `LIMIT 0` to the query.
 - Inserted values are cast to the table's column types. A value that does
   not fit fails the statement with a data error (`22P02`, `22003`, ...), and
   a `NULL` in a `NOT NULL` column with `23502`. The columns of a table made

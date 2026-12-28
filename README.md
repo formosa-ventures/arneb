@@ -274,7 +274,7 @@ The last chapter of Phase 3 removes "first, run a server":
   settings and the audit log. Every write shows the server's dry-run summary
   and asks first unless `--yes` is given; `--output json` for scripts.
 - **`arneb mcp`** — MCP over stdio: an embedded engine limited to the paths you
-  give it, or a relay to a remote cluster. Results come as JSON, CSV or
+  give it or a database on disk, or a relay to a remote cluster. Results come as JSON, CSV or
   markdown, with a column summary when truncated, plus a `profile_table` tool.
   Catalogs, schemas and tables are browsable MCP resources
   (`arneb://catalog/schema/table`), with prompts to explore a dataset or
@@ -294,7 +294,7 @@ The last chapter of Phase 3 removes "first, run a server":
   against it in CI.
 - **Prebuilt binaries** for macOS and Linux with each release, through an
   install script, Homebrew or `cargo binstall`, `.deb` and `.rpm` packages, and
-  Python wheels.
+  Python wheels. On Windows, `arneb sql` and `arneb mcp` build from source.
 
 What is left — publishing the Python package to PyPI and the TypeScript client
 to npm — is on the [roadmap](https://arneb.io/story/roadmap).

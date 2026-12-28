@@ -175,10 +175,65 @@ cargo build --release      # target/release/arneb
 The [Quickstart](./quickstart.md) covers building a given release from its
 tag.
 
+On Windows, `arneb sql` and `arneb mcp` work on local files since v0.3.8. There
+is no prebuilt binary, so build from source; the result is
+`target\release\arneb.exe`. Running a server or a worker there is not
+supported.
+
 ## Container image
 
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
+
+## Upgrading to v0.3.8
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**`CREATE TABLE` refuses what it used to ignore** ([#713](https://github.com/formosa-ventures/arneb/pull/713)). These
+statements ran before, but a part of them did nothing. They fail with
+SQLSTATE `0A000` now:
+
+- `PRIMARY KEY`, `UNIQUE`, `CHECK`, `REFERENCES` and `DEFAULT` on a column or a
+  table. `NOT NULL` is still accepted.
+- `CREATE TEMPORARY TABLE`, which made a permanent table.
+- `WITH (...)`, `PARTITION BY`, `WITH NO DATA`, and a column list before
+  `AS SELECT`. For a table without rows, add `LIMIT 0` to the query.
+
+This stops SQLAlchemy's `metadata.create_all()` for a table with a primary key,
+and dbt's incremental models, which use `CREATE TEMPORARY TABLE ... AS`. Take
+these parts out of your scripts before you upgrade.
+
+**Check data written by earlier releases.** These wrote a wrong value without
+an error. Rows that are already stored stay as they are:
+
+- **`INSERT` of a fraction into an integer column** cut it off: `1.7` was stored
+  as `1`. It is rounded now, as `CAST` does, so `2` ([#696](https://github.com/formosa-ventures/arneb/pull/696)). A value that
+  does not fit, such as `32767.5` for a `SMALLINT`, is an error. A timestamp
+  put into a `VARCHAR` column has a space in the middle now, not a `T`.
+- **Casts between array types** did the same with each element, also in
+  `INSERT`, and `CHAR(n)[]` kept the whole string ([#715](https://github.com/formosa-ventures/arneb/pull/715)).
+- **CSV columns with leading zeros**, such as the postal code `01234`, were
+  read as numbers, so the zeros were lost ([#716](https://github.com/formosa-ventures/arneb/pull/716)).
+- **`INSERT` into an Iceberg table** dropped the retention settings of its
+  `main` branch (`min-snapshots-to-keep`, `max-snapshot-age-ms`,
+  `max-ref-age-ms`), so a later snapshot expiry used the table's defaults
+  ([#709](https://github.com/formosa-ventures/arneb/pull/709)). If you had set them, set them again.
+
+**Other changes that a query or a client can notice:**
+
+- A CSV column with leading zeros is `VARCHAR` now, also a month written `01`
+  to `12`. `WHERE month = 1` is a type error: write `month = '01'` or
+  `CAST(month AS INTEGER) = 1` ([#716](https://github.com/formosa-ventures/arneb/pull/716)).
+- A function that needs a number or a date fails with `22P02` or `22007` for
+  text that is none, where it returned `NULL`: `abs('4,5')`, `year('2024-13-45')`
+  ([#697](https://github.com/formosa-ventures/arneb/pull/697)). `TRY(...)` gives the `NULL` back.
+- `id = 'abc'` on a number column has SQLSTATE `22P02`, no longer `42P01`
+  ([#697](https://github.com/formosa-ventures/arneb/pull/697)).
+- An `INSERT` into an Iceberg table that loses to other writers fails with
+  `40001`, and can be run again ([#709](https://github.com/formosa-ventures/arneb/pull/709)).
+- An Iceberg table that Arneb cannot read, for example one with ORC files,
+  fails when it is scanned, with `XX000` instead of `58030` ([#699](https://github.com/formosa-ventures/arneb/pull/699)).
 
 ## Upgrading to v0.3.7
 

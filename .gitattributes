@@ -1,0 +1,4 @@
+# Tests compare the text of these files, which Git for Windows would check out
+# with CRLF.
+*.json text eol=lf
+*.rs text eol=lf

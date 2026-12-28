@@ -1039,23 +1039,15 @@ impl Validator for InputHelper {
 
 /// `~/.arneb_history`, when there is a home directory.
 fn history_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".arneb_history"))
+    profile::home_dir().map(|home| home.join(".arneb_history"))
 }
 
 /// Registers the data file `path` (Parquet, CSV with a header, or NDJSON,
 /// by extension) on `conn` as a table named after the file.
 pub(crate) async fn register_file(conn: &arneb::Connection, path: &str) -> Result<(), String> {
-    let remote = path.contains("://");
-    let resolved = if remote {
-        path.to_string()
-    } else {
-        std::fs::canonicalize(path)
-            .map_err(|e| format!("cannot open {path}: {e}"))?
-            .to_string_lossy()
-            .into_owned()
-    };
+    if !path.contains("://") {
+        std::fs::metadata(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    }
     let name = table_name(path);
     let extension = Path::new(path)
         .extension()
@@ -1063,13 +1055,10 @@ pub(crate) async fn register_file(conn: &arneb::Connection, path: &str) -> Resul
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let result = match extension.as_str() {
-        "parquet" | "parq" => conn.register_parquet(&name, &resolved).await,
-        "csv" => conn.register_csv(&name, &resolved).await,
+        "parquet" | "parq" => conn.register_parquet(&name, path).await,
+        "csv" => conn.register_csv(&name, path).await,
         "json" | "ndjson" | "jsonl" => {
-            let sql = format!(
-                "SELECT * FROM read_json('{}')",
-                resolved.replace('\'', "''")
-            );
+            let sql = format!("SELECT * FROM read_json('{}')", path.replace('\'', "''"));
             match conn.sql(&sql).await {
                 Ok(result) => {
                     let schema = result.schema();

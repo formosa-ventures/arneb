@@ -782,7 +782,8 @@ fn write_manifest(dir: &Path, manifest: &Manifest, fail: bool) -> std::io::Resul
 
 /// Fails when the tables' files under `dir` could not be read: the file
 /// reader (`object_store`) takes no control character (a newline, a tab)
-/// in a path, nor a path that is not UTF-8.
+/// in a path, nor a path that is not UTF-8, nor on Windows one without a
+/// drive.
 fn addressable(dir: &Path) -> Result<(), String> {
     let shown = dir.display();
     let Some(text) = dir.to_str() else {
@@ -795,6 +796,9 @@ fn addressable(dir: &Path) -> Result<(), String> {
             "a database path cannot hold {c:?}, and {shown:?} does: its tables' files \
              could not be read. Choose another directory"
         )),
+        None if cfg!(windows) => arneb_connectors::StorageUri::parse(text)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         None => Ok(()),
     }
 }

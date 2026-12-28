@@ -1,6 +1,6 @@
 //! Connection profiles for `arneb sql --profile` and `arneb login`, kept in
 //! `~/.config/arneb/config.toml` (`$XDG_CONFIG_HOME/arneb/config.toml` when
-//! that is set):
+//! that is set; `~` is `%USERPROFILE%` on Windows):
 //!
 //! ```toml
 //! [profiles.prod]
@@ -77,13 +77,18 @@ pub(crate) struct ProfileFile {
 /// Where profiles live: `$XDG_CONFIG_HOME/arneb/config.toml`, else
 /// `~/.config/arneb/config.toml`.
 pub(crate) fn path() -> Result<PathBuf, String> {
-    let non_empty = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if let Some(dir) = non_empty("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(dir).join("arneb").join("config.toml"));
-    }
-    non_empty("HOME")
-        .map(|home| PathBuf::from(home).join(".config/arneb/config.toml"))
-        .ok_or_else(|| "cannot find the profile file: set HOME or XDG_CONFIG_HOME".to_string())
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".config")))
+        .ok_or_else(|| "cannot find the profile file: set HOME or XDG_CONFIG_HOME".to_string())?;
+    Ok(config.join("arneb").join("config.toml"))
+}
+
+/// The user's home directory, if the system knows one: `$HOME`, or
+/// `%USERPROFILE%` on Windows.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir().filter(|home| !home.as_os_str().is_empty())
 }
 
 impl ProfileFile {

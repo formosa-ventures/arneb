@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use arneb_catalog::{FileResolver, FileScanRequest, TableProvider, TableStatistics};
@@ -26,7 +27,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::parquet_scan::{self, ParquetBatchStream};
 use crate::scan_adapter::{adapt_batch, literal_types_match, remap_filter, ColumnSource};
-use crate::storage::{split_uri, StorageRegistry, StorageScheme, StorageUri};
+use crate::storage::{local_path, split_uri, StorageRegistry, StorageScheme, StorageUri};
 use crate::ConnectorFactory;
 
 /// The catalog name a file scan's [`TableReference`] carries. Only the
@@ -633,10 +634,21 @@ async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFi
     };
     let uri = StorageUri::parse(&absolute(directory))
         .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
+    if uri.is_drive() {
+        return Err(CatalogError::Files(format!(
+            "cannot list '{path}': a wildcard cannot follow a drive: put the files in a \
+             directory, or name each of them"
+        )));
+    }
     let pattern = clean_pattern(&uri.scheme, pattern)
         .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
     let store = storage.get_store(&uri).map_err(files_error)?;
     let prefix = uri.object_path();
+    // On Windows a match is named `C:/dir/file`, however the path was written.
+    let directory = match uri.scheme {
+        StorageScheme::Local if cfg!(windows) => split_uri(directory).2.replace('\\', "/"),
+        _ => directory.to_string(),
+    };
     let listed: Vec<object_store::ObjectMeta> = store
         .list(Some(&prefix))
         .try_collect()
@@ -670,16 +682,18 @@ async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFi
 /// search, with its `/` (nothing for the current directory), and the pattern
 /// for what is under it. `None` when `path` has no wildcard.
 fn split_wildcards(path: &str) -> Option<(&str, &str)> {
-    let (_, _, within) = split_uri(path);
+    let (scheme, _, within) = split_uri(path);
     let wildcard = within.find(['*', '?', '['])?;
-    let start = within[..wildcard].rfind('/').map_or(0, |slash| slash + 1);
+    let start = within[..wildcard]
+        .rfind(|c| scheme.separates(c))
+        .map_or(0, |slash| slash + 1);
     Some(path.split_at(path.len() - within.len() + start))
 }
 
 /// `pattern` as listed files are named: without the empty segments, and in a
 /// local path the `.` segments, before its last name.
 fn clean_pattern(scheme: &StorageScheme, pattern: &str) -> Result<String, &'static str> {
-    let mut segments: Vec<&str> = pattern.split('/').collect();
+    let mut segments: Vec<&str> = pattern.split(|c| scheme.separates(c)).collect();
     if segments.contains(&"..") {
         return Err("'..' cannot follow a wildcard");
     }
@@ -692,7 +706,8 @@ fn clean_pattern(scheme: &StorageScheme, pattern: &str) -> Result<String, &'stat
 /// `path` with a relative local path made absolute against the current
 /// directory, which an empty path is; URIs and absolute paths are unchanged.
 fn absolute(path: &str) -> String {
-    if path.contains("://") || path.starts_with('/') {
+    let first = Path::new(path).components().next();
+    if path.contains("://") || matches!(first, Some(Component::Prefix(_) | Component::RootDir)) {
         return path.to_string();
     }
     match std::env::current_dir() {
@@ -704,7 +719,7 @@ fn absolute(path: &str) -> String {
 /// The URI of `location` in the store `uri` points into.
 pub fn file_uri(uri: &StorageUri, location: &ObjectPath) -> String {
     match uri.scheme {
-        StorageScheme::Local => format!("/{location}"),
+        StorageScheme::Local => local_path(location),
         StorageScheme::S3 => format!("s3://{}/{location}", uri.bucket),
         StorageScheme::Gcs => format!("gs://{}/{location}", uri.bucket),
         StorageScheme::Azure => format!("az://{}/{location}", uri.bucket),
@@ -2341,16 +2356,18 @@ mod tests {
     #[test]
     fn local_files_get_absolute_uris() {
         let uri = StorageUri::parse("/tmp/x/a.parquet").unwrap();
-        assert_eq!(
-            file_uri(&uri, &ObjectPath::from("tmp/x/a.parquet")),
-            "/tmp/x/a.parquet"
-        );
+        // On Windows, where the location starts with a drive, it is the path.
+        let (location, path) = match cfg!(windows) {
+            true => ("C:/x/a.parquet", "C:/x/a.parquet"),
+            false => ("tmp/x/a.parquet", "/tmp/x/a.parquet"),
+        };
+        assert_eq!(file_uri(&uri, &ObjectPath::from(location)), path);
         let uri = StorageUri::parse("s3://bucket/x/*.parquet").unwrap();
         assert_eq!(
             file_uri(&uri, &ObjectPath::from("x/a.parquet")),
             "s3://bucket/x/a.parquet"
         );
-        assert!(absolute("data/a.parquet").starts_with('/'));
+        assert!(Path::new(&absolute("data/a.parquet")).is_absolute());
         assert_eq!(absolute("s3://b/a"), "s3://b/a");
     }
 

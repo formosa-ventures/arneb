@@ -224,7 +224,8 @@ arneb sql --server https://db.example.com:6432  # so does the profile for this s
 ```
 
 Profiles live in `~/.config/arneb/config.toml` (`$XDG_CONFIG_HOME/arneb/config.toml`
-when that is set). `arneb login` writes the profile named by `--profile`
+when that is set). On Windows, `~` is `%USERPROFILE%`, as in
+`C:\Users\alice\.config\arneb\config.toml`. `arneb login` writes the profile named by `--profile`
 (or `ARNEB_PROFILE`; `default` otherwise), creates the file with mode 0600
 (its directory 0700), and never prints the token. Logging in again replaces
 the profile's token and revokes the old one on the server that issued it,

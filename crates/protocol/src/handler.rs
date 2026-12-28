@@ -438,10 +438,8 @@ impl ConnectionHandler {
             .map_err(|e| arneb_error_to_pg_error(&e))
     }
 
-    /// Answer a metadata statement: a `pg_catalog` or `information_schema`
-    /// read runs in the engine over the session's catalog tables
-    /// (pg-catalog-tables), falling back to the fixed result when the engine
-    /// cannot run it; everything else goes to the fixed handlers.
+    /// Run catalog reads over the session's catalog tables. Only an explicit
+    /// schema-qualified reference can select a fixed result on failure.
     async fn metadata(
         &self,
         sql: &str,
@@ -450,7 +448,7 @@ impl ConnectionHandler {
         cache: &crate::pg_catalog::CatalogCache,
         read: &crate::pg_catalog::CatalogRead,
     ) -> Option<crate::metadata::MetadataResult> {
-        if read.has_tables() {
+        if read.has_tables {
             let error = match crate::pg_catalog::run(
                 sql,
                 read,
@@ -552,7 +550,7 @@ impl ConnectionHandler {
         // catalog tables, so its parameters get types (pg-catalog-tables).
         let read = crate::pg_catalog::catalog_read(sql);
 
-        if read.has_tables() {
+        if read.has_tables {
             let built = crate::pg_catalog::catalog_for(
                 &read,
                 &catalog_manager,

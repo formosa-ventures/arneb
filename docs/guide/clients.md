@@ -324,10 +324,13 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - When the engine cannot run a recognized catalog query, pgwire can
-    return the entire first referenced `pg_catalog` table for `pg_type`,
-    `pg_class`, `pg_attribute`, `pg_namespace` and `pg_database`. The
-    fallback for `information_schema.tables`, `columns` and `schemata`
+  - When the engine cannot run a catalog query, pgwire can return a whole
+    table only if the query names it with its schema. For example,
+    `pg_catalog.pg_class` can trigger this fallback, while `pg_class` alone
+    preserves the error. A reference to a visible CTE named `pg_class`
+    resolves to the CTE. The supported `pg_catalog` fallback tables are
+    `pg_type`, `pg_class`, `pg_attribute`, `pg_namespace` and `pg_database`.
+    The fallback for `information_schema.tables`, `columns` and `schemata`
     includes every visible catalog. Each
     such answer is logged at `warn` on `arneb::protocol` with its SQL and
     counted in `arneb_pg_catalog_fallbacks_total`.

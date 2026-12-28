@@ -261,6 +261,71 @@ async fn metadata_names_in_values_and_comments_do_not_redirect_reads() {
     assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
 }
 
+async fn assert_query_error(client: &tokio_postgres::Client, sql: &str, expected: &str) {
+    let err = client.simple_query(sql).await.unwrap_err();
+
+    assert!(
+        err.as_db_error().unwrap().message().contains(expected),
+        "{sql}: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_reports_missing_column() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT nosuch FROM pg_class";
+
+    assert_query_error(&client, sql, "column not found: nosuch").await;
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_insert_reports_missing_table() {
+    let client = connect(pg_server().await).await;
+    let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
+
+    assert_query_error(&client, sql, "table not found").await;
+
+    let row = single_row(&client, "SELECT count(*) FROM nation").await;
+
+    assert_eq!(row.get(0), Some("2"));
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_join_reports_missing_table() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT n_name FROM nation JOIN pg_class ON relname = n_name";
+
+    assert_query_error(&client, sql, "table not found").await;
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_resolves_to_visible_cte() {
+    let client = connect(pg_server().await).await;
+    let sql = "WITH pg_class AS (SELECT * FROM nation) SELECT * FROM pg_class";
+
+    let mut names = Vec::new();
+
+    for message in client.simple_query(sql).await.unwrap() {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+            assert_eq!(row.len(), 2);
+            names.push(row.get("n_name").unwrap().to_owned());
+        }
+    }
+    names.sort();
+
+    assert_eq!(names, ["ALGERIA", "ARGENTINA"]);
+
+    let statement = client.prepare(sql).await.unwrap();
+    let rows = client.query(&statement, &[]).await.unwrap();
+    let mut prepared_names: Vec<&str> = rows
+        .iter()
+        .map(|row: &tokio_postgres::Row| row.get("n_name"))
+        .collect();
+    prepared_names.sort_unstable();
+
+    assert_eq!(prepared_names, names);
+}
+
 #[tokio::test]
 async fn runtime_table_accepts_comments_and_spaces_between_identifiers() {
     let client = connect(pg_server().await).await;

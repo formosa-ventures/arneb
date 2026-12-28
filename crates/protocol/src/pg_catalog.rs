@@ -307,16 +307,11 @@ const INFORMATION_SCHEMA: &str = "information_schema";
 /// Catalog selection and fixed-result fallback for one statement.
 #[derive(Default)]
 pub(crate) struct CatalogRead {
-    pub(crate) pg_table: Option<&'static str>,
-    pub(crate) info_table: Option<&'static str>,
+    pub(crate) has_tables: bool,
+    pub(crate) pg_fallback: Option<&'static str>,
+    pub(crate) info_fallback: Option<&'static str>,
     pub(crate) is_version_query: bool,
     with_columns: bool,
-}
-
-impl CatalogRead {
-    pub(crate) fn has_tables(&self) -> bool {
-        self.pg_table.is_some() || self.info_table.is_some()
-    }
 }
 
 pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
@@ -334,23 +329,31 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
     read.is_version_query = refs.is_version_query;
 
     for table in refs.tables {
-        let schema = table.schema.as_deref();
-
-        let (tables, first) =
-            if schema.is_some_and(|s: &str| s.eq_ignore_ascii_case(INFORMATION_SCHEMA)) {
-                (INFO_SCHEMA_TABLES, &mut read.info_table)
-            } else if schema.is_none_or(|s: &str| s.eq_ignore_ascii_case(PG_CATALOG)) {
-                (TABLES, &mut read.pg_table)
-            } else {
-                continue;
-            };
+        let (tables, fallback) = match table.schema.as_deref() {
+            Some(schema) if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) => {
+                (INFO_SCHEMA_TABLES, Some(&mut read.info_fallback))
+            }
+            Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => {
+                (TABLES, Some(&mut read.pg_fallback))
+            }
+            // Bare pg_* names use the catalog but cannot trigger a fixed result.
+            None => (TABLES, None),
+            _ => continue,
+        };
 
         for &(name, _) in tables {
-            if table.table.eq_ignore_ascii_case(name) {
-                first.get_or_insert(name);
-                read.with_columns |= matches!(name, "pg_attribute" | "columns");
-                break;
+            if !table.table.eq_ignore_ascii_case(name) {
+                continue;
             }
+
+            read.has_tables = true;
+            read.with_columns |= matches!(name, "pg_attribute" | "columns");
+
+            if let Some(first) = fallback {
+                first.get_or_insert(name);
+            }
+
+            break;
         }
     }
 
@@ -998,12 +1001,13 @@ mod tests {
 
     #[test]
     fn pg_catalog_matches_table_references_only() {
+        let read = catalog_read("SELECT relname FROM PG_CLASS");
+
+        assert!(read.has_tables);
+        assert_eq!(read.pg_fallback, None);
+
         assert_eq!(
-            catalog_read("SELECT relname FROM PG_CLASS").pg_table,
-            Some("pg_class")
-        );
-        assert_eq!(
-            catalog_read("select * from pg_catalog.pg_type t").pg_table,
+            catalog_read("select * from pg_catalog.pg_type t").pg_fallback,
             Some("pg_type")
         );
 
@@ -1015,7 +1019,7 @@ mod tests {
             "SELECT * FROM sales.pg_class",
             "SELECT 'pg_class' FROM t",
         ] {
-            assert!(!catalog_read(sql).has_tables(), "{sql}");
+            assert!(!catalog_read(sql).has_tables, "{sql}");
         }
     }
 
@@ -1024,12 +1028,19 @@ mod tests {
         let read =
             catalog_read("SELECT 'pg_catalog.pg_type', 'columns' FROM pg_class /* pg_attribute */");
 
-        assert_eq!(read.pg_table, Some("pg_class"));
+        assert_eq!(read.pg_fallback, None);
         assert!(!read.with_columns);
 
         let read = catalog_read("SELECT * FROM pg_class JOIN pg_attribute ON true");
 
-        assert_eq!(read.pg_table, Some("pg_class"));
+        assert_eq!(read.pg_fallback, None);
+        assert!(read.with_columns);
+
+        let read = catalog_read(
+            r#"SELECT * FROM pg_attribute JOIN "pg_catalog" /* schema */ . "pg_class" ON true"#,
+        );
+
+        assert_eq!(read.pg_fallback, Some("pg_class"));
         assert!(read.with_columns);
     }
 
@@ -1041,7 +1052,7 @@ mod tests {
             "select * from INFORMATION_SCHEMA . TABLES",
             "SELECT * FROM file.information_schema.key_column_usage",
         ] {
-            assert!(catalog_read(sql).info_table.is_some(), "{sql}");
+            assert!(catalog_read(sql).info_fallback.is_some(), "{sql}");
         }
 
         for sql in [
@@ -1050,7 +1061,7 @@ mod tests {
             "SELECT * FROM information_schema.routines",
             "SELECT * FROM lineitem",
         ] {
-            assert!(!catalog_read(sql).has_tables(), "{sql}");
+            assert!(!catalog_read(sql).has_tables, "{sql}");
         }
     }
 }

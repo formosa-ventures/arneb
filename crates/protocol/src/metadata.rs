@@ -60,7 +60,7 @@ pub(crate) async fn fixed_catalog(
     read: &crate::pg_catalog::CatalogRead,
     catalog_manager: &CatalogManager,
 ) -> Option<MetadataResult> {
-    Some(match (read.pg_table, read.info_table) {
+    Some(match (read.pg_fallback, read.info_fallback) {
         (Some("pg_type"), _) => handle_pg_type(),
         (Some("pg_class"), _) => handle_pg_class(catalog_manager).await,
         (Some("pg_attribute"), _) => handle_pg_attribute(catalog_manager).await,

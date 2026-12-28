@@ -95,7 +95,7 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
 /// References used to route queries before conversion to Arneb's SQL subset.
 #[derive(Default)]
 pub struct QueryReferences {
-    /// Table references in traversal order, including joins and subqueries.
+    /// Table references in traversal order, excluding references to visible CTEs.
     pub tables: Vec<arneb_common::types::TableReference>,
     /// Whether a standalone `SELECT version()` can use the fixed pgwire response.
     pub is_version_query: bool,
@@ -108,9 +108,58 @@ pub struct QueryReferences {
 ///
 /// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
 pub fn query_references(sql: &str) -> Result<QueryReferences, ParseError> {
-    use sqlparser::ast::{visit_relations, ObjectName, Statement};
+    use sqlparser::ast::{ObjectName, Query, Statement, VisitMut, VisitorMut};
     use sqlparser::tokenizer::Token;
     use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct TableCollector {
+        tables: Vec<arneb_common::types::TableReference>,
+        visible_ctes: Vec<String>,
+        scope_starts: Vec<usize>,
+    }
+
+    impl VisitorMut for TableCollector {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.scope_starts.push(self.visible_ctes.len());
+
+            // Take WITH so the visitor won't walk it twice. Each CTE is
+            // visible to later definitions and, under RECURSIVE, to itself.
+            if let Some(with) = query.with.take() {
+                for mut cte in with.cte_tables {
+                    let name = cte.alias.name.value;
+
+                    if with.recursive {
+                        self.visible_ctes.push(name);
+                        cte.query.visit(self)?;
+                    } else {
+                        cte.query.visit(self)?;
+                        self.visible_ctes.push(name);
+                    }
+                }
+            }
+
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.visible_ctes.truncate(self.scope_starts.pop().unwrap());
+
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, name: &mut ObjectName) -> ControlFlow<()> {
+            if let Ok(table) = convert::object_name_to_table_reference(name) {
+                if table.schema.is_some() || !self.visible_ctes.contains(&table.table) {
+                    self.tables.push(table);
+                }
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
 
     with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
         // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
@@ -121,24 +170,19 @@ pub fn query_references(sql: &str) -> Result<QueryReferences, ParseError> {
             }
         }
 
-        let statement = parse_tokens(tokens)?;
-        let mut refs = QueryReferences::default();
-
-        let _ = visit_relations(&statement, |name: &ObjectName| {
-            if let Ok(table) = convert::object_name_to_table_reference(name) {
-                refs.tables.push(table);
-            }
-
-            ControlFlow::<()>::Continue(())
-        });
-
-        if let Statement::Query(query) = &statement {
-            refs.is_version_query = query.limit_clause.is_none()
+        let mut statement = parse_tokens(tokens)?;
+        let is_version_query = matches!(&statement, Statement::Query(query)
+            if query.limit_clause.is_none()
                 && query.fetch.is_none()
-                && query.body.as_select().is_some_and(is_version_select);
-        }
+                && query.body.as_select().is_some_and(is_version_select));
 
-        Ok(refs)
+        let mut collector = TableCollector::default();
+        let _ = statement.visit(&mut collector);
+
+        Ok(QueryReferences {
+            tables: collector.tables,
+            is_version_query,
+        })
     })
 }
 
@@ -2432,6 +2476,40 @@ mod tests {
         assert_eq!(refs.tables[1].table, "queries");
         assert_eq!(refs.tables[1].schema.as_deref(), Some("runtime"));
         assert_eq!(refs.tables[1].catalog.as_deref(), Some("system"));
+    }
+
+    #[test]
+    fn query_references_respect_cte_scope() {
+        let refs = query_references(
+            "WITH pg_class AS (SELECT * FROM pg_class), \
+                  pg_type AS (SELECT * FROM pg_class) \
+             SELECT * FROM pg_type JOIN pg_catalog.pg_class ON true",
+        )
+        .unwrap();
+
+        assert_eq!(refs.tables.len(), 2);
+        assert_eq!(refs.tables[0].table, "pg_class");
+        assert_eq!(refs.tables[0].schema, None);
+        assert_eq!(refs.tables[1].schema.as_deref(), Some("pg_catalog"));
+        assert_eq!(refs.tables[1].table, "pg_class");
+
+        let refs = query_references(
+            "SELECT * FROM (WITH pg_class AS (SELECT * FROM nation) \
+                            SELECT * FROM pg_class) c JOIN pg_class ON true",
+        )
+        .unwrap();
+
+        assert_eq!(refs.tables.len(), 2);
+        assert_eq!(refs.tables[0].table, "nation");
+        assert_eq!(refs.tables[1].table, "pg_class");
+
+        let refs = query_references(
+            "WITH RECURSIVE pg_class(n) AS (SELECT 1 UNION ALL \
+             SELECT n + 1 FROM pg_class WHERE n < 2) SELECT * FROM pg_class",
+        )
+        .unwrap();
+
+        assert!(refs.tables.is_empty());
     }
 
     #[test]

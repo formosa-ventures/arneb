@@ -1249,6 +1249,162 @@ pub enum LogicalPlan {
 }
 
 impl LogicalPlan {
+    /// The expressions this operator itself evaluates, not those of its inputs.
+    pub fn own_exprs(&self) -> Vec<&PlanExpr> {
+        use LogicalPlan as L;
+        match self {
+            L::Projection { exprs, .. } => exprs.iter().collect(),
+            L::Filter { predicate, .. } => vec![predicate],
+            L::Join {
+                condition: JoinCondition::On(on),
+                ..
+            } => vec![on],
+            L::SemiJoin {
+                left_key,
+                right_key,
+                residual,
+                ..
+            }
+            | L::AntiJoin {
+                left_key,
+                right_key,
+                residual,
+                ..
+            } => [left_key, right_key].into_iter().chain(residual).collect(),
+            L::Aggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            }
+            | L::RollupAggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            }
+            | L::PartialAggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            }
+            | L::FinalAggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            } => group_by.iter().chain(aggr_exprs).collect(),
+            L::Sort { order_by, .. } => order_by.iter().map(|key| &key.expr).collect(),
+            L::Window { functions, .. } => functions
+                .iter()
+                .flat_map(|function| {
+                    let keys = function.order_by.iter().map(|key| &key.expr);
+                    function
+                        .args
+                        .iter()
+                        .chain(&function.partition_by)
+                        .chain(keys)
+                })
+                .collect(),
+            L::ProjectSet { srfs, .. } => srfs.iter().map(|(_, expr)| expr).collect(),
+            L::TableScan { .. }
+            | L::Join { .. }
+            | L::Limit { .. }
+            | L::Explain { .. }
+            | L::ExchangeNode { .. }
+            | L::ScalarSubquery { .. }
+            | L::UnionAll { .. }
+            | L::Distinct { .. }
+            | L::Intersect { .. }
+            | L::Except { .. }
+            | L::CreateTable { .. }
+            | L::DropTable { .. }
+            | L::CreateTableAsSelect { .. }
+            | L::InsertInto { .. }
+            | L::DeleteFrom { .. }
+            | L::CreateView { .. }
+            | L::DropView { .. }
+            | L::AssignUniqueId { .. }
+            | L::OneRow
+            | L::EmptyRelation { .. } => Vec::new(),
+        }
+    }
+
+    /// The expressions this operator itself evaluates, to rewrite in place; see [`Self::own_exprs`].
+    pub fn own_exprs_mut(&mut self) -> Vec<&mut PlanExpr> {
+        use LogicalPlan as L;
+        match self {
+            L::Projection { exprs, .. } => exprs.iter_mut().collect(),
+            L::Filter { predicate, .. } => vec![predicate],
+            L::Join {
+                condition: JoinCondition::On(on),
+                ..
+            } => vec![on],
+            L::SemiJoin {
+                left_key,
+                right_key,
+                residual,
+                ..
+            }
+            | L::AntiJoin {
+                left_key,
+                right_key,
+                residual,
+                ..
+            } => [left_key, right_key].into_iter().chain(residual).collect(),
+            L::Aggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            }
+            | L::RollupAggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            }
+            | L::PartialAggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            }
+            | L::FinalAggregate {
+                group_by,
+                aggr_exprs,
+                ..
+            } => group_by.iter_mut().chain(aggr_exprs).collect(),
+            L::Sort { order_by, .. } => order_by.iter_mut().map(|key| &mut key.expr).collect(),
+            L::Window { functions, .. } => functions
+                .iter_mut()
+                .flat_map(|function| {
+                    let keys = function.order_by.iter_mut().map(|key| &mut key.expr);
+                    function
+                        .args
+                        .iter_mut()
+                        .chain(&mut function.partition_by)
+                        .chain(keys)
+                })
+                .collect(),
+            L::ProjectSet { srfs, .. } => srfs.iter_mut().map(|(_, expr)| expr).collect(),
+            L::TableScan { .. }
+            | L::Join { .. }
+            | L::Limit { .. }
+            | L::Explain { .. }
+            | L::ExchangeNode { .. }
+            | L::ScalarSubquery { .. }
+            | L::UnionAll { .. }
+            | L::Distinct { .. }
+            | L::Intersect { .. }
+            | L::Except { .. }
+            | L::CreateTable { .. }
+            | L::DropTable { .. }
+            | L::CreateTableAsSelect { .. }
+            | L::InsertInto { .. }
+            | L::DeleteFrom { .. }
+            | L::CreateView { .. }
+            | L::DropView { .. }
+            | L::AssignUniqueId { .. }
+            | L::OneRow
+            | L::EmptyRelation { .. } => Vec::new(),
+        }
+    }
+
     /// Rebuilds a [`LogicalPlan::ProjectSet`] over a (possibly rewritten)
     /// `input`: the SRF columns keep their place at the end of `schema`,
     /// and the input part is refreshed from `input`, so passes that permute

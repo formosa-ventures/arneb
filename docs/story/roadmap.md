@@ -18,7 +18,7 @@ the v0.3.x work.
 | Release | Planned |
 |---|---|
 | next | **Publishing the [Python](/guide/python) package** to PyPI. It shipped in 0.3.2; since 0.3.7 each release has wheels to install until then. |
-| later | The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: compaction of many small `INSERT` files, and `arneb mcp` over a database. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
+| later | The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: compaction of many small `INSERT` files. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
 
 ## After Phase 3
 

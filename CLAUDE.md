@@ -351,7 +351,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.7: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625); A6 read-only Arrow Flight SQL endpoint, off by default (#566, #675, #681); `.deb`/`.rpm` packages (#592) and Python wheels (#588) on each release; Iceberg REST catalogs (#642), v2 delete files (#643), file pruning (#645) and `INSERT`, off by default (#656, #664, #678, #686, #692; #640); Hive files skipped by partition filters (#641); ClickHouse connector (#662); views (#660), CUBE / GROUPING SETS (#658), LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTILE (#657), `FILTER (WHERE ...)` (#663, #688), JSON functions and `approx_distinct` (#661); `DISTINCT` aggregates and set operations spill (#620, #621), top-k for `ORDER BY ... LIMIT` (#618, #677); planner (#585, #628); wrong results fixed: Hive Parquet columns by name (#627), INT96 dates (#650), `VARCHAR(n)` casts (#648), `-0.0` (#654), NaN (#674), group keys past 4 GiB (#676), `random()` sort keys (#691); pgwire parameters (#577, #582, #679, #682, #683)
 - on main since v0.3.7, not released yet: `CREATE TABLE AS` in Iceberg REST catalogs (#694, refs #640; check with `scripts/iceberg-write-smoke.py`)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
-- later: the rest of E6 (compaction, `arneb mcp` over a database, #371), publishing the TS client
+- later: the rest of E6 (compaction, #371), publishing the TS client
 
 ### OpenSpec Structure
 

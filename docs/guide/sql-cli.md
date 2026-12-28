@@ -70,8 +70,9 @@ manifest lists.
 - **One writer.** One `arneb sql --db` (or other connection) may have a
   database open at a time; another fails at once with `database ... is
   locked`. Embedded programs can open it read-only alongside each other
-  (`OpenOptions::with_read_only` in Rust, `read_only=True` in Python), but
-  not while it is open for writing.
+  (`OpenOptions::with_read_only` in Rust, `read_only=True` in Python), and
+  so does [`arneb mcp --db`](/guide/mcp#local-an-engine-over-your-files),
+  but not while it is open for writing.
 - **Space.** Files that a `DELETE` or `DROP TABLE` replaced, or that a
   failed statement wrote, are deleted when the database is next opened or
   closed. `DELETE` rewrites the rows it keeps as a new file.

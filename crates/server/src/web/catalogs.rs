@@ -46,7 +46,7 @@ use crate::catalogs::{
 use crate::config::CatalogConfig;
 
 /// Catalogs listed when the request names no `limit`.
-const DEFAULT_LIMIT: usize = 100;
+pub(super) const DEFAULT_LIMIT: usize = 100;
 /// How long a push to one worker may take.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 

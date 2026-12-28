@@ -45,9 +45,9 @@ use super::v2::{
 use super::WebState;
 
 /// Users listed when the request names no `limit`.
-const DEFAULT_USER_LIMIT: usize = 100;
+pub(super) const DEFAULT_USER_LIMIT: usize = 100;
 /// Tokens listed when the request names no `limit`.
-const DEFAULT_TOKEN_LIMIT: usize = 100;
+pub(super) const DEFAULT_TOKEN_LIMIT: usize = 100;
 /// The accepted length of a new user name, in characters.
 const NAME_CHARS: RangeInclusive<usize> = 1..=64;
 /// The accepted length of a password, in characters.

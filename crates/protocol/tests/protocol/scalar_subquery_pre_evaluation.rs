@@ -313,3 +313,112 @@ async fn an_untyped_null_subquery_is_null() {
         assert_eq!(run(sql).await, Ok(table(&[&[expected]])), "{sql}");
     }
 }
+
+/// The operators that evaluate an expression with a subquery in it (#601).
+/// `u` is read by the subquery alone in most of these.
+#[tokio::test]
+async fn subqueries_in_the_expressions_of_every_operator() {
+    let max_uk = "(SELECT max(uk) FROM u)"; // 3
+    for (sql, expected) in [
+        // Aggregate arguments, their FILTER and ORDER BY.
+        ("SELECT sum(v * {}) FROM t", table(&[&["300"]])),
+        ("SELECT count(DISTINCT k > {}) FROM t", table(&[&["2"]])),
+        (
+            "SELECT sum(v) FILTER (WHERE k > {}) FROM t",
+            table(&[&["40"]]),
+        ),
+        (
+            "SELECT array_agg(k ORDER BY abs(k - {}), k) FROM t",
+            table(&[&["[3, 2, 4, 1]"]]),
+        ),
+        // Grouping keys.
+        (
+            "SELECT k > {}, count(*) FROM t GROUP BY k > {} ORDER BY 1",
+            table(&[&["false", "3"], &["true", "1"]]),
+        ),
+        (
+            "SELECT k > {}, count(*) FROM t GROUP BY ROLLUP (k > {}) ORDER BY 1",
+            table(&[&["false", "3"], &["true", "1"], &["NULL", "4"]]),
+        ),
+        // ORDER BY, with and without LIMIT.
+        (
+            "SELECT k FROM t ORDER BY abs(k - {}), k",
+            table(&[&["3"], &["2"], &["4"], &["1"]]),
+        ),
+        (
+            "SELECT k FROM t ORDER BY abs(k - {}), k LIMIT 1",
+            table(&[&["3"]]),
+        ),
+        // Window arguments, PARTITION BY and ORDER BY.
+        (
+            "SELECT k, sum(v * {}) OVER () FROM t WHERE k > 2 ORDER BY k",
+            table(&[&["3", "210"], &["4", "210"]]),
+        ),
+        (
+            "SELECT k, count(*) OVER (PARTITION BY k > {}) FROM t ORDER BY k",
+            table(&[&["1", "3"], &["2", "3"], &["3", "3"], &["4", "1"]]),
+        ),
+        (
+            "SELECT k, rank() OVER (ORDER BY k > {}) FROM t ORDER BY k",
+            table(&[&["1", "1"], &["2", "1"], &["3", "1"], &["4", "4"]]),
+        ),
+        // Join conditions: a residual, a key, and no key at all.
+        (
+            "SELECT t.k FROM t JOIN u ON t.k = u.uk AND t.v > 5 * {} ORDER BY 1",
+            table(&[&["2"], &["3"]]),
+        ),
+        (
+            "SELECT t.k, u.uk FROM t LEFT JOIN u ON t.k = u.uk AND t.v > 5 * {} ORDER BY 1",
+            table(&[&["1", "NULL"], &["2", "2"], &["3", "3"], &["4", "NULL"]]),
+        ),
+        (
+            "SELECT t.k, u.uk FROM t RIGHT JOIN u ON t.k = u.uk AND t.v > 5 * {} ORDER BY 2",
+            table(&[&["NULL", "1"], &["2", "2"], &["3", "3"]]),
+        ),
+        (
+            "SELECT t.k, u.uk FROM t JOIN u ON t.k = u.uk + {} - 2 ORDER BY 1",
+            table(&[&["2", "1"], &["3", "2"], &["4", "3"]]),
+        ),
+        (
+            "SELECT count(*) FROM t LEFT JOIN u ON {} > 2",
+            table(&[&["12"]]),
+        ),
+        // The keys and the condition of a semi join and an anti join.
+        (
+            "SELECT k FROM t WHERE k + {} IN (SELECT uk + 4 FROM u) ORDER BY 1",
+            table(&[&["2"], &["3"], &["4"]]),
+        ),
+        (
+            "SELECT k FROM t WHERE NOT EXISTS \
+             (SELECT 1 FROM u WHERE u.uk = t.k AND t.v > 5 * {}) ORDER BY 1",
+            table(&[&["1"], &["4"]]),
+        ),
+        // Below INTERSECT and EXCEPT.
+        ("SELECT {} INTERSECT SELECT 3", table(&[&["3"]])),
+        (
+            "SELECT k FROM t EXCEPT SELECT {} ORDER BY 1",
+            table(&[&["1"], &["2"], &["4"]]),
+        ),
+        // Arrays.
+        ("SELECT ARRAY[1, {}]", table(&[&["[1, 3]"]])),
+        (
+            "SELECT count(*) FROM t WHERE k = ANY(ARRAY[1, {}])",
+            table(&[&["2"]]),
+        ),
+        // A subquery without a row is NULL here too.
+        (
+            "SELECT sum(v * (SELECT uk FROM u WHERE uk > 9)) FROM t",
+            table(&[&["NULL"]]),
+        ),
+    ] {
+        let sql = sql.replace("{}", max_uk);
+        assert_eq!(run(&sql).await, Ok(expected), "{sql}");
+    }
+    for sql in [
+        "SELECT k FROM t ORDER BY k + (SELECT uk FROM u)",
+        "SELECT sum(v * (SELECT uk FROM u)) FROM t",
+    ] {
+        let err = run(sql).await.expect_err(sql);
+        assert!(err.contains("at most one row"), "{sql}: {err}");
+    }
+}

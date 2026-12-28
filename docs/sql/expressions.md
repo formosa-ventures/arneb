@@ -358,6 +358,14 @@ SELECT
 FROM users;
 ```
 
+One that does not refer to the outer query runs once, before the query, and can
+stand wherever an expression can: also in `ORDER BY`, `GROUP BY`, a join
+condition, and the arguments of aggregate and window functions.
+
+```sql
+SELECT sum(amount * (SELECT max(rate) FROM rates)) FROM payments;
+```
+
 ### IN Subquery
 
 ```sql

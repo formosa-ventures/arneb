@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.3.8](https://github.com/formosa-ventures/arneb/compare/v0.3.7...v0.3.8) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sql:** CREATE TABLE fails with 0A000 for what it used to ignore without a message: temporary tables, PRIMARY KEY, UNIQUE, CHECK, REFERENCES, DEFAULT, WITH (...), PARTITION BY, WITH NO DATA and a column list before AS SELECT. SQLAlchemy's metadata.create_all() for a table with a primary key, and CREATE TEMPORARY TABLE ... AS (which dbt uses for incremental models), now fail where they ran before.
+
+### Features
+
+* **cli:** build and run the embedded engine on Windows ([#717](https://github.com/formosa-ventures/arneb/issues/717)) ([538b99c](https://github.com/formosa-ventures/arneb/commit/538b99cb48df6bd00f0670283d0a74384c8fc52f))
+* **connectors:** read Parquet columns of types SQL does not have ([#718](https://github.com/formosa-ventures/arneb/issues/718)) ([a0d28cb](https://github.com/formosa-ventures/arneb/commit/a0d28cb04b45de2d3aa41e6df26313a992d98f99)), refs [#708](https://github.com/formosa-ventures/arneb/issues/708)
+* **iceberg:** CREATE TABLE AS SELECT in REST catalogs ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#694](https://github.com/formosa-ventures/arneb/issues/694)) ([a284a6c](https://github.com/formosa-ventures/arneb/commit/a284a6c9cd4c27d3809535ac63e4528a177a059d))
+* **iceberg:** skip whole manifests by their partition summaries ([#639](https://github.com/formosa-ventures/arneb/issues/639)) ([#699](https://github.com/formosa-ventures/arneb/issues/699)) ([63787c0](https://github.com/formosa-ventures/arneb/commit/63787c0e10e78b487d540374ac3f52df9bd8c674))
+* **mcp:** open a database on disk with `arneb mcp --db` ([#706](https://github.com/formosa-ventures/arneb/issues/706)) ([815243b](https://github.com/formosa-ventures/arneb/commit/815243b67d16dc074c11bceb6e84e8c245b2fee5)), refs [#371](https://github.com/formosa-ventures/arneb/issues/371)
+
+
+### Bug Fixes
+
+* **connectors:** read CSV codes with leading zeros as text ([#716](https://github.com/formosa-ventures/arneb/issues/716)) ([9c0513b](https://github.com/formosa-ventures/arneb/commit/9c0513ba5049d245a526123128ea353d5e2fd149)), refs [#707](https://github.com/formosa-ventures/arneb/issues/707)
+* **engine:** convert inserted values as CAST does ([#696](https://github.com/formosa-ventures/arneb/issues/696)) ([b87baff](https://github.com/formosa-ventures/arneb/commit/b87baff5a2739486bdb29ecbc6dd2457ec5a9e8b))
+* **engine:** evaluate scalar subqueries in every operator's expressions ([#703](https://github.com/formosa-ventures/arneb/issues/703)) ([0852f88](https://github.com/formosa-ventures/arneb/commit/0852f8865b524368f3074afadfe156b433988b76)), refs [#601](https://github.com/formosa-ventures/arneb/issues/601)
+* **execution:** cast array elements as CAST does ([#715](https://github.com/formosa-ventures/arneb/issues/715)) ([55b0d65](https://github.com/formosa-ventures/arneb/commit/55b0d6568764eec2ab1e25cb0de7e868005c95fc)), refs [#693](https://github.com/formosa-ventures/arneb/issues/693)
+* **execution:** refuse text that is no number ([#697](https://github.com/formosa-ventures/arneb/issues/697)) ([0acbade](https://github.com/formosa-ventures/arneb/commit/0acbaded7151fa36d268b698a6764e66b903cf35))
+* **iceberg:** keep the branch's retention settings, report lost races as 40001 ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#709](https://github.com/formosa-ventures/arneb/issues/709)) ([5f49194](https://github.com/formosa-ventures/arneb/commit/5f49194923fa9d2a154e4accaf93e8520a008d2f))
+* **pgwire:** describe prepared queries over system.runtime.queries ([#701](https://github.com/formosa-ventures/arneb/issues/701)) ([548ee79](https://github.com/formosa-ventures/arneb/commit/548ee79ebda4fd08edaed5dfd48b3675793bbe6e))
+* **planner:** compare any time with a zoned literal ([#714](https://github.com/formosa-ventures/arneb/issues/714)) ([3a5c8d4](https://github.com/formosa-ventures/arneb/commit/3a5c8d41ce9a42978b776a943e08b8e2485a264c))
+* **sql:** refuse CREATE TABLE parts it ignored ([#713](https://github.com/formosa-ventures/arneb/issues/713)) ([d8916a3](https://github.com/formosa-ventures/arneb/commit/d8916a370b5b6ed96b7cb5f5e4f13eca61a7402f))
+
 ## [0.3.7](https://github.com/formosa-ventures/arneb/compare/v0.3.6...v0.3.7) (2026-12-27)
 
 

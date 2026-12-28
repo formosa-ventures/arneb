@@ -29,7 +29,7 @@ use parquet::file::properties::WriterProperties;
 use tempfile::NamedTempFile;
 
 use crate::files::FileCheck;
-use crate::storage::{StorageRegistry, StorageUri};
+use crate::storage::{split_uri, StorageRegistry, StorageUri};
 
 /// The format a `COPY ... TO` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +136,8 @@ pub(crate) fn create(
     let allowed = check
         .map(|check| check(&request.path, "write"))
         .transpose()?;
-    if request.path.contains(['*', '?', '[']) {
+    let (scheme, bucket, path) = split_uri(&request.path);
+    if bucket.contains(['*', '?', '[']) || path.contains(['*', '?', '[']) {
         return Err(CatalogError::Files(format!(
             "cannot write '{}': COPY writes one file, so its path has no wildcards",
             request.path
@@ -153,7 +154,7 @@ pub(crate) fn create(
     let local = uri.local_file();
     // Refused before the query runs, and before a temporary file is made
     // beside it: beside a directory that is a root is outside the root.
-    let last_name = request.path.rsplit('/').next();
+    let last_name = request.path.rsplit(|c| scheme.separates(c)).next();
     if matches!(last_name, Some("" | ".")) || local.as_ref().is_some_and(|file| file.is_dir()) {
         return Err(CatalogError::Files(format!(
             "cannot write '{}': it names a directory",

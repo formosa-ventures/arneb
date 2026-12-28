@@ -227,6 +227,81 @@ async fn a_local_path_means_what_it_means_to_the_system() {
     assert!(err.contains(&missing), "{err}");
 }
 
+/// The ways to write a path on Windows: with `\` or `/`, the drive in either
+/// case, `\\?\...`, a `file://` URI, and wildcards after any of them.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_path_reads_and_writes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    for (file, x) in [("a.csv", 1), (r"sub\b.csv", 2), (r"sub\c.csv", 3)] {
+        std::fs::write(dir.path().join(file), format!("x\n{x}\n")).unwrap();
+    }
+    let verbatim = std::fs::canonicalize(dir.path()).unwrap();
+    let verbatim = verbatim.to_str().unwrap();
+    let base = verbatim.strip_prefix(r"\\?\").unwrap();
+    let slashes = base.replace('\\', "/");
+    let lower = base[..1].to_ascii_lowercase() + &base[1..];
+    let conn = Connection::open_in_memory_with(
+        arneb::OpenOptions::default().with_file_roots([base.to_string()]),
+    )
+    .unwrap();
+    let mut wrong = Vec::new();
+    for (path, sum) in [
+        (format!(r"{base}\a.csv"), "1"),
+        (format!("{slashes}/a.csv"), "1"),
+        (format!(r"{lower}\a.csv"), "1"),
+        (format!(r"{verbatim}\a.csv"), "1"),
+        (format!("file:///{slashes}/a.csv"), "1"),
+        (format!(r"{base}\sub\..\a.csv"), "1"),
+        (format!(r"{base}\*.csv"), "1"),
+        (format!(r"{base}\sub\*.csv"), "5"),
+        (format!(r"{base}\sub\[b-c].csv"), "5"),
+        (format!(r"{base}\sub\..\sub\?.csv"), "5"),
+        (format!(r"{base}\**\*.csv"), "6"),
+        (format!(r"{lower}\sub\*.csv"), "5"),
+        (format!("{slashes}/sub/*.csv"), "5"),
+        (format!("file:///{slashes}/sub/*.csv"), "5"),
+    ] {
+        match conn.sql(&format!("SELECT sum(x) FROM '{path}'")).await {
+            Ok(result) if first_column(&result) == [sum] => {}
+            Ok(result) => wrong.push(format!("{path}: {:?}", first_column(&result))),
+            Err(e) => wrong.push(format!("{path}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    conn.register_csv("t", &format!(r"{base}\sub\b.csv"))
+        .await
+        .unwrap();
+    let registered = conn.sql("SELECT x FROM t").await.unwrap();
+    assert_eq!(first_column(&registered), ["2"]);
+
+    let out = format!(r"{base}\sub\out.parquet");
+    conn.sql(&format!("COPY (SELECT 42 AS x) TO '{out}'"))
+        .await
+        .unwrap();
+    let read = conn.sql(&format!("SELECT x FROM '{out}'")).await.unwrap();
+    assert_eq!(first_column(&read), ["42"]);
+
+    // The roots hold for every way to write a path, and are listed as one.
+    for path in [
+        format!(r"{base}\..\a.csv"),
+        r"C:\Windows\win.ini".to_string(),
+        "c:/Windows/win.ini".to_string(),
+        r"\\server\share\a.csv".to_string(),
+    ] {
+        let err = conn
+            .sql(&format!("SELECT x FROM read_csv('{path}')"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only under"), "{path}: {err}");
+        assert!(err.contains(&slashes), "{path}: {err}");
+        assert!(!err.contains(&format!("/{slashes}")), "{path}: {err}");
+    }
+}
+
 /// `..` goes up from where a symlink leads, as it does for the system and
 /// for the check of the roots, so the file that is read is the one that
 /// was allowed.

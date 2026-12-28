@@ -73,20 +73,6 @@ tracing-subscriber = { workspace = true }
 # Error handling
 anyhow = { workspace = true }
 
-# jemalloc as global allocator: glibc malloc retains freed buffers in
-# arena (dynamic mmap threshold ratchets up to 32MB → freed Arrow
-# buffers under high-water stay as RSS). jemalloc's dirty_decay /
-# muzzy_decay returns pages to OS via madvise, so cgroup memory.peak
-# reflects true working set after each query instead of allocator
-# high-water. Configure with MALLOC_CONF env var at runtime.
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.6", features = ["stats"] }
-# Phase 3b.6b (2026-05-21): read jemalloc's `stats.resident` to back-pressure
-# task admission when the worker's actual RSS approaches the cgroup limit.
-# Catches the untracked Arrow allocations (FilterExec / Project / Repartition
-# channels / FlightDecoder) that the per-operator MemoryPool misses.
-tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
-
 # Config
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["unbounded_depth"] }
@@ -115,6 +101,20 @@ pilota = "0.13"
 parquet = { workspace = true, features = ["arrow"] }
 object_store.workspace = true
 tempfile = "3"
+
+# jemalloc as global allocator: glibc malloc retains freed buffers in
+# arena (dynamic mmap threshold ratchets up to 32MB → freed Arrow
+# buffers under high-water stay as RSS). jemalloc's dirty_decay /
+# muzzy_decay returns pages to OS via madvise, so cgroup memory.peak
+# reflects true working set after each query instead of allocator
+# high-water. Configure with MALLOC_CONF env var at runtime.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", features = ["stats"] }
+# Phase 3b.6b (2026-05-21): read jemalloc's `stats.resident` to back-pressure
+# task admission when the worker's actual RSS approaches the cgroup limit.
+# Catches the untracked Arrow allocations (FilterExec / Project / Repartition
+# channels / FlightDecoder) that the per-operator MemoryPool misses.
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 
 [dev-dependencies]
 arneb-state = { path = "../state", features = ["test-hooks"] }

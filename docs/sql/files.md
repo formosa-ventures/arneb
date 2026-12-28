@@ -34,6 +34,9 @@ use the [`[storage]` settings](/guide/configuration#object-store-configuration),
 the same ones `[[tables]]` use. A relative local path is resolved against the
 server's working directory, and `.` and `..` work as they do for the system. Other
 characters stand for themselves: `%2F` in a path is those three characters.
+On Windows, a path may be written `'C:\data\a.csv'`, `'C:/data/a.csv'` or
+`'file:///C:/data/a.csv'`; a network share needs a drive letter, and a wildcard a
+directory before it (`'C:\data\*.csv'`, not `'C:\*.csv'`).
 
 | Wildcard | Matches |
 |---|---|

@@ -484,7 +484,7 @@ impl ConnectionHandler {
             return Some(fixed);
         }
 
-        crate::metadata::try_handle_metadata(sql, read)
+        crate::metadata::try_handle_metadata(sql)
     }
 
     /// Handle `SET`/`SHOW`/`RESET search_path` (updating the connection's
@@ -739,8 +739,7 @@ impl SimpleQueryHandler for ConnectionHandler {
             return response.map(|r| vec![r]);
         }
 
-        // Intercept session commands and metadata queries (pg_catalog,
-        // information_schema, version()).
+        // Intercept session commands and catalog queries.
         let catalog_manager = self.session_catalog(client)?;
         if let Some(meta_result) = self
             .intercept(client, trimmed, None, &catalog_manager)

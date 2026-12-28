@@ -789,6 +789,7 @@ accepted on any function name.
 |---|---|
 | `FORMAT_TYPE(type_oid, typmod)` | The SQL name of a type, such as `integer`, `numeric(12,2)` or `character varying`. `???` for an unknown oid. |
 | `PG_GET_USERBYID(role_oid)` | `arneb`, the role that owns every object. `unknown (OID=n)` for any other oid. |
+| `VERSION()` | A `varchar` starting with `PostgreSQL` and the version reported by `SHOW server_version`, followed by the platform and Arneb version. |
 | `PG_TABLE_IS_VISIBLE(oid)` | `true` |
 | `PG_IS_OTHER_TEMP_SCHEMA(oid)` | `false` |
 | `OBJ_DESCRIPTION(oid[, catalog])`, `COL_DESCRIPTION(oid, column)` | `NULL`, because Arneb stores no comments. |

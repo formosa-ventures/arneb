@@ -298,8 +298,12 @@ subscripts, field access, untyped literals) and
   - pgwire identifies catalog reads by table references. Names in comments,
     string literals and bound values do not trigger metadata queries.
     Spaces and comments between identifiers are allowed, including in
-    `system . runtime . queries`. A standalone `SELECT version()` or
-    `SELECT pg_catalog.version()` returns the server version.
+    `system . runtime . queries`.
+  - `version()` and `pg_catalog.version()` call the same scalar function.
+    Queries such as `SELECT version()::text LIMIT 1` return the PostgreSQL
+    compatibility version, platform and Arneb version. The default column
+    name for `SELECT version()` is `version()`. Use `SELECT version() AS version`
+    to keep the column name `version`.
   - Over pgwire, `pg_catalog` reads run in the engine over tables that
     describe the session's catalog: `pg_namespace`, `pg_class`,
     `pg_attribute`, `pg_type`, `pg_database`, `pg_roles`, `pg_am` and

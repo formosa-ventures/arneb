@@ -341,7 +341,6 @@ impl CatalogFallback {
 pub(crate) struct CatalogRead {
     pub(crate) has_tables: bool,
     pub(crate) fallback: CatalogFallback,
-    pub(crate) is_version_query: bool,
     with_columns: bool,
 }
 
@@ -349,15 +348,13 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
     let mut read = CatalogRead::default();
     let lower = sql.to_ascii_lowercase();
 
-    if !lower.contains("pg_") && !lower.contains(INFORMATION_SCHEMA) && !lower.contains("version") {
+    if !lower.contains("pg_") && !lower.contains(INFORMATION_SCHEMA) {
         return read;
     }
 
     let Ok(refs) = arneb_sql_parser::query_references(sql) else {
         return read;
     };
-
-    read.is_version_query = refs.is_version_query;
 
     for table in refs.tables {
         let (tables, qualified) = match table.schema.as_deref() {

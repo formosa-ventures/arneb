@@ -97,18 +97,16 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
 pub struct QueryReferences {
     /// Table references in traversal order, excluding references to visible CTEs.
     pub tables: Vec<arneb_common::types::TableReference>,
-    /// Whether a standalone `SELECT version()` can use the fixed pgwire response.
-    pub is_version_query: bool,
 }
 
 /// Inspect the parsed statement so literals, aliases and comments cannot
-/// be mistaken for references to virtual tables or functions.
+/// be mistaken for references to virtual tables.
 ///
 /// # Errors
 ///
 /// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
 pub fn query_references(sql: &str) -> Result<QueryReferences, ParseError> {
-    use sqlparser::ast::{ObjectName, Query, Statement, VisitMut, VisitorMut};
+    use sqlparser::ast::{ObjectName, Query, VisitMut, VisitorMut};
     use sqlparser::tokenizer::Token;
     use std::ops::ControlFlow;
 
@@ -171,51 +169,14 @@ pub fn query_references(sql: &str) -> Result<QueryReferences, ParseError> {
         }
 
         let mut statement = parse_tokens(tokens)?;
-        let is_version_query = matches!(&statement, Statement::Query(query)
-            if query.limit_clause.is_none()
-                && query.fetch.is_none()
-                && query.body.as_select().is_some_and(is_version_select));
-
         let mut collector = TableCollector::default();
+
         let _ = statement.visit(&mut collector);
 
         Ok(QueryReferences {
             tables: collector.tables,
-            is_version_query,
         })
     })
-}
-
-fn is_version_select(select: &sqlparser::ast::Select) -> bool {
-    use sqlparser::ast::{Expr, FunctionArguments, ObjectNamePart, SelectItem};
-
-    if !select.from.is_empty() || select.selection.is_some() || select.having.is_some() {
-        return false;
-    }
-
-    let function = match select.projection.as_slice() {
-        [SelectItem::UnnamedExpr(Expr::Function(f))
-        | SelectItem::ExprWithAlias {
-            expr: Expr::Function(f),
-            ..
-        }] => f,
-        _ => return false,
-    };
-
-    if !matches!(&function.args, FunctionArguments::List(args) if args.args.is_empty()) {
-        return false;
-    }
-
-    let named = |part: &ObjectNamePart, name: &str| {
-        part.as_ident()
-            .is_some_and(|ident: &sqlparser::ast::Ident| ident.value.eq_ignore_ascii_case(name))
-    };
-
-    match function.name.0.as_slice() {
-        [name] => named(name, "version"),
-        [schema, name] => named(schema, "pg_catalog") && named(name, "version"),
-        _ => false,
-    }
 }
 
 /// A `$N` parameter placeholder in a SQL string, as the tokenizer sees it.
@@ -2442,29 +2403,7 @@ mod tests {
     }
 
     #[test]
-    fn query_references_distinguish_calls_tables_and_data() {
-        for sql in [
-            "SELECT version()",
-            "SELECT pg_catalog.version /* v */ () AS v",
-            r#"SELECT "pg_catalog"."version"()"#,
-        ] {
-            assert!(query_references(sql).unwrap().is_version_query, "{sql}");
-        }
-
-        for sql in [
-            "SELECT 'version()'",
-            "SELECT 1 /* version() */",
-            "SELECT other.version()",
-            "SELECT version(1)",
-            "SELECT version() WHERE false",
-            "SELECT version() LIMIT 0",
-            "SELECT version(), 1",
-            "SELECT version() FROM nation",
-            r#"SELECT "pg_catalog.version"()"#,
-        ] {
-            assert!(!query_references(sql).unwrap().is_version_query, "{sql}");
-        }
-
+    fn query_references_ignore_literals_and_include_subqueries() {
         let refs = query_references(
             "SELECT 'pg_class' FROM example \
              JOIN (SELECT * FROM system./*x*/runtime.queries) q ON true",

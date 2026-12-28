@@ -433,6 +433,7 @@ mod tests {
             ),
             ("pg_get_serial_sequence", vec![s.clone(), s.clone()]),
             ("pg_collation_is_visible", vec![i.clone()]),
+            ("version", vec![]),
             ("current_setting", vec![s.clone(), DataType::Boolean]),
             ("current_schemas", vec![DataType::Boolean, s.clone()]),
             ("json_build_object", vec![s.clone(), i.clone()]),

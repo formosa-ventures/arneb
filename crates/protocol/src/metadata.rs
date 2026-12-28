@@ -1,7 +1,7 @@
 //! Synthetic PostgreSQL system catalog metadata handler.
 //!
-//! Fixed results for session commands, standalone version() calls and
-//! catalog queries that cannot run in the engine.
+//! Fixed results for session commands and catalog queries that cannot
+//! run in the engine.
 
 use std::sync::Arc;
 
@@ -23,15 +23,8 @@ pub(crate) enum MetadataResponse {
 
 pub(crate) type MetadataResult = Result<MetadataResponse, String>;
 
-/// Handle version probes and session commands without building a catalog.
-pub(crate) fn try_handle_metadata(
-    sql: &str,
-    read: &crate::pg_catalog::CatalogRead,
-) -> Option<MetadataResult> {
-    if read.is_version_query {
-        return Some(handle_version());
-    }
-
+/// Handle transaction and session commands without building a catalog.
+pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
     let lower = sql.trim().to_lowercase();
 
     // Transactions: every statement is read-only and autocommitted, so
@@ -107,46 +100,17 @@ fn make_result(schema: Arc<Schema>, batch: RecordBatch) -> MetaResult {
 }
 
 // ---------------------------------------------------------------------------
-// version()
+// Startup parameters
 // ---------------------------------------------------------------------------
-
-/// The PostgreSQL version Arneb reports (`server_version`).
-const PG_SERVER_VERSION: &str = arneb_common::pg_settings::SERVER_VERSION;
 
 /// The parameters sent at startup. They agree with [`show_value`]:
 /// drivers read `server_version` from here (psycopg2, JDBC) and others
 /// with `SHOW`.
 pub(crate) fn server_parameters() -> pgwire::api::auth::DefaultServerParameterProvider {
     let mut params = pgwire::api::auth::DefaultServerParameterProvider::default();
-    params.server_version = PG_SERVER_VERSION.to_string();
+    params.server_version = arneb_common::pg_settings::SERVER_VERSION.to_string();
     params.is_superuser = false;
     params
-}
-
-/// `version()`: starts with `PostgreSQL <version>` because drivers parse it
-/// (SQLAlchemy's psycopg2 dialect fails to connect otherwise), then names
-/// Arneb.
-fn version_string() -> String {
-    format!(
-        "PostgreSQL {PG_SERVER_VERSION} on {}-{} (Arneb {})",
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        env!("CARGO_PKG_VERSION")
-    )
-}
-
-fn handle_version() -> MetaResult {
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "version",
-        ArrowDataType::Utf8,
-        false,
-    )]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(StringArray::from(vec![version_string()]))],
-    )
-    .map_err(|e| e.to_string())?;
-    make_result(schema, batch)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-//! Comparisons of a timestamp with a literal of another unit.
+//! Comparisons of a timestamp with a literal of another unit or time zone.
 //!
 //! A `TIMESTAMP` literal is in microseconds, a column in the unit it was
 //! written with. The literal moves to the unit of the other side, so a
@@ -7,7 +7,10 @@
 //! unit cannot hold (9999-12-31 in nanoseconds), changes the operator
 //! instead.
 //!
-//! Timestamps with a time zone are left alone.
+//! Zoned timestamps count from the UTC epoch. A timestamp without a zone
+//! reads as UTC in this session, so the comparison literal takes the other
+//! side's zone without shifting the instant. This applies only to comparisons,
+//! leaving the result types of expressions that return timestamps unchanged.
 
 use std::cmp::Ordering;
 
@@ -62,7 +65,7 @@ fn nanos_per(unit: TimeUnit) -> i128 {
 }
 
 /// `left op right` for a comparison of a literal with a timestamp of another
-/// unit; `None` for everything else. NULL compares as NULL.
+/// unit or time zone. Returns `None` otherwise. NULL compares as NULL.
 #[inline(never)]
 pub(super) fn compare_with_literal(
     left: &PlanExpr,
@@ -76,7 +79,7 @@ pub(super) fn compare_with_literal(
         (true, false) => (right, flip(op), left),
         _ => return None,
     };
-    let (place, unit) = place_of(literal, expr, schema)?;
+    let (place, unit, timezone) = place_of(literal, expr, schema)?;
     let (op, value) = match (op, place.side) {
         (
             BinaryOp::Eq
@@ -99,77 +102,76 @@ pub(super) fn compare_with_literal(
     Some(PlanExpr::BinaryOp {
         left: Box::new(expr.clone()),
         op,
-        right: Box::new(timestamp_literal(value, unit, literal)),
+        right: Box::new(timestamp_literal(value, unit, timezone, literal)),
         span,
     })
 }
 
-/// `literal` in the unit of the timestamp `expr` when that unit has its
-/// exact value; otherwise `literal` as it is.
+/// For comparison with `expr`, give `literal` its unit and time zone when
+/// the value is exact. Otherwise leave the literal unchanged.
 pub(super) fn literal_in_unit_of(
     expr: &PlanExpr,
     literal: PlanExpr,
     schema: &[ColumnInfo],
 ) -> PlanExpr {
     match place_of(&literal, expr, schema) {
-        Some((place, unit)) if place.side == Ordering::Equal => {
-            timestamp_literal(place.value, unit, &literal)
+        Some((place, unit, timezone)) if place.side == Ordering::Equal => {
+            timestamp_literal(place.value, unit, timezone, &literal)
         }
         _ => literal,
     }
 }
 
-/// Whether `a` and `b` are timestamps of two units, or one of them a literal
-/// that [`compare_with_literal`] compares with the other.
+/// Whether two unzoned timestamps differ in unit or a literal needs its own
+/// comparison. Two columns with a zone on either side keep normal coercion.
 pub(super) fn differ_in_unit(a: &PlanExpr, b: &PlanExpr, schema: &[ColumnInfo]) -> bool {
-    match (unit_of(a, schema), unit_of(b, schema)) {
-        (Some(a), Some(b)) => a != b,
+    match (timestamp_type(a, schema), timestamp_type(b, schema)) {
+        (Some((a, None)), Some((b, None))) => a != b,
         (None, None) => false,
         _ => compare_with_literal(a, BinaryOp::Eq, b, None, schema).is_some(),
     }
 }
 
-/// The place of `literal` among the values of the timestamp `expr`, and the
-/// unit of `expr`. `None` when they need no conversion or are not such a pair.
+/// The place of `literal` among the values of the timestamp `expr`, along
+/// with the unit and time zone of `expr`. Returns `None` if no rewrite applies.
 fn place_of(
     literal: &PlanExpr,
     expr: &PlanExpr,
     schema: &[ColumnInfo],
-) -> Option<(Place, TimeUnit)> {
-    let unit = unit_of(expr, schema)?;
-    let own = match plan_expr_type(literal, schema)? {
+) -> Option<(Place, TimeUnit, Option<String>)> {
+    let (unit, timezone) = timestamp_type(expr, schema)?;
+    let value = match plan_expr_type(literal, schema)? {
         DataType::Timestamp {
-            unit,
-            timezone: None,
-        } => unit,
-        // A date or a string reads as a TIMESTAMP literal does.
-        DataType::Date32 | DataType::Utf8 => TimeUnit::Microsecond,
+            unit: own,
+            timezone: zone,
+        } if own != unit || zone != timezone => literal_value(literal)?,
+        // A date or string next to an unzoned timestamp reads as microseconds.
+        DataType::Date32 | DataType::Utf8
+            if timezone.is_none() && unit != TimeUnit::Microsecond =>
+        {
+            let value = literal_value(literal)?;
+            // A string keeps all its digits next to nanoseconds.
+            if matches!(value, ScalarValue::Utf8(_))
+                && unit == TimeUnit::Nanosecond
+                && cast_scalar(&value, &timestamp(unit)).is_ok()
+            {
+                return None;
+            }
+            cast_scalar(&value, &timestamp(TimeUnit::Microsecond)).ok()?
+        }
         _ => return None,
     };
-    if own == unit {
-        return None;
-    }
-    let value = literal_value(literal)?;
-    // A string keeps all its digits next to nanoseconds.
-    if matches!(value, ScalarValue::Utf8(_))
-        && unit == TimeUnit::Nanosecond
-        && cast_scalar(&value, &timestamp(unit)).is_ok()
-    {
-        return None;
-    }
-    match cast_scalar(&value, &timestamp(own)) {
-        Ok(ScalarValue::Timestamp { value, .. }) => Some((Place::new(value, own, unit), unit)),
+    match value {
+        ScalarValue::Timestamp {
+            value, unit: own, ..
+        } => Some((Place::new(value, own, unit), unit, timezone)),
         _ => None,
     }
 }
 
-/// The unit of a timestamp without time zone.
-fn unit_of(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<TimeUnit> {
+fn timestamp_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<(TimeUnit, Option<String>)> {
     match plan_expr_type(expr, schema)? {
-        DataType::Timestamp {
-            unit,
-            timezone: None,
-        } => Some(unit),
+        DataType::Timestamp { unit, timezone } => Some((unit, timezone)),
         _ => None,
     }
 }
@@ -193,13 +195,18 @@ fn timestamp(unit: TimeUnit) -> DataType {
     }
 }
 
-/// A timestamp literal that stands for `source`.
-fn timestamp_literal(value: i64, unit: TimeUnit, source: &PlanExpr) -> PlanExpr {
+/// A comparison literal in the other operand's unit and time zone.
+fn timestamp_literal(
+    value: i64,
+    unit: TimeUnit,
+    timezone: Option<String>,
+    source: &PlanExpr,
+) -> PlanExpr {
     PlanExpr::Literal {
         value: ScalarValue::Timestamp {
             value,
             unit,
-            timezone: None,
+            timezone,
         },
         span: source.best_span(),
     }

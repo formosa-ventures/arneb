@@ -70,6 +70,41 @@ fn queries_total(outcome: &str) -> f64 {
 }
 
 #[tokio::test]
+async fn runtime_describe_reports_columns_and_infers_parameters() {
+    use tokio_postgres::types::Type;
+
+    let tracker = Arc::new(QueryTracker::with_history_limit(50));
+    let client = pg(Arc::clone(&tracker), "ann").await;
+
+    let sql = "SELECT query_id FROM system.runtime.queries";
+    let statement = client.prepare(sql).await.unwrap();
+
+    assert_eq!(statement.columns().len(), 1);
+    assert_eq!(statement.columns()[0].name(), "query_id");
+    assert_eq!(statement.columns()[0].type_(), &Type::VARCHAR);
+    assert!(tracker.list_queries(None).is_empty());
+
+    let row = client.query_one(&statement, &[]).await.unwrap();
+    let id: String = row.get(0);
+
+    let filtered = client
+        .prepare(&format!("{sql} WHERE state = $1"))
+        .await
+        .unwrap();
+    let row = client.query_one(&filtered, &[&"FINISHED"]).await.unwrap();
+
+    assert_eq!(filtered.params(), &[Type::VARCHAR]);
+    assert_eq!(row.get::<_, String>("query_id"), id);
+
+    let error = client
+        .prepare("SELECT missing FROM system.runtime.queries")
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code().unwrap().code(), "42703");
+}
+
+#[tokio::test]
 async fn statements_from_both_protocols_appear_in_system_runtime_queries() {
     let tracker = Arc::new(QueryTracker::with_history_limit(50));
     let client = pg(Arc::clone(&tracker), "ann").await;

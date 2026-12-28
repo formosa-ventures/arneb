@@ -662,6 +662,35 @@ async fn regclass_and_bigint_text_inputs_are_decoded_independently() {
 }
 
 #[tokio::test]
+async fn runtime_describe_portal_matches_execute() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for format in [0, 1] {
+        let out = parse_and_bind_with_result_formats(
+            "SELECT state FROM system.runtime.queries WHERE state = $1",
+            &[0],
+            &[0],
+            &[b"RUNNING"],
+            &[format],
+        );
+
+        let (formats, cells) = portal_result(&mut stream, out).await.unwrap();
+
+        assert_eq!(formats, [format]);
+        assert_eq!(cells, [Some(b"RUNNING".to_vec())]);
+    }
+
+    let sql = "SELECT missing FROM system.runtime.queries";
+    let mut out = parse_and_bind(sql, &[], &[], &[]);
+    frontend::describe(b'P', "", &mut out).unwrap();
+    frontend::sync(&mut out);
+
+    let messages = exchange(&mut stream, out).await;
+
+    assert_eq!(single_text_result(&messages), Err("42703".to_owned()));
+}
+
+#[tokio::test]
 async fn sqlalchemy_pk_reflection_binds_regclass_with_binary_integers() {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = arneb_common::metrics::pg_catalog_fallbacks();

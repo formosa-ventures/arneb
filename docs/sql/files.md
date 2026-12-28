@@ -141,9 +141,12 @@ that SQL has no counterpart of. They are read as:
 | `large_list`, `fixed_size_list` | `ARRAY` |
 
 A filter on a column that is converted after it is read (`uint8` to `uint64`,
-`float16`, `fixed_size_binary`, `date64`) does not skip row groups. A file with
-a column of another type, such as `time64` or `duration`, cannot be read; the
-error names the column.
+`float16`, `fixed_size_binary`, `date64`) does not skip row groups.
+
+A column of another type, such as `time64`, `duration` or `decimal256` with
+more than 38 digits, cannot be read. It is listed as `VARCHAR`, and a query
+that uses it, `SELECT *` included, fails with an error that names the column
+and its type. Queries on the file's other columns work.
 
 ### CSV options
 

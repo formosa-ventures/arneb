@@ -1,0 +1,4 @@
+# Tells Artifact Hub that the owner of this repository published the chart:
+# https://artifacthub.io/packages/helm/arneb/arneb
+# The workflow artifact-hub.yml pushes it to GHCR, next to the chart.
+repositoryID: 9841f3cb-97fd-4aea-b32f-8d6e06c9c9cc

@@ -721,12 +721,12 @@ pub(crate) fn arrow_schema_to_column_info(
         .fields()
         .iter()
         .map(|f| {
-            let data_type = arneb_common::types::DataType::try_from(f.data_type().clone())
-                .map_err(|e| {
-                    ConnectorError::UnsupportedOperation(format!(
-                        "unsupported Arrow type in Parquet file: {e}"
-                    ))
-                })?;
+            let data_type = arneb_common::types::DataType::try_from(crate::parquet_scan::sql_type(
+                f.data_type(),
+            ))
+            .map_err(|e| {
+                ConnectorError::UnsupportedOperation(format!("column {}: {e}", f.name()))
+            })?;
             Ok(ColumnInfo {
                 name: f.name().clone(),
                 data_type,

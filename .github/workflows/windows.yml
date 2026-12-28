@@ -8,9 +8,6 @@ name: Windows
 # everything else.
 
 on:
-  push:
-    # While the branch has no pull request.
-    branches: [fix/windows-cli]
   pull_request:
     paths:
       - .github/workflows/windows.yml

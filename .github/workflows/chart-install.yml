@@ -1,0 +1,69 @@
+name: Chart install
+
+# Installs the chart that users get, on a fresh cluster and without a login:
+# oci://ghcr.io/formosa-ventures/charts/arneb with its default values and the
+# public image. kubernetes.yml tests the chart and the image of a checkout.
+# Called by release.yml after the chart is published; run it by hand to check
+# a version that is out already.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Chart version, e.g. 0.3.7 or v0.3.7
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Chart version, e.g. 0.3.7 (empty for the newest)
+        required: false
+        type: string
+  # A change of this file is tried on the newest published version.
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/chart-install.yml"
+
+permissions: {}
+
+jobs:
+  install:
+    name: Install from GHCR on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: azure/setup-helm@v5
+      - uses: helm/kind-action@v1
+      - name: Install
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          helm install arneb oci://ghcr.io/formosa-ventures/charts/arneb \
+            ${VERSION:+--version "${VERSION#v}"} --wait --timeout 5m
+          helm list
+          kubectl get pods -o wide
+      - name: Two workers register and a query runs
+        run: |
+          kubectl port-forward svc/arneb 15432:5432 16432:6432 > "$RUNNER_TEMP/forward.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            workers=$(curl -sf localhost:16432/api/v1/cluster/workers \
+              | jq '[.[] | select(.state == "active" and .alive)] | length' || true)
+            test "$workers" = 2 && break
+            sleep 2
+          done
+          test "$workers" = 2 || { echo "active workers: ${workers:-none}"; exit 1; }
+          app=$(helm list -o json | jq -r '.[0].app_version')
+          version=$(psql -h localhost -p 15432 -U arneb -At -c "SELECT version()")
+          echo "$version"
+          grep -F "$app" <<< "$version"
+          test "$(psql -h localhost -p 15432 -U arneb -At -c "SELECT sum(x) FROM (VALUES (1), (2), (3)) AS t(x)")" = 6
+      - name: Logs
+        if: failure()
+        run: |
+          cat "$RUNNER_TEMP/forward.log" || true
+          kubectl get events --sort-by=.lastTimestamp || true
+          for pod in $(kubectl get pods -o name); do
+            kubectl describe "$pod" || true
+            kubectl logs "$pod" --tail=80 || true
+          done

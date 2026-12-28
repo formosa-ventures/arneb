@@ -358,7 +358,72 @@ async fn hidden_objects_are_absent() {
 }
 
 #[tokio::test]
-async fn statements_the_engine_cannot_run_keep_the_fixed_result() {
+async fn catalog_errors_do_not_return_whole_tables() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let client = connect(pg_server(None).await).await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+
+    for (sql, expected) in [
+        ("SELECT nosuch FROM information_schema.tables", "42703"),
+        ("SELECT nosuch FROM pg_catalog.pg_class", "42703"),
+        (
+            "SELECT n_name FROM nation WHERE n_name IN (SELECT table_name FROM information_schema.tables)",
+            "42P01",
+        ),
+        (
+            "SELECT n_name FROM nation JOIN pg_catalog.pg_class ON n_name = relname",
+            "42P01",
+        ),
+        ("SELECT CAST(table_name AS INTEGER) FROM information_schema.tables", "22P02"),
+    ] {
+        for err in [
+            client.simple_query(sql).await.unwrap_err(),
+            client.query(sql, &[]).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code().unwrap().code(), expected, "{sql}: {err:?}");
+        }
+    }
+
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn catalog_writes_cannot_succeed_in_a_temporary_catalog() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let client = connect(pg_server(None).await).await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+
+    client
+        .simple_query("CREATE TABLE names (a VARCHAR)")
+        .await
+        .unwrap();
+
+    for sql in [
+        "INSERT INTO names SELECT table_name FROM information_schema.tables",
+        "CREATE TABLE copy AS SELECT relname FROM pg_class",
+        "DELETE FROM pg_catalog.pg_class",
+        "INSERT INTO names SELECT table_name FROM information_schema.tables WHERE table_name ~~ 'n%' ESCAPE '\\'",
+    ] {
+        client.simple_query(sql).await.unwrap_err();
+        client.execute(sql, &[]).await.unwrap_err();
+    }
+
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+
+    assert_eq!(
+        column(&rows(&client, "SELECT count(*) FROM names").await, 0),
+        ["0"]
+    );
+    let error = client.simple_query("SELECT * FROM copy").await.unwrap_err();
+
+    assert_eq!(error.code().unwrap().code(), "42P01");
+    assert!(!rows(&client, "SELECT relname FROM pg_class")
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_catalog_expressions_keep_the_fixed_result() {
     let fallbacks = || {
         let text = arneb_common::metrics::render(&[]);
         text.lines()

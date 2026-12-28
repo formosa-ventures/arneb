@@ -833,6 +833,8 @@ async fn build(
     // The tables are reached unqualified through the default schema, but
     // are `pg_catalog`'s, which qualifies their columns.
     let mut catalog_manager = CatalogManager::new(database.clone(), default_schema.clone())
+        // This snapshot is shared by reads and discarded on cache expiry.
+        .with_read_only(true)
         .with_unqualified_table_schema(PG_CATALOG)
         .with_regclass_relations(listed)
         .with_session_privileges(session_privileges(session, &database, &schemas, &relations));

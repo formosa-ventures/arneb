@@ -1,11 +1,12 @@
 //! Synthetic PostgreSQL system catalog metadata handler.
 //!
-//! Intercepts queries to pg_catalog.*, information_schema.*, and version()
-//! before they reach the SQL parser, returning synthetic results from CatalogManager.
+//! Session commands and version() have fixed responses. Catalog reads go
+//! through the engine first, with a fallback for client reflection queries.
 
 use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
+use arneb_common::error::{ArnebError, PlanError};
 use arneb_common::pg_oid;
 use arneb_common::types::DataType;
 use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
@@ -23,31 +24,13 @@ pub(crate) enum MetadataResponse {
 
 pub(crate) type MetadataResult = Result<MetadataResponse, String>;
 
-/// Try to handle a metadata query. Returns Some if intercepted, None if not.
-pub(crate) async fn try_handle_metadata(
-    sql: &str,
-    catalog_manager: &CatalogManager,
-) -> Option<MetadataResult> {
+/// Handle session commands and version() without building a catalog.
+pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
     let lower = sql.trim().to_lowercase();
 
     // version()
     if lower.contains("version()") && lower.starts_with("select") {
         return Some(handle_version());
-    }
-
-    // information_schema: the fixed whole-table results, reached only as
-    // the fallback for a statement naming these tables that the engine
-    // could not run (the handler sends those to the engine first).
-    if crate::pg_catalog::references_information_schema(sql) {
-        if lower.contains("information_schema.tables") {
-            return Some(handle_info_tables(catalog_manager).await);
-        }
-        if lower.contains("information_schema.columns") {
-            return Some(handle_info_columns(catalog_manager).await);
-        }
-        if lower.contains("information_schema.schemata") {
-            return Some(handle_info_schemata(catalog_manager).await);
-        }
     }
 
     // Transactions: every statement is read-only and autocommitted, so
@@ -71,38 +54,58 @@ pub(crate) async fn try_handle_metadata(
     None
 }
 
-/// The fixed result for a `pg_catalog` statement the engine could not run
-/// (pg-catalog-tables D7): the whole of the first table it names, whatever
-/// the query asks. Kept for clients whose catalog queries need more SQL
-/// than the engine has, until they are covered.
-pub(crate) async fn fixed_pg_catalog(
+/// Keep whole-table responses for client SELECTs with unsupported syntax
+/// or expressions. Writes, name resolution and execution errors propagate.
+pub(crate) async fn catalog_fallback(
     sql: &str,
+    error: &ArnebError,
     catalog_manager: &CatalogManager,
 ) -> Option<MetadataResult> {
-    let lower = sql.trim().to_lowercase();
-    // Match the primary FROM table, not JOINed tables.
-    if has_from_table(&lower, "pg_type") || lower.contains("pg_catalog.pg_type") {
+    if !matches!(
+        error,
+        ArnebError::Parse(_)
+            | ArnebError::Plan(
+                PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. }
+            )
+    ) {
+        return None;
+    }
+
+    let command = sql.split_whitespace().next()?;
+
+    if !command.eq_ignore_ascii_case("select") {
+        return None;
+    }
+
+    let lower = sql.to_ascii_lowercase();
+
+    if lower.contains("pg_catalog.pg_type") {
         return Some(handle_pg_type());
     }
-    if has_from_table(&lower, "pg_class") || lower.contains("pg_catalog.pg_class") {
+    if lower.contains("pg_catalog.pg_class") {
         return Some(handle_pg_class(catalog_manager).await);
     }
-    if has_from_table(&lower, "pg_attribute") || lower.contains("pg_catalog.pg_attribute") {
+    if lower.contains("pg_catalog.pg_attribute") {
         return Some(handle_pg_attribute(catalog_manager).await);
     }
-    if has_from_table(&lower, "pg_namespace") || lower.contains("pg_catalog.pg_namespace") {
+    if lower.contains("pg_catalog.pg_namespace") {
         return Some(handle_pg_namespace(catalog_manager).await);
     }
-    if has_from_table(&lower, "pg_database") || lower.contains("pg_catalog.pg_database") {
+    if lower.contains("pg_catalog.pg_database") {
         return Some(handle_pg_database(catalog_manager));
     }
-    None
-}
 
-/// Check if the SQL has a FROM clause targeting a specific pg_catalog table.
-fn has_from_table(lower: &str, table_name: &str) -> bool {
-    lower.contains(&format!("from pg_catalog.{table_name}"))
-        || lower.contains(&format!("from pg_catalog.{table_name} "))
+    if lower.contains("information_schema.tables") {
+        return Some(handle_info_tables(catalog_manager).await);
+    }
+    if lower.contains("information_schema.columns") {
+        return Some(handle_info_columns(catalog_manager).await);
+    }
+    if lower.contains("information_schema.schemata") {
+        return Some(handle_info_schemata(catalog_manager).await);
+    }
+
+    None
 }
 
 fn pg_type_name(dt: &DataType) -> &'static str {

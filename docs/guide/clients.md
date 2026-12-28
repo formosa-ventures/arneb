@@ -319,8 +319,12 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - A statement the engine cannot plan still gets the old fixed answer:
-    the whole first `pg_catalog` table it names (or the whole of
+  - The catalog snapshot is read-only. Writes such as `INSERT ... SELECT`
+    and `CREATE TABLE AS` that read these tables fail. Missing columns
+    (`42703`), missing tables (`42P01`) and execution errors reach the client.
+  - For compatibility, statements starting with `SELECT` that fail to
+    parse or use invalid or unsupported expressions can still receive
+    a fixed answer containing a whole `pg_catalog` table (or the whole of
     `information_schema.tables`, `columns` or `schemata` across every
     visible catalog), whatever it asks for. Each
     such answer is logged at `warn` on `arneb::protocol` with its SQL and

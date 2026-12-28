@@ -439,54 +439,52 @@ impl ConnectionHandler {
             .map_err(|e| arneb_error_to_pg_error(&e))
     }
 
-    /// Answer a metadata statement: a `pg_catalog` or `information_schema`
-    /// read runs in the engine over the session's catalog tables
-    /// (pg-catalog-tables), falling back to the fixed result when the engine
-    /// cannot run it; everything else goes to the fixed handlers.
+    /// Run catalog reads against the session's read-only snapshot before
+    /// trying a compatibility response for client reflection queries.
     async fn metadata(
         &self,
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
-    ) -> Option<crate::metadata::MetadataResult> {
-        if crate::pg_catalog::references_catalog_tables(sql) {
-            let error = match crate::pg_catalog::run(
-                sql,
-                catalog_manager,
-                self.engine.access_rules().current(),
-                Some(cache),
-                self.engine.memory_pool(),
-            )
-            .await
-            {
-                Ok(response) => return Some(Ok(response)),
-                Err(error) => error,
-            };
-            let mut fixed = None;
-            if crate::pg_catalog::references_pg_catalog(sql) {
-                fixed = crate::metadata::fixed_pg_catalog(sql, catalog_manager).await;
-            }
-            if fixed.is_none() && crate::pg_catalog::references_information_schema(sql) {
-                fixed = crate::metadata::try_handle_metadata(sql, catalog_manager).await;
-            }
-            let Some(fixed) = fixed else {
-                return Some(Err(error.to_string()));
-            };
-            arneb_common::metrics::pg_catalog_fallback();
-            let error_text = match template {
-                Some(_) => error.without_values(),
-                None => error.to_string(),
-            };
-            tracing::warn!(
-                target: "arneb::protocol",
-                error = %error_text,
-                sql = template.unwrap_or(sql),
-                "pg_catalog statement answered with the fixed result"
-            );
-            return Some(fixed);
+    ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
+        if !crate::pg_catalog::references_catalog_tables(sql) {
+            return Some(crate::metadata::try_handle_metadata(sql)?.map_err(invalid_operation));
         }
-        crate::metadata::try_handle_metadata(sql, catalog_manager).await
+
+        let error = match crate::pg_catalog::run(
+            sql,
+            catalog_manager,
+            self.engine.access_rules().current(),
+            Some(cache),
+            self.engine.memory_pool(),
+        )
+        .await
+        {
+            Ok(response) => return Some(Ok(response)),
+            Err(error) => error,
+        };
+
+        let Some(fixed) = crate::metadata::catalog_fallback(sql, &error, catalog_manager).await
+        else {
+            return Some(Err(arneb_error_to_pg_error(&error)));
+        };
+
+        arneb_common::metrics::pg_catalog_fallback();
+
+        let error_text = match template {
+            Some(_) => error.without_values(),
+            None => error.to_string(),
+        };
+
+        tracing::warn!(
+            target: "arneb::protocol",
+            error = %error_text,
+            sql = template.unwrap_or(sql),
+            "pg_catalog statement answered with the fixed result"
+        );
+
+        Some(fixed.map_err(invalid_operation))
     }
 
     /// Handle `SET`/`SHOW`/`RESET search_path` (updating the connection's
@@ -497,7 +495,7 @@ impl ConnectionHandler {
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
-    ) -> Option<crate::metadata::MetadataResult> {
+    ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
         let current = client.session_extensions().get::<SearchPath>();
         if let Some((result, new_path)) = handle_search_path(
             sql,
@@ -510,7 +508,7 @@ impl ConnectionHandler {
             if let Some(path) = new_path {
                 client.session_extensions().insert(path);
             }
-            return Some(result);
+            return Some(result.map_err(invalid_operation));
         }
         self.metadata(sql, template, catalog_manager, &catalog_cache(client))
             .await
@@ -574,7 +572,8 @@ impl ConnectionHandler {
             Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
                 return Ok(describe(Vec::new(), InferredTypes::new()));
             }
-            _ => {}
+            Some(Err(error)) => return Err(error),
+            None => {}
         }
 
         // Keep the text fallback for parameters without a planning hint.
@@ -666,10 +665,14 @@ impl ConnectionHandler {
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
-    ) -> Option<crate::metadata::MetadataResult> {
+    ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
         match crate::client_tags::parse(sql) {
             Some(Ok(crate::client_tags::Command::Show(parameter))) => {
-                return Some(session_tags(client).show(parameter, client.metadata()))
+                return Some(
+                    session_tags(client)
+                        .show(parameter, client.metadata())
+                        .map_err(invalid_operation),
+                )
             }
             // Execute reports an invalid value; Describe answers `SET`.
             Some(command) => {
@@ -684,7 +687,8 @@ impl ConnectionHandler {
             Some(Ok(command)) => {
                 return Some(match command.tag() {
                     Some(tag) => Ok(crate::metadata::MetadataResponse::Command(tag.to_owned())),
-                    None => crate::timeout::show_result(self.effective_timeout(client)),
+                    None => crate::timeout::show_result(self.effective_timeout(client))
+                        .map_err(invalid_operation),
                 });
             }
             // Execute reports the invalid value; Describe answers `SET`.
@@ -704,7 +708,7 @@ impl ConnectionHandler {
         )
         .await
         {
-            return Some(result);
+            return Some(result.map_err(invalid_operation));
         }
         self.metadata(sql, template, catalog_manager, &catalog_cache(client))
             .await
@@ -736,12 +740,8 @@ impl SimpleQueryHandler for ConnectionHandler {
             .intercept(client, trimmed, None, &catalog_manager)
             .await
         {
-            return match meta_result {
-                Ok(resp) => metadata_to_response(resp, &Format::UnifiedText).map(|r| vec![r]),
-                Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
-                    arneb_common::error::ExecutionError::InvalidOperation(e),
-                ))),
-            };
+            return metadata_to_response(meta_result?, &Format::UnifiedText)
+                .map(|r: Response| vec![r]);
         }
 
         // Capture the submitted SQL as a `SourceFile` so diagnostic
@@ -1537,12 +1537,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
             .intercept(client, trimmed, bound.template, &catalog_manager)
             .await
         {
-            return match meta_result {
-                Ok(resp) => metadata_to_response(resp, format),
-                Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
-                    arneb_common::error::ExecutionError::InvalidOperation(e),
-                ))),
-            };
+            return metadata_to_response(meta_result?, format);
         }
 
         let source = SourceFile::new("<query>", trimmed);
@@ -1626,7 +1621,8 @@ impl ExtendedQueryHandler for ConnectionHandler {
             Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
                 return Ok(DescribePortalResponse::no_data());
             }
-            _ => {}
+            Some(Err(error)) => return Err(error),
+            None => {}
         }
 
         let fields = plan_for_schema(trimmed, &catalog_manager)

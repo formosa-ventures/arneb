@@ -58,6 +58,60 @@ fn varchar_array(
     })
 }
 
+/// `array` cast to `target` by the rules of `CAST`, which `INSERT` uses too.
+/// The length of a VARCHAR(n) or CHAR(n) target is not applied.
+///
+/// Strict, as in Trino and as the plan-time fold (`cast_scalar`): a value
+/// the target cannot hold (`3000000000` as INTEGER, `'abc'` as INTEGER, NaN
+/// as BIGINT) is an error, never a silent NULL. `TRY(CAST(...))` turns the
+/// failing rows into NULL.
+///
+/// The error of a failed Arrow cast is returned as it is, in
+/// [`ExecutionError::ArrowError`]: the caller decides its kind and text.
+pub fn cast_array(array: &ArrayRef, target: &DataType) -> Result<ArrayRef, ExecutionError> {
+    if let DataType::List(element) = target {
+        if is_text(array.data_type()) {
+            return text_to_list(array, element);
+        }
+    }
+    let arrow_type: ArrowDataType = target.clone().into();
+    cast_fractional_to_integer(array, &arrow_type, &CHECKED_CAST)
+        .and_then(|result| match result {
+            Some(result) => Ok(Some(result)),
+            None => arneb_common::timestamp_text::cast_timestamp_to_text(
+                array,
+                &arrow_type,
+                &CHECKED_CAST,
+            ),
+        })
+        .and_then(|result| match result {
+            Some(result) => Ok(result),
+            None => arrow::compute::cast_with_options(array, &arrow_type, &CHECKED_CAST),
+        })
+        .map_err(ExecutionError::ArrowError)
+}
+
+/// The error `CAST` reports when [`cast_array`] fails with `err`.
+fn cast_error(err: ExecutionError, from: &ArrowDataType, target: &DataType) -> ExecutionError {
+    let ExecutionError::ArrowError(err) = err else {
+        return err;
+    };
+    let array_text = is_text(from) && matches!(target, DataType::List(_));
+    let to: ArrowDataType = target.clone().into();
+    // A cast Arrow cannot do at all is an engine error, not a bad value; the
+    // analyzer should not have planned it.
+    if !array_text && arrow::compute::can_cast_types(from, &to) {
+        let kind = DataErrorKind::of_cast_error(from, &to, &err);
+        data_error(err, kind)
+    } else {
+        ExecutionError::from(err)
+    }
+}
+
+fn is_text(data_type: &ArrowDataType) -> bool {
+    matches!(data_type, ArrowDataType::Utf8 | ArrowDataType::LargeUtf8)
+}
+
 /// Process-wide default registry, lazily initialised on first use.
 /// Acts as a fallback when `evaluate` is called with `registry: None`
 /// (most operators historically don't plumb the registry through).
@@ -163,41 +217,8 @@ fn evaluate_node(
             expr, data_type, ..
         } => {
             let arr = evaluate(expr, batch, registry)?;
-            if let DataType::List(element) = data_type {
-                if matches!(arr.data_type(), ArrowDataType::Utf8 | ArrowDataType::LargeUtf8) {
-                    return varchar_array(&arr, text_to_list(&arr, element)?, data_type);
-                }
-            }
-            let arrow_type: ArrowDataType = data_type.clone().into();
-            // Strict, as in Trino and as the plan-time fold (`cast_scalar`):
-            // a value the target cannot hold (`3000000000` as INTEGER,
-            // `'abc'` as INTEGER, NaN as BIGINT) is an error, never a silent
-            // NULL. `TRY(CAST(...))` turns the failing rows into NULL.
-            let options = arrow::compute::CastOptions {
-                safe: false,
-                ..Default::default()
-            };
-            let result = cast_fractional_to_integer(&arr, &arrow_type, &options)
-                .and_then(|result| match result {
-                    Some(result) => Ok(Some(result)),
-                    None => arneb_common::timestamp_text::cast_timestamp_to_text(
-                        &arr, &arrow_type, &options,
-                    ),
-                })
-                .and_then(|result| match result {
-                    Some(result) => Ok(result),
-                    None => arrow::compute::cast_with_options(&arr, &arrow_type, &options),
-                })
-                .map_err(|e| {
-                    // A cast Arrow cannot do at all is an engine error, not
-                    // a bad value; the analyzer should not have planned it.
-                    if arrow::compute::can_cast_types(arr.data_type(), &arrow_type) {
-                        let kind = DataErrorKind::of_cast_error(arr.data_type(), &arrow_type, &e);
-                        data_error(e, kind)
-                    } else {
-                        ExecutionError::from(e)
-                    }
-                })?;
+            let result =
+                cast_array(&arr, data_type).map_err(|e| cast_error(e, arr.data_type(), data_type))?;
             match data_type {
                 DataType::Char(length) => char_storage_array(&result, *length),
                 _ => varchar_array(&arr, result, data_type),

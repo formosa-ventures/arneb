@@ -193,6 +193,12 @@ async fn bad_writes_fail_with_user_error_codes() {
         ("INSERT INTO w VALUES (1, 'a', 2)", "42601", "columns"),
         ("INSERT INTO w (nope) VALUES (1)", "42703", "nope"),
         ("INSERT INTO w VALUES ('x', 'y')", "22P02", "id"),
+        ("INSERT INTO w VALUES (1e19, 'y')", "22003", "id"),
+        (
+            "INSERT INTO w VALUES (9223372036854775807.5, 'y')",
+            "22003",
+            "id",
+        ),
         ("INSERT INTO w VALUES (NULL, 'y')", "23502", "id"),
         ("INSERT INTO w (name) VALUES ('y')", "23502", "id"),
         ("CREATE TABLE w (a BIGINT)", "42P07", "already exists"),

@@ -478,9 +478,13 @@ pub enum DataErrorKind {
 impl DataErrorKind {
     /// The kind of a failed cast of a value from `from` to `to`, decided by
     /// the types alone: a string that does not parse, or a value outside
-    /// the target's range.
+    /// the target's range. For a cast between arrays, the element types
+    /// decide.
     pub fn of_cast(from: &arrow::datatypes::DataType, to: &arrow::datatypes::DataType) -> Self {
         use arrow::datatypes::DataType as A;
+        if let (A::List(from), A::List(to)) = (from, to) {
+            return Self::of_cast(from.data_type(), to.data_type());
+        }
         let from_text = matches!(from, A::Utf8 | A::LargeUtf8 | A::Utf8View);
         let to_datetime = matches!(
             to,
@@ -501,6 +505,10 @@ impl DataErrorKind {
         to: &arrow::datatypes::DataType,
         err: &arrow::error::ArrowError,
     ) -> Self {
+        use arrow::datatypes::DataType as A;
+        if let (A::List(from), A::List(to)) = (from, to) {
+            return Self::of_cast_error(from.data_type(), to.data_type(), err);
+        }
         if crate::numeric_cast::is_nan_cast_error(from, to, err) {
             Self::NanToInteger
         } else {

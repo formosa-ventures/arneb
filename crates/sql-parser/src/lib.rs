@@ -900,6 +900,79 @@ mod tests {
     }
 
     #[test]
+    fn create_table_refuses_what_it_would_ignore() {
+        for (sql, named) in [
+            ("CREATE TEMP TABLE t (n INT)", "TEMPORARY"),
+            ("CREATE TEMPORARY TABLE t AS SELECT 1 AS n", "TEMPORARY"),
+            ("CREATE UNLOGGED TABLE t (n INT)", "UNLOGGED"),
+            ("CREATE EXTERNAL TABLE t (n INT)", "EXTERNAL"),
+            ("CREATE TABLE t AS SELECT 1 AS n WITH NO DATA", "NO DATA"),
+            // Column names and types of its own; the query has others.
+            ("CREATE TABLE t (a INT) AS SELECT 'x' AS n", "column list"),
+            (
+                "CREATE TABLE t WITH (partitioning = ARRAY['n']) AS SELECT 1 AS n",
+                "options",
+            ),
+            ("CREATE TABLE t (n INT) WITH (format = 'ORC')", "options"),
+            ("CREATE TABLE t (n INT) PARTITION BY (n)", "options"),
+            ("CREATE TABLE t (n INT) INHERITS (u)", "options"),
+            ("CREATE TABLE t (n INT) ON COMMIT DROP", "options"),
+            ("CREATE TABLE t (n INT) COMMENT 'x'", "options"),
+            ("CREATE TABLE t LIKE u", "LIKE"),
+            ("CREATE TABLE t CLONE u", "CLONE"),
+            ("CREATE TABLE t (n INT DEFAULT 5)", "DEFAULT"),
+            ("CREATE TABLE t (n INT NOT NULL DEFAULT 5)", "DEFAULT"),
+            ("CREATE TABLE t (n INT PRIMARY KEY)", "PRIMARY KEY"),
+            ("CREATE TABLE t (n INT UNIQUE)", "UNIQUE"),
+            ("CREATE TABLE t (n INT CHECK (n > 0))", "CHECK"),
+            ("CREATE TABLE t (n INT REFERENCES u (n))", "REFERENCES"),
+            (
+                "CREATE TABLE t (n INT GENERATED ALWAYS AS IDENTITY)",
+                "GENERATED",
+            ),
+            ("CREATE TABLE t (s VARCHAR COLLATE \"C\")", "COLLATE"),
+            ("CREATE TABLE t (n INT, PRIMARY KEY (n))", "PRIMARY KEY"),
+            ("CREATE TABLE t (n INT, UNIQUE (n))", "UNIQUE"),
+            ("CREATE TABLE t (n INT, CHECK (n > 0))", "CHECK"),
+            (
+                "CREATE TABLE t (n INT, FOREIGN KEY (n) REFERENCES u (n))",
+                "FOREIGN KEY",
+            ),
+        ] {
+            match parse(sql) {
+                Err(ParseError::UnsupportedFeature(message)) => {
+                    assert!(message.contains(named), "{sql}: {message}")
+                }
+                other => panic!("{sql}: expected UnsupportedFeature, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn create_table_keeps_what_it_can_do() {
+        for sql in [
+            "CREATE TABLE s.t (a INT, b VARCHAR(5) NULL, c DOUBLE NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS t (a INT)",
+            "CREATE TABLE t (a INT CONSTRAINT a_set NOT NULL)",
+            "CREATE TABLE t AS SELECT 1 AS n",
+            "CREATE TABLE t AS SELECT 1 AS n WITH DATA",
+            "CREATE TABLE t AS (SELECT 1 AS n UNION ALL SELECT 2)",
+            // An existing table is an error, not left as it was in silence.
+            "CREATE TABLE IF NOT EXISTS t AS SELECT 1 AS n",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS n",
+        ] {
+            let stmt = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(
+                matches!(
+                    stmt,
+                    Statement::CreateTable { .. } | Statement::CreateTableAsSelect { .. }
+                ),
+                "{sql}: {stmt:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_create_view() {
         let stmt = parse("CREATE VIEW v AS SELECT 1").unwrap();
         assert!(matches!(stmt, Statement::CreateView { .. }));

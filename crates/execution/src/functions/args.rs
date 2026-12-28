@@ -7,10 +7,11 @@
 //! integer literals as `Int64`, table columns as `Int32` / `Decimal128`
 //! / `LargeUtf8`, and so on.
 
-use arneb_common::error::ExecutionError;
+use arneb_common::error::{DataErrorKind, ExecutionError};
 use arrow::array::{
     Array, ArrayRef, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
+use arrow::compute::CastOptions;
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 
 /// Build an `InvalidOperation` error.
@@ -39,15 +40,33 @@ pub(crate) fn check_arity(
     Ok(())
 }
 
-fn cast_to(arr: &ArrayRef, to: &ArrowDataType, name: &str) -> Result<ArrayRef, ExecutionError> {
-    if arr.data_type() == to {
+/// Casts an argument to `to`. Text is read as `CAST` reads it: what is no
+/// value of `to` is an error, never a silent NULL.
+pub(crate) fn cast_to(
+    arr: &ArrayRef,
+    to: &ArrowDataType,
+    name: &str,
+) -> Result<ArrayRef, ExecutionError> {
+    let from = arr.data_type();
+    if from == to {
         return Ok(arr.clone());
     }
-    arrow::compute::cast(arr, to).map_err(|e| {
-        invalid(format!(
-            "{name}: cannot cast argument of type {} to {to}: {e}",
-            arr.data_type()
-        ))
+    let is_text = matches!(
+        from,
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+    );
+    let options = CastOptions {
+        safe: !is_text,
+        ..Default::default()
+    };
+    arrow::compute::cast_with_options(arr, to, &options).map_err(|e| {
+        let message = format!("{name}: cannot cast argument of type {from} to {to}: {e}");
+        if is_text {
+            let kind = DataErrorKind::of_cast(from, to);
+            ExecutionError::Data { kind, message }
+        } else {
+            invalid(message)
+        }
     })
 }
 

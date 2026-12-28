@@ -10,7 +10,7 @@
 //! them again.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_execution::{DataSource, DynamicFilterDomain, ScanContext};
 use arneb_planner::PlanExpr;
+use arrow::array::AsArray;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -1353,13 +1354,24 @@ async fn csv_table(
     let inferred = csv_inferred(storage, options, first).await?;
     if union_by_name {
         // Every file's columns and types, merged by name.
-        let mut per_file: Vec<arrow::datatypes::Schema> = vec![inferred];
+        let mut per_file: Vec<CsvColumns> = vec![inferred];
         for chunk in files[1..].chunks(FOOTER_CONCURRENCY) {
             let reads = chunk
                 .iter()
                 .map(|file| csv_inferred(storage, options, file));
             per_file.extend(futures::future::try_join_all(reads).await?);
         }
+        // A column of codes such as `01234` in one file is text in all of
+        // them, also in a file whose values all look like numbers.
+        let codes: HashSet<String> = per_file
+            .iter()
+            .flat_map(|file| &file.codes)
+            .map(|name| name.to_lowercase())
+            .collect();
+        let per_file: Vec<arrow::datatypes::Schema> = per_file
+            .into_iter()
+            .map(|file| numbers_as_text(&file.schema, |name| codes.contains(&name.to_lowercase())))
+            .collect();
         // Merged before an all-empty column turns into text, so it takes
         // the other files' type.
         let columns = per_file
@@ -1386,6 +1398,7 @@ async fn csv_table(
             files,
         });
     }
+    let inferred = inferred.schema;
     let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
         .map_err(files_error)?;
     if schema.is_empty() {
@@ -1436,13 +1449,95 @@ async fn csv_inferred(
     storage: &StorageRegistry,
     options: &CsvOptions,
     file: &FoundFile,
-) -> Result<arrow::datatypes::Schema, CatalogError> {
+) -> Result<CsvColumns, CatalogError> {
     let sample = sample_lines(storage, file).await?;
-    let (inferred, _) = options
-        .format()
-        .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
-        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))?;
-    Ok(inferred)
+    infer_csv_columns(&options.format(), &sample, Some(options.sample_rows))
+        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))
+}
+
+/// The columns [`infer_csv_columns`] finds in a CSV sample.
+#[derive(Debug, Clone)]
+pub struct CsvColumns {
+    /// The column names and types. A column without a value is `Null`.
+    pub schema: arrow::datatypes::Schema,
+    /// The names of the columns that are text only because a number in them
+    /// starts with a zero.
+    pub codes: Vec<String>,
+}
+
+/// The columns and types of a CSV file, inferred from up to `max_rows` rows
+/// of its start, `sample`.
+///
+/// As Arrow infers them, but for a column of numbers where one starts with a
+/// zero that another digit follows: a postal code, phone number or product
+/// code such as `01234`. It is text, because a number would lose the zeros.
+/// `0`, `0.5` and `-0.25` are numbers.
+pub fn infer_csv_columns(
+    format: &arrow_csv::reader::Format,
+    sample: &[u8],
+    max_rows: Option<usize>,
+) -> Result<CsvColumns, arrow::error::ArrowError> {
+    let (schema, rows) = format.infer_schema(sample, max_rows)?;
+    let numbers: Vec<usize> = (0..schema.fields().len())
+        .filter(|&i| schema.field(i).data_type().is_numeric())
+        .collect();
+    let mut codes = Vec::new();
+    if !numbers.is_empty() {
+        let text = numbers_as_text(&schema, |_| true);
+        let reader = arrow_csv::ReaderBuilder::new(Arc::new(text))
+            .with_format(format.clone())
+            .with_bounds(0, rows)
+            .with_projection(numbers.clone())
+            .build(sample)?;
+        let mut is_code = vec![false; numbers.len()];
+        for batch in reader {
+            for (column, is_code) in batch?.columns().iter().zip(&mut is_code) {
+                *is_code |= column
+                    .as_string::<i32>()
+                    .iter()
+                    .flatten()
+                    .any(has_leading_zero);
+            }
+        }
+        codes = numbers
+            .iter()
+            .zip(is_code)
+            .filter(|(_, is_code)| *is_code)
+            .map(|(&i, _)| schema.field(i).name().clone())
+            .collect();
+    }
+    Ok(CsvColumns {
+        schema: numbers_as_text(&schema, |name| codes.iter().any(|c| c == name)),
+        codes,
+    })
+}
+
+/// Whether the number `text` starts with a zero that another digit follows.
+fn has_leading_zero(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text).as_bytes();
+    matches!(digits, [b'0', second, ..] if second.is_ascii_digit())
+}
+
+/// `schema` with the numeric columns that `chosen` picks by name as text.
+fn numbers_as_text(
+    schema: &arrow::datatypes::Schema,
+    chosen: impl Fn(&str) -> bool,
+) -> arrow::datatypes::Schema {
+    arrow::datatypes::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.data_type().is_numeric() && chosen(f.name()) {
+                    f.as_ref()
+                        .clone()
+                        .with_data_type(arrow::datatypes::DataType::Utf8)
+                } else {
+                    f.as_ref().clone()
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// The start of `file`, up to [`TEXT_SAMPLE_BYTES`], ending at the last
@@ -2025,6 +2120,33 @@ impl arneb_common::stream::RecordBatchStream for TextBatchStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_csv_column_with_a_leading_zero_is_text() {
+        use arrow::datatypes::DataType::{Float64, Int64, Null, Utf8};
+        let csv = "zip,signed,quoted,late,n,f,code_f,empty\n\
+                   94110,7,1,5,0,0.5,1.5,\n\
+                   01234,-07,\"007\",6,-0,-0.25,01.5,\n\
+                   1,+3,,08,10,0,2,\n";
+        let infer = |max_rows| {
+            let format = arrow_csv::reader::Format::default().with_header(true);
+            let columns = infer_csv_columns(&format, csv.as_bytes(), max_rows).unwrap();
+            let types: Vec<_> = columns
+                .schema
+                .fields()
+                .iter()
+                .map(|f| f.data_type().clone())
+                .collect();
+            (types, columns.codes)
+        };
+        let (types, codes) = infer(None);
+        assert_eq!(types, [Utf8, Utf8, Utf8, Utf8, Int64, Float64, Utf8, Null]);
+        assert_eq!(codes, ["zip", "signed", "quoted", "late", "code_f"]);
+        // Only the rows of the sample count.
+        let (types, codes) = infer(Some(2));
+        assert_eq!(types, [Utf8, Utf8, Utf8, Int64, Int64, Float64, Utf8, Null]);
+        assert_eq!(codes, ["zip", "signed", "quoted", "code_f"]);
+    }
 
     #[test]
     fn globs_match_within_and_across_segments() {

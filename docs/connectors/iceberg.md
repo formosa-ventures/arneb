@@ -140,8 +140,9 @@ S3-compatible store and the same storage credentials for every engine.
   with its rows: a statement that fails leaves no empty table.
 - **Other writers are safe.** If Trino, Spark or another Arneb changes the
   table meanwhile, Arneb puts its rows on top of the new state and tries
-  again, up to four times. After that the statement fails and has written
-  nothing.
+  again, up to four times. After that the statement fails with SQLSTATE
+  `40001` and has written nothing, so it is safe to run it again. The same
+  goes for a table whose schema or partitioning has changed meanwhile.
 - **A commit that has started finishes.** Cancelling the query or closing the
   connection before that point discards the statement. Afterwards it no longer
   stops it, but the client still gets the error of the cancel or the timeout.

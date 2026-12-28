@@ -67,6 +67,9 @@ pub struct TableState {
     current_snapshot_id: Option<i64>,
     #[serde(default)]
     snapshots: Vec<SnapshotState>,
+    /// Branches and tags.
+    #[serde(default)]
+    refs: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,7 +383,11 @@ impl<'a> Attempt<'a> {
             }
             if now.main() == base.main() {
                 if refused {
-                    return Err(self.stop(unresolved, &reason));
+                    // A new schema, say, does not make a new snapshot.
+                    return Err(match now.incompatible_with(&base) {
+                        Some(what) if !unresolved => self.changed(what),
+                        _ => self.stop(unresolved, &reason),
+                    });
                 }
                 self.wait(unresolved, &reason).await?;
                 continue;
@@ -402,9 +409,11 @@ impl<'a> Attempt<'a> {
             // Every request so far required the old base: none can succeed.
             unresolved = false;
             if let Some(what) = now.incompatible_with(&base) {
-                return Err(self.not_committed(&format!("the table's {what} has changed")));
+                return Err(self.changed(what));
             }
-            self.wait(unresolved, &reason).await?;
+            if self.wait(unresolved, &reason).await.is_err() {
+                return Err(self.conflict(&reason));
+            }
             request = self.request(&now).await?;
             base = now;
         }
@@ -435,7 +444,7 @@ impl<'a> Attempt<'a> {
         // A table without rows has no snapshot.
         if !self.append.files.is_empty() {
             let snapshot = self.snapshot(staged).await?;
-            updates.extend(self.add_snapshot(snapshot));
+            updates.extend(self.add_snapshot(staged, snapshot));
         }
         let request = json!({
             "identifier": {"namespace": [namespace], "name": table},
@@ -493,6 +502,18 @@ impl<'a> Attempt<'a> {
         )))
     }
 
+    fn changed(&self, what: &str) -> Failure {
+        self.conflict(&format!("the table's {what} has changed"))
+    }
+
+    /// Other writers were first, and nothing of ours can be applied.
+    fn conflict(&self, reason: &str) -> Failure {
+        Failure::NotCommitted(ConnectorError::WriteConflict(format!(
+            "cannot commit to Iceberg table '{}.{}': {reason}",
+            self.append.namespace, self.append.table
+        )))
+    }
+
     fn stop(&self, unresolved: bool, reason: &str) -> Failure {
         if unresolved {
             Failure::Unknown(reason.to_owned())
@@ -525,16 +546,24 @@ impl<'a> Attempt<'a> {
                 {"type": "assert-current-schema-id", "current-schema-id": base.current_schema_id},
                 {"type": "assert-default-spec-id", "default-spec-id": base.default_spec_id},
             ],
-            "updates": self.add_snapshot(snapshot),
+            "updates": self.add_snapshot(base, snapshot),
         }))
     }
 
     /// The updates that make `snapshot` the table's current one.
-    fn add_snapshot(&self, snapshot: Value) -> [Value; 2] {
+    fn add_snapshot(&self, base: &TableState, snapshot: Value) -> [Value; 2] {
+        // The update replaces all of the branch, with how long to keep its
+        // snapshots.
+        let mut branch = match base.refs.get("main") {
+            Some(main @ Value::Object(_)) => main.clone(),
+            _ => json!({"type": "branch"}),
+        };
+        branch["action"] = "set-snapshot-ref".into();
+        branch["ref-name"] = "main".into();
+        branch["snapshot-id"] = self.snapshot_id.into();
         [
             json!({"action": "add-snapshot", "snapshot": snapshot}),
-            json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch",
-                   "snapshot-id": self.snapshot_id}),
+            branch,
         ]
     }
 

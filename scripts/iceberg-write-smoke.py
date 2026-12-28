@@ -257,6 +257,10 @@ def same_values(arneb):
     # One file for each row: every filter below can skip some.
     for n in range(1, 5):
         arneb.sql(f"INSERT INTO lake.smoke.dst SELECT * FROM lake.smoke.src WHERE id = {n}")
+    ids = trino("SELECT element_at(summary, 'arneb.query-id') FROM \"dst$snapshots\" "
+        "WHERE operation = 'append' ORDER BY committed_at DESC LIMIT 1")
+    query = f"SELECT query FROM system.runtime.queries WHERE query_id = '{ids[0]}'"
+    check("a snapshot names its statement", arneb.sql(query)[-6:], "id = 4")
     differences = (
         "SELECT count(*) FROM ((SELECT * FROM src EXCEPT SELECT * FROM dst) "
         "UNION ALL (SELECT * FROM dst EXCEPT SELECT * FROM src))"

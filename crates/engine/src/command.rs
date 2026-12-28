@@ -16,7 +16,6 @@ use arneb_catalog::{CatalogManager, TablePrivilege, TableProvider};
 use arneb_common::error::{
     ArnebError, CatalogError, ConnectorError, DataErrorKind, ExecutionError, PlanError,
 };
-use arneb_common::identifiers::QueryId;
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_connectors::{ConnectorRegistry, DDLProvider, TableWriteProvider};
@@ -198,7 +197,7 @@ async fn run(
                 .collect();
             if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
                 let handle = provider
-                    .begin_create(QueryId::new(), &table, &schema)
+                    .begin_create(crate::statement_query_id(), &table, &schema)
                     .await?;
                 let rows = Box::pin(crate::write_table::write(
                     provider,
@@ -239,7 +238,7 @@ async fn run(
                     false => planned,
                 };
                 let handle = provider
-                    .begin_insert(QueryId::new(), &table, &planned)
+                    .begin_insert(crate::statement_query_id(), &table, &planned)
                     .await?;
                 let rows = Box::pin(crate::write_table::write(
                     provider,

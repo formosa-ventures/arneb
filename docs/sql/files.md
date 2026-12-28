@@ -161,6 +161,13 @@ FROM read_csv('exports/*.txt', header => false, delim => '|')
 Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 `VARCHAR` for each column. An empty field is `NULL`.
 
+A column where a number starts with a zero followed by another digit, such as
+the postal code `01234`, is `VARCHAR`, so the zeros are kept (`0`, `0.5` and
+`-0.25` are numbers). With `union_by_name => true`, one file with such a value
+makes the column `VARCHAR` in all of them. Without it, only the first file's
+sample counts: a leading zero that first appears later is lost, so raise
+`sample_size` if the sample may miss it.
+
 ### JSON options
 
 | Option | Default | Meaning |

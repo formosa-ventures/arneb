@@ -626,9 +626,12 @@ fn write_number(number: &str, style: Style, out: &mut String) -> Result<()> {
 }
 
 /// A finite DOUBLE as Java's `Double.toString`: `100.0`, `1.0E10`, `1.0E-4`.
-fn write_double(value: f64, out: &mut String) {
-    let magnitude = value.abs();
-    if value == 0.0 || (1e-3..1e7).contains(&magnitude) {
+pub(crate) fn write_double<T>(value: T, out: &mut String)
+where
+    T: Copy + Into<f64> + std::fmt::Debug + std::fmt::LowerExp,
+{
+    let magnitude = value.into().abs();
+    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude) {
         let _ = write!(out, "{value:?}");
         return;
     }

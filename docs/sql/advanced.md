@@ -407,8 +407,9 @@ work as they do against PostgreSQL.
 | `UNNEST` in `FROM` | `FROM t CROSS JOIN UNNEST(t.tags) AS u(tag)` | [below](#unnest-in-from) |
 | `UNNEST`, `GENERATE_SUBSCRIPTS` in `SELECT` | `SELECT unnest(ARRAY[1, 2, 3])` | [Functions](/sql/functions#array-and-json-functions) |
 
-Not yet supported: array functions such as `cardinality`. For maps, structs and
-arrays of arrays, see [Struct Fields](/sql/expressions#struct-fields).
+For functions such as `cardinality` and `array_sort`, see
+[Array and JSON Functions](/sql/functions#array-and-json-functions). For maps,
+structs and arrays of arrays, see [Struct Fields](/sql/expressions#struct-fields).
 
 ### UNNEST in FROM
 

@@ -141,7 +141,7 @@ they are shuffled.
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
 `GROUPING`, arrays, `CAST`/`TRY_CAST` with Trino's strictness, and
-[97 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
+[108 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
 
@@ -391,7 +391,7 @@ crates/
 ├── sql-parser/      SQL → AST via sqlparser-rs                            Phase 1
 ├── catalog/         Catalog / schema / table provider traits              Phase 1
 ├── planner/         AST → LogicalPlan, optimizer, plan fragmenter         Phase 1–2
-├── execution/       Physical operators, 97 scalar functions, spill        Phase 1–2
+├── execution/       Physical operators, 108 scalar functions, spill        Phase 1–2
 ├── connectors/      Memory + file connectors, object stores, read_* files Phase 1, 3
 ├── protocol/        pgwire, pg_catalog, Trino REST protocol, agent API    Phase 1–3
 ├── scheduler/       Query state machine, node registry, admission         Phase 2–3

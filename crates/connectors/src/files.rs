@@ -950,7 +950,7 @@ async fn parquet_footer(file: ScanFile) -> FooterResult {
     let builder = parquet_scan::open_named_parquet_builder(&file.store, &file.path, &file.name)
         .await
         .map_err(|e| CatalogError::Files(e.to_string()))?;
-    let schema = crate::file::arrow_schema_to_column_info(builder.schema()).map_err(files_error)?;
+    let schema = crate::file::parquet_columns(builder.schema());
     let rows: i64 = builder
         .metadata()
         .row_groups()
@@ -1192,6 +1192,7 @@ impl DataSource for ParquetFilesDataSource {
         // database on disk keeps the types it was created with. Such a
         // column is cast, and filters on it stay above the scan.
         let file_schema = builder.schema().clone();
+        parquet_scan::check_columns_read(&file_schema, name, ctx, self.schema.len(), &Some)?;
         let same_type = |i: usize| -> Option<usize> {
             let file = parquet_scan::sql_type(file_schema.fields().get(i)?.data_type());
             let file = DataType::try_from(file).ok()?;
@@ -1305,6 +1306,13 @@ impl ParquetFilesDataSource {
                 .iter()
                 .position(|f| f.name().to_lowercase() == name)
         };
+        parquet_scan::check_columns_read(
+            &file_schema,
+            &name,
+            ctx,
+            self.schema.len(),
+            &file_root_of,
+        )?;
         let roots: Vec<usize> = projection
             .iter()
             .filter_map(|&i| file_root_of(i))

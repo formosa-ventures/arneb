@@ -180,7 +180,7 @@ impl ParquetDataSource {
             .map_err(|e| ConnectorError::ReadError(format!("Parquet metadata error: {e}")))?;
 
         let arrow_schema = builder.schema().clone();
-        let column_schema = arrow_schema_to_column_info(&arrow_schema)?;
+        let column_schema = parquet_columns(&arrow_schema);
 
         Ok(Self {
             store,
@@ -226,6 +226,13 @@ impl DataSource for ParquetDataSource {
             .await
             .map_err(|e| ExecutionError::InvalidOperation(format!("Parquet reader error: {e}")))?;
 
+        crate::parquet_scan::check_columns_read(
+            builder.schema(),
+            &self.path,
+            ctx,
+            self.column_schema.len(),
+            &Some,
+        )?;
         let buffer_bytes = crate::parquet_scan::row_group_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -586,6 +593,13 @@ impl DataSource for PreResolvedParquetDataSource {
         let builder =
             crate::parquet_scan::open_named_parquet_builder(&self.store, &self.path, &self.name)
                 .await?;
+        crate::parquet_scan::check_columns_read(
+            builder.schema(),
+            &self.name,
+            ctx,
+            self.column_schema.len(),
+            &Some,
+        )?;
         let buffer_bytes = crate::parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -734,6 +748,21 @@ pub(crate) fn arrow_schema_to_column_info(
             })
         })
         .collect()
+}
+
+/// The columns of a Parquet file. One of a type the engine has no counterpart
+/// of is listed as text, and only a query that reads it fails (see
+/// [`crate::parquet_scan::check_columns_read`]), as for a column of a remote
+/// database.
+pub(crate) fn parquet_columns(schema: &Schema) -> Vec<ColumnInfo> {
+    let column = |f: &arrow::datatypes::FieldRef| ColumnInfo {
+        name: f.name().clone(),
+        data_type: crate::parquet_scan::sql_type(f.data_type())
+            .try_into()
+            .unwrap_or(arneb_common::types::DataType::Utf8),
+        nullable: f.is_nullable(),
+    };
+    schema.fields().iter().map(column).collect()
 }
 
 #[cfg(test)]

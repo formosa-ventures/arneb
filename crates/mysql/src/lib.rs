@@ -21,6 +21,7 @@ mod source;
 mod time;
 mod types;
 
+pub use arneb_rdbms::tls::SslMode;
 pub use catalog::{MysqlCatalog, MysqlSchema, MysqlTable};
 pub use config::{
     MysqlConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_SPLITS,

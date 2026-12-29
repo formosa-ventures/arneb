@@ -38,6 +38,9 @@ confidence-threshold = 0.8
 # data license; allow it for this crate only rather than workspace-wide.
 exceptions = [
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+    # The same bundle in another format, pulled in by mysql_async's rustls
+    # support. Arneb verifies against the system's store or a given CA instead.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     # The Windows clipboard support of the `arneb sql` line editor
     # (rustyline -> clipboard-win -> error-code) is under the Boost Software
     # License 1.0, a permissive license; allow it for these two crates only.

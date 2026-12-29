@@ -1,6 +1,10 @@
 use std::fmt;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::str::FromStr;
+
+use arneb_rdbms::tls::{check_root_cert, SslMode};
+use tokio_postgres::config::SslMode as DriverSslMode;
 
 /// Default pool size per catalog per node.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 8;
@@ -47,6 +51,12 @@ pub struct PostgresConfig {
     /// A dynamic-filter `IN` list with more values than this is pushed as a
     /// `BETWEEN min AND max` range instead.
     pub domain_compaction_threshold: usize,
+    /// How connections are encrypted; overrides an `sslmode` in the URL.
+    /// Neither set means [`SslMode::Prefer`].
+    pub ssl_mode: Option<SslMode>,
+    /// PEM file with the CA certificates that `verify-ca` and `verify-full`
+    /// trust instead of the system's.
+    pub ssl_root_cert: Option<PathBuf>,
 }
 
 impl PostgresConfig {
@@ -66,6 +76,8 @@ impl PostgresConfig {
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             pool_wait_timeout_secs: DEFAULT_POOL_WAIT_TIMEOUT_SECS,
             domain_compaction_threshold: arneb_rdbms::DEFAULT_DOMAIN_COMPACTION_THRESHOLD,
+            ssl_mode: None,
+            ssl_root_cert: None,
         }
     }
 
@@ -92,6 +104,9 @@ impl PostgresConfig {
         // ends cannot be told: the password must be the last parameter.
         if query_password_not_last(&self.connection_url) {
             return Err(QUERY_PASSWORD_NOT_LAST.into());
+        }
+        if let Some(refusal) = unsupported_ssl_param(&self.connection_url) {
+            return Err(refusal.into());
         }
         let mut config = tokio_postgres::Config::from_str(&self.connection_url)
             .map_err(|_| "invalid connection_url".to_string())?;
@@ -124,7 +139,34 @@ impl PostgresConfig {
             config.connect_timeout(std::time::Duration::from_secs(self.connect_timeout_secs));
         }
         config.application_name("arneb");
+        if let Some(mode) = self.ssl_mode {
+            config.ssl_mode(match mode {
+                SslMode::Disable => DriverSslMode::Disable,
+                SslMode::Prefer => DriverSslMode::Prefer,
+                // The certificate checks are the TLS connector's.
+                SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                    DriverSslMode::Require
+                }
+            });
+        }
         Ok(config)
+    }
+
+    /// The mode connections use: `ssl_mode`, else the URL's `sslmode`, else
+    /// `prefer`.
+    pub fn effective_ssl_mode(&self) -> SslMode {
+        self.ssl_mode
+            .unwrap_or_else(|| match self.driver_config().map(|c| c.get_ssl_mode()) {
+                Ok(DriverSslMode::Disable) => SslMode::Disable,
+                Ok(DriverSslMode::Require) => SslMode::Require,
+                _ => SslMode::Prefer,
+            })
+    }
+
+    /// Checks the TLS settings against each other (not the file
+    /// `ssl_root_cert` names, which each node reads when it connects).
+    pub fn validate_tls(&self) -> Result<(), String> {
+        check_root_cert(self.effective_ssl_mode(), self.ssl_root_cert.as_deref())
     }
 
     /// Checks that `connection_url` parses as the driver will read it. The
@@ -152,6 +194,25 @@ impl PostgresConfig {
             Err(_) => "<invalid connection_url>".into(),
         }
     }
+}
+
+/// The refusal for the TLS parameters of a libpq URL that the driver does
+/// not know, naming the catalog field to use; without it the URL would only
+/// be "invalid".
+fn unsupported_ssl_param(url: &str) -> Option<&'static str> {
+    let start = url.find("://").map(|i| i + 3)?;
+    query_params_from(url, start).into_iter().find_map(|p| {
+        let value = percent_decode(&url[p.value]);
+        match percent_decode(&url[p.key]).as_slice() {
+            b"sslmode" if value.starts_with(b"verify-") => {
+                Some("set sslmode verify-ca or verify-full in the catalog's ssl_mode field, not in connection_url")
+            }
+            b"sslrootcert" => {
+                Some("set sslrootcert in the catalog's ssl_root_cert field, not in connection_url")
+            }
+            _ => None,
+        }
+    })
 }
 
 /// The refusal for a URL the driver would split at the wrong `@`.
@@ -309,6 +370,8 @@ impl fmt::Debug for PostgresConfig {
                 "domain_compaction_threshold",
                 &self.domain_compaction_threshold,
             )
+            .field("ssl_mode", &self.effective_ssl_mode().as_str())
+            .field("ssl_root_cert", &self.ssl_root_cert)
             .finish()
     }
 }
@@ -335,6 +398,42 @@ mod tests {
         let d = c.driver_config().unwrap();
         assert_eq!(d.get_user(), Some("alice"));
         assert_eq!(d.get_password(), Some(&b"pw"[..]));
+    }
+
+    #[test]
+    fn ssl_mode_comes_from_the_field_then_the_url_then_prefer() {
+        let mut c = PostgresConfig::new("postgresql://h/db");
+        assert_eq!(c.effective_ssl_mode(), SslMode::Prefer);
+        c.connection_url = "postgresql://h/db?sslmode=require".into();
+        assert_eq!(c.effective_ssl_mode(), SslMode::Require);
+        c.connection_url = "postgresql://h/db?sslmode=disable".into();
+        assert_eq!(c.effective_ssl_mode(), SslMode::Disable);
+        for (mode, driver) in [
+            (SslMode::Prefer, DriverSslMode::Prefer),
+            (SslMode::Require, DriverSslMode::Require),
+            (SslMode::VerifyCa, DriverSslMode::Require),
+            (SslMode::VerifyFull, DriverSslMode::Require),
+        ] {
+            c.ssl_mode = Some(mode);
+            assert_eq!(c.effective_ssl_mode(), mode);
+            assert_eq!(c.driver_config().unwrap().get_ssl_mode(), driver);
+        }
+        c.ssl_root_cert = Some("/ca.pem".into());
+        assert!(c.validate_tls().is_ok());
+        c.ssl_mode = None;
+        assert!(c.validate_tls().unwrap_err().contains("ssl_root_cert"));
+    }
+
+    #[test]
+    fn libpq_verify_parameters_name_the_field_to_use() {
+        for (url, field) in [
+            ("postgresql://h/db?sslmode=verify-full", "ssl_mode"),
+            ("postgresql://h/db?sslmode=verify-ca&user=u", "ssl_mode"),
+            ("postgresql://h/db?sslrootcert=/ca.pem", "ssl_root_cert"),
+        ] {
+            let e = PostgresConfig::new(url).validate_url().unwrap_err();
+            assert!(e.contains(field), "{url}: {e}");
+        }
     }
 
     #[test]

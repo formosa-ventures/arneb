@@ -46,4 +46,4 @@
 - [ ] 7.3 Per-operator pushability in `arneb-rdbms` so `=` / `IN` / `LIKE` push on case-insensitive collations, with `LIMIT` withheld (D2.3)
 - [ ] 7.4 `TIME` and `YEAR` types
 - [ ] 7.5 `default_schema` from the URL's database (open question)
-- [ ] 7.6 TLS to MySQL
+- [x] 7.6 TLS to MySQL (`ssl_mode`, `ssl_root_cert`)

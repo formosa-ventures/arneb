@@ -893,8 +893,7 @@ pub struct Join {
     pub condition: JoinCondition,
 }
 
-/// The rows of its partition that a window function reads for one row. Every
-/// frame starts at the start of the partition.
+/// The rows of its partition that a window function reads for one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum WindowFrame {
     /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, the default: up
@@ -907,11 +906,30 @@ pub enum WindowFrame {
     /// `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`, in any unit:
     /// the whole partition.
     Partition,
+    /// Any other `ROWS` frame. Its ends are counted from the current row, up
+    /// to and with them: -2 is `2 PRECEDING`, 0 the current row and 2 `2
+    /// FOLLOWING`. Not a frame that another variant stands for.
+    RowsBetween {
+        /// `None`: `UNBOUNDED PRECEDING`.
+        start: Option<i64>,
+        /// `None`: `UNBOUNDED FOLLOWING`.
+        end: Option<i64>,
+    },
 }
 
 impl fmt::Display for WindowFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bound = |offset: Option<i64>, unbounded: &str| match offset {
+            None => format!("UNBOUNDED {unbounded}"),
+            Some(0) => "CURRENT ROW".to_string(),
+            Some(n) if n < 0 => format!("{} PRECEDING", n.unsigned_abs()),
+            Some(n) => format!("{n} FOLLOWING"),
+        };
         f.write_str(match self {
+            WindowFrame::RowsBetween { start, end } => {
+                let (start, end) = (bound(*start, "PRECEDING"), bound(*end, "FOLLOWING"));
+                return write!(f, "ROWS BETWEEN {start} AND {end}");
+            }
             WindowFrame::Range => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
             WindowFrame::Rows => "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
             WindowFrame::Partition => "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",

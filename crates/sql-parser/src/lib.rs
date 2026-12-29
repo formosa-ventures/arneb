@@ -559,6 +559,22 @@ mod tests {
                 "sum(x) OVER (ORDER BY y GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
                 "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
             ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS 2 PRECEDING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+            ),
         ] {
             let stmt = parse(&format!("SELECT {sql} FROM t")).unwrap();
             let Statement::Query { query, .. } = stmt else {
@@ -568,6 +584,109 @@ mod tests {
                 SelectItem::UnnamedExpr(expr) => assert_eq!(expr.to_string(), written),
                 other => panic!("expected an expression, got {other:?}"),
             }
+        }
+    }
+
+    /// The first select item of `sql`, as text.
+    fn first_item(sql: &str) -> Result<String, ParseError> {
+        let Statement::Query { query, .. } = parse(sql)? else {
+            panic!("expected Query");
+        };
+        match &select_body(&query).projection[0] {
+            SelectItem::UnnamedExpr(expr) => Ok(expr.to_string()),
+            other => panic!("expected an expression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn named_windows_stand_for_their_definition() {
+        for (sql, written) in [
+            (
+                "SELECT sum(x) OVER w FROM t WINDOW w AS (PARTITION BY p ORDER BY y ROWS 1 PRECEDING)",
+                "sum(x) OVER (PARTITION BY p ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "SELECT sum(x) OVER (W ORDER BY y) FROM t WINDOW w AS (PARTITION BY p)",
+                "sum(x) OVER (PARTITION BY p ORDER BY y)",
+            ),
+            (
+                "SELECT sum(x) OVER (b ROWS 1 PRECEDING) FROM t \
+                 WINDOW a AS (PARTITION BY p), b AS (a ORDER BY y)",
+                "sum(x) OVER (PARTITION BY p ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "SELECT rank() OVER w FROM (SELECT sum(x) OVER w AS y FROM t WINDOW w AS (ORDER BY x)) s \
+                 WINDOW w AS (ORDER BY y)",
+                "rank() OVER (ORDER BY y)",
+            ),
+        ] {
+            assert_eq!(first_item(sql).unwrap(), written, "{sql}");
+        }
+        // The query's ORDER BY sees them too.
+        parse("SELECT x FROM t WINDOW w AS (ORDER BY x) ORDER BY rank() OVER w").unwrap();
+        for (sql, message) in [
+            ("SELECT sum(x) OVER w FROM t", "is not defined"),
+            (
+                "SELECT (SELECT sum(x) OVER w FROM t) FROM t WINDOW w AS (ORDER BY x)",
+                "is not defined",
+            ),
+            (
+                "SELECT x FROM t WINDOW b AS (a ORDER BY y), a AS (PARTITION BY p)",
+                "is not defined",
+            ),
+            (
+                "SELECT x FROM t WINDOW a AS (ORDER BY x), A AS (ORDER BY y)",
+                "defined twice",
+            ),
+            (
+                "SELECT sum(x) OVER (w PARTITION BY q) FROM t WINDOW w AS (ORDER BY x)",
+                "cannot change the PARTITION BY",
+            ),
+            (
+                "SELECT sum(x) OVER (w ORDER BY y) FROM t WINDOW w AS (ORDER BY x)",
+                "cannot change the ORDER BY",
+            ),
+            (
+                "SELECT sum(x) OVER (w ORDER BY y) FROM t WINDOW w AS (ROWS 1 PRECEDING)",
+                "cannot build on the frame",
+            ),
+        ] {
+            let error = parse(sql).unwrap_err().to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn frames_that_end_before_they_start_are_refused() {
+        for frame in [
+            "ROWS BETWEEN CURRENT ROW AND 1 PRECEDING",
+            "ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW",
+            "ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING",
+            "ROWS 1 FOLLOWING",
+            "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+            "ROWS BETWEEN 1 PRECEDING AND UNBOUNDED PRECEDING",
+        ] {
+            let sql = format!("SELECT sum(x) OVER (ORDER BY y {frame}) FROM t");
+            assert!(
+                matches!(parse(&sql), Err(ParseError::InvalidSyntax(_))),
+                "{sql}: {:?}",
+                parse(&sql)
+            );
+        }
+        for frame in [
+            "ROWS y PRECEDING",
+            "ROWS -1 PRECEDING",
+            "ROWS 1.5 PRECEDING",
+            "RANGE 1 PRECEDING",
+            "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            "GROUPS 1 PRECEDING",
+        ] {
+            let sql = format!("SELECT sum(x) OVER (ORDER BY y {frame}) FROM t");
+            assert!(
+                matches!(parse(&sql), Err(ParseError::UnsupportedFeature(_))),
+                "{sql}: {:?}",
+                parse(&sql)
+            );
         }
     }
 

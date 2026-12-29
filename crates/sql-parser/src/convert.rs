@@ -15,6 +15,7 @@ use arneb_common::types::{DataType, ScalarValue, TableReference, TimeUnit, CHAR_
 use sqlparser::ast as sp;
 use sqlparser::ast::Spanned;
 use sqlparser::tokenizer::Span;
+use std::cell::RefCell;
 
 use crate::ast;
 use crate::clauses;
@@ -394,14 +395,23 @@ pub(crate) fn convert_query(query: sp::Query) -> Result<ast::Query, ParseError> 
         vec![]
     };
 
+    // The ORDER BY of a SELECT may use the windows it defines.
+    let windows = match (&query.order_by, query.body.as_ref()) {
+        (Some(_), sp::SetExpr::Select(select)) => select.named_window.clone(),
+        _ => vec![],
+    };
+
     // Convert body (may be a set operation)
     let body = convert_set_expr(*query.body)?;
 
     // Convert ORDER BY
+    let window_scope = WindowScope::enter(windows)?;
     let order_by = match query.order_by {
         Some(ob) => convert_order_by_clause(ob)?,
         None => vec![],
     };
+
+    drop(window_scope);
 
     // `check_query` refused the clause's other form.
     let (limit, offset) = match query.limit_clause {
@@ -606,8 +616,9 @@ fn union_all_balanced(mut rows: Vec<ast::QueryBody>) -> ast::QueryBody {
 }
 
 /// Convert a `sqlparser` [`sp::Select`] into a arneb [`ast::SelectBody`].
-fn convert_select(select: sp::Select) -> Result<ast::SelectBody, ParseError> {
+fn convert_select(mut select: sp::Select) -> Result<ast::SelectBody, ParseError> {
     clauses::check_select(&select)?;
+    let _windows = WindowScope::enter(std::mem::take(&mut select.named_window))?;
     let distinct = match &select.distinct {
         Some(sp::Distinct::Distinct) => true,
         Some(sp::Distinct::On(_)) => {
@@ -2006,52 +2017,42 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
                 "ORDER BY inside {name}(...) in a window function"
             )));
         }
-        match over {
-            sp::WindowType::WindowSpec(spec) => {
-                let frame = spec.window_frame.map(convert_window_frame).transpose()?;
-                if spec.window_name.is_some() {
-                    return Err(ParseError::UnsupportedFeature(
-                        "named window references".to_string(),
-                    ));
-                }
-                if is_distinct {
-                    return Err(ParseError::UnsupportedFeature(
-                        "DISTINCT in window function arguments".to_string(),
-                    ));
-                }
-                let partition_by = spec
-                    .partition_by
-                    .into_iter()
-                    .map(convert_expr)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let order_by = spec
-                    .order_by
-                    .into_iter()
-                    .map(convert_order_by_expr)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let plain_args = args
-                    .into_iter()
-                    .filter_map(|a| match a {
-                        ast::FunctionArg::Unnamed(e) => Some(e),
-                        ast::FunctionArg::Wildcard => None,
-                    })
-                    .collect();
-                return Ok(ast::Expr::WindowFunction {
-                    name,
-                    args: plain_args,
-                    partition_by,
-                    order_by,
-                    ignore_nulls,
-                    frame,
-                    span,
-                });
-            }
-            sp::WindowType::NamedWindow(_) => {
-                return Err(ParseError::UnsupportedFeature(
-                    "named window references".to_string(),
-                ));
-            }
+        let spec = match over {
+            sp::WindowType::WindowSpec(spec) => resolve_window_spec(spec)?,
+            sp::WindowType::NamedWindow(name) => named_window(&name)?,
+        };
+        let frame = spec.window_frame.map(convert_window_frame).transpose()?;
+        if is_distinct {
+            return Err(ParseError::UnsupportedFeature(
+                "DISTINCT in window function arguments".to_string(),
+            ));
         }
+        let partition_by = spec
+            .partition_by
+            .into_iter()
+            .map(convert_expr)
+            .collect::<Result<Vec<_>, _>>()?;
+        let order_by = spec
+            .order_by
+            .into_iter()
+            .map(convert_order_by_expr)
+            .collect::<Result<Vec<_>, _>>()?;
+        let plain_args = args
+            .into_iter()
+            .filter_map(|a| match a {
+                ast::FunctionArg::Unnamed(e) => Some(e),
+                ast::FunctionArg::Wildcard => None,
+            })
+            .collect();
+        return Ok(ast::Expr::WindowFunction {
+            name,
+            args: plain_args,
+            partition_by,
+            order_by,
+            ignore_nulls,
+            frame,
+            span,
+        });
     }
 
     Ok(ast::Expr::Function {
@@ -2137,21 +2138,143 @@ fn filtered_aggregate_args(
     Ok(filtered)
 }
 
-/// The window frames that start at the start of the partition and end at the
-/// current row or the end of the partition.
+/// The frames of `ROWS`, with ends any constant number of rows from the
+/// current one, and those of `RANGE` and `GROUPS` that Arneb runs.
 fn convert_window_frame(frame: sp::WindowFrame) -> Result<ast::WindowFrame, ParseError> {
     use sp::{WindowFrameBound as Bound, WindowFrameUnits as Units};
-    let from_start = matches!(frame.start_bound, Bound::Preceding(None));
-    match (frame.units, frame.end_bound) {
-        (Units::Rows, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Rows),
-        (Units::Range, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Range),
-        (_, Some(Bound::Following(None))) if from_start => Ok(ast::WindowFrame::Partition),
+    let sp::WindowFrame {
+        units,
+        start_bound,
+        end_bound,
+    } = frame;
+    let end_bound = end_bound.unwrap_or(Bound::CurrentRow);
+    let invalid = |what: &str| Err(ParseError::InvalidSyntax(format!("window frame: {what}")));
+    match (&start_bound, &end_bound) {
+        (Bound::Following(None), _) => return invalid("it cannot start at UNBOUNDED FOLLOWING"),
+        (_, Bound::Preceding(None)) => return invalid("it cannot end at UNBOUNDED PRECEDING"),
+        (Bound::CurrentRow, Bound::Preceding(_))
+        | (Bound::Following(_), Bound::Preceding(_) | Bound::CurrentRow) => {
+            return invalid("it cannot end before it starts")
+        }
+        _ => {}
+    }
+    match (units, start_bound, end_bound) {
+        (_, Bound::Preceding(None), Bound::Following(None)) => Ok(ast::WindowFrame::Partition),
+        (Units::Range, Bound::Preceding(None), Bound::CurrentRow) => Ok(ast::WindowFrame::Range),
+        (Units::Rows, start, end) => match (frame_offset(start)?, frame_offset(end)?) {
+            (None, Some(0)) => Ok(ast::WindowFrame::Rows),
+            (start, end) => Ok(ast::WindowFrame::RowsBetween { start, end }),
+        },
         _ => Err(ParseError::UnsupportedFeature(
-            "this window frame clause (ROWS/RANGE/GROUPS ...); a frame must start at UNBOUNDED \
-             PRECEDING and end at CURRENT ROW (ROWS or RANGE) or UNBOUNDED FOLLOWING"
+            "this window frame clause: RANGE frames start at UNBOUNDED PRECEDING and end at \
+             CURRENT ROW or UNBOUNDED FOLLOWING, and GROUPS frames are the whole partition; ROWS \
+             frames may start and end at any row"
                 .to_string(),
         )),
     }
+}
+
+/// The end of a `ROWS` frame, counted from the current row; `None` if it is
+/// unbounded.
+fn frame_offset(bound: sp::WindowFrameBound) -> Result<Option<i64>, ParseError> {
+    let (rows, sign) = match bound {
+        sp::WindowFrameBound::CurrentRow => return Ok(Some(0)),
+        sp::WindowFrameBound::Preceding(None) | sp::WindowFrameBound::Following(None) => {
+            return Ok(None)
+        }
+        sp::WindowFrameBound::Preceding(Some(rows)) => (rows, -1),
+        sp::WindowFrameBound::Following(Some(rows)) => (rows, 1),
+    };
+    if let sp::Expr::Value(value) = rows.as_ref() {
+        if let ScalarValue::Int64(rows) = convert_value(value.value.clone())? {
+            return Ok(Some(sign * rows));
+        }
+    }
+    Err(ParseError::UnsupportedFeature(format!(
+        "window frame offset {rows}: it must be an integer literal of at least 0"
+    )))
+}
+
+thread_local! {
+    /// The `WINDOW` clause of the `SELECT` being converted.
+    static WINDOWS: RefCell<Vec<(sp::Ident, sp::WindowSpec)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes the windows of a `WINDOW` clause known to the functions converted
+/// while it lives. A subquery does not see those of the query around it.
+struct WindowScope {
+    outer: Vec<(sp::Ident, sp::WindowSpec)>,
+}
+
+impl WindowScope {
+    fn enter(clause: Vec<sp::NamedWindowDefinition>) -> Result<Self, ParseError> {
+        let scope = Self {
+            outer: WINDOWS.take(),
+        };
+        for sp::NamedWindowDefinition(name, window) in clause {
+            if named_window(&name).is_ok() {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "window {name} is defined twice"
+                )));
+            }
+            // A window may build on the ones before it.
+            let spec = match window {
+                sp::NamedWindowExpr::NamedWindow(base) => named_window(&base)?,
+                sp::NamedWindowExpr::WindowSpec(spec) => resolve_window_spec(spec)?,
+            };
+            WINDOWS.with_borrow_mut(|windows| windows.push((name, spec)));
+        }
+        Ok(scope)
+    }
+}
+
+impl Drop for WindowScope {
+    fn drop(&mut self) {
+        WINDOWS.set(std::mem::take(&mut self.outer));
+    }
+}
+
+fn named_window(name: &sp::Ident) -> Result<sp::WindowSpec, ParseError> {
+    WINDOWS.with_borrow(|windows| {
+        windows
+            .iter()
+            .find(|(known, _)| known.value.eq_ignore_ascii_case(&name.value))
+            .map(|(_, spec)| spec.clone())
+            .ok_or_else(|| ParseError::InvalidSyntax(format!("window {name} is not defined")))
+    })
+}
+
+/// `spec` without a reference to a named window: `(w ORDER BY x)` has the
+/// PARTITION BY of `w`, and may add the ORDER BY and the frame `w` has not.
+fn resolve_window_spec(spec: sp::WindowSpec) -> Result<sp::WindowSpec, ParseError> {
+    let Some(name) = spec.window_name else {
+        return Ok(spec);
+    };
+    let base = named_window(&name)?;
+    let invalid = |what: &str| {
+        Err(ParseError::InvalidSyntax(format!(
+            "OVER ({name} ...) {what} window {name}"
+        )))
+    };
+    if !spec.partition_by.is_empty() {
+        return invalid("cannot change the PARTITION BY of");
+    }
+    if !spec.order_by.is_empty() && !base.order_by.is_empty() {
+        return invalid("cannot change the ORDER BY of");
+    }
+    if base.window_frame.is_some() {
+        return invalid("cannot build on the frame of");
+    }
+    Ok(sp::WindowSpec {
+        window_name: None,
+        partition_by: base.partition_by,
+        order_by: if spec.order_by.is_empty() {
+            base.order_by
+        } else {
+            spec.order_by
+        },
+        window_frame: spec.window_frame,
+    })
 }
 
 /// `percentile_cont`/`percentile_disc(f) WITHIN GROUP (ORDER BY x)` as

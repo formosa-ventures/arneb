@@ -301,9 +301,8 @@ subscripts, field access, untyped literals) and
     `system . runtime . queries`.
   - `version()` and `pg_catalog.version()` call the same scalar function.
     Queries such as `SELECT version()::text LIMIT 1` return the PostgreSQL
-    compatibility version, platform and Arneb version. The default column
-    name for `SELECT version()` is `version()`. Use `SELECT version() AS version`
-    to keep the column name `version`.
+    compatibility version, platform and Arneb version. Both `SELECT version()`
+    and `SELECT pg_catalog.version()` name the column `version` by default.
   - Over pgwire, `pg_catalog` reads run in the engine over tables that
     describe the session's catalog: `pg_namespace`, `pg_class`,
     `pg_attribute`, `pg_type`, `pg_database`, `pg_roles`, `pg_am` and

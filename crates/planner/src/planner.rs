@@ -5530,15 +5530,14 @@ fn session_literal(
     })
 }
 
-/// The column name PostgreSQL gives an unaliased niladic session function
-/// (`current_catalog`, `current_database()`, ...) that the planner folds to
-/// a literal: the function's name, not the literal's text.
+/// PostgreSQL uses the function name as the column label for unaliased
+/// session functions, whether folded to a literal or evaluated at runtime.
 fn session_function_name(expr: &ast::Expr) -> Option<String> {
     let ast::Expr::Function { name, args, .. } = expr else {
         return None;
     };
     let lower = name.to_ascii_lowercase();
-    let folds = args.is_empty()
+    let is_session_function = args.is_empty()
         && matches!(
             lower.as_str(),
             "current_catalog"
@@ -5547,8 +5546,9 @@ fn session_function_name(expr: &ast::Expr) -> Option<String> {
                 | "current_user"
                 | "session_user"
                 | "current_role"
+                | "version"
         );
-    folds.then_some(lower)
+    is_session_function.then_some(lower)
 }
 
 /// The object kind `__has_privilege` checks for a privilege function.

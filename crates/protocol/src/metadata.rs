@@ -33,9 +33,7 @@ pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
         return Some(handle_version());
     }
 
-    // Transactions: every statement is read-only and autocommitted, so
-    // drivers that wrap statements in a transaction (psycopg2, SQLAlchemy,
-    // dbt) get the tag they expect and nothing else happens.
+    // Statements autocommit. Acknowledge transaction wrappers from drivers.
     if let Some(tag) = transaction_tag(&lower) {
         return Some(command_ok(tag));
     }
@@ -71,26 +69,24 @@ pub(crate) async fn catalog_fallback(
         return None;
     }
 
-    let command = sql.split_whitespace().next()?;
-
-    if !command.eq_ignore_ascii_case("select") {
-        return None;
-    }
-
-    let lower = sql.to_ascii_lowercase();
+    let lower = arneb_sql_parser::select_qualified_names(sql)?.to_ascii_lowercase();
 
     if lower.contains("pg_catalog.pg_type") {
         return Some(handle_pg_type());
     }
+
     if lower.contains("pg_catalog.pg_class") {
         return Some(handle_pg_class(catalog_manager).await);
     }
+
     if lower.contains("pg_catalog.pg_attribute") {
         return Some(handle_pg_attribute(catalog_manager).await);
     }
+
     if lower.contains("pg_catalog.pg_namespace") {
         return Some(handle_pg_namespace(catalog_manager).await);
     }
+
     if lower.contains("pg_catalog.pg_database") {
         return Some(handle_pg_database(catalog_manager));
     }
@@ -98,9 +94,11 @@ pub(crate) async fn catalog_fallback(
     if lower.contains("information_schema.tables") {
         return Some(handle_info_tables(catalog_manager).await);
     }
+
     if lower.contains("information_schema.columns") {
         return Some(handle_info_columns(catalog_manager).await);
     }
+
     if lower.contains("information_schema.schemata") {
         return Some(handle_info_schemata(catalog_manager).await);
     }

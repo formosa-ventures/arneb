@@ -319,16 +319,18 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - The catalog snapshot is read-only. Writes such as `INSERT ... SELECT`
-    and `CREATE TABLE AS` that read these tables fail. Missing columns
-    (`42703`), missing tables (`42P01`) and execution errors reach the client.
-  - For compatibility, statements starting with `SELECT` that fail to
-    parse or use invalid or unsupported expressions can still receive
-    a fixed answer containing a whole `pg_catalog` table (or the whole of
-    `information_schema.tables`, `columns` or `schemata` across every
-    visible catalog), whatever it asks for. Each
-    such answer is logged at `warn` on `arneb::protocol` with its SQL and
-    counted in `arneb_pg_catalog_fallbacks_total`.
+  - The catalog snapshot and `system.runtime.queries` are read-only.
+    Writes such as `INSERT ... SELECT` and `CREATE TABLE AS` that read
+    these tables fail. Clients receive the original SQLSTATE for missing
+    columns (`42703`), missing tables (`42P01`) and execution errors.
+  - For compatibility, a catalog query with a syntax error or an invalid
+    or unsupported expression can receive a fixed response. The first SQL
+    token must be `SELECT`. Leading comments such as those from psql 19
+    are ignored. The response contains a whole supported `pg_catalog` table
+    or all rows of `information_schema.tables`, `columns` or `schemata`
+    across visible catalogs. Arneb counts these responses in
+    `arneb_pg_catalog_fallbacks_total` and logs the SQL or prepared statement
+    template at `warn` on `arneb::protocol`.
   - So an `information_schema` statement answered by that fallback lists
     every visible catalog, while the same statement run in the engine
     lists only the session's catalog.

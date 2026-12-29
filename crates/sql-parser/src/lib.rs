@@ -23,7 +23,7 @@ mod nesting;
 
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
 use arneb_common::stack::with_parser_stack;
@@ -140,11 +140,32 @@ pub fn number_question_marks(sql: &str) -> Result<(String, Vec<DollarPlaceholder
 /// Return only words and qualification dots for routing virtual catalog reads.
 /// Exclude literals and comments, including values supplied by a prepared client.
 pub fn qualified_names(sql: &str) -> Result<String, ParseError> {
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(
-        |e: sqlparser::tokenizer::TokenizerError| ParseError::InvalidSyntax(e.to_string()),
-    )?;
+    catalog_tokens(sql).map(names_from_tokens)
+}
 
+/// As in [`qualified_names`], but only for statements beginning with an
+/// unquoted SELECT after any whitespace and comments.
+pub fn select_qualified_names(sql: &str) -> Option<String> {
+    let tokens = catalog_tokens(sql).ok()?;
+    let first = tokens
+        .iter()
+        .find(|token: &&Token| !matches!(token, Token::Whitespace(_)))?;
+
+    match first {
+        Token::Word(word) if word.keyword == sqlparser::keywords::Keyword::SELECT => {
+            Some(names_from_tokens(tokens))
+        }
+        _ => None,
+    }
+}
+
+fn catalog_tokens(sql: &str) -> Result<Vec<Token>, ParseError> {
+    Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(|e: sqlparser::tokenizer::TokenizerError| ParseError::InvalidSyntax(e.to_string()))
+}
+
+fn names_from_tokens(tokens: Vec<Token>) -> String {
     let mut names = String::new();
 
     for token in tokens {
@@ -162,7 +183,7 @@ pub fn qualified_names(sql: &str) -> Result<String, ParseError> {
         }
     }
 
-    Ok(names)
+    names
 }
 
 fn placeholders(sql: &str, questions: bool) -> Result<Vec<DollarPlaceholder>, ParseError> {
@@ -2301,6 +2322,26 @@ mod tests {
 
         assert!(number_question_marks("SELECT $1, ?").is_err());
         assert!(number_question_marks("SELECT 'broken").is_err());
+    }
+
+    #[test]
+    fn select_qualified_names_checks_the_first_token() {
+        let sql = "-- ignore\n/* nested /* SELECT */ */sElEcT* FROM pg_catalog.pg_class";
+
+        assert_eq!(
+            select_qualified_names(sql),
+            Some(qualified_names(sql).unwrap())
+        );
+
+        for sql in [
+            "/* SELECT */ INSERT INTO t SELECT * FROM pg_catalog.pg_class",
+            "/* SELECT */",
+            "/* unclosed SELECT",
+            "\"SELECT\" * FROM pg_catalog.pg_class",
+            "'SELECT' FROM pg_catalog.pg_class",
+        ] {
+            assert_eq!(select_qualified_names(sql), None, "{sql}");
+        }
     }
 
     #[test]

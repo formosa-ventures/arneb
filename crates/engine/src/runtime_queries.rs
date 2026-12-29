@@ -167,13 +167,17 @@ fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) 
     schema.register_table(TABLE, Arc::new(MemoryTable::new(columns(), vec![rows])));
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema(SCHEMA, schema);
-    let cm = CatalogManager::new(CATALOG, SCHEMA);
+
+    // Reject writes because this snapshot lasts only for the current statement.
+    let cm = CatalogManager::new(CATALOG, SCHEMA).with_read_only(true);
     cm.register_catalog(CATALOG, catalog.clone());
+
     let registry = ConnectorRegistry::new();
     registry.register(
         CATALOG,
         Arc::new(MemoryConnectorFactory::new(catalog, SCHEMA)),
     );
+
     (cm, registry)
 }
 

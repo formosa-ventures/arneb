@@ -54,6 +54,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "relrowsecurity?",
             "relispartition?",
             "reloptions[]",
+            "relpartbound",
         ],
     ),
     (
@@ -679,6 +680,7 @@ async fn build(
             ("relpersistence", s("p")),
             ("relnatts", i(rel.columns.len() as i64)),
             ("reloptions", NULL),
+            ("relpartbound", NULL),
         ]);
         for (n, col) in rel.columns.iter().enumerate() {
             let (type_oid, typmod) = column_type(&col.data_type);

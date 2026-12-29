@@ -635,6 +635,8 @@ pub(crate) fn function_return_type(
         | "COL_DESCRIPTION"
         | "PG_GET_CONSTRAINTDEF"
         | "PG_GET_EXPR"
+        | "PG_GET_PARTKEYDEF"
+        | "PG_SIZE_PRETTY"
         | "PG_GET_INDEXDEF"
         | "PG_GET_SERIAL_SEQUENCE"
         | "JSON_BUILD_OBJECT"
@@ -651,7 +653,7 @@ pub(crate) fn function_return_type(
         | "PG_IS_OTHER_TEMP_SCHEMA"
         | "PG_COLLATION_IS_VISIBLE"
         | "__HAS_PRIVILEGE" => Some(DataType::Boolean),
-        "TO_REGTYPE" | "__REGCLASS_OID" => Some(DataType::Int64),
+        "TO_REGTYPE" | "__REGCLASS_OID" | "PG_TABLE_SIZE" => Some(DataType::Int64),
         "JSON_EXTRACT" | "__JSON_EXTRACT" | "JSON_PARSE" => Some(DataType::Json),
         "__JSON_TO_BIGINT" => Some(DataType::Int64),
         "__JSON_TO_DOUBLE" => Some(DataType::Float64),

@@ -399,7 +399,7 @@ crates/
 ├── hive/            Hive Metastore catalog (Parquet, ORC, partitions)     Phase 2–3
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
 ├── iceberg/         Iceberg (HMS or REST catalog; writes with REST)       Phase 3
-├── delta/           Read-only Delta Lake tables by path                   Phase 3
+├── delta/           Read-only Delta Lake tables, by path or in HMS        Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3

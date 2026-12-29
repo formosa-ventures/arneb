@@ -363,6 +363,7 @@ dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-delta",
  "arneb-execution",
  "arneb-iceberg",
  "arneb-planner",

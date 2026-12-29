@@ -15,8 +15,11 @@ wrong rows, because it includes files the log has removed (#634, part of #629).
 
 Files that the log's partition values and statistics rule out are not opened.
 
-Not in this change, each its own later one: Delta tables in a Hive Metastore,
-`read_delta('path')`, earlier versions, writes, Unity Catalog.
+A `hive` catalog serves the Delta tables in its metastore through the same
+reader.
+
+Not in this change, each its own later one: `read_delta('path')`, earlier
+versions, writes, Unity Catalog.
 
 ## Impact
 

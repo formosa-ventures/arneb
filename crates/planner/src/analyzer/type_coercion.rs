@@ -1598,10 +1598,6 @@ fn coerce_array_element(
     let array = coerce_expr(array, schema, ctx)?;
     let index = coerce_expr(index, schema, ctx)?;
 
-    if let Some(i) = untyped_parameter_index(&index) {
-        record_parameter(i, &DataType::Int64, None, ctx)?;
-    }
-
     match plan_expr_type(&array, schema) {
         None | Some(DataType::Null) | Some(DataType::List(_)) => {}
         Some(DataType::Map(key, _)) => {
@@ -1613,6 +1609,9 @@ fn coerce_array_element(
                 "cannot subscript type {t} because it is not an array or a map"
             )))
         }
+    }
+    if let Some(i) = untyped_parameter_index(&index) {
+        record_parameter(i, &DataType::Int64, None, ctx)?;
     }
     match plan_expr_type(&index, schema) {
         None

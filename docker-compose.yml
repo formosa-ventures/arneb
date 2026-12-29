@@ -17,6 +17,8 @@
 #   docker compose run --rm mysql-tpch-seed # TPC-H dimensions into mysql.tpch_mixed
 #   docker compose up -d clickhouse         # ClickHouse for the clickhouse connector
 #   docker compose run --rm clickhouse-tpch-seed # TPC-H dimensions into clickhouse.tpch_mixed
+#   docker compose up -d sqlserver          # SQL Server for the sqlserver connector
+#   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -404,6 +406,55 @@ services:
       retries: 24
       start_period: 30s
 
+  # TPC-H dimension tables in SQL Server (sqlserver.tpch_mixed) for the mixed
+  # layout with SQL Server in place of PostgreSQL. Run the Hive seed at the
+  # same TPCH_SF / TPCH_DECIMAL. See docker/sqlserver-tpch-seed/seed.sh.
+  sqlserver-tpch-seed:
+    image: trinodb/trino:484
+    volumes:
+      - ./docker/sqlserver-tpch-seed:/seed
+      - ./docker/tpch-seed:/tables:ro
+    entrypoint: ["/bin/bash", "/seed/seed.sh"]
+    environment:
+      TPCH_SF: ${TPCH_SF:-sf1}
+      TPCH_DECIMAL: ${TPCH_DECIMAL:-0}
+      TRINO_SERVER: trino:8080
+    depends_on:
+      trino:
+        condition: service_healthy
+      sqlserver:
+        condition: service_healthy
+    profiles:
+      - sqlserver-tpch-seed
+
+  # SQL Server for Arneb's `sqlserver` catalog (crates/sqlserver) and the
+  # bundled Trino's `sqlserver` catalog over the same server. The image is
+  # amd64 only: Docker Desktop on Apple silicon emulates it (turn on "Use
+  # Rosetta"). Starting it accepts Microsoft's licence for the Developer
+  # edition, which is not for production. docker/sqlserver/entrypoint.sh
+  # loads the fixture when the `sqlserver-data` volume is empty.
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    platform: linux/amd64
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: Arneb_Dev1
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+    ports:
+      - "${SQLSERVER_HOST_PORT:-1434}:1433"
+    volumes:
+      - ./docker/sqlserver/entrypoint.sh:/entrypoint.sh:ro
+      - ./docker/sqlserver/init:/init:ro
+      - sqlserver-data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -b -l 3 -S 127.0.0.1 -U arneb -P arneb -d arneb -Q \"SET NOCOUNT ON; IF DB_ID('arneb_ready') IS NULL THROW 50000, 'loading', 1\""]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+      start_period: 60s
+
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login
   # and the realm users' passwords are public, and the realm allows plain http.
@@ -428,3 +479,4 @@ volumes:
   pg-data:
   mysql-data:
   clickhouse-data:
+  sqlserver-data:

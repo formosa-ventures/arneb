@@ -53,9 +53,10 @@ partitions), [Iceberg](/connectors/iceberg) tables through the same
 metastore or a REST catalog, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
 and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
-aggregate, TopN and (off by default) join pushdown, and
-[ClickHouse](/connectors/clickhouse) catalogs with filter pushdown — joined in
-one statement.
+aggregate, TopN and (off by default) join pushdown,
+[ClickHouse](/connectors/clickhouse) catalogs with filter pushdown, and
+[Elasticsearch and OpenSearch](/connectors/elasticsearch) indices with filter
+pushdown — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -96,6 +97,7 @@ an audit record
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
+| Elasticsearch 7.10+, OpenSearch | Indices, aliases, data streams | Read-only, with filter pushdown and parallel slices. See [Elasticsearch and OpenSearch](/connectors/elasticsearch) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status

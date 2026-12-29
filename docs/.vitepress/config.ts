@@ -108,7 +108,8 @@ export default defineConfig({
             { text: 'Delta Lake', link: '/connectors/delta' },
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
             { text: 'MySQL', link: '/connectors/mysql' },
-            { text: 'ClickHouse', link: '/connectors/clickhouse' }
+            { text: 'ClickHouse', link: '/connectors/clickhouse' },
+            { text: 'Elasticsearch and OpenSearch', link: '/connectors/elasticsearch' }
           ]
         }
       ],

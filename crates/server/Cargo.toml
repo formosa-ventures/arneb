@@ -46,6 +46,7 @@ arneb-delta = { path = "../delta" }
 arneb-postgresql = { path = "../postgresql" }
 arneb-mysql = { path = "../mysql" }
 arneb-clickhouse = { path = "../clickhouse" }
+arneb-elasticsearch = { path = "../elasticsearch" }
 arrow = { workspace = true, features = ["prettyprint"] }
 arrow-csv = { workspace = true }
 arrow-json = { workspace = true }

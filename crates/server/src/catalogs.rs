@@ -598,6 +598,7 @@ impl LiveCatalogs {
             "postgresql" => build_postgresql(spec).await,
             "mysql" => build_mysql(spec).await,
             "clickhouse" => build_clickhouse(spec).await,
+            "elasticsearch" | "opensearch" => build_elasticsearch(spec).await,
             other => Err(CatalogBuildError::Invalid(format!(
                 "unsupported catalog type '{other}'"
             ))),
@@ -1308,6 +1309,35 @@ async fn build_clickhouse(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
     })
 }
 
+/// Elasticsearch or OpenSearch. A bad config is `Invalid`; a failed connection
+/// `Unreachable` (the connector's errors never carry the password).
+async fn build_elasticsearch(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .elasticsearch_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_elasticsearch::ElasticsearchCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        max_connections = c.max_connections,
+        connect_timeout_secs = c.connect_timeout_secs,
+        pool_wait_timeout_secs = c.pool_wait_timeout_secs,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        domain_compaction_threshold = c.domain_compaction_threshold,
+        "connected to {}", spec.catalog_type
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
 /// Whether `a` and `b` serialize the same (raw secrets included).
 pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     match (serde_json::to_value(a), serde_json::to_value(b)) {
@@ -1318,8 +1348,8 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
-/// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql`, `mysql` or
-/// `clickhouse` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
+/// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql`, `mysql`,
+/// `clickhouse`, `elasticsearch` or `opensearch` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
 /// `pg-prod`) were never held to the name rule.
@@ -1373,10 +1403,15 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
             ch.validate_url()
                 .map_err(|e| format!("catalog '{name}': {e}"))?;
         }
+        "elasticsearch" | "opensearch" => {
+            let es = spec.elasticsearch_config().map_err(|e| e.to_string())?;
+            es.validate()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
         other => {
             return Err(format!(
-                "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql \
-                 or clickhouse)"
+                "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql, \
+                 clickhouse, elasticsearch or opensearch)"
             ))
         }
     }
@@ -1829,14 +1864,18 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 }
 
 /// Whether a catalog of `catalog_type` accepts `url` as its
-/// `connection_url`. A `mysql` or `clickhouse` URL that validates carries no
-/// password (the connector refuses one); any other type is read as
+/// `connection_url`. A `mysql`, `clickhouse`, `elasticsearch` or `opensearch`
+/// URL that validates carries no password (the connector refuses one); any
+/// other type is read as
 /// PostgreSQL's.
 fn url_validates(catalog_type: &str, url: &str) -> bool {
     match catalog_type {
         "mysql" => arneb_mysql::MysqlConfig::new(url).validate_url().is_ok(),
         "clickhouse" => arneb_clickhouse::ClickhouseConfig::new(url)
             .validate_url()
+            .is_ok(),
+        "elasticsearch" | "opensearch" => arneb_elasticsearch::ElasticsearchConfig::new(url)
+            .validate()
             .is_ok(),
         _ => arneb_postgresql::PostgresConfig::new(url)
             .validate_url()
@@ -1846,11 +1885,11 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
 
 /// The scheme prefix a refused URL of `catalog_type` keeps when redacted:
 /// `mysql://` (any case) for a `mysql` catalog, `http://` or `https://` for a
-/// `clickhouse` one, `postgresql://` or `postgres://` otherwise.
+/// `clickhouse`, `elasticsearch` or `opensearch` one, `postgresql://` or `postgres://` otherwise.
 fn scheme_len(catalog_type: &str, url: &str) -> Option<usize> {
     let schemes: &[&str] = match catalog_type {
         "mysql" => &["mysql://"],
-        "clickhouse" => &["http://", "https://"],
+        "clickhouse" | "elasticsearch" | "opensearch" => &["http://", "https://"],
         _ => return pg_scheme_len(url),
     };
     schemes
@@ -3479,6 +3518,38 @@ mod tests {
         assert!(validate_spec(&no_url)
             .unwrap_err()
             .contains("requires connection_url"));
+    }
+
+    /// An `elasticsearch` or `opensearch` spec: like `clickhouse`.
+    #[test]
+    fn elasticsearch_specs_validate_and_redact() {
+        for catalog_type in ["elasticsearch", "opensearch"] {
+            let with = |url: &str| {
+                spec(serde_json::json!({
+                    "name": "logs", "type": catalog_type,
+                    "connection_url": url, "password": "hunter2"
+                }))
+            };
+            let ok = with("https://es.internal:9200");
+            assert_eq!(validate_spec(&ok), Ok(()));
+            let shown = redacted_spec(&ok);
+            assert_eq!(shown["connection_url"], "https://es.internal:9200");
+            assert_eq!(shown["password"], REDACTED);
+            assert_eq!(secret_fields(&ok), vec!["password"]);
+            assert!(!same_destination(&ok, &with("https://elsewhere:9200")));
+
+            let bad = with("https://app:hunter2@es:9200");
+            let e = validate_spec(&bad).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            assert_eq!(
+                redacted_spec(&bad)["connection_url"],
+                format!("https://{REDACTED}")
+            );
+            let no_url = spec(serde_json::json!({"name": "logs", "type": catalog_type}));
+            assert!(validate_spec(&no_url)
+                .unwrap_err()
+                .contains("requires connection_url"));
+        }
     }
 
     /// An `iceberg` spec: the OAuth2 secret (or token) is the `password`,

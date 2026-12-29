@@ -58,8 +58,10 @@ pub struct QueryPlanner<'a> {
     /// when resolving an unqualified table name. Single-part names beat
     /// the catalog so the CTE shadows any same-named base table inside its
     /// scope. Scoping is enforced via snapshot-restore around each
-    /// `plan_query` call.
-    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
+    /// `plan_query` call. `None` is a `WITH RECURSIVE` query while its own
+    /// text is planned, where its name may not be read: recursion is not
+    /// supported, and a table of that name is not what the name means.
+    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<LogicalPlan>>>>,
     /// How much the statement's plan has been copied. See
     /// [`Self::copy_plan`]. Shared with the planners of the views the
     /// statement reads.
@@ -662,6 +664,7 @@ impl<'a> QueryPlanner<'a> {
             .map_err(|e| match e {
                 CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
                 CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                 _ => PlanError::TableNotFound(table.to_string()),
             })?;
         let target = table_provider.schema();
@@ -860,6 +863,12 @@ impl<'a> QueryPlanner<'a> {
         let saved_ctes = self.cte_plans.lock().unwrap().clone();
 
         for cte in &query.ctes {
+            if cte.recursive {
+                self.cte_plans
+                    .lock()
+                    .unwrap()
+                    .insert(cte.name.clone(), None);
+            }
             let cte_plan = self.plan_query(&cte.query).await?;
             // Apply column aliases by wrapping the CTE plan in a
             // projection that renames the output columns to match the
@@ -906,7 +915,7 @@ impl<'a> QueryPlanner<'a> {
             self.cte_plans
                 .lock()
                 .unwrap()
-                .insert(cte.name.clone(), Arc::new(cte_plan));
+                .insert(cte.name.clone(), Some(Arc::new(cte_plan)));
         }
 
         check_set_operation_depth(&query.body)?;
@@ -2712,6 +2721,14 @@ impl<'a> QueryPlanner<'a> {
                 if name.catalog.is_none() && name.schema.is_none() {
                     let cte_plan = self.cte_plans.lock().unwrap().get(&name.table).cloned();
                     if let Some(plan) = cte_plan {
+                        let plan = plan.ok_or_else(|| PlanError::UnsupportedExpression {
+                            message: format!(
+                                "WITH RECURSIVE: `{}` reads itself, and recursive queries are \
+                                 not supported",
+                                name.table
+                            ),
+                            location: None,
+                        })?;
                         let plan = self.copy_plan(&plan)?;
                         let plan = apply_table_column_aliases(
                             plan,
@@ -2732,6 +2749,7 @@ impl<'a> QueryPlanner<'a> {
                         // An outage is neither a missing table nor an
                         // engine bug.
                         CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                        CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                         _ => PlanError::TableNotFound(name.to_string()),
                     };
                 let name = &self

@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-forbidden='^(pgwire|axum|rmcp|tonic|arrow-flight|volo|volo-thrift|pilota|hive-metastore-thrift|tokio-postgres|postgres-protocol|deadpool-postgres|arneb-protocol|arneb-server|arneb-rpc|arneb-hive|arneb-iceberg|arneb-postgresql|arneb-mysql|arneb-clickhouse|mysql_async|mysql_common|arneb-rdbms|arneb-state) '
+forbidden='^(pgwire|axum|rmcp|tonic|arrow-flight|volo|volo-thrift|pilota|hive-metastore-thrift|tokio-postgres|postgres-protocol|deadpool-postgres|arneb-protocol|arneb-server|arneb-rpc|arneb-hive|arneb-iceberg|arneb-delta|delta_kernel|arneb-postgresql|arneb-mysql|arneb-clickhouse|mysql_async|mysql_common|arneb-rdbms|arneb-state) '
 
 status=0
 # name | cargo tree arguments

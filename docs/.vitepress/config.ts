@@ -105,6 +105,7 @@ export default defineConfig({
             { text: 'Object Store', link: '/connectors/object-store' },
             { text: 'Hive', link: '/connectors/hive' },
             { text: 'Iceberg', link: '/connectors/iceberg' },
+            { text: 'Delta Lake', link: '/connectors/delta' },
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
             { text: 'MySQL', link: '/connectors/mysql' },
             { text: 'ClickHouse', link: '/connectors/clickhouse' }

@@ -12,13 +12,16 @@
 use std::collections::BTreeMap;
 
 use apache_avro::types::Value;
+use apache_avro::writer::datum::GenericDatumWriter;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
 use arneb_common::error::ConnectorError;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{
     as_i64, as_string, bad, field, read_records, unwrap_union, ColumnStats, ManifestContent,
+    PartitionValue,
 };
+use crate::partition::Partitioning;
 
 const LIST: &str = "manifest list";
 
@@ -97,8 +100,16 @@ pub struct ManifestInfo<'a> {
     /// has it (`schema-id` included).
     pub schema: &'a serde_json::Value,
     /// The partition spec the files were written with, as the table
-    /// metadata has it. Only a spec without fields is supported.
+    /// metadata has it.
     pub partition_spec: &'a serde_json::Value,
+}
+
+impl ManifestInfo<'_> {
+    fn partitioning(&self) -> Result<Partitioning, ConnectorError> {
+        let fields = Vec::deserialize(&self.schema["fields"])
+            .map_err(|e| failed("manifest", format!("the table's schema: {e}")))?;
+        Partitioning::new(self.partition_spec, &fields).map_err(|e| failed("manifest", e))
+    }
 }
 
 /// A data file an append adds.
@@ -117,6 +128,10 @@ pub struct NewDataFile {
     pub column_stats: Vec<ColumnStats>,
     /// Where the file can be split (its row group offsets), ascending.
     pub split_offsets: Vec<i64>,
+    /// Partition values of all its rows, one for each field of the partition
+    /// spec.
+    #[serde(default)]
+    pub partition: Vec<PartitionValue>,
 }
 
 // ---------------------------------------------------------------------------
@@ -258,8 +273,9 @@ fn map_field(name: &str, id: i32, key_id: i32, value_id: i32, value: &str) -> se
     })
 }
 
-/// `manifest_entry` of format v2 for an unpartitioned table.
-fn manifest_schema() -> serde_json::Value {
+/// `manifest_entry` of format v2, `partition` being the type of a file's
+/// partition values.
+fn manifest_schema(partition: serde_json::Value) -> serde_json::Value {
     let optional = |name: &str, id: i32, of: &str| {
         serde_json::json!({
             "name": name, "type": ["null", of], "default": null, "field-id": id
@@ -276,9 +292,7 @@ fn manifest_schema() -> serde_json::Value {
                     {"name": "content", "type": "int", "field-id": 134},
                     {"name": "file_path", "type": "string", "field-id": 100},
                     {"name": "file_format", "type": "string", "field-id": 101},
-                    {"name": "partition", "field-id": 102, "type": {
-                        "type": "record", "name": "r102", "fields": []
-                    }},
+                    {"name": "partition", "field-id": 102, "type": partition},
                     {"name": "record_count", "type": "long", "field-id": 103},
                     {"name": "file_size_in_bytes", "type": "long", "field-id": 104},
                     map_field("column_sizes", 108, 117, 118, "long"),
@@ -323,6 +337,44 @@ fn map(entries: impl Iterator<Item = (i32, Value)>) -> Value {
     optional((!entries.is_empty()).then_some(Value::Array(entries)))
 }
 
+/// `schema` with the types that are on disk: without the logical ones.
+fn physical(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(fields) => {
+            let kept = fields.iter().filter(|(key, _)| *key != "logicalType");
+            serde_json::Value::Object(kept.map(|(k, v)| (k.clone(), physical(v))).collect())
+        }
+        serde_json::Value::Array(items) => items.iter().map(physical).collect(),
+        other => other.clone(),
+    }
+}
+
+/// The start of an Avro object container file. `apache-avro` would write the
+/// schema as it understands it: without `adjust-to-utc`, by which readers
+/// tell the two kinds of timestamps apart, and with a decimal's precision
+/// twice.
+fn avro_header(
+    schema: &serde_json::Value,
+    metadata: &[(&str, String)],
+    marker: [u8; 16],
+) -> Result<Vec<u8>, apache_avro::Error> {
+    let entries = metadata
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .chain([
+            ("avro.schema", schema.to_string()),
+            ("avro.codec", "deflate".to_owned()),
+        ])
+        .map(|(key, value)| (key.to_owned(), Value::Bytes(value.into_bytes())));
+    let mut header = b"Obj\x01".to_vec();
+    let schema = Schema::map(Schema::Bytes).build();
+    GenericDatumWriter::builder(&schema)
+        .build()?
+        .write_value(&mut header, Value::Map(entries.collect()))?;
+    header.extend(marker);
+    Ok(header)
+}
+
 /// An Avro object container file, deflated as Iceberg writers do by default.
 fn avro_file(
     what: &str,
@@ -331,18 +383,12 @@ fn avro_file(
     rows: impl IntoIterator<Item = Value>,
 ) -> Result<Vec<u8>, ConnectorError> {
     let failed = |e| failed(what, e);
-    let schema = Schema::parse(schema).map_err(failed)?;
-    let mut writer = Writer::builder()
-        .schema(&schema)
-        .writer(Vec::new())
-        .codec(Codec::Deflate(DeflateSettings::default()))
-        .build()
-        .map_err(failed)?;
-    for (key, value) in metadata {
-        writer
-            .add_user_metadata((*key).to_owned(), value)
-            .map_err(failed)?;
-    }
+    let marker = uuid::Uuid::new_v4().into_bytes();
+    let header = avro_header(&schema, metadata, marker).map_err(failed)?;
+    let schema = Schema::parse(physical(&schema)).map_err(failed)?;
+    let codec = Codec::Deflate(DeflateSettings::default());
+    let mut writer =
+        Writer::append_to_with_codec(&schema, header, codec, marker).map_err(failed)?;
     for row in rows {
         writer.append_value(row).map_err(failed)?;
     }
@@ -362,23 +408,23 @@ pub fn write_manifest(
             .map(|id| id.to_string())
             .ok_or_else(|| failed(WHAT, format!("the table metadata has no {key}")))
     };
-    let spec_fields = match &info.partition_spec["fields"] {
-        serde_json::Value::Array(fields) if fields.is_empty() => "[]".to_owned(),
-        _ => {
-            return Err(ConnectorError::UnsupportedOperation(
-                "writing partitioned Iceberg tables is not supported".to_owned(),
-            ))
-        }
-    };
+    let partitioning = info.partitioning()?;
     let metadata = [
         ("schema", info.schema.to_string()),
         ("schema-id", id(info.schema, "schema-id")?),
-        ("partition-spec", spec_fields),
+        ("partition-spec", info.partition_spec["fields"].to_string()),
         ("partition-spec-id", id(info.partition_spec, "spec-id")?),
         ("format-version", "2".to_owned()),
         ("content", "data".to_owned()),
     ];
-    let rows = files.iter().map(|file| {
+    let partitions = files
+        .iter()
+        .map(|file| {
+            let value = partitioning.avro_value(&file.partition);
+            value.map_err(|e| failed(WHAT, format!("{e} ('{}')", file.file_path)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = files.iter().zip(partitions).map(|(file, partition)| {
         let stats = &file.column_stats;
         let counts = |of: fn(&ColumnStats) -> Option<i64>| {
             map(stats
@@ -402,7 +448,7 @@ pub fn write_manifest(
                     ("content", Value::Int(0)),
                     ("file_path", Value::String(file.file_path.clone())),
                     ("file_format", Value::String("PARQUET".to_owned())),
-                    ("partition", record([])),
+                    ("partition", partition),
                     ("record_count", Value::Long(file.record_count)),
                     ("file_size_in_bytes", Value::Long(file.file_size_in_bytes)),
                     (
@@ -422,7 +468,12 @@ pub fn write_manifest(
             ),
         ])
     });
-    avro_file(WHAT, manifest_schema(), &metadata, rows)
+    avro_file(
+        WHAT,
+        manifest_schema(partitioning.avro_type()),
+        &metadata,
+        rows,
+    )
 }
 
 /// Encodes the manifest list of a snapshot. `entries` are written as they
@@ -492,11 +543,15 @@ impl ManifestListEntry {
     pub fn of_append(
         manifest_path: String,
         length: usize,
-        partition_spec_id: i32,
+        info: &ManifestInfo<'_>,
         files: &[NewDataFile],
         list: &ManifestListInfo,
     ) -> Result<Self, ConnectorError> {
         let added = i32::try_from(files.len()).map_err(|e| failed(LIST, e))?;
+        let partition_spec_id = info.partition_spec["spec-id"]
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| failed(LIST, "the table metadata has no usable partition spec"))?;
         Ok(Self {
             manifest_path,
             manifest_length: length as i64,
@@ -515,7 +570,7 @@ impl ManifestListEntry {
                 existing: 0,
                 deleted: 0,
             },
-            partitions: Some(Vec::new()),
+            partitions: Some(info.partitioning()?.summaries(files)),
             key_metadata: None,
         })
     }
@@ -524,6 +579,7 @@ impl ManifestListEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::minimal_twos_complement;
     use crate::manifest::{read_manifest, read_manifest_list, EntryStatus};
     use apache_avro::Reader;
     use serde_json::json;
@@ -547,6 +603,16 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.clone(), text(v)))
             .collect()
+    }
+
+    /// The entry of a new manifest of an unpartitioned table.
+    fn entry(path: &str, length: usize, files: &[NewDataFile]) -> ManifestListEntry {
+        let info = ManifestInfo {
+            snapshot_id: 77,
+            schema: &json!({"schema-id": 0, "fields": []}),
+            partition_spec: &json!({"spec-id": 3, "fields": []}),
+        };
+        ManifestListEntry::of_append(path.into(), length, &info, files, &LIST_INFO).unwrap()
     }
 
     fn files() -> Vec<NewDataFile> {
@@ -574,6 +640,7 @@ mod tests {
                     },
                 ],
                 split_offsets: vec![4, 700],
+                partition: Vec::new(),
             },
             NewDataFile {
                 file_path: "s3://b/t/data/q/1.parquet".into(),
@@ -622,8 +689,7 @@ mod tests {
 
     #[test]
     fn rare_fields_of_a_list_survive() {
-        let mut entry =
-            ManifestListEntry::of_append("m.avro".into(), 10, 3, &files(), &LIST_INFO).unwrap();
+        let mut entry = entry("m.avro", 10, &files());
         assert_eq!((entry.files.added, entry.rows.added), (2, 15));
         entry.key_metadata = Some(vec![0, 255]);
         entry.partitions = Some(vec![FieldSummary {
@@ -731,8 +797,7 @@ mod tests {
             assert_eq!(header[key], value, "{key}");
         }
 
-        let entry =
-            ManifestListEntry::of_append("m".into(), bytes.len(), 3, &files, &LIST_INFO).unwrap();
+        let entry = entry("m", bytes.len(), &files);
         let list = write_manifest_list(&LIST_INFO, &[entry]).unwrap();
         let manifest = &read_manifest_list(&list).unwrap()[0];
         let entries = read_manifest(&bytes).unwrap();
@@ -782,7 +847,7 @@ mod tests {
 
         let info = ManifestInfo {
             snapshot_id: 1,
-            schema: &json!({"schema-id": 0}),
+            schema: &json!({"schema-id": 0, "fields": []}),
             partition_spec: &json!({"spec-id": 0, "fields": []}),
         };
         let manifest = write_manifest(&info, &[]).unwrap();
@@ -798,16 +863,104 @@ mod tests {
         assert_eq!(written(&manifest), expected);
     }
 
+    /// Every type a partition value can have, the second time by the name
+    /// of its Avro type.
     #[test]
-    fn a_partitioned_spec_is_refused() {
+    fn partition_values_are_read_back() {
+        let types = [
+            "boolean",
+            "int",
+            "long",
+            "float",
+            "double",
+            "date",
+            "timestamp",
+            "timestamptz",
+            "string",
+            "binary",
+            "fixed[3]",
+            "fixed[3]",
+            "decimal(9, 2)",
+            "decimal(9, 2)",
+            "decimal(38, 0)",
+        ];
+        let columns: Vec<_> = (1..)
+            .zip(types)
+            .map(|(id, of)| json!({"id": id, "name": format!("c{id}"), "required": false, "type": of}))
+            .collect();
+        let mut spec: Vec<_> = (1..=types.len())
+            .map(|id| {
+                let name = format!("p-{id}");
+                json!({"source-id": id, "field-id": 999 + id, "name": name, "transform": "identity"})
+            })
+            .collect();
+        spec.push(json!({"source-id": 99, "field-id": 1050, "name": "gone", "transform": "void"}));
         let info = ManifestInfo {
-            snapshot_id: 1,
-            schema: &json!({"schema-id": 0}),
-            partition_spec: &json!({"spec-id": 0, "fields": [
-                {"source-id": 1, "field-id": 1000, "name": "k", "transform": "void"}
-            ]}),
+            snapshot_id: 77,
+            schema: &json!({"type": "struct", "schema-id": 0, "fields": columns}),
+            partition_spec: &json!({"spec-id": 4, "fields": spec}),
         };
-        let e = write_manifest(&info, &files()).unwrap_err();
-        assert!(e.to_string().contains("partitioned"), "{e}");
+        use PartitionValue::{Bytes, Float, Integer, Null, String};
+        let float = |v: f64| Float(v.to_bits());
+        let values = vec![
+            Integer(1),
+            Integer(-7),
+            Integer(1 << 40),
+            float(1.5),
+            float(-2.5),
+            Integer(-1),
+            Integer(-5),
+            Integer(5),
+            String("\u{6f22}/=".into()),
+            Bytes(vec![0, 1]),
+            Bytes(vec![1, 2, 3]),
+            Bytes(vec![255, 255, 255]),
+            Bytes(vec![0xFF]),
+            Bytes(vec![0x00, 0x80]),
+            Bytes(minimal_twos_complement(&(-(10i128.pow(38) - 1)).to_be_bytes()).to_vec()),
+            Null,
+        ];
+        let nulls = vec![Null; values.len()];
+        let file = |partition: &Vec<PartitionValue>| NewDataFile {
+            partition: partition.clone(),
+            ..Default::default()
+        };
+        let files = [file(&values), file(&nulls)];
+        let bytes = write_manifest(&info, &files).unwrap();
+        let read = read_manifest(&bytes).unwrap();
+        assert_eq!(read[0].data_file.partition, values);
+        assert_eq!(read[1].data_file.partition, nulls);
+
+        // The attributes that `apache-avro` would lose.
+        let header = header_text(&bytes);
+        assert!(header.contains(r#""adjust-to-utc":true"#), "{header}");
+        assert!(header.contains(r#""adjust-to-utc":false"#));
+        assert!(header.contains(r#""iceberg-field-name":"p-1""#));
+        assert!(header.contains(r#""name":"p_x2D1""#));
+
+        let entry = ManifestListEntry::of_append("m".into(), 1, &info, &files, &LIST_INFO).unwrap();
+        assert_eq!(entry.partition_spec_id, 4);
+        let summaries = entry.partitions.unwrap();
+        assert_eq!(summaries.len(), values.len());
+        assert!(summaries.iter().all(|s| s.contains_null));
+        assert_eq!(
+            summaries[1].lower_bound,
+            Some((-7i32).to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            summaries[3].upper_bound,
+            Some(1.5f32.to_le_bytes().to_vec())
+        );
+        assert_eq!(summaries[15].lower_bound, None);
+
+        // As many values as fields, and of their types.
+        for wrong in [Vec::new(), vec![Integer(i64::MAX); values.len()]] {
+            assert!(write_manifest(&info, &[file(&wrong)]).is_err());
+        }
+    }
+
+    fn header_text(bytes: &[u8]) -> String {
+        let end = bytes.len().min(20_000);
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
     }
 }

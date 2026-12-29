@@ -22,6 +22,21 @@ Before writing any file, the system SHALL refuse a table whose format version is
 - **WHEN** an `INSERT` targets a table with a `struct` column
 - **THEN** it SHALL fail with an error that names the column, and no file SHALL be written
 
+### Requirement: Write to partitioned tables
+`INSERT INTO` SHALL accept tables partitioned by `identity`, `bucket`, `truncate`, `year`, `month`, `day` and `hour`. Every file SHALL have rows of one partition, and its partition values SHALL be those of the Iceberg specification. The number of open files SHALL be bounded.
+
+#### Scenario: Same partitions as Trino
+- **WHEN** Arneb and Trino insert the same rows into two tables with the same partitioning
+- **THEN** the partition values and their row counts SHALL be equal
+
+#### Scenario: Rows that jump between too many partitions
+- **WHEN** closed partitions keep getting more rows, beyond a fixed number of times
+- **THEN** the statement SHALL fail, leave the table unchanged and suggest an `ORDER BY`
+
+#### Scenario: Unknown transform
+- **WHEN** a table is partitioned by a transform Arneb does not know
+- **THEN** the `INSERT` SHALL fail before it writes a file
+
 ### Requirement: Column statistics never exclude a matching row
 Column bounds written to a manifest SHALL contain every value of the column in the file. A bound that cannot be computed SHALL be left out.
 

@@ -228,7 +228,9 @@ Profiles live in `~/.config/arneb/config.toml` (`$XDG_CONFIG_HOME/arneb/config.t
 when that is set). On Windows, `~` is `%USERPROFILE%`, as in
 `C:\Users\alice\.config\arneb\config.toml`. `arneb login` writes the profile named by `--profile`
 (or `ARNEB_PROFILE`; `default` otherwise), creates the file with mode 0600
-(its directory 0700), and never prints the token. Logging in again replaces
+(its directory 0700), and never prints the token. On Windows it sets no
+permissions: the file has those of the folder it is in, below
+`%USERPROFILE%` unless `XDG_CONFIG_HOME` points elsewhere. Logging in again replaces
 the profile's token and revokes the old one on the server that issued it,
 signing in with that token itself, also when the new login is to another
 server or as another user. When that fails (the old server cannot be

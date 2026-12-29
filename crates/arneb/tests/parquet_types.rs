@@ -10,9 +10,10 @@ use arrow::array::{
     ArrayRef, BinaryViewArray, Date64Array, Decimal256Array, Decimal32Array, Decimal64Array,
     DictionaryArray, DurationSecondArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array,
     Int32Array, LargeBinaryArray, LargeListArray, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray, StructArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    StringViewArray, StructArray, Time64MicrosecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
-use arrow::datatypes::{i256, DataType, Field, Float32Type, Int32Type, UInt32Type};
+use arrow::datatypes::{i256, DataType, Field, Float32Type, Int32Type, TimeUnit, UInt32Type};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 
@@ -21,7 +22,10 @@ use parquet::file::properties::WriterProperties;
 fn write(path: &Path, k: ArrayRef) {
     let ids: ArrayRef = Arc::new(Int32Array::from(vec![0, 1, 2, 3]));
     let batch = RecordBatch::try_from_iter_with_nullable([("id", ids, true), ("k", k, true)]);
-    let batch = batch.unwrap();
+    write_batch(path, batch.unwrap());
+}
+
+fn write_batch(path: &Path, batch: RecordBatch) {
     let properties = WriterProperties::builder()
         .set_max_row_group_row_count(Some(2))
         .build();
@@ -373,17 +377,74 @@ async fn a_database_table_keeps_its_large_text_columns() {
     );
 }
 
-/// A type without a counterpart is still an error, which names the column.
+/// A column of a type without a counterpart fails only a query that reads it.
 #[tokio::test]
-async fn a_type_without_a_counterpart_names_its_column() {
+async fn a_type_without_a_counterpart_fails_only_a_query_that_reads_it() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("d.parquet");
-    write(&path, Arc::new(DurationSecondArray::from(vec![1, 2, 3, 4])));
     let conn = Connection::open_in_memory().unwrap();
-    let error = rows(&conn, &format!("SELECT id FROM '{}'", path.display())).await;
-    let error = error.unwrap_err();
-    assert!(
-        error.contains("column k") && error.contains("Duration"),
-        "{error}"
-    );
+    let wide = Decimal256Array::from(vec![Some(i256::from_i128(5)); 4])
+        .with_precision_and_scale(50, 0)
+        .unwrap();
+    let nested = StructArray::from(vec![(
+        Arc::new(Field::new("t", DataType::Duration(TimeUnit::Second), true)),
+        Arc::new(DurationSecondArray::from(vec![1, 2, 3, 4])) as ArrayRef,
+    )]);
+    let columns: Vec<(&str, ArrayRef, &str)> = vec![
+        (
+            "duration",
+            Arc::new(DurationSecondArray::from(vec![1, 2, 3, 4])),
+            "Duration",
+        ),
+        (
+            "time64",
+            Arc::new(Time64MicrosecondArray::from(vec![1, 2, 3, 4])),
+            "Time64",
+        ),
+        ("decimal256", Arc::new(wide), "Decimal256"),
+        ("struct", Arc::new(nested), "Duration"),
+    ];
+    for (name, array, type_name) in columns {
+        let path = dir.path().join(format!("{name}.parquet"));
+        // `k` comes first, where a scan that needs no column could pick it.
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![0, 1, 2, 3]));
+        write_batch(
+            &path,
+            RecordBatch::try_from_iter_with_nullable([("k", array, true), ("id", ids, true)])
+                .unwrap(),
+        );
+        let path = path.display().to_string();
+        conn.register_parquet(name, &path).await.unwrap();
+        for t in [
+            format!("'{path}'"),
+            format!("read_parquet('{path}', union_by_name => true)"),
+            format!("\"{name}\""),
+        ] {
+            for (sql, expected) in [
+                (format!("SELECT count(*) FROM {t}"), "4"),
+                (format!("SELECT count(*) FROM {t} WHERE id > 1"), "2"),
+                (format!("SELECT id FROM {t} WHERE id = 2"), "2"),
+                (
+                    format!("SELECT max(a.id) FROM {t} a JOIN {t} b ON a.id = b.id"),
+                    "3",
+                ),
+            ] {
+                assert_eq!(rows(&conn, &sql).await.unwrap(), [expected], "{sql}");
+            }
+            for sql in [
+                format!("SELECT * FROM {t}"),
+                format!("SELECT k FROM {t}"),
+                format!("SELECT count(k) FROM {t}"),
+                format!("SELECT id FROM {t} WHERE k IS NULL"),
+                format!("SELECT id FROM {t} WHERE k = 'a'"),
+                format!("SELECT count(*) FROM {t} WHERE k = 'a'"),
+                format!("SELECT a.id FROM {t} a JOIN {t} b ON a.k = b.k"),
+            ] {
+                let error = rows(&conn, &sql).await.expect_err(&sql);
+                assert!(
+                    error.contains("column 'k' of") && error.contains(type_name),
+                    "{sql}: {error}"
+                );
+            }
+        }
+    }
 }

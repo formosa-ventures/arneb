@@ -70,7 +70,8 @@ name (`read_parquet`) or the file name up to its first `.` (`events` for
 Every Parquet file a glob matches must have the same column names and types.
 A column of a type SQL does not have is read as one that holds its values
 ([Parquet column types](#parquet-column-types)).
-CSV column names and types are inferred from the first file, and the other
+CSV column names and types are inferred from the first file (a
+[leading zero](#csv-options) also counts in the next ones), and the other
 files are read with them; a value that does not fit its column fails the
 query. Columns are matched by position, so with `header => true` every file's
 header must name the same columns in the same order; a file that differs is
@@ -141,9 +142,12 @@ that SQL has no counterpart of. They are read as:
 | `large_list`, `fixed_size_list` | `ARRAY` |
 
 A filter on a column that is converted after it is read (`uint8` to `uint64`,
-`float16`, `fixed_size_binary`, `date64`) does not skip row groups. A file with
-a column of another type, such as `time64` or `duration`, cannot be read; the
-error names the column.
+`float16`, `fixed_size_binary`, `date64`) does not skip row groups.
+
+A column of another type, such as `time64`, `duration` or `decimal256` with
+more than 38 digits, cannot be read. It is listed as `VARCHAR`, and a query
+that uses it, `SELECT *` included, fails with an error that names the column
+and its type. Queries on the file's other columns work.
 
 ### CSV options
 
@@ -167,9 +171,10 @@ Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 A column where a number starts with a zero followed by another digit, such as
 the postal code `01234`, is `VARCHAR`, so the zeros are kept (`0`, `0.5` and
 `-0.25` are numbers). With `union_by_name => true`, one file with such a value
-makes the column `VARCHAR` in all of them. Without it, only the first file's
-sample counts: a leading zero that first appears later is lost, so raise
-`sample_size` if the sample may miss it.
+makes the column `VARCHAR` in all of them. Without it, the first 10
+files count, each up to `sample_size` rows (and, after the first file, the
+first 1 MiB). A leading zero that first appears after that is lost, so raise
+`sample_size` or use `union_by_name => true` if the samples may miss it.
 
 ### JSON options
 

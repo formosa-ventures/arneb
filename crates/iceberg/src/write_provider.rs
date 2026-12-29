@@ -171,9 +171,6 @@ fn check_table(
             base.format_version
         ));
     }
-    if base.is_partitioned() {
-        return refuse("it is partitioned, which is not supported yet".into());
-    }
     let format = base.properties.get("write.format.default");
     if let Some(format) = format.filter(|f| !f.eq_ignore_ascii_case("parquet")) {
         return refuse(format!(
@@ -189,6 +186,9 @@ fn check_table(
         ));
     }
     check_writable(&fields)?;
+    if let Err(why) = base.partitioning(&fields) {
+        return refuse(why);
+    }
     let column = |f: &IcebergField| {
         Some(ColumnInfo {
             name: f.name.clone(),
@@ -242,7 +242,16 @@ impl TableWriteProvider for IcebergWriteProvider {
     ) -> Result<Box<dyn TableWriter>, ConnectorError> {
         let state = WriteState::of(handle)?;
         let fields = state.base.fields()?;
-        let writer = IcebergDataWriter::new(&self.storage, &state.directory, &fields, memory_pool)?;
+        let partitioning = state.base.partitioning(&fields).map_err(|why| {
+            ConnectorError::WriteError(format!("Iceberg table '{}': {why}", handle.table))
+        })?;
+        let writer = IcebergDataWriter::new(
+            &self.storage,
+            &state.directory,
+            &fields,
+            partitioning,
+            memory_pool,
+        )?;
         Ok(Box::new(writer))
     }
 

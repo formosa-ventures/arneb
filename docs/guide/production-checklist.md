@@ -85,6 +85,9 @@ so `RUST_LOG=info` plus a grep is usually the check.
   - Set `[cluster.tls]`. Without it, the secret crosses the network in clear text.
   - Cluster TLS encrypts but does not authenticate peers; the secret does that.
   - On Kubernetes each pod needs a certificate with its pod IP as an IP SAN, because the chart does not yet give workers stable DNS names. See [Secrets](/guide/kubernetes#secrets).
+- [ ] **PostgreSQL and MySQL catalogs verify the server.**
+  - Set `ssl_mode = "verify-full"`, with `ssl_root_cert` if the database has its own CA. The default, `prefer`, encrypts when the server supports it but does not check who answers.
+  - See [Encrypted connections](/connectors/postgresql#encrypted-connections).
 
 **Check:** a worker started with a different secret is never registered. It logs an error naming `[cluster] secret`, and the coordinator logs the rejection.
 

@@ -190,12 +190,29 @@ without listing them.
 Small statements make small files. Compact a table that gets many of them with
 Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
 
+### Partitioned tables
+
+`INSERT` writes to partitioned tables, with every transform: `identity`,
+`bucket`, `truncate`, `year`, `month`, `day` and `hour`. The partition values
+equal those Trino computes for the same rows.
+
+Each partition gets files of its own, and 100 of them are open at a time. When
+the rows reach more partitions than that, the files that have waited longest are
+closed. If their partitions keep coming back, the table would fill up with tiny
+files, so after 1,000 such files the statement fails and writes nothing. Sort
+the rows by the partition columns to load many partitions at once:
+
+```sql
+INSERT INTO lake.sales.events SELECT * FROM hive.raw.events ORDER BY event_day;
+```
+
 ### Tables that are refused
 
 Arneb refuses a table it could not write correctly, before it writes a file:
 
 - a format version other than 2;
-- a partitioned table;
+- a table partitioned by a transform Arneb does not know, or by a `uuid`
+  column itself (`bucket(id, 16)` is fine);
 - a table with a column of a type Arneb does not read (`time`, `struct`,
   `list`, `map`) or cannot write;
 - a table whose `write.format.default` is not Parquet;

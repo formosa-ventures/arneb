@@ -48,7 +48,9 @@ default_schema = "web"      # a ClickHouse database
 
 The split and pushdown options of the other databases (`split_min_rows`,
 `max_splits`, `topn_pushdown_enabled`, `join_pushdown_enabled`,
-`unconstrained_numeric_scale`) are an error on a `clickhouse` catalog.
+`unconstrained_numeric_scale`, `ssl_mode`, `ssl_root_cert`) are an error on a
+`clickhouse` catalog. An `https://` URL is always encrypted, and its certificate
+is checked against the system's CAs.
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog
 name in upper case, with every non-alphanumeric character replaced by `_`.

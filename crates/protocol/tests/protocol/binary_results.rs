@@ -261,21 +261,12 @@ async fn metadata_names_in_values_and_comments_do_not_redirect_reads() {
     assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
 }
 
-async fn assert_query_error(client: &tokio_postgres::Client, sql: &str, expected: &str) {
-    let err = client.simple_query(sql).await.unwrap_err();
-
-    assert!(
-        err.as_db_error().unwrap().message().contains(expected),
-        "{sql}: {err:?}"
-    );
-}
-
 #[tokio::test]
 async fn unqualified_pg_class_reports_missing_column() {
     let client = connect(pg_server().await).await;
     let sql = "SELECT nosuch FROM pg_class";
 
-    assert_query_error(&client, sql, "column not found: nosuch").await;
+    crate::support::assert_query_error(&client, sql, "column not found: nosuch").await;
 }
 
 #[tokio::test]
@@ -283,7 +274,7 @@ async fn unqualified_pg_class_insert_reports_missing_table() {
     let client = connect(pg_server().await).await;
     let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
 
-    assert_query_error(&client, sql, "table not found").await;
+    crate::support::assert_query_error(&client, sql, "table not found").await;
 
     let row = single_row(&client, "SELECT count(*) FROM nation").await;
 
@@ -295,7 +286,7 @@ async fn unqualified_pg_class_join_reports_missing_table() {
     let client = connect(pg_server().await).await;
     let sql = "SELECT n_name FROM nation JOIN pg_class ON relname = n_name";
 
-    assert_query_error(&client, sql, "table not found").await;
+    crate::support::assert_query_error(&client, sql, "table not found").await;
 }
 
 #[tokio::test]
@@ -311,7 +302,8 @@ async fn unqualified_pg_class_resolves_to_visible_cte() {
             names.push(row.get("n_name").unwrap().to_owned());
         }
     }
-    names.sort();
+
+    names.sort_unstable();
 
     assert_eq!(names, ["ALGERIA", "ARGENTINA"]);
 
@@ -321,6 +313,7 @@ async fn unqualified_pg_class_resolves_to_visible_cte() {
         .iter()
         .map(|row: &tokio_postgres::Row| row.get("n_name"))
         .collect();
+
     prepared_names.sort_unstable();
 
     assert_eq!(prepared_names, names);

@@ -178,12 +178,7 @@ async fn version_rejects_arguments_and_unknown_function_names() {
             "unknown scalar function",
         ),
     ] {
-        let err = client.simple_query(sql).await.unwrap_err();
-
-        assert!(
-            err.as_db_error().unwrap().message().contains(expected),
-            "{sql}: {err:?}"
-        );
+        support::assert_query_error(&client, sql, expected).await;
     }
 }
 

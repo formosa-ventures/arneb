@@ -98,6 +98,7 @@ pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
 mod plan_json;
+mod shared_stages;
 mod sql;
 pub mod task_manager;
 mod web;

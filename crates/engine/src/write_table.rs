@@ -1,5 +1,6 @@
-//! `INSERT` and `CREATE TABLE AS SELECT` through a [`TableWriteProvider`]: the source's batches go to
-//! files as they arrive, and one commit makes them part of the table.
+//! `INSERT` and `CREATE TABLE [AS SELECT]` through a [`TableWriteProvider`]:
+//! the source's batches go to files as they arrive, and one commit makes
+//! them part of the table.
 //!
 //! Whatever ends the statement before the commit starts (an error, a
 //! cancel, a timeout) deletes its files. Once the commit has started it runs
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ConnectorError};
-use arneb_common::types::TableReference;
+use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::{
     CommitOutcome, ConnectorRegistry, TableWriteProvider, TableWriter, WriteHandle, WrittenFile,
 };
@@ -128,16 +129,37 @@ impl Write {
         // From here on the outcome decides. No await in between: the caller
         // may stop polling at any of them.
         self.uncommitted = false;
-        let commit = commit(Arc::clone(&self.provider), Arc::clone(&self.handle), files);
-        match tokio::spawn(commit.in_current_span()).await {
-            Ok(CommitOutcome::Committed) => Ok(rows),
-            Ok(CommitOutcome::NotCommitted(e) | CommitOutcome::Unknown(e)) => Err(e.into()),
-            Err(e) => Err(ConnectorError::WriteError(format!(
-                "the outcome of the commit to {} is unknown: {e}",
-                self.name
-            ))
-            .into()),
-        }
+        settle(Arc::clone(&self.provider), Arc::clone(&self.handle), files).await?;
+        Ok(rows)
+    }
+}
+
+/// Creates the table `table` with the columns `schema` and no rows.
+pub(crate) async fn create(
+    provider: Arc<dyn TableWriteProvider>,
+    table: &TableReference,
+    schema: &[ColumnInfo],
+) -> Result<(), ArnebError> {
+    let query_id = crate::statement_query_id();
+    let handle = provider.begin_create(query_id, table, schema).await?;
+    settle(provider, Arc::new(handle), Vec::new()).await
+}
+
+/// Runs the commit to its end, even if the caller stops polling.
+async fn settle(
+    provider: Arc<dyn TableWriteProvider>,
+    handle: Arc<WriteHandle>,
+    files: Vec<WrittenFile>,
+) -> Result<(), ArnebError> {
+    let commit = commit(provider, Arc::clone(&handle), files);
+    match tokio::spawn(commit.in_current_span()).await {
+        Ok(CommitOutcome::Committed) => Ok(()),
+        Ok(CommitOutcome::NotCommitted(e) | CommitOutcome::Unknown(e)) => Err(e.into()),
+        Err(e) => Err(ConnectorError::WriteError(format!(
+            "the outcome of the commit to {} is unknown: {e}",
+            handle.table
+        ))
+        .into()),
     }
 }
 

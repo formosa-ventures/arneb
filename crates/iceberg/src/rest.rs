@@ -1,6 +1,6 @@
 //! Client for the [Iceberg REST catalog API][spec]: the calls Arneb needs
-//! (configuration, listing namespaces and tables, loading a table,
-//! committing to one).
+//! (configuration, listing namespaces and tables, loading, creating and
+//! dropping a table, committing to one).
 //!
 //! [spec]: https://iceberg.apache.org/rest-catalog-spec/
 
@@ -503,17 +503,66 @@ impl RestClient {
             Ok(answer) => answer,
             Err(answer) => return answer,
         };
-        let message = format!("{url}: HTTP {status}{}", error_text(&body));
-        match status {
-            // What the answer says about the table is not needed, so one
-            // that cannot be decoded does not matter.
-            200..=299 => CommitAnswer::Applied,
-            409 => CommitAnswer::Conflict(message),
-            429 => CommitAnswer::NotProcessed(message),
-            // A proxy may say 408 after it has passed the request on.
-            408 | 500.. => CommitAnswer::Unknown(message),
-            _ => CommitAnswer::Rejected(message),
+        said(&url, status, &body)
+    }
+
+    /// Drops a table but not its files. It is a [`TableNotFound`] when the
+    /// catalog does not list exactly this name.
+    ///
+    /// [`TableNotFound`]: ConnectorError::TableNotFound
+    pub(crate) async fn drop_table(
+        &self,
+        namespace: &str,
+        table: &str,
+    ) -> Result<(), ConnectorError> {
+        let name = format!("{namespace}.{table}");
+        // A server may answer to other spellings of a name than the stored
+        // one, and access rules are checked on the stored one.
+        if !self.has_namespace(namespace).await?
+            || !self.tables(namespace).await?.iter().any(|t| t == table)
+        {
+            return Err(ConnectorError::TableNotFound(name));
         }
+        let url = self.table_url(namespace, table);
+        let request = format!("{url}?purgeRequested=false");
+        let mut attempt = 0;
+        loop {
+            let answer = match self.send(Method::DELETE, &request, None).await {
+                Ok((404, _)) => return Err(ConnectorError::TableNotFound(name)),
+                Ok((status, body)) => said(&url, status, &body),
+                Err(answer) => answer,
+            };
+            match answer {
+                CommitAnswer::Applied => return Ok(()),
+                CommitAnswer::NotProcessed(reason) if attempt == RETRIES => {
+                    return Err(ConnectorError::ConnectionFailed(reason))
+                }
+                CommitAnswer::NotProcessed(_) => {
+                    attempt += 1;
+                    tokio::time::sleep(RETRY_BACKOFF * attempt).await;
+                }
+                CommitAnswer::Conflict(reason) | CommitAnswer::Rejected(reason) => {
+                    return Err(ConnectorError::WriteError(format!(
+                        "cannot drop Iceberg table '{name}': {reason}"
+                    )))
+                }
+                // Not sent again: by then the name may be another table's.
+                CommitAnswer::Unknown(reason) => {
+                    return match self.load_table(namespace, table).await {
+                        Err(RestError::NotFound(_)) => Ok(()),
+                        _ => Err(ConnectorError::WriteError(format!(
+                            "it is unknown whether Iceberg table '{name}' was dropped; look \
+                             whether it is still there. Last answer: {reason}"
+                        ))),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the catalog lists exactly this namespace.
+    pub(crate) async fn has_namespace(&self, namespace: &str) -> Result<bool, ConnectorError> {
+        Ok(self.namespaces().await?.iter().any(|n| n == namespace))
     }
 
     /// Asks for the metadata of a new, unpartitioned table with the Iceberg
@@ -565,8 +614,8 @@ impl RestClient {
             409 => return Err(ConnectorError::TableAlreadyExists(name)),
             _ => {
                 return Err(ConnectorError::WriteError(format!(
-                    "the catalog did not stage the new table '{name}', which creating a table \
-                     from a query needs: {reason}"
+                    "the catalog did not stage the new table '{name}', which Arneb needs to \
+                     create it: {reason}"
                 )))
             }
         }
@@ -575,8 +624,8 @@ impl RestClient {
         })?;
         if let Some(location) = staged.metadata_location {
             return Err(ConnectorError::UnsupportedOperation(format!(
-                "the catalog does not support stage-create, which creating a table from a query \
-                 needs: it has created the empty table '{name}' at once ('{location}'). Drop that \
+                "the catalog does not support stage-create, which Arneb needs to create a \
+                 table: it has created the empty table '{name}' at once ('{location}'). Drop that \
                  table if you do not need it"
             )));
         }
@@ -590,6 +639,16 @@ impl RestClient {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<(u16, Vec<u8>), CommitAnswer> {
+        self.send(Method::POST, url, Some(body)).await
+    }
+
+    /// As [`post`](Self::post), with any method.
+    async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(u16, Vec<u8>), CommitAnswer> {
         let mut renewed = false;
         loop {
             let auth = match self.authorization().await {
@@ -599,11 +658,15 @@ impl RestClient {
                     return Err(CommitAnswer::NotProcessed(message));
                 }
             };
-            let mut request = self.http.post(url).timeout(self.commit_timeout);
+            let mut request = self.http.request(method.clone(), url);
+            request = request.timeout(self.commit_timeout);
+            if let Some(body) = body {
+                request = request.json(body);
+            }
             if let Some(auth) = &auth {
                 request = request.header(AUTHORIZATION, auth.clone());
             }
-            let (status, answer) = match read(request.json(body)).await {
+            let (status, answer) = match read(request).await {
                 Ok(answer) => answer,
                 Err(e) => {
                     let never_sent = e.is_connect() || e.is_builder();
@@ -746,6 +809,21 @@ impl RestClient {
                 asked + life.saturating_sub(TOKEN_MARGIN).max(life / 2)
             }),
         })
+    }
+}
+
+/// What an answer says about the change that was asked for.
+fn said(url: &str, status: u16, body: &[u8]) -> CommitAnswer {
+    let message = format!("{url}: HTTP {status}{}", error_text(body));
+    match status {
+        // What the answer says about the table is not needed, so one that
+        // cannot be decoded does not matter.
+        200..=299 => CommitAnswer::Applied,
+        409 => CommitAnswer::Conflict(message),
+        429 => CommitAnswer::NotProcessed(message),
+        // A proxy may say 408 after it has passed the request on.
+        408 | 500.. => CommitAnswer::Unknown(message),
+        _ => CommitAnswer::Rejected(message),
     }
 }
 

@@ -66,7 +66,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow [`INSERT` and `CREATE TABLE AS SELECT`](#writing) (default `false`) |
+| `writes_enabled` | no | Allow [`INSERT`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -96,7 +96,8 @@ SELECT count(*) FROM lake.sales.orders;
 ## Writing
 
 In a REST catalog that has `writes_enabled = true`, `INSERT INTO` appends to a
-table and `CREATE TABLE AS SELECT` (CTAS) makes a new one:
+table, `CREATE TABLE` makes a new one, empty or from a query (CTAS), and `DROP
+TABLE` removes one:
 
 ```toml
 [[catalogs]]
@@ -110,13 +111,14 @@ writes_enabled = true
 INSERT INTO lake.sales.orders SELECT * FROM postgresql.public.new_orders;
 INSERT INTO lake.sales.orders (id, note) VALUES (7, 'by hand');
 CREATE TABLE lake.sales.big_orders AS SELECT * FROM lake.sales.orders WHERE total > 1000;
+CREATE TABLE IF NOT EXISTS lake.sales.notes (id BIGINT NOT NULL, note VARCHAR);
+DROP TABLE IF EXISTS lake.sales.big_orders;
 ```
 
 The storage credentials need to create, list and delete objects under the
 table's location, and the catalog's credential needs to be allowed to change
 the table. [Access rules](/guide/configuration) and read-only API tokens apply
-as for any other write. `DELETE`, `DROP TABLE`, and `CREATE TABLE` without a
-query are refused.
+as for any other write. `DELETE` and views are refused.
 
 ### Catalogs it was tested with
 
@@ -130,7 +132,7 @@ server around the commit.
 | [Lakekeeper](https://lakekeeper.io/) | 0.13.9 | `uri` ends in `/catalog`; `warehouse` is the warehouse's name. Tested without authentication |
 | Iceberg's `iceberg-rest-fixture` | 1.10.1 | none; it is for tests only, and CI uses it |
 
-All three support the `stage-create` that CTAS needs. The tests used an
+All three support the `stage-create` that `CREATE TABLE` needs. The tests used an
 S3-compatible store and the same storage credentials for every engine.
 
 ### What a statement guarantees
@@ -161,18 +163,31 @@ S3-compatible store and the same storage credentials for every engine.
   For CTAS, look whether the table is there. The error names the table UUID
   that tells it from a table somebody else has made.
 
-### Tables made by CTAS
+### Creating tables
 
-They have format version 2, no partitions, and columns that all take `NULL`.
-The catalog chooses the location. The namespace must exist, and the catalog
+New tables have format version 2 and no partitions. `CREATE TABLE` keeps `NOT
+NULL`; the columns of CTAS all take `NULL`. The catalog chooses the location. The namespace must exist, and the catalog
 must support `stage-create`, as the reference implementation does; one that
 does not gets an error.
 
 - `TINYINT` and `SMALLINT` become `int`, `CHAR(n)` becomes `string`.
 - Timestamps are kept in microseconds. Finer digits are cut off.
+- `WITH (...)` and `PARTITIONED BY` are refused. Make a partitioned table with
+  Trino or Spark; Arneb can [write to it](#partitioned-tables).
 - Arrays, maps, structs and untyped `NULL` columns are refused. Give the
   latter a type: `CAST(NULL AS VARCHAR) AS note`.
 - Two columns may not have the same name, also when only the case differs.
+
+### Dropping tables
+
+`DROP TABLE` takes the table out of the catalog and asks it to keep the files
+(`purgeRequested=false`), so that a mistake can be undone with Trino's
+`register_table`. What happens to them after that is up to the catalog. To
+get rid of the files as well, drop the table with Trino or Spark.
+
+If the catalog's answer is lost, Arneb looks whether the table is still there.
+If it is, the error says that the outcome is unknown, and Arneb does not send
+the request again by itself.
 
 ### Files left behind
 
@@ -270,9 +285,9 @@ property isn't set, it matches columns by their current names.
 | Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
 | Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
-| `INSERT` and CTAS in a REST catalog | ✅ Off by default, see [Writing](#writing) |
+| `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | Writes to tables in a Hive Metastore | ❌ Read-only |
-| `CREATE TABLE` without a query, `DROP TABLE`, `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
+| `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
 

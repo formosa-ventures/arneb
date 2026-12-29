@@ -90,7 +90,7 @@ pub trait TableWriteProvider: Send + Sync + Debug {
     ) -> Result<WriteHandle, ConnectorError>;
 
     /// Begins a new table with the columns `schema`. The table does not
-    /// exist until the commit; one that exists already is
+    /// exist until the commit, which may have no files; one that exists already is
     /// [`ConnectorError::TableAlreadyExists`]. The handle's schema is what
     /// the writers take, which may differ from `schema` in types the format
     /// lacks.
@@ -100,6 +100,10 @@ pub trait TableWriteProvider: Send + Sync + Debug {
         table: &TableReference,
         schema: &[ColumnInfo],
     ) -> Result<WriteHandle, ConnectorError>;
+
+    /// Drops a table; one that does not exist is
+    /// [`ConnectorError::TableNotFound`]. Its files may stay in the store.
+    async fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError>;
 
     /// Opens a writer. A write may open several, one after the other or at
     /// the same time, on any node: their files never collide. Buffers are

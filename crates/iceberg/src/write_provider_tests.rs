@@ -14,7 +14,7 @@ use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use serde_json::{json, Value};
 
-use crate::commit_tests::{connect, Env};
+use crate::commit_tests::{connect, Env, Fault};
 use crate::rest_catalog::IcebergConnectorFactory;
 
 async fn provider(env: &Env) -> Arc<dyn TableWriteProvider> {
@@ -304,4 +304,95 @@ async fn a_catalog_that_does_not_stage_gets_a_clear_error() {
     begin_create(&provider, &[("n", DataType::Int64)])
         .await
         .unwrap();
+}
+
+fn named(schema: &str, table: &str) -> TableReference {
+    TableReference {
+        catalog: Some("lake".into()),
+        schema: Some(schema.into()),
+        table: table.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_new_table_keeps_not_null_and_has_a_column() {
+    let env = Env::without_table().await;
+    let provider = provider(&env).await;
+    let column = |name: &str, nullable| ColumnInfo {
+        name: name.into(),
+        data_type: DataType::Int64,
+        nullable,
+    };
+    let columns = [column("a", false), column("b", true)];
+    let table = named("s", "t");
+    let handle = provider.begin_create(QueryId::new(), &table, &columns);
+    let handle = handle.await.unwrap();
+    assert_eq!(handle.schema, columns);
+    let outcome = provider.commit(&handle, Vec::new()).await;
+    assert!(matches!(outcome, CommitOutcome::Committed), "{outcome:?}");
+    let fields = &env.table()["schemas"][0]["fields"];
+    assert_eq!(fields[0]["required"], true);
+    assert_eq!(fields[1]["required"], false);
+
+    let e = provider.begin_create(QueryId::new(), &table, &[]).await;
+    assert!(e.unwrap_err().to_string().contains("no columns"));
+}
+
+#[tokio::test]
+async fn a_table_is_dropped_once() {
+    let env = Env::new().await;
+    let provider = provider(&env).await;
+    let files = env.stored().await;
+    provider.drop_table(&named("s", "t")).await.unwrap();
+    assert!(env.table().is_null());
+    assert_eq!(env.stored().await, files);
+    let e = provider.drop_table(&named("s", "t")).await.unwrap_err();
+    assert!(matches!(e, ConnectorError::TableNotFound(_)), "{e}");
+}
+
+/// The test catalog answers to `S`, as one that ignores case would. Access
+/// rules know only the names it lists.
+#[tokio::test]
+async fn other_spellings_of_a_name_are_not_found() {
+    let env = Env::new().await;
+    let provider = provider(&env).await;
+    for (schema, table) in [("S", "t"), ("s", "T")] {
+        let e = provider.drop_table(&named(schema, table)).await;
+        let e = e.unwrap_err();
+        assert!(matches!(e, ConnectorError::TableNotFound(_)), "{e}");
+    }
+    assert!(!env.table().is_null());
+    let n = ColumnInfo {
+        name: "n".into(),
+        data_type: DataType::Int64,
+        nullable: true,
+    };
+    let table = named("S", "u");
+    let e = provider.begin_create(QueryId::new(), &table, &[n]).await;
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("no namespace 'S'"), "{e}");
+}
+
+#[tokio::test]
+async fn a_drop_without_an_answer_is_looked_up() {
+    let status = |status, applied| Fault::Status { status, applied };
+    for (fault, reason) in [
+        (status(504, true), None),
+        (status(429, false), None),
+        (status(504, false), Some("unknown whether")),
+        (status(403, false), Some("cannot drop")),
+    ] {
+        let env = Env::new().await;
+        let provider = provider(&env).await;
+        env.fail([fault]);
+        let dropped = provider.drop_table(&named("s", "t")).await;
+        assert_eq!(env.table().is_null(), reason.is_none(), "{fault:?}");
+        match reason {
+            None => dropped.unwrap(),
+            Some(reason) => {
+                let e = dropped.unwrap_err().to_string();
+                assert!(e.contains(reason), "{e}");
+            }
+        }
+    }
 }

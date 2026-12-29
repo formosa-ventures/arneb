@@ -37,6 +37,17 @@ Before writing any file, the system SHALL refuse a table whose format version is
 - **WHEN** a table is partitioned by a transform Arneb does not know
 - **THEN** the `INSERT` SHALL fail before it writes a file
 
+### Requirement: Create and drop tables
+`CREATE TABLE` without a query SHALL create an empty table with the given types and `NOT NULL` columns. `DROP TABLE` SHALL remove a table from the catalog without asking it to purge the files. Both SHALL use a name only as the catalog lists it.
+
+#### Scenario: Options that would be left out
+- **WHEN** `CREATE TABLE` has a `WITH` clause or partitions
+- **THEN** it SHALL fail and create nothing
+
+#### Scenario: The answer to a drop is lost
+- **WHEN** the catalog does not answer a `DROP TABLE` and still has the table afterwards
+- **THEN** the statement SHALL fail, say that the outcome is unknown, and SHALL NOT send the request again
+
 ### Requirement: Column statistics never exclude a matching row
 Column bounds written to a manifest SHALL contain every value of the column in the file. A bound that cannot be computed SHALL be left out.
 

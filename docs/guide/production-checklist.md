@@ -195,7 +195,7 @@ The limits below are what keep one query from taking a node with it.
   - See [Checked in CI](/guide/clients#checked-in-ci).
 - [ ] **The known gaps are acceptable.**
   - The gaps are listed in [Known gaps](/guide/clients#known-gaps), for example ISO day of week, one-part intervals only, and Rust regular-expression syntax.
-  - dbt models must be ephemeral. Arneb creates tables only in Iceberg REST catalogs, with `CREATE TABLE AS`, and it cannot rename or drop them there.
+  - dbt models must be ephemeral. Arneb creates tables only in Iceberg REST catalogs, and it cannot rename them there.
 - [ ] **Your tools work with your security settings.** CI runs the client checks on a cluster with no auth and no TLS. Connect each tool the team uses to a staging cluster with your `[auth]` and `[tls]` settings.
 
 ## 9. Agent interface

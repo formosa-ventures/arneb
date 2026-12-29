@@ -550,7 +550,9 @@ pub(crate) fn function_return_type(
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),
-        "MIN" | "MAX" => args.first().and_then(|a| plan_expr_type(a, schema)),
+        "MIN" | "MAX" | "MAX_BY" | "MIN_BY" | "ARBITRARY" | "ANY_VALUE" => {
+            args.first().and_then(|a| plan_expr_type(a, schema))
+        }
         "BOOL_OR" | "BOOL_AND" => Some(DataType::Boolean),
         // Planted by the fragmenter's split of a DECIMAL AVG: the sum's type.
         "__DECIMAL_AVG" => args.first().and_then(|a| plan_expr_type(a, schema)),
@@ -568,6 +570,14 @@ pub(crate) fn function_return_type(
         }
         // `percentile_*(f, x)`: DOUBLE, or the type of the WITHIN GROUP key.
         "PERCENTILE_CONT" => Some(DataType::Float64),
+        // As in Trino, which has no DECIMAL form and takes it as REAL.
+        "APPROX_PERCENTILE" => match args.first().and_then(|a| plan_expr_type(a, schema)) {
+            Some(DataType::Float64) => Some(DataType::Float64),
+            Some(DataType::Float32 | DataType::Decimal128 { .. } | DataType::Decimal64 { .. }) => {
+                Some(DataType::Float32)
+            }
+            _ => Some(DataType::Int64),
+        },
         "PERCENTILE_DISC" => args.get(1).and_then(|a| plan_expr_type(a, schema)),
 
         // Scalar built-ins. Return types here MUST match the
@@ -638,6 +648,7 @@ pub(crate) fn function_return_type(
         | "PG_GET_INDEXDEF"
         | "PG_GET_SERIAL_SEQUENCE"
         | "JSON_BUILD_OBJECT"
+        | "ARRAY_JOIN"
         | "JSON_EXTRACT_SCALAR"
         | "JSON_FORMAT"
         | "__JSON_KEY"

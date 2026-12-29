@@ -741,9 +741,9 @@ fn block_direct_aggregate_decimal_sources(
                     }
                 }
             }
-            // `array_agg` and the percentiles buffer `Decimal128` scalars
-            // and order by them.
-            "ARRAY_AGG" | "PERCENTILE_CONT" | "PERCENTILE_DISC" => {
+            // These keep `Decimal128` scalars and order by them.
+            "ARRAY_AGG" | "MAX_BY" | "MIN_BY" | "ARBITRARY" | "ANY_VALUE" | "PERCENTILE_CONT"
+            | "PERCENTILE_DISC" => {
                 for e in args
                     .iter()
                     .chain(order_by.iter().flat_map(|v| v.iter().map(|s| &s.expr)))

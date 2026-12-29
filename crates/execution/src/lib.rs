@@ -14,6 +14,7 @@ mod agg_resident_spill;
 mod agg_state_grace;
 mod aggregate;
 mod approx_distinct;
+mod approx_percentile;
 pub mod channel_memory;
 pub mod coalesce;
 mod constant_columns;
@@ -31,6 +32,7 @@ mod group_key;
 mod hash_join;
 pub mod inflight_budget;
 mod loser_tree;
+mod max_by;
 pub mod merge;
 /// Re-export of the memory-budget framework, relocated to `arneb_common`
 /// so non-execution crates (e.g. `arneb_rpc`) can account allocations

@@ -30,6 +30,7 @@ mod client_compat;
 mod column_aliases;
 mod comma_join_beside_subquery;
 mod comma_join_shared_names;
+mod common_aggregates;
 mod copy_to;
 mod correlated_count_subquery;
 mod correlated_scalar_positions;

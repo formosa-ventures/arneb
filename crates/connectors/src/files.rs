@@ -1364,9 +1364,18 @@ impl ParquetFilesDataSource {
     }
 }
 
+/// How many CSV files are searched for columns of codes such as `01234` when
+/// the first one gives the columns. DuckDB looks at as many.
+const CSV_SAMPLED_FILES: usize = 10;
+
+/// How much of each of those files after the first is read.
+const CSV_CODES_SAMPLE_BYTES: u64 = 1024 * 1024;
+
 /// The table over CSV `files`: the column names and types inferred from
 /// up to `sample_rows` rows of the first file. The other files are read
-/// with that schema; a row that does not fit fails the query.
+/// with that schema; a row that does not fit fails the query. A number read
+/// from a code would only lose its zeros, so the first
+/// [`CSV_SAMPLED_FILES`] files decide which columns are codes.
 async fn csv_table(
     storage: &StorageRegistry,
     options: &CsvOptions,
@@ -1421,7 +1430,21 @@ async fn csv_table(
             files,
         });
     }
-    let inferred = inferred.schema;
+    let mut inferred = inferred.schema;
+    if inferred.fields().iter().any(|f| f.data_type().is_numeric()) {
+        let others = &files[1..files.len().min(CSV_SAMPLED_FILES)];
+        let samples = others
+            .iter()
+            .map(|file| sample_lines(storage, file, CSV_CODES_SAMPLE_BYTES));
+        for sample in futures::future::try_join_all(samples).await? {
+            // A sample that is no valid CSV has no say: a query that reads
+            // the file fails.
+            let columns = infer_csv_columns(&options.format(), &sample, Some(options.sample_rows));
+            if let Ok(CsvColumns { codes, .. }) = columns {
+                inferred = numbers_as_text(&inferred, |name| codes.iter().any(|c| c == name));
+            }
+        }
+    }
     let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
         .map_err(files_error)?;
     if schema.is_empty() {
@@ -1473,7 +1496,7 @@ async fn csv_inferred(
     options: &CsvOptions,
     file: &FoundFile,
 ) -> Result<CsvColumns, CatalogError> {
-    let sample = sample_lines(storage, file).await?;
+    let sample = sample_lines(storage, file, TEXT_SAMPLE_BYTES).await?;
     infer_csv_columns(&options.format(), &sample, Some(options.sample_rows))
         .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))
 }
@@ -1563,16 +1586,17 @@ fn numbers_as_text(
     )
 }
 
-/// The start of `file`, up to [`TEXT_SAMPLE_BYTES`], ending at the last
+/// The start of `file`, up to `max_bytes`, ending at the last
 /// complete line, for inferring a text format's columns.
 async fn sample_lines(
     storage: &StorageRegistry,
     file: &FoundFile,
+    max_bytes: u64,
 ) -> Result<bytes::Bytes, CatalogError> {
     let (store, location) = open(storage, &file.uri).map_err(files_error)?;
     let read =
         |e: object_store::Error| CatalogError::Files(format!("cannot read '{}': {e}", file.name));
-    if file.size <= TEXT_SAMPLE_BYTES {
+    if file.size <= max_bytes {
         return store
             .get(&location)
             .await
@@ -1584,7 +1608,7 @@ async fn sample_lines(
     // A cut-off last line would infer wrong types: end at the last
     // complete one.
     let head = store
-        .get_range(&location, 0..TEXT_SAMPLE_BYTES)
+        .get_range(&location, 0..max_bytes)
         .await
         .map_err(read)?;
     let end = head
@@ -1690,7 +1714,7 @@ async fn json_keys(
     let failed = |e: &dyn std::fmt::Display| {
         CatalogError::Files(format!("cannot read JSON '{}': {e}", file.name))
     };
-    let sample = sample_lines(storage, file).await?;
+    let sample = sample_lines(storage, file, TEXT_SAMPLE_BYTES).await?;
     let (inferred, _) = arrow_json::reader::infer_json_schema(
         std::io::Cursor::new(sample.clone()),
         Some(options.sample_rows),

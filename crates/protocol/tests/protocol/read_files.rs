@@ -357,6 +357,48 @@ async fn read_csv_keeps_leading_zeros() {
     }
 }
 
+/// A code in a later file makes the column text too, with a header or
+/// without, among the first ten files; the types stay the first file's.
+#[tokio::test]
+async fn read_csv_finds_codes_in_later_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sub, header) in [("header", "zip,n\n"), ("none", "")] {
+        let sub = dir.path().join(sub);
+        std::fs::create_dir(&sub).unwrap();
+        for i in 1..=10 {
+            let zip = if i == 10 { "01234" } else { "94110" };
+            std::fs::write(
+                sub.join(format!("{i:02}.csv")),
+                format!("{header}{zip},{i}\n"),
+            )
+            .unwrap();
+        }
+    }
+    let client = client(true).await;
+    let dir = dir.path().display();
+    for sql in [
+        format!("SELECT zip, n + 1 FROM '{dir}/header/*.csv' WHERE zip <> '94110'"),
+        format!(
+            "SELECT column_1, column_2 + 1 FROM read_csv('{dir}/none/*.csv', header => false) \
+             WHERE column_1 <> '94110'"
+        ),
+    ] {
+        let got = client.simple_query(&sql).await.unwrap();
+        assert_eq!(rows(&got), [["01234", "11"]], "{sql}");
+    }
+
+    // A later file that is no valid CSV fails only a query that reads it.
+    std::fs::write(format!("{dir}/none/02.csv"), "1,2\n3\n").unwrap();
+    let from = format!("read_csv('{dir}/none/*.csv', header => false)");
+    let got = client
+        .simple_query(&format!("SELECT column_1 FROM {from} LIMIT 0"))
+        .await
+        .unwrap();
+    assert!(rows(&got).is_empty());
+    let sql = format!("SELECT count(column_1) FROM {from}");
+    assert!(client.simple_query(&sql).await.is_err());
+}
+
 /// Files are decoded by position, so CSV files whose headers name the
 /// columns in another order are rejected at planning, naming both files.
 #[tokio::test]

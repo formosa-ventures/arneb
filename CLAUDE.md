@@ -216,6 +216,7 @@ crates/
 │                  # mapping, collation-aware MysqlDialect (strings pushed only
 │                  # under *_bin NO PAD), mysql_async binary protocol → Arrow.
 │                  # Aggregate, TopN and same-catalog join pushdown (pushdown.rs).
+│                  # MariaDB, StarRocks and Doris too, told apart at connect (product.rs).
 │                  # Live tests need ARNEB_TEST_MYSQL_URL (docker compose up -d mysql).
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a

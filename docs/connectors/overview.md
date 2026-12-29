@@ -51,5 +51,5 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [Iceberg](/connectors/iceberg) — Apache Iceberg tables tracked by a Hive Metastore or an Iceberg REST catalog (current snapshot; `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog)
 - [Delta Lake](/connectors/delta) — Delta tables by their directory, local or in an object store (latest version, read-only)
 - [PostgreSQL](/connectors/postgresql) — a PostgreSQL database as a read-only catalog, with filter/projection/limit pushdown and parallel key-range reads
-- [MySQL](/connectors/mysql) — a MySQL server as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads
+- [MySQL](/connectors/mysql) — a MySQL server (or [MariaDB, StarRocks or Doris](/connectors/mysql#mariadb-starrocks-and-doris)) as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads
 - [ClickHouse](/connectors/clickhouse) — a ClickHouse server as a read-only catalog (one schema per database), read as Arrow over HTTP, with filter pushdown

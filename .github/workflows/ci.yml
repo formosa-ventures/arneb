@@ -105,6 +105,12 @@ jobs:
         run: |
           docker compose up -d --wait mysql
           echo "ARNEB_TEST_MYSQL_URL=mysql://arneb:arneb@127.0.0.1:3307" >> "$GITHUB_ENV"
+      # MariaDB through the same connector (fixture: docker/mariadb/init).
+      # StarRocks and Doris are not run here: their images are 3 GB each.
+      - name: Start MariaDB
+        run: |
+          docker compose up -d --wait mariadb
+          echo "ARNEB_TEST_MARIADB_URL=mysql://arneb:arneb@127.0.0.1:3308" >> "$GITHUB_ENV"
       # The same for the ClickHouse connector (fixture: docker/clickhouse/init).
       - name: Start ClickHouse
         run: |

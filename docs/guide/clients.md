@@ -349,8 +349,8 @@ subscripts, field access, untyped literals) and
       values fails at run time.
     - Aggregate `ORDER BY` works in `array_agg` only, and `WITHIN GROUP`
       in `percentile_cont`/`percentile_disc` only. `FILTER` is refused.
-    - `unnest` and `generate_subscripts` work only as whole `SELECT`
-      items. `generate_subscripts` takes dimension 1 only.
+    - In a `SELECT` list, `unnest` and `generate_subscripts` work only as
+      whole items; `unnest` also works in `FROM`. `generate_subscripts` takes dimension 1 only.
     - A correlated subquery in the `SELECT` list needs at least one
       equality correlation. A correlated subquery over a CTE, a derived
       table or `LATERAL`, or correlated through two levels, is refused.

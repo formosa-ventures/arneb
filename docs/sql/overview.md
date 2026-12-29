@@ -111,7 +111,7 @@ Arneb supports the following query features:
 - **Joins**: INNER, LEFT, RIGHT, FULL OUTER, CROSS, and semi-joins
 - **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, APPROX_PERCENTILE, MAX_BY, MIN_BY, ARBITRARY, COUNT_IF, LISTAGG, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
-- **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` and `GENERATE_SUBSCRIPTS` in the SELECT list, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
+- **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` in `FROM` (also of maps and arrays of structs) and in the SELECT list, `GENERATE_SUBSCRIPTS`, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
 - **CTEs**: Common Table Expressions via `WITH` clauses
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
 - **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
@@ -204,6 +204,6 @@ Arneb does. A quoted integer next to a number is read by the planner, so
 ## Further Reading
 
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
-- [Functions](/sql/functions) — all 95 built-in scalar functions (Trino-compatible)
+- [Functions](/sql/functions) — all 97 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
 - [Reading Files](/sql/files) — `read_parquet`, `read_csv` and `FROM 'path'`

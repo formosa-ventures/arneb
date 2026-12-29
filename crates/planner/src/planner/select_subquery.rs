@@ -868,6 +868,9 @@ fn declared_names(factor: &ast::TableFactor, out: &mut Vec<String>) {
         ast::TableFactor::Files { scan, alias, .. } => {
             out.push(alias.clone().unwrap_or_else(|| scan.default_qualifier()));
         }
+        ast::TableFactor::Unnest { alias, .. } => {
+            out.push(alias.clone().unwrap_or_else(|| "unnest".to_string()));
+        }
         ast::TableFactor::NestedJoin {
             relation, alias, ..
         } => {
@@ -1000,7 +1003,7 @@ pub(super) fn children_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
 }
 
 #[inline(never)]
-fn for_each_column(expr: &ast::Expr, f: &mut dyn FnMut(&ast::ColumnRef)) {
+pub(super) fn for_each_column(expr: &ast::Expr, f: &mut dyn FnMut(&ast::ColumnRef)) {
     if let ast::Expr::Column { col_ref, .. } = expr {
         f(col_ref);
     }

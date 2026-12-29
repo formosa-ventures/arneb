@@ -676,6 +676,16 @@ pub(crate) fn function_return_type(
         "__JSON_TO_BIGINT" => Some(DataType::Int64),
         "__JSON_TO_DOUBLE" => Some(DataType::Float64),
         "__JSON_TO_BOOLEAN" => Some(DataType::Boolean),
+        "MAP_KEYS" | "MAP_VALUES" => match args.first().and_then(|a| plan_expr_type(a, schema)) {
+            Some(DataType::Map(key, value)) => {
+                Some(DataType::List(if name.eq_ignore_ascii_case("MAP_KEYS") {
+                    key
+                } else {
+                    value
+                }))
+            }
+            _ => Some(DataType::Null),
+        },
         "CURRENT_SCHEMAS" => Some(DataType::List(Box::new(DataType::Utf8))),
 
         // Math — Trino types these as the input type: an integer keeps

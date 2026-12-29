@@ -2628,10 +2628,69 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
                 column_aliases,
             })
         }
+        sp::TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_ordinality,
+            ..
+        } => convert_unnest(array_exprs, with_ordinality, alias),
+        // `LATERAL UNNEST(...)`: UNNEST is lateral without the word.
+        sp::TableFactor::Function {
+            name,
+            args,
+            with_ordinality,
+            alias,
+            ..
+        } if is_unnest(&name) => {
+            let arrays = args
+                .into_iter()
+                .map(|arg| match arg {
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(expr)) => Ok(expr),
+                    other => Err(ParseError::InvalidSyntax(format!(
+                        "UNNEST takes arrays and maps, not {other}"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?;
+            convert_unnest(arrays, with_ordinality, alias)
+        }
         _ => Err(ParseError::UnsupportedFeature(
             "unsupported table factor".to_string(),
         )),
     }
+}
+
+fn is_unnest(name: &sp::ObjectName) -> bool {
+    matches!(
+        name.0.as_slice(),
+        [sp::ObjectNamePart::Identifier(ident)] if ident.value.eq_ignore_ascii_case("unnest")
+    )
+}
+
+/// `UNNEST(...)` as a FROM item.
+fn convert_unnest(
+    arrays: Vec<sp::Expr>,
+    with_ordinality: bool,
+    alias: Option<sp::TableAlias>,
+) -> Result<ast::TableFactor, ParseError> {
+    if arrays.is_empty() {
+        return Err(ParseError::InvalidSyntax(
+            "UNNEST needs an array or a map".to_string(),
+        ));
+    }
+    let column_aliases = alias
+        .as_ref()
+        .map(convert_table_alias_columns)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(ast::TableFactor::Unnest {
+        arrays: arrays
+            .into_iter()
+            .map(convert_expr)
+            .collect::<Result<_, _>>()?,
+        with_ordinality,
+        alias: alias.map(|a| a.name.value),
+        column_aliases,
+    })
 }
 
 /// `FROM 'path'`: a one-part name written as a single-quoted string.

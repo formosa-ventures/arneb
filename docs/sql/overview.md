@@ -40,6 +40,11 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
   constraints other than `NOT NULL`, options such as `WITH (...)` and
   `PARTITION BY`, and `WITH NO DATA`. For a table without rows, add
   `LIMIT 0` to the query.
+- `INSERT` and `DELETE` refuse the clauses of other databases that would
+  change what they do: `ON CONFLICT`, `RETURNING`, `INSERT OVERWRITE`,
+  `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... BY NAME` or `PARTITION`, and
+  `DELETE` with `USING`, `ORDER BY` or `LIMIT`. `DROP TABLE ... CASCADE` is
+  accepted, but keeps the views that read the table.
 - Inserted values are cast to the table's column types. A value that does
   not fit fails the statement with a data error (`22P02`, `22003`, ...), and
   a `NULL` in a `NOT NULL` column with `23502`. The columns of a table made
@@ -111,7 +116,17 @@ Arneb supports the following query features:
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
 - **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus frames up to the current row or over the whole partition — see [Window Functions](/sql/advanced#window-functions)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
-- **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column)
+- **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column), and `FETCH FIRST n ROWS ONLY`, which is `LIMIT n`
+
+A clause of another SQL dialect that Arneb does not run is an error
+(`0A000`), never ignored: `QUALIFY`, `TABLESAMPLE`, `SELECT TOP`,
+`SELECT * EXCEPT` / `EXCLUDE` / `REPLACE`, `LIMIT ... BY`, `LIMIT 5, 10`,
+`FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO`, a recursive
+`WITH RECURSIVE` query and others. Hints (`/*+ ... */`) are ignored.
+
+`EXPLAIN` prints the plan as text. It takes `ANALYZE`, also as
+`EXPLAIN (ANALYZE)`, and `VERBOSE`, which changes nothing; other options,
+such as `FORMAT JSON` or `TYPE DISTRIBUTED`, are refused.
 
 ## Session Settings
 

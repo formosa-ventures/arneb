@@ -350,6 +350,7 @@ async fn insert_target(
         .map_err(|e| match e {
             CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
             CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+            CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
             _ => PlanError::TableNotFound(name.to_string()),
         })?;
     if target.view().is_some() {

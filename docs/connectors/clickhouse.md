@@ -46,8 +46,9 @@ default_schema = "web"      # a ClickHouse database
 
 The split and pushdown options of the other databases (`split_min_rows`,
 `max_splits`, `aggregation_pushdown_enabled`, `topn_pushdown_enabled`,
-`join_pushdown_enabled`, `unconstrained_numeric_scale`) are an error on a
-`clickhouse` catalog.
+`join_pushdown_enabled`, `unconstrained_numeric_scale`, `ssl_mode`,
+`ssl_root_cert`) are an error on a `clickhouse` catalog. An `https://` URL is
+always encrypted, and its certificate is checked against the system's CAs.
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog
 name in upper case, with every non-alphanumeric character replaced by `_`.
@@ -155,8 +156,6 @@ Kept in Arneb:
 - Range comparisons on strings, `LIKE` patterns with a backslash, comparisons
   between two decimal columns, function calls, arithmetic and comparisons with a
   NULL literal.
-- Negative literals written in a query (`x > -1`): they reach the connector as
-  an expression.
 - Dates and timestamps outside the years 1900–2299.
 - Filters nested more than 200 levels deep, and what goes past 128 KiB of filter
   text: ClickHouse refuses such statements.

@@ -9,10 +9,13 @@ use arneb_catalog::{
 };
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
+use arneb_rdbms::tls::{client_config, SslMode};
 use arneb_rdbms::{plan_splits, RemoteColumn, RemoteTable, SplitPlan};
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
-use tokio_postgres::NoTls;
+use tokio_postgres::config::{SslMode as DriverSslMode, SslNegotiation};
+use tokio_postgres::error::SqlState;
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::config::PostgresConfig;
 use crate::source::PostgresConnectorFactory;
@@ -24,6 +27,11 @@ pub(crate) struct CatalogState {
     pub(crate) name: String,
     pub(crate) pool: Pool,
     pub(crate) config: PostgresConfig,
+    /// For connections outside the pool (cancel requests).
+    pub(crate) tls: MakeRustlsConnect,
+    /// Whether the connection made at mount was encrypted; `None` if the
+    /// server cannot tell.
+    encrypted: Option<bool>,
 }
 
 impl std::fmt::Debug for CatalogState {
@@ -43,47 +51,75 @@ pub struct PostgresCatalog {
 
 impl PostgresCatalog {
     /// Build the connection pool and check that the database answers.
+    ///
+    /// Under `ssl_mode = "prefer"`, a server that offers TLS but cannot be
+    /// used with it is connected to unencrypted, with a warning.
     pub async fn connect(name: &str, config: PostgresConfig) -> Result<Self, ConnectorError> {
-        let driver = config.driver_config().map_err(|e| {
+        let fail = |e: String| {
             ConnectorError::ConnectionFailed(format!("postgresql catalog '{name}': {e}"))
+        };
+        let mut driver = config.driver_config().map_err(fail)?;
+        config.validate_tls().map_err(fail)?;
+        let mode = config.effective_ssl_mode();
+        let mut tls = client_config(mode, config.ssl_root_cert.clone()).map_err(fail)?;
+        if driver.get_ssl_negotiation() == SslNegotiation::Direct {
+            // The server refuses a direct TLS connection without it.
+            tls.alpn_protocols = vec![b"postgresql".to_vec()];
+        }
+        let tls = MakeRustlsConnect::new(tls);
+        let mut pool = build_pool(&config, driver.clone(), tls.clone()).map_err(fail)?;
+        let mut first = pool.get().await;
+        if let Err(tls_error) = &first {
+            if mode == SslMode::Prefer && unencrypted_may_work(tls_error) {
+                driver.ssl_mode(DriverSslMode::Disable);
+                let plain = build_pool(&config, driver, tls.clone()).map_err(fail)?;
+                // If this fails too, the first error is the one to report.
+                if let Ok(client) = plain.get().await {
+                    tracing::warn!(
+                        catalog = name,
+                        error = %pool_error(tls_error),
+                        "TLS to PostgreSQL failed; ssl_mode = prefer connects unencrypted"
+                    );
+                    first = Ok(client);
+                    pool = plain;
+                }
+            }
+        }
+        let client = first.map_err(|e| {
+            ConnectorError::ConnectionFailed(format!(
+                "postgresql catalog '{name}' ({}): {}",
+                config.display_target(),
+                pool_error(&e)
+            ))
         })?;
-        let manager = Manager::from_config(
-            driver,
-            NoTls,
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
-        // Without these a full pool or an unresponsive host makes a query
-        // (or planning, which needs a connection for metadata) wait forever.
-        let pool = Pool::builder(manager)
-            .max_size(config.max_connections.max(1))
-            .runtime(Runtime::Tokio1)
-            .wait_timeout(Some(Duration::from_secs(config.pool_wait_timeout_secs)))
-            .create_timeout(Some(Duration::from_secs(config.connect_timeout_secs)))
-            .build()
-            .map_err(|e| {
-                ConnectorError::ConnectionFailed(format!("postgresql catalog '{name}': {e}"))
-            })?;
+        client
+            .simple_query("SELECT 1")
+            .await
+            .map_err(|e| fail(pg_error(&e)))?;
+        // Not every server that speaks the protocol has this view.
+        let encrypted = client
+            .query_one(
+                "SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .await
+            .ok()
+            .and_then(|row| row.try_get(0).ok());
+        drop(client);
         let state = Arc::new(CatalogState {
             name: name.to_string(),
             pool,
             config,
+            tls,
+            encrypted,
         });
-        let client = state.pool.get().await.map_err(|e| {
-            ConnectorError::ConnectionFailed(format!(
-                "postgresql catalog '{name}' ({}): {}",
-                state.config.display_target(),
-                pool_error(&e)
-            ))
-        })?;
-        client.simple_query("SELECT 1").await.map_err(|e| {
-            ConnectorError::ConnectionFailed(format!(
-                "postgresql catalog '{name}': {}",
-                pg_error(&e)
-            ))
-        })?;
         Ok(Self { state })
+    }
+
+    /// Whether connections to the server are encrypted, as it reported when
+    /// the catalog was mounted; `None` if it could not tell.
+    pub fn encrypted(&self) -> Option<bool> {
+        self.state.encrypted
     }
 
     /// The connector factory reading this catalog's tables.
@@ -94,6 +130,44 @@ impl PostgresCatalog {
     /// The configuration the catalog runs with.
     pub fn config(&self) -> &PostgresConfig {
         &self.state.config
+    }
+}
+
+/// The catalog's connection pool.
+fn build_pool(
+    config: &PostgresConfig,
+    driver: tokio_postgres::Config,
+    tls: MakeRustlsConnect,
+) -> Result<Pool, String> {
+    let manager = Manager::from_config(
+        driver,
+        tls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    // Without these a full pool or an unresponsive host makes a query
+    // (or planning, which needs a connection for metadata) wait forever.
+    Pool::builder(manager)
+        .max_size(config.max_connections.max(1))
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(Duration::from_secs(config.pool_wait_timeout_secs)))
+        .create_timeout(Some(Duration::from_secs(config.connect_timeout_secs)))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Whether an unencrypted connection may work where one that tried TLS
+/// failed with `e`: the handshake failed, or `pg_hba.conf` has no entry for
+/// encrypted connections (`hostnossl`). A wrong password does not count.
+fn unencrypted_may_work(e: &deadpool_postgres::PoolError) -> bool {
+    match e {
+        deadpool_postgres::PoolError::Backend(e) => {
+            // The driver has no accessor for this kind of error.
+            e.code() == Some(&SqlState::INVALID_AUTHORIZATION_SPECIFICATION)
+                || e.to_string().starts_with("error performing TLS handshake")
+        }
+        _ => false,
     }
 }
 

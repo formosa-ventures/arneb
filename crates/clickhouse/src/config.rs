@@ -30,6 +30,9 @@ pub struct ClickhouseConfig {
     /// A dynamic-filter `IN` list with more values than this is pushed as a
     /// `BETWEEN min AND max` range instead.
     pub domain_compaction_threshold: usize,
+    /// Whether aggregates ClickHouse computes exactly as Arneb does run
+    /// there (default true).
+    pub aggregation_pushdown_enabled: bool,
 }
 
 impl ClickhouseConfig {
@@ -43,6 +46,7 @@ impl ClickhouseConfig {
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             pool_wait_timeout_secs: DEFAULT_POOL_WAIT_TIMEOUT_SECS,
             domain_compaction_threshold: arneb_rdbms::DEFAULT_DOMAIN_COMPACTION_THRESHOLD,
+            aggregation_pushdown_enabled: true,
         }
     }
 
@@ -108,6 +112,10 @@ impl fmt::Debug for ClickhouseConfig {
             .field(
                 "domain_compaction_threshold",
                 &self.domain_compaction_threshold,
+            )
+            .field(
+                "aggregation_pushdown_enabled",
+                &self.aggregation_pushdown_enabled,
             )
             .finish()
     }

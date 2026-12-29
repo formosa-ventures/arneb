@@ -216,7 +216,7 @@ crates/
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
 │                  # stream with its end marker), type mapping from system.columns,
-│                  # projection/filter pushdown, one stream per table.
+│                  # projection/filter/aggregate pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after

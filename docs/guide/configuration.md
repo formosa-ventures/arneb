@@ -708,8 +708,9 @@ schemas are the server's databases, so set `default_schema`. See
 
 A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `https://host:8443`, without credentials), `user`, `password`,
-`max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs` and
-`domain_compaction_threshold`. See [ClickHouse](/connectors/clickhouse).
+`max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
+`domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
+[ClickHouse](/connectors/clickhouse).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

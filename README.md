@@ -213,7 +213,7 @@ database in one statement*.
   pushdown and, off by default, joins between tables of one catalog. With
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
-  with filter pushdown.
+  with filter and aggregate pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`

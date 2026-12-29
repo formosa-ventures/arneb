@@ -10,6 +10,7 @@ arneb-common = { path = "../common" }
 arneb-catalog = { path = "../catalog" }
 arneb-connectors = { path = "../connectors" }
 arneb-execution = { path = "../execution" }
+arneb-planner = { path = "../planner" }
 arneb-rdbms = { path = "../rdbms" }
 # Results arrive as an Arrow IPC stream, LZ4 compressed.
 arrow = { workspace = true, features = ["ipc", "ipc_compression"] }
@@ -23,7 +24,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 arneb-engine = { path = "../engine" }
-arneb-planner = { path = "../planner" }
 arneb-sql-parser = { path = "../sql-parser" }
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }

@@ -8,7 +8,7 @@ use arneb_common::memory_pool::MemoryConsumer;
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{column_info_to_arrow_schema, DataSource, ScanContext};
+use arneb_execution::{column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext};
 use arneb_rdbms::{build_select, translate_filters, RemoteTable, TranslateOptions, Translation};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -17,6 +17,7 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 
 use crate::catalog::CatalogState;
 use crate::decode::BatchReader;
+use crate::pushdown::plan_aggregate;
 use crate::ClickhouseDialect;
 
 /// Limits on the filters of one statement. ClickHouse refuses a statement
@@ -85,6 +86,20 @@ impl DataSource for ClickhouseDataSource {
         true
     }
 
+    fn pushdown_aggregate(&self, request: &AggregatePushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        if !self.state.config.aggregation_pushdown_enabled {
+            return None;
+        }
+        // The table is one partition, so a partial aggregate covers all of
+        // it, like a complete one.
+        Some(Arc::new(ClickhouseAggregateSource {
+            state: self.state.clone(),
+            table: format!("{}.{}", self.remote.schema, self.remote.name),
+            schema: request.output_schema.to_vec(),
+            sql: plan_aggregate(&self.remote, &self.schema, request)?,
+        }))
+    }
+
     async fn scan(
         &self,
         ctx: &ScanContext,
@@ -145,9 +160,56 @@ impl DataSource for ClickhouseDataSource {
     }
 }
 
+/// The result of an aggregate that ClickHouse computes.
+#[derive(Debug)]
+struct ClickhouseAggregateSource {
+    state: Arc<CatalogState>,
+    table: String,
+    schema: Vec<ColumnInfo>,
+    sql: String,
+}
+
+#[async_trait]
+impl DataSource for ClickhouseAggregateSource {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.schema.clone()
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext,
+        partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let context = format!(
+            "clickhouse catalog '{}', table '{}'",
+            self.state.name, self.table
+        );
+        if partition >= self.partition_count() {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "{context}: partition {partition} out of range"
+            )));
+        }
+        tracing::debug!(
+            target: "arneb::rdbms",
+            catalog = %self.state.name,
+            table = %self.table,
+            partition,
+            sql = %self.sql,
+            "remote aggregate"
+        );
+        Ok(stream(
+            self.state.clone(),
+            context,
+            format!("{} FORMAT ArrowStream", self.sql),
+            &self.schema,
+            ctx,
+        ))
+    }
+}
+
 /// Leaves to Arneb the filters that would make ClickHouse refuse the
 /// statement.
-fn drop_oversized(translation: &mut Translation) {
+pub(crate) fn drop_oversized(translation: &mut Translation) {
     let before = translation.conjuncts.len();
     let mut bytes = 0;
     translation.conjuncts.retain(|sql| {

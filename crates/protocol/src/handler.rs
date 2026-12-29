@@ -863,14 +863,14 @@ fn extract_params(
                 .or_else(|| {
                     inferred.get(i).filter(|ty: &&Type| {
                         portal.parameter_format.is_binary(i)
+                            || is_exact_numeric(ty)
                             || matches!(
                                 **ty,
-                                Type::FLOAT4
+                                Type::TEXT
+                                    | Type::VARCHAR
+                                    | Type::BPCHAR
+                                    | Type::FLOAT4
                                     | Type::FLOAT8
-                                    | Type::NUMERIC
-                                    | Type::INT2
-                                    | Type::INT4
-                                    | Type::INT8
                             )
                     })
                 })
@@ -1318,23 +1318,26 @@ async fn plan_for_describe(
 
     let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
 
-    // Float widths affect expressions and the types of other parameters,
-    // so the planner needs them before computing the projection schema.
-    let mut declared_floats = InferredTypes::new();
+    // A declared operand can constrain an undeclared sibling during Describe.
+    let mut declared_types = InferredTypes::new();
 
     for (i, ty) in statement.parameter_types.iter().enumerate() {
         let ty = match ty {
+            Some(Type::INT2) => DataType::Int16,
+            Some(Type::INT4) => DataType::Int32,
+            Some(Type::INT8) => DataType::Int64,
+            Some(Type::TEXT | Type::VARCHAR | Type::BPCHAR) => DataType::Utf8,
             Some(Type::FLOAT4) => DataType::Float32,
             Some(Type::FLOAT8) => DataType::Float64,
             _ => continue,
         };
 
-        declared_floats.insert(i + 1, ty);
+        declared_types.insert(i + 1, ty);
     }
 
     let planner = QueryPlanner::new(catalog_manager)
         .for_describe()
-        .with_parameter_types(declared_floats);
+        .with_parameter_types(declared_types);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;
 

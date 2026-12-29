@@ -5,7 +5,7 @@
 //! them go to one directory, which belongs to the statement.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arneb_common::error::ConnectorError;
@@ -17,6 +17,7 @@ use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::{stream, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 use parquet::arrow::arrow_writer::{ArrowWriter, ArrowWriterOptions};
@@ -27,9 +28,10 @@ use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescriptor, Type};
 
 use crate::datasource::resolve;
-use crate::manifest::{minimal_twos_complement, ColumnStats};
+use crate::manifest::{minimal_twos_complement, ColumnStats, PartitionValue};
 use crate::manifest_writer::NewDataFile;
 use crate::metadata::{IcebergField, IcebergType};
+use crate::partition::Partitioning;
 use crate::prune::after_prefix;
 
 /// How large the writer lets things grow.
@@ -47,6 +49,13 @@ struct Limits {
     part_bytes: usize,
     /// Parts of a file uploaded at the same time.
     parts: usize,
+    /// Files open at the same time, one for each partition.
+    open_files: usize,
+    /// Memory for all of them.
+    open_bytes: usize,
+    /// How often a partition may get another file because its last one had
+    /// to make room.
+    reopened: usize,
 }
 
 impl Default for Limits {
@@ -58,6 +67,9 @@ impl Default for Limits {
             min_row_group_bytes: MIB,
             part_bytes: 8 * MIB,
             parts: 4,
+            open_files: 100,
+            open_bytes: 512 * MIB,
+            reopened: 1000,
         }
     }
 }
@@ -65,6 +77,9 @@ impl Default for Limits {
 /// Characters of a string that a bound keeps, as Iceberg's default metrics
 /// mode does.
 const BOUND_CHARS: usize = 16;
+
+/// Files completed at the same time.
+const CLOSING: usize = 8;
 
 fn failed(uri: &str, e: impl std::fmt::Display) -> ConnectorError {
     ConnectorError::WriteError(format!("cannot write '{uri}': {e}"))
@@ -284,6 +299,7 @@ fn describe(
     bytes: usize,
     footer: &ParquetMetaData,
     fields: &[IcebergField],
+    partition: Vec<PartitionValue>,
 ) -> NewDataFile {
     let groups = footer.row_groups();
     let column_stats = fields
@@ -335,6 +351,7 @@ fn describe(
             .filter_map(|g| g.columns().first())
             .map(|c| c.dictionary_page_offset().unwrap_or(c.data_page_offset()))
             .collect(),
+        partition,
     }
 }
 
@@ -443,9 +460,21 @@ struct OpenFile {
     uri: String,
     encoder: ArrowWriter<Vec<u8>>,
     upload: Upload,
+    /// When it last got rows, in batches.
+    used: u64,
 }
 
 impl OpenFile {
+    async fn write(&mut self, batch: &RecordBatch, limits: Limits) -> Result<(), ConnectorError> {
+        self.encoder
+            .write(batch)
+            .map_err(|e| failed(&self.uri, e))?;
+        if self.encoder.in_progress_size() >= limits.row_group_bytes {
+            self.encoder.flush().map_err(|e| failed(&self.uri, e))?;
+        }
+        self.drain().await
+    }
+
     /// Hands what the encoder has finished to the upload.
     async fn drain(&mut self) -> Result<(), ConnectorError> {
         // Only taken, never written to: the encoder counts its bytes itself.
@@ -457,20 +486,58 @@ impl OpenFile {
         pushed.map_err(|e| failed(&self.uri, e))
     }
 
+    /// Waits for the upload, then closes the row group unless it is tiny.
+    async fn shrink(&mut self, limits: Limits) -> Result<(), ConnectorError> {
+        let settled = self.upload.settle().await;
+        settled.map_err(|e| failed(&self.uri, e))?;
+        if self.encoder.in_progress_size() >= limits.min_row_group_bytes {
+            self.encoder.flush().map_err(|e| failed(&self.uri, e))?;
+            self.drain().await?;
+            let settled = self.upload.settle().await;
+            settled.map_err(|e| failed(&self.uri, e))?;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        self.encoder.bytes_written() + self.encoder.in_progress_size()
+    }
+
     fn memory(&self) -> usize {
         self.encoder.memory_size() + self.encoder.inner().capacity() + self.upload.memory()
     }
+
+    /// Ends the file, which has the rows of `partition`.
+    async fn close(
+        mut self,
+        partition: Vec<PartitionValue>,
+        fields: &[IcebergField],
+    ) -> Result<NewDataFile, ConnectorError> {
+        let footer = self.encoder.finish().map_err(|e| failed(&self.uri, e))?;
+        self.drain().await?;
+        let bytes = self.encoder.bytes_written();
+        let OpenFile { uri, upload, .. } = self;
+        upload.finish().await.map_err(|e| failed(&uri, e))?;
+        Ok(describe(uri, bytes, &footer, fields, partition))
+    }
 }
 
-/// Writes a table's rows to Parquet files (zstd) in one directory.
+/// Writes a table's rows to Parquet files (zstd) in one directory, a file
+/// for each partition or more.
 pub struct IcebergDataWriter {
     schema: FileSchema,
+    partitioning: Partitioning,
     limits: Limits,
     store: Arc<dyn ObjectStore>,
     /// The directory, as a URI and in the store.
     directory: (String, ObjectPath),
     memory: MemoryReservation,
-    open: Option<OpenFile>,
+    /// The files that take rows, by partition.
+    open: HashMap<Vec<PartitionValue>, OpenFile>,
+    /// Partitions whose file was closed to make room for others.
+    evicted: HashSet<Vec<PartitionValue>>,
+    reopened: usize,
+    batches: u64,
     /// Every file this writer has begun.
     begun: Vec<ObjectPath>,
     done: Vec<NewDataFile>,
@@ -480,27 +547,32 @@ impl IcebergDataWriter {
     /// A writer of files into `directory` (a URI). `fields` are the table's
     /// columns, and those of the batches, in order. Fails for a column whose
     /// type cannot be written.
-    pub fn new(
+    pub(crate) fn new(
         storage: &StorageRegistry,
         directory: &str,
         fields: &[IcebergField],
+        partitioning: Partitioning,
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> Result<Self, ConnectorError> {
         let directory = directory.trim_end_matches('/');
         let (store, path) = resolve(storage, directory)?;
         Ok(Self {
             schema: FileSchema::new(fields)?,
+            partitioning,
             limits: Limits::default(),
             store,
             directory: (directory.to_owned(), path),
             memory: MemoryConsumer::new("IcebergDataWriter").register(Arc::clone(memory_pool)),
-            open: None,
+            open: HashMap::new(),
+            evicted: HashSet::new(),
+            reopened: 0,
+            batches: 0,
             begun: Vec::new(),
             done: Vec::new(),
         })
     }
 
-    fn open(&mut self) -> Result<OpenFile, ConnectorError> {
+    fn begin(&mut self) -> Result<OpenFile, ConnectorError> {
         let name = format!("{}.parquet", uuid::Uuid::new_v4());
         let uri = format!("{}/{name}", self.directory.0);
         let path = self.directory.1.clone().join(name.as_str());
@@ -529,69 +601,108 @@ impl IcebergDataWriter {
                 parts: None,
                 held: 0,
             },
+            used: 0,
         })
     }
 
-    /// Reserves the memory in use. When there is not enough, first waits for
-    /// the upload, then closes the row group. What is left is small and in
-    /// use either way, so it is recorded even past the limit.
-    async fn reserve(&mut self, file: &mut OpenFile) -> Result<(), ConnectorError> {
-        if self.memory.try_resize(file.memory()).is_ok() {
-            return Ok(());
-        }
-        file.upload
-            .settle()
-            .await
-            .map_err(|e| failed(&file.uri, e))?;
-        if self.memory.try_resize(file.memory()).is_ok() {
-            return Ok(());
-        }
-        if file.encoder.in_progress_size() >= self.limits.min_row_group_bytes {
-            file.encoder.flush().map_err(|e| failed(&file.uri, e))?;
-            file.drain().await?;
-            file.upload
-                .settle()
-                .await
-                .map_err(|e| failed(&file.uri, e))?;
-        }
-        let used = file.memory();
-        if self.memory.try_resize(used).is_err() {
-            self.memory.grow(used - self.memory.size());
-        }
-        Ok(())
-    }
-
-    /// Adds `batch` to `file` and returns whether that is full.
+    /// Adds rows of one partition.
     async fn append(
         &mut self,
-        file: &mut OpenFile,
+        partition: Vec<PartitionValue>,
         batch: &RecordBatch,
-    ) -> Result<bool, ConnectorError> {
-        file.encoder
-            .write(batch)
-            .map_err(|e| failed(&file.uri, e))?;
-        if file.encoder.in_progress_size() >= self.limits.row_group_bytes {
-            file.encoder.flush().map_err(|e| failed(&file.uri, e))?;
+    ) -> Result<(), ConnectorError> {
+        if !self.open.contains_key(&partition) {
+            if self.evicted.remove(&partition) {
+                self.reopened += 1;
+                if self.reopened > self.limits.reopened {
+                    return Err(ConnectorError::WriteError(format!(
+                        "the rows go back and forth between too many partitions, which would \
+                         leave the table with very many small files; add an ORDER BY of the \
+                         partition columns to the query (files in '{}')",
+                        self.directory.0
+                    )));
+                }
+            }
+            if self.open.len() >= self.limits.open_files {
+                // Several, as they can be closed at the same time.
+                self.evict(self.limits.open_files.div_ceil(4)).await?;
+            }
+            let file = self.begin()?;
+            self.open.insert(partition.clone(), file);
         }
-        file.drain().await?;
-        let size = file.encoder.bytes_written() + file.encoder.in_progress_size();
-        if size >= self.limits.file_bytes {
-            return Ok(true);
+        let Some(file) = self.open.get_mut(&partition) else {
+            return Ok(());
+        };
+        file.used = self.batches;
+        file.write(batch, self.limits).await?;
+        if file.size() >= self.limits.file_bytes {
+            self.close(vec![partition]).await?;
         }
-        self.reserve(file).await?;
-        Ok(false)
+        Ok(())
     }
 
-    async fn close(&mut self, mut file: OpenFile) -> Result<(), ConnectorError> {
-        let footer = file.encoder.finish().map_err(|e| failed(&file.uri, e))?;
-        file.drain().await?;
-        let bytes = file.encoder.bytes_written();
-        let OpenFile { uri, upload, .. } = file;
-        upload.finish().await.map_err(|e| failed(&uri, e))?;
-        self.memory.free();
-        self.done
-            .push(describe(uri, bytes, &footer, &self.schema.fields));
+    /// Closes the `count` files that have not got rows for the longest time.
+    async fn evict(&mut self, count: usize) -> Result<(), ConnectorError> {
+        let mut files: Vec<_> = self.open.iter().map(|(p, f)| (f.used, p)).collect();
+        files.sort_unstable_by_key(|(used, _)| *used);
+        let oldest: Vec<_> = files
+            .into_iter()
+            .take(count)
+            .map(|(_, partition)| partition.clone())
+            .collect();
+        self.evicted.extend(oldest.iter().cloned());
+        self.close(oldest).await
+    }
+
+    async fn close(&mut self, partitions: Vec<Vec<PartitionValue>>) -> Result<(), ConnectorError> {
+        let files: Vec<_> = partitions
+            .into_iter()
+            .filter_map(|p| self.open.remove_entry(&p))
+            .collect();
+        let fields = &self.schema.fields;
+        let closing = files
+            .into_iter()
+            .map(|(partition, file)| file.close(partition, fields));
+        let done: Vec<_> = stream::iter(closing)
+            .buffer_unordered(CLOSING)
+            .try_collect()
+            .await?;
+        self.done.extend(done);
         Ok(())
+    }
+
+    /// Reserves the memory in use. When there is not enough, the largest
+    /// files close their row groups and, but for the last one, end. What is
+    /// left is small and in use either way, so it is recorded even past the
+    /// limit.
+    async fn reserve(&mut self) -> Result<(), ConnectorError> {
+        loop {
+            let used: usize = self.open.values().map(OpenFile::memory).sum();
+            if used <= self.limits.open_bytes && self.memory.try_resize(used).is_ok() {
+                return Ok(());
+            }
+            let only = self.open.len() == 1;
+            let largest = self.open.iter_mut().max_by_key(|(_, f)| f.memory());
+            let Some((partition, file)) = largest else {
+                return Ok(());
+            };
+            let before = file.memory();
+            file.shrink(self.limits).await?;
+            // Not worth another look at all of them.
+            if file.memory() <= before / 2 {
+                continue;
+            }
+            if only {
+                let used = file.memory();
+                if self.memory.try_resize(used).is_err() {
+                    self.memory.grow(used - self.memory.size());
+                }
+                return Ok(());
+            }
+            let partition = partition.clone();
+            self.evicted.insert(partition.clone());
+            self.close(vec![partition]).await?;
+        }
     }
 }
 
@@ -601,27 +712,21 @@ impl TableWriter for IcebergDataWriter {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let batch = self
+        let parts = self
             .schema
             .conform(&batch)
+            .and_then(|batch| self.partitioning.split(batch))
             .map_err(|e| failed(&self.directory.0, e))?;
-        let mut file = match self.open.take() {
-            Some(file) => file,
-            None => self.open()?,
-        };
-        let full = self.append(&mut file, &batch).await;
-        if matches!(full, Ok(true)) {
-            return self.close(file).await;
+        self.batches += 1;
+        for (partition, rows) in parts {
+            self.append(partition, &rows).await?;
         }
-        // Kept after an error too, for `abort` to end its upload.
-        self.open = Some(file);
-        full.map(|_| ())
+        self.reserve().await
     }
 
     async fn finish(mut self: Box<Self>) -> Result<Vec<WrittenFile>, ConnectorError> {
-        if let Some(file) = self.open.take() {
-            self.close(file).await?;
-        }
+        self.close(self.open.keys().cloned().collect()).await?;
+        self.memory.free();
         std::mem::take(&mut self.done)
             .into_iter()
             .map(|file| {
@@ -635,7 +740,7 @@ impl TableWriter for IcebergDataWriter {
     }
 
     async fn abort(mut self: Box<Self>) {
-        if let Some(file) = self.open.take() {
+        for (_, file) in self.open.drain() {
             file.upload.abort().await;
         }
         for path in &self.begun {

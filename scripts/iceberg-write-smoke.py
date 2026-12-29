@@ -31,6 +31,7 @@ Environment:
 import concurrent.futures
 import http.server
 import os
+import re
 import shlex
 import signal
 import socket
@@ -310,6 +311,78 @@ def creating(arneb):
     check("a table made empty takes rows", trino("SELECT sum(id) FROM made_empty"), ["3"])
 
 
+# Each list is the partitioning of one table; between them every transform
+# meets every type it takes.
+PARTITIONINGS = """
+r, d | b, i, d9, tz | d18, day, ts, s | d38, bin | bucket(i, 3), bucket(d9, 3), bucket(day, 3)
+bucket(ts, 3), bucket(tz, 3), bucket(s, 3) | bucket(d38, 3), bucket(bin, 3), bucket(u, 3)
+bucket(d18, 3), truncate(i, 16), truncate(d9, 9), truncate(s, 3) | truncate(d38, 9), truncate(bin, 1)
+year(day), year(ts), year(tz) | month(day), month(ts), month(tz) | day(day), day(ts), day(tz) | hour(ts), hour(tz)
+"""
+
+
+def partitioning(arneb):
+    tables = [t for line in PARTITIONINGS.strip().splitlines() for t in line.split(" | ")]
+    # A split outside parentheses.
+    fields = [re.split(r", (?![^(]*\))", table) for table in tables]
+    make = []
+    for n, by in enumerate(fields):
+        by = ", ".join(f"'{f}'" for f in by)
+        for name in ("theirs", "ours"):
+            make.append(
+                f"DROP TABLE IF EXISTS {name}_{n}; CREATE TABLE {name}_{n} "
+                f"WITH (partitioning = ARRAY[{by}]) AS SELECT * FROM src WITH NO DATA"
+            )
+        make.append(f"INSERT INTO theirs_{n} SELECT * FROM src")
+    trino("; ".join(make))
+    for n in range(len(fields)):
+        arneb.sql(f"INSERT INTO lake.smoke.ours_{n} SELECT * FROM lake.smoke.src")
+    # The values Trino gives the same rows, and what it finds by them.
+    partitions = "SELECT partition, record_count FROM"
+    # But Trino 484 makes 0.0 of an infinity, and does not find the row again.
+    finite = "WHERE NOT is_infinite(partition.r) AND NOT is_infinite(partition.d)"
+    different = []
+    for n in range(len(fields)):
+        ours, theirs = (f'{partitions} "{name}_{n}$partitions"' for name in ("ours", "theirs"))
+        query = f"({ours} {finite} EXCEPT {theirs})"
+        if n:
+            query = f"({ours} EXCEPT {theirs}) UNION ALL ({theirs} EXCEPT {ours})"
+        different.append(f"SELECT count(*) FROM ({query})")
+    different = trino("; ".join(different))
+    for by, count in zip(fields, different, strict=True):
+        check(f"partition values equal Trino's: {', '.join(by)}", count, "0")
+    # Constants, by which Trino skips manifests and files.
+    rows = re.findall(r"^\((\d), (.*?)\)[,;]$", TYPES, re.DOTALL | re.MULTILINE)
+    for n in ("1", "2"):
+        values = re.split(r",\s+", dict(rows)[n])
+        where = " AND ".join(f"{c} = {v}" for c, v in zip(COLUMNS, values, strict=True))
+        found = trino("; ".join(f"SELECT id FROM ours_{t} WHERE {where}" for t in range(len(fields))))
+        check(f"Trino finds row {n} in its partitions", found, [n] * len(fields))
+    got = spark(NO_VECTORS, "SELECT " + " + ".join(
+        f"(SELECT count(*) FROM ours_{n} WHERE id < 9)" for n in range(len(fields))))
+    check("Spark reads partitions", got[-1:], [str(4 * len(fields))])
+
+    # A spec that changed: old files keep theirs, new ones follow the new.
+    trino("ALTER TABLE ours_0 SET PROPERTIES partitioning = ARRAY['bucket(s, 4)']")
+    arneb.sql("INSERT INTO lake.smoke.ours_0 SELECT * FROM lake.smoke.src")
+    trino("DELETE FROM ours_0 WHERE id = 1")
+    check("a changed partitioning", trino("SELECT count(*), sum(id) FROM ours_0"), ['6","18'])
+    check("read by Arneb", arneb.sql("SELECT count(*), sum(id) FROM lake.smoke.ours_0"), "6|18")
+    trino("ALTER TABLE ours_0 EXECUTE optimize")
+    check("compacted", trino("SELECT count(*), sum(id) FROM ours_0"), ['6","18'])
+
+    # More partitions than files can be open.
+    trino("DROP TABLE IF EXISTS many; CREATE TABLE many (n bigint, m bigint) WITH (partitioning = ARRAY['m'])")
+    numbers = "SELECT a.n * 1000 + b.n * 100 + c.n * 10 + d.n AS n FROM " + ", ".join(
+        f"(VALUES {', '.join(f'({v})' for v in range(10))}) {t}(n)" for t in "abcd"
+    )
+    many = f"INSERT INTO lake.smoke.many SELECT n, n % 2000 AS m FROM ({numbers}) t"
+    arneb.sql(many + " ORDER BY m")
+    files = 'SELECT count(*), sum(record_count) FROM "many$files"'
+    check("rows in order make one file a partition", trino(files), ['2000","10000'])
+    arneb.refuses(many, "ORDER BY")
+
+
 def taking_turns(arneb):
     spark(
         "DROP TABLE IF EXISTS turns",
@@ -337,11 +410,11 @@ def refusals(arneb):
     arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT and")
     trino(
         "DROP TABLE IF EXISTS nested; CREATE TABLE nested (n bigint, r row(a bigint));"
-        "DROP TABLE IF EXISTS parted; CREATE TABLE parted (n bigint) "
-        "WITH (partitioning = ARRAY['n'])"
+        "DROP TABLE IF EXISTS parted; CREATE TABLE parted (u uuid) "
+        "WITH (partitioning = ARRAY['u'])"
     )
     arneb.refuses("INSERT INTO lake.smoke.nested VALUES (1)", "column 'r'")
-    arneb.refuses("INSERT INTO lake.smoke.parted VALUES (1)", "partitioned")
+    arneb.refuses("INSERT INTO lake.smoke.parted SELECT u FROM lake.smoke.src", "partition field")
     check("refused tables are unchanged", trino("SELECT count(*) FROM nested"), ["0"])
 
 
@@ -481,7 +554,7 @@ def main():
     # time.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
-            pool.submit(on_server, REST, same_values, creating),
+            pool.submit(on_server, REST, same_values, creating, partitioning),
             pool.submit(on_server, REST, taking_turns, refusals),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),

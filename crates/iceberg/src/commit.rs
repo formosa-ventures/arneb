@@ -9,7 +9,7 @@
 //! A new table is staged first and comes into being with its rows, in one
 //! commit that requires that no table has its name.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arneb_common::error::ConnectorError;
@@ -26,6 +26,7 @@ use crate::manifest_writer::{
     ManifestListEntry, ManifestListInfo, NewDataFile,
 };
 use crate::metadata::IcebergField;
+use crate::partition::Partitioning;
 use crate::rest::{CommitAnswer, RestClient};
 
 /// Requests after the first one.
@@ -161,10 +162,13 @@ impl TableState {
             .map_err(|e| ConnectorError::ReadError(format!("invalid Iceberg schema: {e}")))
     }
 
-    pub(crate) fn is_partitioned(&self) -> bool {
-        self.partition_spec()
-            .and_then(|spec| spec["fields"].as_array())
-            .is_some_and(|fields| !fields.is_empty())
+    /// The partition spec that rows are written with. The error says why
+    /// that is not possible.
+    pub(crate) fn partitioning(&self, columns: &[IcebergField]) -> Result<Partitioning, String> {
+        let spec = self
+            .partition_spec()
+            .ok_or("its metadata has no default partition spec")?;
+        Partitioning::new(spec, columns)
     }
 
     /// The state without the snapshots that a commit on it does not need.
@@ -585,14 +589,14 @@ impl<'a> Attempt<'a> {
             None => format!("{}/metadata", base.location.trim_end_matches('/')),
         };
 
+        let info = ManifestInfo {
+            snapshot_id: self.snapshot_id,
+            schema: base.schema().ok_or_else(|| missing("current schema"))?,
+            partition_spec: spec,
+        };
         let (manifest, manifest_length) = match &self.manifest {
             Some(written) => written.clone(),
             None => {
-                let info = ManifestInfo {
-                    snapshot_id: self.snapshot_id,
-                    schema: base.schema().ok_or_else(|| missing("current schema"))?,
-                    partition_spec: spec,
-                };
                 let bytes = write_manifest(&info, files)?;
                 let written = (format!("{directory}/{}-m0.avro", self.name), bytes.len());
                 self.manifest = Some(written.clone());
@@ -610,7 +614,7 @@ impl<'a> Attempt<'a> {
         let mut entries = vec![ManifestListEntry::of_append(
             manifest,
             manifest_length,
-            i32::try_from(base.default_spec_id).map_err(|_| missing("usable partition spec"))?,
+            &info,
             files,
             &list,
         )?];
@@ -707,6 +711,11 @@ fn summary(
     for (name, count) in added {
         summary.insert(format!("added-{name}"), count.to_string());
     }
+    let partitions: HashSet<_> = files.iter().map(|f| &f.partition).collect();
+    summary.insert(
+        "changed-partition-count".to_owned(),
+        partitions.len().to_string(),
+    );
     let unchanged = ["delete-files", "position-deletes", "equality-deletes"].map(|n| (n, 0));
     for (name, count) in added.into_iter().chain(unchanged) {
         let key = format!("total-{name}");

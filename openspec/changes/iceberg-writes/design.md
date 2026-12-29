@@ -58,7 +58,8 @@ so a different schema ID there fails the statement.
 
 ### D3. Refuse what cannot be written faithfully, before writing a file
 
-- A format version other than 2; a partitioned default spec (until D10).
+- A format version other than 2; a default partition spec with a transform
+  Arneb does not know, or one on a `uuid` column itself (D10).
 - Columns Arneb hides (`time`, nested types): they would become `NULL`
   without the user knowing.
 - `write.format.default` other than Parquet.
@@ -167,6 +168,16 @@ and closes the least recently used one beyond that. Two `apache-avro` 0.23
 quirks (checked with a small program) must be handled for partition values:
 it drops `adjust-to-utc` on timestamps and writes `precision` and `scale`
 twice on decimals. It keeps `field-id`, `element-id` and `logicalType: map`.
+So Arneb writes the header of the Avro files itself, with the schema as is.
+
+A partition whose file was closed to make room gets another one, at most 1,000
+times in a statement. After that the statement fails and asks for an `ORDER BY`:
+rows in random order over thousands of partitions would make a file for every
+few rows.
+
+Readers disagree on the order of `uuid` values (signed or unsigned), so a
+manifest list summary that is right for one would make another skip rows.
+Tables partitioned by the identity of a `uuid` column are refused.
 
 ### D11. Hive Metastore last
 

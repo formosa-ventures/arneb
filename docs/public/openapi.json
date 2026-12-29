@@ -468,6 +468,14 @@
             "minimum": 0,
             "type": "integer"
           },
+          "ssl_mode": {
+            "description": "`postgresql`, `mysql`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`.",
+            "type": "string"
+          },
+          "ssl_root_cert": {
+            "description": "`postgresql`, `mysql`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's.",
+            "type": "string"
+          },
           "storage": {
             "type": "object"
           },

@@ -45,15 +45,15 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 7. Worker-side writes
 
-- [ ] 7.1 `TableWriter` plan node (`writes_data()` is true), fragmenter, worker execution
+- [ ] 7.1 `TableWriter` plan node (`writes_data()` is true), fragmenter with redistribution by partition, worker execution
 - [ ] 7.2 Fault tests that kill a worker; SF30 write numbers (Tier 3)
 
 ## 8. Partitioned tables
 
-- [ ] 8.1 Partition values for every transform the reader knows; partition summaries in the manifest list
-- [ ] 8.2 Bounded open files; redistribution by partition
-- [ ] 8.3 Avro partition schema for timestamps and decimals (D10)
-- [ ] 8.4 Tests: partition values equal Trino's
+- [x] 8.1 Partition values for every transform the reader knows; partition summaries in the manifest list
+- [x] 8.2 Bounded open files (redistribution by partition comes with the workers, section 7)
+- [x] 8.3 Avro partition schema for timestamps and decimals (D10)
+- [x] 8.4 Tests: partition values equal Trino's
 
 ## 9. CREATE TABLE and DROP TABLE
 

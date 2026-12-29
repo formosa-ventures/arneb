@@ -41,3 +41,17 @@ of storage as the table.
 #### Scenario: Local file in a remote log
 - **WHEN** the log of a table in an object store names a `file://` path
 - **THEN** the query fails
+
+### Requirement: Skipping files
+A data file SHALL NOT be opened when its partition values or statistics in the
+log show that no row of it passes the scan's filters. A file SHALL be read when
+the log does not settle that.
+
+#### Scenario: Partition value
+- **WHEN** a query filters on a value of a partition column
+- **THEN** only files with that partition value are opened
+
+#### Scenario: Timestamp cut to milliseconds
+- **WHEN** the highest value in the statistics is below the real one because it
+  was cut to milliseconds, and a query looks for the real one
+- **THEN** the row is found

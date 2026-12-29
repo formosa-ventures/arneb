@@ -15,6 +15,8 @@ use arneb_common::types::{ColumnInfo, DataType, TimeUnit};
 pub(crate) struct DeltaColumn {
     pub info: ColumnInfo,
     pub place: Place,
+    /// Its name in the log's partition values and statistics.
+    pub physical_name: String,
 }
 
 /// Where the values of a column are.
@@ -48,11 +50,11 @@ pub(crate) fn columns(
         };
         let physical_name = field.physical_name(mode).to_string();
         let place = if partition_columns.contains(field.name()) {
-            Place::Partition(physical_name, primitive.clone())
+            Place::Partition(physical_name.clone(), primitive.clone())
         } else if mode == ColumnMappingMode::Id {
             Place::Id(field_id(field)?)
         } else {
-            Place::Named(physical_name)
+            Place::Named(physical_name.clone())
         };
         columns.push(DeltaColumn {
             info: ColumnInfo {
@@ -61,6 +63,7 @@ pub(crate) fn columns(
                 nullable: field.is_nullable(),
             },
             place,
+            physical_name,
         });
     }
     Ok((columns, skipped))

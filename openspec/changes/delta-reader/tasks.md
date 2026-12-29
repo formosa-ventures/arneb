@@ -16,8 +16,13 @@
 
 - [x] 3.1 `docs/connectors/delta.md`, overview, sidebar, configuration, README, CLAUDE.md
 
+## 4. Skipping files
+
+- [x] 4.1 By partition values, with `ConstantColumns` (as Hive tables)
+- [x] 4.2 By the log's statistics; the range logic of Iceberg moved to `arneb_execution::ValueRange`
+- [x] 4.3 Tests: a skipped file is not opened, and no row of the fixtures is lost
+
 ## Later
 
-- [ ] Skip files by partition values and `stats`
 - [ ] Delta tables in a Hive Metastore (`spark.sql.sources.provider=delta`)
 - [ ] `read_delta('path')`

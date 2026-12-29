@@ -2,12 +2,17 @@
 //! transaction log.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use delta_kernel::engine_data::TypedGetData as _;
+use delta_kernel::expressions::ColumnName;
 use delta_kernel::scan::state::{DvInfo, ScanFile};
+use delta_kernel::schema::DataType as DeltaType;
 use delta_kernel::snapshot::Snapshot as KernelSnapshot;
 use delta_kernel::table_features::ColumnMappingMode;
-use delta_kernel::{Engine, KernelError};
+use delta_kernel::{
+    Engine, FilteredRowVisitor, GetData, KernelError, KernelResult, RowIndexIterator,
+};
 use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use object_store::path::Path as ObjectPath;
@@ -40,6 +45,36 @@ pub(crate) struct DataFile {
     /// Size of the file and rows in it that are not deleted, from the log.
     size: u64,
     rows: Option<u64>,
+    /// Statistics of its columns, JSON as the log has it.
+    pub stats: Option<Box<str>>,
+}
+
+/// Collects the statistics of files by path. The kernel only gives the row
+/// count of them with a [`ScanFile`].
+#[derive(Default)]
+struct StatsVisitor(HashMap<String, Box<str>>);
+
+impl FilteredRowVisitor for StatsVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DeltaType]) {
+        static NAMES: LazyLock<[ColumnName; 2]> =
+            LazyLock::new(|| [ColumnName::new(["path"]), ColumnName::new(["stats"])]);
+        (NAMES.as_slice(), &[DeltaType::STRING, DeltaType::STRING])
+    }
+
+    fn visit_filtered<'a>(
+        &mut self,
+        getters: &[&'a dyn GetData<'a>],
+        rows: RowIndexIterator<'_>,
+    ) -> KernelResult<()> {
+        for row in rows {
+            let path: Option<String> = getters[0].get_opt(row, "path")?;
+            let stats: Option<String> = getters[1].get_opt(row, "stats")?;
+            if let Some((path, stats)) = path.zip(stats) {
+                self.0.insert(path, stats.into());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn read_error(e: KernelError) -> ConnectorError {
@@ -146,9 +181,11 @@ impl Snapshot {
             // Checks the protocol for reading, too.
             let scan = kernel.scan_builder().build().map_err(read_error)?;
             let mut found: Vec<ScanFile> = Vec::new();
+            let mut stats = StatsVisitor::default();
             for part in scan.scan_metadata(engine.as_ref()).map_err(read_error)? {
+                let part = part.map_err(read_error)?;
+                stats.visit_rows_of(&part.scan_files).map_err(read_error)?;
                 found = part
-                    .map_err(read_error)?
                     .visit_scan_files(found, |files, file| files.push(file))
                     .map_err(read_error)?;
             }
@@ -158,7 +195,10 @@ impl Snapshot {
             found.sort_by(|a, b| a.path.cmp(&b.path));
             found
                 .into_iter()
-                .map(|file| DataFile::new(file, &root, &storage, &location))
+                .map(|file| {
+                    let stats = stats.0.remove(&file.path);
+                    DataFile::new(file, stats, &root, &storage, &location)
+                })
                 .collect()
         })
         .await
@@ -186,6 +226,7 @@ impl Snapshot {
 impl DataFile {
     fn new(
         file: ScanFile,
+        stats: Option<Box<str>>,
         root: &Url,
         storage: &StorageRegistry,
         table: &StorageUri,
@@ -220,6 +261,7 @@ impl DataFile {
                 .stats
                 .map(|s| s.num_records.saturating_sub(deleted.unwrap_or(0))),
             deleted: file.dv_info,
+            stats,
         })
     }
 

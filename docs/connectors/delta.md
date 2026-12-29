@@ -56,6 +56,23 @@ A table that needs any other reader feature is refused with an error naming the
 feature. That includes tables whose commits a catalog manages
 (`catalogManaged`).
 
+## Skipping Files
+
+A file is not opened when the log shows that none of its rows can pass the
+query's filters, or match the keys of a join (dynamic filters). Two things are
+used:
+
+- the **partition values**, with any filter that only needs partition columns
+- the **statistics** (lowest and highest value, number of NULLs), with
+  comparisons to constants, `BETWEEN`, `IN`, `IS NULL` and `IS NOT NULL`
+
+Lowest and highest values are not used for `REAL`, `DOUBLE`, or `DECIMAL` with
+more than 15 digits, since what writers record is not exact for them. A string
+of 32 characters or more is not used as the highest value: Spark cuts them
+there. `RUST_LOG=arneb_delta=debug` logs each file that is skipped.
+
+In files that are read, row groups are skipped by their own Parquet statistics.
+
 ## Types
 
 | Delta | Arneb |
@@ -79,8 +96,6 @@ as UTC. Spark writes such values in its session's time zone unless
 
 - Read-only: no `INSERT`, `DELETE` or `CREATE TABLE`.
 - Only the latest version can be read.
-- Files are not skipped by partition values or by the statistics in the log
-  yet. Row groups are skipped by their own Parquet statistics.
 - Tables in a Hive Metastore or Unity Catalog are not found by name.
 - A shallow clone can be read if its files are in the same kind of storage as
   the clone, with the same credentials.

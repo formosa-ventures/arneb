@@ -172,6 +172,39 @@ impl DataType {
     }
 }
 
+impl DataType {
+    /// Whether this is a map, or an array or struct with a map in it.
+    pub fn contains_map(&self) -> bool {
+        match self {
+            DataType::Map(..) => true,
+            DataType::List(element) => element.contains_map(),
+            DataType::Struct(fields) => fields.iter().any(|(_, t)| t.contains_map()),
+            _ => false,
+        }
+    }
+}
+
+/// The position of the struct field that `name` means among `fields`: the one
+/// spelled like it, else the only one that is equal ignoring case. `None` if
+/// there is none, or several and none is spelled like it.
+pub fn struct_field_position<'a>(
+    fields: impl Iterator<Item = &'a str>,
+    name: &str,
+) -> Option<usize> {
+    let mut any_case = None;
+    let mut several = false;
+    for (position, field) in fields.enumerate() {
+        if field == name {
+            return Some(position);
+        }
+        if field.eq_ignore_ascii_case(name) {
+            several |= any_case.is_some();
+            any_case = Some(position);
+        }
+    }
+    any_case.filter(|_| !several)
+}
+
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

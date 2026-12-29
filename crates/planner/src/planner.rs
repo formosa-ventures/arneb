@@ -289,6 +289,45 @@ impl PlanningContext {
         self.resolve_column(&col_ref.name, &col_ref.qualifier(), location)
     }
 
+    /// [`Self::resolve_column_ref`], or the struct column and its fields that
+    /// `col_ref` names. A dotted name is a column if there is one; only then
+    /// are its last parts taken as fields, as few of them as possible.
+    fn resolve_path(
+        &self,
+        col_ref: &ast::ColumnRef,
+        location: Option<arneb_common::error::Location>,
+    ) -> Result<ColumnPath, PlanError> {
+        let not_found = match self.resolve_column_ref(col_ref, location) {
+            Ok((index, column)) => {
+                return Ok(ColumnPath {
+                    index,
+                    column,
+                    fields: Vec::new(),
+                })
+            }
+            Err(e @ PlanError::ColumnNotFound { .. }) => e,
+            Err(e) => return Err(e),
+        };
+        let mut parts = col_ref.qualifier();
+        parts.push(&col_ref.name);
+        for prefix in (1..parts.len()).rev() {
+            let (qualifier, name) = (&parts[..prefix - 1], parts[prefix - 1]);
+            match self.resolve_column(name, qualifier, location) {
+                Ok((index, column)) if matches!(column.data_type, DataType::Struct(_)) => {
+                    let fields = parts[prefix..].iter().map(|f| f.to_string()).collect();
+                    return Ok(ColumnPath {
+                        index,
+                        column,
+                        fields,
+                    });
+                }
+                Ok(_) | Err(PlanError::ColumnNotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(not_found)
+    }
+
     /// Return all columns as ColumnInfo.
     #[allow(dead_code)]
     fn all_columns(&self) -> Vec<ColumnInfo> {
@@ -304,6 +343,36 @@ impl PlanningContext {
             .filter(|(_, (q, _))| q.as_ref().is_some_and(|q| q.matches(qualifier)))
             .map(|(i, (_, c))| (i, c.clone()))
             .collect()
+    }
+}
+
+/// A column, or a field of a struct column, that a dotted name means.
+struct ColumnPath {
+    index: usize,
+    column: ColumnInfo,
+    /// The fields to take, from the column inwards. Empty for the column.
+    fields: Vec<String>,
+}
+
+impl ColumnPath {
+    #[inline(never)]
+    fn into_expr(self, span: Option<arneb_sql_parser::Span>) -> Result<PlanExpr, PlanError> {
+        let mut expr = PlanExpr::Column {
+            index: self.index,
+            name: self.column.name,
+            span,
+        };
+        let mut data_type = self.column.data_type;
+        for field in self.fields {
+            crate::analyzer::check_get_field(Some(&data_type), &field)?;
+            if let DataType::Struct(fields) = &data_type {
+                data_type = crate::analyzer::struct_field_type(fields, &field)
+                    .cloned()
+                    .unwrap_or(DataType::Null);
+            }
+            expr = PlanExpr::GetField(Box::new((expr, field)));
+        }
+        Ok(expr)
     }
 }
 
@@ -2946,12 +3015,8 @@ impl<'a> QueryPlanner<'a> {
         let node_span = Some(expr.span());
         match expr {
             ast::Expr::Column { col_ref, .. } => {
-                let (index, col_info) = ctx.resolve_column_ref(col_ref, Some(col_ref.span.start))?;
-                Ok(PlanExpr::Column {
-                    index,
-                    name: col_info.name,
-                    span: node_span,
-                })
+                let path = ctx.resolve_path(col_ref, Some(col_ref.span.start))?;
+                path.into_expr(node_span)
             }
             ast::Expr::Literal { value, .. } => Ok(PlanExpr::Literal {
                 value: value.clone(),
@@ -4634,13 +4699,12 @@ fn same_correlation(
     outer_ctx: &PlanningContext,
     inner_ctx: &PlanningContext,
 ) -> bool {
-    fn column_index(expr: &ast::Expr, ctx: &PlanningContext) -> Option<usize> {
+    fn column_index(expr: &ast::Expr, ctx: &PlanningContext) -> Option<(usize, Vec<String>)> {
         let ast::Expr::Column { col_ref, .. } = expr else {
             return None;
         };
-        ctx.resolve_column_ref(col_ref, None)
-            .ok()
-            .map(|(index, _)| index)
+        let path = ctx.resolve_path(col_ref, None).ok()?;
+        Some((path.index, path.fields))
     }
     column_index(&left.0, outer_ctx) == column_index(&right.0, outer_ctx)
         && column_index(&left.1, inner_ctx) == column_index(&right.1, inner_ctx)
@@ -4701,7 +4765,7 @@ fn factor_or_correlations(
 /// of this scope too, not one of the scopes around it.
 fn in_scope(col_ref: &ast::ColumnRef, ctx: &PlanningContext) -> bool {
     !matches!(
-        ctx.resolve_column_ref(col_ref, None),
+        ctx.resolve_path(col_ref, None),
         Err(PlanError::ColumnNotFound { .. })
     )
 }

@@ -93,6 +93,7 @@ impl AnalysisPass for TypeCoercion {
         };
 
         let plan = analyze_plan(plan, &mut coercion)?;
+        super::map_keys::check(&plan)?;
 
         let CoercionContext {
             cast_hints,
@@ -1453,7 +1454,8 @@ fn array_items(array: &PlanExpr) -> Option<Vec<PlanExpr>> {
 }
 
 /// `coerce_expr` for [`PlanExpr::ArrayElement`]: the operand must be an
-/// array (or an untyped NULL) and the index an integer. Out of line so the
+/// array (or an untyped NULL) and the index an integer, or the operand a map
+/// and the index a key of it. Out of line so the
 /// recursive `coerce_expr` frame stays small.
 #[inline(never)]
 #[allow(clippy::boxed_local)]
@@ -1467,9 +1469,13 @@ fn coerce_array_element(
     let index = coerce_expr(index, schema, ctx)?;
     match plan_expr_type(&array, schema) {
         None | Some(DataType::Null) | Some(DataType::List(_)) => {}
+        Some(DataType::Map(key, _)) => {
+            let index = coerce_map_key(index, &key, schema, ctx)?;
+            return Ok(PlanExpr::ArrayElement(Box::new((array, index))));
+        }
         Some(t) => {
             return Err(PlanError::invalid_expression(format!(
-                "cannot subscript type {t} because it is not an array"
+                "cannot subscript type {t} because it is not an array or a map"
             )))
         }
     }
@@ -1484,6 +1490,41 @@ fn coerce_array_element(
         }
     }
     Ok(PlanExpr::ArrayElement(Box::new((array, index))))
+}
+
+/// The subscript of a map with keys of type `key`, in the common type of the
+/// two: `m[3000000000]` on a map with INTEGER keys has no entry, it is no
+/// overflow. The lookup casts the keys to it.
+fn coerce_map_key(
+    index: PlanExpr,
+    key: &DataType,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<PlanExpr, PlanError> {
+    if untyped_parameter_index(&index).is_some() {
+        return record_and_annotate_parameter(index, key, None, ctx);
+    }
+    let Some(found) = plan_expr_type(&index, schema) else {
+        return Ok(index);
+    };
+    if &found == key || found == DataType::Null {
+        return Ok(index);
+    }
+    let site = CoercionSite::Binary {
+        left_is_literal: is_literal_like(&index),
+        right_is_literal: false,
+    };
+    match common_supertype(&found, key, site) {
+        Some(common) if common == found => Ok(index),
+        Some(common) => Ok(PlanExpr::Cast {
+            expr: Box::new(index),
+            data_type: common,
+            span: None,
+        }),
+        None => Err(PlanError::invalid_expression(format!(
+            "subscript of type {found} does not fit a map with keys of type {key}"
+        ))),
+    }
 }
 
 /// `coerce_expr` for [`PlanExpr::GetField`]: checks the field exists in the

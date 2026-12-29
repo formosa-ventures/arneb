@@ -408,9 +408,10 @@ subscripts, field access, untyped literals) and
   5th execution on, and tokio-postgres asks for binary always. Binary
   encodings cover `bool`, `int2`/`int4`/`int8`, `float4`/`float8`,
   `numeric`, `text`/`varchar`/`bpchar`, `bytea`, `date`, `timestamp` and
-  one-dimensional arrays of these. A result column of another type
-  requested in binary is refused with SQLSTATE `0A000` naming the type
-  (multi-dimensional arrays, for example); a binary `timestamp` keeps
+  arrays of these. Structs, maps and arrays of nested values are `json`
+  (see [Nested values in results](/sql/expressions#nested-values-in-results)),
+  whose binary form is its text. A result column of another type
+  requested in binary is refused with SQLSTATE `0A000` naming the type; a binary `timestamp` keeps
   microseconds, as PostgreSQL does. The simple query protocol is always
   text.
 

@@ -3519,8 +3519,9 @@ impl<'a> QueryPlanner<'a> {
             return Ok(None);
         }
 
-        // Folding leaves unary signs intact. Apply each minus separately
-        // because even a double negation can overflow on i64::MIN.
+        // Folding leaves the signs of a cast (`-(1::SMALLINT)`) and of an
+        // overflow (`-` of i64::MIN). Apply each minus separately because
+        // even a double negation can overflow.
         let mut expr = &folded;
         let mut negations = 0;
 

@@ -9,6 +9,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::net::TcpListener;
@@ -22,6 +23,10 @@ use arneb_protocol::{ProtocolConfig, ProtocolServer};
 
 /// User tables in `file.default`.
 const TABLES: usize = 8;
+
+/// `CACHE_TTL` in `src/pg_catalog.rs`: how long a connection reuses a built
+/// catalog.
+const CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct CountingCatalog {
@@ -171,10 +176,13 @@ fn metabase() -> Vec<String> {
 /// `table()` calls while `statements` run on one connection, over the
 /// simple protocol or the extended one (Parse, Describe, Bind, Execute, as
 /// pgJDBC and tokio-postgres send them). Errors are ignored: only the cost
-/// is measured here.
-async fn loads(statements: &[String], extended: bool) -> usize {
+/// is measured here. Also returns the most calls the cache allows in the time
+/// that took: a busy machine can need longer than [`CACHE_TTL`], and then the
+/// catalog is rightly built again.
+async fn loads(statements: &[String], extended: bool) -> (usize, usize) {
     let (port, loads) = server().await;
     let client = connect(port).await;
+    let started = Instant::now();
     for sql in statements {
         if extended {
             let _ = client.query(sql.as_str(), &[]).await;
@@ -182,12 +190,17 @@ async fn loads(statements: &[String], extended: bool) -> usize {
             let _ = client.simple_query(sql).await;
         }
     }
-    loads.load(Ordering::SeqCst)
+    let expired = started.elapsed().as_nanos() / CACHE_TTL.as_nanos();
+    (
+        loads.load(Ordering::SeqCst),
+        TABLES * (1 + expired as usize),
+    )
 }
 
 /// The counts for the reflection and Metabase corpora, printed for the
 /// record (`--nocapture`) and bounded: each corpus, run back to back on one
-/// connection, loads every table at most once per kind of build.
+/// connection, loads every table at most once per kind of build and
+/// [`CACHE_TTL`].
 #[tokio::test]
 async fn reflection_loads_each_table_once() {
     // The Metabase corpus has statements that fall back; hold the counter's
@@ -213,13 +226,13 @@ async fn reflection_loads_each_table_once() {
         metabase.len(),
         attribute_statements(&metabase),
     );
-    for (name, count) in &cases {
-        eprintln!("{name}: table() calls = {count}");
+    for (name, (count, allowed)) in &cases {
+        eprintln!("{name}: table() calls = {count}, allowed = {allowed}");
     }
-    for (name, count) in cases {
+    for (name, (count, allowed)) in cases {
         assert!(
-            count <= TABLES,
-            "{name}: {count} table() calls for {TABLES} tables"
+            count <= allowed,
+            "{name}: {count} table() calls for {TABLES} tables, {allowed} allowed"
         );
     }
 }

@@ -7,10 +7,11 @@
 //! runtime `regclass` conversions the planner emits (`__regclass_name`,
 //! `__regclass_oid`); the privilege check `has_table_privilege`,
 //! `has_any_column_privilege` and `has_schema_privilege` plan to
-//! (`__has_privilege`); and `current_setting`.
+//! (`__has_privilege`). Clients also read server settings and the version
+//! through `current_setting()` and `version()`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arneb_common::error::ExecutionError;
 use arneb_common::pg_oid;
@@ -73,6 +74,7 @@ pub(crate) fn all_pg_catalog_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(RegclassName),
         Arc::new(RegclassOid),
         Arc::new(HasPrivilegeFunction),
+        Arc::new(VersionFunction),
         Arc::new(CurrentSettingFunction),
         Arc::new(CurrentSchemasFunction),
         Arc::new(FormatFunction),
@@ -394,6 +396,42 @@ impl ScalarFunction for CurrentSchemasFunction {
             builder.append(true);
         }
         Ok(Arc::new(builder.finish()))
+    }
+}
+
+#[derive(Debug)]
+struct VersionFunction;
+
+impl ScalarFunction for VersionFunction {
+    fn name(&self) -> &str {
+        "VERSION"
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Utf8)
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        self.invoke(args, 1)
+    }
+
+    fn invoke(&self, args: &[ArrayRef], num_rows: usize) -> Result<ArrayRef, ExecutionError> {
+        // SQLAlchemy parses the PostgreSQL version prefix when connecting.
+        static VERSION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "PostgreSQL {} on {}-{} (Arneb {})",
+                pg_settings::SERVER_VERSION,
+                std::env::consts::ARCH,
+                std::env::consts::OS,
+                env!("CARGO_PKG_VERSION")
+            )
+        });
+
+        check_arity(self.name(), args, 0, 0)?;
+
+        let values = std::iter::repeat_n(VERSION.as_str(), num_rows);
+
+        Ok(Arc::new(StringArray::from_iter_values(values)))
     }
 }
 
@@ -961,6 +999,27 @@ mod tests {
 
     fn ints(values: &[Option<i64>]) -> ArrayRef {
         Arc::new(Int64Array::from(values.to_vec()))
+    }
+
+    #[test]
+    fn version_matches_the_batch_length() {
+        let result = VersionFunction.evaluate(&[]).unwrap();
+        let strings = result.as_any().downcast_ref::<StringArray>().unwrap();
+
+        assert_eq!(strings.len(), 1);
+        assert!(strings
+            .value(0)
+            .ends_with(concat!("(Arneb ", env!("CARGO_PKG_VERSION"), ")")));
+
+        for count in [0, 3] {
+            let batch = VersionFunction.invoke(&[], count).unwrap();
+            let values = batch.as_any().downcast_ref::<StringArray>().unwrap();
+
+            assert_eq!(values.len(), count);
+            assert!(values
+                .iter()
+                .all(|value: Option<&str>| value == Some(strings.value(0))));
+        }
     }
 
     #[test]

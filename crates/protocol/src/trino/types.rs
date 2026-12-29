@@ -243,6 +243,13 @@ pub(crate) fn materialize(array: &ArrayRef) -> ArrayRef {
     }
 }
 
+/// The DOUBLE whose shortest text is that of `v`: 1.1 for the REAL 1.1, as
+/// Trino sends it. Widening would send 1.100000023841858. Reading it back as
+/// REAL gives `v` either way.
+fn shortest_f64(v: f32) -> f64 {
+    v.to_string().parse().unwrap_or(f64::from(v))
+}
+
 fn float_json(v: f64) -> Value {
     if v.is_nan() {
         Value::String("NaN".into())
@@ -355,12 +362,12 @@ pub(crate) fn encode_cell(array: &dyn Array, row: usize) -> Value {
         ArrowType::Float16 => array
             .as_any()
             .downcast_ref::<Float16Array>()
-            .map(|a| float_json(a.value(row).to_f64()))
+            .map(|a| float_json(shortest_f64(a.value(row).to_f32())))
             .unwrap_or(Value::Null),
         ArrowType::Float32 => array
             .as_any()
             .downcast_ref::<Float32Array>()
-            .map(|a| float_json(a.value(row) as f64))
+            .map(|a| float_json(shortest_f64(a.value(row))))
             .unwrap_or(Value::Null),
         ArrowType::Float64 => array
             .as_any()
@@ -500,6 +507,27 @@ mod tests {
         let ty = trino_type_of(&arneb_common::types::DataType::Char(50));
         assert_eq!(ty.display(), "char(50)");
         assert_eq!(ty.jdbc_type_code(), 1);
+    }
+
+    /// The digits Trino sends, and the same REAL once a client narrows it.
+    #[test]
+    fn real_is_sent_with_its_shortest_digits() {
+        for (value, text) in [
+            (1.1f32, "1.1"),
+            (-41.08, "-41.08"),
+            (16_777_216.0, "16777216.0"),
+            (1.5e-7, "1.5e-7"),
+            (f32::MAX, "3.4028235e+38"),
+            (f32::from_bits(1), "1e-45"),
+            (-0.0, "-0.0"),
+        ] {
+            let cell = encode_cell(&Float32Array::from(vec![value]), 0);
+            assert_eq!(cell.to_string(), text);
+            let read = cell.as_f64().unwrap() as f32;
+            assert_eq!(read.to_bits(), value.to_bits(), "{text}");
+        }
+        let cell = encode_cell(&Float32Array::from(vec![f32::NEG_INFINITY]), 0);
+        assert_eq!(cell, json!("-Infinity"));
     }
 
     #[test]

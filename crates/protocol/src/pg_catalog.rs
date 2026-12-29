@@ -304,55 +304,84 @@ const INFO_SCHEMA_TABLES: &[(&str, &[&str])] = &[
 
 const INFORMATION_SCHEMA: &str = "information_schema";
 
-/// Whether `sql` reads one of the provided `pg_catalog` or
-/// `information_schema` tables, so it runs over [`catalog_for`].
-pub(crate) fn references_catalog_tables(sql: &str) -> bool {
-    references_pg_catalog(sql) || references_information_schema(sql)
+/// Declaration order defines fallback priority. Keep `None` last so that
+/// `min` prefers any supported table, regardless of AST traversal order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CatalogFallback {
+    PgType,
+    PgClass,
+    PgAttribute,
+    PgNamespace,
+    PgDatabase,
+    Tables,
+    Columns,
+    Schemata,
+    #[default]
+    None,
 }
 
-/// Whether `sql` names one of [`INFO_SCHEMA_TABLES`]: the word
-/// `information_schema` followed by one of their names, in any quoting
-/// (quotes and dots separate words, as in [`references_pg_catalog`]).
-pub(crate) fn references_information_schema(sql: &str) -> bool {
-    if !sql
-        .as_bytes()
-        .windows(INFORMATION_SCHEMA.len())
-        .any(|w| w.eq_ignore_ascii_case(INFORMATION_SCHEMA.as_bytes()))
-    {
-        return false;
-    }
-    let lower = sql.to_ascii_lowercase();
-    let mut words = lower
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .peekable();
-    while let Some(word) = words.next() {
-        if word == INFORMATION_SCHEMA
-            && words
-                .peek()
-                .is_some_and(|next| INFO_SCHEMA_TABLES.iter().any(|(name, _)| name == next))
-        {
-            return true;
+impl CatalogFallback {
+    fn for_table(name: &str) -> Self {
+        match name {
+            "pg_type" => Self::PgType,
+            "pg_class" => Self::PgClass,
+            "pg_attribute" => Self::PgAttribute,
+            "pg_namespace" => Self::PgNamespace,
+            "pg_database" => Self::PgDatabase,
+            "tables" => Self::Tables,
+            "columns" => Self::Columns,
+            "schemata" => Self::Schemata,
+            _ => Self::None,
         }
     }
-    false
 }
 
-/// Whether `sql` reads one of the provided `pg_catalog` tables.
-pub(crate) fn references_pg_catalog(sql: &str) -> bool {
-    // Every table name starts with `pg_`; most statements have none, so they
-    // skip the lowercase copy and the word split.
-    if !sql
-        .as_bytes()
-        .windows(3)
-        .any(|w| w.eq_ignore_ascii_case(b"pg_"))
-    {
-        return false;
-    }
+/// Catalog selection and fixed-result fallback for one statement.
+#[derive(Default)]
+pub(crate) struct CatalogRead {
+    pub(crate) has_tables: bool,
+    pub(crate) fallback: CatalogFallback,
+    with_columns: bool,
+}
+
+/// Select catalog tables from the original SQL before binding parameters.
+pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
+    let mut read = CatalogRead::default();
     let lower = sql.to_ascii_lowercase();
-    lower
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|word| TABLES.iter().any(|(name, _)| *name == word))
+
+    if !lower.contains("pg_") && !lower.contains(INFORMATION_SCHEMA) {
+        return read;
+    }
+
+    let Ok(references) = arneb_sql_parser::referenced_tables(sql) else {
+        return read;
+    };
+
+    for table in references {
+        let tables = match table.schema.as_deref() {
+            Some(schema) if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) => INFO_SCHEMA_TABLES,
+            Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => TABLES,
+            None => TABLES,
+            _ => continue,
+        };
+
+        let Some((name, _)) = tables
+            .iter()
+            .copied()
+            .find(|(name, _): &(&str, &[&str])| table.table.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+
+        read.has_tables = true;
+        read.with_columns |= matches!(name, "pg_attribute" | "columns");
+
+        if table.schema.is_some() {
+            read.fallback = read.fallback.min(CatalogFallback::for_table(name));
+        }
+    }
+
+    read
 }
 
 /// A `pg_catalog` statement's catalog manager and connectors, built by
@@ -437,16 +466,17 @@ impl CatalogCache {
 /// in force. With a `cache`, a matching entry built less than
 /// [`CACHE_TTL`] ago is reused (see [`CatalogCache`]).
 pub(crate) async fn catalog_for(
-    sql: &str,
+    read: &CatalogRead,
     session: &CatalogManager,
     rules: Option<Arc<AccessRules>>,
     cache: Option<&CatalogCache>,
 ) -> BuiltCatalog {
-    let lower = sql.to_ascii_lowercase();
-    let with_columns = lower.contains("pg_attribute") || lower.contains("columns");
+    let with_columns = read.with_columns;
+
     let Some(cache) = cache else {
         return Arc::new(build(session, with_columns).await);
     };
+
     // Read before building, so a change made while building leaves the
     // entry keyed on the older generation.
     let key = CacheKey {
@@ -468,12 +498,13 @@ pub(crate) async fn catalog_for(
 /// Run `sql` over the `pg_catalog` tables of `session` (its access view).
 pub(crate) async fn run(
     sql: &str,
+    read: &CatalogRead,
     session: &CatalogManager,
     rules: Option<Arc<AccessRules>>,
     cache: Option<&CatalogCache>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> Result<MetadataResponse, ArnebError> {
-    let built = catalog_for(sql, session, rules, cache).await;
+    let built = catalog_for(read, session, rules, cache).await;
     let (catalog_manager, registry) = &*built;
     let (plan, batches) = crate::handler::execute_query_with_limit(
         sql,
@@ -993,13 +1024,95 @@ mod tests {
     }
 
     #[test]
-    fn references_pg_catalog_matches_table_names_only() {
-        // The `pg_` pre-check in `references_pg_catalog` relies on this.
-        assert!(TABLES.iter().all(|(name, _)| name.starts_with("pg_")));
-        assert!(references_pg_catalog("SELECT relname FROM PG_CLASS"));
-        assert!(references_pg_catalog("select * from pg_catalog.pg_type t"));
-        assert!(!references_pg_catalog("SELECT * FROM lineitem"));
-        assert!(!references_pg_catalog("SELECT pg_typeof(x) FROM t"));
+    fn pg_catalog_matches_table_references_only() {
+        let read = catalog_read("SELECT relname FROM PG_CLASS");
+
+        assert!(read.has_tables);
+        assert_eq!(read.fallback, CatalogFallback::None);
+
+        assert_eq!(
+            catalog_read("select * from pg_catalog.pg_type t").fallback,
+            CatalogFallback::PgType
+        );
+
+        for sql in [
+            "SELECT * FROM lineitem",
+            "SELECT pg_typeof(x) FROM t",
+            "SELECT pg_class FROM t",
+            "SELECT 1 AS pg_class",
+            "SELECT * FROM sales.pg_class",
+            "SELECT 'pg_class' FROM t",
+        ] {
+            assert!(!catalog_read(sql).has_tables, "{sql}");
+        }
+    }
+
+    #[test]
+    fn fallback_and_column_loading_use_referenced_tables() {
+        let read =
+            catalog_read("SELECT 'pg_catalog.pg_type', 'columns' FROM pg_class /* pg_attribute */");
+
+        assert_eq!(read.fallback, CatalogFallback::None);
+        assert!(!read.with_columns);
+
+        let read = catalog_read("SELECT * FROM pg_class JOIN pg_attribute ON true");
+
+        assert_eq!(read.fallback, CatalogFallback::None);
+        assert!(read.with_columns);
+
+        let read = catalog_read(
+            r#"SELECT * FROM pg_attribute JOIN "pg_catalog" /* schema */ . "pg_class" ON true"#,
+        );
+
+        assert_eq!(read.fallback, CatalogFallback::PgClass);
+        assert!(read.with_columns);
+    }
+
+    #[test]
+    fn fallback_precedence_is_independent_of_reference_order() {
+        let priority = [
+            ("pg_catalog.pg_type", CatalogFallback::PgType),
+            ("pg_catalog.pg_class", CatalogFallback::PgClass),
+            ("pg_catalog.pg_attribute", CatalogFallback::PgAttribute),
+            ("pg_catalog.pg_namespace", CatalogFallback::PgNamespace),
+            ("pg_catalog.pg_database", CatalogFallback::PgDatabase),
+            ("information_schema.tables", CatalogFallback::Tables),
+            ("information_schema.columns", CatalogFallback::Columns),
+            ("information_schema.schemata", CatalogFallback::Schemata),
+        ];
+
+        for (index, (higher, expected)) in priority.iter().copied().enumerate() {
+            let sql = format!("SELECT * FROM {higher}");
+
+            assert_eq!(catalog_read(&sql).fallback, expected, "{sql}");
+
+            for &(lower, _) in &priority[index + 1..] {
+                for (left, right) in [(higher, lower), (lower, higher)] {
+                    let sql = format!("SELECT * FROM {left} JOIN {right} ON true");
+
+                    assert_eq!(catalog_read(&sql).fallback, expected, "{sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_tables_without_fixed_results_do_not_mask_fallbacks() {
+        for table in ["pg_catalog.pg_roles", "information_schema.key_column_usage"] {
+            let sql = format!("SELECT * FROM {table}");
+            let read = catalog_read(&sql);
+
+            assert!(read.has_tables, "{sql}");
+            assert_eq!(read.fallback, CatalogFallback::None, "{sql}");
+
+            let sql = format!("SELECT * FROM {table} JOIN pg_catalog.pg_class ON true");
+
+            assert_eq!(
+                catalog_read(&sql).fallback,
+                CatalogFallback::PgClass,
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -1010,17 +1123,16 @@ mod tests {
             "select * from INFORMATION_SCHEMA . TABLES",
             "SELECT * FROM file.information_schema.key_column_usage",
         ] {
-            assert!(references_information_schema(sql), "{sql}");
-            assert!(references_catalog_tables(sql), "{sql}");
+            assert!(catalog_read(sql).has_tables, "{sql}");
         }
+
         for sql in [
             "SELECT information_schema._pg_expandarray(ARRAY[1])",
             "SELECT 'information_schema' AS s, columns FROM t",
             "SELECT * FROM information_schema.routines",
             "SELECT * FROM lineitem",
         ] {
-            assert!(!references_information_schema(sql), "{sql}");
+            assert!(!catalog_read(sql).has_tables, "{sql}");
         }
-        assert!(references_catalog_tables("SELECT * FROM pg_class"));
     }
 }

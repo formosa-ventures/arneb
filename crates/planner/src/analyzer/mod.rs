@@ -656,6 +656,7 @@ pub(crate) fn function_return_type(
         | "__JSON_TO_DECIMAL_TEXT"
         | "__JSON_TO_DATE_TEXT"
         | "FORMAT"
+        | "VERSION"
         | "CURRENT_SETTING"
         | "__REGCLASS_NAME" => Some(DataType::Utf8),
         "PG_TABLE_IS_VISIBLE"

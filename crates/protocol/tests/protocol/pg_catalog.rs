@@ -358,6 +358,30 @@ async fn hidden_objects_are_absent() {
 }
 
 #[tokio::test]
+async fn psql_privileges_fallback_lists_relations() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let client = connect(pg_server(None).await).await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+
+    // Reduced from psql 16 \dp. The visitor sees pg_attribute in the
+    // SELECT list before pg_class in the outer FROM clause.
+    let relations = rows(
+        &client,
+        "SELECT c.relname, ARRAY(SELECT a.attacl FROM pg_catalog.pg_attribute a \
+                                 WHERE a.attrelid = c.oid) \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+    )
+    .await;
+
+    let mut names = column(&relations, 1);
+    names.sort_unstable();
+
+    assert_eq!(names, ["nation", "raw", "region"]);
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before + 1);
+}
+
+#[tokio::test]
 async fn statements_the_engine_cannot_run_keep_the_fixed_result() {
     let fallbacks = || {
         let text = arneb_common::metrics::render(&[]);

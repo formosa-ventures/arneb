@@ -1,6 +1,7 @@
 //! Scalar function registry and built-in function implementations.
 
 mod args;
+mod array;
 mod conditional;
 mod date;
 mod json;

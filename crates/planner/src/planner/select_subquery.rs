@@ -547,7 +547,7 @@ impl QueryPlanner<'_> {
                 return;
             }
             let path = inner.resolve_path(c, Some(c.span.start));
-            match path.and_then(&as_column) {
+            match path.and_then(as_column) {
                 Ok((key, info)) => {
                     if !carried.iter().any(|(k, _, _)| *k == key) {
                         carried.push((key, column_expr(c), info));
@@ -660,7 +660,7 @@ impl QueryPlanner<'_> {
             if scope(c) != RefScope::Inner {
                 return None;
             }
-            let (key, _) = inner.resolve_path(c, None).and_then(&as_column).ok()?;
+            let (key, _) = inner.resolve_path(c, None).and_then(as_column).ok()?;
             let j = carried.iter().position(|(k, _, _)| *k == key)?;
             let carrier = column(names[key_count + j].clone());
             Some(match &casts_back[j] {

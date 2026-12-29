@@ -27,6 +27,7 @@ volo-thrift = "0.12"
 pilota = "0.13"
 
 [dev-dependencies]
+arrow-json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 tempfile = "3"
 arneb-sql-parser = { path = "../sql-parser" }

@@ -1332,7 +1332,7 @@ mod tests {
             },
             hive_metastore::FieldSchema {
                 name: Some("tags".into()),
-                r#type: Some("array<string>".into()),
+                r#type: Some("uniontype<int,string>".into()),
                 comment: None,
             },
             hive_metastore::FieldSchema {

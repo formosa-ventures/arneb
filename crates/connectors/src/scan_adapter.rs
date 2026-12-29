@@ -61,13 +61,34 @@ pub enum ValueSource {
 /// table's struct.
 pub type FindField<'a> = &'a dyn Fn(&Fields, &Field) -> Option<usize>;
 
+/// A [`FindField`] by name: the field spelled as in the table, else the first
+/// that differs only in case.
+pub fn field_by_name(file: &Fields, field: &Field) -> Option<usize> {
+    let name = field.name();
+    file.iter().position(|f| f.name() == name).or_else(|| {
+        let name = name.to_lowercase();
+        file.iter().position(|f| f.name().to_lowercase() == name)
+    })
+}
+
 impl ValueSource {
     /// How to read a value of type `table` from one of type `file`. `find`
     /// sees the fields of `table`, so their metadata can say what to look for.
     /// Fails when one is a struct, say, and the other is not.
     pub fn new(file: &DataType, table: &DataType, find: FindField<'_>) -> Result<Self, String> {
+        Self::checked(file, table, find, &|_, _| true)
+    }
+
+    /// [`Self::new`], but also fails when `readable(file, table)` is false for
+    /// the types of a part that is not nested.
+    pub fn checked(
+        file: &DataType,
+        table: &DataType,
+        find: FindField<'_>,
+        readable: &dyn Fn(&DataType, &DataType) -> bool,
+    ) -> Result<Self, String> {
         let child = |file: &Field, table: &Field| {
-            Self::new(file.data_type(), table.data_type(), find).map(Box::new)
+            Self::checked(file.data_type(), table.data_type(), find, readable).map(Box::new)
         };
         match (file, table) {
             (DataType::Struct(file), DataType::Struct(table)) => {
@@ -75,7 +96,12 @@ impl ValueSource {
                     let Some(position) = find(file, field) else {
                         return Ok(None);
                     };
-                    let source = Self::new(file[position].data_type(), field.data_type(), find)?;
+                    let source = Self::checked(
+                        file[position].data_type(),
+                        field.data_type(),
+                        find,
+                        readable,
+                    )?;
                     Ok(Some((position, source)))
                 });
                 Ok(Self::Struct(fields.collect::<Result<_, String>>()?))
@@ -92,7 +118,7 @@ impl ValueSource {
                     _ => Err(format!("cannot read {file} as {table}")),
                 }
             }
-            _ if file.is_nested() || table.is_nested() => {
+            _ if file.is_nested() || table.is_nested() || !readable(file, table) => {
                 Err(format!("cannot read {file} as {table}"))
             }
             _ => Ok(Self::Value),
@@ -320,10 +346,6 @@ mod tests {
             .unwrap()
     }
 
-    fn by_name(file: &Fields, field: &Field) -> Option<usize> {
-        file.iter().position(|f| f.name() == field.name())
-    }
-
     #[test]
     fn nested_values_follow_the_table_at_every_level() {
         // The file's fields are in another order, narrower, and one is gone
@@ -353,7 +375,7 @@ mod tests {
         );
         let batch = json_batch(file(DataType::Int32, "element"), rows);
         let file_type = batch.schema().field(0).data_type().clone();
-        let source = ValueSource::new(&file_type, &table, &by_name).unwrap();
+        let source = ValueSource::new(&file_type, &table, &field_by_name).unwrap();
         let sources = [ColumnSource::Nested(0, source)];
         let read = adapt_batch(&expected.schema(), &sources, "f", batch.clone()).unwrap();
         assert_eq!(read, expected);
@@ -384,7 +406,7 @@ mod tests {
         let schema = expected.schema();
         let table = schema.field(0).data_type();
         let file_type = batch.schema().field(0).data_type().clone();
-        let source = ValueSource::new(&file_type, table, &by_name).unwrap();
+        let source = ValueSource::new(&file_type, table, &field_by_name).unwrap();
         let sources = [ColumnSource::Nested(0, source)];
         let read = adapt_batch(&schema, &sources, "f", batch).unwrap();
         assert_eq!(read, expected);
@@ -404,8 +426,11 @@ mod tests {
             (&DataType::Int32, &s),
             (&s, &DataType::Utf8),
         ] {
-            assert!(ValueSource::new(file, table, &by_name).is_err());
+            assert!(ValueSource::new(file, table, &field_by_name).is_err());
         }
+        let table = nested(vec![("N", DataType::Int64)]);
+        assert!(ValueSource::new(&s, &table, &field_by_name).is_ok());
+        assert!(ValueSource::checked(&s, &table, &field_by_name, &|_, _| false).is_err());
     }
 
     #[test]

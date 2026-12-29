@@ -62,6 +62,7 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-mys
 docker compose up -d clickhouse                             # ClickHouse 26.8 on :8124 (HTTP) for the clickhouse connector
 docker compose run --rm clickhouse-tpch-seed                # TPC-H dims into clickhouse.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-clickhouse.toml  # hive facts + clickhouse dims (queries-mixed-clickhouse/)
+docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -222,6 +223,11 @@ crates/
 │                  # stream with its end marker), type mapping from system.columns,
 │                  # projection/filter/aggregate pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
+├── kafka/         # Read-only Kafka catalog (`type = "kafka"`), each topic a table with
+│                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
+│                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
+│                  # at planning and carried in the plan (split.rs); committed messages only
+│                  # (records.rs). Live tests need ARNEB_TEST_KAFKA_URL (docker compose up -d kafka).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.

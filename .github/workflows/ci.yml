@@ -110,6 +110,11 @@ jobs:
         run: |
           docker compose up -d --wait clickhouse
           echo "ARNEB_TEST_CLICKHOUSE_URL=http://127.0.0.1:8124" >> "$GITHUB_ENV"
+      # The same for the Kafka connector (docker/kafka/start.sh).
+      - name: Start Kafka
+        run: |
+          docker compose up -d --wait kafka
+          echo "ARNEB_TEST_KAFKA_URL=kafka://127.0.0.1:9094" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
 

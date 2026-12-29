@@ -70,9 +70,6 @@ async fn pgwire_answers_driver_session_queries() {
         );
     }
 
-    let version = first_value(&client.simple_query("SELECT version()").await.unwrap());
-    assert!(version.starts_with("PostgreSQL 14.0 "), "{version}");
-    assert!(version.contains("Arneb"), "{version}");
     for (sql, want) in [
         ("SHOW standard_conforming_strings", "on"),
         ("SHOW transaction isolation level", "read committed"),
@@ -97,6 +94,103 @@ async fn pgwire_answers_driver_session_queries() {
             want,
             "{sql}"
         );
+    }
+}
+
+#[tokio::test]
+async fn version_matches_server_settings_and_supports_sql_expressions() {
+    let client = pg_connect(pg_server().await, "user=alice dbname=memory").await;
+    let server_version = first_value(&client.simple_query("SHOW server_version").await.unwrap());
+
+    let messages = client.simple_query("SELECT version()").await.unwrap();
+    let version = first_value(&messages);
+
+    let Some(SimpleQueryMessage::RowDescription(columns)) = messages.first() else {
+        panic!("expected a row description for SELECT version()");
+    };
+
+    assert_eq!(columns[0].name(), "version");
+    assert!(
+        version.starts_with(&format!("PostgreSQL {server_version} ")),
+        "{version}"
+    );
+    assert!(version.contains("Arneb"), "{version}");
+
+    let stmt = client.prepare("SELECT pg_catalog.version()").await.unwrap();
+    let row = client.query_one(&stmt, &[]).await.unwrap();
+
+    assert_eq!(stmt.columns()[0].name(), "version");
+    assert_eq!(row.get::<_, &str>("version"), version);
+
+    for sql in [
+        "SELECT version() LIMIT 1",
+        "SELECT version()::text",
+        "SELECT CAST(pg_catalog.version() AS TEXT) LIMIT 100",
+        r#"SELECT "pg_catalog"."version"()"#,
+    ] {
+        let messages = client.simple_query(sql).await.unwrap();
+
+        assert_eq!(first_value(&messages), version, "{sql}");
+    }
+
+    let row = client
+        .query_one(
+            "SELECT version(), pg_catalog.version /* v */ () AS server_version, \
+             length(version()), 'version()'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, &str>("version"), version);
+    assert_eq!(row.get::<_, &str>("server_version"), version);
+    assert_eq!(row.get::<_, i64>(2), version.len() as i64);
+    assert_eq!(row.get::<_, &str>(3), "version()");
+}
+
+#[tokio::test]
+async fn version_preserves_query_row_counts() {
+    let client = pg_connect(pg_server().await, "user=alice dbname=memory").await;
+
+    for sql in ["SELECT version() LIMIT 0", "SELECT version() WHERE false"] {
+        let messages = client.simple_query(sql).await.unwrap();
+
+        assert!(
+            matches!(
+                messages.last(),
+                Some(SimpleQueryMessage::CommandComplete(0))
+            ),
+            "{sql}"
+        );
+    }
+
+    let version = first_value(&client.simple_query("SELECT version()").await.unwrap());
+
+    let rows = client
+        .query("SELECT pg_catalog.version() AS v FROM nation", &[])
+        .await
+        .unwrap();
+
+    assert_eq!(rows.len(), 3);
+
+    for row in rows {
+        assert_eq!(row.get::<_, &str>("v"), version);
+    }
+}
+
+#[tokio::test]
+async fn version_rejects_arguments_and_unknown_function_names() {
+    let client = pg_connect(pg_server().await, "user=alice dbname=memory").await;
+
+    for (sql, expected) in [
+        ("SELECT version(1)", "VERSION expects 0 argument(s), got 1"),
+        ("SELECT other.version()", "unknown scalar function"),
+        (
+            r#"SELECT "pg_catalog.version"()"#,
+            "unknown scalar function",
+        ),
+    ] {
+        support::assert_query_error(&client, sql, expected).await;
     }
 }
 

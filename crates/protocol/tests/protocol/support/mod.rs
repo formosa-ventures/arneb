@@ -49,6 +49,16 @@ impl tokio_postgres::types::ToSql for TextParam {
 /// expects no fallback never counts another test's.
 pub static FALLBACK_COUNTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Check the error message returned over the simple query protocol.
+pub async fn assert_query_error(client: &tokio_postgres::Client, sql: &str, expected: &str) {
+    let err = client.simple_query(sql).await.unwrap_err();
+
+    assert!(
+        err.as_db_error().unwrap().message().contains(expected),
+        "{sql}: {err:?}"
+    );
+}
+
 pub struct TestPki {
     pub dir: PathBuf,
     pub ca_pem: String,

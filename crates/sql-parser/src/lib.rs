@@ -28,6 +28,7 @@ use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
 use arneb_common::stack::with_parser_stack;
+use arneb_common::types::TableReference;
 
 pub use ast::*;
 /// Re-export of sqlparser's [`Span`] and [`Location`] so downstream
@@ -35,7 +36,7 @@ pub use ast::*;
 /// without a direct dependency on `sqlparser-rs`.
 pub use sqlparser::tokenizer::{Location, Span};
 
-/// Parse a SQL string into a arneb [`Statement`].
+/// Parse a SQL string into an Arneb [`Statement`].
 ///
 /// Uses `sqlparser-rs` with the [`GenericDialect`] for lexing and parsing,
 /// then converts to arneb's AST representation.
@@ -46,11 +47,25 @@ pub use sqlparser::tokenizer::{Location, Span};
 /// [`ParseError::UnsupportedFeature`] for valid SQL that arneb
 /// does not yet support, and for a statement that nests too deeply.
 pub fn parse(sql: &str) -> Result<Statement, ParseError> {
+    with_tokens(sql, |tokens: Vec<TokenWithSpan>| {
+        let statement = parse_tokens(tokens)?;
+
+        nesting::start_statement();
+        convert::convert_statement(statement)
+    })
+}
+
+fn with_tokens<T>(
+    sql: &str,
+    consume: impl FnOnce(Vec<TokenWithSpan>) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()
-        .map_err(|e| syntax_error(e.into()))?;
+        .map_err(|e: sqlparser::tokenizer::TokenizerError| syntax_error(e.into()))?;
+
     let depth = nesting::check_tokens(&tokens)?;
-    with_parser_stack(depth, || parse_tokens(tokens))
+
+    with_parser_stack(depth, || consume(tokens))
 }
 
 fn syntax_error(e: ParserError) -> ParseError {
@@ -60,7 +75,7 @@ fn syntax_error(e: ParserError) -> ParseError {
     }
 }
 
-fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
     let statements = Parser::new(&GenericDialect {})
         .with_recursion_limit(nesting::PARSER_RECURSION)
         .with_tokens_with_locations(tokens)
@@ -77,8 +92,87 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
         ));
     }
 
-    nesting::start_statement();
-    convert::convert_statement(statements.into_iter().next().unwrap())
+    Ok(statements.into_iter().next().unwrap())
+}
+
+/// Collect table references in traversal order, excluding visible CTE names.
+/// Routing uses the parsed statement before conversion to Arneb's SQL subset.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
+pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
+    use sqlparser::ast::{ObjectName, Query, VisitMut, VisitorMut};
+    use sqlparser::tokenizer::Token;
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct TableCollector {
+        tables: Vec<TableReference>,
+        visible_ctes: Vec<String>,
+        scope_starts: Vec<usize>,
+    }
+
+    impl VisitorMut for TableCollector {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.scope_starts.push(self.visible_ctes.len());
+
+            // Take WITH so the visitor won't walk it twice. Each CTE is
+            // visible to later definitions and, under RECURSIVE, to itself.
+            if let Some(with) = query.with.take() {
+                for mut cte in with.cte_tables {
+                    let name = cte.alias.name.value;
+
+                    if with.recursive {
+                        self.visible_ctes.push(name);
+                        cte.query.visit(self)?;
+                    } else {
+                        cte.query.visit(self)?;
+                        self.visible_ctes.push(name);
+                    }
+                }
+            }
+
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.visible_ctes.truncate(self.scope_starts.pop().unwrap());
+
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, name: &mut ObjectName) -> ControlFlow<()> {
+            let Ok(table) = convert::object_name_to_table_reference(name) else {
+                return ControlFlow::Continue(());
+            };
+
+            if table.schema.is_some() || !self.visible_ctes.contains(&table.table) {
+                self.tables.push(table);
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
+
+    with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
+        // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
+        // accepts ESCAPE after LIKE. Normalize the operator for routing only.
+        for token in &mut tokens {
+            if token.token == Token::DoubleTilde {
+                token.token = Token::make_keyword("LIKE");
+            }
+        }
+
+        let mut statement = parse_tokens(tokens)?;
+        let mut collector = TableCollector::default();
+
+        let _ = statement.visit(&mut collector);
+
+        Ok(collector.tables)
+    })
 }
 
 /// A `$N` parameter placeholder in a SQL string, as the tokenizer sees it.
@@ -2375,6 +2469,76 @@ mod tests {
 
         assert!(number_question_marks("SELECT $1, ?").is_err());
         assert!(number_question_marks("SELECT 'broken").is_err());
+    }
+
+    #[test]
+    fn referenced_tables_ignore_literals_and_include_subqueries() {
+        let tables = referenced_tables(
+            "SELECT 'pg_class' FROM example \
+             JOIN (SELECT * FROM system./*x*/runtime.queries) q ON true",
+        )
+        .unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table, "example");
+        assert_eq!(tables[1].table, "queries");
+        assert_eq!(tables[1].schema.as_deref(), Some("runtime"));
+        assert_eq!(tables[1].catalog.as_deref(), Some("system"));
+    }
+
+    #[test]
+    fn referenced_tables_respect_cte_scope() {
+        let tables = referenced_tables(
+            "WITH pg_class AS (SELECT * FROM pg_class), \
+                  pg_type AS (SELECT * FROM pg_class) \
+             SELECT * FROM pg_type JOIN pg_catalog.pg_class ON true",
+        )
+        .unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table, "pg_class");
+        assert_eq!(tables[0].schema, None);
+        assert_eq!(tables[1].schema.as_deref(), Some("pg_catalog"));
+        assert_eq!(tables[1].table, "pg_class");
+
+        let tables = referenced_tables(
+            "SELECT * FROM (WITH pg_class AS (SELECT * FROM nation) \
+                            SELECT * FROM pg_class) c JOIN pg_class ON true",
+        )
+        .unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table, "nation");
+        assert_eq!(tables[1].table, "pg_class");
+
+        let tables = referenced_tables(
+            "WITH RECURSIVE pg_class(n) AS (SELECT 1 UNION ALL \
+             SELECT n + 1 FROM pg_class WHERE n < 2) SELECT * FROM pg_class",
+        )
+        .unwrap();
+
+        assert!(tables.is_empty());
+    }
+
+    #[test]
+    fn routing_accepts_driver_like_syntax_without_changing_execution() {
+        let sql = "SELECT * FROM information_schema.tables WHERE table_name ~~ 'n%' ESCAPE '\\'";
+        let tables = referenced_tables(sql).unwrap();
+
+        assert_eq!(tables[0].table, "tables");
+        assert!(parse(sql).is_err());
+    }
+
+    #[test]
+    fn referenced_tables_reject_invalid_or_multiple_statements() {
+        for sql in [
+            "",
+            "SELECT 'broken",
+            "SELECT * FROM",
+            "SELECT 1; SELECT version()",
+        ] {
+            assert!(referenced_tables(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]

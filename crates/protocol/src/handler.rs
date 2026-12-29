@@ -312,7 +312,7 @@ impl ConnectionHandler {
     async fn run_statement<C: ClientInfo>(
         &self,
         client: &C,
-        sql: &str,
+        bound_sql: &str,
         template: Option<&str>,
         catalog_manager: &Arc<CatalogManager>,
     ) -> PgWireResult<
@@ -325,18 +325,20 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let label = template.unwrap_or(sql);
+
+        // Track and route the original statement before parameter substitution.
+        let sql = template.unwrap_or(bound_sql);
 
         let (mut tracked, switch) = start_statement(
             &self.engine,
-            label,
+            sql,
             user,
             session_tags(client).effective(client.metadata()),
         );
         let (id, span) = (tracked.id, tracked.span());
 
         let work = self.with_timeout(client, async {
-            let mut resources = self.admit(sql, label, &tracked).await?;
+            let mut resources = self.admit(bound_sql, sql, &tracked).await?;
 
             // A tracker cancellation can land while the statement waits for a slot.
             if let Err(error) = tracked.advance_to(QueryState::Running) {
@@ -372,7 +374,7 @@ impl ConnectionHandler {
                 ),
             };
 
-            Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
+            Ok(execute_query(bound_sql, cm, registry, executor, &resources.pool).await)
         });
 
         let work = arneb_engine::with_query_id(id, work);
@@ -440,20 +442,20 @@ impl ConnectionHandler {
             .map_err(|e| arneb_error_to_pg_error(&e))
     }
 
-    /// Answer a metadata statement: a `pg_catalog` or `information_schema`
-    /// read runs in the engine over the session's catalog tables
-    /// (pg-catalog-tables), falling back to the fixed result when the engine
-    /// cannot run it; everything else goes to the fixed handlers.
+    /// Run catalog reads over the session's catalog tables. Only an explicit
+    /// schema-qualified reference can select a fixed result on failure.
     async fn metadata(
         &self,
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
+        read: &crate::pg_catalog::CatalogRead,
     ) -> Option<crate::metadata::MetadataResult> {
-        if crate::pg_catalog::references_catalog_tables(sql) {
+        if read.has_tables {
             let error = match crate::pg_catalog::run(
                 sql,
+                read,
                 catalog_manager,
                 self.engine.access_rules().current(),
                 Some(cache),
@@ -464,30 +466,29 @@ impl ConnectionHandler {
                 Ok(response) => return Some(Ok(response)),
                 Err(error) => error,
             };
-            let mut fixed = None;
-            if crate::pg_catalog::references_pg_catalog(sql) {
-                fixed = crate::metadata::fixed_pg_catalog(sql, catalog_manager).await;
-            }
-            if fixed.is_none() && crate::pg_catalog::references_information_schema(sql) {
-                fixed = crate::metadata::try_handle_metadata(sql, catalog_manager).await;
-            }
-            let Some(fixed) = fixed else {
+
+            let Some(fixed) = crate::metadata::fixed_catalog(read, catalog_manager).await else {
                 return Some(Err(error.to_string()));
             };
+
             arneb_common::metrics::pg_catalog_fallback();
+
             let error_text = match template {
                 Some(_) => error.without_values(),
                 None => error.to_string(),
             };
+
             tracing::warn!(
                 target: "arneb::protocol",
                 error = %error_text,
                 sql = template.unwrap_or(sql),
                 "pg_catalog statement answered with the fixed result"
             );
+
             return Some(fixed);
         }
-        crate::metadata::try_handle_metadata(sql, catalog_manager).await
+
+        crate::metadata::try_handle_metadata(sql)
     }
 
     /// Handle `SET`/`SHOW`/`RESET search_path` (updating the connection's
@@ -513,8 +514,17 @@ impl ConnectionHandler {
             }
             return Some(result);
         }
-        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
-            .await
+
+        let read = crate::pg_catalog::catalog_read(template.unwrap_or(sql));
+
+        self.metadata(
+            sql,
+            template,
+            catalog_manager,
+            &catalog_cache(client),
+            &read,
+        )
+        .await
     }
 
     /// The parameter and result types Describe Statement reports for `sql`
@@ -542,9 +552,11 @@ impl ConnectionHandler {
 
         // A pg_catalog or information_schema statement is planned over its
         // catalog tables, so its parameters get types (pg-catalog-tables).
-        if crate::pg_catalog::references_catalog_tables(sql) {
+        let read = crate::pg_catalog::catalog_read(sql);
+
+        if read.has_tables {
             let built = crate::pg_catalog::catalog_for(
-                sql,
+                &read,
                 &catalog_manager,
                 self.engine.access_rules().current(),
                 Some(&catalog_cache(client)),
@@ -558,7 +570,7 @@ impl ConnectionHandler {
 
         // Intercept metadata queries for Describe too
         match self
-            .describe_intercept(client, sql.trim(), None, &catalog_manager)
+            .describe_intercept(client, sql.trim(), None, &catalog_manager, &read)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
@@ -671,6 +683,7 @@ impl ConnectionHandler {
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
+        read: &crate::pg_catalog::CatalogRead,
     ) -> Option<crate::metadata::MetadataResult> {
         match crate::client_tags::parse(sql) {
             Some(Ok(crate::client_tags::Command::Show(parameter))) => {
@@ -711,7 +724,7 @@ impl ConnectionHandler {
         {
             return Some(result);
         }
-        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client), read)
             .await
     }
 }
@@ -734,8 +747,7 @@ impl SimpleQueryHandler for ConnectionHandler {
             return response.map(|r| vec![r]);
         }
 
-        // Intercept session commands and metadata queries (pg_catalog,
-        // information_schema, version()).
+        // Intercept session commands and catalog queries.
         let catalog_manager = self.session_catalog(client)?;
         if let Some(meta_result) = self
             .intercept(client, trimmed, None, &catalog_manager)
@@ -1610,9 +1622,10 @@ impl ExtendedQueryHandler for ConnectionHandler {
             return Ok(DescribePortalResponse::no_data());
         }
 
-        // Intercept metadata queries
+        let read = crate::pg_catalog::catalog_read(bound.template.unwrap_or(trimmed));
+
         match self
-            .describe_intercept(client, trimmed, bound.template, &catalog_manager)
+            .describe_intercept(client, trimmed, bound.template, &catalog_manager, &read)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {

@@ -295,6 +295,14 @@ subscripts, field access, untyped literals) and
   `incremental` need `CREATE TABLE AS` / `CREATE VIEW` on a writable
   connector. `dbt seed` and snapshots need writes too.
 - **PostgreSQL catalog introspection** is partial.
+  - pgwire identifies catalog reads by table references. Names in comments,
+    string literals and bound values do not trigger metadata queries.
+    Spaces and comments between identifiers are allowed, including in
+    `system . runtime . queries`.
+  - `version()` and `pg_catalog.version()` call the same scalar function.
+    Queries such as `SELECT version()::text LIMIT 1` return the PostgreSQL
+    compatibility version, platform and Arneb version. Both `SELECT version()`
+    and `SELECT pg_catalog.version()` name the column `version` by default.
   - Over pgwire, `pg_catalog` reads run in the engine over tables that
     describe the session's catalog: `pg_namespace`, `pg_class`,
     `pg_attribute`, `pg_type`, `pg_database`, `pg_roles`, `pg_am` and
@@ -319,15 +327,22 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - A statement the engine cannot plan still gets the old fixed answer:
-    the whole first `pg_catalog` table it names (or the whole of
-    `information_schema.tables`, `columns` or `schemata` across every
-    visible catalog), whatever it asks for. Each
-    such answer is logged at `warn` on `arneb::protocol` with its SQL and
-    counted in `arneb_pg_catalog_fallbacks_total`.
-  - So an `information_schema` statement answered by that fallback lists
-    every visible catalog, while the same statement run in the engine
-    lists only the session's catalog.
+  - When the engine cannot run a catalog query, pgwire can return a whole
+    table only if the query names it with its schema. For example,
+    `pg_catalog.pg_class` can trigger this fallback, while `pg_class` alone
+    preserves the error. A reference to a visible CTE named `pg_class`
+    resolves to the CTE.
+  - Fallback priority is independent of the order tables appear in SQL.
+    Within `pg_catalog`, the order is `pg_type`, `pg_class`, `pg_attribute`,
+    `pg_namespace`, then `pg_database`. For example, psql's `\dp` lists
+    relations even though its column privileges subquery mentions
+    `pg_attribute` before `pg_class`.
+  - The `information_schema` fallbacks have lower priority and cover
+    `tables`, `columns` and `schemata` in that order. They include every
+    visible catalog, while the same query run in the engine lists only
+    the session's catalog.
+  - Each fallback is logged at `warn` on `arneb::protocol` with its SQL
+    and counted in `arneb_pg_catalog_fallbacks_total`.
   - Array and correlated-subquery limits (see the expression and function
     pages for the full rules):
     - `array_agg` over `smallint`, `tinyint`, `bytea` and `decimal64`

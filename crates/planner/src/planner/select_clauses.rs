@@ -53,7 +53,7 @@ pub(super) struct Output {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NamedBy {
     Alias,
-    /// A session function that is folded to a literal.
+    /// The PostgreSQL column label for an unaliased session function.
     SessionFunction,
     Value,
 }
@@ -232,11 +232,9 @@ impl QueryPlanner<'_> {
             if let Some(alias) = alias {
                 column.name.clone_from(alias);
                 named_by = NamedBy::Alias;
-            } else if matches!(value, PlanExpr::Literal { .. }) {
-                if let Some(name) = session_function_name(expr) {
-                    column.name = name;
-                    named_by = NamedBy::SessionFunction;
-                }
+            } else if let Some(name) = session_function_name(expr) {
+                column.name = name;
+                named_by = NamedBy::SessionFunction;
             }
             outputs.push(Output {
                 value,

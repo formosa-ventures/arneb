@@ -45,6 +45,10 @@ pub struct ElasticsearchConfig {
     /// An `IN` list with more values than this is sent as the range of its
     /// values, or not at all for text.
     pub domain_compaction_threshold: usize,
+    /// Let the cluster compute aggregates it computes exactly as Arneb does.
+    pub aggregation_pushdown_enabled: bool,
+    /// Let the cluster sort for `ORDER BY ... LIMIT`.
+    pub topn_pushdown_enabled: bool,
 }
 
 impl ElasticsearchConfig {
@@ -61,6 +65,8 @@ impl ElasticsearchConfig {
             split_min_rows: DEFAULT_SPLIT_MIN_ROWS,
             max_splits: DEFAULT_MAX_SPLITS,
             domain_compaction_threshold: DEFAULT_DOMAIN_COMPACTION_THRESHOLD,
+            aggregation_pushdown_enabled: true,
+            topn_pushdown_enabled: true,
         }
     }
 
@@ -137,6 +143,11 @@ impl fmt::Debug for ElasticsearchConfig {
                 "domain_compaction_threshold",
                 &self.domain_compaction_threshold,
             )
+            .field(
+                "aggregation_pushdown_enabled",
+                &self.aggregation_pushdown_enabled,
+            )
+            .field("topn_pushdown_enabled", &self.topn_pushdown_enabled)
             .finish()
     }
 }

@@ -12,8 +12,9 @@ WHERE l."@timestamp" >= TIMESTAMP '2026-12-01 00:00:00' AND l.level = 'error'
 GROUP BY c.c_mktsegment;
 ```
 
-The column list and filters are sent to the cluster. Joins, sorts and all
-aggregates but a plain `COUNT(*)` run in Arneb.
+The column list and filters are sent to the cluster. So are aggregates and
+`ORDER BY ... LIMIT` over one table, when the cluster computes exactly what
+Arneb would. Joins run in Arneb.
 
 Tested with Elasticsearch 7.17, 8.19 and 9.2, and OpenSearch 2.19 and 3.4.
 Elasticsearch before 7.10 is refused.
@@ -34,6 +35,8 @@ password = "..."              # or ARNEB_CATALOG_LOGS_PASSWORD
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
 # domain_compaction_threshold = 1000
+# aggregation_pushdown_enabled = true
+# topn_pushdown_enabled = true
 ```
 
 Both types use the same connector, which asks the server what it is.
@@ -50,9 +53,10 @@ Both types use the same connector, which asks the server what it is.
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. |
 | `pool_wait_timeout_secs` | `60` | How long a request waits when all `max_connections` are busy, before the query fails. |
 | `domain_compaction_threshold` | `1000` | An `IN` list or dynamic filter with more values than this is sent as the range of its values, or not at all for strings. |
+| `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in the cluster. See [Aggregate pushdown](#aggregate-pushdown). |
+| `topn_pushdown_enabled` | `true` | Let the cluster sort for `ORDER BY ... LIMIT`. See [TopN pushdown](#topn-pushdown). |
 
-The other options of database catalogs (`aggregation_pushdown_enabled`,
-`topn_pushdown_enabled`, `join_pushdown_enabled`,
+The other options of database catalogs (`join_pushdown_enabled`,
 `unconstrained_numeric_scale`, `ssl_mode`) are an error here. The certificate of
 an `https://` URL is always checked.
 
@@ -151,8 +155,6 @@ fail.
 ## Pushdown
 
 - **Projection**: only the referenced fields are requested.
-- **`COUNT(*)`** over a whole table is counted by the cluster. With a `WHERE`,
-  Arneb reads the matching documents and counts them.
 - **Filters**: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`,
   `IS [NOT] NULL`, and `AND` / `OR` / `NOT` over them, between a column and a
   literal. The cluster narrows the documents down and Arneb filters them again.
@@ -187,7 +189,7 @@ with a filter in the cluster and query that instead.
 
 A mapping change does not index the documents already there. Arneb shows their
 values, which come from the document itself, but a filter that the cluster runs
-does not find them:
+does not find them, and an aggregate or a sort that it runs takes them for NULL:
 
 - a field that was mapped after documents with it were written, as in an index
   with `dynamic: false`;
@@ -200,6 +202,67 @@ tell that such documents exist. Index them once after the change:
 ```
 POST /my-index/_update_by_query?conflicts=proceed
 ```
+
+## Aggregate pushdown
+
+An aggregate over one table runs in the cluster when every part of it is in this
+table. One search returns the result, instead of all matching documents.
+
+| Arneb | Fields |
+|---|---|
+| `COUNT(*)`, `COUNT(field)` | every type but arrays |
+| `SUM`, `AVG` | `byte`, `short`, `integer`, `long` |
+| `MIN`, `MAX` | the same, `double` and `date` |
+| `GROUP BY`, `SELECT DISTINCT` | integers, `boolean`, `keyword`, `text` with a `keyword` subfield, `ip`, `date` |
+| `GROUP BY date_trunc('day', field)` | `date`, from `'minute'` to `'year'` |
+
+The filters must be ones the cluster applies exactly. Besides those that are not
+sent at all, these keep the aggregate in Arneb: any on `ip`, on a `keyword` with a
+normalizer, `<>`, `NOT IN` and `IS NULL` on a field with `ignore_above`, and a list
+longer than `domain_compaction_threshold`.
+
+Whether the cluster's answer is exact can also depend on the documents, so the
+same search checks them. Arneb reads the documents and aggregates them itself when
+
+- a field used in the query holds several values in a matching document;
+- a matching document has a string longer than the field's `ignore_above`. (On
+  OpenSearch this can only be told for a subfield of `text`. Other fields with
+  `ignore_above` are always aggregated in Arneb.);
+- a `text` field is used and a document has it from before its `keyword` subfield
+  was added, or it is too long for the subfield;
+- a sum could pass 2^53, or a `MIN` or `MAX` does. The cluster computes them as
+  doubles;
+- there are 10,000 groups or more;
+- the cluster refuses the search.
+
+The query then costs that one search more than without pushdown.
+
+`SUM` and `AVG` of floating-point fields always run in Arneb, because their last
+digits depend on the order of the documents. So do other functions, `DISTINCT`
+aggregates and expressions as arguments.
+
+## TopN pushdown
+
+`ORDER BY ... LIMIT n` over one table, without `OFFSET` and with `n` up to 10,000,
+is sorted by the cluster when
+
+- the sort keys are integers, `boolean`, `keyword` without `ignore_above` or
+  normalizer, `date`, a `double` as the last key, or `date_nanos` on
+  Elasticsearch;
+- the cluster applies all filters exactly, as for an aggregate. Texts that the
+  `keyword` subfield lacks are looked for in the same way.
+
+`text` fields of Elasticsearch's default mapping are sorted in Arneb: their
+`keyword` subfield leaves out strings longer than 256. So is `date_nanos` on
+OpenSearch, which can miss some of the first rows or not answer at all (seen on
+2.19 and 3.4).
+
+A document with several values in a sort field is placed by its smallest or
+largest one. If it is among the rows returned, the query fails as described in
+[Arrays](#arrays). Otherwise it does not, while sorting in Arneb would.
+
+With `RUST_LOG=arneb::elasticsearch=debug`, `computed in Arneb instead` gives the
+reason when a search's answer was not used.
 
 ## Reading
 
@@ -218,7 +281,7 @@ allows 500 at a time by default (`search.max_open_scroll_context`).
 
 - **Read-only**: `INSERT`, `DELETE` and DDL fail, and nothing is sent to the
   cluster.
-- `GROUP BY`, `ORDER BY … LIMIT` and joins run in Arneb.
+- Joins, also between tables of the catalog, run in Arneb.
 - One URL per catalog. For several nodes, use a load balancer.
 - No AWS request signing (SigV4), so an Amazon OpenSearch domain needs basic
   authentication.

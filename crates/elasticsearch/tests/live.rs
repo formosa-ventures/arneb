@@ -17,11 +17,14 @@ use std::time::Duration;
 
 use arneb_catalog::{CatalogManager, CatalogProvider, TableProvider};
 use arneb_common::memory_pool::{MemoryPool, UnboundedMemoryPool};
-use arneb_common::types::TableReference;
+use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_connectors::{ConnectorFactory, ConnectorRegistry};
 use arneb_elasticsearch::{ElasticsearchCatalog, ElasticsearchConfig};
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{AggregatePushdown, DataSource, ScanContext, TopNPushdown};
+use arneb_planner::topn::TOPN_ORDERED_COLUMNS;
+use arneb_planner::{PlanExpr, SortExpr};
 use arrow::array::RecordBatch;
+use arrow::temporal_conversions::timestamp_ms_to_datetime;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use futures::StreamExt;
 use reqwest::{Client, Method};
@@ -106,7 +109,11 @@ impl Server {
             let (_, answer) = self
                 .try_call(Method::POST, &format!("/{name}/_bulk?refresh=true"), lines)
                 .await;
-            assert_eq!(answer["errors"], false, "{answer}");
+            let failed = answer["items"].as_array().unwrap().iter();
+            let failed = failed
+                .map(|item| &item["index"])
+                .find(|i| !i["error"].is_null());
+            assert_eq!(failed, None);
         }
     }
 
@@ -122,6 +129,15 @@ impl Server {
     async fn engine(&self, name: &str) -> Engine {
         let suffix = if self.opensearch { "os" } else { "es" };
         Engine::new(&format!("{name}_{suffix}"), self.config()).await
+    }
+
+    /// One that computes aggregates and orders in Arneb.
+    async fn plain_engine(&self, name: &str) -> Engine {
+        let suffix = if self.opensearch { "os" } else { "es" };
+        let mut config = self.config();
+        config.aggregation_pushdown_enabled = false;
+        config.topn_pushdown_enabled = false;
+        Engine::new(&format!("{name}_{suffix}"), config).await
     }
 }
 
@@ -360,6 +376,7 @@ async fn pushed_filters_lose_no_rows() {
         ];
         server.index("filters", 2, mappings, &docs).await;
         let e = server.engine("filters").await;
+        let plain = server.plain_engine("filters_plain").await;
         let pushed = [
             "i = 1",
             "i <> 1",
@@ -464,6 +481,13 @@ async fn pushed_filters_lose_no_rows() {
                 ))
                 .await;
             assert!(!e.sent().iter().any(|body| body.contains("\"query\"")));
+            // Counted by the server when it finds exactly these rows.
+            let count = format!("SELECT count(*) FROM filters WHERE {predicate}");
+            let (counted, expected) = (e.try_run(&count).await, plain.try_run(&count).await);
+            e.sent();
+            if counted != expected {
+                wrong.push(format!("{count}: server {counted:?}, Arneb {expected:?}"));
+            }
             if remote != here || remote.is_err() || was_pushed != expect_pushed {
                 wrong.push(format!(
                     "{predicate}: pushed {was_pushed}, server {remote:?}, Arneb {here:?}"
@@ -518,6 +542,49 @@ async fn documents_older_than_the_mapping_are_found() {
             assert_eq!(e.run(&sql).await, rows, "{}: {predicate}", e.name);
             assert!(e.sent().iter().any(|body| body.contains("\"query\"")));
         }
+
+        // An answer without the older documents is not used.
+        use By::{Both, Server as Pushed};
+        compare(
+            &server,
+            "older_pushed",
+            &[
+                ("SELECT count(*) FROM older_text WHERE title = 'x'", Both),
+                ("SELECT count(*) FROM older_text WHERE title <> 'x'", Both),
+                ("SELECT count(*) FROM older_text WHERE title IS NULL", Both),
+                ("SELECT count(title) FROM older_text", Both),
+                (
+                    "SELECT title, count(*) FROM older_text GROUP BY title",
+                    Both,
+                ),
+                (
+                    "SELECT title, count(*) FROM older_text WHERE k > 3 GROUP BY title",
+                    Pushed,
+                ),
+                (
+                    "SELECT count(*) FROM older_text WHERE title = 'x' AND k > 3",
+                    Pushed,
+                ),
+                (
+                    "SELECT k FROM older_text WHERE title = 'x' ORDER BY k LIMIT 1",
+                    Both,
+                ),
+                (
+                    "SELECT k FROM older_text WHERE title = 'x' AND k > 3 ORDER BY k LIMIT 1",
+                    Pushed,
+                ),
+                (
+                    "SELECT title, k FROM older_text ORDER BY title, k LIMIT 3",
+                    Both,
+                ),
+                (
+                    "SELECT title, k FROM older_text WHERE k > 3 ORDER BY title, k LIMIT 3",
+                    Pushed,
+                ),
+                ("SELECT k, title FROM older_text ORDER BY k LIMIT 3", Pushed),
+            ],
+        )
+        .await;
 
         // One index of an alias does not know the field its documents have.
         let name = json!({"name": {"type": "keyword", "ignore_above": 9}});
@@ -889,5 +956,443 @@ async fn elasticsearch_credentials() {
             .await
             .unwrap_err();
         assert!(error.contains("not found"), "{error}");
+    }
+}
+
+/// Milliseconds since 1970 as text: not every version takes a negative
+/// number for a time.
+fn iso(millis: i64) -> String {
+    let at = timestamp_ms_to_datetime(millis).unwrap();
+    at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Who computed a query.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum By {
+    Server,
+    Arneb,
+    /// The server first, then Arneb because of what the answer showed.
+    Both,
+}
+
+/// Runs each query with and without pushdown and compares the rows.
+async fn compare(server: &Server, name: &str, cases: &[(&str, By)]) {
+    let e = server.engine(name).await;
+    let plain = server.plain_engine(&format!("{name}_plain")).await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        e.sent();
+        let mut pushed = e.try_run(sql).await;
+        let sent = e.sent();
+        let scanned = sent.iter().any(|body| body.contains("\"_doc\""));
+        let asked = sent.iter().any(|body| !body.contains("\"_doc\""));
+        let by = match (asked, scanned) {
+            (true, false) => By::Server,
+            (true, true) => By::Both,
+            _ => By::Arneb,
+        };
+        let mut here = plain.try_run(sql).await;
+        assert!(plain.sent().iter().all(|body| body.contains("\"_doc\"")));
+        if !sql.contains("ORDER BY") {
+            for rows in [&mut pushed, &mut here].into_iter().flatten() {
+                rows.sort();
+            }
+        }
+        // The two catalogs have different names in their errors.
+        let same = match (&pushed, &here) {
+            (Ok(a), Ok(b)) => a == b,
+            (Err(a), Err(b)) => a.contains("isArray") && b.contains("isArray"),
+            _ => false,
+        };
+        if !same || by != *expected {
+            wrong.push(format!("{sql}\n  {by:?}: {pushed:?}\n  Arneb: {here:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn aggregates_are_what_arneb_computes() {
+    for server in servers() {
+        let mappings = json!({"properties": {
+            "k": {"type": "keyword"}, "b": {"type": "boolean"},
+            "i": {"type": "integer"}, "l": {"type": "long"}, "big": {"type": "long"},
+            "d": {"type": "double"}, "f": {"type": "float"},
+            "at": {"type": "date"}, "ns": {"type": "date_nanos"}, "ip": {"type": "ip"},
+            "t": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 8}}},
+            "long": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 8}}},
+            "cut": {"type": "keyword", "ignore_above": 5},
+            "many": {"type": "long"}, "tags": {"type": "keyword"}, "id": {"type": "keyword"},
+            "bare": {"type": "long", "doc_values": false},
+            "none": {"type": "long"},
+        }});
+        // More documents than groups in one answer.
+        let docs: Vec<Value> = (0..10_050i64)
+            .map(|n| {
+                let mut doc = json!({
+                    "k": (["a", "b", "", "é"][n as usize % 4]), "b": n % 3 == 0,
+                    "i": n - 5000, "l": n * 1_000_003, "big": (1i64 << 53) + n,
+                    "d": n as f64 / 7.0, "f": 0.5, "ip": format!("10.0.0.{}", n % 5),
+                    "at": iso((n - 2000) * 40_000_001), "ns": "2026-01-01T00:00:00.000000001Z",
+                    "t": format!("w {}", n % 6), "long": "short", "cut": "abc",
+                    "many": 1, "tags": "x", "id": n.to_string(), "bare": n,
+                });
+                match n {
+                    7 => doc = json!({}),
+                    8 => doc["long"] = "longer than eight".into(),
+                    9 => {
+                        doc["cut"] = "abcdefg".into();
+                        doc["many"] = json!([1, 2]);
+                        doc["tags"] = json!(["x", "y"]);
+                    }
+                    _ => {}
+                }
+                doc
+            })
+            .collect();
+        server.index("aggregates", 3, mappings, &docs).await;
+        use By::{Arneb, Both, Server as Pushed};
+        let cases = [
+            ("SELECT count(*) FROM aggregates WHERE k = 'a'", Pushed),
+            (
+                "SELECT count(1), count(k), count(none) FROM aggregates",
+                Pushed,
+            ),
+            ("SELECT k, count(*) FROM aggregates GROUP BY k", Pushed),
+            ("SELECT DISTINCT k FROM aggregates", Pushed),
+            (
+                "SELECT b, k, t, ip, count(*), sum(i), avg(i), min(i), max(i) FROM aggregates \
+                 WHERE i > -4000 AND k <> 'a' GROUP BY b, k, t, ip",
+                Pushed,
+            ),
+            (
+                "SELECT sum(i), avg(i), sum(l), min(l), max(l), min(d), max(d), min(at), max(at), \
+                 sum(none), min(none), avg(none) FROM aggregates",
+                Pushed,
+            ),
+            (
+                "SELECT sum(i), min(at), count(*) FROM aggregates WHERE k = 'zz'",
+                Pushed,
+            ),
+            (
+                "SELECT k, count(*) FROM aggregates WHERE k = 'zz' GROUP BY k",
+                Pushed,
+            ),
+            (
+                "SELECT none, count(*) FROM aggregates GROUP BY none",
+                Pushed,
+            ),
+            (
+                "SELECT count(*) FROM aggregates WHERE k = 'a' AND i BETWEEN 5 AND 50",
+                Pushed,
+            ),
+            (
+                "SELECT count(*) FROM aggregates WHERE at >= TIMESTAMP '1970-01-02 00:00:00' \
+                 AND at < TIMESTAMP '1970-02-01 00:00:00'",
+                Pushed,
+            ),
+            (
+                "SELECT date_trunc('day', at), count(*), max(i) FROM aggregates GROUP BY 1",
+                Pushed,
+            ),
+            (
+                "SELECT date_trunc('hour', at) h, count(*) FROM aggregates WHERE i < 0 GROUP BY 1 ORDER BY h",
+                Pushed,
+            ),
+            (
+                "SELECT date_trunc('week', at), count(*) FROM aggregates GROUP BY 1",
+                Pushed,
+            ),
+            (
+                "SELECT date_trunc('month', at), k, count(*) FROM aggregates GROUP BY 1, 2",
+                Pushed,
+            ),
+            (
+                "SELECT date_trunc('quarter', at), count(*) FROM aggregates GROUP BY 1",
+                Pushed,
+            ),
+            (
+                "SELECT date_trunc('year', at), count(*) FROM aggregates GROUP BY 1",
+                Pushed,
+            ),
+            (
+                "SELECT k, count(*) c FROM aggregates GROUP BY k HAVING count(*) > 2512 ORDER BY k",
+                Pushed,
+            ),
+            // The answer shows that it is not exact.
+            ("SELECT sum(big) FROM aggregates WHERE i < -4990", Both),
+            ("SELECT min(big), max(big) FROM aggregates", Both),
+            ("SELECT id, count(*) FROM aggregates GROUP BY id", Both),
+            ("SELECT long, count(*) FROM aggregates GROUP BY long", Both),
+            ("SELECT count(long) FROM aggregates", Both),
+            ("SELECT many, count(*) FROM aggregates GROUP BY many", Both),
+            ("SELECT sum(many) FROM aggregates", Both),
+            ("SELECT count(*) FROM aggregates WHERE tags = 'x'", Both),
+            // Without the document with several values.
+            ("SELECT sum(many) FROM aggregates WHERE i > 0", Pushed),
+            (
+                "SELECT long, count(*) FROM aggregates WHERE i > 0 GROUP BY long",
+                Pushed,
+            ),
+            // Known not to be exact.
+            ("SELECT sum(d) FROM aggregates WHERE i < -4990", Arneb),
+            (
+                "SELECT d, count(*) FROM aggregates WHERE i < -4990 GROUP BY d",
+                Arneb,
+            ),
+            ("SELECT f, max(f) FROM aggregates GROUP BY f", Arneb),
+            ("SELECT ns, count(*) FROM aggregates GROUP BY ns", Arneb),
+            ("SELECT max(ns) FROM aggregates", Arneb),
+            ("SELECT min(k), max(ip) FROM aggregates", Arneb),
+            (
+                "SELECT count(DISTINCT k) FROM aggregates WHERE i + 0 > 0",
+                Arneb,
+            ),
+            ("SELECT count(*) FROM aggregates WHERE k LIKE 'a%'", Arneb),
+            ("SELECT count(*) FROM aggregates WHERE bare = 3", Arneb),
+            ("SELECT sum(bare) FROM aggregates", Arneb),
+            (
+                "SELECT date_trunc('second', at), count(*) FROM aggregates GROUP BY 1",
+                Arneb,
+            ),
+        ];
+        compare(&server, "aggregates", &cases).await;
+        // Elasticsearch names the fields it cut, OpenSearch does not.
+        let cut = if server.opensearch { Arneb } else { Both };
+        compare(
+            &server,
+            "aggregates_cut",
+            &[("SELECT cut, count(*) FROM aggregates GROUP BY cut", cut)],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn the_first_rows_are_what_arneb_sorts() {
+    for server in servers() {
+        let mappings = json!({"properties": {
+            "n": {"type": "integer"}, "k": {"type": "keyword"}, "b": {"type": "boolean"},
+            "l": {"type": "long"}, "end": {"type": "integer"}, "lend": {"type": "long"},
+            "d": {"type": "double"}, "f": {"type": "float"}, "at": {"type": "date"},
+            "ns": {"type": "date_nanos"}, "ip": {"type": "ip"},
+            "t": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 8}}},
+        }});
+        let docs: Vec<Value> = (0..300i64)
+            .map(|n| match n % 50 {
+                0 => json!({"n": n}),
+                _ => json!({
+                    "n": n, "k": format!("{}é{}", ["B", "a", "😀"][n as usize % 3], n), "b": n % 2 == 0,
+                    "l": n - 100, "d": n as f64 - 150.5, "f": n, "ip": "::1", "t": n.to_string(),
+                    "end": if n < 290 { n } else { i32::MAX.into() },
+                    "lend": if n > 20 { n } else { i64::MIN },
+                    "at": n * 86_400_000_000i64 - 1, "ns": format!("2026-01-01T00:00:00.{n:09}Z"),
+                }),
+            })
+            .collect();
+        server.index("top", 3, mappings, &docs).await;
+        use By::{Arneb, Both, Server as Pushed};
+        let mut cases = vec![
+            ("SELECT * FROM top ORDER BY n LIMIT 5".to_string(), Pushed),
+            (
+                "SELECT _id, n FROM top WHERE b ORDER BY n DESC LIMIT 7".into(),
+                Pushed,
+            ),
+            (
+                "SELECT n FROM top WHERE at >= DATE '1980-01-01' ORDER BY at, n LIMIT 7".into(),
+                Pushed,
+            ),
+            (
+                "SELECT n + 1, k FROM top ORDER BY n DESC LIMIT 3".into(),
+                Pushed,
+            ),
+            (
+                "SELECT n FROM top WHERE n < 0 ORDER BY n LIMIT 3".into(),
+                Pushed,
+            ),
+            ("SELECT n FROM top ORDER BY f, n LIMIT 3".into(), Arneb),
+            ("SELECT n FROM top ORDER BY ip, n LIMIT 3".into(), Arneb),
+            ("SELECT n FROM top ORDER BY t, n LIMIT 3".into(), Arneb),
+            ("SELECT n FROM top ORDER BY d, n LIMIT 3".into(), Arneb),
+            ("SELECT n FROM top ORDER BY _id LIMIT 3".into(), Arneb),
+            (
+                "SELECT n FROM top WHERE k LIKE 'a%' ORDER BY n LIMIT 3".into(),
+                Arneb,
+            ),
+            // NULL sorts as the largest or smallest integer, which some have.
+            (
+                "SELECT n FROM top ORDER BY end DESC NULLS FIRST, n LIMIT 10".into(),
+                Both,
+            ),
+            (
+                "SELECT n FROM top ORDER BY lend NULLS FIRST, n LIMIT 10".into(),
+                Both,
+            ),
+        ];
+        for key in ["k", "b", "l", "at", "ns"] {
+            // OpenSearch can miss rows in an order by `date_nanos`.
+            let by = match key {
+                "ns" if server.opensearch => Arneb,
+                _ => Pushed,
+            };
+            for order in [
+                "ASC NULLS FIRST",
+                "ASC NULLS LAST",
+                "DESC NULLS FIRST",
+                "DESC NULLS LAST",
+            ] {
+                cases.push((
+                    format!("SELECT n, {key} FROM top ORDER BY {key} {order}, n LIMIT 20"),
+                    by,
+                ));
+            }
+        }
+        // To where the rows without a value are.
+        cases.push((
+            "SELECT n, l FROM top ORDER BY l, n LIMIT 297".into(),
+            Pushed,
+        ));
+        cases.push(("SELECT n, d FROM top ORDER BY n, d LIMIT 9".into(), Pushed));
+        let cases: Vec<(&str, By)> = cases.iter().map(|(sql, by)| (sql.as_str(), *by)).collect();
+        compare(&server, "top", &cases).await;
+
+        // An alias with an index that lacks the field.
+        let other = json!({"properties": {"n": {"type": "integer"}}});
+        server
+            .index("top-other", 1, other, &[json!({"n": -1})])
+            .await;
+        server
+            .call(
+                Method::POST,
+                "/_aliases",
+                json!({"actions": [{"add": {"indices": ["top", "top-other"], "alias": "tops"}}]}),
+            )
+            .await;
+        compare(
+            &server,
+            "tops",
+            &[
+                (
+                    "SELECT n, k FROM tops ORDER BY k NULLS FIRST, n LIMIT 3",
+                    Pushed,
+                ),
+                (
+                    "SELECT k, count(*), sum(l) FROM tops WHERE n < 9 GROUP BY k",
+                    Pushed,
+                ),
+            ],
+        )
+        .await;
+    }
+}
+
+/// On a cluster each worker computes its share. The first partition has the
+/// server's answer, and the others must add nothing to it.
+#[tokio::test]
+async fn partial_operations_add_up() {
+    for server in servers() {
+        let docs: Vec<Value> = (0..40).map(|n| json!({"n": n, "k": "a"})).collect();
+        let mappings = json!({"properties": {"n": {"type": "integer"}, "k": {"type": "keyword"}}});
+        server.index("partial", 2, mappings, &docs).await;
+        let mut config = server.config();
+        config.split_min_rows = 1;
+        let e = Engine::new(
+            if server.opensearch {
+                "part_os"
+            } else {
+                "part_es"
+            },
+            config,
+        )
+        .await;
+        let source = e.source("partial").await;
+        assert_eq!(source.partition_count(), 2);
+        let schema = source.schema();
+        let col = |index: usize| PlanExpr::Column {
+            index,
+            name: schema[index].name.clone(),
+            span: None,
+        };
+        let n = schema.iter().position(|c| c.name == "n").unwrap();
+        let k = schema.iter().position(|c| c.name == "k").unwrap();
+        let call = |name: &str, arg: PlanExpr| PlanExpr::Function {
+            name: name.into(),
+            args: vec![arg],
+            distinct: false,
+            order_by: None,
+            span: None,
+        };
+        let double = PlanExpr::Cast {
+            expr: Box::new(col(n)),
+            data_type: DataType::Float64,
+            span: None,
+        };
+        let info = |data_type| ColumnInfo {
+            name: "a".into(),
+            data_type,
+            nullable: true,
+        };
+        let aggregates = [
+            call("COUNT", col(n)),
+            call("SUM", col(n)),
+            call("SUM", double),
+            call("MAX", col(n)),
+        ];
+        let types = [
+            DataType::Int64,
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Int32,
+        ];
+        let rows = |source: Arc<dyn DataSource>| async move {
+            let mut found = Vec::new();
+            for partition in 0..source.partition_count() {
+                let scan = source
+                    .scan(&ScanContext::default(), partition)
+                    .await
+                    .unwrap();
+                let batches: Vec<RecordBatch> = scan.map(|b| b.unwrap()).collect().await;
+                found.push(render(&batches));
+            }
+            found
+        };
+        let request = |group_by, output_schema| AggregatePushdown {
+            group_by,
+            aggregates: &aggregates,
+            filters: &[],
+            output_schema,
+            partial: true,
+        };
+        let output = types.clone().map(info);
+        let global = source.pushdown_aggregate(&request(&[], &output)).unwrap();
+        assert_eq!(
+            rows(global).await,
+            [["40|780|780.0|39"], ["0|NULL|NULL|NULL"]]
+        );
+        let keys = [col(k)];
+        let output: Vec<_> = [schema[k].clone()]
+            .into_iter()
+            .chain(output.clone())
+            .collect();
+        let grouped = source.pushdown_aggregate(&request(&keys, &output)).unwrap();
+        assert_eq!(rows(grouped).await, [vec!["a|40|780|780.0|39"], vec![]]);
+
+        let top = source
+            .pushdown_topn(&TopNPushdown {
+                projection: &[n],
+                output_schema: &schema[n..=n],
+                order_by: &[SortExpr {
+                    expr: col(n),
+                    asc: false,
+                    nulls_first: false,
+                }],
+                filters: &[],
+                limit: 2,
+                partial: true,
+            })
+            .unwrap();
+        assert_eq!(rows(top).await, [vec!["39", "38"], vec![]]);
+        let properties = e.table("partial").await.properties();
+        assert_eq!(properties[TOPN_ORDERED_COLUMNS], format!("{k},{n}"));
     }
 }

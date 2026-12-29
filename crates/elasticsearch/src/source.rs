@@ -8,7 +8,9 @@ use arneb_common::memory_pool::{batch_memory_size, MemoryConsumer};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext};
+use arneb_execution::{
+    column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext, TopNPushdown,
+};
 use arneb_planner::PlanExpr;
 use arrow::array::RecordBatch;
 use arrow::array::{ArrayRef, Int64Array};
@@ -23,6 +25,7 @@ use crate::catalog::CatalogState;
 use crate::client::{parse, Scroll};
 use crate::decode::{batch, empty_rows, Page, Shards};
 use crate::mapping::{Column, Kind, Read, Table};
+use crate::pushdown;
 use crate::query::translate;
 
 /// How long the server keeps a scroll between two pages. A scan's consumer
@@ -85,7 +88,7 @@ impl ConnectorFactory for ElasticsearchConnectorFactory {
 }
 
 /// An index, alias or data stream, read as one or more slices.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ElasticsearchDataSource {
     state: Arc<CatalogState>,
     schema: Vec<ColumnInfo>,
@@ -106,38 +109,15 @@ impl DataSource for ElasticsearchDataSource {
         true
     }
 
-    /// `COUNT(*)` of the whole table. With a filter Arneb has to see the
-    /// rows: a search can match more than the filter keeps.
     fn pushdown_aggregate(&self, request: &AggregatePushdown<'_>) -> Option<Arc<dyn DataSource>> {
-        let [PlanExpr::Function {
-            name,
-            args,
-            distinct: false,
-            ..
-        }] = request.aggregates
-        else {
-            return None;
-        };
-        let counts_rows = name.eq_ignore_ascii_case("count")
-            && (args.is_empty() || matches!(args[..], [PlanExpr::Wildcard]));
-        if !counts_rows
-            || !request.filters.is_empty()
-            || !request.group_by.is_empty()
-            || !matches!(request.output_schema, [c] if c.data_type == DataType::Int64)
-        {
-            return None;
+        if let Some(count) = self.count_source(request) {
+            return Some(Arc::new(count));
         }
-        Some(Arc::new(CountSource {
-            state: self.state.clone(),
-            table: self.table.clone(),
-            schema: request.output_schema.to_vec(),
-            // A partial aggregate keeps the partitions of the scan.
-            partitions: if request.partial {
-                self.table.slices
-            } else {
-                1
-            },
-        }))
+        Some(Arc::new(pushdown::aggregate(self, request)?))
+    }
+
+    fn pushdown_topn(&self, request: &TopNPushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        Some(Arc::new(pushdown::topn(self, request)?))
     }
 
     async fn scan(
@@ -145,10 +125,7 @@ impl DataSource for ElasticsearchDataSource {
         ctx: &ScanContext,
         partition: usize,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
-        let context = format!(
-            "elasticsearch catalog '{}', table '{}'",
-            self.state.name, self.table.name
-        );
+        let context = self.context();
         let fail = |e: &str| ExecutionError::InvalidOperation(format!("{context}: {e}"));
         if partition >= self.partition_count() {
             return Err(fail(&format!("partition {partition} out of range")));
@@ -219,7 +196,7 @@ impl DataSource for CountSource {
         let (state, table, batch_schema) = (self.state.clone(), self.table.clone(), schema.clone());
         let inner = futures::stream::once(async move {
             let rows = if partition == 0 {
-                trace(&state, &table, partition, "_count", None);
+                trace(&state, &table.name, partition, "_count", None);
                 count(&state, &table.name).await?
             } else {
                 0
@@ -234,7 +211,7 @@ impl DataSource for CountSource {
 }
 
 /// `inner` as a scan's stream, its errors prefixed with `context`.
-fn stream(
+pub(crate) fn stream(
     schema: SchemaRef,
     context: String,
     inner: BoxStream<'static, Result<RecordBatch, String>>,
@@ -250,6 +227,60 @@ fn stream(
 }
 
 impl ElasticsearchDataSource {
+    pub(crate) fn state(&self) -> &Arc<CatalogState> {
+        &self.state
+    }
+
+    /// The index, alias or data stream.
+    pub(crate) fn name(&self) -> &str {
+        &self.table.name
+    }
+
+    pub(crate) fn columns(&self) -> &[Column] {
+        &self.table.columns
+    }
+
+    /// What errors start with.
+    pub(crate) fn context(&self) -> String {
+        format!(
+            "elasticsearch catalog '{}', table '{}'",
+            self.state.name, self.table.name
+        )
+    }
+
+    /// `COUNT(*)` of the whole table.
+    fn count_source(&self, request: &AggregatePushdown<'_>) -> Option<CountSource> {
+        let [PlanExpr::Function {
+            name,
+            args,
+            distinct: false,
+            ..
+        }] = request.aggregates
+        else {
+            return None;
+        };
+        let counts_rows = name.eq_ignore_ascii_case("count")
+            && (args.is_empty() || matches!(args[..], [PlanExpr::Wildcard]));
+        if !counts_rows
+            || !request.filters.is_empty()
+            || !request.group_by.is_empty()
+            || !matches!(request.output_schema, [c] if c.data_type == DataType::Int64)
+        {
+            return None;
+        }
+        Some(CountSource {
+            state: self.state.clone(),
+            table: self.table.clone(),
+            schema: request.output_schema.to_vec(),
+            // A partial aggregate keeps the partitions of the scan.
+            partitions: if request.partial {
+                self.table.slices
+            } else {
+                1
+            },
+        })
+    }
+
     /// The number of documents, as rows without columns.
     fn count(
         &self,
@@ -260,7 +291,7 @@ impl ElasticsearchDataSource {
         let (state, table) = (self.state.clone(), self.table.clone());
         async_stream::try_stream! {
             if partition == 0 {
-                trace(&state, &table, partition, "_count", None);
+                trace(&state, &table.name, partition, "_count", None);
                 let mut left = count(&state, &table.name).await?;
                 if let Some(limit) = limit {
                     left = left.min(limit as u64);
@@ -295,7 +326,7 @@ impl ElasticsearchDataSource {
             if table.slices > 1 {
                 body["slice"] = json!({"id": partition, "max": table.slices});
             }
-            trace(&state, &table, partition, "_search", Some(&body));
+            trace(&state, &table.name, partition, "_search", Some(&body));
             let mut bytes = state.client.open_scroll(&table.name, OPEN, body).await?;
             let mut scroll: Option<Scroll> = None;
             let mut read = 0u64;
@@ -373,6 +404,17 @@ pub(crate) async fn count(state: &CatalogState, table: &str) -> Result<u64, Stri
 
 /// The search for `columns`.
 fn request(columns: &[&Column], size: usize, query: Option<Value>) -> Value {
+    // The order of the index is the cheapest.
+    let mut body = json!({"size": size, "sort": ["_doc"]});
+    fields_and_source(columns, &mut body);
+    if let Some(query) = query {
+        body["query"] = query;
+    }
+    body
+}
+
+/// Has a search return the values of `columns`.
+pub(crate) fn fields_and_source(columns: &[&Column], body: &mut Value) {
     let mut fields = Vec::new();
     let mut source = Vec::new();
     for column in columns {
@@ -387,31 +429,28 @@ fn request(columns: &[&Column], size: usize, query: Option<Value>) -> Value {
             (Read::Fields, _) => fields.push(column.path.as_str().into()),
         }
     }
-    let mut body = json!({
-        "size": size,
-        // The order of the index: the cheapest.
-        "sort": ["_doc"],
-        "_source": match source.is_empty() {
-            true => json!(false),
-            false => json!({"includes": source}),
-        },
-    });
+    body["_source"] = match source.is_empty() {
+        true => json!(false),
+        false => json!({"includes": source}),
+    };
     if !fields.is_empty() {
         body["fields"] = fields.into();
     }
-    if let Some(query) = query {
-        body["query"] = query;
-    }
-    body
 }
 
-fn trace(state: &CatalogState, table: &Table, partition: usize, api: &str, body: Option<&Value>) {
+pub(crate) fn trace(
+    state: &CatalogState,
+    table: &str,
+    partition: usize,
+    api: &str,
+    body: Option<&Value>,
+) {
     // Only rendered when the event is on.
     let body = body.map(tracing::field::display);
     tracing::debug!(
         target: "arneb::elasticsearch",
         catalog = %state.name,
-        table = %table.name,
+        table,
         partition,
         api,
         body,

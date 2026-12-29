@@ -253,7 +253,9 @@ crates/
 ├── elasticsearch/ # Read-only Elasticsearch / OpenSearch catalog (`type = "elasticsearch"` or
 │                  # `"opensearch"`): columns from index mappings (mapping.rs), filters as query
 │                  # DSL that may match too much but never too little (query.rs), one sliced
-│                  # scroll per partition (source.rs). Live tests write their own indices; need
+│                  # scroll per partition (source.rs). Exact aggregates and TopN pushed, redone
+│                  # in Arneb when the answer shows they were not exact (pushdown.rs). Live tests write
+│                  # their own indices; need
 │                  # ARNEB_TEST_ELASTICSEARCH_URL / ARNEB_TEST_OPENSEARCH_URL.
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after

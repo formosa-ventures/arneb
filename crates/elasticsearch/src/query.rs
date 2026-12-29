@@ -16,6 +16,8 @@
 //!
 //! `NULL` needs no care: where SQL says NULL, Arneb drops the row itself.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use arneb_common::stack::with_room;
@@ -93,6 +95,8 @@ pub(crate) fn translate(
     let ctx = Ctx {
         columns,
         max_list: max_list.min(MAX_TERMS),
+        exact: false,
+        used: RefCell::default(),
     };
     let mut parts = Vec::new();
     let mut clauses = 1;
@@ -115,9 +119,54 @@ pub(crate) fn translate(
     (!parts.is_empty()).then(|| Query::All(parts).render())
 }
 
+/// A query that matches the documents the filters keep and no other, for a
+/// search whose rows Arneb does not filter again. `None`: no such query is known.
+///
+/// It takes a document with several values in a field for each of them, so
+/// the caller has to rule those out in
+/// [`Exact::columns`].
+pub(crate) fn translate_exact(
+    filters: &[PlanExpr],
+    columns: &[Column],
+    max_list: usize,
+) -> Option<Exact> {
+    if filters.is_empty() {
+        return Some(Exact::default());
+    }
+    let ctx = Ctx {
+        columns,
+        max_list: max_list.min(MAX_TERMS),
+        exact: true,
+        used: RefCell::default(),
+    };
+    let parts = filters
+        .iter()
+        .map(|filter| ctx.matching(filter, true))
+        .collect::<Option<Vec<_>>>()?;
+    let query = Query::All(parts);
+    let (depth, clauses) = query.size();
+    (depth <= MAX_DEPTH && clauses <= MAX_CLAUSES).then(|| Exact {
+        query: Some(query.render()),
+        columns: ctx.used.into_inner(),
+    })
+}
+
+/// See [`translate_exact`].
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Exact {
+    /// `None`: every document.
+    pub(crate) query: Option<Value>,
+    /// The columns the query searches.
+    pub(crate) columns: BTreeSet<usize>,
+}
+
 struct Ctx<'a> {
     columns: &'a [Column],
     max_list: usize,
+    /// Give up instead of matching more rows than asked for.
+    exact: bool,
+    /// The columns looked up.
+    used: RefCell<BTreeSet<usize>>,
 }
 
 impl Ctx<'_> {
@@ -138,6 +187,9 @@ impl Ctx<'_> {
                 let r = self.matching(right, wanted);
                 // `a AND b` is false when either is.
                 if (*op == BinaryOp::And) == wanted {
+                    if self.exact && (l.is_none() || r.is_none()) {
+                        return None;
+                    }
                     let mut parts = Vec::new();
                     for query in [l, r].into_iter().flatten() {
                         match query {
@@ -201,6 +253,9 @@ impl Ctx<'_> {
                     .into_iter()
                     .flatten()
                     .collect();
+                    if self.exact && parts.len() < 2 {
+                        return None;
+                    }
                     (!parts.is_empty()).then_some(Query::All(parts))
                 } else {
                     Some(Query::Any(vec![
@@ -235,10 +290,12 @@ impl Ctx<'_> {
         if column.array || !cast.is_none_or(|to| keeps_values(column.kind, to)) {
             return None;
         }
+        self.used.borrow_mut().insert(index);
         Some(Field {
             kind: column.kind,
             path: &column.path,
             search: column.search.as_ref()?,
+            exact: self.exact,
         })
     }
 }
@@ -321,6 +378,8 @@ struct Field<'a> {
     kind: Kind,
     path: &'a str,
     search: &'a Search,
+    /// See [`Ctx::exact`].
+    exact: bool,
 }
 
 impl Field<'_> {
@@ -332,6 +391,8 @@ impl Field<'_> {
         match exists {
             true if self.search.ignore_above.is_some() => None,
             true => Some(self.or_older(query)),
+            // A value that is not in the index looks like NULL.
+            false if self.exact && self.search.ignore_above.is_some() => None,
             false => Some(query.not()),
         }
     }
@@ -362,6 +423,17 @@ impl Field<'_> {
                         // Rounded down to what the field holds, `< x` is
                         // `<= x` and `> x` is `>= x`: at most a few rows more.
                         let at = nanos(value)?;
+                        if self.exact {
+                            // Between two ticks, `< x` is `<= floor(x)` and
+                            // `>= x` is `> floor(x)`.
+                            let on_tick = at.rem_euclid(self.tick()) == 0;
+                            let key = match (key, on_tick) {
+                                ("lt", false) => "lte",
+                                ("gte", false) => "gt",
+                                (key, _) => key,
+                            };
+                            return self.instant_bounds(&[(key, at)]);
+                        }
                         match op {
                             BinaryOp::Lt | BinaryOp::LtEq => self.instants(None, Some(at)),
                             _ => self.instants(Some(at), None),
@@ -388,6 +460,14 @@ impl Field<'_> {
         if has_null && !member {
             return None;
         }
+        // The index cannot tell these apart.
+        if self.exact
+            && (self.search.normalized
+                || self.kind == Kind::Ip
+                || (!member && self.search.ignore_above.is_some()))
+        {
+            return None;
+        }
         let values = values.iter().filter(|v| !matches!(v, ScalarValue::Null));
         let query = match self.kind {
             Kind::Date | Kind::DateNanos => {
@@ -395,7 +475,7 @@ impl Field<'_> {
                 let (low, high) = (*at.iter().min()?, *at.iter().max()?);
                 if at.len() <= MAX_DATES.min(max) {
                     // A literal finer than the field equals no value of it.
-                    if !member && at.iter().any(|at| at % self.tick() != 0) {
+                    if (!member || self.exact) && at.iter().any(|at| at % self.tick() != 0) {
                         return None;
                     }
                     let mut each: Vec<Query> = at
@@ -406,7 +486,7 @@ impl Field<'_> {
                         1 => each.remove(0),
                         _ => Query::Any(each),
                     }
-                } else if member {
+                } else if member && !self.exact {
                     return self.instants(Some(low), Some(high));
                 } else {
                     return None;
@@ -456,14 +536,18 @@ impl Field<'_> {
                 };
                 if held.len() > max {
                     let range = self.range(json!({"gte": number(*low), "lte": number(*high)}));
-                    return member.then_some(range);
+                    return (member && !self.exact).then_some(range);
                 }
                 self.terms(held.into_iter().map(number).collect())
             }
         };
-        Some(match member {
-            true => self.or_older(query),
-            false => query.not(),
+        Some(match (member, self.exact) {
+            (true, _) => self.or_older(query),
+            // Without a value, neither `=` nor `<>` is true.
+            (false, true) if self.kind != Kind::Id => {
+                Query::All(vec![self.exists(true)?, query.not()])
+            }
+            (false, _) => query.not(),
         })
     }
 
@@ -490,6 +574,15 @@ impl Field<'_> {
 
     /// The instants from `low` to `high`, rounded down to the field's tick.
     fn instants(&self, low: Option<i128>, high: Option<i128>) -> Option<Query> {
+        let bounds: Vec<(&str, i128)> = [("gte", low), ("lte", high)]
+            .into_iter()
+            .filter_map(|(key, at)| Some((key, at?)))
+            .collect();
+        self.instant_bounds(&bounds)
+    }
+
+    /// A range of instants, each rounded down to the field's tick.
+    fn instant_bounds(&self, limits: &[(&str, i128)]) -> Option<Query> {
         let nanos = self.kind == Kind::DateNanos;
         let text = |at: i128| {
             // Years 1970 to 2262 fit a `date_nanos`. Other fields hold more,
@@ -505,10 +598,8 @@ impl Field<'_> {
             Some(timestamp_ns_to_datetime(at)?.format(format).to_string())
         };
         let mut bounds = json!({"format": "strict_date_optional_time_nanos"});
-        for (key, at) in [("gte", low), ("lte", high)] {
-            if let Some(at) = at {
-                bounds[key] = text(at)?.into();
-            }
+        for &(key, at) in limits {
+            bounds[key] = text(at)?.into();
         }
         Some(self.range(bounds))
     }
@@ -606,6 +697,7 @@ mod tests {
                 field: field.into(),
                 ignore_above,
                 normalized,
+                doc_values: true,
             })
         };
         [
@@ -762,6 +854,48 @@ mod tests {
             one(bin(col("u"), Eq, lit(max))).unwrap(),
             json!({"term": {"u": {"value": u64::MAX}}})
         );
+    }
+
+    #[test]
+    fn exact_queries_match_no_other_rows() {
+        let exact = |filter: PlanExpr| translate_exact(&[filter], &columns(), 10)?.query;
+        assert_eq!(translate_exact(&[], &columns(), 10), Some(Exact::default()));
+        let term = json!({"term": {"n": {"value": 1}}});
+        let all = |parts: Vec<Value>| json!({"bool": {"filter": parts}});
+        let eq = |name: &str, value| bin(col(name), BinaryOp::Eq, value);
+        assert_eq!(exact(eq("n", int(1))), Some(all(vec![term.clone()])));
+        // NULL is not `<> 1`.
+        let exists = json!({"exists": {"field": "n"}});
+        assert_eq!(
+            exact(not(eq("n", int(1)))),
+            Some(all(vec![all(vec![exists, must_not(term)])]))
+        );
+        let nine = || int(9_999_999_999);
+        for inexact in [
+            eq("low", text("a")),
+            eq("ip", text("::1")),
+            not(eq("short", text("a"))),
+            is_null(col("short")),
+            bin(eq("n", int(1)), BinaryOp::And, eq("body", text("a"))),
+            bin(eq("n", int(1)), BinaryOp::Or, eq("body", text("a"))),
+            eq("n", nine()),
+            in_list(col("n"), false, (0..11).map(int).collect()),
+            // Between two milliseconds.
+            eq("t", at(1)),
+        ] {
+            assert_eq!(exact(inexact.clone()), None, "{inexact:?}");
+        }
+        // One filter that stays local is enough.
+        assert_eq!(
+            translate_exact(&[eq("n", int(1)), eq("low", text("a"))], &columns(), 10),
+            None
+        );
+        let bound = |op, micros| exact(bin(col("t"), op, at(micros))).unwrap().to_string();
+        assert!(bound(BinaryOp::Lt, 1000).contains(r#""lt":"1970-01-01T00:00:00.001Z""#));
+        assert!(bound(BinaryOp::Lt, 1001).contains(r#""lte":"1970-01-01T00:00:00.001Z""#));
+        assert!(bound(BinaryOp::GtEq, 1000).contains(r#""gte":"1970-01-01T00:00:00.001Z""#));
+        assert!(bound(BinaryOp::GtEq, 1001).contains(r#""gt":"1970-01-01T00:00:00.001Z""#));
+        assert!(bound(BinaryOp::Gt, 1001).contains(r#""gt":"1970-01-01T00:00:00.001Z""#));
     }
 
     #[test]

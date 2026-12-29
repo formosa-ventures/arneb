@@ -12,7 +12,7 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::kernels::cast_utils::string_to_timestamp_nanos;
 use arrow::datatypes::{DataType, SchemaRef};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::client::error_text;
 use crate::mapping::{Column, Kind, Read};
@@ -26,7 +26,12 @@ pub(crate) struct Page {
     timed_out: bool,
     #[serde(rename = "_shards")]
     pub(crate) shards: Shards,
+    /// A search that finds nothing and does not count leaves this out.
+    #[serde(default)]
     pub(crate) hits: Hits,
+    /// What a sorted search asked for besides its rows.
+    #[serde(default)]
+    pub(crate) aggregations: Map<String, Value>,
 }
 
 /// How many shards answered.
@@ -37,15 +42,17 @@ pub(crate) struct Shards {
     failures: Vec<Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct Hits {
+    /// Absent when the search did not ask to count.
+    #[serde(default)]
     pub(crate) total: Total,
     /// Absent from a page without hits.
     #[serde(default)]
     pub(crate) hits: Vec<Hit>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct Total {
     pub(crate) value: u64,
     pub(crate) relation: String,
@@ -60,6 +67,9 @@ pub(crate) struct Hit {
     fields: HashMap<String, Vec<Value>>,
     #[serde(rename = "_source")]
     source: Option<Value>,
+    /// The sort keys, if the search had any.
+    #[serde(default)]
+    pub(crate) sort: Vec<Value>,
 }
 
 impl Shards {
@@ -80,12 +90,18 @@ impl Shards {
 impl Page {
     /// Refuses a page that does not hold everything it should.
     pub(crate) fn check(&self) -> Result<(), String> {
+        self.check_shards()?;
+        if self.hits.total.relation != "eq" {
+            return Err("the server did not count the documents".into());
+        }
+        Ok(())
+    }
+
+    /// Refuses a page some of the shards had no part in.
+    pub(crate) fn check_shards(&self) -> Result<(), String> {
         self.shards.check()?;
         if self.timed_out {
             return Err("the search timed out on the server".into());
-        }
-        if self.hits.total.relation != "eq" {
-            return Err("the server did not count the documents".into());
         }
         Ok(())
     }
@@ -215,7 +231,7 @@ fn leaves<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
 }
 
 /// An array of single values.
-fn flat(kind: Kind, values: &[Option<&Value>]) -> Result<ArrayRef, String> {
+pub(crate) fn flat(kind: Kind, values: &[Option<&Value>]) -> Result<ArrayRef, String> {
     macro_rules! array {
         ($array:ty, $read:expr) => {
             Arc::new(

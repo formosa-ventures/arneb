@@ -14,6 +14,7 @@ use serde::Deserialize;
 use crate::client::RestClient;
 use crate::config::ElasticsearchConfig;
 use crate::mapping::{self, Index, Table};
+use crate::pushdown::write_topn_properties;
 use crate::source::{count, ElasticsearchConnectorFactory};
 
 /// The one schema of a catalog.
@@ -27,7 +28,7 @@ pub(crate) struct CatalogState {
     pub(crate) name: String,
     pub(crate) client: Arc<RestClient>,
     pub(crate) config: ElasticsearchConfig,
-    opensearch: bool,
+    pub(crate) opensearch: bool,
     /// Tables whose hidden fields were already logged.
     warned: Mutex<HashSet<String>>,
 }
@@ -173,6 +174,9 @@ impl SchemaProvider for ElasticsearchSchema {
 pub struct ElasticsearchTable {
     table: Table,
     row_count: Option<u64>,
+    /// Whether to offer the planner columns to sort by.
+    topn: bool,
+    opensearch: bool,
 }
 
 impl TableProvider for ElasticsearchTable {
@@ -189,6 +193,9 @@ impl TableProvider for ElasticsearchTable {
     fn properties(&self) -> HashMap<String, String> {
         let mut props = HashMap::new();
         self.table.write_properties(&mut props);
+        if self.topn {
+            write_topn_properties(&self.table.columns, self.opensearch, &mut props);
+        }
         props
     }
 
@@ -287,6 +294,8 @@ async fn load_table(
             page_size,
         },
         row_count,
+        topn: state.config.topn_pushdown_enabled,
+        opensearch: state.opensearch,
     })))
 }
 

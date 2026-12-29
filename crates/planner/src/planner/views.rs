@@ -252,7 +252,10 @@ fn with_view_columns(plan: LogicalPlan, view: &ViewDefinition) -> Result<Logical
 fn in_view(name: &TableReference, e: PlanError) -> PlanError {
     match e {
         // Already names the innermost view.
-        PlanError::View(_) | PlanError::AccessDenied(_) | PlanError::SourceUnavailable(_) => e,
+        PlanError::View(_)
+        | PlanError::AccessDenied(_)
+        | PlanError::SourceUnavailable(_)
+        | PlanError::TableUnreadable(_) => e,
         PlanError::TableNotFound(table) if table.contains(" (read by view ") => {
             PlanError::TableNotFound(table)
         }

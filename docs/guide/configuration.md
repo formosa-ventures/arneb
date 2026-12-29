@@ -598,8 +598,8 @@ format = "csv"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Table name used in SQL queries |
-| `path` | string | yes | File path (local or remote `s3://`, `gs://`, `az://`) |
-| `format` | string | yes | File format: `"parquet"` or `"csv"` |
+| `path` | string | yes | File path, or a Delta table's directory (local or remote `s3://`, `gs://`, `az://`) |
+| `format` | string | yes | `"parquet"`, `"csv"` or `"delta"` (see [Delta Lake](/connectors/delta)) |
 
 ## Reading Files in SQL
 

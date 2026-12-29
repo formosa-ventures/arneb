@@ -78,7 +78,7 @@ impl ArnebError {
                 // io_error, class 58 ("system error", external to the
                 // server): retryable, and not 08xxx, which drivers read as
                 // the client connection itself having failed.
-                PlanError::SourceUnavailable(_) => "58030",
+                PlanError::SourceUnavailable(_) | PlanError::TableUnreadable(_) => "58030",
                 // invalid_object_definition
                 PlanError::View(_) => "42P17",
                 _ => "42P01",
@@ -147,6 +147,7 @@ impl ArnebError {
             ArnebError::Plan(PlanError::UnsupportedExpression { .. }) => "unsupported expression",
             ArnebError::Plan(PlanError::InvalidLiteral { .. }) => "invalid literal",
             ArnebError::Plan(PlanError::SourceUnavailable(_)) => "source unavailable",
+            ArnebError::Plan(PlanError::TableUnreadable(_)) => "cannot read a table",
             ArnebError::Plan(_) => "planning failed",
             ArnebError::Execution(_) => "execution failed",
             ArnebError::Connector(_) => "data source error",
@@ -317,6 +318,12 @@ pub enum PlanError {
     #[error("source unavailable: {0}")]
     SourceUnavailable(String),
 
+    /// A table the query reads exists, but what describes it cannot be read
+    /// or asks for something Arneb does not have
+    /// ([`CatalogError::TableUnreadable`]). The message names the table.
+    #[error("cannot read table {0}")]
+    TableUnreadable(String),
+
     /// Files a query reads directly (`read_parquet`, `FROM 'path'`) could
     /// not be read: none match, a format is unknown, schemas disagree, or
     /// reading files is turned off.
@@ -349,6 +356,7 @@ impl PlanError {
             | PlanError::AccessDenied(_)
             | PlanError::View(_)
             | PlanError::SourceUnavailable(_)
+            | PlanError::TableUnreadable(_)
             | PlanError::Files(_)
             | PlanError::InternalError(_) => None,
         }

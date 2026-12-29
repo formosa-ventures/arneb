@@ -42,6 +42,7 @@ arneb-rpc = { path = "../rpc" }
 arneb-sql-parser = { path = "../sql-parser" }
 arneb-hive = { path = "../hive" }
 arneb-iceberg = { path = "../iceberg" }
+arneb-delta = { path = "../delta" }
 arneb-postgresql = { path = "../postgresql" }
 arneb-mysql = { path = "../mysql" }
 arneb-clickhouse = { path = "../clickhouse" }

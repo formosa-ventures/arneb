@@ -662,6 +662,7 @@ impl<'a> QueryPlanner<'a> {
             .map_err(|e| match e {
                 CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
                 CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                 _ => PlanError::TableNotFound(table.to_string()),
             })?;
         let target = table_provider.schema();
@@ -2732,6 +2733,7 @@ impl<'a> QueryPlanner<'a> {
                         // An outage is neither a missing table nor an
                         // engine bug.
                         CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                        CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                         _ => PlanError::TableNotFound(name.to_string()),
                     };
                 let name = &self

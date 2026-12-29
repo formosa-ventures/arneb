@@ -182,10 +182,12 @@ fn check_table(
         ));
     }
     let fields = base.fields()?;
-    // Reads hide such a column; its rows would silently get NULL.
-    if let Some(hidden) = fields.iter().find(|f| f.field_type.to_arneb().is_none()) {
+    // Reads hide most such columns; their rows would silently get NULL.
+    let unsupported =
+        |f: &&IcebergField| f.field_type.is_nested() || f.field_type.to_arneb().is_none();
+    if let Some(hidden) = fields.iter().find(unsupported) {
         return refuse(format!(
-            "column '{}' has a type that is not supported",
+            "column '{}' has a type that writes do not support",
             hidden.name
         ));
     }

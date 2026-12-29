@@ -229,6 +229,8 @@ fn schemas() -> Value {
             "max_splits": int(),
             "aggregation_pushdown_enabled": boolean(),
             "topn_pushdown_enabled": boolean(),
+            "ssl_mode": doc(string(), "`postgresql`, `mysql`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`."),
+            "ssl_root_cert": doc(string(), "`postgresql`, `mysql`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's."),
         },
         "required": ["name", "type"],
     });

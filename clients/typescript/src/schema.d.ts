@@ -794,6 +794,10 @@ export interface components {
             oauth2_server_uri?: string;
             password?: string;
             split_min_rows?: number;
+            /** @description `postgresql`, `mysql`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`. */
+            ssl_mode?: string;
+            /** @description `postgresql`, `mysql`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's. */
+            ssl_root_cert?: string;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
             /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`). */

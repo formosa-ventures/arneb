@@ -1,0 +1,196 @@
+//! The scan of one version of a Delta table.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use async_trait::async_trait;
+use tokio::sync::OnceCell;
+
+use arneb_common::error::ExecutionError;
+use arneb_common::memory_pool::{MemoryConsumer, MemoryReservation};
+use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
+use arneb_common::types::ColumnInfo;
+use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
+use arneb_connectors::scan_adapter::{
+    adapt_batch, literal_types_match, remap_filter, ColumnSource,
+};
+use arneb_execution::{DataSource, ScanContext};
+use arneb_planner::PlanExpr;
+
+use crate::schema::{file_root, has_field_ids, partition_value, Place};
+use crate::table::Version;
+
+/// Data source over the live files of one version.
+pub struct DeltaDataSource {
+    version: Version,
+    columns: Vec<ColumnInfo>,
+    /// The deleted rows of each file, read when its first split is.
+    deleted: Vec<OnceCell<DeletedRows>>,
+    splits_per_file: usize,
+}
+
+struct DeletedRows {
+    positions: Vec<u64>,
+    _memory: MemoryReservation,
+}
+
+impl DeltaDataSource {
+    pub(crate) fn new(version: Version, splits_per_file: usize) -> Self {
+        let columns = &version.snapshot.columns;
+        Self {
+            columns: columns.iter().map(|c| c.info.clone()).collect(),
+            deleted: version.files.iter().map(|_| OnceCell::new()).collect(),
+            version,
+            splits_per_file,
+        }
+    }
+
+    async fn deleted_rows(&self, file: usize, ctx: &ScanContext) -> Result<&[u64], ExecutionError> {
+        let deleted = self.deleted[file].get_or_try_init(|| async {
+            let file = &self.version.files[file];
+            // They have to be in memory whole, so a query they do not fit
+            // fails.
+            let mut memory =
+                MemoryConsumer::new("DeltaDeletionVector").register(ctx.memory_pool.clone());
+            memory.try_grow(file.deleted_count().saturating_mul(size_of::<u64>()))?;
+            let positions = self.version.snapshot.deleted_rows(file).await;
+            Ok::<_, ExecutionError>(DeletedRows {
+                positions: positions.map_err(invalid)?,
+                _memory: memory,
+            })
+        });
+        Ok(&deleted.await?.positions)
+    }
+}
+
+fn invalid(e: impl fmt::Display) -> ExecutionError {
+    ExecutionError::InvalidOperation(e.to_string())
+}
+
+impl fmt::Debug for DeltaDataSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeltaDataSource")
+            .field("version", &self.version.snapshot.version())
+            .field("files", &self.version.files.len())
+            .field("splits_per_file", &self.splits_per_file)
+            .finish()
+    }
+}
+
+#[async_trait]
+impl DataSource for DeltaDataSource {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        self.columns.clone()
+    }
+
+    fn partition_count(&self) -> usize {
+        (self.version.files.len() * self.splits_per_file).max(1)
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext,
+        partition: usize,
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let snapshot = &self.version.snapshot;
+        let projection: Vec<usize> = match &ctx.projection {
+            Some(p) => p.clone(),
+            None => (0..self.columns.len()).collect(),
+        };
+        if let Some(bad) = projection.iter().find(|&&i| i >= self.columns.len()) {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "DeltaDataSource: projection index {bad} out of range"
+            )));
+        }
+        let output_schema: SchemaRef = Arc::new(Schema::new(
+            projection
+                .iter()
+                .map(|&i| Field::from(self.columns[i].clone()))
+                .collect::<Vec<_>>(),
+        ));
+        if self.version.files.is_empty() {
+            return Ok(stream_from_batches(output_schema, vec![]));
+        }
+        let (file_idx, split_idx) = parquet_scan::split_index(
+            "DeltaDataSource",
+            partition,
+            self.version.files.len(),
+            self.splits_per_file,
+        )?;
+        let file = &self.version.files[file_idx];
+        let deleted_rows = self.deleted_rows(file_idx, ctx).await?;
+        let builder =
+            parquet_scan::open_named_parquet_builder(&file.store, &file.path, &file.name).await?;
+        if snapshot.maps_by_id() && !has_field_ids(builder.parquet_schema()) {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "'{}' has no Parquet field IDs, which its table's column mapping needs",
+                file.name
+            )));
+        }
+
+        let place = |column: usize| Some(&snapshot.columns.get(column)?.place);
+        let root_of = |column: usize| file_root(place(column)?, builder.parquet_schema());
+        let roots: Vec<usize> = projection
+            .iter()
+            .filter_map(|&i| root_of(i))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sources = projection
+            .iter()
+            .map(|&i| match place(i) {
+                Some(Place::Partition(name, data_type)) => {
+                    let value = file.partition_values.get(name).map(String::as_str);
+                    let value = partition_value(value, data_type)
+                        .map_err(|e| invalid(format!("column '{}': {e}", self.columns[i].name)))?;
+                    Ok(ColumnSource::Constant(value))
+                }
+                _ => Ok(match root_of(i) {
+                    Some(root) => ColumnSource::File(roots.partition_point(|r| *r < root)),
+                    None => ColumnSource::Null,
+                }),
+            })
+            .collect::<Result<Vec<_>, ExecutionError>>()?;
+
+        // Filters are pushed only for columns whose type in the file is the
+        // table's, so comparisons with literals and statistics are exact.
+        let root_for = |column: usize| {
+            let root = root_of(column)?;
+            let target: ArrowDataType = self.columns.get(column)?.data_type.clone().into();
+            (builder.schema().field(root).data_type() == &target).then_some(root)
+        };
+        let filters: Vec<PlanExpr> = ctx
+            .filters
+            .iter()
+            .filter(|f| literal_types_match(f, &self.columns))
+            .filter_map(|f| remap_filter(f, &root_for))
+            .collect();
+
+        let buffer_bytes = parquet_scan::split_buffer_bytes(
+            builder.metadata(),
+            Some(&roots),
+            split_idx,
+            self.splits_per_file,
+        ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&filters);
+        let stream = parquet_scan::build_split_stream_without_rows(
+            builder,
+            &file.name,
+            &filters,
+            // Domains are indexed by table column, and a file may have its
+            // columns elsewhere.
+            &[],
+            Some(&roots),
+            ctx.batch_size,
+            split_idx,
+            self.splits_per_file,
+            deleted_rows,
+        )?;
+        let (schema, name) = (output_schema.clone(), file.name.clone());
+        let stream = ParquetBatchStream::new(output_schema, stream, name.clone()).with_adapter(
+            Box::new(move |batch| adapt_batch(&schema, &sources, &name, batch)),
+        );
+        Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
+    }
+}

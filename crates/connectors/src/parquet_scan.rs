@@ -229,6 +229,48 @@ pub fn sql_type(data_type: &DataType) -> DataType {
     }
 }
 
+/// Fails when a scan reads a column of a type the engine has no counterpart
+/// of. The table lists such a column as text (see
+/// [`crate::file::parquet_columns`]), so that queries on the other columns
+/// work. `ctx`'s columns are the table's; `root_of` gives their file column.
+pub(crate) fn check_columns_read(
+    file_schema: &arrow::datatypes::Schema,
+    file: &dyn fmt::Display,
+    ctx: &arneb_execution::ScanContext,
+    columns: usize,
+    root_of: &dyn Fn(usize) -> Option<usize>,
+) -> Result<(), ExecutionError> {
+    let mut read: Vec<usize> = match &ctx.projection {
+        Some(projection) => projection.clone(),
+        None => (0..columns).collect(),
+    };
+    // A filter can drop every row before the column itself is read.
+    let filtered = std::cell::RefCell::new(Vec::new());
+    for filter in &ctx.filters {
+        let _ = crate::scan_adapter::remap_filter(filter, &|i| {
+            filtered.borrow_mut().push(i);
+            Some(i)
+        });
+    }
+    read.append(&mut filtered.into_inner());
+    read.extend(ctx.dynamic_filter_domains.iter().map(|d| d.column_index));
+    for field in read
+        .into_iter()
+        .filter_map(root_of)
+        .filter_map(|root| file_schema.fields().get(root))
+    {
+        if arneb_common::types::DataType::try_from(sql_type(field.data_type())).is_err() {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "column '{}' of '{file}' has the type {}, which cannot be read; \
+                 a query that does not use the column works",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `data_type` with `f` of each child field, or `None` when it is no nested
 /// type.
 fn map_children(

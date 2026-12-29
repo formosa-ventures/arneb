@@ -167,7 +167,9 @@ impl TrinoError {
                 PlanError::TypeMismatch { .. } => (58, "TYPE_MISMATCH", USER_ERROR),
                 PlanError::UnsupportedExpression { .. } => (13, "NOT_SUPPORTED", USER_ERROR),
                 PlanError::InternalError(_) => (65536, "GENERIC_INTERNAL_ERROR", INTERNAL_ERROR),
-                PlanError::SourceUnavailable(_) => SOURCE_UNAVAILABLE,
+                PlanError::SourceUnavailable(_) | PlanError::TableUnreadable(_) => {
+                    SOURCE_UNAVAILABLE
+                }
                 _ => (0, "GENERIC_USER_ERROR", USER_ERROR),
             },
             ArnebError::Catalog(e) => match e {

@@ -184,6 +184,9 @@ pub struct CTEDefinition {
     pub column_aliases: Vec<String>,
     /// The CTE subquery.
     pub query: Box<Query>,
+    /// Whether it follows `WITH RECURSIVE`, so its name in its own query is
+    /// the CTE and not a table of that name.
+    pub recursive: bool,
 }
 
 /// A complete SQL query with optional CTEs, ORDER BY, LIMIT, and OFFSET.

@@ -2002,7 +2002,7 @@ pub struct CatalogConfig {
     /// Maximum splits per table (default 16).
     pub max_splits: Option<usize>,
     /// Execute eligible aggregates in the remote database (default true;
-    /// postgresql and mysql).
+    /// postgresql, mysql and clickhouse).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
     /// Execute eligible ordered limits in the remote database (default
@@ -2258,10 +2258,6 @@ impl CatalogConfig {
             (self.split_min_rows.is_some(), "split_min_rows"),
             (self.max_splits.is_some(), "max_splits"),
             (
-                self.aggregation_pushdown_enabled.is_some(),
-                "aggregation_pushdown_enabled",
-            ),
-            (
                 self.topn_pushdown_enabled.is_some(),
                 "topn_pushdown_enabled",
             ),
@@ -2304,6 +2300,9 @@ impl CatalogConfig {
         if let Some(v) = self.domain_compaction_threshold {
             positive(v as u64, "domain_compaction_threshold")?;
             c.domain_compaction_threshold = v;
+        }
+        if let Some(enabled) = self.aggregation_pushdown_enabled {
+            c.aggregation_pushdown_enabled = enabled;
         }
         Ok(c)
     }
@@ -4373,11 +4372,17 @@ metastore_uri = "127.0.0.1:9083"
             arneb_clickhouse::DEFAULT_POOL_WAIT_TIMEOUT_SECS
         );
         assert!(!format!("{c:?} {ch:?}").contains("hunter2"));
+        assert!(ch.aggregation_pushdown_enabled);
+        let off = catalog("aggregation_pushdown_enabled = false\n");
+        assert!(
+            !off.clickhouse_config()
+                .unwrap()
+                .aggregation_pushdown_enabled
+        );
 
         for (field, value) in [
             ("split_min_rows", "1"),
             ("max_splits", "1"),
-            ("aggregation_pushdown_enabled", "true"),
             ("topn_pushdown_enabled", "true"),
             ("join_pushdown_enabled", "false"),
             ("unconstrained_numeric_scale", "2"),

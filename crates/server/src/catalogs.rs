@@ -1298,6 +1298,7 @@ async fn build_clickhouse(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
         connect_timeout_secs = c.connect_timeout_secs,
         pool_wait_timeout_secs = c.pool_wait_timeout_secs,
         domain_compaction_threshold = c.domain_compaction_threshold,
+        aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
         "connected to clickhouse"
     );
     let connector = Arc::new(catalog.connector_factory());

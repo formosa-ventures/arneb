@@ -156,6 +156,12 @@ fn convert_column(column: &ArrayRef, to: &DataType) -> Result<ArrayRef, String> 
             relabel(&converted, to.clone())
         }
         (from, to) if from.is_integer() && (to.is_integer() || to.is_decimal()) => cast(column, to),
+        // Sums arrive in a type they cannot overflow.
+        (
+            DataType::Decimal128(_, from_scale) | DataType::Decimal256(_, from_scale),
+            DataType::Decimal128(_, scale),
+        ) if from_scale == scale => cast(column, to),
+        (DataType::Decimal128(_, 0), DataType::Int64) => cast(column, to),
         (from, to) => Err(format!("the server sent {from}, expected {to}")),
     }
 }
@@ -174,11 +180,12 @@ fn relabel(column: &ArrayRef, to: DataType) -> Result<ArrayRef, String> {
 #[cfg(test)]
 mod tests {
     use arrow::array::{
-        AsArray, FixedSizeBinaryArray, Int32Array, TimestampMillisecondArray, UInt64Array,
-        UInt8Array,
+        AsArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Int32Array,
+        TimestampMillisecondArray, UInt64Array, UInt8Array,
     };
     use arrow::datatypes::{
-        Decimal128Type, Field, Int16Type, Schema, TimeUnit, TimestampMicrosecondType,
+        i256, Decimal128Type, Field, Int16Type, Int64Type, Schema, TimeUnit,
+        TimestampMicrosecondType,
     };
     use arrow::ipc::writer::StreamWriter;
 
@@ -227,6 +234,35 @@ mod tests {
             i128::from(u64::MAX)
         );
         assert!(c.is_null(1));
+    }
+
+    #[test]
+    fn a_sum_that_does_not_fit_is_an_error() {
+        let sum = |v: i128| {
+            to(
+                Decimal128Array::from(vec![v])
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+                DataType::Int64,
+            )
+        };
+        let c = sum(i64::MIN.into()).unwrap();
+        assert_eq!(c.as_primitive::<Int64Type>().value(0), i64::MIN);
+        assert!(sum(i128::from(i64::MAX) + 1).is_err());
+        let wide = |v: i256| {
+            to(
+                Decimal256Array::from(vec![v])
+                    .with_precision_and_scale(76, 2)
+                    .unwrap(),
+                DataType::Decimal128(38, 2),
+            )
+        };
+        let max = i256::from_i128(10i128.pow(38) - 1);
+        assert_eq!(
+            wide(max).unwrap().as_primitive::<Decimal128Type>().value(0),
+            10i128.pow(38) - 1
+        );
+        assert!(wide(max + i256::ONE).is_err());
     }
 
     #[test]

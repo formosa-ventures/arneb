@@ -125,14 +125,14 @@ async fn a_table_that_cannot_be_written_faithfully_is_refused() {
         json!([{"type": "struct", "schema-id": 0, "fields": fields}])
     };
     let nested = json!({"type": "struct", "fields": []});
-    let partition = json!({"source-id": 1, "field-id": 1000, "name": "n", "transform": "identity"});
+    let partition = json!({"source-id": 1, "field-id": 1000, "name": "n", "transform": "day"});
     for (field, value, reason) in [
         ("format-version", json!(1), "format version is 1"),
         ("format-version", json!(3), "format version is 3"),
         (
             "partition-specs",
             json!([{"spec-id": 0, "fields": [partition]}]),
-            "partitioned",
+            "partition field 'n' (day)",
         ),
         (
             "properties",

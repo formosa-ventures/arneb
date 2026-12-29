@@ -281,6 +281,16 @@ SELECT * FROM products WHERE name LIKE 'Widget%';
 SELECT * FROM users WHERE email LIKE '%@example.com';
 ```
 
+## IS TRUE / IS FALSE / IS UNKNOWN
+
+`b IS [NOT] TRUE`, `b IS [NOT] FALSE` and `b IS [NOT] UNKNOWN` test a boolean
+and are never NULL: where `b` is NULL, `b IS TRUE` and `b IS FALSE` are false
+and `b IS UNKNOWN` is true.
+
+```sql
+SELECT * FROM users WHERE active IS NOT TRUE;   -- false or NULL
+```
+
 ## IS NULL / IS NOT NULL
 
 Test for NULL values.

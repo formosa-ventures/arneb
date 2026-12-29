@@ -18,6 +18,7 @@
 //! passes) should use [`Span::empty()`].
 
 pub mod ast;
+mod clauses;
 mod convert;
 mod nesting;
 

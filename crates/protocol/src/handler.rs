@@ -3136,7 +3136,7 @@ mod tests {
             Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
         for (sql, needle) in [
             (
-                "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
+                "SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
                 "window frame",
             ),
             (

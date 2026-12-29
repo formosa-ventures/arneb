@@ -198,15 +198,27 @@ FROM orders;
 
 ### Frames
 
-Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame, which
-starts at the start of the partition. Three frames are supported; others are
-rejected:
+Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame:
 
-| Frame | Ends at |
-|-------|---------|
-| `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | The last row that ties with the current one on the `ORDER BY` key |
-| `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | The current row, even when later rows tie |
-| `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The end of the partition |
+| Frame | Rows |
+|-------|------|
+| `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | From the start of the partition to the last row that ties with the current one on the `ORDER BY` key |
+| `ROWS BETWEEN <start> AND <end>` | From row to row, even when rows tie. An end is `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`, where `n` is an integer literal |
+| `RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The whole partition |
+
+`ROWS n PRECEDING` is short for `ROWS BETWEEN n PRECEDING AND CURRENT ROW`.
+
+A moving average over the last seven rows:
+
+```sql
+SELECT
+    order_date,
+    AVG(amount) OVER (ORDER BY order_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS moving_avg
+FROM daily_orders;
+```
+
+A frame without rows gives `NULL`, and 0 for `COUNT`. Near the ends of the
+partition a frame has fewer rows.
 
 With the default frame, rows that tie all get the same running total. A
 `ROWS` frame gives each its own:
@@ -219,7 +231,24 @@ SELECT
 FROM orders;
 ```
 
-`ROWS UNBOUNDED PRECEDING` is short for the second frame.
+Other `RANGE` frames, such as `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND
+CURRENT ROW`, and `GROUPS` frames are rejected. A partition that does not fit
+in memory is spilled to disk, except under a frame that starts after the start
+of the partition and ends at `UNBOUNDED FOLLOWING`: that query fails.
+
+### WINDOW clause
+
+A `WINDOW` clause names a window that several functions use. A function may add
+the `ORDER BY` or the frame that the named window does not have:
+
+```sql
+SELECT
+    order_date,
+    SUM(amount) OVER w AS running_total,
+    AVG(amount) OVER (w ROWS 6 PRECEDING) AS moving_avg
+FROM orders
+WINDOW w AS (PARTITION BY region ORDER BY order_date);
+```
 
 ## Set Operations
 

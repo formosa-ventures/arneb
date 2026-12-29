@@ -78,6 +78,19 @@ impl Accumulator for FrameEdgeAccumulator {
         Ok(())
     }
 
+    /// `other` has seen the rows after these.
+    fn merge(&mut self, other: &dyn Accumulator) -> Result<(), ExecutionError> {
+        let other = other.as_any().downcast_ref::<Self>().ok_or_else(|| {
+            ExecutionError::InvalidOperation(
+                "FrameEdgeAccumulator::merge: type mismatch".to_string(),
+            )
+        })?;
+        if other.value.is_some() && (self.last || self.value.is_none()) {
+            self.value = other.value.clone();
+        }
+        Ok(())
+    }
+
     fn evaluate(&self) -> Result<ScalarValue, ExecutionError> {
         Ok(self.value.clone().unwrap_or(ScalarValue::Null))
     }

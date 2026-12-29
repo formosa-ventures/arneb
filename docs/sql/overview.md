@@ -114,7 +114,7 @@ Arneb supports the following query features:
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` and `GENERATE_SUBSCRIPTS` in the SELECT list, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
 - **CTEs**: Common Table Expressions via `WITH` clauses
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
-- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus frames up to the current row or over the whole partition — see [Window Functions](/sql/advanced#window-functions)
+- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
 - **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column), and `FETCH FIRST n ROWS ONLY`, which is `LIMIT n`
 

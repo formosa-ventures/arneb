@@ -1,4 +1,4 @@
-use arneb_engine::ParameterTemplate;
+use arneb_engine::{runtime_queries, ParameterTemplate};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -333,7 +333,7 @@ impl ConnectionHandler {
             user,
             session_tags(client).effective(client.metadata()),
         );
-        let span = tracked.span();
+        let (id, span) = (tracked.id, tracked.span());
 
         let work = self.with_timeout(client, async {
             let mut resources = self.admit(sql, label, &tracked).await?;
@@ -348,8 +348,8 @@ impl ConnectionHandler {
 
             // Snapshot after admission so this statement sees itself as RUNNING.
             // Keep its reservation through execution, alongside the operators.
-            let runtime = if arneb_engine::runtime_queries::references_runtime_queries(sql) {
-                let catalog = arneb_engine::runtime_queries::reserved_runtime_catalog(
+            let runtime = if runtime_queries::references_runtime_queries(sql) {
+                let catalog = runtime_queries::reserved_runtime_catalog(
                     self.engine.query_tracker(),
                     catalog_manager,
                     resources.snapshot("pgwire-runtime-queries"),
@@ -375,6 +375,7 @@ impl ConnectionHandler {
             Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
         });
 
+        let work = arneb_engine::with_query_id(id, work);
         let Some(result) = switch.guard(work).instrument(span).await else {
             tracked.complete_with_status(Outcome::Cancelled, Some("57014"), None);
             return Err(user_cancelled());
@@ -577,9 +578,13 @@ impl ConnectionHandler {
             _ => {}
         }
 
+        let runtime = runtime_queries::runtime_catalog_for_describe(sql);
+        let catalog = runtime.as_ref().unwrap_or(&catalog_manager);
+
         // Keep the text fallback for parameters without a planning hint.
-        match plan_for_describe(statement, &catalog_manager).await {
+        match plan_for_describe(statement, catalog).await {
             Ok((fields, types)) => Ok(describe(fields, types)),
+            Err(error) if runtime.is_some() => Err(arneb_error_to_pg_error(&error)),
             Err(
                 error @ ArnebError::Plan(arneb_common::error::PlanError::ParameterTypeConflict {
                     ..
@@ -1629,9 +1634,15 @@ impl ExtendedQueryHandler for ConnectionHandler {
             _ => {}
         }
 
-        let fields = plan_for_schema(trimmed, &catalog_manager)
-            .await
-            .unwrap_or_default();
+        let runtime = runtime_queries::runtime_catalog_for_describe(trimmed);
+        let catalog = runtime.as_ref().unwrap_or(&catalog_manager);
+
+        let fields = match plan_for_schema(trimmed, catalog).await {
+            Ok(fields) => fields,
+            Err(error) if runtime.is_some() => return Err(error),
+            Err(_) => Vec::new(),
+        };
+
         let fields = describe_formats(fields, &target.result_column_format);
 
         let fields = self

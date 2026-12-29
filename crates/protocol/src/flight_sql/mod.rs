@@ -76,6 +76,7 @@ fn execution_status(error: ArnebError) -> Status {
         (_, "42P01" | "42703" | "42883" | "3D000") => Code::NotFound,
         (_, "42P07") => Code::AlreadyExists,
         (_, "25006") => Code::FailedPrecondition,
+        (_, "40001") => Code::Aborted,
         (_, s) if s.starts_with("22") || s.starts_with("23") => Code::InvalidArgument,
         (ArnebError::Parse(_) | ArnebError::Plan(_), _) => Code::InvalidArgument,
         _ => Code::Internal,

@@ -53,6 +53,7 @@ impl ArnebError {
     /// `42804` a type mismatch; `42501` access denied; `42P07` a table that
     /// already exists; class `22` and `23502` a bad value
     /// ([`DataErrorKind::sqlstate`]); `25006` a write to a read-only table;
+    /// `40001` a write that lost to other writers and can be run again;
     /// `53200` over the memory limit; `58030` a source that could not be
     /// read or written; `3D000` another catalog error; `F0000`
     /// configuration; `XX000` anything else.
@@ -93,6 +94,8 @@ impl ArnebError {
             // class PostgreSQL uses for writes refused as read-only.
             ArnebError::Connector(ConnectorError::ReadOnly(_)) => "25006",
             ArnebError::Connector(ConnectorError::WrongObjectType(_)) => "42809",
+            // serialization_failure: clients know that they can retry.
+            ArnebError::Connector(ConnectorError::WriteConflict(_)) => "40001",
             ArnebError::Connector(_) => "58030",
             ArnebError::Catalog(CatalogError::AccessDenied(_)) => "42501",
             ArnebError::Catalog(CatalogError::Unavailable(_)) => "58030",
@@ -478,9 +481,13 @@ pub enum DataErrorKind {
 impl DataErrorKind {
     /// The kind of a failed cast of a value from `from` to `to`, decided by
     /// the types alone: a string that does not parse, or a value outside
-    /// the target's range.
+    /// the target's range. For a cast between arrays, the element types
+    /// decide.
     pub fn of_cast(from: &arrow::datatypes::DataType, to: &arrow::datatypes::DataType) -> Self {
         use arrow::datatypes::DataType as A;
+        if let (A::List(from), A::List(to)) = (from, to) {
+            return Self::of_cast(from.data_type(), to.data_type());
+        }
         let from_text = matches!(from, A::Utf8 | A::LargeUtf8 | A::Utf8View);
         let to_datetime = matches!(
             to,
@@ -501,6 +508,10 @@ impl DataErrorKind {
         to: &arrow::datatypes::DataType,
         err: &arrow::error::ArrowError,
     ) -> Self {
+        use arrow::datatypes::DataType as A;
+        if let (A::List(from), A::List(to)) = (from, to) {
+            return Self::of_cast_error(from.data_type(), to.data_type(), err);
+        }
         if crate::numeric_cast::is_nan_cast_error(from, to, err) {
             Self::NanToInteger
         } else {
@@ -592,6 +603,12 @@ pub enum ConnectorError {
     /// a database's manifest). The previous contents stay as they were.
     #[error("write error: {0}")]
     WriteError(String),
+
+    /// Another writer changed the table first, and too often or in a way that
+    /// the rows do not fit any more. Nothing was written, so the statement can
+    /// be run again.
+    #[error("write conflict: {0}; nothing was written, the statement can be run again")]
+    WriteConflict(String),
 
     /// The table can be read but not written (a registered file, say). The
     /// message names the table and what to do instead.

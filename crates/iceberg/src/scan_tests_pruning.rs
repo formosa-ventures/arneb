@@ -8,10 +8,27 @@ use arneb_execution::{DynamicFilterDomain, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::scan_tests::{eq, scan_rows};
-use crate::scan_tests_deletes::{data, positions, File, Table, ABC};
+use crate::scan_tests_deletes::{data, positions, uri, File, Table, ABC};
 
 fn closed(f: File) -> File {
     File { bytes: None, ..f }
+}
+
+/// The file's manifest must not be read either.
+fn unread(f: File) -> File {
+    File {
+        summary: true,
+        no_manifest: true,
+        ..closed(f)
+    }
+}
+
+/// Reads the files of region 1.
+fn region_one() -> ScanContext {
+    ScanContext {
+        skip_filters: vec![eq(2, ScalarValue::Int64(1))].into(),
+        ..Default::default()
+    }
 }
 
 /// A data file whose manifest entry has these bounds for `id`.
@@ -107,4 +124,65 @@ async fn a_join_filter_keeps_files_of_other_partitions_closed() {
     assert!(batches.await.unwrap().is_empty());
     // Nothing is known about `id`, so the file is opened.
     assert!(source.scan(&scan(0), 1).await.is_err());
+}
+
+#[tokio::test]
+async fn manifests_of_other_partitions_are_not_read() {
+    let summarized = |f| File { summary: true, ..f };
+    let mut files = vec![
+        unread(data("a", 1, &ABC).in_region(2)),
+        summarized(data("b", 1, &ABC).in_region(1)),
+        unread(data("c", 1, &ABC).in_region(3)),
+        // Of another partition spec, which says nothing about the region.
+        summarized(data("d", 1, &[(4, None)])),
+    ];
+    assert_eq!(ids(&files, region_one()).await, ["1", "2", "3", "4"]);
+
+    // With deletes, the data files are planned together, those of the
+    // manifests left out excepted.
+    files.push(summarized(positions("p", 2, &[("b", 0)]).in_region(1)));
+    files.push(summarized(closed(positions("q", 2, &[])).in_region(2)));
+    assert_eq!(ids(&files, region_one()).await, ["2", "3", "4"]);
+
+    // A delete file may name a data file of another partition.
+    let named = File {
+        referenced: Some(uri("b")),
+        ..positions("r", 2, &[("b", 1)]).in_region(2)
+    };
+    files.push(summarized(named));
+    assert_eq!(ids(&files, region_one()).await, ["3", "4"]);
+}
+
+#[tokio::test]
+async fn a_scan_with_other_filters_reads_the_manifests_it_needs() {
+    // One source, two scans of the table, as in a self-join.
+    let summarized = |f| File { summary: true, ..f };
+    let files = [
+        summarized(data("a", 1, &ABC).in_region(1)),
+        summarized(data("b", 1, &ABC).in_region(2)),
+        summarized(data("c", 1, &ABC).in_region(1)),
+        positions("p", 2, &[("a", 0)]).in_region(1),
+        positions("q", 2, &[("b", 1)]).in_region(2),
+    ];
+    for files in [&files[..], &files[..3]] {
+        let source = Table::new(files).await.source(1).await.unwrap();
+        let one = scan_rows(&source, region_one().with_projection(vec![0])).await;
+        let all = ScanContext::default().with_projection(vec![0]);
+        let all = scan_rows(&source, all).await;
+        if files.len() == 5 {
+            assert_eq!(one, ["1", "2", "2", "3", "3"]);
+            assert_eq!(all, ["1", "1", "2", "2", "3", "3", "3"]);
+        } else {
+            assert_eq!((one.len(), all.len()), (6, 9));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_source_is_made_without_reading_manifests() {
+    let files = [unread(data("a", 1, &ABC)), unread(data("b", 1, &ABC))];
+    let source = Table::new(&files).await.source(1).await.unwrap();
+    assert_eq!(source.partition_count(), 2);
+    let error = source.scan(&ScanContext::default(), 1).await.err().unwrap();
+    assert!(error.to_string().contains("m1.avro"), "{error}");
 }

@@ -15,14 +15,19 @@
 //!   that operation and status. Response objects are closed
 //!   (`additionalProperties: false`), so a new field fails until it is
 //!   described here;
+//! - the query parameters are those of the handlers' structs, and the
+//!   handlers keep to the documented defaults, minimums and maximums;
 //! - `docs/public/openapi.json` is this document (regenerate it with
 //!   `ARNEB_BLESS_OPENAPI=1 cargo test -p arneb-server openapi`).
 
 use std::sync::OnceLock;
 
+use arneb_protocol::agent::discovery;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
+
+use super::{audit, catalogs, manage, users, workers};
 
 /// `GET /api/v2/openapi.json`: the document, with this server's version.
 pub(super) async fn openapi_json() -> Response {
@@ -655,7 +660,7 @@ impl Op {
         self
     }
 
-    fn limit(self, default: u64, max: u64) -> Self {
+    fn limit(self, default: usize, max: usize) -> Self {
         self.query(
             "limit",
             json!({"type": "integer", "minimum": 1, "maximum": max, "default": default}),
@@ -818,7 +823,7 @@ fn operations() -> Vec<Op> {
         .summary("Sample rows, as a statement status")
         .query(
             "rows",
-            json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 10}),
+            json!({"type": "integer", "minimum": 1, "maximum": discovery::MAX_SAMPLE_ROWS, "default": discovery::DEFAULT_SAMPLE_ROWS}),
             "Rows to sample (lowered to the server's `max_rows`).",
         )
         .ok(200, "StatementStatus"),
@@ -831,7 +836,7 @@ fn operations() -> Vec<Op> {
         .summary("Per column: NULLs, distinct values, min and max")
         .query(
             "rows",
-            json!({"type": "integer", "minimum": 1, "maximum": 5_000_000, "default": 50_000}),
+            json!({"type": "integer", "minimum": 1, "maximum": discovery::MAX_PROFILE_ROWS, "default": discovery::DEFAULT_PROFILE_ROWS}),
             "Rows to profile.",
         )
         .query(
@@ -889,14 +894,14 @@ fn operations() -> Vec<Op> {
         .ok(200, "ResultPage"),
         Op::new("get", "/api/v2/audit", "audit", MANAGE)
             .summary("The audit log, newest first")
-            .limit(50, 500)
+            .limit(audit::DEFAULT_AUDIT_LIMIT, audit::MAX_AUDIT_LIMIT)
             .query("cursor", int(), "The previous page's `next_cursor`.")
             .query("user", string(), "Only this user's entries.")
             .query("action", string(), "Only this action's entries.")
             .ok(200, "AuditPage"),
         Op::new("get", "/api/v2/workers", "listWorkers", MANAGE)
             .summary("Every registered or cordoned worker, by id")
-            .limit(100, 1000)
+            .limit(workers::DEFAULT_WORKER_LIMIT, workers::MAX_WORKER_LIMIT)
             .ok(200, "WorkerList"),
         Op::new("get", "/api/v2/workers/{id}", "getWorker", MANAGE)
             .summary("One worker")
@@ -949,7 +954,7 @@ fn operations() -> Vec<Op> {
             .ok(200, "AccessRulesOutcome"),
         Op::new("get", "/api/v2/users", "listUsers", MANAGE)
             .summary("The users, with their live token counts")
-            .limit(100, 1000)
+            .limit(users::DEFAULT_USER_LIMIT, manage::MAX_LIST_LIMIT)
             .ok(200, "UserList"),
         Op::new("post", "/api/v2/users", "createUser", MANAGE)
             .summary("Create a user (action `user.create`)")
@@ -972,7 +977,7 @@ fn operations() -> Vec<Op> {
             MANAGE,
         )
         .summary("Another user's tokens")
-        .limit(100, 1000)
+        .limit(users::DEFAULT_TOKEN_LIMIT, manage::MAX_LIST_LIMIT)
         .ok(200, "UserTokens"),
         Op::new(
             "post",
@@ -1000,7 +1005,7 @@ fn operations() -> Vec<Op> {
             MANAGE,
         )
         .summary("The catalog definitions, secrets redacted")
-        .limit(100, 1000)
+        .limit(catalogs::DEFAULT_LIMIT, manage::MAX_LIST_LIMIT)
         .ok(200, "CatalogConfigList"),
         Op::new("post", "/api/v2/catalog-configs", "createCatalog", MANAGE)
             .summary("Add a catalog (action `catalog.create`)")

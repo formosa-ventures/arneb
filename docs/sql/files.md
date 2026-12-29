@@ -34,6 +34,9 @@ use the [`[storage]` settings](/guide/configuration#object-store-configuration),
 the same ones `[[tables]]` use. A relative local path is resolved against the
 server's working directory, and `.` and `..` work as they do for the system. Other
 characters stand for themselves: `%2F` in a path is those three characters.
+On Windows, a path may be written `'C:\data\a.csv'`, `'C:/data/a.csv'` or
+`'file:///C:/data/a.csv'`; a network share needs a drive letter, and a wildcard a
+directory before it (`'C:\data\*.csv'`, not `'C:\*.csv'`).
 
 | Wildcard | Matches |
 |---|---|
@@ -65,6 +68,8 @@ name (`read_parquet`) or the file name up to its first `.` (`events` for
 `'data/events.parquet'`).
 
 Every Parquet file a glob matches must have the same column names and types.
+A column of a type SQL does not have is read as one that holds its values
+([Parquet column types](#parquet-column-types)).
 CSV column names and types are inferred from the first file, and the other
 files are read with them; a value that does not fit its column fails the
 query. Columns are matched by position, so with `header => true` every file's
@@ -118,6 +123,28 @@ FROM read_parquet('events/*.parquet', union_by_name => true);
   planning reads the start of every file. Files are always read by key, so
   only the columns change.
 
+### Parquet column types
+
+Files written by pandas, pyarrow and other Arrow-based tools can hold types
+that SQL has no counterpart of. They are read as:
+
+| Type in the file | SQL type |
+|---|---|
+| `uint8`, `uint16`, `uint32` | `SMALLINT`, `INTEGER`, `BIGINT` |
+| `uint64` | `DECIMAL(20,0)` |
+| `float16` | `REAL` |
+| `large_string`, `string_view` | `VARCHAR` |
+| `large_binary`, `binary_view`, `fixed_size_binary` | `VARBINARY` |
+| `dictionary` (a pandas `category`) | the type of its values |
+| `decimal32`, `decimal64`, `decimal256` up to 38 digits | `DECIMAL` |
+| `date64` | `DATE` |
+| `large_list`, `fixed_size_list` | `ARRAY` |
+
+A filter on a column that is converted after it is read (`uint8` to `uint64`,
+`float16`, `fixed_size_binary`, `date64`) does not skip row groups. A file with
+a column of another type, such as `time64` or `duration`, cannot be read; the
+error names the column.
+
 ### CSV options
 
 | Option | Default | Meaning |
@@ -136,6 +163,13 @@ FROM read_csv('exports/*.txt', header => false, delim => '|')
 
 Inference picks `BIGINT`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP` or
 `VARCHAR` for each column. An empty field is `NULL`.
+
+A column where a number starts with a zero followed by another digit, such as
+the postal code `01234`, is `VARCHAR`, so the zeros are kept (`0`, `0.5` and
+`-0.25` are numbers). With `union_by_name => true`, one file with such a value
+makes the column `VARCHAR` in all of them. Without it, only the first file's
+sample counts: a leading zero that first appears later is lost, so raise
+`sample_size` if the sample may miss it.
 
 ### JSON options
 

@@ -117,10 +117,12 @@ mod tests {
 
         let err = r.check("/etc/passwd", "read").unwrap_err().to_string();
         assert!(err.contains("Cannot read /etc/passwd"), "{err}");
-        assert!(
-            err.contains(&data.canonicalize().unwrap().display().to_string()),
-            "{err}"
-        );
+        let mut root = data.canonicalize().unwrap().display().to_string();
+        if cfg!(windows) {
+            // `C:/dir`, where the system says `\\?\C:\dir`.
+            root = root.trim_start_matches(r"\\?\").replace('\\', "/");
+        }
+        assert!(err.contains(&root), "{err}");
     }
 
     /// A directory with `root/a.csv` and `outside/s.csv`, its canonical

@@ -162,18 +162,32 @@ pub fn reserved_runtime_catalog(
     Ok(catalog_from_batch(rows))
 }
 
-fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) {
+/// Provide the runtime schema for Describe without reading query history.
+pub fn runtime_catalog_for_describe(sql: &str) -> Option<CatalogManager> {
+    references_runtime_queries(sql).then(|| runtime_tables(Vec::new()).0)
+}
+
+fn runtime_tables(rows: Vec<RecordBatch>) -> (CatalogManager, Arc<MemoryCatalog>) {
     let schema = Arc::new(MemorySchema::new());
-    schema.register_table(TABLE, Arc::new(MemoryTable::new(columns(), vec![rows])));
+    schema.register_table(TABLE, Arc::new(MemoryTable::new(columns(), rows)));
+
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema(SCHEMA, schema);
+
     let cm = CatalogManager::new(CATALOG, SCHEMA);
     cm.register_catalog(CATALOG, catalog.clone());
+
+    (cm, catalog)
+}
+
+fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) {
+    let (cm, catalog) = runtime_tables(vec![rows]);
     let registry = ConnectorRegistry::new();
     registry.register(
         CATALOG,
         Arc::new(MemoryConnectorFactory::new(catalog, SCHEMA)),
     );
+
     (cm, registry)
 }
 

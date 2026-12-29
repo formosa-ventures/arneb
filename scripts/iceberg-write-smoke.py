@@ -5,8 +5,9 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
 
   1. rows of every type copied by Arneb read the same in Trino and Spark,
      also through filters that skip files;
-  2. Arneb, Trino and Spark take turns writing one table;
-  3. a proxy in front of the catalog loses answers, and the server is killed
+  2. tables created by Arneb from a query, also without rows;
+  3. Arneb, Trino and Spark take turns writing one table;
+  4. a proxy in front of the catalog loses answers, and the server is killed
      while it writes, before its commit and after it. Trino then checks that
      the table has all rows of a statement or none, and never twice.
 
@@ -22,6 +23,8 @@ Environment:
   SPARK_CMD   spark-sql (default: docker compose exec -T iceberg-spark ...)
   REST_URL    the catalog (default http://127.0.0.1:8181)
   S3_URL      the object store (default http://127.0.0.1:9000)
+  CATALOG_SETTINGS  more lines for Arneb's [[catalogs]] entry, such as the
+              warehouse and the credential
   TRINO_CATALOG  Trino's name of the catalog (default iceberg_rest)
 """
 
@@ -47,6 +50,7 @@ SPARK = shlex.split(
 REST = ENV("REST_URL", "http://127.0.0.1:8181").rstrip("/")
 S3 = ENV("S3_URL", "http://127.0.0.1:9000")
 CATALOG = ENV("TRINO_CATALOG", "iceberg_rest")
+SETTINGS = ENV("CATALOG_SETTINGS", "")
 
 # Talk to localhost directly, whatever proxy the machine uses.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -59,14 +63,24 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     # "lose": the catalog never sees the commit; "drop answer": it does.
     # Both answer 504. "hold before" and "hold after" wait for `release`.
     fault = None
-    held = threading.Event()
-    release = threading.Event()
+    held = release = None
+
+    @classmethod
+    def start(cls):
+        """A proxy with faults of its own, and its address."""
+        events = {"held": threading.Event(), "release": threading.Event()}
+        proxy = type("Proxy", (cls,), events)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), proxy)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return proxy, f"http://127.0.0.1:{server.server_port}"
 
     def log_message(self, *args):
         pass
 
     def forward(self, body):
-        headers = {"Content-Type": "application/json"} if body else {}
+        passed = ("Content-Type", "Authorization")
+        headers = {name: self.headers[name] for name in passed if self.headers[name]}
         request = urllib.request.Request(
             REST + self.path, data=body, headers=headers, method=self.command
         )
@@ -77,14 +91,15 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             return error.code, error.read()
 
     def hold(self):
-        Proxy.held.set()
-        Proxy.release.wait(60)
+        self.held.set()
+        self.release.wait(60)
 
     def handle_request(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))) or None
         fault = None
-        if self.command == "POST":
-            fault, Proxy.fault = Proxy.fault, None
+        # POST .../tables stages a new table, which is no commit.
+        if self.command == "POST" and "/tables/" in self.path:
+            fault, type(self).fault = self.fault, None
         if fault == "hold before":
             self.hold()
         status, answer = (504, b"{}") if fault == "lose" else self.forward(body)
@@ -128,6 +143,7 @@ name = "%s"
 type = "iceberg"
 uri = "{catalog_url}"
 writes_enabled = %s
+{SETTINGS}
 """
         with open(self.config, "w") as f:
             f.write(
@@ -241,6 +257,10 @@ def same_values(arneb):
     # One file for each row: every filter below can skip some.
     for n in range(1, 5):
         arneb.sql(f"INSERT INTO lake.smoke.dst SELECT * FROM lake.smoke.src WHERE id = {n}")
+    ids = trino("SELECT element_at(summary, 'arneb.query-id') FROM \"dst$snapshots\" "
+        "WHERE operation = 'append' ORDER BY committed_at DESC LIMIT 1")
+    query = f"SELECT query FROM system.runtime.queries WHERE query_id = '{ids[0]}'"
+    check("a snapshot names its statement", arneb.sql(query)[-6:], "id = 4")
     differences = (
         "SELECT count(*) FROM ((SELECT * FROM src EXCEPT SELECT * FROM dst) "
         "UNION ALL (SELECT * FROM dst EXCEPT SELECT * FROM src))"
@@ -267,6 +287,29 @@ def same_values(arneb):
         )
 
 
+def creating(arneb):
+    trino("DROP TABLE IF EXISTS made; DROP TABLE IF EXISTS made_empty")
+    arneb.sql("CREATE TABLE lake.smoke.made AS SELECT * FROM lake.smoke.src")
+    differences = (
+        "SELECT count(*) FROM ((SELECT * FROM original EXCEPT SELECT * FROM made) "
+        "UNION ALL (SELECT * FROM made EXCEPT SELECT * FROM original))"
+    )
+    # Arneb reads a UUID as its 16 bytes.
+    others = ", ".join(["id", *COLUMNS[:-1]])
+    original = f"WITH original AS (SELECT {others}, CAST(u AS varbinary) u FROM src) "
+    check("a new table reads the same in Trino", trino(original + differences), ["0"])
+    rows = "SELECT count(*), count(s), sum(i) FROM made"
+    check("a new table is read by Spark", spark(rows), ["4\t3\t-1"])
+    arneb.refuses("CREATE TABLE lake.smoke.made AS SELECT 1 AS n", "already exists")
+    arneb.refuses("CREATE TABLE lake.nowhere.t AS SELECT 1 AS n", "nowhere")
+    arneb.refuses("CREATE TABLE lake.smoke.made_empty AS SELECT 1 / (id - 3) n FROM lake.smoke.src", "zero")
+    check("a failed statement leaves no table", trino("SHOW TABLES LIKE 'made_empty'"), [])
+    arneb.sql("CREATE TABLE lake.smoke.made_empty AS SELECT id FROM lake.smoke.src WHERE id > 9")
+    arneb.sql("INSERT INTO lake.smoke.made_empty VALUES (1)")
+    trino("INSERT INTO made_empty VALUES (2)")
+    check("a table made empty takes rows", trino("SELECT sum(id) FROM made_empty"), ["3"])
+
+
 def taking_turns(arneb):
     spark(
         "DROP TABLE IF EXISTS turns",
@@ -291,7 +334,7 @@ def taking_turns(arneb):
 
 def refusals(arneb):
     arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
-    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
+    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT and")
     trino(
         "DROP TABLE IF EXISTS nested; CREATE TABLE nested (n bigint, r row(a bigint));"
         "DROP TABLE IF EXISTS parted; CREATE TABLE parted (n bigint) "
@@ -302,7 +345,7 @@ def refusals(arneb):
     check("refused tables are unchanged", trino("SELECT count(*) FROM nested"), ["0"])
 
 
-def faults(arneb):
+def faults(arneb, proxy):
     trino("DROP TABLE IF EXISTS faults; CREATE TABLE faults (statement bigint, n bigint)")
     expected = {}
     rows = 1000
@@ -321,23 +364,23 @@ def faults(arneb):
         "DROP TABLE IF EXISTS numbers; CREATE TABLE numbers AS SELECT n FROM "
         "UNNEST(sequence(0, 9999)) t(n)"
     )
-    Proxy.inject("lose")
+    proxy.inject("lose")
     arneb.sql(insert(1))
     expected[1] = rows
     table_is("a commit that got lost is sent again")
 
-    Proxy.inject("drop answer")
+    proxy.inject("drop answer")
     arneb.sql(insert(2))
     expected[2] = rows
     table_is("a commit whose answer got lost is not")
 
-    Proxy.inject("hold before")
+    proxy.inject("hold before")
     client = arneb.begin(insert(3))
-    assert Proxy.held.wait(60)
+    assert proxy.held.wait(60)
     client.kill()
     client.wait()
     time.sleep(1)
-    Proxy.release.set()
+    proxy.release.set()
     expected[3] = rows
     for _ in range(50):
         if arneb.sql("SELECT count(*) FROM lake.smoke.faults") == str(3 * rows):
@@ -357,19 +400,19 @@ def faults(arneb):
 
     for statement, fault in ((5, "hold after"), (6, "hold before")):
         arneb.start()
-        Proxy.inject(fault)
+        proxy.inject(fault)
         client = arneb.begin(insert(statement))
-        assert Proxy.held.wait(60)
+        assert proxy.held.wait(60)
         arneb.kill()
         client.wait()
         if fault == "hold after":
             expected[statement] = rows
-            Proxy.release.set()
+            proxy.release.set()
             table_is("killed after the catalog applied the commit")
         else:
             table_is("killed before the catalog got the commit")
             # The request is on its way still: all of it or nothing.
-            Proxy.release.set()
+            proxy.release.set()
             time.sleep(2)
             expected[statement] = rows
             table_is("the commit arrives after the server is gone")
@@ -378,6 +421,39 @@ def faults(arneb):
     arneb.sql(insert(7))
     expected[7] = rows
     table_is("writes go on after a restart")
+
+
+def faults_creating(arneb, proxy):
+    drop = "".join(f"DROP TABLE IF EXISTS created_{n};" for n in range(1, 5))
+    trino(drop + "DROP TABLE IF EXISTS source;"
+          "CREATE TABLE source AS SELECT n FROM UNNEST(sequence(1, 1000)) t(n)")
+
+    def create(n):
+        return f"CREATE TABLE lake.smoke.created_{n} AS SELECT * FROM lake.smoke.source"
+
+    def table_is_whole(n, what):
+        got = trino(f"SELECT count(*), count(DISTINCT n) FROM created_{n}")
+        check(what, got, ['1000","1000'])
+
+    proxy.inject("lose")
+    arneb.sql(create(1))
+    table_is_whole(1, "a create that got lost is sent again")
+    proxy.inject("drop answer")
+    arneb.sql(create(2))
+    table_is_whole(2, "a create whose answer got lost is a success")
+
+    for n, fault in ((3, "hold after"), (4, "hold before")):
+        proxy.inject(fault)
+        client = arneb.begin(create(n))
+        assert proxy.held.wait(60)
+        arneb.kill()
+        client.wait()
+        if fault == "hold before":
+            check("killed before the create: no table", trino("SHOW TABLES LIKE 'created_4'"), [])
+        proxy.release.set()
+        time.sleep(2)
+        table_is_whole(n, f"killed during a create ({fault})")
+        arneb.start()
 
 
 def on_server(catalog_url, *parts):
@@ -398,17 +474,17 @@ def on_server(catalog_url, *parts):
 
 
 def main():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
-    server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proxy, url = Proxy.start()
+    creating_proxy, creating_url = Proxy.start()
     run([*TRINO, "--execute", f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.smoke"])
-    # The groups share no table, and only `faults` goes through the proxy and
-    # kills its server, so they run at the same time.
+    # The groups share no table, server or proxy, so they run at the same
+    # time.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
-            pool.submit(on_server, REST, same_values),
+            pool.submit(on_server, REST, same_values, creating),
             pool.submit(on_server, REST, taking_turns, refusals),
-            pool.submit(on_server, f"http://127.0.0.1:{server.server_port}", faults),
+            pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
+            pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),
         ]
     for group in groups:
         group.result()

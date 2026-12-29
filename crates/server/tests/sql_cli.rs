@@ -244,6 +244,65 @@ fn files_open_as_tables_and_a_join_writes_a_file() {
     );
 }
 
+/// Files and wildcards on the command line, as PowerShell and cmd.exe pass
+/// them: with `\`, and not expanded.
+#[cfg(windows)]
+#[test]
+fn windows_paths_open_as_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    data(dir.path());
+    let count = |file: &str| {
+        let out = arneb_sql(
+            &[
+                "--format",
+                "csv",
+                "-c",
+                &format!("SELECT count(*) AS n FROM '{file}'"),
+            ],
+            None,
+        );
+        assert!(out.status.success(), "{file}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    assert_eq!(
+        count(&format!(r"{}\orders.csv", dir.path().display())),
+        "n\n4\n"
+    );
+    assert_eq!(
+        count(&format!(r"{}\*.parquet", dir.path().display())),
+        "n\n3\n"
+    );
+}
+
+/// The home directory on Windows is `%USERPROFILE%`; `HOME` is not set there.
+#[cfg(windows)]
+#[test]
+fn a_profile_is_found_in_the_windows_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".config").join("arneb");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[profiles.work]\nserver = \"http://127.0.0.1:1\"\nuser = \"alice\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["sql", "--profile", "work", "-c", "SELECT 1"])
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("USERPROFILE", home.path())
+        // Without it the password is asked for on the console, which a
+        // Windows runner has.
+        .env("ARNEB_PASSWORD", "x")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    // Nothing listens there, but the profile was read.
+    let error = text(&out.stderr);
+    assert!(!out.status.success());
+    assert!(error.contains("127.0.0.1:1"), "{error}");
+}
+
 #[test]
 fn ddl_and_dml_write_in_memory_tables() {
     let out = arneb_sql(

@@ -9,15 +9,19 @@
 //! worker reads exactly the files the coordinator planned without listing
 //! them again.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use arneb_catalog::{FileResolver, FileScanRequest, TableProvider, TableStatistics};
 use arneb_common::error::{CatalogError, ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
-use arneb_execution::{DataSource, ScanContext};
+use arneb_execution::{DataSource, DynamicFilterDomain, ScanContext};
+use arneb_planner::PlanExpr;
+use arrow::array::AsArray;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -26,7 +30,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::parquet_scan::{self, ParquetBatchStream};
 use crate::scan_adapter::{adapt_batch, literal_types_match, remap_filter, ColumnSource};
-use crate::storage::{split_uri, StorageRegistry, StorageScheme, StorageUri};
+use crate::storage::{local_path, split_uri, StorageRegistry, StorageScheme, StorageUri};
 use crate::ConnectorFactory;
 
 /// The catalog name a file scan's [`TableReference`] carries. Only the
@@ -633,10 +637,21 @@ async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFi
     };
     let uri = StorageUri::parse(&absolute(directory))
         .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
+    if uri.is_drive() {
+        return Err(CatalogError::Files(format!(
+            "cannot list '{path}': a wildcard cannot follow a drive: put the files in a \
+             directory, or name each of them"
+        )));
+    }
     let pattern = clean_pattern(&uri.scheme, pattern)
         .map_err(|e| CatalogError::Files(format!("cannot list '{path}': {e}")))?;
     let store = storage.get_store(&uri).map_err(files_error)?;
     let prefix = uri.object_path();
+    // On Windows a match is named `C:/dir/file`, however the path was written.
+    let directory = match uri.scheme {
+        StorageScheme::Local if cfg!(windows) => split_uri(directory).2.replace('\\', "/"),
+        _ => directory.to_string(),
+    };
     let listed: Vec<object_store::ObjectMeta> = store
         .list(Some(&prefix))
         .try_collect()
@@ -670,16 +685,18 @@ async fn list_files(storage: &StorageRegistry, path: &str) -> Result<Vec<FoundFi
 /// search, with its `/` (nothing for the current directory), and the pattern
 /// for what is under it. `None` when `path` has no wildcard.
 fn split_wildcards(path: &str) -> Option<(&str, &str)> {
-    let (_, _, within) = split_uri(path);
+    let (scheme, _, within) = split_uri(path);
     let wildcard = within.find(['*', '?', '['])?;
-    let start = within[..wildcard].rfind('/').map_or(0, |slash| slash + 1);
+    let start = within[..wildcard]
+        .rfind(|c| scheme.separates(c))
+        .map_or(0, |slash| slash + 1);
     Some(path.split_at(path.len() - within.len() + start))
 }
 
 /// `pattern` as listed files are named: without the empty segments, and in a
 /// local path the `.` segments, before its last name.
 fn clean_pattern(scheme: &StorageScheme, pattern: &str) -> Result<String, &'static str> {
-    let mut segments: Vec<&str> = pattern.split('/').collect();
+    let mut segments: Vec<&str> = pattern.split(|c| scheme.separates(c)).collect();
     if segments.contains(&"..") {
         return Err("'..' cannot follow a wildcard");
     }
@@ -692,7 +709,8 @@ fn clean_pattern(scheme: &StorageScheme, pattern: &str) -> Result<String, &'stat
 /// `path` with a relative local path made absolute against the current
 /// directory, which an empty path is; URIs and absolute paths are unchanged.
 fn absolute(path: &str) -> String {
-    if path.contains("://") || path.starts_with('/') {
+    let first = Path::new(path).components().next();
+    if path.contains("://") || matches!(first, Some(Component::Prefix(_) | Component::RootDir)) {
         return path.to_string();
     }
     match std::env::current_dir() {
@@ -704,7 +722,7 @@ fn absolute(path: &str) -> String {
 /// The URI of `location` in the store `uri` points into.
 pub fn file_uri(uri: &StorageUri, location: &ObjectPath) -> String {
     match uri.scheme {
-        StorageScheme::Local => format!("/{location}"),
+        StorageScheme::Local => local_path(location),
         StorageScheme::S3 => format!("s3://{}/{location}", uri.bucket),
         StorageScheme::Gcs => format!("gs://{}/{location}", uri.bucket),
         StorageScheme::Azure => format!("az://{}/{location}", uri.bucket),
@@ -1169,25 +1187,62 @@ impl DataSource for ParquetFilesDataSource {
                 .scan_by_name(ctx, builder, name, output_schema, split_idx)
                 .await;
         }
+        // The file has the table's columns, but a table can say `LargeUtf8`
+        // or `Decimal64` for one that is read as `Utf8` or `Decimal128`: a
+        // database on disk keeps the types it was created with. Such a
+        // column is cast, and filters on it stay above the scan.
+        let file_schema = builder.schema().clone();
+        let same_type = |i: usize| -> Option<usize> {
+            let file = parquet_scan::sql_type(file_schema.fields().get(i)?.data_type());
+            let file = DataType::try_from(file).ok()?;
+            (file == self.schema.get(i)?.data_type).then_some(i)
+        };
+        let casts = (0..self.schema.len()).any(|i| same_type(i).is_none());
+        let (filters, domains): (Cow<[PlanExpr]>, Cow<[DynamicFilterDomain]>) = if casts {
+            let filters = ctx
+                .filters
+                .iter()
+                .filter_map(|f| remap_filter(f, &same_type));
+            let domains = ctx
+                .dynamic_filter_domains
+                .iter()
+                .filter(|d| same_type(d.column_index).is_some());
+            (filters.collect(), domains.cloned().collect())
+        } else {
+            (
+                Cow::from(&ctx.filters),
+                Cow::from(&ctx.dynamic_filter_domains),
+            )
+        };
         let buffer_bytes = parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
             split_idx,
             self.splits_per_file,
-        ) + crate::parquet_pushdown::row_filter_set_bytes(&ctx.filters);
+        ) + crate::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
             name,
-            &ctx.filters,
-            &ctx.dynamic_filter_domains,
+            &filters,
+            &domains,
             ctx.projection.as_deref(),
             ctx.batch_size,
             split_idx,
             self.splits_per_file,
         )?;
         let schema = output_schema.clone();
-        let stream = ParquetBatchStream::new(output_schema, stream, name.clone())
-            .with_adapter(Box::new(move |batch| allow_nulls_of(&schema, batch)));
+        let file = name.clone();
+        let sources: Vec<ColumnSource> =
+            (0..schema.fields().len()).map(ColumnSource::File).collect();
+        let stream = ParquetBatchStream::new(output_schema, stream, name.clone()).with_adapter(
+            Box::new(move |batch| {
+                if casts {
+                    adapt_batch(&schema, &sources, &file, batch)
+                } else {
+                    allow_nulls_of(&schema, batch)
+                }
+            }),
+        );
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
 }
@@ -1314,13 +1369,24 @@ async fn csv_table(
     let inferred = csv_inferred(storage, options, first).await?;
     if union_by_name {
         // Every file's columns and types, merged by name.
-        let mut per_file: Vec<arrow::datatypes::Schema> = vec![inferred];
+        let mut per_file: Vec<CsvColumns> = vec![inferred];
         for chunk in files[1..].chunks(FOOTER_CONCURRENCY) {
             let reads = chunk
                 .iter()
                 .map(|file| csv_inferred(storage, options, file));
             per_file.extend(futures::future::try_join_all(reads).await?);
         }
+        // A column of codes such as `01234` in one file is text in all of
+        // them, also in a file whose values all look like numbers.
+        let codes: HashSet<String> = per_file
+            .iter()
+            .flat_map(|file| &file.codes)
+            .map(|name| name.to_lowercase())
+            .collect();
+        let per_file: Vec<arrow::datatypes::Schema> = per_file
+            .into_iter()
+            .map(|file| numbers_as_text(&file.schema, |name| codes.contains(&name.to_lowercase())))
+            .collect();
         // Merged before an all-empty column turns into text, so it takes
         // the other files' type.
         let columns = per_file
@@ -1347,6 +1413,7 @@ async fn csv_table(
             files,
         });
     }
+    let inferred = inferred.schema;
     let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
         .map_err(files_error)?;
     if schema.is_empty() {
@@ -1397,13 +1464,95 @@ async fn csv_inferred(
     storage: &StorageRegistry,
     options: &CsvOptions,
     file: &FoundFile,
-) -> Result<arrow::datatypes::Schema, CatalogError> {
+) -> Result<CsvColumns, CatalogError> {
     let sample = sample_lines(storage, file).await?;
-    let (inferred, _) = options
-        .format()
-        .infer_schema(std::io::Cursor::new(sample), Some(options.sample_rows))
-        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))?;
-    Ok(inferred)
+    infer_csv_columns(&options.format(), &sample, Some(options.sample_rows))
+        .map_err(|e| CatalogError::Files(format!("cannot read CSV '{}': {e}", file.name)))
+}
+
+/// The columns [`infer_csv_columns`] finds in a CSV sample.
+#[derive(Debug, Clone)]
+pub struct CsvColumns {
+    /// The column names and types. A column without a value is `Null`.
+    pub schema: arrow::datatypes::Schema,
+    /// The names of the columns that are text only because a number in them
+    /// starts with a zero.
+    pub codes: Vec<String>,
+}
+
+/// The columns and types of a CSV file, inferred from up to `max_rows` rows
+/// of its start, `sample`.
+///
+/// As Arrow infers them, but for a column of numbers where one starts with a
+/// zero that another digit follows: a postal code, phone number or product
+/// code such as `01234`. It is text, because a number would lose the zeros.
+/// `0`, `0.5` and `-0.25` are numbers.
+pub fn infer_csv_columns(
+    format: &arrow_csv::reader::Format,
+    sample: &[u8],
+    max_rows: Option<usize>,
+) -> Result<CsvColumns, arrow::error::ArrowError> {
+    let (schema, rows) = format.infer_schema(sample, max_rows)?;
+    let numbers: Vec<usize> = (0..schema.fields().len())
+        .filter(|&i| schema.field(i).data_type().is_numeric())
+        .collect();
+    let mut codes = Vec::new();
+    if !numbers.is_empty() {
+        let text = numbers_as_text(&schema, |_| true);
+        let reader = arrow_csv::ReaderBuilder::new(Arc::new(text))
+            .with_format(format.clone())
+            .with_bounds(0, rows)
+            .with_projection(numbers.clone())
+            .build(sample)?;
+        let mut is_code = vec![false; numbers.len()];
+        for batch in reader {
+            for (column, is_code) in batch?.columns().iter().zip(&mut is_code) {
+                *is_code |= column
+                    .as_string::<i32>()
+                    .iter()
+                    .flatten()
+                    .any(has_leading_zero);
+            }
+        }
+        codes = numbers
+            .iter()
+            .zip(is_code)
+            .filter(|(_, is_code)| *is_code)
+            .map(|(&i, _)| schema.field(i).name().clone())
+            .collect();
+    }
+    Ok(CsvColumns {
+        schema: numbers_as_text(&schema, |name| codes.iter().any(|c| c == name)),
+        codes,
+    })
+}
+
+/// Whether the number `text` starts with a zero that another digit follows.
+fn has_leading_zero(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text).as_bytes();
+    matches!(digits, [b'0', second, ..] if second.is_ascii_digit())
+}
+
+/// `schema` with the numeric columns that `chosen` picks by name as text.
+fn numbers_as_text(
+    schema: &arrow::datatypes::Schema,
+    chosen: impl Fn(&str) -> bool,
+) -> arrow::datatypes::Schema {
+    arrow::datatypes::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.data_type().is_numeric() && chosen(f.name()) {
+                    f.as_ref()
+                        .clone()
+                        .with_data_type(arrow::datatypes::DataType::Utf8)
+                } else {
+                    f.as_ref().clone()
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// The start of `file`, up to [`TEXT_SAMPLE_BYTES`], ending at the last
@@ -1988,6 +2137,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_csv_column_with_a_leading_zero_is_text() {
+        use arrow::datatypes::DataType::{Float64, Int64, Null, Utf8};
+        let csv = "zip,signed,quoted,late,n,f,code_f,empty\n\
+                   94110,7,1,5,0,0.5,1.5,\n\
+                   01234,-07,\"007\",6,-0,-0.25,01.5,\n\
+                   1,+3,,08,10,0,2,\n";
+        let infer = |max_rows| {
+            let format = arrow_csv::reader::Format::default().with_header(true);
+            let columns = infer_csv_columns(&format, csv.as_bytes(), max_rows).unwrap();
+            let types: Vec<_> = columns
+                .schema
+                .fields()
+                .iter()
+                .map(|f| f.data_type().clone())
+                .collect();
+            (types, columns.codes)
+        };
+        let (types, codes) = infer(None);
+        assert_eq!(types, [Utf8, Utf8, Utf8, Utf8, Int64, Float64, Utf8, Null]);
+        assert_eq!(codes, ["zip", "signed", "quoted", "late", "code_f"]);
+        // Only the rows of the sample count.
+        let (types, codes) = infer(Some(2));
+        assert_eq!(types, [Utf8, Utf8, Utf8, Int64, Int64, Float64, Utf8, Null]);
+        assert_eq!(codes, ["zip", "signed", "quoted", "code_f"]);
+    }
+
+    #[test]
     fn globs_match_within_and_across_segments() {
         assert!(glob_matches("data/*.parquet", "data/a.parquet"));
         assert!(!glob_matches("data/*.parquet", "data/sub/a.parquet"));
@@ -2341,16 +2517,18 @@ mod tests {
     #[test]
     fn local_files_get_absolute_uris() {
         let uri = StorageUri::parse("/tmp/x/a.parquet").unwrap();
-        assert_eq!(
-            file_uri(&uri, &ObjectPath::from("tmp/x/a.parquet")),
-            "/tmp/x/a.parquet"
-        );
+        // On Windows, where the location starts with a drive, it is the path.
+        let (location, path) = match cfg!(windows) {
+            true => ("C:/x/a.parquet", "C:/x/a.parquet"),
+            false => ("tmp/x/a.parquet", "/tmp/x/a.parquet"),
+        };
+        assert_eq!(file_uri(&uri, &ObjectPath::from(location)), path);
         let uri = StorageUri::parse("s3://bucket/x/*.parquet").unwrap();
         assert_eq!(
             file_uri(&uri, &ObjectPath::from("x/a.parquet")),
             "s3://bucket/x/a.parquet"
         );
-        assert!(absolute("data/a.parquet").starts_with('/'));
+        assert!(Path::new(&absolute("data/a.parquet")).is_absolute());
         assert_eq!(absolute("s3://b/a"), "s3://b/a");
     }
 

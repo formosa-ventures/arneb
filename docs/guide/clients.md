@@ -352,6 +352,8 @@ subscripts, field access, untyped literals) and
   references to the same parameter can use compatible numeric widths.
   Incompatible parameter requirements return SQLSTATE `42P08`. Bind
   rejects missing or extra values with `08P01` before execution.
+  For `system.runtime.queries`, Describe uses the table schema. Execute
+  reads the query history visible to the current user at execution time.
   Direct projections of integer and `numeric` parameters keep their
   declared or inferred type in text and binary results, including NULLs.
   Explicit casts keep their own result type.

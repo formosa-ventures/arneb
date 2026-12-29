@@ -830,7 +830,12 @@ impl FileScan {
         match self.format {
             Some(format) => format.function_name().to_string(),
             None => {
-                let last = self.path.rsplit('/').next().unwrap_or(&self.path);
+                // `\` separates names too on Windows, and only there.
+                let last = self
+                    .path
+                    .rsplit(std::path::is_separator)
+                    .next()
+                    .unwrap_or(&self.path);
                 let stem = last.split('.').next().unwrap_or(last);
                 if stem.is_empty() {
                     last.to_string()

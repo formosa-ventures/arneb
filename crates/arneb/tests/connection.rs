@@ -227,6 +227,81 @@ async fn a_local_path_means_what_it_means_to_the_system() {
     assert!(err.contains(&missing), "{err}");
 }
 
+/// The ways to write a path on Windows: with `\` or `/`, the drive in either
+/// case, `\\?\...`, a `file://` URI, and wildcards after any of them.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_path_reads_and_writes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    for (file, x) in [("a.csv", 1), (r"sub\b.csv", 2), (r"sub\c.csv", 3)] {
+        std::fs::write(dir.path().join(file), format!("x\n{x}\n")).unwrap();
+    }
+    let verbatim = std::fs::canonicalize(dir.path()).unwrap();
+    let verbatim = verbatim.to_str().unwrap();
+    let base = verbatim.strip_prefix(r"\\?\").unwrap();
+    let slashes = base.replace('\\', "/");
+    let lower = base[..1].to_ascii_lowercase() + &base[1..];
+    let conn = Connection::open_in_memory_with(
+        arneb::OpenOptions::default().with_file_roots([base.to_string()]),
+    )
+    .unwrap();
+    let mut wrong = Vec::new();
+    for (path, sum) in [
+        (format!(r"{base}\a.csv"), "1"),
+        (format!("{slashes}/a.csv"), "1"),
+        (format!(r"{lower}\a.csv"), "1"),
+        (format!(r"{verbatim}\a.csv"), "1"),
+        (format!("file:///{slashes}/a.csv"), "1"),
+        (format!(r"{base}\sub\..\a.csv"), "1"),
+        (format!(r"{base}\*.csv"), "1"),
+        (format!(r"{base}\sub\*.csv"), "5"),
+        (format!(r"{base}\sub\[b-c].csv"), "5"),
+        (format!(r"{base}\sub\..\sub\?.csv"), "5"),
+        (format!(r"{base}\**\*.csv"), "6"),
+        (format!(r"{lower}\sub\*.csv"), "5"),
+        (format!("{slashes}/sub/*.csv"), "5"),
+        (format!("file:///{slashes}/sub/*.csv"), "5"),
+    ] {
+        match conn.sql(&format!("SELECT sum(x) FROM '{path}'")).await {
+            Ok(result) if first_column(&result) == [sum] => {}
+            Ok(result) => wrong.push(format!("{path}: {:?}", first_column(&result))),
+            Err(e) => wrong.push(format!("{path}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    conn.register_csv("t", &format!(r"{base}\sub\b.csv"))
+        .await
+        .unwrap();
+    let registered = conn.sql("SELECT x FROM t").await.unwrap();
+    assert_eq!(first_column(&registered), ["2"]);
+
+    let out = format!(r"{base}\sub\out.parquet");
+    conn.sql(&format!("COPY (SELECT 42 AS x) TO '{out}'"))
+        .await
+        .unwrap();
+    let read = conn.sql(&format!("SELECT x FROM '{out}'")).await.unwrap();
+    assert_eq!(first_column(&read), ["42"]);
+
+    // The roots hold for every way to write a path, and are listed as one.
+    for path in [
+        format!(r"{base}\..\a.csv"),
+        r"C:\Windows\win.ini".to_string(),
+        "c:/Windows/win.ini".to_string(),
+        r"\\server\share\a.csv".to_string(),
+    ] {
+        let err = conn
+            .sql(&format!("SELECT x FROM read_csv('{path}')"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only under"), "{path}: {err}");
+        assert!(err.contains(&slashes), "{path}: {err}");
+        assert!(!err.contains(&format!("/{slashes}")), "{path}: {err}");
+    }
+}
+
 /// `..` goes up from where a symlink leads, as it does for the system and
 /// for the check of the roots, so the file that is read is the one that
 /// was allowed.
@@ -1017,6 +1092,99 @@ async fn timestamps_cast_to_varchar_as_trino_writes_them() {
     );
 }
 
+/// `INSERT` stores what `CAST` to the column's type gives, or fails where
+/// `CAST` does and stores nothing.
+#[tokio::test]
+async fn an_insert_converts_values_as_a_cast_does() {
+    let conn = Connection::open_in_memory().unwrap();
+    let values = [
+        "1.7",
+        "-1.5",
+        "2.5",
+        "0.49",
+        "2.7e0",
+        "-0.5e0",
+        "CAST(2.5 AS REAL)",
+        "32767.5",
+        "1e300",
+        "nan()",
+        "3000000000",
+        "7",
+        "true",
+        "'1.7'",
+        "' 7 '",
+        "'abc'",
+        "'2020-01-02 03:04:05.25'",
+        "DATE '2020-01-02'",
+        "TIMESTAMP '2020-01-02 03:04:05'",
+        "TIMESTAMP '1969-12-31 23:59:59.9999995'",
+        "NULL",
+    ];
+    let types = [
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "REAL",
+        "DOUBLE",
+        "DECIMAL(5,1)",
+        "VARCHAR",
+        "BOOLEAN",
+        "DATE",
+        "TIMESTAMP",
+    ];
+    let mut wrong = Vec::new();
+    for ty in types {
+        let sql = format!("CREATE TABLE t (id INTEGER, v {ty})");
+        conn.sql(&sql).await.unwrap();
+        for value in values {
+            let cast =
+                format!("SELECT CAST(CAST(v AS {ty}) AS VARCHAR) FROM (SELECT {value} AS v) s");
+            let cast = conn.sql(&cast).await.map(|r| first_column(&r));
+            // The first row converts in every case.
+            let insert = format!("INSERT INTO t SELECT 1, NULL UNION ALL SELECT 2, {value}");
+            let stored = match conn.sql(&insert).await {
+                Ok(_) => {
+                    let rows = "SELECT CAST(v AS VARCHAR) FROM t WHERE id = 2";
+                    Ok(first_column(&conn.sql(rows).await.unwrap()))
+                }
+                Err(e) => {
+                    let rows = conn.sql("SELECT CAST(count(*) AS VARCHAR) FROM t").await;
+                    assert_eq!(first_column(&rows.unwrap()), ["0"], "{insert}: {e}");
+                    Err(e)
+                }
+            };
+            let same = match (&cast, &stored) {
+                (Ok(cast), Ok(stored)) => cast == stored,
+                (cast, stored) => cast.is_err() == stored.is_err(),
+            };
+            if !same {
+                wrong.push(format!("{value} as {ty}: CAST {cast:?}, INSERT {stored:?}"));
+            }
+            conn.sql("DELETE FROM t").await.unwrap();
+        }
+        conn.sql("DROP TABLE t").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+/// The text of an array goes into an array column element by element, as with
+/// `CAST`.
+#[tokio::test]
+async fn an_insert_reads_the_text_of_an_array() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.sql("CREATE TABLE t (n INTEGER[], s VARCHAR[])")
+        .await
+        .unwrap();
+    let insert = "INSERT INTO t VALUES ('{1,2}', '{a,\"b,c\",NULL}'), ('{}', NULL)";
+    conn.sql(insert).await.unwrap();
+    let rows = "SELECT CAST(coalesce(n[2], -1) AS VARCHAR) || ' ' || coalesce(s[2], '-') FROM t";
+    let rows = first_column(&conn.sql(rows).await.unwrap());
+    assert_eq!(rows, ["2 b,c", "-1 -"]);
+    let bad = "INSERT INTO t VALUES ('{1,x}', NULL)";
+    let err = conn.sql(bad).await.unwrap_err().to_string();
+    assert!(err.contains("INSERT into t: column n"), "{err}");
+}
+
 /// Equi-joins on TINYINT, SMALLINT and TIMESTAMP columns run as hash joins
 /// instead of failing with "unsupported key type", NULL keys match
 /// nothing, and integer keys of different widths match by value.
@@ -1646,6 +1814,152 @@ async fn mod_by_zero_and_with_null_is_that_of_the_percent_operator() {
     );
 }
 
+/// Text for a number or date argument of a function is read as CAST reads
+/// it: what is none is an error. It was NULL, so `sqrt(t)` lost a value
+/// without a word.
+#[tokio::test]
+async fn a_function_refuses_text_that_is_no_number_or_date() {
+    let conn = Connection::open_in_memory().unwrap();
+    let source = "FROM (VALUES ('abc', '2.5', '', '3', '2020-05-06'), \
+                  (NULL, NULL, NULL, NULL, NULL)) v(bad, half, empty, three, day)";
+    let whole = [
+        "substring('abcdef', {})",
+        "substring('abcdef', 1, {})",
+        "date_add('day', {}, DATE '2020-01-10')",
+        "lpad('ab', {}, 'x')",
+        "rpad('ab', {}, 'x')",
+        "split_part('a,b,c', ',', {})",
+        "chr({})",
+        "truncate(2.567, {})",
+        "regexp_extract('ab12', '([a-z]+)([0-9]+)', {})",
+    ];
+    let number = [
+        "abs({})",
+        "sign({})",
+        "ceil({})",
+        "floor({})",
+        "sqrt({})",
+        "ln({})",
+        "exp({})",
+        "power(2, {})",
+        "power({}, 2)",
+        "log(2, {})",
+        "atan2(1, {})",
+        "radians({})",
+        "is_nan({})",
+        "from_unixtime({})",
+    ];
+    let date = [
+        "year({})",
+        "day_of_week({})",
+        "last_day_of_month({})",
+        "date_format({}, '%Y')",
+        "date_trunc('month', {})",
+        "date_add('day', 1, {})",
+        "date_diff('day', DATE '2020-01-01', {})",
+        "to_unixtime({})",
+    ];
+    // (functions, texts that are none of the type, one that is, the code)
+    let mut wrong = Vec::new();
+    for (functions, bad, good, code) in [
+        (
+            &whole[..],
+            &[("bad", "abc"), ("half", "2.5"), ("empty", "")][..],
+            None,
+            "22P02",
+        ),
+        (
+            &number[..],
+            &[("bad", "abc"), ("empty", "")][..],
+            Some(("half", "2.5")),
+            "22P02",
+        ),
+        (
+            &date[..],
+            &[("bad", "abc"), ("three", "3")][..],
+            Some(("day", "2020-05-06")),
+            "22007",
+        ),
+    ] {
+        for function in functions {
+            for (column, text) in bad {
+                for argument in [column.to_string(), format!("'{text}'")] {
+                    let expr = function.replace("{}", &argument);
+                    match conn.sql(&format!("SELECT {expr} {source}")).await {
+                        Err(Error::Query(e)) if e.sqlstate() == code => {}
+                        Err(e) => wrong.push(format!("{expr}: {e:?}")),
+                        Ok(r) => wrong.push(format!("{expr}: {} rows", r.num_rows())),
+                    }
+                }
+                // NULL is no wrong text, and TRY gives NULL for one.
+                let null = function.replace("{}", column);
+                let tried = function.replace("{}", &format!("'{text}'"));
+                for sql in [
+                    format!("SELECT {null} IS NULL {source} WHERE {column} IS NULL"),
+                    format!("SELECT try({tried}) IS NULL"),
+                ] {
+                    match conn.sql(&sql).await {
+                        Ok(r) if first_column(&r) == ["true"] => {}
+                        other => wrong.push(format!("{sql}: {other:?}")),
+                    }
+                }
+            }
+            if let Some((column, text)) = good {
+                for argument in [column.to_string(), format!("'{text}'")] {
+                    let expr = function.replace("{}", &argument);
+                    let sql = format!("SELECT {expr} IS NULL {source} WHERE day IS NOT NULL");
+                    match conn.sql(&sql).await {
+                        Ok(r) if first_column(&r) == ["false"] => {}
+                        other => wrong.push(format!("{sql}: {other:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+
+    // Rows that a guard leaves out are not read, as with CAST.
+    for guarded in [
+        "SELECT CASE WHEN t = 'abc' THEN 0 ELSE sqrt(t) END",
+        "SELECT sqrt(t)",
+    ] {
+        let rows = "FROM (VALUES ('4'), ('abc')) v(t)";
+        let guard = if guarded.contains("CASE") {
+            ""
+        } else {
+            "WHERE t <> 'abc'"
+        };
+        let result = conn.sql(&format!("{guarded} {rows} {guard}")).await;
+        let result = result.unwrap_or_else(|e| panic!("{guarded}: {e}"));
+        assert_eq!(first_column(&result)[0], "2.0", "{guarded}");
+    }
+}
+
+/// A string next to a number or a boolean that is none has the code of
+/// PostgreSQL for it. It had that of a missing table.
+#[tokio::test]
+async fn a_string_that_is_no_number_has_its_own_code() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut wrong = Vec::new();
+    for (expr, code) in [
+        ("1 = 'abc'", "22P02"),
+        ("1 + '1.5'", "22P02"),
+        ("1.5 < 'abc'", "22P02"),
+        ("true = 'maybe'", "22P02"),
+        ("coalesce(1, 'n')", "22P02"),
+        ("1 = '99999999999999999999'", "22003"),
+        ("CAST('{1' AS INTEGER[])", "22P02"),
+    ] {
+        match conn.sql(&format!("SELECT {expr}")).await {
+            Err(Error::Query(e)) if e.sqlstate() == code => {}
+            Err(Error::Query(e)) => wrong.push(format!("{expr}: {} {e}", e.sqlstate())),
+            Err(e) => panic!("{expr}: {e}"),
+            Ok(r) => wrong.push(format!("{expr} is {:?}", first_column(&r))),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `-9223372036854775808` is i64::MIN as a BIGINT literal, as in Trino,
 /// wherever a literal can appear; the unsigned magnitude stays an error.
 #[tokio::test]
@@ -1798,4 +2112,19 @@ async fn deeply_nested_set_operations_fail_cleanly() {
     }
     let result = conn.sql("SELECT 1").await.unwrap();
     assert_eq!(first_column(&result), ["1"]);
+}
+
+/// `register_csv` reads a column of codes such as `01234` as text, as
+/// `read_csv` does.
+#[tokio::test]
+async fn a_registered_csv_keeps_leading_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zips.csv");
+    std::fs::write(&path, "zip,n\n94110,1\n01234,2\n").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_csv("zips", path.to_str().unwrap())
+        .await
+        .unwrap();
+    let result = conn.sql("SELECT zip FROM zips ORDER BY n").await.unwrap();
+    assert_eq!(first_column(&result), ["94110", "01234"]);
 }

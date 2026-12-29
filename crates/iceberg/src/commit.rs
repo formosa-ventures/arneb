@@ -5,6 +5,9 @@
 //! is taken only once `main` has moved, when the requests for the old one can
 //! no longer succeed. An answer that leaves the outcome open is settled by
 //! looking for the snapshot in the table.
+//!
+//! A new table is staged first and comes into being with its rows, in one
+//! commit that requires that no table has its name.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,12 +57,19 @@ pub struct TableState {
     schemas: Vec<Value>,
     default_spec_id: i64,
     partition_specs: Vec<Value>,
+    #[serde(default)]
+    default_sort_order_id: i64,
+    #[serde(default)]
+    sort_orders: Vec<Value>,
     /// Table properties.
     #[serde(default)]
     pub properties: HashMap<String, String>,
     current_snapshot_id: Option<i64>,
     #[serde(default)]
     snapshots: Vec<SnapshotState>,
+    /// Branches and tags.
+    #[serde(default)]
+    refs: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +90,34 @@ impl TableState {
         table: &str,
     ) -> Result<Option<Self>, ConnectorError> {
         client.table_metadata(namespace, table).await
+    }
+
+    /// The updates that make this new table out of nothing.
+    fn creation(&self) -> Result<Vec<Value>, ConnectorError> {
+        let schema = self.schema().ok_or_else(|| missing("current schema"))?;
+        let spec = self
+            .partition_spec()
+            .ok_or_else(|| missing("default partition spec"))?;
+        let order = Some(self.default_sort_order_id);
+        let order = self
+            .sort_orders
+            .iter()
+            .find(|o| o["order-id"].as_i64() == order)
+            .cloned()
+            .unwrap_or_else(|| json!({"order-id": 0, "fields": []}));
+        // -1: the one added last.
+        Ok(vec![
+            json!({"action": "assign-uuid", "uuid": self.table_uuid}),
+            json!({"action": "upgrade-format-version", "format-version": self.format_version}),
+            json!({"action": "add-schema", "schema": schema}),
+            json!({"action": "set-current-schema", "schema-id": -1}),
+            json!({"action": "add-spec", "spec": spec}),
+            json!({"action": "set-default-spec", "spec-id": -1}),
+            json!({"action": "add-sort-order", "sort-order": order}),
+            json!({"action": "set-default-sort-order", "sort-order-id": -1}),
+            json!({"action": "set-location", "location": self.location}),
+            json!({"action": "set-properties", "updates": self.properties}),
+        ])
     }
 
     /// The snapshot `main` is at; `None` for an empty table.
@@ -194,42 +232,25 @@ impl Append<'_> {
     /// Deletes the metadata files it wrote that no snapshot can name. The
     /// data files are the caller's.
     pub async fn commit(&self, base: TableState) -> CommitOutcome {
-        // As Iceberg's Java library makes them: random and positive.
-        let (a, b) = uuid::Uuid::new_v4().as_u64_pair();
-        let snapshot_id = ((a ^ b) & i64::MAX as u64) as i64;
-        let mut attempt = Attempt {
-            append: self,
-            snapshot_id,
-            name: uuid::Uuid::new_v4().to_string(),
-            manifest: None,
-            lists: Vec::new(),
-            retries: 0,
-        };
+        let mut attempt = Attempt::of(self);
         let outcome = attempt.run(base).await;
-        match outcome {
-            Ok(kept) => {
-                attempt.clean(false, kept.as_deref()).await;
-                CommitOutcome::Committed
-            }
-            Err(Failure::NotCommitted(e)) => {
-                attempt.clean(true, None).await;
-                CommitOutcome::NotCommitted(e)
-            }
-            Err(Failure::Unknown(reason)) => {
-                CommitOutcome::Unknown(ConnectorError::WriteError(format!(
-                    "the outcome of the commit to Iceberg table '{}.{}' is unknown: the rows \
-                     were added if the table has snapshot {snapshot_id}. Its files are kept{}. \
-                     Last answer: {reason}",
-                    self.namespace,
-                    self.table,
-                    attempt
-                        .lists
-                        .last()
-                        .map(|l| format!(", see '{l}'"))
-                        .unwrap_or_default(),
-                )))
-            }
-        }
+        let sign = format!(
+            "the rows were added if the table has snapshot {}",
+            attempt.snapshot_id
+        );
+        attempt.end(outcome, &sign).await
+    }
+
+    /// Creates the table `staged` with the files as its rows, if no table
+    /// has its name.
+    pub async fn create(&self, staged: TableState) -> CommitOutcome {
+        let mut attempt = Attempt::of(self);
+        let outcome = attempt.run_create(&staged).await;
+        let sign = format!(
+            "the table was created if there is one with the UUID {}",
+            staged.table_uuid
+        );
+        attempt.end(outcome, &sign).await
     }
 }
 
@@ -262,7 +283,47 @@ struct Attempt<'a> {
     retries: u32,
 }
 
-impl Attempt<'_> {
+impl<'a> Attempt<'a> {
+    fn of(append: &'a Append<'a>) -> Self {
+        // As Iceberg's Java library makes them: random and positive.
+        let (a, b) = uuid::Uuid::new_v4().as_u64_pair();
+        Self {
+            append,
+            snapshot_id: ((a ^ b) & i64::MAX as u64) as i64,
+            name: uuid::Uuid::new_v4().to_string(),
+            manifest: None,
+            lists: Vec::new(),
+            retries: 0,
+        }
+    }
+
+    /// Cleans up as the outcome allows. `sign`: how to find out about an
+    /// unknown one.
+    async fn end(&self, outcome: Result<Option<String>, Failure>, sign: &str) -> CommitOutcome {
+        match outcome {
+            Ok(kept) => {
+                self.clean(false, kept.as_deref()).await;
+                CommitOutcome::Committed
+            }
+            Err(Failure::NotCommitted(e)) => {
+                self.clean(true, None).await;
+                CommitOutcome::NotCommitted(e)
+            }
+            Err(Failure::Unknown(reason)) => {
+                CommitOutcome::Unknown(ConnectorError::WriteError(format!(
+                    "the outcome of the commit to Iceberg table '{}.{}' is unknown: {sign}. Its \
+                     files are kept{}. Last answer: {reason}",
+                    self.append.namespace,
+                    self.append.table,
+                    self.lists
+                        .last()
+                        .map(|l| format!(", see '{l}'"))
+                        .unwrap_or_default(),
+                )))
+            }
+        }
+    }
+
     /// The manifest list the table's snapshot names, if that is known.
     async fn run(&mut self, mut base: TableState) -> Result<Option<String>, Failure> {
         let Append {
@@ -322,7 +383,11 @@ impl Attempt<'_> {
             }
             if now.main() == base.main() {
                 if refused {
-                    return Err(self.stop(unresolved, &reason));
+                    // A new schema, say, does not make a new snapshot.
+                    return Err(match now.incompatible_with(&base) {
+                        Some(what) if !unresolved => self.changed(what),
+                        _ => self.stop(unresolved, &reason),
+                    });
                 }
                 self.wait(unresolved, &reason).await?;
                 continue;
@@ -344,9 +409,11 @@ impl Attempt<'_> {
             // Every request so far required the old base: none can succeed.
             unresolved = false;
             if let Some(what) = now.incompatible_with(&base) {
-                return Err(self.not_committed(&format!("the table's {what} has changed")));
+                return Err(self.changed(what));
             }
-            self.wait(unresolved, &reason).await?;
+            if self.wait(unresolved, &reason).await.is_err() {
+                return Err(self.conflict(&reason));
+            }
             request = self.request(&now).await?;
             base = now;
         }
@@ -364,8 +431,84 @@ impl Attempt<'_> {
             .any(|e| e.added_snapshot_id == self.snapshot_id))
     }
 
+    /// [`run`](Self::run) for a new table. There is one request, which can
+    /// be applied only once: it requires that the table does not exist.
+    async fn run_create(&mut self, staged: &TableState) -> Result<Option<String>, Failure> {
+        let Append {
+            client,
+            namespace,
+            table,
+            ..
+        } = *self.append;
+        let mut updates = staged.creation()?;
+        // A table without rows has no snapshot.
+        if !self.append.files.is_empty() {
+            let snapshot = self.snapshot(staged).await?;
+            updates.extend(self.add_snapshot(staged, snapshot));
+        }
+        let request = json!({
+            "identifier": {"namespace": [namespace], "name": table},
+            "requirements": [{"type": "assert-create"}],
+            "updates": updates,
+        });
+        let mut unresolved = false;
+        loop {
+            let answer = client.commit_table(namespace, table, &request).await;
+            debug!(table, ?answer, "Iceberg create answered");
+            let (reason, refused) = match answer {
+                CommitAnswer::Applied => return Ok(self.lists.last().cloned()),
+                CommitAnswer::NotProcessed(reason) => {
+                    self.wait(unresolved, &reason).await?;
+                    continue;
+                }
+                CommitAnswer::Rejected(reason) if !unresolved => {
+                    return Err(self.not_committed(&reason))
+                }
+                CommitAnswer::Rejected(reason) | CommitAnswer::Conflict(reason) => (reason, true),
+                CommitAnswer::Unknown(reason) => {
+                    unresolved = true;
+                    (reason, false)
+                }
+            };
+            let now = loop {
+                match TableState::load(client, namespace, table).await {
+                    Ok(now) => break now,
+                    // As in `run`, also after a 409.
+                    Err(e) => self.wait(true, &format!("{reason}; {e}")).await?,
+                }
+            };
+            match now {
+                Some(now)
+                    if now.table_uuid == staged.table_uuid || now.has_had(self.snapshot_id) =>
+                {
+                    return Ok(self.lists.last().cloned())
+                }
+                // While it exists, no request of ours can succeed.
+                Some(_) => {
+                    let name = format!("{namespace}.{table}");
+                    return Err(ConnectorError::TableAlreadyExists(name).into());
+                }
+                // Created and renamed or dropped since, perhaps.
+                None if refused => return Err(Failure::Unknown(reason)),
+                None => self.wait(unresolved, &reason).await?,
+            }
+        }
+    }
+
     fn not_committed(&self, reason: &str) -> Failure {
         Failure::NotCommitted(ConnectorError::WriteError(format!(
+            "cannot commit to Iceberg table '{}.{}': {reason}",
+            self.append.namespace, self.append.table
+        )))
+    }
+
+    fn changed(&self, what: &str) -> Failure {
+        self.conflict(&format!("the table's {what} has changed"))
+    }
+
+    /// Other writers were first, and nothing of ours can be applied.
+    fn conflict(&self, reason: &str) -> Failure {
+        Failure::NotCommitted(ConnectorError::WriteConflict(format!(
             "cannot commit to Iceberg table '{}.{}': {reason}",
             self.append.namespace, self.append.table
         )))
@@ -392,9 +535,41 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    /// Writes the metadata files for a snapshot on `base` and returns the
-    /// commit that adds it.
+    /// The commit that adds the files to `base`.
     async fn request(&mut self, base: &TableState) -> Result<Value, ConnectorError> {
+        let snapshot = self.snapshot(base).await?;
+        Ok(json!({
+            "identifier": {"namespace": [self.append.namespace], "name": self.append.table},
+            "requirements": [
+                {"type": "assert-table-uuid", "uuid": base.table_uuid},
+                {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": base.main()},
+                {"type": "assert-current-schema-id", "current-schema-id": base.current_schema_id},
+                {"type": "assert-default-spec-id", "default-spec-id": base.default_spec_id},
+            ],
+            "updates": self.add_snapshot(base, snapshot),
+        }))
+    }
+
+    /// The updates that make `snapshot` the table's current one.
+    fn add_snapshot(&self, base: &TableState, snapshot: Value) -> [Value; 2] {
+        // The update replaces all of the branch, with how long to keep its
+        // snapshots.
+        let mut branch = match base.refs.get("main") {
+            Some(main @ Value::Object(_)) => main.clone(),
+            _ => json!({"type": "branch"}),
+        };
+        branch["action"] = "set-snapshot-ref".into();
+        branch["ref-name"] = "main".into();
+        branch["snapshot-id"] = self.snapshot_id.into();
+        [
+            json!({"action": "add-snapshot", "snapshot": snapshot}),
+            branch,
+        ]
+    }
+
+    /// Writes the metadata files for a snapshot on `base` and returns the
+    /// snapshot.
+    async fn snapshot(&mut self, base: &TableState) -> Result<Value, ConnectorError> {
         if base.format_version != 2 {
             return Err(ConnectorError::UnsupportedOperation(format!(
                 "writing Iceberg tables of format version {} is not supported",
@@ -478,20 +653,7 @@ impl Attempt<'_> {
         if let Some(parent) = parent {
             snapshot["parent-snapshot-id"] = parent.into();
         }
-        Ok(json!({
-            "identifier": {"namespace": [self.append.namespace], "name": self.append.table},
-            "requirements": [
-                {"type": "assert-table-uuid", "uuid": base.table_uuid},
-                {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent},
-                {"type": "assert-current-schema-id", "current-schema-id": base.current_schema_id},
-                {"type": "assert-default-spec-id", "default-spec-id": base.default_spec_id},
-            ],
-            "updates": [
-                {"action": "add-snapshot", "snapshot": snapshot},
-                {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch",
-                 "snapshot-id": self.snapshot_id},
-            ],
-        }))
+        Ok(snapshot)
     }
 
     async fn store(&self, uri: &str, bytes: Vec<u8>) -> Result<(), ConnectorError> {

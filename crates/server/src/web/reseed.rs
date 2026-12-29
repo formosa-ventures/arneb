@@ -670,8 +670,9 @@ mod tests {
         if let Some(rules) = rules {
             let rules_path = dir.join("rules.json");
             std::fs::write(&rules_path, rules).unwrap();
+            // A literal string: a Windows path has `\` in it.
             text.push_str(&format!(
-                "[access_control]\nrules_file = \"{}\"\n",
+                "[access_control]\nrules_file = '{}'\n",
                 rules_path.display()
             ));
         }

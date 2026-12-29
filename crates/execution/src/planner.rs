@@ -994,7 +994,36 @@ impl ExecutionContext {
                 let inner = Box::pin(self.resolve_scalar_subqueries(&pair.0)).await?;
                 Ok(PlanExpr::GetField(Box::new((inner, pair.1.clone()))))
             }
-            _ => Ok(expr.clone()),
+            PlanExpr::Array {
+                elements,
+                element_type,
+                span,
+            } => {
+                let mut resolved = Vec::with_capacity(elements.len());
+                for item in elements {
+                    resolved.push(Box::pin(self.resolve_scalar_subqueries(item)).await?);
+                }
+                Ok(PlanExpr::Array {
+                    elements: resolved,
+                    element_type: element_type.clone(),
+                    span: *span,
+                })
+            }
+            PlanExpr::ArrayContains {
+                expr,
+                array,
+                negated,
+                span,
+            } => Ok(PlanExpr::ArrayContains {
+                expr: Box::new(Box::pin(self.resolve_scalar_subqueries(expr)).await?),
+                array: Box::new(Box::pin(self.resolve_scalar_subqueries(array)).await?),
+                negated: *negated,
+                span: *span,
+            }),
+            PlanExpr::Column { .. }
+            | PlanExpr::Literal { .. }
+            | PlanExpr::Wildcard
+            | PlanExpr::Parameter { .. } => Ok(expr.clone()),
         }
     }
 

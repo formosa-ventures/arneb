@@ -1,4 +1,4 @@
-//! `INSERT` through a [`TableWriteProvider`]: the source's batches go to
+//! `INSERT` and `CREATE TABLE AS SELECT` through a [`TableWriteProvider`]: the source's batches go to
 //! files as they arrive, and one commit makes them part of the table.
 //!
 //! Whatever ends the statement before the commit starts (an error, a
@@ -23,12 +23,14 @@ use tracing::Instrument;
 use crate::command::conform;
 use crate::pipeline::{execute_logical_plan, BatchSink, DistributedExecutor, RowCap};
 
-/// Appends the rows of `source` to the write begun as `handle` and returns
-/// their number.
+/// Writes the rows of `source` with the write begun as `handle`, commits
+/// it and returns their number. `creates`: the commit creates the table, so
+/// there is one without rows as well.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn append(
+pub(crate) async fn write(
     provider: Arc<dyn TableWriteProvider>,
     handle: WriteHandle,
+    creates: bool,
     name: &TableReference,
     source: LogicalPlan,
     analyzer_ctx: &AnalyzerContext,
@@ -41,6 +43,7 @@ pub(crate) async fn append(
     let mut write = Write {
         provider,
         handle: Arc::new(handle),
+        creates,
         name: name.clone(),
         memory_pool: Arc::clone(memory_pool),
         writer: None,
@@ -78,6 +81,7 @@ pub(crate) async fn append(
 struct Write {
     provider: Arc<dyn TableWriteProvider>,
     handle: Arc<WriteHandle>,
+    creates: bool,
     /// The table as the statement names it.
     name: TableReference,
     memory_pool: Arc<dyn MemoryPool>,
@@ -117,7 +121,7 @@ impl Write {
             Some(writer) => writer.finish().await?,
             None => Vec::new(),
         };
-        if files.is_empty() {
+        if files.is_empty() && !self.creates {
             return Ok(0);
         }
         let rows = files.iter().map(|f| f.rows).sum();

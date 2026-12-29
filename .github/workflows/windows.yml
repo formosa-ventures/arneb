@@ -1,0 +1,51 @@
+name: Windows
+
+# The command line (`arneb sql`, `arneb mcp`) and the embedding crate on
+# Windows. A coordinator or a worker is not supported there, and neither is
+# a server for other machines.
+#
+# On pull requests that touch what those two are made of, and once a day for
+# everything else.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/arneb/**
+      - crates/connectors/**
+      - crates/engine/**
+      - crates/server/Cargo.toml
+      - crates/server/src/main.rs
+      - crates/server/src/mcp_cli.rs
+      - crates/server/src/sql/**
+      - crates/server/tests/mcp_stdio.rs
+      - crates/server/tests/sql_cli.rs
+  schedule:
+    - cron: "17 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The runner has no NASM; aws-lc-sys brings the objects along.
+  AWS_LC_SYS_PREBUILT_NASM: 1
+
+jobs:
+  test:
+    name: Embedded crate and CLI (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --locked --no-fail-fast -p arneb -p arneb-connectors -p arneb-engine --all-features
+      - run: cargo nextest run --locked --no-fail-fast -p arneb-server --test sql_cli --test mcp_stdio --bin arneb
+        if: ${{ !cancelled() }}

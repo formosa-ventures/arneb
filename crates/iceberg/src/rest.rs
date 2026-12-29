@@ -268,6 +268,14 @@ struct FullTableResponse<T> {
 }
 
 #[derive(Deserialize)]
+struct StagedTableResponse<T> {
+    /// Only a table that exists has one.
+    #[serde(rename = "metadata-location")]
+    metadata_location: Option<String>,
+    metadata: T,
+}
+
+#[derive(Deserialize)]
 struct LoadTableResponse {
     #[serde(rename = "metadata-location")]
     metadata_location: Option<String>,
@@ -386,7 +394,7 @@ impl RestClient {
 
     /// The names of the tables in `namespace`.
     async fn list_tables(&self, namespace: &str) -> Result<Vec<String>, RestError> {
-        let url = format!("{}/namespaces/{}/tables", self.base, encode(namespace));
+        let url = self.tables_url(namespace);
         let mut names = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -405,13 +413,12 @@ impl RestClient {
         Err(RestError::Failed(format!("{url}: too many pages")))
     }
 
+    fn tables_url(&self, namespace: &str) -> String {
+        format!("{}/namespaces/{}/tables", self.base, encode(namespace))
+    }
+
     fn table_url(&self, namespace: &str, table: &str) -> String {
-        format!(
-            "{}/namespaces/{}/tables/{}",
-            self.base,
-            encode(namespace),
-            encode(table)
-        )
+        format!("{}/{}", self.tables_url(namespace), encode(table))
     }
 
     /// Where the table's current metadata file is; `None` when the server
@@ -492,26 +499,120 @@ impl RestClient {
         commit: &serde_json::Value,
     ) -> CommitAnswer {
         let url = self.table_url(namespace, table);
+        let (status, body) = match self.post(&url, commit).await {
+            Ok(answer) => answer,
+            Err(answer) => return answer,
+        };
+        let message = format!("{url}: HTTP {status}{}", error_text(&body));
+        match status {
+            // What the answer says about the table is not needed, so one
+            // that cannot be decoded does not matter.
+            200..=299 => CommitAnswer::Applied,
+            409 => CommitAnswer::Conflict(message),
+            429 => CommitAnswer::NotProcessed(message),
+            // A proxy may say 408 after it has passed the request on.
+            408 | 500.. => CommitAnswer::Unknown(message),
+            _ => CommitAnswer::Rejected(message),
+        }
+    }
+
+    /// Asks for the metadata of a new, unpartitioned table with the Iceberg
+    /// schema `schema`, without creating it.
+    pub(crate) async fn stage_create<T: serde::de::DeserializeOwned>(
+        &self,
+        namespace: &str,
+        table: &str,
+        schema: &serde_json::Value,
+    ) -> Result<T, ConnectorError> {
+        let name = format!("{namespace}.{table}");
+        if !addressable(namespace) || !addressable(table) {
+            return Err(ConnectorError::UnsupportedOperation(format!(
+                "'{name}' cannot be the name of an Iceberg table"
+            )));
+        }
+        let url = self.tables_url(namespace);
+        let request = serde_json::json!({
+            "name": table,
+            "schema": schema,
+            "stage-create": true,
+            "properties": {"format-version": "2"},
+        });
+        let mut attempt = 0;
+        let (status, body) = loop {
+            // Staging leaves nothing behind, so it can be repeated freely.
+            let reason = match self.post(&url, &request).await {
+                Ok((status @ (429 | 502 | 503 | 504), body)) => {
+                    format!("{url}: HTTP {status}{}", error_text(&body))
+                }
+                Ok(answer) => break answer,
+                Err(
+                    CommitAnswer::NotProcessed(m)
+                    | CommitAnswer::Conflict(m)
+                    | CommitAnswer::Rejected(m)
+                    | CommitAnswer::Unknown(m),
+                ) => m,
+                Err(CommitAnswer::Applied) => url.clone(),
+            };
+            if attempt == RETRIES {
+                return Err(ConnectorError::ConnectionFailed(reason));
+            }
+            attempt += 1;
+            tokio::time::sleep(RETRY_BACKOFF * attempt).await;
+        };
+        let reason = format!("{url}: HTTP {status}{}", error_text(&body));
+        match status {
+            200..=299 => {}
+            409 => return Err(ConnectorError::TableAlreadyExists(name)),
+            _ => {
+                return Err(ConnectorError::WriteError(format!(
+                    "the catalog did not stage the new table '{name}', which creating a table \
+                     from a query needs: {reason}"
+                )))
+            }
+        }
+        let staged: StagedTableResponse<T> = serde_json::from_slice(&body).map_err(|e| {
+            ConnectorError::WriteError(format!("{url}: unexpected answer to stage-create: {e}"))
+        })?;
+        if let Some(location) = staged.metadata_location {
+            return Err(ConnectorError::UnsupportedOperation(format!(
+                "the catalog does not support stage-create, which creating a table from a query \
+                 needs: it has created the empty table '{name}' at once ('{location}'). Drop that \
+                 table if you do not need it"
+            )));
+        }
+        Ok(staged.metadata)
+    }
+
+    /// `POST body` once: status and body of the answer, or why there is
+    /// none. A refused OAuth2 token is replaced once.
+    async fn post(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<(u16, Vec<u8>), CommitAnswer> {
         let mut renewed = false;
         loop {
             let auth = match self.authorization().await {
                 Ok(auth) => auth,
-                Err(e) => return CommitAnswer::NotProcessed(ConnectorError::from(e).to_string()),
+                Err(e) => {
+                    let message = ConnectorError::from(e).to_string();
+                    return Err(CommitAnswer::NotProcessed(message));
+                }
             };
-            let mut request = self.http.post(&url).timeout(self.commit_timeout);
+            let mut request = self.http.post(url).timeout(self.commit_timeout);
             if let Some(auth) = &auth {
                 request = request.header(AUTHORIZATION, auth.clone());
             }
-            let (status, body) = match read(request.json(commit)).await {
+            let (status, answer) = match read(request.json(body)).await {
                 Ok(answer) => answer,
                 Err(e) => {
                     let never_sent = e.is_connect() || e.is_builder();
                     let message = format!("{url}: {}", describe(e));
-                    return if never_sent {
+                    return Err(if never_sent {
                         CommitAnswer::NotProcessed(message)
                     } else {
                         CommitAnswer::Unknown(message)
-                    };
+                    });
                 }
             };
             let status = status.as_u16();
@@ -521,17 +622,7 @@ impl RestClient {
                 self.forget(auth.as_ref()).await;
                 continue;
             }
-            let message = format!("{url}: HTTP {status}{}", error_text(&body));
-            return match status {
-                // What the answer says about the table is not needed, so one
-                // that cannot be decoded does not matter.
-                200..=299 => CommitAnswer::Applied,
-                409 => CommitAnswer::Conflict(message),
-                429 => CommitAnswer::NotProcessed(message),
-                // A proxy may say 408 after it has passed the request on.
-                408 | 500.. => CommitAnswer::Unknown(message),
-                _ => CommitAnswer::Rejected(message),
-            };
+            return Ok((status, answer));
         }
     }
 

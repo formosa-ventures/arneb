@@ -216,8 +216,8 @@ database in one statement*.
   with filter pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog, which also takes `INSERT` when
-  turned on; S3, GCS and Azure through one storage layer.
+  table redirection or in an Iceberg REST catalog, which also takes `INSERT`
+  and `CREATE TABLE AS` when turned on; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -274,7 +274,7 @@ The last chapter of Phase 3 removes "first, run a server":
   settings and the audit log. Every write shows the server's dry-run summary
   and asks first unless `--yes` is given; `--output json` for scripts.
 - **`arneb mcp`** — MCP over stdio: an embedded engine limited to the paths you
-  give it, or a relay to a remote cluster. Results come as JSON, CSV or
+  give it or a database on disk, or a relay to a remote cluster. Results come as JSON, CSV or
   markdown, with a column summary when truncated, plus a `profile_table` tool.
   Catalogs, schemas and tables are browsable MCP resources
   (`arneb://catalog/schema/table`), with prompts to explore a dataset or
@@ -294,7 +294,7 @@ The last chapter of Phase 3 removes "first, run a server":
   against it in CI.
 - **Prebuilt binaries** for macOS and Linux with each release, through an
   install script, Homebrew or `cargo binstall`, `.deb` and `.rpm` packages, and
-  Python wheels.
+  Python wheels. On Windows, `arneb sql` and `arneb mcp` build from source.
 
 What is left — publishing the Python package to PyPI and the TypeScript client
 to npm — is on the [roadmap](https://arneb.io/story/roadmap).
@@ -398,7 +398,7 @@ crates/
 ├── rpc/             Arrow Flight between coordinator and workers          Phase 2
 ├── hive/            Hive Metastore catalog (Parquet, ORC, partitions)     Phase 2–3
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
-├── iceberg/         Iceberg (HMS or REST catalog; INSERT with REST)       Phase 3
+├── iceberg/         Iceberg (HMS or REST catalog; INSERT, CTAS with REST) Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
@@ -413,14 +413,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.7** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.8** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.7 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.8 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

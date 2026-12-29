@@ -611,7 +611,6 @@ fn main() -> Result<()> {
     // the tokio runtime. A runtime decay-set purges all arenas and races
     // with concurrent allocation on the worker threads, which SIGSEGVs
     // intermittently. See configure_jemalloc_decay's doc comment.
-    #[cfg(not(target_env = "msvc"))]
     configure_jemalloc_decay();
 
     // Flight is served on its own small runtime (#244), so query operators

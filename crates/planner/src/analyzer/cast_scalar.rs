@@ -49,7 +49,8 @@ pub fn cast_scalar(value: &ScalarValue, target: &DataType) -> Result<ScalarValue
         let values = match value {
             // `'{1,NULL}'::int[]`: PostgreSQL array text.
             ScalarValue::Utf8(text) => arneb_common::array_text::parse_array_text(text)
-                .map_err(|message| PlanError::InvalidLiteral {
+                .map_err(|message| PlanError::Data {
+                    kind: DataErrorKind::InvalidTextRepresentation,
                     message,
                     location: None,
                 })?

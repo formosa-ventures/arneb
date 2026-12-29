@@ -36,8 +36,9 @@
 //!   as-is.
 
 use std::collections::{HashMap, HashSet};
+use std::num::{IntErrorKind, ParseIntError};
 
-use arneb_common::error::PlanError;
+use arneb_common::error::{DataErrorKind, PlanError};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, CHAR_MAX_LENGTH};
 use arneb_sql_parser::ast;
 
@@ -1172,7 +1173,8 @@ fn resolve_string_literal(
         return Ok(None);
     };
     if booleans && *other == DataType::Boolean {
-        let value = parse_pg_bool(text).ok_or_else(|| PlanError::InvalidLiteral {
+        let value = parse_pg_bool(text).ok_or_else(|| PlanError::Data {
+            kind: DataErrorKind::InvalidTextRepresentation,
             message: format!("invalid input syntax for type boolean: \"{text}\""),
             location,
         })?;
@@ -1194,9 +1196,11 @@ fn resolve_string_literal(
         return Ok(None);
     }
     let value = coerce_string_literal_to_numeric(text, other).map_err(|e| match e {
-        PlanError::InvalidLiteral { message, .. } => {
-            PlanError::InvalidLiteral { message, location }
-        }
+        PlanError::Data { kind, message, .. } => PlanError::Data {
+            kind,
+            message,
+            location,
+        },
         e => e,
     })?;
     Ok(Some(PlanExpr::Literal { value, span: *span }))
@@ -1234,20 +1238,26 @@ fn coerce_string_literal_to_numeric(
         DataType::Decimal128 { .. } => ("numeric", None),
         _ => ("double precision", None),
     };
-    let invalid = || PlanError::InvalidLiteral {
+    let invalid = || PlanError::Data {
+        kind: DataErrorKind::InvalidTextRepresentation,
         message: format!("invalid input syntax for type {name}: \"{lit}\""),
+        location: None,
+    };
+    let out_of_range = || PlanError::Data {
+        kind: DataErrorKind::NumericValueOutOfRange,
+        message: format!("value \"{lit}\" is out of range for type {name}"),
         location: None,
     };
     let trimmed = lit.trim();
     match target {
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            let n: i64 = trimmed.parse().map_err(|_| invalid())?;
+            let n: i64 = trimmed.parse().map_err(|e: ParseIntError| match e.kind() {
+                IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => out_of_range(),
+                _ => invalid(),
+            })?;
             if let Some((lo, hi)) = bounds {
                 if n < lo || n > hi {
-                    return Err(PlanError::InvalidLiteral {
-                        message: format!("value \"{lit}\" is out of range for type {name}"),
-                        location: None,
-                    });
+                    return Err(out_of_range());
                 }
             }
             Ok(if *target == DataType::Int64 {

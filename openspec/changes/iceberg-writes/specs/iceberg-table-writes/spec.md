@@ -44,6 +44,10 @@ Every commit request of a statement SHALL carry the same snapshot ID and require
 - **WHEN** the table's schema changes between the start of an `INSERT` and its commit
 - **THEN** the statement SHALL fail and leave the table unchanged
 
+#### Scenario: Snapshot retention of the branch
+- **WHEN** `main` has retention settings of its own
+- **THEN** an append SHALL keep them
+
 ### Requirement: Never delete files that may be committed
 The system SHALL delete only files the statement wrote, and only when it knows they are not part of the table.
 

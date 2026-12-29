@@ -70,8 +70,9 @@ manifest lists.
 - **One writer.** One `arneb sql --db` (or other connection) may have a
   database open at a time; another fails at once with `database ... is
   locked`. Embedded programs can open it read-only alongside each other
-  (`OpenOptions::with_read_only` in Rust, `read_only=True` in Python), but
-  not while it is open for writing.
+  (`OpenOptions::with_read_only` in Rust, `read_only=True` in Python), and
+  so does [`arneb mcp --db`](/guide/mcp#local-an-engine-over-your-files),
+  but not while it is open for writing.
 - **Space.** Files that a `DELETE` or `DROP TABLE` replaced, or that a
   failed statement wrote, are deleted when the database is next opened or
   closed. `DELETE` rewrites the rows it keeps as a new file.
@@ -224,7 +225,8 @@ arneb sql --server https://db.example.com:6432  # so does the profile for this s
 ```
 
 Profiles live in `~/.config/arneb/config.toml` (`$XDG_CONFIG_HOME/arneb/config.toml`
-when that is set). `arneb login` writes the profile named by `--profile`
+when that is set). On Windows, `~` is `%USERPROFILE%`, as in
+`C:\Users\alice\.config\arneb\config.toml`. `arneb login` writes the profile named by `--profile`
 (or `ARNEB_PROFILE`; `default` otherwise), creates the file with mode 0600
 (its directory 0700), and never prints the token. Logging in again replaces
 the profile's token and revokes the old one on the server that issued it,

@@ -38,10 +38,10 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 6. CREATE TABLE AS SELECT
 
-- [ ] 6.1 `stage-create`, type mapping, commit with `assert-create`
-- [ ] 6.2 Unknown outcome decided by table UUID; name conflicts
-- [ ] 6.3 Tests: a failed CTAS leaves no table; a catalog without `stage-create` gets a clear error
-- [ ] 6.4 Run the first version once against the production catalog chosen in Q4
+- [x] 6.1 `stage-create`, type mapping, commit with `assert-create`
+- [x] 6.2 Unknown outcome decided by table UUID; name conflicts
+- [x] 6.3 Tests: a failed CTAS leaves no table; a catalog without `stage-create` gets a clear error
+- [x] 6.4 Run the first version once against Polaris 1.10.0 and Lakekeeper 0.13.9, the candidates for Q4
 
 ## 7. Worker-side writes
 

@@ -24,6 +24,7 @@ pub(crate) mod deletes;
 pub mod manifest;
 pub mod manifest_writer;
 pub mod metadata;
+pub(crate) mod planning;
 pub(crate) mod prune;
 pub mod rest;
 pub mod rest_catalog;

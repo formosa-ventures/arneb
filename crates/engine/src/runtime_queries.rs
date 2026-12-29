@@ -26,11 +26,11 @@ pub fn references_runtime_queries(sql: &str) -> bool {
         return false;
     }
 
-    let Ok(refs) = arneb_sql_parser::query_references(sql) else {
+    let Ok(tables) = arneb_sql_parser::referenced_tables(sql) else {
         return false;
     };
 
-    refs.tables
+    tables
         .iter()
         .any(|table: &arneb_common::types::TableReference| {
             table

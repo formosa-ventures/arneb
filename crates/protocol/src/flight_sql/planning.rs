@@ -113,16 +113,23 @@ impl FlightQueries {
         } else {
             String::new()
         };
-        let runtime = names
-            .split_whitespace()
-            .any(|name: &str| name.eq_ignore_ascii_case("system.runtime.queries"));
-        let metadata = names.split_whitespace().any(|name: &str| {
+
+        let mut runtime = false;
+        let mut metadata = false;
+
+        for name in names.split_whitespace() {
             let name = name.to_ascii_lowercase();
-            name.starts_with("system.jdbc.")
+
+            if name == "system.runtime.queries" {
+                runtime = true;
+                break;
+            }
+
+            metadata |= name.starts_with("system.jdbc.")
                 || name.starts_with("system.metadata.")
                 || name.starts_with("information_schema.")
-                || name.contains(".information_schema.")
-        });
+                || name.contains(".information_schema.");
+        }
 
         let virtual_catalog = if runtime || metadata {
             let root = engine.session_catalogs(session).map_err(execution_status)?;

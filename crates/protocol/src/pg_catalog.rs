@@ -344,6 +344,7 @@ pub(crate) struct CatalogRead {
     with_columns: bool,
 }
 
+/// Select catalog tables from the original SQL before binding parameters.
 pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
     let mut read = CatalogRead::default();
     let lower = sql.to_ascii_lowercase();
@@ -352,33 +353,31 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
         return read;
     }
 
-    let Ok(refs) = arneb_sql_parser::query_references(sql) else {
+    let Ok(references) = arneb_sql_parser::referenced_tables(sql) else {
         return read;
     };
 
-    for table in refs.tables {
-        let (tables, qualified) = match table.schema.as_deref() {
-            Some(schema) if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) => {
-                (INFO_SCHEMA_TABLES, true)
-            }
-            Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => (TABLES, true),
-            None => (TABLES, false),
+    for table in references {
+        let tables = match table.schema.as_deref() {
+            Some(schema) if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) => INFO_SCHEMA_TABLES,
+            Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => TABLES,
+            None => TABLES,
             _ => continue,
         };
 
-        for &(name, _) in tables {
-            if !table.table.eq_ignore_ascii_case(name) {
-                continue;
-            }
+        let Some((name, _)) = tables
+            .iter()
+            .copied()
+            .find(|(name, _): &(&str, &[&str])| table.table.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
 
-            read.has_tables = true;
-            read.with_columns |= matches!(name, "pg_attribute" | "columns");
+        read.has_tables = true;
+        read.with_columns |= matches!(name, "pg_attribute" | "columns");
 
-            if qualified {
-                read.fallback = read.fallback.min(CatalogFallback::for_table(name));
-            }
-
-            break;
+        if table.schema.is_some() {
+            read.fallback = read.fallback.min(CatalogFallback::for_table(name));
         }
     }
 

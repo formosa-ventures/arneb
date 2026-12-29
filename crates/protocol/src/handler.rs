@@ -311,7 +311,7 @@ impl ConnectionHandler {
     async fn run_statement<C: ClientInfo>(
         &self,
         client: &C,
-        sql: &str,
+        bound_sql: &str,
         template: Option<&str>,
         catalog_manager: &Arc<CatalogManager>,
     ) -> PgWireResult<
@@ -324,18 +324,20 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let label = template.unwrap_or(sql);
+
+        // Track and route the original statement before parameter substitution.
+        let sql = template.unwrap_or(bound_sql);
 
         let (mut tracked, switch) = start_statement(
             &self.engine,
-            label,
+            sql,
             user,
             session_tags(client).effective(client.metadata()),
         );
         let span = tracked.span();
 
         let work = self.with_timeout(client, async {
-            let mut resources = self.admit(sql, label, &tracked).await?;
+            let mut resources = self.admit(bound_sql, sql, &tracked).await?;
 
             // A tracker cancellation can land while the statement waits for a slot.
             if let Err(error) = tracked.advance_to(QueryState::Running) {
@@ -347,7 +349,7 @@ impl ConnectionHandler {
 
             // Snapshot after admission so this statement sees itself as RUNNING.
             // Keep its reservation through execution, alongside the operators.
-            let runtime = if arneb_engine::runtime_queries::references_runtime_queries(label) {
+            let runtime = if arneb_engine::runtime_queries::references_runtime_queries(sql) {
                 let catalog = arneb_engine::runtime_queries::reserved_runtime_catalog(
                     self.engine.query_tracker(),
                     catalog_manager,
@@ -371,7 +373,7 @@ impl ConnectionHandler {
                 ),
             };
 
-            Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
+            Ok(execute_query(bound_sql, cm, registry, executor, &resources.pool).await)
         });
 
         let Some(result) = switch.guard(work).instrument(span).await else {
@@ -510,7 +512,7 @@ impl ConnectionHandler {
             }
             return Some(result);
         }
-        // Route using the original parameter slots, before literal substitution.
+
         let read = crate::pg_catalog::catalog_read(template.unwrap_or(sql));
 
         self.metadata(

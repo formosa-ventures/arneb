@@ -627,6 +627,7 @@ pub(crate) fn is_hash_join_key_type(data_type: &ArrowDataType) -> bool {
             | ArrowDataType::Int64
             | ArrowDataType::Timestamp(_, _)
             | ArrowDataType::Utf8
+            | ArrowDataType::Binary
             | ArrowDataType::Boolean
             | ArrowDataType::Float32
             | ArrowDataType::Float64
@@ -649,6 +650,7 @@ enum TypedCol<'a> {
     Int32(&'a arrow::array::Int32Array),
     Int64(&'a arrow::array::Int64Array),
     Utf8(&'a arrow::array::StringArray),
+    Binary(&'a BinaryArray),
     Boolean(&'a BooleanArray),
     Float32(&'a arrow::array::Float32Array),
     Float64(&'a arrow::array::Float64Array),
@@ -692,6 +694,7 @@ impl<'a> TypedCol<'a> {
             ArrowDataType::Int32 => TypedCol::Int32(arr.as_primitive::<datatypes::Int32Type>()),
             ArrowDataType::Int64 => TypedCol::Int64(arr.as_primitive::<datatypes::Int64Type>()),
             ArrowDataType::Utf8 => TypedCol::Utf8(arr.as_string::<i32>()),
+            ArrowDataType::Binary => TypedCol::Binary(arr.as_binary::<i32>()),
             ArrowDataType::Boolean => {
                 TypedCol::Boolean(arr.as_any().downcast_ref::<BooleanArray>().unwrap())
             }
@@ -723,6 +726,7 @@ impl<'a> TypedCol<'a> {
             TypedCol::Int32(a) => a.is_null(row),
             TypedCol::Int64(a) => a.is_null(row),
             TypedCol::Utf8(a) => a.is_null(row),
+            TypedCol::Binary(a) => a.is_null(row),
             TypedCol::Boolean(a) => a.is_null(row),
             TypedCol::Float32(a) => a.is_null(row) || a.value(row).is_nan(),
             TypedCol::Float64(a) => a.is_null(row) || a.value(row).is_nan(),
@@ -742,6 +746,7 @@ impl<'a> TypedCol<'a> {
             TypedCol::Int32(a) => (a.value(row) as i64).hash(h),
             TypedCol::Int64(a) => a.value(row).hash(h),
             TypedCol::Utf8(a) => a.value(row).hash(h),
+            TypedCol::Binary(a) => a.value(row).hash(h),
             TypedCol::Boolean(a) => a.value(row).hash(h),
             TypedCol::Float32(a) => f32_key_bits(a.value(row)).hash(h),
             TypedCol::Float64(a) => f64_key_bits(a.value(row)).hash(h),
@@ -835,6 +840,11 @@ impl<'a> TypedKeys<'a> {
                         a.value(row).hash(hasher);
                     }
                 }
+                TypedCol::Binary(a) => {
+                    for (row, hasher) in hashers.iter_mut().enumerate() {
+                        a.value(row).hash(hasher);
+                    }
+                }
                 TypedCol::Boolean(a) => {
                     for (row, hasher) in hashers.iter_mut().enumerate() {
                         a.value(row).hash(hasher);
@@ -910,6 +920,7 @@ fn typed_col_eq(l: &TypedCol<'_>, l_row: usize, r: &TypedCol<'_>, r_row: usize) 
         (TypedCol::Int32(a), TypedCol::Int64(b)) => i64::from(a.value(l_row)) == b.value(r_row),
         (TypedCol::Int64(a), TypedCol::Int32(b)) => a.value(l_row) == i64::from(b.value(r_row)),
         (TypedCol::Utf8(a), TypedCol::Utf8(b)) => a.value(l_row) == b.value(r_row),
+        (TypedCol::Binary(a), TypedCol::Binary(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Boolean(a), TypedCol::Boolean(b)) => a.value(l_row) == b.value(r_row),
         (TypedCol::Float32(a), TypedCol::Float32(b)) => {
             f32_key_bits(a.value(l_row)) == f32_key_bits(b.value(r_row))

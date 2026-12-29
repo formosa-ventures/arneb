@@ -23,8 +23,8 @@ use std::sync::Arc;
 use arneb_common::error::ExecutionError;
 use arneb_common::stream::SendableRecordBatchStream;
 use arrow::array::{
-    ArrayRef, AsArray, BooleanArray, PrimitiveArray, RecordBatch, StringArray, UInt32Array,
-    UInt64Array,
+    ArrayRef, AsArray, BinaryArray, BooleanArray, PrimitiveArray, RecordBatch, StringArray,
+    UInt32Array, UInt64Array,
 };
 use arrow::compute;
 use arrow::datatypes::{
@@ -106,6 +106,7 @@ impl CompactNeMap {
                     .with_data_type(value_type.clone()),
             ),
             Self::Utf8(map) => Arc::new(StringArray::from(drain!(map, |v| v))),
+            Self::Binary(map) => Arc::new(BinaryArray::from_iter_values(drain!(map, |v| v))),
             Self::Timestamp(map) => {
                 let raw = PrimitiveArray::<Int64Type>::from(drain!(map, |v| v));
                 compute::cast(&raw, value_type)?
@@ -141,6 +142,7 @@ impl CompactNeMap {
             Self::Date32(map) => many!(map),
             Self::Decimal128(map) => many!(map),
             Self::Utf8(map) => many!(map),
+            Self::Binary(map) => many!(map),
             Self::Timestamp(map) => many!(map),
         }
     }

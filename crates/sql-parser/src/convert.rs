@@ -2867,12 +2867,32 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
         }
         sp::Value::SingleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
         sp::Value::DoubleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
+        sp::Value::HexStringLiteral(s) => binary_literal(&s),
         sp::Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         sp::Value::Null => Ok(ScalarValue::Null),
         other => Err(ParseError::UnsupportedFeature(format!(
             "literal value: {other}"
         ))),
     }
+}
+
+/// The bytes of a `VARBINARY` literal, `X'65683F'`. As in Trino, the digits
+/// may have white space between them.
+fn binary_literal(digits: &str) -> Result<ScalarValue, ParseError> {
+    let invalid = |why: &str| ParseError::InvalidSyntax(format!("X'{digits}': {why}"));
+    let nibbles: Vec<u8> = digits
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("a binary literal can only contain hexadecimal digits"))?;
+    if !nibbles.len().is_multiple_of(2) {
+        return Err(invalid(
+            "a binary literal must contain an even number of digits",
+        ));
+    }
+    let bytes = nibbles.chunks(2).map(|pair| (pair[0] << 4) | pair[1]);
+    Ok(ScalarValue::Binary(bytes.collect()))
 }
 
 /// Types a literal like `100.00` as Trino does: DECIMAL(p,s) where `s` is

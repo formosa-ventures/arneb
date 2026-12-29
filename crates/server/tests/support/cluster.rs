@@ -97,7 +97,7 @@ impl Cluster {
                 .spawn()
                 .expect("start arneb")
         };
-        let mut cluster = Cluster {
+        let cluster = Cluster {
             nodes: NODES.iter().map(|name| spawn(name)).collect(),
             pg_port,
             dir,
@@ -176,13 +176,12 @@ impl Cluster {
         })
     }
 
-    /// A node has exited because its port was taken.
-    fn lost_a_port(&mut self) -> bool {
-        let exited = |node: &mut Child| matches!(node.try_wait(), Ok(Some(_)));
-        self.nodes.iter_mut().any(exited)
-            && NODES
-                .iter()
-                .any(|name| self.log(name).contains("Address already in use"))
+    /// The port of a node was taken. It need not have exited: without its Web
+    /// UI, which [`Self::active_workers`] asks, a coordinator keeps running.
+    fn lost_a_port(&self) -> bool {
+        NODES
+            .iter()
+            .any(|name| self.log(name).contains("Address already in use"))
     }
 
     fn log(&self, name: &str) -> String {

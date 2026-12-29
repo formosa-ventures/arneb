@@ -38,6 +38,8 @@ default_schema = "sales"    # a MySQL database
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
 # domain_compaction_threshold = 1000
+# ssl_mode = "prefer"
+# ssl_root_cert = "/etc/arneb/db-ca.pem"
 # aggregation_pushdown_enabled = true
 # topn_pushdown_enabled = true
 # join_pushdown_enabled = false
@@ -57,6 +59,8 @@ default_schema = "sales"    # a MySQL database
 | `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in MySQL. See [Aggregate pushdown](#aggregate-pushdown). |
 | `topn_pushdown_enabled` | `true` | Run eligible `ORDER BY ... LIMIT` queries in MySQL. See [TopN pushdown](#topn-pushdown). |
 | `join_pushdown_enabled` | `false` | Run eligible joins between this catalog's tables in MySQL. See [Join pushdown](#join-pushdown). |
+| `ssl_mode` | `prefer` | How connections are encrypted and what is checked. See [Encrypted connections](#encrypted-connections). |
+| `ssl_root_cert` | the system's CAs | PEM file with the CA certificates that `verify-full` trusts. Every node reads it from this path. |
 
 `unconstrained_numeric_scale` is a PostgreSQL option. Setting it on a `mysql`
 catalog is an error.
@@ -80,6 +84,23 @@ Every connection runs `SET time_zone = '+00:00'` and
 `SET SESSION net_write_timeout = 600` when it opens. The first makes
 `TIMESTAMP` values arrive in UTC; the second keeps the server from dropping a
 result that Arneb reads slowly while a join builds its other side.
+
+## Encrypted connections
+
+`ssl_mode` and `ssl_root_cert` work as for PostgreSQL (see
+[PostgreSQL: encrypted connections](/connectors/postgresql#encrypted-connections)),
+with these differences:
+
+- `verify-ca` is not supported. Use `verify-full`.
+- `verify-full` compares the host in `connection_url` with the names in the
+  certificate's subject alternative names. The certificates MySQL generates for
+  itself at first start have none, so they work with `prefer` and `require`
+  only.
+- Under `prefer`, a server without TLS, or one whose handshake fails, is
+  connected to unencrypted, with a warning in the log. That is decided once,
+  when the catalog is mounted.
+- TLS parameters in `connection_url` (`require_ssl`, `verify_ca`,
+  `verify_identity`, `built_in_roots`) are refused.
 
 ## Databases, tables and types
 
@@ -311,9 +332,6 @@ estimate and can be far off right after a bulk load.
 
 - **Read-only**: `INSERT`, `DELETE` and DDL against a MySQL catalog fail, and
   nothing is sent to the server.
-- **No TLS to MySQL yet**: connections use plaintext. `caching_sha2_password`
-  (MySQL 8's default) works without TLS through the server's RSA key exchange.
-  Use a trusted network or a tunnel.
 - **Cancellation drains**: when a query stops reading a MySQL result early (a
   `LIMIT` satisfied by a downstream operator, or a cancelled query), the
   connection reads and discards the rest of the result before it is reused.
@@ -327,7 +345,10 @@ estimate and can be far off right after a bulk load.
 `nation`/`region` in database `tpch` and type-coverage, collation and split
 fixtures in `arneb_test`. The general query log is on
 (`/var/lib/mysql/general.log` in the container), so you can see the statements
-Arneb sends. The bundled Trino has a `mysql` catalog over the same server.
+Arneb sends. TLS is on, with a
+certificate for `127.0.0.1` from a CA made at first start; a volume from before
+that has to be recreated for the TLS tests.
+The bundled Trino has a `mysql` catalog over the same server.
 
 ```toml
 [[catalogs]]

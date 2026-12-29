@@ -13,6 +13,7 @@ use arneb_catalog::{
 };
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
+use arneb_rdbms::tls::{install_default_provider, SslMode};
 use arneb_rdbms::{plan_splits, Dialect, RemoteColumn, RemoteTable, SplitPlan};
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
@@ -30,6 +31,8 @@ pub(crate) struct CatalogState {
     pub(crate) config: MysqlConfig,
     /// What the server reported when the catalog connected.
     pub(crate) server: ServerInfo,
+    /// Whether the pool's connections use TLS.
+    encrypted: bool,
 }
 
 /// Server settings that decide what may be pushed down, read once when the
@@ -107,6 +110,54 @@ impl CatalogState {
     }
 }
 
+/// Why a catalog could not read the server's settings.
+enum ConnectError {
+    Driver(mysql_async::Error),
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Driver(e) => f.write_str(&mysql_error(e)),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Opens a connection and reads [`ServerInfo`], within
+/// `connect_timeout_secs`.
+async fn server_info(pool: &Pool, config: &MysqlConfig) -> Result<ServerInfo, ConnectError> {
+    let check = async {
+        let mut conn = pool.get_conn().await.map_err(ConnectError::Driver)?;
+        let row: Option<Row> = conn
+            .query_first(ServerInfo::QUERY)
+            .await
+            .map_err(ConnectError::Driver)?;
+        row.map_or(Ok(ServerInfo::default()), |row| ServerInfo::from_row(&row))
+            .map_err(ConnectError::Other)
+    };
+    tokio::time::timeout(config.connect_timeout(), check)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ConnectError::Other(
+                "connecting took longer than connect_timeout_secs".into(),
+            ))
+        })
+}
+
+/// Whether an unencrypted connection may work where one that asked for TLS
+/// failed with `e`: the server does not offer TLS, or the connection broke
+/// (a failed handshake is not always told apart from other I/O errors).
+/// An answer from the server, such as a wrong password, does not count.
+fn unencrypted_may_work(e: &mysql_async::Error) -> bool {
+    matches!(
+        e,
+        mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer)
+            | mysql_async::Error::Io(_)
+    )
+}
+
 /// A MySQL server mounted as an Arneb catalog; each database is a schema.
 #[derive(Debug, Clone)]
 pub struct MysqlCatalog {
@@ -116,33 +167,36 @@ pub struct MysqlCatalog {
 impl MysqlCatalog {
     /// Build the connection pool and check that the server answers.
     pub async fn connect(name: &str, config: MysqlConfig) -> Result<Self, ConnectorError> {
-        let opts = config.driver_opts().map_err(|e| {
-            ConnectorError::ConnectionFailed(format!("mysql catalog '{name}': {e}"))
-        })?;
-        let pool = Pool::new(opts);
+        let invalid =
+            |e: String| ConnectorError::ConnectionFailed(format!("mysql catalog '{name}': {e}"));
         let fail = |e: String| {
             ConnectorError::ConnectionFailed(format!(
                 "mysql catalog '{name}' ({}): {e}",
                 config.display_target()
             ))
         };
-        let check = async {
-            let mut conn = pool.get_conn().await.map_err(|e| mysql_error(&e))?;
-            let row: Option<Row> = conn
-                .query_first(ServerInfo::QUERY)
-                .await
-                .map_err(|e| mysql_error(&e))?;
-            row.map_or(Ok(ServerInfo::default()), |row| ServerInfo::from_row(&row))
-        };
-        let server = match tokio::time::timeout(config.connect_timeout(), check).await {
-            Ok(Ok(server)) => server,
-            Ok(Err(e)) => return Err(fail(e)),
-            Err(_) => {
-                return Err(fail(
-                    "connecting took longer than connect_timeout_secs".into(),
-                ))
+        // The driver builds its rustls configuration with the default one.
+        install_default_provider();
+        let mut encrypted = config.ssl_mode != SslMode::Disable;
+        let mut pool = Pool::new(config.driver_opts(true).map_err(invalid)?);
+        let mut server = server_info(&pool, &config).await;
+        if let Err(ConnectError::Driver(e)) = &server {
+            if config.ssl_mode == SslMode::Prefer && unencrypted_may_work(e) {
+                let plain = Pool::new(config.driver_opts(false).map_err(invalid)?);
+                // If this fails too, the first error is the one to report.
+                if let Ok(info) = server_info(&plain, &config).await {
+                    tracing::warn!(
+                        catalog = name,
+                        error = %mysql_error(e),
+                        "TLS to MySQL failed; ssl_mode = prefer connects unencrypted"
+                    );
+                    server = Ok(info);
+                    pool = plain;
+                    encrypted = false;
+                }
             }
-        };
+        }
+        let server = server.map_err(|e| fail(e.to_string()))?;
         if config.aggregation_pushdown_enabled && !server.cast_as_double() {
             tracing::info!(
                 catalog = name,
@@ -155,8 +209,14 @@ impl MysqlCatalog {
             pool,
             config,
             server,
+            encrypted,
         });
         Ok(Self { state })
+    }
+
+    /// Whether connections to the server are encrypted.
+    pub fn encrypted(&self) -> bool {
+        self.state.encrypted
     }
 
     /// The connector factory reading this catalog's tables.

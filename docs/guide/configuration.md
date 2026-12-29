@@ -688,6 +688,9 @@ overrides the password. For `aggregation_pushdown_enabled`, see
 [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown). For
 `topn_pushdown_enabled`, see [TopN pushdown](/connectors/postgresql#topn-pushdown). For
 `join_pushdown_enabled`, see [Join pushdown](/connectors/postgresql#join-pushdown).
+For `ssl_mode` and `ssl_root_cert`, see
+[Encrypted connections](/connectors/postgresql#encrypted-connections); the
+default encrypts when the server supports it, without checking its certificate.
 
 ```toml
 [[catalogs]]
@@ -1213,7 +1216,8 @@ the source of truth from the config file to the [state store](#state):
   no rules**, not only after a runtime change.
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
-  database, user or parameters of `connection_url`, the `metastore_uri`,
+  database, user or parameters of `connection_url`, `ssl_mode`,
+  `ssl_root_cert`, the `metastore_uri`,
   an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.

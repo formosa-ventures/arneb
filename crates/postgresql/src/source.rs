@@ -23,6 +23,7 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use futures::stream::{BoxStream, Stream, StreamExt};
 use tokio_postgres::CopyOutStream;
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::catalog::{pool_error, CatalogState};
 use crate::copy::{CopyDecoder, Kind};
@@ -387,6 +388,7 @@ fn build_copy_stream(
 struct Connection {
     object: Option<deadpool_postgres::Object>,
     completed: bool,
+    tls: MakeRustlsConnect,
 }
 
 impl Drop for Connection {
@@ -396,11 +398,12 @@ impl Drop for Connection {
         }
         if let Some(object) = self.object.take() {
             let token = object.cancel_token();
+            let tls = self.tls.clone();
             let client = deadpool_postgres::Object::take(object);
             drop(client);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = token.cancel_query(tokio_postgres::NoTls).await;
+                    let _ = token.cancel_query(tls).await;
                 });
             }
         }
@@ -442,6 +445,7 @@ impl ScanState {
             self.conn = Some(Connection {
                 object: Some(object),
                 completed: false,
+                tls: self.state.tls.clone(),
             });
             self.copy = Some(Box::pin(copy));
         }

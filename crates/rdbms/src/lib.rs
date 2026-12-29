@@ -14,6 +14,7 @@
 //!   properties so all nodes agree on the partitions.
 //! - [`RemoteJoin`] / [`build_join_select`]: a join the planner pushed
 //!   (`arneb_planner::remote_join`) as one remote statement.
+//! - [`tls`]: the `ssl_mode` levels and the certificates they verify against.
 //!
 //! See `openspec/changes/rdbms-postgresql-connector/design.md`.
 
@@ -21,6 +22,7 @@ mod join;
 mod select;
 mod split;
 mod table;
+pub mod tls;
 mod translate;
 
 pub use join::{build_join_aggregate_select, build_join_select, RemoteJoin};

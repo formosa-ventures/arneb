@@ -186,6 +186,9 @@ async fn array_functions_refuse_other_arguments() {
             "cardinality(ARRAY[1], 2)",
             "cardinality takes 1 argument(s), got 2",
         ),
+        // These gave the text of the arrays, joined.
+        ("ARRAY[1, 2] || ARRAY[3]", "concat does not take an array"),
+        ("reverse(ARRAY[1, 2])", "reverse does not take an array"),
         ("map_keys(ARRAY[1])", "map_keys takes a map"),
         (
             "element_at(ARRAY[1], 1.0)",

@@ -242,6 +242,12 @@ pub(super) fn cast_to_json(
                 span,
             })
         }
+        None if !matches!(expr, PlanExpr::Parameter { .. }) => {
+            return Err(error(
+                "cannot determine the type of the value to cast to json".to_string(),
+                span,
+            ))
+        }
         None | Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Varchar(_)) => {
             return Err(error(
                 "cannot cast text to json: use json_parse to read JSON text".to_string(),

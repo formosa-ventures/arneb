@@ -485,8 +485,9 @@ SELECT o_orderpriority, approx_percentile(o_totalprice, 0.95) FROM orders GROUP 
   `floor(p * n)`, counted from 0: the median of 1, 2, 3, 4 is 3.
 - The result is exact for up to 4,096 values in a group. Larger groups are
   summarized in at most 64 KiB; the rank of the result is then off by about 0.2%
-  of the rows or less. An integer above 2^53 can be rounded.
-- NaN and infinite values are an error, as in Trino.
+  of the rows or less.
+- NaN, infinite values, and integers that DOUBLE cannot hold exactly (only beyond
+  2^53) are an error, as in Trino.
 - An array of percentiles, weights, `DISTINCT` and `OVER (...)` are refused.
 - For exact results use
   [`PERCENTILE_CONT` or `PERCENTILE_DISC`](/sql/functions#ordered-set-aggregates).

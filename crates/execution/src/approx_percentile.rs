@@ -15,7 +15,7 @@ use std::sync::Arc;
 use arneb_common::error::ExecutionError;
 use arneb_common::types::ScalarValue;
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, StructArray};
-use arrow::datatypes::{DataType, Field, Fields, Float64Type};
+use arrow::datatypes::{DataType, Field, Fields, Float64Type, Int64Type};
 
 use crate::aggregate::{vec_bytes, Accumulator, GroupedAccumulator, SKIP_GROUP};
 use crate::operator::materialize_dictionary_array;
@@ -65,7 +65,8 @@ pub(crate) fn pack_input(value: ArrayRef, fraction: ArrayRef) -> Result<ArrayRef
             )))
         }
     };
-    let value = arrow::compute::cast(&value, &DataType::Float64)?;
+    let integers = value;
+    let value = arrow::compute::cast(&integers, &DataType::Float64)?;
     if float {
         let values = value.as_primitive::<Float64Type>();
         if let Some(bad) = values.iter().flatten().find(|v| !v.is_finite()) {
@@ -73,6 +74,9 @@ pub(crate) fn pack_input(value: ArrayRef, fraction: ArrayRef) -> Result<ArrayRef
                 "approx_percentile: value must be finite; was {bad}"
             )));
         }
+    }
+    if name == "bigint" {
+        check_exact(&integers, &value)?;
     }
     let fraction = arrow::compute::cast(&fraction, &DataType::Float64)?;
     let weight: ArrayRef = Arc::new(Float64Array::from(vec![1.0; value.len()]));
@@ -87,6 +91,21 @@ pub(crate) fn pack_input(value: ArrayRef, fraction: ArrayRef) -> Result<ArrayRef
         vec![value, weight, fraction],
         None,
     )?))
+}
+
+/// Refuses integers that DOUBLE cannot hold, as Trino does: the result would
+/// be a value that is not in the data.
+fn check_exact(integers: &ArrayRef, doubles: &ArrayRef) -> Result<(), ExecutionError> {
+    let integers = arrow::compute::cast(integers, &DataType::Int64)?;
+    let integers = integers.as_primitive::<Int64Type>();
+    let doubles = doubles.as_primitive::<Float64Type>();
+    let mut pairs = integers.iter().flatten().zip(doubles.iter().flatten());
+    match pairs.find(|&(i, d)| i != d as i64) {
+        Some((i, _)) => Err(ExecutionError::InvalidOperation(format!(
+            "approx_percentile: no exact double representation for {i}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// One batch as written by [`pack_input`].
@@ -435,6 +454,24 @@ mod tests {
         let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::INFINITY]));
         let error = pack_input(values.clone(), values).unwrap_err().to_string();
         assert!(error.contains("value must be finite"), "{error}");
+    }
+
+    /// 2^53 + 1 would come back as 2^53.
+    #[test]
+    fn integers_must_fit_a_double() {
+        let pack = |v: i64| {
+            let value: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![Some(v), None]));
+            pack_input(value, Arc::new(Float64Array::from(vec![0.5; 2])))
+        };
+        for v in [(1 << 53) + 1, -(1 << 53) - 1, i64::MAX - 1] {
+            let error = pack(v).unwrap_err().to_string();
+            assert!(error.contains("no exact double"), "{v}: {error}");
+        }
+        for v in [1 << 53, (1 << 53) + 2, 1 << 62, i64::MAX, i64::MIN] {
+            let mut acc = ApproxPercentileAccumulator::default();
+            acc.update_batch(&pack(v).unwrap()).unwrap();
+            assert_eq!(acc.evaluate().unwrap(), ScalarValue::Int64(v));
+        }
     }
 
     /// Large groups stay bounded and close to the exact rank, whatever the

@@ -53,16 +53,12 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
-    /// A node has exited because its port was taken.
-    fn lost_a_port(&mut self) -> bool {
-        let exited = self
-            .nodes
-            .iter_mut()
-            .any(|node| matches!(node.try_wait(), Ok(Some(_))));
-        exited
-            && ["coordinator", "worker-1", "worker-2"]
-                .iter()
-                .any(|name| self.log(name).contains("Address already in use"))
+    /// The port of a node was taken. It need not have exited: a coordinator
+    /// keeps running without its Web UI, which reports the workers.
+    fn lost_a_port(&self) -> bool {
+        ["coordinator", "worker-1", "worker-2"]
+            .iter()
+            .any(|name| self.log(name).contains("Address already in use"))
     }
 
     fn log(&self, name: &str) -> String {

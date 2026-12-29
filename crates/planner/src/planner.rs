@@ -8382,6 +8382,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn describe_infers_parameter_types_from_other_operands() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog).for_describe();
+
+        for (sql, expected) in [
+            (
+                "SELECT id FROM users WHERE id IN ($1, $2)",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "DELETE FROM users WHERE id IN ($1, $2)",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "SELECT id FROM users WHERE age BETWEEN $1 AND $2",
+                vec![DataType::Int32; 2],
+            ),
+            (
+                "SELECT $1 IN (id, age), $2 BETWEEN id AND 3 FROM users",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "SELECT CASE id WHEN $1 THEN $2 ELSE name END FROM users",
+                vec![DataType::Int64, DataType::Utf8],
+            ),
+            (
+                "SELECT greatest(id, $1), least($2, id), coalesce(id, $3) FROM users",
+                vec![DataType::Int64; 3],
+            ),
+            (
+                "SELECT id, name FROM users UNION ALL SELECT $1, $2",
+                vec![DataType::Int64, DataType::Utf8],
+            ),
+            (
+                "SELECT $1 INTERSECT SELECT id FROM users",
+                vec![DataType::Int64],
+            ),
+            ("VALUES ($1), (2)", vec![DataType::Int64]),
+            ("SELECT $1 IN ($2) AND $1 = 1", vec![DataType::Int64; 2]),
+            ("SELECT $1 = 1 AND $1 IN ($2)", vec![DataType::Int64; 2]),
+            (
+                "SELECT $1 IN ($2) AND $2 IN ($1) AND $2 = 1",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "SELECT $1 IN ($2) AND $2 IN ($3) AND $3 = 1",
+                vec![DataType::Int64; 3],
+            ),
+            (
+                "SELECT id = ANY(ARRAY[$1, 3]) FROM users",
+                vec![DataType::Int64],
+            ),
+            ("SELECT (ARRAY[10, 20])[$1]", vec![DataType::Int64]),
+            (
+                "SELECT name IN ($1, $1, NULL) FROM users",
+                vec![DataType::Utf8],
+            ),
+        ] {
+            let stmt = arneb_sql_parser::parse(sql).unwrap();
+            let (_, ctx) = planner
+                .plan_statement_with_context(&stmt)
+                .await
+                .unwrap_or_else(|e: PlanError| panic!("{sql}: {e}"));
+
+            assert_eq!(ctx.param_types, (1..).zip(expected).collect(), "{sql}");
+            assert!(ctx.defaulted_params.is_empty(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_defaults_stay_with_linked_parameters() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog).for_describe();
+        let stmt =
+            arneb_sql_parser::parse("SELECT -$1, $1 IN ($2), $2 IN ($3), $4 IN ($5)").unwrap();
+
+        let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+
+        for index in 1..=3 {
+            assert!(
+                matches!(ctx.param_types[&index], DataType::Decimal128 { .. }),
+                "${index}"
+            );
+        }
+
+        assert_eq!(ctx.param_types[&4], DataType::Utf8);
+        assert_eq!(ctx.param_types[&5], DataType::Utf8);
+    }
+
+    #[tokio::test]
+    async fn repeated_parameters_combine_constraints_before_defaulting() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog).for_describe();
+
+        let stmt =
+            arneb_sql_parser::parse("SELECT -$1, age IN ($1, $2), id BETWEEN $1 AND $2 FROM users")
+                .unwrap();
+        let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+
+        assert_eq!(ctx.param_types[&1], DataType::Int64);
+        assert_eq!(ctx.param_types[&2], DataType::Int64);
+        assert!(ctx.defaulted_params.is_empty());
+
+        let stmt =
+            arneb_sql_parser::parse("SELECT id IN ($1, $2), name BETWEEN $1 AND $2 FROM users")
+                .unwrap();
+
+        assert!(matches!(
+            planner.plan_statement_with_context(&stmt).await,
+            Err(PlanError::ParameterTypeConflict { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn declared_parameter_types_guide_inference_for_other_parameters() {
         let catalog = test_catalog();
         let planner = QueryPlanner::new(&catalog)

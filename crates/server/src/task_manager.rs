@@ -1513,7 +1513,7 @@ impl TaskSources<'_> {
                 properties,
                 ..
             } => {
-                let key = table.to_string();
+                let key = arneb_planner::scan_name(table, properties);
                 let scan_ref = self.qualify(table).await;
                 let connector_name = scan_ref
                     .catalog

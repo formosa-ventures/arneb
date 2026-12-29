@@ -217,7 +217,8 @@ database in one statement*.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
-  `CREATE TABLE` and `DROP TABLE` when turned on; S3, GCS and Azure through one storage layer.
+  `CREATE TABLE` and `DROP TABLE` when turned on; earlier snapshots with
+  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 

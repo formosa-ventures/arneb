@@ -9,7 +9,8 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
   3. Arneb, Trino and Spark take turns writing one table;
   4. a proxy in front of the catalog loses answers, and the server is killed
      while it writes, before its commit and after it. Trino then checks that
-     the table has all rows of a statement or none, and never twice.
+     the table has all rows of a statement or none, and never twice;
+  5. Arneb and Trino read the same rows of earlier snapshots.
 
 Needs psql, and these services:
 
@@ -436,6 +437,41 @@ def taking_turns(arneb):
     check("the table can be compacted", trino(rows), ['8","4","22'])
 
 
+def time_travel(arneb):
+    trino(
+        "DROP TABLE IF EXISTS travel; CREATE TABLE travel (id bigint, name varchar);"
+        "INSERT INTO travel VALUES (1, 'a'), (2, 'b'), (3, 'c');"
+        "ALTER TABLE travel RENAME COLUMN name TO label;"
+        "ALTER TABLE travel ADD COLUMN extra integer;"
+        "INSERT INTO travel VALUES (4, 'd', 40);"
+        "DELETE FROM travel WHERE id = 2"
+    )
+    versions = 'FROM "travel$snapshots" ORDER BY committed_at'
+    created, first, second, deleted = trino(f"SELECT snapshot_id {versions}")
+    times = trino(f"SELECT cast(committed_at AT TIME ZONE 'UTC' AS timestamp(3)) {versions}")
+    rows = (
+        "SELECT count(*), coalesce(max(id), 0), coalesce(cast(max({}) AS varchar), '-') "
+        "FROM {}travel FOR {} AS OF {}"
+    )
+    for what, column, clause, value in [
+        ("an empty snapshot", "name", "VERSION", created),
+        ("a snapshot with the old columns", "name", "VERSION", first),
+        ("a snapshot before a DELETE", "label", "VERSION", second),
+        ("the state at a time", "name", "TIMESTAMP", f"TIMESTAMP '{times[1]}'"),
+        ("the main branch", "extra", "VERSION", "'main'"),
+    ]:
+        theirs = trino(rows.format(column, "", clause, value))
+        ours = arneb.sql(rows.format(column, "lake.smoke.", clause, value))
+        check(f"time travel to {what}", ours.split("|"), theirs[0].split('","'))
+    gone = arneb.sql(
+        f"SELECT old.id, old.label FROM lake.smoke.travel FOR VERSION AS OF {second} AS old "
+        "LEFT JOIN lake.smoke.travel AS now ON now.id = old.id WHERE now.id IS NULL"
+    )
+    check("two versions in one query", gone, "2|b")
+    arneb.refuses("SELECT * FROM lake.smoke.travel FOR VERSION AS OF 1", "no such snapshot")
+    arneb.refuses(f"SELECT label FROM lake.smoke.travel FOR VERSION AS OF {first}", "label")
+
+
 def refusals(arneb):
     arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
     arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
@@ -586,7 +622,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning),
-            pool.submit(on_server, REST, taking_turns, refusals),
+            pool.submit(on_server, REST, taking_turns, time_travel, refusals),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),
         ]

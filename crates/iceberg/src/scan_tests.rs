@@ -421,3 +421,128 @@ async fn files_are_counted_when_the_manifest_list_does_not() {
     let ds = f.source("00001.metadata.json").await.unwrap();
     assert_eq!(scan_rows(&ds, ScanContext::default()).await.len(), 6);
 }
+
+/// The table as `metadata_json` has it, made by the second of its snapshots.
+/// The first one, 6, has file `a` only and the columns of that time; it was
+/// current until 2 ms, and again from 4 ms to 5 ms (a rollback). The tag
+/// `v1` points to it.
+fn metadata_with_history(first: &str, second: &str) -> String {
+    let mut md: serde_json::Value = serde_json::from_str(&metadata_json(Some(second))).unwrap();
+    md["schemas"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(
+            {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "int"},
+                {"id": 2, "name": "old_name", "required": false, "type": "string"},
+                {"id": 5, "name": "dropped", "required": false, "type": "string"}
+            ]}
+        ));
+    let snapshots = md["snapshots"].as_array_mut().unwrap();
+    snapshots[0]["schema-id"] = 1.into();
+    snapshots.push(serde_json::json!({
+        "snapshot-id": 6, "sequence-number": 1, "timestamp-ms": 1, "schema-id": 0,
+        "manifest-list": first, "summary": {"operation": "append", "total-records": "3"}
+    }));
+    md["snapshot-log"] = serde_json::json!([
+        {"timestamp-ms": 1, "snapshot-id": 6},
+        {"timestamp-ms": 2, "snapshot-id": 7},
+        {"timestamp-ms": 4, "snapshot-id": 6},
+        {"timestamp-ms": 5, "snapshot-id": 5},
+        {"timestamp-ms": 6, "snapshot-id": 6},
+        {"timestamp-ms": 6, "snapshot-id": 7}
+    ]);
+    md["refs"] = serde_json::json!({
+        "v1": {"snapshot-id": 6, "type": "tag"},
+        "main": {"snapshot-id": 7, "type": "branch"}
+    });
+    md.to_string()
+}
+
+#[tokio::test]
+async fn a_past_version_has_its_own_files_and_columns() {
+    use arneb_catalog::TableVersion as V;
+
+    let f = Fixture::new().await;
+    let entries = manifest_bytes(&[Entry {
+        status: 1,
+        content: 0,
+        path: &format!("{BASE}/data/region=1/a.parquet"),
+    }]);
+    let (manifest, list) = (
+        format!("{BASE}/metadata/first.avro"),
+        format!("{BASE}/metadata/snap-6.avro"),
+    );
+    f.put(&manifest, entries).await;
+    let rows = vec![manifest_list_row(&manifest, 0, 1, 0)];
+    f.put(&list, avro_file(MANIFEST_LIST_SCHEMA, rows)).await;
+    let second = format!("{BASE}/metadata/snap-7.avro");
+    let md = metadata_with_history(&list, &second);
+    f.put(&format!("{BASE}/metadata/00002.metadata.json"), md.into())
+        .await;
+    let current = f.provider("00002.metadata.json").await;
+
+    let read = async |version: V| -> Result<(Vec<String>, Vec<String>), String> {
+        let table = current.at_version(&version).map_err(|e| e.to_string())?;
+        let table = table.expect("Iceberg tables keep versions");
+        let ds = create_data_source(&f.storage, &TableReference::table("t"), &table.properties())
+            .await
+            .map_err(|e| e.to_string())?;
+        // The planned columns are the ones the scan has.
+        assert_eq!(ds.schema(), table.schema());
+        let names = table.schema().into_iter().map(|c| c.name).collect();
+        Ok((names, scan_rows(&ds, ScanContext::default()).await))
+    };
+
+    let first = (
+        vec!["id".into(), "old_name".into(), "dropped".into()],
+        vec!["1|a|NULL".into(), "2|b|NULL".into(), "3|c|NULL".into()],
+    );
+    let micros = |ms: i64| V::Timestamp(ms * 1000);
+    for version in [
+        V::Id(6),
+        V::Name("v1".into()),
+        micros(1),
+        V::Timestamp(1_999),
+        micros(4),
+    ] {
+        assert_eq!(read(version.clone()).await.unwrap(), first, "{version}");
+    }
+    for version in [
+        V::Id(7),
+        V::Name("main".into()),
+        micros(2),
+        micros(6),
+        micros(900),
+    ] {
+        let (names, rows) = read(version.clone()).await.unwrap();
+        assert_eq!(names, ["id", "name", "region", "note"], "{version}");
+        assert_eq!(rows.len(), 6, "{version}");
+    }
+    for (version, why) in [
+        (V::Id(8), "no such snapshot"),
+        (V::Name("V1".into()), "no tag or branch 'V1'"),
+        (micros(0), "no snapshot from that time or earlier"),
+        // Expired since.
+        (micros(5), "snapshot 5 is no longer there"),
+    ] {
+        let error = read(version).await.unwrap_err();
+        assert!(error.contains("db.t") && error.contains(why), "{error}");
+    }
+    let past = current.at_version(&V::Id(6)).unwrap().unwrap();
+    assert_eq!(past.statistics().unwrap().row_count, Some(3));
+}
+
+/// Metadata without a snapshot log, refs or schema IDs (format v1).
+#[tokio::test]
+async fn metadata_without_history_still_has_its_snapshots() {
+    use arneb_catalog::TableVersion as V;
+
+    let f = Fixture::new().await;
+    let current = f.provider("00001.metadata.json").await;
+    for version in [V::Id(7), V::Name("main".into())] {
+        let table = current.at_version(&version).unwrap().unwrap();
+        assert_eq!(table.schema(), current.schema());
+    }
+    assert!(current.at_version(&V::Timestamp(i64::MAX)).is_err());
+}

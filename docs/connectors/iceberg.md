@@ -8,8 +8,10 @@ engine (Trino, Spark, Flink) writes, in place. It finds them through:
 - an **[Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)**:
   `iceberg.catalog.type=rest` in Trino.
 
-Reads use the table's **current snapshot**. Tables in a REST catalog can also
-take [`INSERT` and `CREATE TABLE AS SELECT`](#writing), if you turn that on. Everything else is read-only.
+Reads use the table's **current snapshot**, or [an earlier one](#time-travel) if
+the query asks for it. Tables in a REST catalog can also take [`INSERT` and
+`CREATE TABLE AS SELECT`](#writing), if you turn that on. Everything else is
+read-only.
 
 ## Hive Metastore
 
@@ -237,6 +239,54 @@ Arneb refuses a table it could not write correctly, before it writes a file:
 A sort order is not applied: the rows are correct, but filters skip fewer
 files until the table is compacted.
 
+## Time Travel
+
+A query can read a table as it was at an earlier snapshot, with Trino's syntax.
+The clause goes behind the table's name and before its alias:
+
+```sql
+-- By time: the snapshot that was current then
+SELECT * FROM lake.sales.orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 09:00:00';
+SELECT * FROM lake.sales.orders FOR TIMESTAMP AS OF current_timestamp - INTERVAL '1' DAY;
+
+-- By snapshot ID, or by the name of a tag or branch
+SELECT * FROM lake.sales.orders FOR VERSION AS OF 6289287513460777583;
+SELECT * FROM lake.sales.orders FOR VERSION AS OF 'end-of-year';
+
+-- What has changed since
+SELECT now.id, old.total, now.total
+FROM lake.sales.orders AS now
+JOIN lake.sales.orders FOR VERSION AS OF 6289287513460777583 AS old ON now.id = old.id
+WHERE now.total <> old.total;
+
+-- Keep the old rows in a table of their own
+CREATE TABLE lake.sales.orders_before AS
+SELECT * FROM lake.sales.orders FOR VERSION AS OF 6289287513460777583;
+```
+
+It works for tables in a Hive Metastore and in a REST catalog.
+
+- **Columns are those of that time.** A column that was added later is not
+  there, a dropped one is back, and a renamed one has its old name. This also
+  holds for branches. (Trino does the same.) Some format v1 tables do not
+  record the schema of a snapshot; those are read with the current columns.
+- **The value is a constant**: a literal, a parameter, or an expression without
+  columns and subqueries. A `DATE` means midnight, and a date or timestamp
+  without a time zone is UTC. A time in the future is refused.
+- **Snapshots expire.** Once `expire_snapshots` has removed a snapshot, or if
+  the table is younger than the time you ask for, the query fails with an
+  error (SQLSTATE `22023`). It never falls back to other rows.
+- **Time follows the table's history**, not the time the rows were written: after
+  a rollback, a time before it shows what readers saw then.
+- **Not for views and `WITH` queries**, nor for the tables of other connectors.
+  These are refused. A view's own query may use the clause.
+
+Arneb does not have the metadata tables that list snapshots yet. In Trino:
+
+```sql
+SELECT snapshot_id, committed_at, operation FROM "orders$snapshots" ORDER BY committed_at;
+```
+
 ## Schema Evolution
 
 Arneb matches data-file columns to table columns **by Iceberg field ID**, not
@@ -288,7 +338,8 @@ property isn't set, it matches columns by their current names.
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | Writes to tables in a Hive Metastore | ❌ Read-only |
 | `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
-| Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
+| Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
+| Metadata tables (`"orders$snapshots"`) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
 
 ### File pruning

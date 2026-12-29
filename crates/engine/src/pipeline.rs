@@ -153,6 +153,7 @@ pub fn query_planner<'a>(
 ) -> QueryPlanner<'a> {
     let distributed = executor.is_some_and(|e| e.has_workers());
     QueryPlanner::new(catalogs)
+        .with_constant_evaluator(arneb_execution::evaluate_constant)
         .with_distributed_execution(distributed)
         .with_distributed_dynamic_filters(
             distributed && executor.is_some_and(|e| e.dynamic_filtering()),
@@ -1739,7 +1740,7 @@ async fn register_data_sources(
             properties,
             ..
         } => {
-            let key = table.to_string();
+            let key = arneb_planner::scan_name(table, properties);
             let connector_name = table
                 .catalog
                 .as_deref()

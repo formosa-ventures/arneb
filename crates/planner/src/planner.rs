@@ -19,9 +19,11 @@ use crate::plan::{
 
 mod select_clauses;
 mod select_subquery;
+mod versions;
 mod views;
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
+pub use versions::ConstantEvaluator;
 
 static CTE_SELF_AGG_WINDOW_TEST_OVERRIDE: OnceLock<std::sync::Mutex<Option<bool>>> =
     OnceLock::new();
@@ -81,6 +83,11 @@ pub struct QueryPlanner<'a> {
             >,
         >,
     >,
+    /// Statistics of the past versions of tables planned so far. See
+    /// [`versions`].
+    version_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
+    /// See [`Self::with_constant_evaluator`].
+    evaluate_constant: Option<ConstantEvaluator>,
     /// The views being planned. See [`views`].
     views: views::Views,
     /// The parallelism the cost model assumes, seeded into the statistics
@@ -469,6 +476,8 @@ impl<'a> QueryPlanner<'a> {
             views: views::Views::default(),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: Default::default(),
+            version_stats: Default::default(),
+            evaluate_constant: None,
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
             distributed: false,
@@ -490,6 +499,15 @@ impl<'a> QueryPlanner<'a> {
         types: std::collections::HashMap<usize, DataType>,
     ) -> Self {
         self.declared_param_types = types;
+        self
+    }
+
+    /// Sets what computes the constant expressions a plan depends on, which
+    /// the planner cannot do by itself: `FOR TIMESTAMP AS OF
+    /// current_timestamp - INTERVAL '1' DAY`. Without one only what folds to
+    /// a literal is accepted there.
+    pub fn with_constant_evaluator(mut self, evaluate: ConstantEvaluator) -> Self {
+        self.evaluate_constant = Some(evaluate);
         self
     }
 
@@ -597,6 +615,14 @@ impl<'a> QueryPlanner<'a> {
             .lock()
             .map(|files| files.clone())
             .unwrap_or_default();
+        let version_stats = self
+            .version_stats
+            .lock()
+            .map(|versions| versions.clone())
+            .unwrap_or_default();
+        for (reference, t_stats) in version_stats.iter() {
+            stats.insert(reference.clone(), t_stats.clone());
+        }
         for reference in refs {
             if let Some(t_stats) = file_stats.get(&reference) {
                 stats.insert(reference, t_stats.clone());
@@ -605,6 +631,7 @@ impl<'a> QueryPlanner<'a> {
             match self.catalog.resolve_table(&reference).await {
                 Ok(provider) => {
                     if let Some(t_stats) = provider.statistics() {
+                        let t_stats = version_stats.larger(&reference, t_stats);
                         stats.insert(reference, t_stats);
                     }
                 }
@@ -637,6 +664,7 @@ impl<'a> QueryPlanner<'a> {
         };
         body.from[0].relation = ast::TableFactor::Table {
             name: table.clone(),
+            version: None,
             alias: None,
             column_aliases: Vec::new(),
         };
@@ -2710,6 +2738,7 @@ impl<'a> QueryPlanner<'a> {
         match factor {
             ast::TableFactor::Table {
                 name,
+                version,
                 alias,
                 column_aliases,
             } => {
@@ -2721,6 +2750,9 @@ impl<'a> QueryPlanner<'a> {
                 if name.catalog.is_none() && name.schema.is_none() {
                     let cte_plan = self.cte_plans.lock().unwrap().get(&name.table).cloned();
                     if let Some(plan) = cte_plan {
+                        if version.is_some() {
+                            return Err(versions::not_kept(&name.table, "a WITH query"));
+                        }
                         let plan = plan.ok_or_else(|| PlanError::UnsupportedExpression {
                             message: format!(
                                 "WITH RECURSIVE: `{}` reads itself, and recursive queries are \
@@ -2762,6 +2794,16 @@ impl<'a> QueryPlanner<'a> {
                     .resolve_table(name)
                     .await
                     .map_err(|e| to_plan_error(e, name))?;
+                if let Some(version) = version {
+                    return Box::pin(self.plan_table_version(
+                        name,
+                        table_provider,
+                        version,
+                        alias.as_deref(),
+                        column_aliases,
+                    ))
+                    .await;
+                }
                 let schema = table_provider.schema();
                 let qualifier = alias.as_deref().unwrap_or(&name.table);
 
@@ -5114,7 +5156,8 @@ fn walk_columns(expr: &ast::Expr, cb: &mut impl FnMut(&ast::ColumnRef)) {
 }
 
 /// Walks `plan` and pushes every `TableScan`'s qualified reference into
-/// `sink`. Deduplicated by reference so each table only contributes one
+/// `sink`, but for scans of a past version ([`versions::VersionStats`] has
+/// their statistics). Deduplicated by reference so each table only contributes one
 /// `TableStatistics` fetch per query.
 fn collect_table_scan_refs(
     plan: &LogicalPlan,
@@ -5122,8 +5165,11 @@ fn collect_table_scan_refs(
 ) {
     use LogicalPlan as L;
     match plan {
-        L::TableScan { table, .. } => {
-            if !sink.iter().any(|r| r == table) {
+        L::TableScan {
+            table, properties, ..
+        } => {
+            let past = properties.contains_key(arneb_catalog::TABLE_VERSION_PROPERTY);
+            if !past && !sink.iter().any(|r| r == table) {
                 sink.push(table.clone());
             }
         }

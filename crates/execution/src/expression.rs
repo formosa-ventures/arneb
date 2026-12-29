@@ -181,6 +181,17 @@ pub(crate) fn evaluate(
     with_room(|| evaluate_node(expr, batch, registry))
 }
 
+/// The value of an expression that reads no column, such as
+/// `current_timestamp - INTERVAL '1' DAY`.
+pub fn evaluate_constant(expr: &PlanExpr) -> Result<ScalarValue, ExecutionError> {
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::new(arrow::datatypes::Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    crate::operator::extract_scalar(&evaluate(expr, &one_row, None)?, 0)
+}
+
 fn evaluate_node(
     expr: &PlanExpr,
     batch: &RecordBatch,

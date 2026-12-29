@@ -1300,7 +1300,8 @@ async fn plan_for_schema(
     catalog_manager: &CatalogManager,
 ) -> Result<Vec<pgwire::api::results::FieldInfo>, PgWireError> {
     let statement = arneb_sql_parser::parse(sql).map_err(|e| arneb_error_to_pg_error(&e.into()))?;
-    let planner = QueryPlanner::new(catalog_manager);
+    let planner = QueryPlanner::new(catalog_manager)
+        .with_constant_evaluator(arneb_execution::evaluate_constant);
     let plan = planner
         .plan_statement(&statement)
         .await
@@ -1334,6 +1335,7 @@ async fn plan_for_describe(
 
     let planner = QueryPlanner::new(catalog_manager)
         .for_describe()
+        .with_constant_evaluator(arneb_execution::evaluate_constant)
         .with_parameter_types(declared_floats);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;

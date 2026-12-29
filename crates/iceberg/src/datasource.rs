@@ -32,7 +32,7 @@ use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
-use crate::catalog::{METADATA_LOCATION_PARAM, SNAPSHOT_ID_PROP};
+use crate::catalog::{METADATA_LOCATION_PARAM, SCHEMA_ID_PROP, SNAPSHOT_ID_PROP};
 use crate::deletes::{drop_deleted, DeleteReader};
 use crate::manifest::ManifestFile;
 use crate::metadata::TableMetadata;
@@ -103,6 +103,14 @@ pub async fn create_data_source(
         })?),
         None => metadata.current_snapshot_id,
     };
+    // The schema that was planned, which is not the current one for a past
+    // version of the table.
+    let metadata = match properties.get(SCHEMA_ID_PROP) {
+        Some(s) => metadata.with_schema(s.parse().map_err(|_| {
+            ConnectorError::ReadError(format!("invalid schema_id property '{s}'"))
+        })?)?,
+        None => metadata,
+    };
     let metadata = Arc::new(metadata);
     let files = SnapshotFiles::open(
         storage.clone(),
@@ -129,7 +137,7 @@ pub async fn create_data_source(
 /// Data source over the live data files of one Iceberg snapshot.
 pub struct IcebergDataSource {
     storage: Arc<StorageRegistry>,
-    /// Exposed schema (current Iceberg schema, supported columns only).
+    /// Exposed schema (that of the snapshot read, supported columns only).
     columns: Vec<ColumnInfo>,
     /// Field ID of each exposed column (parallel to `columns`).
     field_ids: Vec<i32>,

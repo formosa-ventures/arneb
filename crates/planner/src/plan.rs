@@ -2006,6 +2006,19 @@ impl PlanExpr {
     }
 }
 
+/// What a scan reads: the table's name, with the version when the query asks
+/// for a past one. Data sources are registered under it, since one query can
+/// read several versions of a table.
+pub fn scan_name(
+    table: &TableReference,
+    properties: &std::collections::HashMap<String, String>,
+) -> String {
+    match properties.get(arneb_catalog::TABLE_VERSION_PROPERTY) {
+        Some(version) => format!("{table} {version}"),
+        None => table.to_string(),
+    }
+}
+
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         with_planning_stack(|| fmt_plan(self, f, 0))
@@ -2022,7 +2035,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             properties,
             ..
         } => {
-            write!(f, "{pad}TableScan: {table}")?;
+            write!(f, "{pad}TableScan: {}", scan_name(table, properties))?;
             if let Some(a) = alias {
                 write!(f, " AS {a}")?;
             }

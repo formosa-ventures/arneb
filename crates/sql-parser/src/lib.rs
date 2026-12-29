@@ -21,6 +21,7 @@ pub mod ast;
 mod clauses;
 mod convert;
 mod nesting;
+mod table_version;
 
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -76,6 +77,7 @@ fn syntax_error(e: ParserError) -> ParseError {
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
+    let (tokens, versions) = table_version::take(tokens).map_err(syntax_error)?;
     let statements = Parser::new(&GenericDialect {})
         .with_recursion_limit(nesting::PARSER_RECURSION)
         .with_tokens_with_locations(tokens)
@@ -92,7 +94,9 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
         ));
     }
 
-    Ok(statements.into_iter().next().unwrap())
+    let mut statement = statements.into_iter().next().unwrap();
+    table_version::attach(&mut statement, versions)?;
+    Ok(statement)
 }
 
 /// Collect table references in traversal order, excluding visible CTE names.

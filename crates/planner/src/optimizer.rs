@@ -643,6 +643,8 @@ fn small_integer_cast(
 ///
 /// Covers:
 /// - `BinaryOp(Literal, Literal) → Literal` via [`eval_binary_op`].
+/// - `±Literal → Literal` via [`eval_sign`], so that `x > -1` compares a
+///   column with a literal, which is what scans can push down.
 /// - `Cast(Literal, T) → Literal` via
 ///   [`crate::analyzer::cast_scalar::cast_scalar`]. An invalid
 ///   literal produces [`PlanError::Data`] so the query
@@ -683,6 +685,11 @@ pub(crate) fn fold_constants(expr: PlanExpr) -> Result<PlanExpr, PlanError> {
         }
         PlanExpr::UnaryOp { op, expr, span } => {
             let expr = fold_constants(*expr)?;
+            if let PlanExpr::Literal { value, .. } = &expr {
+                if let Some(value) = eval_sign(&op, value) {
+                    return Ok(PlanExpr::Literal { value, span });
+                }
+            }
             Ok(PlanExpr::UnaryOp {
                 op,
                 expr: Box::new(expr),
@@ -989,6 +996,32 @@ fn eval_binary_op(
             })
         }
         _ => None,
+    }
+}
+
+/// `+value` or `-value` of a numeric literal, in the same type. Like
+/// [`eval_arithmetic`], leaves an integer overflow to the runtime kernel.
+fn eval_sign(op: &ast::UnaryOp, value: &ScalarValue) -> Option<ScalarValue> {
+    let negative = match value {
+        ScalarValue::Int32(v) => v.checked_neg().map(ScalarValue::Int32),
+        ScalarValue::Int64(v) => v.checked_neg().map(ScalarValue::Int64),
+        ScalarValue::Float32(v) => Some(ScalarValue::Float32(-v)),
+        ScalarValue::Float64(v) => Some(ScalarValue::Float64(-v)),
+        ScalarValue::Decimal128 {
+            value,
+            precision,
+            scale,
+        } => value.checked_neg().map(|value| ScalarValue::Decimal128 {
+            value,
+            precision: *precision,
+            scale: *scale,
+        }),
+        _ => return None,
+    };
+    match op {
+        ast::UnaryOp::Minus => negative,
+        ast::UnaryOp::Plus => Some(value.clone()),
+        ast::UnaryOp::Not => None,
     }
 }
 
@@ -1377,6 +1410,48 @@ mod tests {
             op,
             right: Box::new(lit(r)),
             span: None,
+        }
+    }
+
+    #[test]
+    fn fold_signed_literals() {
+        let signed = |op, value| PlanExpr::UnaryOp {
+            op,
+            expr: Box::new(PlanExpr::Literal { value, span: None }),
+            span: None,
+        };
+        let literal = |value| PlanExpr::Literal { value, span: None };
+        let dec = |value| ScalarValue::Decimal128 {
+            value,
+            precision: 3,
+            scale: 2,
+        };
+        for (value, negative) in [
+            (ScalarValue::Int32(5), ScalarValue::Int32(-5)),
+            (ScalarValue::Int64(-5), ScalarValue::Int64(5)),
+            (ScalarValue::Float32(0.5), ScalarValue::Float32(-0.5)),
+            (ScalarValue::Float64(0.5), ScalarValue::Float64(-0.5)),
+            (dec(125), dec(-125)),
+        ] {
+            assert_eq!(
+                fold_constants(signed(ast::UnaryOp::Minus, value.clone())).unwrap(),
+                literal(negative)
+            );
+            assert_eq!(
+                fold_constants(signed(ast::UnaryOp::Plus, value.clone())).unwrap(),
+                literal(value)
+            );
+        }
+        // An overflow, and a sign on something that is no number, are left
+        // for the runtime kernel to refuse.
+        for value in [
+            ScalarValue::Int32(i32::MIN),
+            ScalarValue::Int64(i64::MIN),
+            ScalarValue::Null,
+            ScalarValue::Utf8("a".into()),
+        ] {
+            let expr = signed(ast::UnaryOp::Minus, value);
+            assert_eq!(fold_constants(expr.clone()).unwrap(), expr);
         }
     }
 

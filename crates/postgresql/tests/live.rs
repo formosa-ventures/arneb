@@ -561,6 +561,18 @@ async fn expression_topn_sql_plans_keep_global_candidates() {
             "SELECT id FROM keyed ORDER BY grp * 2 DESC, id DESC LIMIT 2",
             vec![199996, 199989],
         ),
+        // A TopN runs remotely only if its whole filter does, so these also
+        // check that negative literals are pushed.
+        (
+            "SELECT id FROM keyed WHERE grp > -1 \
+             ORDER BY grp * 2 DESC, id DESC LIMIT 2",
+            vec![199996, 199989],
+        ),
+        (
+            "SELECT id FROM all_types WHERE c_int4 IN (-2147483648, -1) \
+             ORDER BY id + 1 DESC LIMIT 2",
+            vec![2],
+        ),
     ] {
         let statement = arneb_sql_parser::parse(sql).unwrap();
         let (plan, _) = QueryPlanner::new(&manager)

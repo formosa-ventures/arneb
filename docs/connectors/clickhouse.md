@@ -155,8 +155,6 @@ Kept in Arneb:
 - Range comparisons on strings, `LIKE` patterns with a backslash, comparisons
   between two decimal columns, function calls, arithmetic and comparisons with a
   NULL literal.
-- Negative literals written in a query (`x > -1`): they reach the connector as
-  an expression.
 - Dates and timestamps outside the years 1900–2299.
 - Filters nested more than 200 levels deep, and what goes past 128 KiB of filter
   text: ClickHouse refuses such statements.

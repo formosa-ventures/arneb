@@ -5,6 +5,7 @@
 //! be opened. The answer must agree with `FilterExec`, so the filter is
 //! evaluated by the same code, on one row.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arneb_common::types::ScalarValue;
@@ -24,15 +25,12 @@ use crate::scan_context::ScanContext;
 /// The table columns whose value is the same for every row of a file.
 #[derive(Debug)]
 pub struct ConstantColumns {
-    /// Index in the table schema of the first constant column; the constant
-    /// columns are consecutive.
-    first: usize,
     /// One row as wide as the table schema up to the last constant column.
-    /// The columns before `first` are placeholders and never read.
+    /// The other columns are placeholders and never read.
     row: RecordBatch,
-    /// The value of each constant column, `None` for one of a type
-    /// [`ScalarValue`] cannot carry.
-    scalars: Vec<Option<ScalarValue>>,
+    /// The constant columns by index in the table schema, each with its
+    /// value, `None` for one of a type [`ScalarValue`] cannot carry.
+    scalars: BTreeMap<usize, Option<ScalarValue>>,
 }
 
 impl ConstantColumns {
@@ -40,9 +38,16 @@ impl ConstantColumns {
     /// start at index `first` of the table schema. `None` when an array does
     /// not have exactly one row.
     pub fn new(first: usize, values: &[ArrayRef]) -> Option<Self> {
+        Self::at((first..).zip(values.iter().cloned()).collect())
+    }
+
+    /// Like [`ConstantColumns::new`], for columns anywhere in the table
+    /// schema, by index.
+    pub fn at(values: BTreeMap<usize, ArrayRef>) -> Option<Self> {
         let placeholder: ArrayRef = Arc::new(NullArray::new(1));
-        let columns: Vec<ArrayRef> = std::iter::repeat_n(placeholder, first)
-            .chain(values.iter().cloned())
+        let width = values.keys().next_back().map_or(0, |last| last + 1);
+        let columns: Vec<ArrayRef> = (0..width)
+            .map(|i| values.get(&i).unwrap_or(&placeholder).clone())
             .collect();
         let fields: Vec<Field> = columns
             .iter()
@@ -56,9 +61,11 @@ impl ConstantColumns {
         )
         .ok()?;
         Some(Self {
-            first,
             row,
-            scalars: values.iter().map(|v| extract_scalar(v, 0).ok()).collect(),
+            scalars: values
+                .iter()
+                .map(|(i, v)| (*i, extract_scalar(v, 0).ok()))
+                .collect(),
         })
     }
 
@@ -168,14 +175,14 @@ impl ConstantColumns {
     }
 
     fn scalar(&self, index: usize) -> Option<&ScalarValue> {
-        self.scalars.get(index.checked_sub(self.first)?)?.as_ref()
+        self.scalars.get(&index)?.as_ref()
     }
 
     /// Whether `expr` reads only constant columns and gives the same answer
     /// each time.
     fn can_evaluate(&self, expr: &PlanExpr) -> bool {
         with_room(|| match expr {
-            PlanExpr::Column { index, .. } => (self.first..self.row.num_columns()).contains(index),
+            PlanExpr::Column { index, .. } => self.scalars.contains_key(index),
             PlanExpr::Literal { .. } => true,
             PlanExpr::BinaryOp { left, right, .. } => {
                 self.can_evaluate(left) && self.can_evaluate(right)
@@ -286,6 +293,23 @@ mod tests {
         let skipped = constants().rule_out(&ScanContext::default().with_skip_filters([filter]));
         assert_eq!(ruled_out, skipped);
         ruled_out
+    }
+
+    #[test]
+    fn constant_columns_need_not_be_consecutive() {
+        let one = |v: i32| Arc::new(Int32Array::from(vec![v])) as ArrayRef;
+        let constants = ConstantColumns::at(BTreeMap::from([(1, one(1)), (3, one(3))])).unwrap();
+        let rule_out = |f| constants.rule_out(&ScanContext::default().with_filters(vec![f]));
+        assert!(rule_out(eq(1, 3)) && rule_out(eq(3, 1)));
+        assert!(!rule_out(eq(1, 1)) && !rule_out(eq(3, 3)));
+        // Nothing is known of the columns around them.
+        for unknown in [0, 2, 4] {
+            assert!(!rule_out(eq(unknown, 1)));
+            assert!(!rule_out(in_list(unknown, vec![int(1)], false)));
+        }
+        assert!(!ConstantColumns::at(BTreeMap::new())
+            .unwrap()
+            .rule_out(&ScanContext::default().with_filters(vec![eq(0, 1)])));
     }
 
     #[test]

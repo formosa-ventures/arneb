@@ -15,11 +15,8 @@
 use std::cmp::Ordering;
 use std::ops::RangeInclusive;
 
-use arneb_common::stack::with_room;
 use arneb_common::types::{DataType, ScalarValue, TimeUnit};
-use arneb_common::Domain;
-use arneb_execution::ScanContext;
-use arneb_planner::PlanExpr;
+use arneb_execution::{compare_scalars, no_row_passes, ColumnValues, ScanContext, ValueRange};
 use arneb_sql_parser::ast::BinaryOp;
 
 use crate::manifest::{ColumnStats, ManifestFile, PartitionValue};
@@ -38,14 +35,7 @@ pub(crate) struct FileContents {
 /// The values a column can have in a file.
 #[derive(Debug, Default, PartialEq)]
 struct ColumnRange {
-    /// Whether every row is NULL.
-    all_null: bool,
-    /// Whether no row is NULL.
-    no_nulls: bool,
-    /// No value is less.
-    lower: Option<ScalarValue>,
-    /// No value is greater.
-    upper: Option<ScalarValue>,
+    values: ValueRange,
     /// Number of buckets and the ones every value, of this type, is in.
     buckets: Vec<(DataType, u32, RangeInclusive<i64>)>,
 }
@@ -118,82 +108,27 @@ pub(crate) fn manifest_ruled_out(
     })
 }
 
-fn no_row_passes(ctx: &ScanContext, range: &dyn Fn(usize) -> Option<ColumnRange>) -> bool {
-    ctx.filters
-        .iter()
-        .chain(ctx.skip_filters.iter())
-        .any(|f| never_true(f, range))
-        || ctx
-            .dynamic_filter_domains
-            .iter()
-            .any(|d| range(d.column_index).is_some_and(|r| r.outside(&d.domain)))
+impl From<ValueRange> for ColumnRange {
+    fn from(values: ValueRange) -> Self {
+        Self {
+            values,
+            buckets: Vec::new(),
+        }
+    }
 }
 
-/// Whether `filter` is false or NULL for every row.
-fn never_true(filter: &PlanExpr, range: &dyn Fn(usize) -> Option<ColumnRange>) -> bool {
-    let column = |e: &PlanExpr| match e {
-        PlanExpr::Column { index, .. } => range(*index),
-        _ => None,
-    };
-    with_room(|| match filter {
-        PlanExpr::Literal {
-            value: ScalarValue::Boolean(false) | ScalarValue::Null,
-            ..
-        } => true,
-        PlanExpr::BinaryOp {
-            left, op, right, ..
-        } => match (op, &**left, &**right) {
-            (BinaryOp::And, l, r) => never_true(l, range) || never_true(r, range),
-            (BinaryOp::Or, l, r) => never_true(l, range) && never_true(r, range),
-            (op, c, PlanExpr::Literal { value, .. }) => {
-                column(c).is_some_and(|c| c.excludes(*op, value))
-            }
-            (op, PlanExpr::Literal { value, .. }, c) => {
-                flip(*op).is_some_and(|op| column(c).is_some_and(|c| c.excludes(op, value)))
-            }
-            _ => false,
-        },
-        PlanExpr::Between {
-            expr,
-            negated: false,
-            low,
-            high,
-            ..
-        } => match (column(expr), &**low, &**high) {
-            (
-                Some(c),
-                PlanExpr::Literal { value: low, .. },
-                PlanExpr::Literal { value: high, .. },
-            ) => c.excludes(BinaryOp::GtEq, low) || c.excludes(BinaryOp::LtEq, high),
-            _ => false,
-        },
-        PlanExpr::InList {
-            expr,
-            list,
-            negated: false,
-            ..
-        } => column(expr).is_some_and(|c| {
-            list.iter().all(|e| match e {
-                PlanExpr::Literal { value, .. } => c.excludes(BinaryOp::Eq, value),
-                _ => false,
-            })
-        }),
-        PlanExpr::IsNull { expr, .. } => column(expr).is_some_and(|c| c.no_nulls),
-        PlanExpr::IsNotNull { expr, .. } => column(expr).is_some_and(|c| c.all_null),
-        _ => false,
-    })
-}
+impl ColumnValues for ColumnRange {
+    fn values(&self) -> &ValueRange {
+        &self.values
+    }
 
-/// The operator that gives `b op' a` the value of `a op b`.
-fn flip(op: BinaryOp) -> Option<BinaryOp> {
-    Some(match op {
-        BinaryOp::Eq | BinaryOp::NotEq => op,
-        BinaryOp::Lt => BinaryOp::Gt,
-        BinaryOp::LtEq => BinaryOp::GtEq,
-        BinaryOp::Gt => BinaryOp::Lt,
-        BinaryOp::GtEq => BinaryOp::LtEq,
-        _ => return None,
-    })
+    fn excludes(&self, op: BinaryOp, literal: &ScalarValue) -> bool {
+        self.values.excludes(op, literal)
+            || (op == BinaryOp::Eq
+                && self.buckets.iter().any(|(t, n, bucket)| {
+                    bucket_of(literal, t, *n).is_some_and(|b| !bucket.contains(&b))
+                }))
+    }
 }
 
 impl ColumnRange {
@@ -203,20 +138,19 @@ impl ColumnRange {
         // The bounds leave NaN out, and it takes part in comparisons.
         let float = matches!(data_type, DataType::Float32 | DataType::Float64);
         if float && stats.nans != Some(0) {
-            return Self {
+            return Self::from(ValueRange {
                 all_null,
                 no_nulls,
                 ..Default::default()
-            };
+            });
         }
         let decode = |b: &Option<Box<[u8]>>| decode_bound(b.as_deref()?, data_type);
-        Self {
+        Self::from(ValueRange {
             all_null,
             no_nulls,
             lower: decode(&stats.lower),
             upper: decode(&stats.upper),
-            buckets: Vec::new(),
-        }
+        })
     }
 
     /// Take into account that `transform` of every value is `value`.
@@ -226,10 +160,10 @@ impl ColumnRange {
         }
         if *value == PartitionValue::Null {
             // Every transform gives NULL for NULL and nothing else.
-            self.all_null |= known_transform(transform);
+            self.values.all_null |= known_transform(transform);
             return;
         }
-        self.no_nulls |= known_transform(transform);
+        self.values.no_nulls |= known_transform(transform);
         self.narrow_between(transform, Some(value), Some(value), data_type);
     }
 
@@ -241,10 +175,10 @@ impl ColumnRange {
         if float || !known_transform(transform) {
             return;
         }
-        self.no_nulls |= !summary.contains_null;
+        self.values.no_nulls |= !summary.contains_null;
         // Without a bound, every value is NULL.
         let (lower, upper) = (&summary.lower_bound, &summary.upper_bound);
-        self.all_null |= summary.contains_null && lower.is_none() && upper.is_none();
+        self.values.all_null |= summary.contains_null && lower.is_none() && upper.is_none();
         let decode = |b: &Option<Vec<u8>>| partition_bound(b.as_deref()?, transform, data_type);
         let (lower, upper) = (decode(lower), decode(upper));
         self.narrow_between(transform, lower.as_ref(), upper.as_ref(), data_type);
@@ -270,81 +204,17 @@ impl ColumnRange {
         let range = |value: &PartitionValue| source_range(transform, value, data_type);
         let tighter = |old: &Option<ScalarValue>, new: &ScalarValue, than: Ordering| {
             old.as_ref()
-                .is_none_or(|old| compare(new, old) == Some(than))
+                .is_none_or(|old| compare_scalars(new, old) == Some(than))
         };
         let lower = lower
             .filter(|_| !may_have_wrapped(transform, lower, upper, data_type))
             .and_then(|v| range(v).0);
-        if let Some(lower) = lower.filter(|l| tighter(&self.lower, l, Ordering::Greater)) {
-            self.lower = Some(lower);
+        if let Some(lower) = lower.filter(|l| tighter(&self.values.lower, l, Ordering::Greater)) {
+            self.values.lower = Some(lower);
         }
         let upper = upper.and_then(|v| range(v).1);
-        if let Some(upper) = upper.filter(|u| tighter(&self.upper, u, Ordering::Less)) {
-            self.upper = Some(upper);
-        }
-    }
-
-    /// Whether `value op literal` is false or NULL for every value.
-    fn excludes(&self, op: BinaryOp, literal: &ScalarValue) -> bool {
-        use Ordering::{Equal, Greater, Less};
-        let comparison = matches!(
-            op,
-            BinaryOp::Eq
-                | BinaryOp::NotEq
-                | BinaryOp::Lt
-                | BinaryOp::LtEq
-                | BinaryOp::Gt
-                | BinaryOp::GtEq
-        );
-        if !comparison {
-            return false;
-        }
-        if self.all_null || *literal == ScalarValue::Null {
-            return true;
-        }
-        let lower = self.lower.as_ref().and_then(|l| compare(l, literal));
-        let upper = self.upper.as_ref().and_then(|u| compare(u, literal));
-        // -0.0 and 0.0 are equal here but may not be to the filter, so an
-        // equal float bound settles nothing.
-        let float = matches!(literal, ScalarValue::Float32(_) | ScalarValue::Float64(_));
-        let equal = |o: Option<Ordering>| o == Some(Equal) && !float;
-        match op {
-            BinaryOp::Eq => {
-                lower == Some(Greater)
-                    || upper == Some(Less)
-                    || self.buckets.iter().any(|(t, n, bucket)| {
-                        bucket_of(literal, t, *n).is_some_and(|b| !bucket.contains(&b))
-                    })
-            }
-            BinaryOp::NotEq => equal(lower) && equal(upper),
-            BinaryOp::Lt => lower == Some(Greater) || equal(lower),
-            BinaryOp::LtEq => lower == Some(Greater),
-            BinaryOp::Gt => upper == Some(Less) || equal(upper),
-            BinaryOp::GtEq => upper == Some(Less),
-            _ => false,
-        }
-    }
-
-    /// Whether no value is in a join's bloom filter. The other domains also
-    /// reach the scan as filters.
-    fn outside(&self, domain: &Domain) -> bool {
-        let Domain::Bloom(bloom) = domain else {
-            return false;
-        };
-        if self.all_null {
-            return true; // NULL matches no join key
-        }
-        match (&self.lower, &self.upper) {
-            (Some(lower), Some(upper)) if lower == upper => {
-                matches!(
-                    lower,
-                    ScalarValue::Int32(_)
-                        | ScalarValue::Int64(_)
-                        | ScalarValue::Date32(_)
-                        | ScalarValue::Utf8(_)
-                ) && !bloom.contains(lower)
-            }
-            _ => false,
+        if let Some(upper) = upper.filter(|u| tighter(&self.values.upper, u, Ordering::Less)) {
+            self.values.upper = Some(upper);
         }
     }
 }
@@ -423,55 +293,6 @@ fn known_transform(transform: &str) -> bool {
     matches!(transform, "identity" | "year" | "month" | "day" | "hour")
         || transform.starts_with("bucket[")
         || transform.starts_with("truncate[")
-}
-
-/// Order of two values, `None` when they are not of one kind. Integers and
-/// decimals compare by value; floats only within their own type, as a filter
-/// may round one to the other.
-fn compare(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
-    use ScalarValue::*;
-    match (a, b) {
-        (Utf8(a), Utf8(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
-        (Boolean(a), Boolean(b)) => Some(a.cmp(b)),
-        (Date32(a), Date32(b)) => Some(a.cmp(b)),
-        (Float32(a), Float32(b)) => a.partial_cmp(b),
-        (Float64(a), Float64(b)) => a.partial_cmp(b),
-        (
-            Timestamp {
-                value: a,
-                unit: ua,
-                timezone: za,
-            },
-            Timestamp {
-                value: b,
-                unit: ub,
-                timezone: zb,
-            },
-        ) => (za.is_some() == zb.is_some()).then(|| {
-            let nanos = |v: i64, unit| i128::from(v) * i128::from(1_000_000_000 / per_second(unit));
-            nanos(*a, ua).cmp(&nanos(*b, ub))
-        }),
-        _ => {
-            let ((a, sa), (b, sb)) = (number(a)?, number(b)?);
-            let scale = sa.max(sb);
-            let to = |v: i128, s: i8| {
-                let factor =
-                    10i128.checked_pow(u32::try_from(i16::from(scale) - i16::from(s)).ok()?)?;
-                v.checked_mul(factor)
-            };
-            Some(to(a, sa)?.cmp(&to(b, sb)?))
-        }
-    }
-}
-
-/// An integer or decimal as an unscaled value and its scale.
-fn number(v: &ScalarValue) -> Option<(i128, i8)> {
-    match v {
-        ScalarValue::Int32(v) => Some(((*v).into(), 0)),
-        ScalarValue::Int64(v) => Some(((*v).into(), 0)),
-        ScalarValue::Decimal128 { value, scale, .. } => Some((*value, *scale)),
-        _ => None,
-    }
 }
 
 fn per_second(unit: &TimeUnit) -> i64 {
@@ -718,6 +539,7 @@ pub(crate) fn murmur3(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arneb_planner::PlanExpr;
 
     fn micros(value: i64) -> ScalarValue {
         ScalarValue::Timestamp {
@@ -840,11 +662,11 @@ mod tests {
         ];
         for lower in 0..4i64 {
             for upper in lower..4 {
-                let range = ColumnRange {
+                let range = ColumnRange::from(ValueRange {
                     lower: Some(ScalarValue::Int64(lower)),
                     upper: Some(ScalarValue::Int64(upper)),
                     ..Default::default()
-                };
+                });
                 for literal in -1..5i64 {
                     for (op, holds) in ops {
                         let any = (lower..=upper).any(|v| holds(v, literal));
@@ -993,12 +815,12 @@ mod tests {
             // For files and for manifests.
             let (mut ruled_out, mut without) = ([0; 2], [0; 2]);
             for (manifest, range, values) in &ranges {
-                assert!(range.no_nulls && !range.all_null);
+                assert!(range.values.no_nulls && !range.values.all_null);
                 for literal in input.clone().map(value) {
                     for op in ops {
                         let excluded = range.excludes(op, &literal);
                         let passes = values.iter().any(|v| {
-                            let order = compare(v, &literal).unwrap();
+                            let order = compare_scalars(v, &literal).unwrap();
                             match op {
                                 BinaryOp::Eq => order.is_eq(),
                                 BinaryOp::NotEq => order.is_ne(),
@@ -1112,7 +934,7 @@ mod tests {
         // Another type, another time zone kind.
         assert!(!float(0.0, 5.0, Some(0)).excludes(BinaryOp::Gt, &ScalarValue::Float32(10.0)));
         assert_eq!(
-            compare(
+            compare_scalars(
                 &micros(1),
                 &ScalarValue::Timestamp {
                     value: 1,
@@ -1149,12 +971,12 @@ mod tests {
         let eq = |r: &ColumnRange, v| r.excludes(BinaryOp::Eq, &ScalarValue::Int64(v));
 
         let mixed = of("identity", &[null, two, five]);
-        assert!(!mixed.no_nulls && !mixed.all_null);
+        assert!(!mixed.values.no_nulls && !mixed.values.all_null);
         assert_eq!(
             [1, 2, 4, 6].map(|v| eq(&mixed, v)),
             [true, false, false, true]
         );
-        assert!(of("identity", &[null]).all_null);
+        assert!(of("identity", &[null]).values.all_null);
         assert_eq!(of("void", &[null]), ColumnRange::default());
         assert_eq!(of("zorder", &[two]), ColumnRange::default());
 
@@ -1180,7 +1002,7 @@ mod tests {
         assert_eq!([-4, 5].map(|v| eq(&odd, v)), [false, true]);
         // An empty string is a bound too.
         let text = range("identity", &bounds(b"", b""), &DataType::Utf8);
-        assert!(!text.all_null);
+        assert!(!text.values.all_null);
         assert!(text.excludes(BinaryOp::Eq, &ScalarValue::Utf8("a".into())));
         // NaN is in no bound.
         let nan = FieldSummary {

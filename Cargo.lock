@@ -297,6 +297,7 @@ dependencies = [
  "arneb-sql-parser",
  "arrow",
  "async-trait",
+ "chrono",
  "delta_kernel",
  "delta_kernel_default_engine",
  "futures",

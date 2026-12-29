@@ -15,6 +15,7 @@
 //! error naming the feature, never wrong rows.
 
 mod datasource;
+mod prune;
 mod schema;
 mod snapshot;
 mod table;

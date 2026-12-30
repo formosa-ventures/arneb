@@ -2,6 +2,7 @@
 //! resolve scalar subqueries, and execute locally or through a
 //! [`DistributedExecutor`].
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use arneb_catalog::{CatalogManager, TablePrivilege};
@@ -10,13 +11,13 @@ use arneb_common::memory_pool::BatchMemorySizer;
 use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
 use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
-use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
+use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue, TableReference};
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::{
     scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
 };
 use arneb_planner::{
-    JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect,
+    plan_children, JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect,
 };
 use arrow::array::{AsArray, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
@@ -1717,6 +1718,45 @@ fn expr_subplans(expr: &PlanExpr) -> Vec<&LogicalPlan> {
     out
 }
 
+/// The table of each scan that running `plan` does: the scans of the plan
+/// first, in plan order, then those of the scalar subqueries in its
+/// expressions, at every depth. A table scanned twice is listed twice, but the
+/// scans of equal subqueries are listed once: a cluster runs them once
+/// ([`SCALAR_RESULTS`]), while a single node runs each.
+///
+/// A `DELETE ... WHERE` scans what the query for the rows it keeps does; that
+/// query is walked as planned, before the analysis it gets when it runs. A
+/// `DELETE` without `WHERE` scans nothing.
+pub fn scanned_tables(plan: &LogicalPlan) -> Vec<&TableReference> {
+    with_planning_stack(|| {
+        let mut tables = Vec::new();
+        let mut evaluated = HashSet::new();
+        let mut plans = VecDeque::from([plan]);
+        while let Some(plan) = plans.pop_front() {
+            let mut nodes = vec![plan];
+            while let Some(node) = nodes.pop() {
+                if let LogicalPlan::TableScan { table, .. } = node {
+                    tables.push(table);
+                }
+                for subplan in node.own_exprs().into_iter().flat_map(expr_subplans) {
+                    let key = is_uncorrelated(subplan)
+                        .then(|| scalar_cache_key(subplan))
+                        .flatten();
+                    if key.is_none_or(|key| evaluated.insert(key)) {
+                        plans.push_back(subplan);
+                    }
+                }
+                nodes.extend(plan_children(node).into_iter().rev());
+                // The query a DELETE runs is not among its children.
+                if let LogicalPlan::DeleteFrom { keep, .. } = node {
+                    nodes.extend(keep.as_deref());
+                }
+            }
+        }
+        tables
+    })
+}
+
 /// Walk the logical plan to find all TableScan nodes and register data sources.
 #[allow(clippy::double_must_use)] // async_recursion emits a bare #[must_use]
 #[async_recursion]
@@ -2315,6 +2355,87 @@ mod tests {
 
         assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
         assert!(matches!(resolved, PlanExpr::ScalarSubquery { .. }));
+    }
+
+    mod scanned_tables {
+        use super::*;
+
+        fn scan(table: &str) -> LogicalPlan {
+            LogicalPlan::TableScan {
+                table: TableReference::table(table),
+                schema: vec![col("v", DataType::Int64)],
+                alias: None,
+                properties: Default::default(),
+                dynamic_filters_consumed: vec![],
+            }
+        }
+
+        fn random() -> PlanExpr {
+            PlanExpr::Function {
+                order_by: None,
+                name: "RANDOM".to_string(),
+                args: vec![],
+                distinct: false,
+                span: None,
+            }
+        }
+
+        fn filter(input: LogicalPlan, predicate: PlanExpr) -> LogicalPlan {
+            LogicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            }
+        }
+
+        fn names(plan: &LogicalPlan) -> Vec<&str> {
+            super::scanned_tables(plan)
+                .into_iter()
+                .map(|table| table.table.as_str())
+                .collect()
+        }
+
+        #[test]
+        fn lists_the_plan_then_its_subqueries_at_every_depth() {
+            let inner = filter(scan("c"), scalar_subquery(scan("d")));
+            let plan = LogicalPlan::UnionAll {
+                inputs: vec![
+                    filter(scan("a"), scalar_subquery(inner)),
+                    scan("b"),
+                    scan("a"),
+                ],
+            };
+            assert_eq!(names(&plan), ["a", "b", "a", "c", "d"]);
+        }
+
+        #[test]
+        fn lists_what_a_delete_reads() {
+            let delete = |keep: Option<LogicalPlan>| LogicalPlan::DeleteFrom {
+                table: TableReference::table("a"),
+                predicate: None,
+                keep: keep.map(Box::new),
+            };
+            let inner = filter(scan("c"), scalar_subquery(scan("d")));
+            let plan = delete(Some(filter(scan("a"), scalar_subquery(inner))));
+            assert_eq!(names(&plan), ["a", "c", "d"]);
+            // Without WHERE it drops the rows unread.
+            assert!(names(&delete(None)).is_empty());
+        }
+
+        #[test]
+        fn lists_a_subquery_once_for_all_its_copies() {
+            let both = |first, second| LogicalPlan::UnionAll {
+                inputs: vec![filter(scan("a"), first), filter(scan("b"), second)],
+            };
+            let plan = both(scalar_subquery(scan("c")), scalar_subquery(scan("c")));
+            assert_eq!(names(&plan), ["a", "b", "c"]);
+            let other = filter(scan("c"), scalar_subquery(scan("d")));
+            let plan = both(scalar_subquery(scan("c")), scalar_subquery(other));
+            assert_eq!(names(&plan), ["a", "b", "c", "c", "d"]);
+            // A volatile one runs for each of its copies.
+            let volatile = || filter(scan("c"), random());
+            let plan = both(scalar_subquery(volatile()), scalar_subquery(volatile()));
+            assert_eq!(names(&plan), ["a", "b", "c", "c"]);
+        }
     }
 
     /// An uncorrelated scalar subquery that a statement references several

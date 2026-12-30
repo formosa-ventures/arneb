@@ -42,7 +42,8 @@ pub struct Explanation {
     pub plan: String,
     /// Whether `plan` was cut.
     pub plan_truncated: bool,
-    /// One entry per table scan in the plan.
+    /// One entry per table scan: those of the plan, then those of the scalar
+    /// subqueries in its expressions.
     pub scans: Vec<ScanEstimate>,
     /// Sum of the scans' `size_bytes`; null (unknown) unless every scan
     /// knows its size.
@@ -356,6 +357,91 @@ mod tests {
         // Unknown sizes count as 0.
         let s = submit(&svc, "SELECT id FROM mem", Some(1)).await;
         assert_eq!(s.state, StatementState::Finished, "{:?}", s.error);
+    }
+
+    /// A table that only a scalar subquery reads counts too, in each place an
+    /// expression can stand and at every depth.
+    #[tokio::test]
+    async fn scan_budget_counts_what_scalar_subqueries_read() {
+        let (svc, tracker) = service_with(AgentLimits {
+            max_scan_bytes: Some(1200),
+            ..AgentLimits::default()
+        });
+        const A: &str = "(SELECT max(id) FROM sized.s.a)";
+        let mut wrong = Vec::new();
+        for sql in [
+            format!("SELECT id FROM sized.s.b WHERE id < {A}"),
+            format!("SELECT id + {A} FROM sized.s.b"),
+            format!("SELECT sum(id * {A}) FROM sized.s.b"),
+            format!("SELECT count(*) FROM sized.s.b HAVING count(*) > {A}"),
+            format!("SELECT id FROM sized.s.b ORDER BY abs(id - {A})"),
+            format!("SELECT id > {A}, count(*) FROM sized.s.b GROUP BY id > {A}"),
+            format!("SELECT rank() OVER (ORDER BY id > {A}) FROM sized.s.b"),
+            format!("SELECT x.id FROM mem x LEFT JOIN sized.s.b y ON x.id = y.id AND y.id < {A}"),
+            format!("SELECT id FROM mem WHERE id IN (SELECT id FROM sized.s.b WHERE id < {A})"),
+            format!("SELECT id FROM mem EXCEPT SELECT id FROM sized.s.b WHERE id < {A}"),
+            format!("SELECT id FROM mem WHERE id < (SELECT max(id) FROM sized.s.b WHERE id < {A})"),
+            format!("COPY (SELECT id + {A} FROM sized.s.b) TO '/tmp/arneb-agent-copy.csv'"),
+            format!("EXPLAIN ANALYZE SELECT id + {A} FROM sized.s.b"),
+            format!("INSERT INTO mem SELECT id + {A} FROM sized.s.b"),
+            format!("CREATE TABLE memory.default.t AS SELECT id + {A} AS id FROM sized.s.b"),
+            format!("DELETE FROM mem WHERE id < {A} OR id > (SELECT max(id) FROM sized.s.b)"),
+            format!("DELETE FROM mem WHERE id < (SELECT max(id) FROM sized.s.b WHERE id < {A})"),
+        ] {
+            let s = submit(&svc, &sql, None).await;
+            let refused = s.error.as_ref().is_some_and(|e| {
+                e.code == AgentErrorCode::ExceededScanBudget && e.message.contains("1240")
+            });
+            let started = tracker
+                .list_queries(None)
+                .into_iter()
+                .any(|q| q.query_id.to_string() == s.id && q.started.is_some());
+            if !refused || started {
+                wrong.push(format!("{sql}\n   {:?} {:?}", s.state, s.error));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The copies the planner makes of a subquery count once, and a table read
+    /// twice counts twice.
+    #[tokio::test]
+    async fn explain_lists_the_scans_of_scalar_subqueries_once() {
+        let (svc, _) = service();
+        const A: &str = "(SELECT max(id) FROM sized.s.a)";
+        for (sql, expected) in [
+            (format!("SELECT {A}"), vec![1000]),
+            (
+                format!(
+                    "SELECT id > {A}, count(*) FROM sized.s.b GROUP BY id > {A} ORDER BY id > {A}"
+                ),
+                vec![240, 1000],
+            ),
+            (
+                "SELECT id FROM sized.s.a WHERE id < (SELECT sum(id) FROM sized.s.a)".to_string(),
+                vec![1000, 1000],
+            ),
+            // One scan: the maximum is computed beside the rows it filters.
+            (
+                format!("SELECT id FROM sized.s.a WHERE id = {A}"),
+                vec![1000],
+            ),
+            (
+                format!("SELECT id + {A}, id - (SELECT min(id) FROM sized.s.a) FROM sized.s.b"),
+                vec![240, 1000, 1000],
+            ),
+        ] {
+            let explained = svc.explain("alice", &req(&sql), None).await.unwrap();
+            let mut sizes: Vec<u64> = explained
+                .scans
+                .iter()
+                .filter_map(|s| s.size_bytes)
+                .collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, expected, "{sql}: {:?}", explained.scans);
+            let total = Some(expected.iter().sum::<u64>());
+            assert_eq!(explained.estimated_scan_bytes, total, "{sql}");
+        }
     }
 
     /// `COPY ... TO` is held to the budget by the query it copies.

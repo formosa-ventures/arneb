@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::diagnostic::SourceFile;
-use arneb_common::stack::planning_step;
-use arneb_common::types::DataType;
+use arneb_common::types::{DataType, TableReference};
 use arneb_connectors::ConnectorRegistry;
 use arrow::array::RecordBatch;
 
@@ -559,36 +558,27 @@ async fn plan_text_and_scans(
         .optimize(plan)
         .map_err(|e| fail(e.into()))?;
     let mut scans = Vec::new();
-    planning_step(collect_scans(&plan, cm, &mut scans)).await;
+    for table in arneb_engine::scanned_tables(&plan) {
+        scans.push(estimate_scan(table, cm).await);
+    }
     Ok((plan.to_string(), scans))
 }
 
-/// One estimate per `TableScan` under `plan` (no de-duplication).
-fn collect_scans<'a>(
-    plan: &'a arneb_planner::LogicalPlan,
-    cm: &'a CatalogManager,
-    out: &'a mut Vec<ScanEstimate>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    Box::pin(async move {
-        if let arneb_planner::LogicalPlan::TableScan { table, .. } = plan {
-            let stats = match cm.resolve_table(table).await {
-                Ok(provider) => provider.statistics(),
-                Err(_) => None,
-            };
-            let name = format!(
-                "{}.{}.{}",
-                table.catalog.as_deref().unwrap_or(cm.default_catalog()),
-                table.schema.as_deref().unwrap_or(cm.default_schema()),
-                table.table
-            );
-            out.push(ScanEstimate {
-                table: name,
-                row_count: stats.as_ref().and_then(|s| s.row_count),
-                size_bytes: stats.as_ref().and_then(|s| s.size_bytes),
-            });
-        }
-        for child in arneb_planner::plan_children(plan) {
-            collect_scans(child, cm, out).await;
-        }
-    })
+/// What a scan of `table` reads, by its provider's statistics.
+async fn estimate_scan(table: &TableReference, cm: &CatalogManager) -> ScanEstimate {
+    let stats = match cm.resolve_table(table).await {
+        Ok(provider) => provider.statistics(),
+        Err(_) => None,
+    };
+    let name = format!(
+        "{}.{}.{}",
+        table.catalog.as_deref().unwrap_or(cm.default_catalog()),
+        table.schema.as_deref().unwrap_or(cm.default_schema()),
+        table.table
+    );
+    ScanEstimate {
+        table: name,
+        row_count: stats.as_ref().and_then(|s| s.row_count),
+        size_bytes: stats.as_ref().and_then(|s| s.size_bytes),
+    }
 }

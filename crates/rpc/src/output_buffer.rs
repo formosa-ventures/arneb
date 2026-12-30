@@ -461,8 +461,8 @@ struct BroadcastInner {
     readers: Mutex<ReaderState>,
 }
 
-/// The readers of a [`BroadcastOutputBuffer`].
-struct ReaderState {
+/// The readers of a buffer whose batches are read more than once.
+pub(crate) struct ReaderState {
     /// Consumer tasks that will read the buffer, identified `0..n` by the
     /// ticket's partition id. `None`: unknown, never [`fully consumed`].
     ///
@@ -475,6 +475,54 @@ struct ReaderState {
     done: std::collections::BTreeSet<usize>,
     /// When a stream last opened or closed.
     last_change: tokio::time::Instant,
+}
+
+impl ReaderState {
+    pub(crate) fn new(expected: Option<usize>) -> Self {
+        Self {
+            expected,
+            open: 0,
+            done: std::collections::BTreeSet::new(),
+            last_change: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Whether `consumer` is one of the expected consumers.
+    pub(crate) fn expects(&self, consumer: usize) -> bool {
+        self.expected.is_some_and(|expected| consumer < expected)
+    }
+
+    /// A stream was subscribed.
+    pub(crate) fn opened(&mut self) {
+        self.open += 1;
+        self.last_change = tokio::time::Instant::now();
+    }
+
+    /// A stream was dropped.
+    pub(crate) fn closed(&mut self) {
+        self.open -= 1;
+        self.last_change = tokio::time::Instant::now();
+    }
+
+    /// `consumer` read the finished buffer to its end.
+    pub(crate) fn finished(&mut self, consumer: usize) {
+        self.done.insert(consumer);
+    }
+
+    /// Whether a stream is open.
+    pub(crate) fn any_open(&self) -> bool {
+        self.open > 0
+    }
+
+    /// Whether every expected consumer is done, no stream is open, and none
+    /// opened or closed for `grace`.
+    pub(crate) fn all_finished(&self, grace: std::time::Duration) -> bool {
+        self.expected.is_some_and(|expected| {
+            self.open == 0
+                && (0..expected).all(|c| self.done.contains(&c))
+                && self.last_change.elapsed() >= grace
+        })
+    }
 }
 
 struct BroadcastState {
@@ -503,12 +551,7 @@ impl BroadcastOutputBuffer {
                 }),
                 notify: Notify::new(),
                 failure: Arc::new(Mutex::new(None)),
-                readers: Mutex::new(ReaderState {
-                    expected: None,
-                    open: 0,
-                    done: std::collections::BTreeSet::new(),
-                    last_change: tokio::time::Instant::now(),
-                }),
+                readers: Mutex::new(ReaderState::new(None)),
             }),
         }
     }
@@ -543,13 +586,12 @@ impl BroadcastOutputBuffer {
         {
             return false;
         }
-        let readers = self.inner.readers.lock().unwrap();
-        let Some(expected) = readers.expected else {
-            return false;
-        };
-        readers.open == 0
-            && (0..expected).all(|c| readers.done.contains(&c))
-            && readers.last_change.elapsed() >= grace
+        self.inner.readers.lock().unwrap().all_finished(grace)
+    }
+
+    /// Whether a consumer has a stream open.
+    pub fn is_being_read(&self) -> bool {
+        self.inner.readers.lock().unwrap().any_open()
     }
 
     /// Output schema (shared with subscribers).
@@ -595,9 +637,7 @@ impl BroadcastOutputBuffer {
     }
 
     fn open_stream(&self, consumer: Option<usize>, skip_rows: usize) -> BroadcastStream {
-        let mut readers = self.inner.readers.lock().unwrap();
-        readers.open += 1;
-        readers.last_change = tokio::time::Instant::now();
+        self.inner.readers.lock().unwrap().opened();
         BroadcastStream {
             inner: Arc::clone(&self.inner),
             next_idx: 0,
@@ -641,8 +681,7 @@ pub struct BroadcastStream {
 impl Drop for BroadcastStream {
     fn drop(&mut self) {
         let mut readers = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
-        readers.open -= 1;
-        readers.last_change = tokio::time::Instant::now();
+        readers.closed();
     }
 }
 
@@ -696,7 +735,7 @@ impl BroadcastStream {
             .is_some();
         if !failed && self.skip_rows == 0 {
             let mut readers = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
-            readers.done.insert(consumer);
+            readers.finished(consumer);
         }
     }
 

@@ -30,7 +30,7 @@ or heartbeat ages it serves.
 | `arneb_worker_up` | gauge | `worker_id` | `1` while the worker heartbeats within the timeout |
 | `arneb_worker_heartbeat_age_seconds` | gauge | `worker_id` | Seconds since the worker's last heartbeat |
 | `arneb_uptime_seconds`, `arneb_build_info` | gauge | `version` | Process uptime and version |
-| `arneb_exchange_stream_breaks_total` | counter | `outcome` | Exchange streams this node read that broke mid-stream on a transport error: `resumed` (broadcast output, read again from the first missing row) or `failed` |
+| `arneb_exchange_stream_breaks_total` | counter | `outcome` | Exchange streams this node read that broke mid-stream on a transport error: `resumed` (broadcast or [shared](/guide/distributed#shared-stages) output, read again from the first missing row) or `failed` |
 | `arneb_exchange_streams_dropped_total` | counter | | Exchange streams this node served that were dropped before their end |
 | `arneb_query_retries_total` | counter | | Distributed queries re-run after one of their workers was lost ([query retry](/guide/distributed#query-retry)) |
 | `arneb_pg_catalog_fallbacks_total` | counter | | pgwire `pg_catalog` statements the engine could not run, answered with a fixed result that may not match the query; each one is also logged at `warn` on `arneb::protocol` with its SQL ([catalog introspection](/guide/clients#not-supported-yet)) |
@@ -115,8 +115,8 @@ on the `arneb::exchange` target, so worker-to-worker exchanges, which no
 `/metrics` endpoint covers, still show up in the logs:
 
 - `exchange stream broke, reopening` (warn, reading side): the stream broke
-  on a transport error. Broadcast output is reopened; partitioned output
-  can't be, and the query fails.
+  on a transport error. Broadcast and [shared](/guide/distributed#shared-stages)
+  output is reopened; other partitioned output can't be, and the query fails.
 - `exchange response dropped before its end` (info, sending side): with the
   ticket, buffer kind, peer address, messages and bytes sent, and the
   stream's age. A consumer that stops reading on purpose (a cancelled query)

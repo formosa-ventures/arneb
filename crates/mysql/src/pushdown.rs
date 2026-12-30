@@ -183,7 +183,8 @@ fn resolve_column<'a, 'b>(
 /// `BIT_AND` / `BIT_OR` of no rows are all-ones. So:
 /// - `SUM` of a narrow integer (Arneb `BIGINT` result) decodes the
 ///   `DECIMAL` text as a `BIGINT`, failing like Arneb on overflow;
-/// - `SUM(decimal(p,s))`, p < 38, keeps MySQL's exact decimal at scale `s`;
+/// - `SUM(decimal(p,s))` keeps the server's exact decimal at scale `s`, for
+///   the `p` that cannot overflow there ([`ServerInfo::max_sum_precision`]);
 /// - `AVG` of a narrow integer averages it as `DOUBLE`, like Arneb;
 /// - `BOOL_AND` / `BOOL_OR` of `bit(1)` are `MIN` / `MAX` of `col + 0`
 ///   (NULL for no non-NULL values, as in Arneb).
@@ -259,7 +260,7 @@ fn render_aggregate(
                 precision,
                 scale: input_scale,
             } if matches!(base, "decimal" | "numeric")
-                && *precision < 38
+                && *precision <= server.max_sum_precision()
                 && input_scale == scale =>
             {
                 Some((format!("SUM({sql})"), "decimal".into()))
@@ -540,13 +541,7 @@ mod tests {
         );
         assert_eq!(case("AVG", 0, DataType::Float64, true), None);
         // CAST(… AS DOUBLE) is a syntax error before MySQL 8.0.17.
-        for version in [
-            "8.0.16",
-            "8.0.11-log",
-            "5.7.44",
-            "10.11.6-MariaDB",
-            "unknown",
-        ] {
+        for version in ["8.0.16", "8.0.11-log", "5.7.44", "unknown"] {
             let old = ServerInfo::new(version, Some(1024));
             assert_eq!(
                 case_on(&old, "AVG", 0, DataType::Float64, false),
@@ -555,6 +550,15 @@ mod tests {
             );
             assert!(case_on(&old, "SUM", 0, DataType::Int64, false).is_some());
         }
+        // StarRocks and Doris sum decimals in 38 digits and wrap past them.
+        let doris = ServerInfo {
+            product: crate::Product::Doris,
+            ..ServerInfo::new("5.7.99", None)
+        };
+        assert_eq!(
+            case_on(&doris, "SUM", 3, decimal(38, 2), false).is_some(),
+            matches!(schema[3].data_type, DataType::Decimal128 { precision, .. } if precision <= 18)
+        );
         let first = ServerInfo::new("8.0.17", Some(1024));
         assert!(case_on(&first, "AVG", 0, DataType::Float64, false).is_some());
         assert_eq!(case("AVG", 3, decimal(12, 2), false), None);

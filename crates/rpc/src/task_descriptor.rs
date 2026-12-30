@@ -48,6 +48,16 @@ pub struct TaskDescriptor {
     /// buffer waits for `release_query` or the cleanup ceiling.
     #[serde(default)]
     pub broadcast_consumers: u32,
+    /// How many stages read this task's output (shared-stages): equal stages
+    /// of a query run once, and the readers of all of them read that one.
+    /// With more than one, a partitioned output is kept until every reader has
+    /// read all of its partitions, and reader `r` reads partition `p` of `n`
+    /// under the ticket `r * n + p`. A broadcast output already serves any
+    /// number of consumers: its tickets stay the consumers `0..n` of
+    /// [`Self::broadcast_consumers`], counted over all readers. `1` (the
+    /// default): one reader, which takes each partition as it is written.
+    #[serde(default = "default_output_readers")]
+    pub output_readers: u32,
     /// Source exchange addresses: (task_id_str, worker_flight_address).
     pub source_exchanges: Vec<SourceExchange>,
     /// Multi-worker scan parallelism `M`: how many parallel tasks the
@@ -100,6 +110,10 @@ fn default_scan_task_count() -> usize {
     1
 }
 
+fn default_output_readers() -> u32 {
+    1
+}
+
 /// Describes a source exchange — where to fetch input data from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceExchange {
@@ -112,9 +126,12 @@ pub struct SourceExchange {
     pub source_task_id: String,
     /// The Flight RPC address of the worker holding the data.
     pub flight_address: String,
-    /// The partition index to fetch. When `broadcast = true` the consumer
-    /// pulls the full upstream output, and this is the consumer task's
-    /// index instead, so the producer knows when every consumer is done.
+    /// The partition index to fetch, after the partitions of the earlier
+    /// readers when several stages read the output
+    /// ([`TaskDescriptor::output_readers`]). When `broadcast = true` the
+    /// consumer pulls the full upstream output, and this is the consumer
+    /// task's index instead, so the producer knows when every consumer is
+    /// done.
     pub partition_id: u32,
     /// B.1 (2026-05-20): mirror of [`TaskDescriptor::broadcast`] on the
     /// consumer side. When `true`, the worker's `ExchangeExec` should
@@ -133,5 +150,27 @@ impl TaskDescriptor {
     /// Decode from JSON bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         serde_json::from_slice(bytes).map_err(|e| format!("TaskDescriptor decode error: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A descriptor without the later fields, as an older coordinator sends
+    /// it: one reader takes the output.
+    #[test]
+    fn output_readers_default_to_one() {
+        let old = format!(
+            r#"{{"task_id": {{"stage_id": 1, "partition_id": 0}}, "stage_id": 1,
+                "query_id": "{}", "plan_json": "", "output_partitions": 2,
+                "source_exchanges": []}}"#,
+            QueryId::new()
+        );
+        let mut task = TaskDescriptor::decode(old.as_bytes()).unwrap();
+        assert_eq!(task.output_readers, 1);
+        task.output_readers = 3;
+        let sent = TaskDescriptor::decode(&task.encode()).unwrap();
+        assert_eq!(sent.output_readers, 3);
     }
 }

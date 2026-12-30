@@ -1,0 +1,30 @@
+[package]
+name = "arneb-sqlserver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-stream = "0.3"
+arneb-common = { path = "../common" }
+arneb-catalog = { path = "../catalog" }
+arneb-connectors = { path = "../connectors" }
+arneb-execution = { path = "../execution" }
+arneb-rdbms = { path = "../rdbms" }
+arneb-sql-parser = { path = "../sql-parser" }
+arrow.workspace = true
+async-trait.workspace = true
+deadpool.workspace = true
+futures.workspace = true
+percent-encoding = "2"
+tiberius.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing.workspace = true
+url = "2"
+
+[dev-dependencies]
+arneb-engine = { path = "../engine" }
+arneb-planner = { path = "../planner" }
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+tracing-subscriber.workspace = true

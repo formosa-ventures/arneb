@@ -920,6 +920,7 @@ enum OrdScalar {
     Float32(f32),
     Float64(f64),
     Utf8(String),
+    Binary(Vec<u8>),
     Date32(i32),
     Decimal128(i128, u8, i8),
     Timestamp(i64, arneb_common::types::TimeUnit, Option<String>),
@@ -929,6 +930,7 @@ impl OrdScalar {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Utf8(s) | Self::Timestamp(_, _, Some(s)) => s.capacity(),
+            Self::Binary(b) => b.capacity(),
             _ => 0,
         }
     }
@@ -944,6 +946,7 @@ impl OrdScalar {
             OrdScalar::Float32(v) => ScalarValue::Float32(*v),
             OrdScalar::Float64(v) => ScalarValue::Float64(*v),
             OrdScalar::Utf8(v) => ScalarValue::Utf8(v.clone()),
+            OrdScalar::Binary(v) => ScalarValue::Binary(v.clone()),
             OrdScalar::Date32(v) => ScalarValue::Date32(*v),
             OrdScalar::Decimal128(v, p, s) => ScalarValue::Decimal128 {
                 value: *v,
@@ -983,6 +986,7 @@ impl Ord for OrdScalar {
             (OrdScalar::Float32(a), OrdScalar::Float32(b)) => a.total_cmp(b),
             (OrdScalar::Float64(a), OrdScalar::Float64(b)) => a.total_cmp(b),
             (OrdScalar::Utf8(a), OrdScalar::Utf8(b)) => a.cmp(b),
+            (OrdScalar::Binary(a), OrdScalar::Binary(b)) => a.cmp(b),
             (OrdScalar::Date32(a), OrdScalar::Date32(b)) => a.cmp(b),
             (OrdScalar::Decimal128(a, _, _), OrdScalar::Decimal128(b, _, _)) => a.cmp(b),
             (OrdScalar::Timestamp(a, _, _), OrdScalar::Timestamp(b, _, _)) => a.cmp(b),
@@ -998,6 +1002,12 @@ fn ord_input_payload_bytes(values: &ArrayRef) -> usize {
             .iter()
             .flatten()
             .map(str::len)
+            .sum(),
+        datatypes::DataType::Binary => values
+            .as_binary::<i32>()
+            .iter()
+            .flatten()
+            .map(<[u8]>::len)
             .sum(),
         datatypes::DataType::Timestamp(_, Some(zone)) => {
             zone.len() * (values.len() - values.null_count())
@@ -1016,7 +1026,9 @@ fn ord_state_as_input(
 ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
     if !matches!(
         input_type,
-        datatypes::DataType::Utf8 | datatypes::DataType::Timestamp(_, Some(_))
+        datatypes::DataType::Utf8
+            | datatypes::DataType::Binary
+            | datatypes::DataType::Timestamp(_, Some(_))
     ) {
         return Ok(None);
     }
@@ -1076,6 +1088,9 @@ fn extract_ordscalar(arr: &ArrayRef, index: usize) -> Result<OrdScalar, Executio
             let a = arr.as_string::<i32>();
             Ok(OrdScalar::Utf8(a.value(index).to_string()))
         }
+        Binary => Ok(OrdScalar::Binary(
+            arr.as_binary::<i32>().value(index).to_vec(),
+        )),
         Date32 => {
             let a = arr.as_primitive::<datatypes::Date32Type>();
             Ok(OrdScalar::Date32(a.value(index)))
@@ -3716,6 +3731,9 @@ pub(crate) fn scalar_from_array(
         )),
         LargeUtf8 => Ok(ScalarValue::Utf8(
             arr.as_string::<i64>().value(index).to_string(),
+        )),
+        Binary => Ok(ScalarValue::Binary(
+            arr.as_binary::<i32>().value(index).to_vec(),
         )),
         Boolean => Ok(ScalarValue::Boolean(arr.as_boolean().value(index))),
         Date32 => Ok(ScalarValue::Date32(

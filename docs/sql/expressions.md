@@ -124,6 +124,21 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
   from 1677 to 2262: a column value outside that range next to a nanosecond
   column is an error, a literal is just an earlier or later date.
 
+## Binary Values
+
+`X'65683F'` is a `VARBINARY` literal, as in Trino: two hexadecimal digits for
+each byte, with white space allowed between them.
+
+```sql
+SELECT id FROM files WHERE checksum = X'9f86d081';
+```
+
+- `VARBINARY` values compare byte by byte, a shorter value before a longer one
+  it starts. They work as join keys and in `IN`, `GROUP BY`, `ORDER BY`,
+  `MIN` and `MAX`.
+- A quoted string is not converted: `checksum = 'abc'` is an error. Write
+  `CAST('abc' AS VARBINARY)`, the bytes of the text in UTF-8.
+
 ## Logical Operators
 
 | Operator | Description | Example |

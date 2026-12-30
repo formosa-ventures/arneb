@@ -62,23 +62,6 @@ pub(crate) fn all_math_functions() -> Vec<Arc<dyn ScalarFunction>> {
     ]
 }
 
-fn as_f64_array(arr: &ArrayRef) -> Result<Float64Array, ExecutionError> {
-    // Try to cast to Float64 for uniform handling
-    match arr.data_type() {
-        ArrowDataType::Float64 => Ok(arr.as_any().downcast_ref::<Float64Array>().unwrap().clone()),
-        _ => {
-            let casted = arrow::compute::cast(arr, &ArrowDataType::Float64).map_err(|e| {
-                ExecutionError::InvalidOperation(format!("cannot cast to Float64: {e}"))
-            })?;
-            Ok(casted
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap()
-                .clone())
-        }
-    }
-}
-
 fn is_integer_arrow(dt: &ArrowDataType) -> bool {
     matches!(
         dt,
@@ -639,7 +622,7 @@ impl ScalarFunction for AbsFunction {
         if let Some(out) = integer_abs(&args[0])? {
             return Ok(out);
         }
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.abs())).collect();
         Ok(Arc::new(result))
     }
@@ -762,7 +745,7 @@ impl ScalarFunction for RoundFunction {
             return Ok(Arc::new(result));
         }
 
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
 
         let result: Float64Array = (0..arr.len())
             .map(|i| {
@@ -806,7 +789,7 @@ impl ScalarFunction for CeilFunction {
         if let Some(out) = decimal_ceil_floor(&args[0], true)? {
             return Ok(out);
         }
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.ceil())).collect();
         Ok(Arc::new(result))
     }
@@ -836,7 +819,7 @@ impl ScalarFunction for FloorFunction {
         if let Some(out) = decimal_ceil_floor(&args[0], false)? {
             return Ok(out);
         }
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.floor())).collect();
         Ok(Arc::new(result))
     }
@@ -886,8 +869,8 @@ impl ScalarFunction for PowerFunction {
                 "POWER requires 2 arguments".to_string(),
             ));
         }
-        let base = as_f64_array(&args[0])?;
-        let exp = as_f64_array(&args[1])?;
+        let base = float64(&args[0], self.name())?;
+        let exp = float64(&args[1], self.name())?;
         let result: Float64Array = (0..base.len())
             .map(|i| {
                 if base.is_null(i) || exp.is_null(i) {

@@ -13,7 +13,7 @@ crates/
 ├── execution/       Physical operators, scalar functions, DataSource trait
 ├── connectors/      ConnectorFactory/Registry, file + object store connectors
 ├── hive/            Hive Metastore catalog provider and HiveDataSource
-├── iceberg/         Iceberg tables (Hive catalogs redirect theirs here; REST catalogs, with INSERT)
+├── iceberg/         Iceberg tables (Hive catalogs redirect theirs here; REST catalogs, with INSERT, CREATE and DROP TABLE)
 ├── hive-metastore/  Auto-generated Thrift bindings for HMS 4.x
 ├── rdbms/           Remote-SQL connector framework: dialects, filter translation, splits
 ├── postgresql/      Read-only PostgreSQL catalogs on rdbms

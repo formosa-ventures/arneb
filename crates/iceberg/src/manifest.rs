@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use arneb_common::error::ConnectorError;
 
+use crate::manifest_writer::{summaries, FieldSummary};
+
 /// Whether a manifest tracks data files or delete files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestContent {
@@ -38,6 +40,9 @@ pub struct ManifestFile {
     pub added_files_count: Option<i64>,
     /// Number of `EXISTING` entries, when recorded.
     pub existing_files_count: Option<i64>,
+    /// A summary per field of the partition spec; empty when there is none
+    /// that can be read.
+    pub partitions: Vec<FieldSummary>,
 }
 
 impl ManifestFile {
@@ -48,6 +53,12 @@ impl ManifestFile {
             (self.added_files_count, self.existing_files_count),
             (Some(0), Some(0))
         )
+    }
+
+    /// Number of live (added/existing) entries, when recorded.
+    pub fn live_files(&self) -> Option<usize> {
+        let added = usize::try_from(self.added_files_count?).ok()?;
+        added.checked_add(usize::try_from(self.existing_files_count?).ok()?)
     }
 }
 
@@ -75,7 +86,7 @@ pub enum EntryStatus {
 
 /// One partition value, in a form that compares equal whatever type the
 /// manifest wrote it with (`int` before a promotion, `long` after it).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PartitionValue {
     /// NULL, or a dropped partition field.
     Null,
@@ -353,6 +364,9 @@ pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFile>, ConnectorEr
                 sequence_number,
                 added_files_count,
                 existing_files_count,
+                partitions: field(&r, "partitions")
+                    .and_then(|v| summaries(v).ok())
+                    .unwrap_or_default(),
             })
         })
         .collect()

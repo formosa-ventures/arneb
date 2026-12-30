@@ -1,8 +1,10 @@
 # Functions
 
-Arneb provides 94 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
+Arneb provides 95 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
+
+Text given where a function needs a number or a date is read as `CAST` reads it, so `sqrt('2.25')` is `1.5` and `sqrt('abc')` is a [data error](/sql/overview#data-errors). [`TRY`](#try) turns the error into `NULL`.
 
 | Category | Functions |
 |---|---|
@@ -10,7 +12,7 @@ Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. 
 | [String](#string-functions) | `UPPER`, `LOWER`, `SUBSTRING`/`SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `CONCAT`, `\|\|`, `CONCAT_WS`, `LENGTH`, `REPLACE`, `POSITION`, `STRPOS`, `SPLIT_PART`, `STARTS_WITH`, `REVERSE`, `LPAD`, `RPAD`, `CHR`, `CODEPOINT`, `TRANSLATE`, `LEVENSHTEIN_DISTANCE`, `HAMMING_DISTANCE` |
 | [Regular expression](#regular-expression-functions) | `REGEXP_LIKE`, `REGEXP_EXTRACT`, `REGEXP_REPLACE`, `REGEXP_COUNT` |
 | [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE` |
-| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
+| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
 | [Ordered-set aggregates](#ordered-set-aggregates) | `PERCENTILE_CONT`, `PERCENTILE_DISC` (`WITHIN GROUP`) |
 | [Date and time](#date-and-time-functions) | `CURRENT_DATE`, `NOW`/`CURRENT_TIMESTAMP`/`LOCALTIMESTAMP`, `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`/`WEEK_OF_YEAR`, `DAY`/`DAY_OF_MONTH`, `DAY_OF_WEEK`/`DOW`, `DAY_OF_YEAR`/`DOY`, `YEAR_OF_WEEK`/`YOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `DATE_TRUNC`, `DATE_ADD`, `DATE_DIFF`, `LAST_DAY_OF_MONTH`, `DATE`, `FROM_UNIXTIME`, `TO_UNIXTIME`, `DATE_FORMAT`, `DATE_PARSE`, `FORMAT_DATETIME` |
 
@@ -501,6 +503,7 @@ and distributed mode. Trino's JSON functions are [below](#json_extract).
 | `ARRAY_AGG(x [ORDER BY k [ASC\|DESC] [NULLS FIRST\|LAST], ...])` | The values of `x` in a group as an array, `NULL`s included. An empty input gives one `NULL` row (no `GROUP BY`). `DISTINCT` is refused. |
 | `BOOL_AND(b)` | `true` if every non-`NULL` value is true, `NULL` for no values. The counterpart of `BOOL_OR`. |
 | `UNNEST(array)` | One row per element. |
+| `ARRAY_JOIN(array, delimiter [, null_text])` | The elements of an array of `VARCHAR` as one string. `NULL` elements are left out, or written as `null_text`. |
 | `GENERATE_SUBSCRIPTS(array, 1)` | One row per index, from 1. Only dimension 1. |
 | `JSON_BUILD_OBJECT(k1, v1, k2, v2, ...)` | A JSON object as text, e.g. `{"a" : 1, "b" : "x"}` (PostgreSQL's spacing). An odd argument count is a planning error. |
 
@@ -511,7 +514,8 @@ SELECT r, unnest(a), generate_subscripts(a, 1) FROM (SELECT 1 r, ARRAY[10, 20] a
 
 Rules and limits:
 - `array_agg` is the only aggregate that accepts `ORDER BY`, and the
-  [percentiles](#ordered-set-aggregates) the only ones that accept
+  [percentiles](#ordered-set-aggregates) and
+  [`LISTAGG`](/sql/advanced#aggregate-functions) the only ones that accept
   `WITHIN GROUP`. Every aggregate but the percentiles takes
   [`FILTER (WHERE ...)`](/sql/advanced#filter). `array_agg` runs in a single phase
   (no partial aggregation on workers), and fails at run time over `smallint`,
@@ -583,7 +587,8 @@ FROM orders GROUP BY o_orderstatus;
 ```
 
 These are PostgreSQL's ordered-set aggregates, which Metabase's "Median" and
-"Percentile" use. Trino has `approx_percentile` instead; these are exact.
+"Percentile" use. [`APPROX_PERCENTILE`](/sql/advanced#approx_percentile) needs less memory; these
+are exact.
 
 - `NULL` values of `x` are skipped. A group with no non-`NULL` value gives
   `NULL`.
@@ -789,6 +794,7 @@ accepted on any function name.
 |---|---|
 | `FORMAT_TYPE(type_oid, typmod)` | The SQL name of a type, such as `integer`, `numeric(12,2)` or `character varying`. `???` for an unknown oid. |
 | `PG_GET_USERBYID(role_oid)` | `arneb`, the role that owns every object. `unknown (OID=n)` for any other oid. |
+| `VERSION()` | A `varchar` starting with `PostgreSQL` and the version reported by `SHOW server_version`, followed by the platform and Arneb version. |
 | `PG_TABLE_IS_VISIBLE(oid)` | `true` |
 | `PG_GET_PARTKEYDEF(oid)` | `NULL`, as the catalog exposes no PostgreSQL partition keys. `pg_class.relpartbound` is also `NULL`. |
 | `PG_TABLE_SIZE(oid)` | `NULL` of type `bigint`. Arneb has no PostgreSQL storage size for these tables, so psql leaves the size blank in `\dt+`. |

@@ -19,7 +19,7 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 
 `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
 `memory` catalog: in-memory tables that live until the server stops.
-`INSERT` also writes an Iceberg REST catalog with
+All of them but `DELETE` also write an Iceberg REST catalog with
 [`writes_enabled`](/connectors/iceberg#writing). Other catalogs (Hive,
 PostgreSQL, files) are read-only, and writing them is an error naming the
 catalog.
@@ -36,6 +36,15 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
 - A table goes in the schema its name gives (`memory.s2.t`, `s2.t`), or
   the default schema; the schema must exist. `CREATE TABLE IF NOT EXISTS`
   and `DROP TABLE IF EXISTS` leave an existing (or missing) table alone.
+- `CREATE TABLE` refuses what it cannot do: temporary tables, `DEFAULT`,
+  constraints other than `NOT NULL`, options such as `WITH (...)` and
+  `PARTITION BY`, and `WITH NO DATA`. For a table without rows, add
+  `LIMIT 0` to the query.
+- `INSERT` and `DELETE` refuse the clauses of other databases that would
+  change what they do: `ON CONFLICT`, `RETURNING`, `INSERT OVERWRITE`,
+  `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... BY NAME` or `PARTITION`, and
+  `DELETE` with `USING`, `ORDER BY` or `LIMIT`. `DROP TABLE ... CASCADE` is
+  accepted, but keeps the views that read the table.
 - Inserted values are cast to the table's column types. A value that does
   not fit fails the statement with a data error (`22P02`, `22003`, ...), and
   a `NULL` in a `NOT NULL` column with `23502`. The columns of a table made
@@ -100,14 +109,24 @@ SELECT count(*) FROM memory.default.big_orders;
 Arneb supports the following query features:
 
 - **Joins**: INNER, LEFT, RIGHT, FULL OUTER, CROSS, and semi-joins
-- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
+- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, APPROX_PERCENTILE, MAX_BY, MIN_BY, ARBITRARY, COUNT_IF, LISTAGG, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` and `GENERATE_SUBSCRIPTS` in the SELECT list, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
 - **CTEs**: Common Table Expressions via `WITH` clauses
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
-- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus frames up to the current row or over the whole partition — see [Window Functions](/sql/advanced#window-functions)
+- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
-- **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column)
+- **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column), and `FETCH FIRST n ROWS ONLY`, which is `LIMIT n`
+
+A clause of another SQL dialect that Arneb does not run is an error
+(`0A000`), never ignored: `QUALIFY`, `TABLESAMPLE`, `SELECT TOP`,
+`SELECT * EXCEPT` / `EXCLUDE` / `REPLACE`, `LIMIT ... BY`, `LIMIT 5, 10`,
+`FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO`, a recursive
+`WITH RECURSIVE` query and others. Hints (`/*+ ... */`) are ignored.
+
+`EXPLAIN` prints the plan as text. It takes `ANALYZE`, also as
+`EXPLAIN (ANALYZE)`, and `VERBOSE`, which changes nothing; other options,
+such as `FORMAT JSON` or `TYPE DISTRIBUTED`, are refused.
 
 ## Session Settings
 
@@ -170,8 +189,8 @@ evaluates it. [`TRY`](/sql/functions#try) turns any of these into `NULL`.
 |---|---|---|
 | `22003` | `NUMERIC_VALUE_OUT_OF_RANGE` (19) | `CAST(300 AS TINYINT)`, `CAST(infinity() AS INTEGER)`, an INTEGER `+` that overflows, a BIGINT `SUM` that overflows, a DECIMAL result too wide for its type |
 | `22003` | `INVALID_CAST_ARGUMENT` (9) | `CAST(nan() AS INTEGER)`: PostgreSQL calls it out of range, Trino an invalid cast argument (`Cannot cast double NaN to integer`) |
-| `22P02` | `INVALID_CAST_ARGUMENT` (9) | `CAST('abc' AS INTEGER)`, and a numeric string too large for the type, `CAST('99999999999' AS INTEGER)` (see below) |
-| `22007` | `INVALID_CAST_ARGUMENT` (9) | `CAST('2024-13-45' AS DATE)` |
+| `22P02` | `INVALID_CAST_ARGUMENT` (9) | `CAST('abc' AS INTEGER)`, `int_col = 'abc'`, `sqrt('abc')`, and a numeric string too large for the type, `CAST('99999999999' AS INTEGER)` (see below) |
+| `22007` | `INVALID_CAST_ARGUMENT` (9) | `CAST('2024-13-45' AS DATE)`, `year('2024-13-45')` |
 | `22012` | `DIVISION_BY_ZERO` (8) | `x / 0`, `x % 0` on integers |
 | `22023` | `INVALID_FUNCTION_ARGUMENT` (7) | `NTILE(0)`, a negative or NULL `offset` of `LAG` / `LEAD` |
 
@@ -179,11 +198,12 @@ A string that is a number too large for the target type is `22P02` here,
 where PostgreSQL reports `22003`. The cast library gives the same error for a
 string that does not parse and one that parses but does not fit, so Arneb
 cannot tell them apart. Trino reports both as `INVALID_CAST_ARGUMENT`, as
-Arneb does.
+Arneb does. A quoted integer next to a number is read by the planner, so
+`int_col = '99999999999'` is `22003`.
 
 ## Further Reading
 
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
-- [Functions](/sql/functions) — all 94 built-in scalar functions (Trino-compatible)
+- [Functions](/sql/functions) — all 95 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
 - [Reading Files](/sql/files) — `read_parquet`, `read_csv` and `FROM 'path'`

@@ -1,7 +1,7 @@
 //! Synthetic PostgreSQL system catalog metadata handler.
 //!
-//! Session commands and version() have fixed responses. Catalog reads go
-//! through the engine first, with a fallback for client reflection queries.
+//! Fixed results for session commands and catalog queries that cannot
+//! run in the engine.
 
 use std::sync::Arc;
 
@@ -24,14 +24,9 @@ pub(crate) enum MetadataResponse {
 
 pub(crate) type MetadataResult = Result<MetadataResponse, String>;
 
-/// Handle session commands and version() without building a catalog.
+/// Handle transaction and session commands without building a catalog.
 pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
     let lower = sql.trim().to_lowercase();
-
-    // version()
-    if lower.contains("version()") && lower.starts_with("select") {
-        return Some(handle_version());
-    }
 
     // Statements autocommit. Acknowledge transaction wrappers from drivers.
     if let Some(tag) = transaction_tag(&lower) {
@@ -52,13 +47,15 @@ pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
     None
 }
 
-/// Keep whole-table responses for client SELECTs with unsupported syntax
-/// or expressions. Writes, name resolution and execution errors propagate.
+/// Only parse errors and invalid or unsupported expressions qualify for
+/// the fixed result selected by [`crate::pg_catalog::catalog_read`].
 pub(crate) async fn catalog_fallback(
-    sql: &str,
+    read: &crate::pg_catalog::CatalogRead,
     error: &ArnebError,
     catalog_manager: &CatalogManager,
 ) -> Option<MetadataResult> {
+    use crate::pg_catalog::CatalogFallback;
+
     if !matches!(
         error,
         ArnebError::Parse(_)
@@ -69,41 +66,17 @@ pub(crate) async fn catalog_fallback(
         return None;
     }
 
-    let lower = arneb_sql_parser::select_qualified_names(sql)?.to_ascii_lowercase();
-
-    if lower.contains("pg_catalog.pg_type") {
-        return Some(handle_pg_type());
-    }
-
-    if lower.contains("pg_catalog.pg_class") {
-        return Some(handle_pg_class(catalog_manager).await);
-    }
-
-    if lower.contains("pg_catalog.pg_attribute") {
-        return Some(handle_pg_attribute(catalog_manager).await);
-    }
-
-    if lower.contains("pg_catalog.pg_namespace") {
-        return Some(handle_pg_namespace(catalog_manager).await);
-    }
-
-    if lower.contains("pg_catalog.pg_database") {
-        return Some(handle_pg_database(catalog_manager));
-    }
-
-    if lower.contains("information_schema.tables") {
-        return Some(handle_info_tables(catalog_manager).await);
-    }
-
-    if lower.contains("information_schema.columns") {
-        return Some(handle_info_columns(catalog_manager).await);
-    }
-
-    if lower.contains("information_schema.schemata") {
-        return Some(handle_info_schemata(catalog_manager).await);
-    }
-
-    None
+    Some(match read.fallback {
+        CatalogFallback::PgType => handle_pg_type(),
+        CatalogFallback::PgClass => handle_pg_class(catalog_manager).await,
+        CatalogFallback::PgAttribute => handle_pg_attribute(catalog_manager).await,
+        CatalogFallback::PgNamespace => handle_pg_namespace(catalog_manager).await,
+        CatalogFallback::PgDatabase => handle_pg_database(catalog_manager),
+        CatalogFallback::Tables => handle_info_tables(catalog_manager).await,
+        CatalogFallback::Columns => handle_info_columns(catalog_manager).await,
+        CatalogFallback::Schemata => handle_info_schemata(catalog_manager).await,
+        CatalogFallback::None => return None,
+    })
 }
 
 fn pg_type_name(dt: &DataType) -> &'static str {
@@ -138,46 +111,17 @@ fn make_result(schema: Arc<Schema>, batch: RecordBatch) -> MetaResult {
 }
 
 // ---------------------------------------------------------------------------
-// version()
+// Startup parameters
 // ---------------------------------------------------------------------------
-
-/// The PostgreSQL version Arneb reports (`server_version`).
-const PG_SERVER_VERSION: &str = arneb_common::pg_settings::SERVER_VERSION;
 
 /// The parameters sent at startup. They agree with [`show_value`]:
 /// drivers read `server_version` from here (psycopg2, JDBC) and others
 /// with `SHOW`.
 pub(crate) fn server_parameters() -> pgwire::api::auth::DefaultServerParameterProvider {
     let mut params = pgwire::api::auth::DefaultServerParameterProvider::default();
-    params.server_version = PG_SERVER_VERSION.to_string();
+    params.server_version = arneb_common::pg_settings::SERVER_VERSION.to_string();
     params.is_superuser = false;
     params
-}
-
-/// `version()`: starts with `PostgreSQL <version>` because drivers parse it
-/// (SQLAlchemy's psycopg2 dialect fails to connect otherwise), then names
-/// Arneb.
-fn version_string() -> String {
-    format!(
-        "PostgreSQL {PG_SERVER_VERSION} on {}-{} (Arneb {})",
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        env!("CARGO_PKG_VERSION")
-    )
-}
-
-fn handle_version() -> MetaResult {
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "version",
-        ArrowDataType::Utf8,
-        false,
-    )]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(StringArray::from(vec![version_string()]))],
-    )
-    .map_err(|e| e.to_string())?;
-    make_result(schema, batch)
 }
 
 // ---------------------------------------------------------------------------

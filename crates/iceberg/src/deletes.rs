@@ -65,9 +65,9 @@ pub(crate) struct ScanFile {
     equality: Vec<usize>,
 }
 
-/// What to read for one snapshot.
-#[derive(Debug, Default)]
-pub struct ScanPlan {
+/// Data files of one snapshot and their deletes.
+#[derive(Debug)]
+pub(crate) struct ScanPlan {
     pub(crate) files: Vec<ScanFile>,
     pub(crate) deletes: Deletes,
 }
@@ -122,7 +122,8 @@ struct EqualityKeys {
 type Partition = (i32, Vec<PartitionValue>);
 
 impl ScanPlan {
-    /// Match the delete files of a snapshot with its data files.
+    /// Match the delete files of a snapshot with `data`, which may be some
+    /// of its data files only.
     pub(crate) fn new(
         metadata: &TableMetadata,
         table: &str,

@@ -20,6 +20,7 @@ use crate::{execute_query_capped, SqlDialect};
 #[derive(Debug, Default)]
 struct Lake {
     log: Mutex<Vec<String>>,
+    query_ids: Mutex<Vec<arneb_common::identifiers::QueryId>>,
     /// Batches a writer takes before it fails.
     writes_left: Option<AtomicUsize>,
     outcome: Mutex<Option<CommitOutcome>>,
@@ -72,6 +73,7 @@ impl TableWriteProvider for Provider {
         planned: &HashMap<String, String>,
     ) -> Result<WriteHandle, ConnectorError> {
         self.0.note(format!("begin {table} {}", planned.len()));
+        self.0.query_ids.lock().unwrap().push(query_id);
         Ok(WriteHandle {
             query_id,
             table: table.clone(),
@@ -82,11 +84,33 @@ impl TableWriteProvider for Provider {
 
     async fn begin_create(
         &self,
-        _: arneb_common::identifiers::QueryId,
-        _: &TableReference,
-        _: &[ColumnInfo],
+        query_id: arneb_common::identifiers::QueryId,
+        table: &TableReference,
+        schema: &[ColumnInfo],
     ) -> Result<WriteHandle, ConnectorError> {
-        unreachable!()
+        self.0.note(format!("create {table}"));
+        self.0.query_ids.lock().unwrap().push(query_id);
+        if table.table == "taken" {
+            return Err(ConnectorError::TableAlreadyExists(table.to_string()));
+        }
+        assert_eq!(schema[0].nullable, table.table != "strict");
+        // A format without SMALLINT.
+        let mut schema = schema.to_vec();
+        schema[0].data_type = DataType::Int64;
+        Ok(WriteHandle {
+            query_id,
+            table: table.clone(),
+            schema,
+            state: Default::default(),
+        })
+    }
+
+    async fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        self.0.note(format!("drop {table}"));
+        match table.table.as_str() {
+            "gone" => Err(ConnectorError::TableNotFound(table.to_string())),
+            _ => Ok(()),
+        }
     }
 
     async fn writer(
@@ -123,6 +147,7 @@ impl TableWriter for Writer {
             }
         }
         assert_eq!(batch.schema().field(0).name(), "n");
+        assert!(batch.column(0).as_any().is::<Int64Array>());
         self.1 += batch.num_rows() as u64;
         Ok(())
     }
@@ -250,11 +275,45 @@ async fn rows_are_written_as_they_come_and_committed_once() {
 }
 
 #[tokio::test]
+async fn a_write_has_the_id_its_statement_is_tracked_by() {
+    let lake = Arc::new(Lake::default());
+    let id = arneb_common::identifiers::QueryId::new();
+    for sql in [INSERT, "CREATE TABLE lake.s.u AS SELECT n FROM src"] {
+        crate::with_query_id(id, run(&lake, sql, None))
+            .await
+            .unwrap();
+    }
+    run(&lake, INSERT, None).await.unwrap();
+    let ids = lake.query_ids.lock().unwrap();
+    assert_eq!(ids[..2], [id, id]);
+    assert_ne!(ids[2], id);
+}
+
+#[tokio::test]
 async fn nothing_to_insert_commits_nothing() {
     let lake = Arc::new(Lake::default());
     let sql = format!("{INSERT} WHERE n > 10");
     assert_eq!(run(&lake, &sql, None).await, Ok(Some(0)));
     assert_eq!(lake.log(), ["begin lake.s.t 0"]);
+}
+
+#[tokio::test]
+async fn a_new_table_is_committed_with_its_rows() {
+    let lake = Arc::new(Lake::default());
+    let sql = "CREATE TABLE lake.s.u AS SELECT CAST(n AS SMALLINT) AS n FROM src";
+    assert_eq!(run(&lake, sql, None).await, Ok(Some(6)));
+    let log = lake.log();
+    assert_eq!(log[..2], ["create lake.s.u", "writer"]);
+    assert_eq!(log.last().unwrap(), "commit 1 files");
+
+    // Without rows there is a table all the same.
+    let lake = Arc::new(Lake::default());
+    let sql = format!("{sql} WHERE n > 10");
+    assert_eq!(run(&lake, &sql, None).await, Ok(Some(0)));
+    assert_eq!(
+        lake.log(),
+        ["create lake.s.u", "commit begins", "commit 0 files"]
+    );
 }
 
 #[tokio::test]
@@ -279,6 +338,11 @@ async fn a_failure_before_the_commit_deletes_the_files() {
             Lake::default(),
             "INSERT INTO lake.s.t SELECT n, n FROM src",
             "has 2 columns",
+        ),
+        (
+            Lake::default(),
+            "CREATE TABLE lake.s.u AS SELECT 1 / (n - 5) AS n FROM src",
+            "ivision by zero",
         ),
     ] {
         let lake = Arc::new(lake);
@@ -411,17 +475,56 @@ async fn a_statement_dropped_while_it_writes_deletes_its_files() {
 }
 
 #[tokio::test]
+async fn tables_are_created_and_dropped() {
+    let lake = Arc::new(Lake::default());
+    let sql = "CREATE TABLE lake.s.strict (n SMALLINT NOT NULL)";
+    assert_eq!(run(&lake, sql, None).await, Ok(None));
+    assert_eq!(
+        lake.log(),
+        ["create lake.s.strict", "commit begins", "commit 0 files"]
+    );
+    lake.log.lock().unwrap().clear();
+    run(&lake, "DROP TABLE lake.s.t", None).await.unwrap();
+    assert_eq!(lake.log(), ["drop lake.s.t"]);
+
+    for (statement, condition, reason) in [
+        (
+            "CREATE TABLE lake.s.taken (n BIGINT)",
+            "IF NOT EXISTS ",
+            "already exists",
+        ),
+        ("DROP TABLE lake.s.gone", "IF EXISTS ", "not found"),
+    ] {
+        let e = run(&lake, statement, None).await.unwrap_err();
+        assert!(e.contains(reason), "{e}");
+        let excused = statement.replace("TABLE ", &format!("TABLE {condition}"));
+        run(&lake, &excused, None).await.unwrap();
+    }
+
+    // Lost to a table that somebody else has made meanwhile.
+    for (sql, excused) in [
+        ("CREATE TABLE lake.s.u (n BIGINT)", false),
+        ("CREATE TABLE IF NOT EXISTS lake.s.u (n BIGINT)", true),
+    ] {
+        let taken = ConnectorError::TableAlreadyExists("s.u".into());
+        *lake.outcome.lock().unwrap() = Some(CommitOutcome::NotCommitted(taken));
+        assert_eq!(run(&lake, sql, None).await.is_ok(), excused, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn other_statements_are_refused() {
     let lake = Arc::new(Lake::default());
     for sql in [
         "DELETE FROM lake.s.t",
-        "DROP TABLE lake.s.t",
-        "CREATE TABLE lake.s.u (n BIGINT)",
-        "CREATE TABLE lake.s.u AS SELECT 1 AS n",
+        "DROP VIEW lake.s.v",
         "CREATE VIEW lake.s.v AS SELECT 1 AS n",
     ] {
         let e = run(&lake, sql, None).await.unwrap_err();
-        assert!(e.contains("takes only INSERT"), "{sql}: {e}");
+        assert!(
+            e.contains("takes only INSERT, CREATE TABLE [AS] and DROP TABLE"),
+            "{sql}: {e}"
+        );
     }
     assert_eq!(lake.log(), [""; 0]);
 }
@@ -436,8 +539,18 @@ async fn a_session_that_may_not_write_begins_nothing() {
     let lake = Arc::new(Lake::default());
     let read_only = run_as(&lake, INSERT, None, |c| c.with_read_only(true)).await;
     assert!(read_only.unwrap_err().contains("read-only"));
-    let denied = run_as(&lake, INSERT, None, |c| c.with_access("ann", rules)).await;
+    let denied = {
+        let rules = Arc::clone(&rules);
+        run_as(&lake, INSERT, None, |c| c.with_access("ann", rules)).await
+    };
     assert!(denied.unwrap_err().contains("Access Denied"));
+    for sql in ["CREATE TABLE lake.s.u (n BIGINT)", "DROP TABLE lake.s.t"] {
+        let read_only = run_as(&lake, sql, None, |c| c.with_read_only(true)).await;
+        assert!(read_only.unwrap_err().contains("read-only"));
+        let rules = Arc::clone(&rules);
+        let denied = run_as(&lake, sql, None, |c| c.with_access("ann", rules)).await;
+        assert!(denied.unwrap_err().contains("Access Denied"));
+    }
     assert_eq!(lake.log(), [""; 0]);
 }
 

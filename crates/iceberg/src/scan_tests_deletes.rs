@@ -50,6 +50,15 @@ const MANIFEST_SCHEMA: &str = r#"{
       ]}}
   ]}"#;
 
+/// `partitions` of a manifest list entry.
+const PARTITIONS_FIELD: &str = r#"
+  {"name": "partitions", "default": null, "type": ["null", {"type": "array", "items": {
+    "type": "record", "name": "r508", "fields": [
+      {"name": "contains_null", "type": "boolean"},
+      {"name": "contains_nan", "type": ["null", "boolean"], "default": null},
+      {"name": "lower_bound", "type": ["null", "bytes"], "default": null},
+      {"name": "upper_bound", "type": ["null", "bytes"], "default": null}]}}]}"#;
+
 /// A file of the table and how its manifest describes it.
 #[derive(Clone, Default)]
 pub(crate) struct File {
@@ -66,6 +75,10 @@ pub(crate) struct File {
     pub(crate) format: Option<&'static str>,
     /// `None`: the file does not exist, so reading it fails.
     pub(crate) bytes: Option<Vec<u8>>,
+    /// The manifest list has a summary of the file's partition.
+    pub(crate) summary: bool,
+    /// The file's manifest does not exist, so reading it fails.
+    pub(crate) no_manifest: bool,
 }
 
 pub(crate) fn uri(name: &str) -> String {
@@ -144,6 +157,24 @@ impl File {
         self
     }
 
+    fn partition_summary(&self) -> Value {
+        let some = |v| Value::Union(1, Box::new(v));
+        let none = || Value::Union(0, Box::new(Value::Null));
+        if !self.summary {
+            return none();
+        }
+        let field = self.region.map(|region| {
+            let bound = || some(Value::Bytes(region.to_le_bytes().into()));
+            Value::Record(vec![
+                ("contains_null".into(), Value::Boolean(false)),
+                ("contains_nan".into(), some(Value::Boolean(false))),
+                ("lower_bound".into(), bound()),
+                ("upper_bound".into(), bound()),
+            ])
+        });
+        some(Value::Array(field.into_iter().collect()))
+    }
+
     fn entry(&self) -> Value {
         let some = |v: Option<Value>| match v {
             Some(v) => Value::Union(1, Box::new(v)),
@@ -220,9 +251,11 @@ impl Table {
                 table.put(&uri(f.name), bytes.clone()).await;
             }
             let manifest = format!("{BASE}/metadata/m{i}.avro");
-            table
-                .put(&manifest, avro_file(MANIFEST_SCHEMA, vec![f.entry()]))
-                .await;
+            if !f.no_manifest {
+                table
+                    .put(&manifest, avro_file(MANIFEST_SCHEMA, vec![f.entry()]))
+                    .await;
+            }
             list.push(Value::Record(vec![
                 ("manifest_path".into(), Value::String(manifest)),
                 ("manifest_length".into(), Value::Long(1)),
@@ -237,12 +270,13 @@ impl Table {
                 ("added_files_count".into(), Value::Int(1)),
                 ("existing_files_count".into(), Value::Int(0)),
                 ("deleted_files_count".into(), Value::Int(0)),
+                ("partitions".into(), f.partition_summary()),
             ]));
         }
         let snapshot = format!("{BASE}/metadata/snap-7.avro");
-        table
-            .put(&snapshot, avro_file(MANIFEST_LIST_SCHEMA, list))
-            .await;
+        let schema = MANIFEST_LIST_SCHEMA.trim_end().strip_suffix("]}").unwrap();
+        let schema = format!("{schema}, {PARTITIONS_FIELD}]}}");
+        table.put(&snapshot, avro_file(&schema, list)).await;
         let metadata = format!(
             r#"{{"format-version": 2, "current-schema-id": 1, "schemas": [
                 {{"schema-id": 0, "fields": [
@@ -538,7 +572,9 @@ async fn deletes_that_cannot_be_applied_are_an_error() {
     let nested = equality("e", 2, vec![("x", 77, longs([1]))]);
     for (file, says) in [(vector, "deletion vectors"), (nested, "field 77")] {
         let table = Table::new(&[data("a", 1, &ABC), file]).await;
-        let error = table.source(1).await.unwrap_err();
+        let source = table.source(1).await.unwrap();
+        let error = source.scan(&ScanContext::default(), 0).await.err();
+        let error = error.unwrap().to_string();
         assert!(error.contains(says), "{error}");
     }
 }

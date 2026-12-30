@@ -166,6 +166,22 @@ mod tests {
         }
     }
 
+    /// A write that lost to other writers is a serialization failure, which
+    /// clients and drivers run again.
+    #[test]
+    fn a_write_conflict_maps_to_40001() {
+        let err = ArnebError::Connector(arneb_common::error::ConnectorError::WriteConflict(
+            "the table's schema has changed".into(),
+        ));
+        match arneb_error_to_pg_error(&err) {
+            PgWireError::UserError(info) => {
+                assert_eq!(info.code, "40001");
+                assert!(info.message.contains("nothing was written"));
+            }
+            _ => panic!("expected UserError"),
+        }
+    }
+
     /// A read-only table refuses a write with 25006, not as a missing table
     /// or an unreachable source.
     #[test]

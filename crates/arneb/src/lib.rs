@@ -534,10 +534,10 @@ impl Connection {
         } else {
             head
         };
-        let (inferred, _) = arrow_csv::reader::Format::default()
-            .with_header(true)
-            .infer_schema(std::io::Cursor::new(sample), None)
-            .map_err(|e| e.to_string())?;
+        let format = arrow_csv::reader::Format::default().with_header(true);
+        let inferred = arneb_connectors::files::infer_csv_columns(&format, &sample, None)
+            .map_err(|e| e.to_string())?
+            .schema;
         // A column with no values reads as text.
         let fields: Vec<arrow::datatypes::Field> = inferred
             .fields()

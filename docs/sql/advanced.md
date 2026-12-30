@@ -198,15 +198,27 @@ FROM orders;
 
 ### Frames
 
-Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame, which
-starts at the start of the partition. Three frames are supported; others are
-rejected:
+Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame:
 
-| Frame | Ends at |
-|-------|---------|
-| `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | The last row that ties with the current one on the `ORDER BY` key |
-| `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | The current row, even when later rows tie |
-| `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The end of the partition |
+| Frame | Rows |
+|-------|------|
+| `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | From the start of the partition to the last row that ties with the current one on the `ORDER BY` key |
+| `ROWS BETWEEN <start> AND <end>` | From row to row, even when rows tie. An end is `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`, where `n` is an integer literal |
+| `RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The whole partition |
+
+`ROWS n PRECEDING` is short for `ROWS BETWEEN n PRECEDING AND CURRENT ROW`.
+
+A moving average over the last seven rows:
+
+```sql
+SELECT
+    order_date,
+    AVG(amount) OVER (ORDER BY order_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS moving_avg
+FROM daily_orders;
+```
+
+A frame without rows gives `NULL`, and 0 for `COUNT`. Near the ends of the
+partition a frame has fewer rows.
 
 With the default frame, rows that tie all get the same running total. A
 `ROWS` frame gives each its own:
@@ -219,7 +231,24 @@ SELECT
 FROM orders;
 ```
 
-`ROWS UNBOUNDED PRECEDING` is short for the second frame.
+Other `RANGE` frames, such as `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND
+CURRENT ROW`, and `GROUPS` frames are rejected. A partition that does not fit
+in memory is spilled to disk, except under a frame that starts after the start
+of the partition and ends at `UNBOUNDED FOLLOWING`: that query fails.
+
+### WINDOW clause
+
+A `WINDOW` clause names a window that several functions use. A function may add
+the `ORDER BY` or the frame that the named window does not have:
+
+```sql
+SELECT
+    order_date,
+    SUM(amount) OVER w AS running_total,
+    AVG(amount) OVER (w ROWS 6 PRECEDING) AS moving_avg
+FROM orders
+WINDOW w AS (PARTITION BY region ORDER BY order_date);
+```
 
 ## Set Operations
 
@@ -386,14 +415,31 @@ arrays.
 COUNT, SUM, AVG, MIN and MAX; `BOOL_AND` and `BOOL_OR` (NULL inputs are
 skipped, and a group with none left is NULL); `ARRAY_AGG` (see
 [Array and JSON functions](/sql/functions#array-and-json-functions));
-[`APPROX_DISTINCT`](#approx_distinct); and Trino's variance family:
+[`APPROX_DISTINCT`](#approx_distinct) and
+[`APPROX_PERCENTILE`](#approx_percentile); and these from Trino:
 
 | Function | Result |
 |----------|--------|
+| `MAX_BY(x, y)`, `MIN_BY(x, y)` | The `x` of the row with the greatest or least `y` |
+| `ARBITRARY(x)`, `ANY_VALUE(x)` | Some value of `x` that is not NULL |
+| `COUNT_IF(b)` | The number of rows for which `b` is true |
+| `LISTAGG(x [, 'sep']) WITHIN GROUP (ORDER BY ...)` | The values joined into one string |
 | `STDDEV_SAMP(x)`, `STDDEV(x)` | Sample standard deviation |
 | `STDDEV_POP(x)` | Population standard deviation |
 | `VAR_SAMP(x)`, `VARIANCE(x)` | Sample variance |
 | `VAR_POP(x)` | Population variance |
+
+- `MAX_BY` and `MIN_BY` skip rows whose `y` is NULL; a NULL `x` in the best row
+  is the result. The first of several rows with the best `y` wins, but which row
+  comes first depends on how the table is read. A NaN `y` loses to every number.
+- `LISTAGG` skips NULLs. `x` must be VARCHAR (cast it if it is not), and the
+  separator a string literal; without one the values are joined directly.
+  `DISTINCT` and `ON OVERFLOW` are refused, and there is no limit on the length
+  of the result.
+- `COUNT_IF` also works with `OVER (...)`; the others in this table do not.
+- `MAX_BY(x, y, n)`, which returns an array in Trino, is refused.
+- In a cluster, `ARBITRARY` and `COUNT_IF` run partly on the workers. The others
+  send the rows of a group to one node first.
 
 ### FILTER
 
@@ -422,6 +468,29 @@ PostgreSQL; Trino has no FILTER there.
 The variance family returns DOUBLE and skips NULL inputs. It returns NULL
 when there are too few non-NULL values: none for the population forms,
 fewer than two for the sample forms.
+
+### APPROX_PERCENTILE
+
+The value at a given fraction of the ordered values:
+
+```sql
+APPROX_PERCENTILE(x, p)
+
+SELECT o_orderpriority, approx_percentile(o_totalprice, 0.95) FROM orders GROUP BY 1;
+```
+
+- `x` is numeric. The result is BIGINT for integers, DOUBLE for DOUBLE, and REAL
+  for REAL and DECIMAL, as in Trino. NULLs are skipped, and no values give NULL.
+- `p` is a constant between 0 and 1. The result is the value of row
+  `floor(p * n)`, counted from 0: the median of 1, 2, 3, 4 is 3.
+- The result is exact for up to 4,096 values in a group. Larger groups are
+  summarized in at most 64 KiB; the rank of the result is then off by about 0.2%
+  of the rows or less.
+- NaN, infinite values, and integers that DOUBLE cannot hold exactly (only beyond
+  2^53) are an error, as in Trino.
+- An array of percentiles, weights, `DISTINCT` and `OVER (...)` are refused.
+- For exact results use
+  [`PERCENTILE_CONT` or `PERCENTILE_DISC`](/sql/functions#ordered-set-aggregates).
 
 ### APPROX_DISTINCT
 

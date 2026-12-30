@@ -201,6 +201,143 @@ async fn connect(port: u16) -> tokio_postgres::Client {
     client
 }
 
+async fn single_row(
+    client: &tokio_postgres::Client,
+    query: &str,
+) -> tokio_postgres::SimpleQueryRow {
+    let messages = client.simple_query(query).await.unwrap();
+    let mut rows = messages.into_iter().filter_map(
+        |message: tokio_postgres::SimpleQueryMessage| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row),
+            _ => None,
+        },
+    );
+
+    let row = rows.next().expect("expected one row");
+
+    assert!(rows.next().is_none(), "{query}");
+
+    row
+}
+
+#[tokio::test]
+async fn metadata_names_in_values_and_comments_do_not_redirect_reads() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT n_name FROM nation WHERE n_nationkey = 1";
+
+    let statement = client
+        .prepare_typed(&format!("{sql} AND n_name <> $1"), &[Type::TEXT])
+        .await
+        .unwrap();
+
+    for value in [
+        "ordinary",
+        "information_schema.tables",
+        "pg_catalog.pg_class",
+        "version()",
+        "system.runtime.queries",
+        "ordinary again",
+    ] {
+        for suffix in [
+            format!("AND n_name <> '{value}'"),
+            format!("/* {value} */"),
+            format!("-- {value}"),
+        ] {
+            let query = format!("{sql} {suffix}");
+            let row = single_row(&client, &query).await;
+
+            assert_eq!(row.len(), 1, "{query}");
+            assert_eq!(row.get("n_name"), Some("ARGENTINA"), "{query}");
+        }
+
+        let row = client.query_one(&statement, &[&value]).await.unwrap();
+
+        assert_eq!(row.len(), 1, "{value}");
+        assert_eq!(row.get::<_, String>("n_name"), "ARGENTINA", "{value}");
+    }
+
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_reports_missing_column() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT nosuch FROM pg_class";
+
+    crate::support::assert_query_error(&client, sql, "column not found: nosuch").await;
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_insert_rejects_snapshot_writes() {
+    let client = connect(pg_server().await).await;
+    let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
+
+    let err = client.simple_query(sql).await.unwrap_err();
+
+    assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
+
+    let row = single_row(&client, "SELECT count(*) FROM nation").await;
+
+    assert_eq!(row.get(0), Some("2"));
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_join_reports_missing_table() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT n_name FROM nation JOIN pg_class ON relname = n_name";
+
+    crate::support::assert_query_error(&client, sql, "table not found").await;
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_resolves_to_visible_cte() {
+    let client = connect(pg_server().await).await;
+    let sql = "WITH pg_class AS (SELECT * FROM nation) SELECT * FROM pg_class";
+
+    let mut names = Vec::new();
+
+    for message in client.simple_query(sql).await.unwrap() {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+            assert_eq!(row.len(), 2);
+            names.push(row.get("n_name").unwrap().to_owned());
+        }
+    }
+
+    names.sort_unstable();
+
+    assert_eq!(names, ["ALGERIA", "ARGENTINA"]);
+
+    let statement = client.prepare(sql).await.unwrap();
+    let rows = client.query(&statement, &[]).await.unwrap();
+    let mut prepared_names: Vec<&str> = rows
+        .iter()
+        .map(|row: &tokio_postgres::Row| row.get("n_name"))
+        .collect();
+
+    prepared_names.sort_unstable();
+
+    assert_eq!(prepared_names, names);
+}
+
+#[tokio::test]
+async fn runtime_table_accepts_comments_and_spaces_between_identifiers() {
+    let client = connect(pg_server().await).await;
+
+    for name in [
+        "system.runtime.queries",
+        "system . runtime . queries",
+        "system./*test*/runtime.queries",
+        r#""system"."runtime"."queries""#,
+    ] {
+        let query = format!("SELECT 1 FROM {name} LIMIT 1");
+        let row = single_row(&client, &query).await;
+
+        assert_eq!(row.get(0), Some("1"), "{query}");
+    }
+}
+
 /// The raw binary bytes of a `numeric` value, for a value past
 /// `rust_decimal`'s range: decoding succeeds and yields the base-10000
 /// digits.
@@ -662,6 +799,35 @@ async fn regclass_and_bigint_text_inputs_are_decoded_independently() {
 }
 
 #[tokio::test]
+async fn runtime_describe_portal_matches_execute() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for format in [0, 1] {
+        let out = parse_and_bind_with_result_formats(
+            "SELECT state FROM system.runtime.queries WHERE state = $1",
+            &[0],
+            &[0],
+            &[b"RUNNING"],
+            &[format],
+        );
+
+        let (formats, cells) = portal_result(&mut stream, out).await.unwrap();
+
+        assert_eq!(formats, [format]);
+        assert_eq!(cells, [Some(b"RUNNING".to_vec())]);
+    }
+
+    let sql = "SELECT missing FROM system.runtime.queries";
+    let mut out = parse_and_bind(sql, &[], &[], &[]);
+    frontend::describe(b'P', "", &mut out).unwrap();
+    frontend::sync(&mut out);
+
+    let messages = exchange(&mut stream, out).await;
+
+    assert_eq!(single_text_result(&messages), Err("42703".to_owned()));
+}
+
+#[tokio::test]
 async fn sqlalchemy_pk_reflection_binds_regclass_with_binary_integers() {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let before = arneb_common::metrics::pg_catalog_fallbacks();
@@ -699,6 +865,139 @@ async fn sqlalchemy_pk_reflection_binds_regclass_with_binary_integers() {
     assert_eq!(formats, [0; 6]);
     assert!(cells.is_empty(), "nation has no primary key");
     assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn unspecified_text_preserves_numeric_looking_strings() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, input, expected) in [
+        ("SELECT $1", "01", "01"),
+        ("SELECT $1 || 'x'", "007", "007x"),
+        ("SELECT $1::VARCHAR", "+1.00e2", "+1.00e2"),
+        (
+            "SELECT code FROM (VALUES ('017'), ('17')) AS t(code) WHERE code = $1",
+            "017",
+            "017",
+        ),
+    ] {
+        for oids in [&[][..], &[0], &[Type::UNKNOWN.oid()]] {
+            let out = parse_and_bind(sql, oids, &[0], &[input.as_bytes()]);
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                Ok(expected),
+                "{sql} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unspecified_numeric_text_uses_expression_context() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let two: &[&[u8]] = &[b"1", b"3"];
+    let one: &[&[u8]] = &[b"1"];
+
+    for (sql, params, expected) in [
+        (
+            "SELECT count(*) FROM (VALUES (1),(2),(3)) t(id) WHERE id IN ($1,$2)",
+            two,
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM (VALUES (1),(2),(3)) t(id) WHERE id BETWEEN $1 AND $2",
+            two,
+            "3",
+        ),
+        (
+            "SELECT $1 IN (id, qty) FROM (VALUES (1,2)) t(id, qty)",
+            one,
+            "t",
+        ),
+        (
+            "SELECT $1 BETWEEN id AND 3 FROM (VALUES (1)) t(id)",
+            one,
+            "t",
+        ),
+        (
+            "SELECT CASE id WHEN $1 THEN 42 ELSE 0 END FROM (VALUES (1)) t(id)",
+            one,
+            "42",
+        ),
+        (
+            "SELECT sum(id) FROM (SELECT 2 AS id UNION ALL SELECT $1) t",
+            one,
+            "3",
+        ),
+        ("SELECT 1 INTERSECT SELECT $1", one, "1"),
+        ("SELECT sum(id) FROM (VALUES ($1), (2)) t(id)", one, "3"),
+        (
+            "SELECT greatest(i, $1) FROM typed WHERE i IS NOT NULL",
+            one,
+            "70000",
+        ),
+        (
+            "SELECT least(n, $1) FROM typed WHERE n IS NOT NULL",
+            one,
+            "-123.45",
+        ),
+        (
+            "SELECT coalesce(price, $1) FROM (SELECT CAST(NULL AS DECIMAL(12,2)) AS price) t",
+            &[b"9.999"],
+            "9.999",
+        ),
+        (
+            "SELECT id = ANY(ARRAY[$1,3]) FROM (VALUES (1)) t(id)",
+            one,
+            "t",
+        ),
+        ("SELECT $1 + $2", two, "4"),
+        ("SELECT $1 IN ($2) AND $1 = 1", two, "f"),
+        ("SELECT $1 = 1 AND $1 IN ($2)", two, "f"),
+        ("SELECT 1 = ANY(ARRAY[$1, $2])", two, "t"),
+        ("SELECT $1 IN ($2) AND -$1 < 0", &[b"1.5", b"1.5"], "t"),
+        ("SELECT $1 + $2", &[b"1.25", b"2.50"], "3.75"),
+        ("SELECT -$1", &[b"0.125"], "-0.125"),
+        ("SELECT -$1", one, "-1"),
+        ("SELECT (ARRAY[10,20])[$1]", one, "10"),
+    ] {
+        let out = parse_and_bind(sql, &[], &[0], params);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(single_text_result(&messages), Ok(expected), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn partially_declared_parameters_use_the_known_operand_type() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let int4 = Type::INT4.oid();
+
+    for oids in [&[int4][..], &[int4, 0], &[0, int4], &[int4, int4]] {
+        let out = parse_and_bind("SELECT $1 IN ($2)", oids, &[0], &[b"1", b"1"]);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(single_text_result(&messages), Ok("t"), "{oids:?}");
+    }
+}
+
+#[tokio::test]
+async fn inferred_integer_operand_rejects_fractional_text() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let int4 = Type::INT4.oid();
+
+    for oids in [[int4, 0], [int4, int4]] {
+        let out = parse_and_bind("SELECT $1 + $2", &oids, &[0], &[b"1", b"1.5"]);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(
+            single_text_result(&messages),
+            Err("22P02".to_owned()),
+            "{oids:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -959,18 +1258,13 @@ async fn mixed_formats_per_column() {
 #[tokio::test]
 async fn simple_query_stays_text() {
     let client = connect(pg_server().await).await;
-    let messages = client
-        .simple_query("SELECT l, n, dt, ts, la, b FROM typed WHERE s = -7")
-        .await
-        .unwrap();
-    let row = messages
-        .iter()
-        .find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
-            _ => None,
-        })
-        .unwrap();
-    let cells: Vec<_> = (0..row.len()).map(|i| row.get(i).unwrap()).collect();
+    let row = single_row(
+        &client,
+        "SELECT l, n, dt, ts, la, b FROM typed WHERE s = -7",
+    )
+    .await;
+    let cells: Vec<_> = (0..row.len()).map(|i: usize| row.get(i).unwrap()).collect();
+
     assert_eq!(
         cells,
         vec![
@@ -991,17 +1285,8 @@ async fn simple_query_stays_text() {
 async fn struct_columns_go_as_text_and_refuse_binary() {
     let port = pg_server().await;
     let client = connect(port).await;
-    let messages = client
-        .simple_query("SELECT p FROM composite")
-        .await
-        .unwrap();
-    let row = messages
-        .iter()
-        .find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
-            _ => None,
-        })
-        .unwrap();
+    let row = single_row(&client, "SELECT p FROM composite").await;
+
     assert_eq!(row.get(0), Some("{x: 1, n: a}"));
 
     let mut stream = raw_connect(port).await;

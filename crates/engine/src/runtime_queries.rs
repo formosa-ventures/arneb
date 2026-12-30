@@ -22,11 +22,27 @@ const TABLE: &str = "queries";
 
 /// Does `sql` read `system.runtime.queries`?
 pub fn references_runtime_queries(sql: &str) -> bool {
-    let mut lower = sql.to_ascii_lowercase();
-    if lower.contains('"') {
-        lower.retain(|c| c != '"');
+    if !sql.to_ascii_lowercase().contains(CATALOG) {
+        return false;
     }
-    lower.contains("system.runtime.queries")
+
+    let Ok(tables) = arneb_sql_parser::referenced_tables(sql) else {
+        return false;
+    };
+
+    tables
+        .iter()
+        .any(|table: &arneb_common::types::TableReference| {
+            table
+                .catalog
+                .as_deref()
+                .is_some_and(|s: &str| s.eq_ignore_ascii_case(CATALOG))
+                && table
+                    .schema
+                    .as_deref()
+                    .is_some_and(|s: &str| s.eq_ignore_ascii_case(SCHEMA))
+                && table.table.eq_ignore_ascii_case(TABLE)
+        })
 }
 
 /// The `state` column: Trino has no `CANCELLED` state (a cancelled query is
@@ -162,9 +178,15 @@ pub fn reserved_runtime_catalog(
     Ok(catalog_from_batch(rows))
 }
 
-fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) {
+/// Provide the runtime schema for Describe without reading query history.
+pub fn runtime_catalog_for_describe(sql: &str) -> Option<CatalogManager> {
+    references_runtime_queries(sql).then(|| runtime_tables(Vec::new()).0)
+}
+
+fn runtime_tables(rows: Vec<RecordBatch>) -> (CatalogManager, Arc<MemoryCatalog>) {
     let schema = Arc::new(MemorySchema::new());
-    schema.register_table(TABLE, Arc::new(MemoryTable::new(columns(), vec![rows])));
+    schema.register_table(TABLE, Arc::new(MemoryTable::new(columns(), rows)));
+
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema(SCHEMA, schema);
 
@@ -172,6 +194,11 @@ fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) 
     let cm = CatalogManager::new(CATALOG, SCHEMA).with_read_only(true);
     cm.register_catalog(CATALOG, catalog.clone());
 
+    (cm, catalog)
+}
+
+fn catalog_from_batch(rows: RecordBatch) -> (CatalogManager, ConnectorRegistry) {
+    let (cm, catalog) = runtime_tables(vec![rows]);
     let registry = ConnectorRegistry::new();
     registry.register(
         CATALOG,
@@ -193,9 +220,17 @@ mod tests {
         assert!(references_runtime_queries(
             r#"select state from "system"."runtime"."queries""#
         ));
-        assert!(!references_runtime_queries(
-            "SELECT * FROM system.jdbc.tables"
-        ));
+
+        for sql in [
+            "SELECT * FROM system.jdbc.tables",
+            "SELECT 'system.runtime.queries'",
+            "SELECT 1 /* system.runtime.queries */",
+            r#"SELECT 1 AS "system.runtime.queries""#,
+            r#"SELECT * FROM "system.runtime.queries""#,
+            "SELECT * FROM system.runtime.queries_archive",
+        ] {
+            assert!(!references_runtime_queries(sql), "{sql}");
+        }
     }
 
     #[tokio::test]

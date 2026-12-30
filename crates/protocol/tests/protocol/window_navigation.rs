@@ -168,8 +168,16 @@ async fn invalid_calls_are_rejected() {
         ),
         ("array_agg(v) IGNORE NULLS", "without an OVER clause"),
         (
-            "sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            "sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
             "window frame clause",
+        ),
+        (
+            "sum(v) OVER (ORDER BY id ROWS BETWEEN v PRECEDING AND CURRENT ROW)",
+            "must be an integer literal",
+        ),
+        (
+            "sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)",
+            "cannot end before it starts",
         ),
     ] {
         let err = run(&format!("SELECT {call} FROM t")).await.unwrap_err();

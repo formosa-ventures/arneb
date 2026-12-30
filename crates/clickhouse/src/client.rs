@@ -22,7 +22,7 @@ const MAX_ERROR_BYTES: usize = 64 * 1024;
 const READONLY_ERROR: &str = "Code: 164.";
 
 /// Settings every query runs with, over the user's own profile.
-const SETTINGS: [(&str, &str); 12] = [
+const SETTINGS: [(&str, &str); 13] = [
     // No writes, but the settings below may be given.
     ("readonly", "2"),
     // Closing the connection stops the query, as for a cancelled one.
@@ -39,6 +39,7 @@ const SETTINGS: [(&str, &str); 12] = [
     ("result_overflow_mode", "throw"),
     ("read_overflow_mode", "throw"),
     ("read_overflow_mode_leaf", "throw"),
+    ("group_by_overflow_mode", "throw"),
     ("timeout_overflow_mode", "throw"),
     ("skip_unavailable_shards", "0"),
     // Bytes, which are checked to be UTF-8 as they are decoded.

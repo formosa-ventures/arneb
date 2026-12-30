@@ -15,8 +15,10 @@ use arneb_common::types::{DataType, ScalarValue, TableReference, TimeUnit, CHAR_
 use sqlparser::ast as sp;
 use sqlparser::ast::Spanned;
 use sqlparser::tokenizer::Span;
+use std::cell::RefCell;
 
 use crate::ast;
+use crate::clauses;
 use crate::nesting::{
     check_depth, check_links, copy_nodes, count_nodes, Level, MAX_EXPRESSION_DEPTH,
 };
@@ -88,8 +90,24 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             })
         }
         sp::Statement::Explain {
-            statement, analyze, ..
+            // EXPLAIN and DESCRIBE.
+            describe_alias: _,
+            analyze,
+            // Only asks for more detail.
+            verbose: _,
+            query_plan,
+            estimate,
+            statement,
+            format,
+            options,
         } => {
+            let analyze = clauses::explain_analyze(
+                analyze,
+                query_plan,
+                estimate,
+                format.as_ref(),
+                options.as_deref(),
+            )?;
             let inner = convert_statement(*statement)?;
             Ok(ast::Statement::Explain {
                 stmt: Box::new(inner),
@@ -97,32 +115,17 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                 span,
             })
         }
-        sp::Statement::CreateTable(ct) => {
+        sp::Statement::CreateTable(mut ct) => {
+            let columns = std::mem::take(&mut ct.columns);
+            let query = ct.query.take();
+            check_table_options(&ct, query.is_some())?;
             let name = object_name_to_table_reference(&ct.name)?;
-            let columns = ct
-                .columns
-                .into_iter()
-                .map(|col| {
-                    // CHAR semantics apply to catalog-provided columns
-                    // only; a CHAR column in DDL is stored as varchar.
-                    let dt = match convert_data_type(col.data_type)? {
-                        DataType::Char(_) => DataType::Utf8,
-                        dt => dt,
-                    };
-                    let not_null = col
-                        .options
-                        .iter()
-                        .any(|o| matches!(o.option, sp::ColumnOption::NotNull));
-                    Ok(ast::ColumnDef {
-                        name: col.name.value,
-                        data_type: dt,
-                        nullable: !not_null,
-                    })
-                })
-                .collect::<Result<Vec<_>, ParseError>>()?;
-
-            // Check if it's a CTAS
-            if let Some(query) = ct.query {
+            if let Some(query) = query {
+                if !columns.is_empty() {
+                    return Err(ParseError::UnsupportedFeature(
+                        "column list in CREATE TABLE AS SELECT".to_string(),
+                    ));
+                }
                 let q = convert_query(*query)?;
                 return Ok(ast::Statement::CreateTableAsSelect {
                     name,
@@ -133,7 +136,10 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
 
             Ok(ast::Statement::CreateTable {
                 name,
-                columns,
+                columns: columns
+                    .into_iter()
+                    .map(convert_table_column)
+                    .collect::<Result<_, _>>()?,
                 if_not_exists: ct.if_not_exists,
                 span,
             })
@@ -142,8 +148,19 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             object_type,
             if_exists,
             names,
-            ..
+            // Arneb does not track what depends on a table: a view that
+            // read it stays and fails when it is read.
+            cascade: _,
+            restrict: _,
+            purge,
+            temporary,
+            table,
         } => {
+            if purge || temporary || table.is_some() {
+                return Err(ParseError::UnsupportedFeature(
+                    "DROP with PURGE, TEMPORARY or ON".to_string(),
+                ));
+            }
             if names.len() != 1 {
                 return Err(ParseError::UnsupportedFeature(
                     "DROP with multiple names".to_string(),
@@ -167,6 +184,7 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             }
         }
         sp::Statement::Insert(insert) => {
+            clauses::check_insert(&insert)?;
             let table = match insert.table {
                 sp::TableObject::TableName(name) => object_name_to_table_reference(&name)?,
                 _ => {
@@ -197,6 +215,7 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             })
         }
         sp::Statement::Delete(delete) => {
+            clauses::check_delete(&delete)?;
             let from_tables = match delete.from {
                 sp::FromTable::WithFromKeyword(t) | sp::FromTable::WithoutKeyword(t) => t,
             };
@@ -245,6 +264,77 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
     }
 }
 
+/// With columns and query moved out, compare all remaining options against
+/// a plain table so new sqlparser fields are rejected by default.
+fn check_table_options(table: &sp::CreateTable, as_select: bool) -> Result<(), ParseError> {
+    let unsupported = [
+        (table.temporary, "CREATE TEMPORARY TABLE"),
+        (table.unlogged, "CREATE UNLOGGED TABLE"),
+        (table.external, "CREATE EXTERNAL TABLE"),
+        (table.like.is_some(), "CREATE TABLE LIKE"),
+        (table.clone.is_some(), "CREATE TABLE CLONE"),
+    ];
+    if let Some((_, clause)) = unsupported.into_iter().find(|(asked, _)| *asked) {
+        return Err(ParseError::UnsupportedFeature(clause.to_string()));
+    }
+    if let Some(constraint) = table.constraints.first() {
+        return Err(ParseError::UnsupportedFeature(format!(
+            "CREATE TABLE constraint: {constraint}"
+        )));
+    }
+    match table.with_data {
+        None => {}
+        Some(sp::WithData {
+            data: true,
+            statistics: None,
+        }) if as_select => {}
+        Some(clause) => return Err(ParseError::UnsupportedFeature(clause.to_string())),
+    }
+
+    let supported = sp::helpers::stmt_create_table::CreateTableBuilder::new(table.name.clone())
+        .if_not_exists(table.if_not_exists)
+        .or_replace(table.or_replace)
+        .with_data(table.with_data)
+        .build();
+    if *table != supported {
+        return Err(ParseError::UnsupportedFeature(
+            "CREATE TABLE options".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn convert_table_column(column: sp::ColumnDef) -> Result<ast::ColumnDef, ParseError> {
+    let sp::ColumnDef {
+        name,
+        data_type,
+        options,
+    } = column;
+    let mut nullable = None;
+    for sp::ColumnOptionDef { name: _, option } in options {
+        match option {
+            sp::ColumnOption::Null if nullable.is_none() => nullable = Some(true),
+            sp::ColumnOption::NotNull if nullable.is_none() => nullable = Some(false),
+            other => {
+                return Err(ParseError::UnsupportedFeature(format!(
+                    "CREATE TABLE column {name}: {other}"
+                )))
+            }
+        }
+    }
+    // CHAR semantics apply to catalog-provided columns only. A CHAR column
+    // in DDL is stored as varchar.
+    let data_type = match convert_data_type(data_type)? {
+        DataType::Char(_) => DataType::Utf8,
+        dt => dt,
+    };
+    Ok(ast::ColumnDef {
+        name: name.value,
+        data_type,
+        nullable: nullable.unwrap_or(true),
+    })
+}
+
 /// Fails when a `CREATE VIEW` asks for something that would be ignored.
 fn check_view_options(view: &sp::CreateView) -> Result<(), ParseError> {
     let unsupported = [
@@ -281,19 +371,23 @@ fn check_view_options(view: &sp::CreateView) -> Result<(), ParseError> {
 
 /// Convert a `sqlparser` [`sp::Query`] into a arneb [`ast::Query`].
 pub(crate) fn convert_query(query: sp::Query) -> Result<ast::Query, ParseError> {
+    clauses::check_query(&query)?;
+
     // Convert CTEs
     let ctes = if let Some(with) = query.with {
+        let recursive = with.recursive;
         with.cte_tables
             .into_iter()
             .map(|cte| {
+                clauses::check_cte(&cte)?;
+                let column_aliases = convert_table_alias_columns(&cte.alias)?;
                 let name = cte.alias.name.value;
-                let column_aliases: Vec<String> =
-                    cte.alias.columns.iter().map(|c| c.to_string()).collect();
                 let q = convert_query(*cte.query)?;
                 Ok(ast::CTEDefinition {
                     name,
                     column_aliases,
                     query: Box::new(q),
+                    recursive,
                 })
             })
             .collect::<Result<Vec<_>, ParseError>>()?
@@ -301,34 +395,44 @@ pub(crate) fn convert_query(query: sp::Query) -> Result<ast::Query, ParseError> 
         vec![]
     };
 
+    // The ORDER BY of a SELECT may use the windows it defines.
+    let windows = match (&query.order_by, query.body.as_ref()) {
+        (Some(_), sp::SetExpr::Select(select)) => select.named_window.clone(),
+        _ => vec![],
+    };
+
     // Convert body (may be a set operation)
     let body = convert_set_expr(*query.body)?;
 
     // Convert ORDER BY
+    let window_scope = WindowScope::enter(windows)?;
     let order_by = match query.order_by {
         Some(ob) => convert_order_by_clause(ob)?,
         None => vec![],
     };
 
-    // Convert LIMIT and OFFSET from limit_clause
+    drop(window_scope);
+
+    // `check_query` refused the clause's other form.
     let (limit, offset) = match query.limit_clause {
-        Some(sp::LimitClause::LimitOffset {
-            limit: limit_expr,
-            offset: offset_expr,
-            ..
-        }) => {
-            let l = match limit_expr {
-                Some(expr) => Some(Box::new(convert_expr(expr)?)),
-                None => None,
-            };
-            let o = match offset_expr {
-                Some(offset) => Some(Box::new(convert_expr(offset.value)?)),
-                None => None,
-            };
-            (l, o)
-        }
+        Some(sp::LimitClause::LimitOffset { limit, offset, .. }) => (limit, offset),
         _ => (None, None),
     };
+    // FETCH FIRST n ROWS ONLY is the standard's LIMIT n.
+    let limit = match (limit, query.fetch) {
+        (Some(_), Some(_)) => {
+            return Err(ParseError::InvalidSyntax(
+                "a query takes LIMIT or FETCH FIRST, not both".to_string(),
+            ))
+        }
+        (None, Some(fetch)) => Some(clauses::fetch_limit(fetch)?),
+        (limit, None) => limit,
+    };
+    let limit = limit.map(convert_expr).transpose()?.map(Box::new);
+    let offset = offset
+        .map(|offset| convert_expr(offset.value))
+        .transpose()?
+        .map(Box::new);
 
     Ok(ast::Query {
         ctes,
@@ -512,7 +616,9 @@ fn union_all_balanced(mut rows: Vec<ast::QueryBody>) -> ast::QueryBody {
 }
 
 /// Convert a `sqlparser` [`sp::Select`] into a arneb [`ast::SelectBody`].
-fn convert_select(select: sp::Select) -> Result<ast::SelectBody, ParseError> {
+fn convert_select(mut select: sp::Select) -> Result<ast::SelectBody, ParseError> {
+    clauses::check_select(&select)?;
+    let _windows = WindowScope::enter(std::mem::take(&mut select.named_window))?;
     let distinct = match &select.distinct {
         Some(sp::Distinct::Distinct) => true,
         Some(sp::Distinct::On(_)) => {
@@ -524,11 +630,15 @@ fn convert_select(select: sp::Select) -> Result<ast::SelectBody, ParseError> {
         None => false,
     };
 
-    let projection = select
-        .projection
-        .into_iter()
-        .map(convert_select_item)
-        .collect::<Result<Vec<_>, _>>()?;
+    let projection = match select.flavor {
+        // `FROM t` alone reads every column.
+        sp::SelectFlavor::FromFirstNoSelect => vec![ast::SelectItem::Wildcard],
+        sp::SelectFlavor::Standard | sp::SelectFlavor::FromFirst => select
+            .projection
+            .into_iter()
+            .map(convert_select_item)
+            .collect::<Result<Vec<_>, _>>()?,
+    };
 
     let from = select
         .from
@@ -537,7 +647,10 @@ fn convert_select(select: sp::Select) -> Result<ast::SelectBody, ParseError> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let selection = match select.selection {
-        Some(expr) => Some(Box::new(convert_expr(expr)?)),
+        Some(mut expr) => {
+            simplify_truth_tests(&mut expr);
+            Some(Box::new(convert_expr(expr)?))
+        }
         None => None,
     };
 
@@ -621,8 +734,12 @@ fn convert_select_item(item: sp::SelectItem) -> Result<ast::SelectItem, ParseErr
         sp::SelectItem::ExprWithAliases { .. } => Err(ParseError::UnsupportedFeature(
             "multiple column aliases for one select item".to_string(),
         )),
-        sp::SelectItem::Wildcard(_) => Ok(ast::SelectItem::Wildcard),
-        sp::SelectItem::QualifiedWildcard(kind, _) => {
+        sp::SelectItem::Wildcard(options) => {
+            clauses::check_wildcard(&options)?;
+            Ok(ast::SelectItem::Wildcard)
+        }
+        sp::SelectItem::QualifiedWildcard(kind, options) => {
+            clauses::check_wildcard(&options)?;
             let table_ref = qualified_wildcard_to_table_reference(kind)?;
             Ok(ast::SelectItem::QualifiedWildcard(table_ref))
         }
@@ -898,8 +1015,11 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             expr,
             pattern,
             escape_char,
-            ..
+            any,
         } => {
+            if any {
+                return Err(ParseError::UnsupportedFeature("LIKE ANY".to_string()));
+            }
             let l = convert_expr(*expr)?;
             let mut r = convert_expr(*pattern)?;
             // The LIKE kernel escapes with `\`; any other ESCAPE character
@@ -1018,8 +1138,13 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             kind,
             expr,
             data_type,
-            ..
+            format,
         } => {
+            if format.is_some() {
+                return Err(ParseError::UnsupportedFeature(
+                    "CAST(... FORMAT ...)".to_string(),
+                ));
+            }
             let e = convert_expr(*expr)?;
             // `'name'::regclass` / `::regtype` are resolved by the planner
             // (pg-catalog-tables).
@@ -1186,15 +1311,18 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 span,
             })
         }
-        sp::Expr::IsFalse(expr) => {
-            let e = convert_expr(*expr)?;
-            Ok(ast::Expr::UnaryOp {
-                op: ast::UnaryOp::Not,
-                expr: Box::new(e),
-                span,
-            })
-        }
-        sp::Expr::IsTrue(expr) => convert_expr(*expr),
+        sp::Expr::IsTrue(expr) => truth_test(*expr, false, true, span),
+        sp::Expr::IsNotTrue(expr) => truth_test(*expr, false, false, span),
+        sp::Expr::IsFalse(expr) => truth_test(*expr, true, true, span),
+        sp::Expr::IsNotFalse(expr) => truth_test(*expr, true, false, span),
+        sp::Expr::IsUnknown(expr) => Ok(ast::Expr::IsNull {
+            expr: Box::new(convert_expr(*expr)?),
+            span,
+        }),
+        sp::Expr::IsNotUnknown(expr) => Ok(ast::Expr::IsNotNull {
+            expr: Box::new(convert_expr(*expr)?),
+            span,
+        }),
         sp::Expr::Interval(interval) => convert_interval(interval, span),
         sp::Expr::Substring {
             expr,
@@ -1317,6 +1445,74 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
         other => Err(ParseError::UnsupportedFeature(format!(
             "expression: {other}"
         ))),
+    }
+}
+
+/// `expr IS [NOT] TRUE` and `expr IS [NOT] FALSE`, which are never NULL:
+/// `CASE WHEN expr THEN matches ELSE NOT matches END`, over `NOT expr` for
+/// the tests against FALSE.
+#[inline(never)]
+fn truth_test(
+    expr: sp::Expr,
+    negate: bool,
+    matches: bool,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    let mut condition = convert_expr(expr)?;
+    if negate {
+        condition = ast::Expr::UnaryOp {
+            op: ast::UnaryOp::Not,
+            expr: Box::new(condition),
+            span,
+        };
+    }
+    let literal = |value: bool| ast::Expr::Literal {
+        value: ScalarValue::Boolean(value),
+        span,
+    };
+    Ok(ast::Expr::Case {
+        operand: None,
+        conditions: vec![condition],
+        results: vec![literal(matches)],
+        else_result: Some(Box::new(literal(!matches))),
+        span,
+    })
+}
+
+/// In a WHERE clause NULL and false are the same, so the terms `x IS TRUE`
+/// and `x IS FALSE` of its top-level AND are `x` and `NOT x`, which the
+/// optimizer can push into a scan.
+fn simplify_truth_tests(filter: &mut sp::Expr) {
+    let mut expr = filter;
+    loop {
+        match expr {
+            sp::Expr::BinaryOp {
+                left,
+                op: sp::BinaryOperator::And,
+                right,
+            } => {
+                simplify_truth_test(right);
+                expr = left;
+            }
+            last => return simplify_truth_test(last),
+        }
+    }
+}
+
+fn simplify_truth_test(term: &mut sp::Expr) {
+    match term {
+        sp::Expr::IsTrue(inner) => {
+            let inner = std::mem::replace(inner.as_mut(), sp::Expr::value(sp::Value::Null));
+            *term = inner;
+        }
+        sp::Expr::IsFalse(inner) => {
+            let inner = std::mem::replace(inner.as_mut(), sp::Expr::value(sp::Value::Null));
+            *term = sp::Expr::UnaryOp {
+                op: sp::UnaryOperator::Not,
+                expr: Box::new(sp::Expr::Nested(Box::new(inner))),
+            };
+        }
+        _ => {}
     }
 }
 
@@ -1588,7 +1784,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
     // `pg_catalog.` qualifier: PostgreSQL's search path always holds
     // pg_catalog, so clients qualify its functions freely.
     let parts: Vec<_> = func.name.0.iter().map(|p| p.as_ident()).collect();
-    let name = match parts.as_slice() {
+    let mut name = match parts.as_slice() {
         [Some(f)] => f.value.clone(),
         [Some(schema), Some(f)] if schema.value.eq_ignore_ascii_case("pg_catalog") => {
             f.value.clone()
@@ -1596,6 +1792,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         _ => func.name.to_string(),
     };
     let name_upper = name.to_uppercase();
+    clauses::check_function(&name, &func)?;
 
     let filter = func.filter.take();
     if filter.is_some() && !takes_filter(&name_upper) {
@@ -1608,13 +1805,17 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
     // the aggregate's ORDER BY. Every other function refuses WITHIN GROUP.
     let is_ordered_set = matches!(name_upper.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC");
     let within_group = std::mem::take(&mut func.within_group);
-    if !within_group.is_empty() && !is_ordered_set {
+    let is_listagg = name_upper == "LISTAGG";
+    if !within_group.is_empty() && !is_ordered_set && !is_listagg {
         return Err(ParseError::UnsupportedFeature(format!(
             "WITHIN GROUP on {name}(...)"
         )));
     }
     if is_ordered_set {
         return convert_ordered_set_aggregate(func, name, within_group, span);
+    }
+    if is_listagg {
+        return convert_listagg(func, within_group, filter, span);
     }
 
     // Desugar COALESCE(a, b, ...) → CASE WHEN a IS NOT NULL THEN a WHEN b IS NOT NULL THEN b ... ELSE last END
@@ -1809,6 +2010,28 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
             "array_agg takes one argument".to_string(),
         ));
     }
+    // `count_if(b)` is `count(CASE WHEN b THEN 1 END)`.
+    if name_upper == "COUNT_IF" {
+        let condition = match (args.pop(), args.is_empty()) {
+            (Some(ast::FunctionArg::Unnamed(condition)), true) => condition,
+            _ => {
+                return Err(ParseError::InvalidSyntax(
+                    "count_if takes one argument".to_string(),
+                ))
+            }
+        };
+        args = vec![ast::FunctionArg::Unnamed(ast::Expr::Case {
+            operand: None,
+            conditions: vec![condition],
+            results: vec![ast::Expr::Literal {
+                value: ScalarValue::Int64(1),
+                span,
+            }],
+            else_result: None,
+            span,
+        })];
+        name = "COUNT".to_string();
+    }
     if let Some(condition) = filter {
         args = filtered_aggregate_args(&name, args, convert_expr(*condition)?, span)?;
     }
@@ -1820,52 +2043,42 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
                 "ORDER BY inside {name}(...) in a window function"
             )));
         }
-        match over {
-            sp::WindowType::WindowSpec(spec) => {
-                let frame = spec.window_frame.map(convert_window_frame).transpose()?;
-                if spec.window_name.is_some() {
-                    return Err(ParseError::UnsupportedFeature(
-                        "named window references".to_string(),
-                    ));
-                }
-                if is_distinct {
-                    return Err(ParseError::UnsupportedFeature(
-                        "DISTINCT in window function arguments".to_string(),
-                    ));
-                }
-                let partition_by = spec
-                    .partition_by
-                    .into_iter()
-                    .map(convert_expr)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let order_by = spec
-                    .order_by
-                    .into_iter()
-                    .map(convert_order_by_expr)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let plain_args = args
-                    .into_iter()
-                    .filter_map(|a| match a {
-                        ast::FunctionArg::Unnamed(e) => Some(e),
-                        ast::FunctionArg::Wildcard => None,
-                    })
-                    .collect();
-                return Ok(ast::Expr::WindowFunction {
-                    name,
-                    args: plain_args,
-                    partition_by,
-                    order_by,
-                    ignore_nulls,
-                    frame,
-                    span,
-                });
-            }
-            sp::WindowType::NamedWindow(_) => {
-                return Err(ParseError::UnsupportedFeature(
-                    "named window references".to_string(),
-                ));
-            }
+        let spec = match over {
+            sp::WindowType::WindowSpec(spec) => resolve_window_spec(spec)?,
+            sp::WindowType::NamedWindow(name) => named_window(&name)?,
+        };
+        let frame = spec.window_frame.map(convert_window_frame).transpose()?;
+        if is_distinct {
+            return Err(ParseError::UnsupportedFeature(
+                "DISTINCT in window function arguments".to_string(),
+            ));
         }
+        let partition_by = spec
+            .partition_by
+            .into_iter()
+            .map(convert_expr)
+            .collect::<Result<Vec<_>, _>>()?;
+        let order_by = spec
+            .order_by
+            .into_iter()
+            .map(convert_order_by_expr)
+            .collect::<Result<Vec<_>, _>>()?;
+        let plain_args = args
+            .into_iter()
+            .filter_map(|a| match a {
+                ast::FunctionArg::Unnamed(e) => Some(e),
+                ast::FunctionArg::Wildcard => None,
+            })
+            .collect();
+        return Ok(ast::Expr::WindowFunction {
+            name,
+            args: plain_args,
+            partition_by,
+            order_by,
+            ignore_nulls,
+            frame,
+            span,
+        });
     }
 
     Ok(ast::Expr::Function {
@@ -1890,6 +2103,13 @@ fn takes_filter(name_upper: &str) -> bool {
             | "BOOL_OR"
             | "ARRAY_AGG"
             | "APPROX_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "ARBITRARY"
+            | "ANY_VALUE"
+            | "COUNT_IF"
+            | "LISTAGG"
+            | "MAX_BY"
+            | "MIN_BY"
             | "STDDEV"
             | "STDDEV_SAMP"
             | "STDDEV_POP"
@@ -1930,11 +2150,21 @@ fn filtered_aggregate_args(
             vec![value, keep]
         }
         (Some(ast::FunctionArg::Unnamed(value)), error)
-            if name.eq_ignore_ascii_case("APPROX_DISTINCT") =>
+            if ["APPROX_DISTINCT", "APPROX_PERCENTILE"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
         {
-            // The planner checks the error and refuses further arguments.
+            // The planner checks the second argument and refuses more.
             let mut filtered = vec![case(value, None)];
             filtered.extend(error);
+            filtered.extend(args);
+            filtered
+        }
+        // A row with a NULL key is skipped.
+        (Some(value), Some(ast::FunctionArg::Unnamed(key)))
+            if name.eq_ignore_ascii_case("MAX_BY") || name.eq_ignore_ascii_case("MIN_BY") =>
+        {
+            let mut filtered = vec![value, case(key, None)];
             filtered.extend(args);
             filtered
         }
@@ -1951,21 +2181,143 @@ fn filtered_aggregate_args(
     Ok(filtered)
 }
 
-/// The window frames that start at the start of the partition and end at the
-/// current row or the end of the partition.
+/// The frames of `ROWS`, with ends any constant number of rows from the
+/// current one, and those of `RANGE` and `GROUPS` that Arneb runs.
 fn convert_window_frame(frame: sp::WindowFrame) -> Result<ast::WindowFrame, ParseError> {
     use sp::{WindowFrameBound as Bound, WindowFrameUnits as Units};
-    let from_start = matches!(frame.start_bound, Bound::Preceding(None));
-    match (frame.units, frame.end_bound) {
-        (Units::Rows, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Rows),
-        (Units::Range, None | Some(Bound::CurrentRow)) if from_start => Ok(ast::WindowFrame::Range),
-        (_, Some(Bound::Following(None))) if from_start => Ok(ast::WindowFrame::Partition),
+    let sp::WindowFrame {
+        units,
+        start_bound,
+        end_bound,
+    } = frame;
+    let end_bound = end_bound.unwrap_or(Bound::CurrentRow);
+    let invalid = |what: &str| Err(ParseError::InvalidSyntax(format!("window frame: {what}")));
+    match (&start_bound, &end_bound) {
+        (Bound::Following(None), _) => return invalid("it cannot start at UNBOUNDED FOLLOWING"),
+        (_, Bound::Preceding(None)) => return invalid("it cannot end at UNBOUNDED PRECEDING"),
+        (Bound::CurrentRow, Bound::Preceding(_))
+        | (Bound::Following(_), Bound::Preceding(_) | Bound::CurrentRow) => {
+            return invalid("it cannot end before it starts")
+        }
+        _ => {}
+    }
+    match (units, start_bound, end_bound) {
+        (_, Bound::Preceding(None), Bound::Following(None)) => Ok(ast::WindowFrame::Partition),
+        (Units::Range, Bound::Preceding(None), Bound::CurrentRow) => Ok(ast::WindowFrame::Range),
+        (Units::Rows, start, end) => match (frame_offset(start)?, frame_offset(end)?) {
+            (None, Some(0)) => Ok(ast::WindowFrame::Rows),
+            (start, end) => Ok(ast::WindowFrame::RowsBetween { start, end }),
+        },
         _ => Err(ParseError::UnsupportedFeature(
-            "this window frame clause (ROWS/RANGE/GROUPS ...); a frame must start at UNBOUNDED \
-             PRECEDING and end at CURRENT ROW (ROWS or RANGE) or UNBOUNDED FOLLOWING"
+            "this window frame clause: RANGE frames start at UNBOUNDED PRECEDING and end at \
+             CURRENT ROW or UNBOUNDED FOLLOWING, and GROUPS frames are the whole partition; ROWS \
+             frames may start and end at any row"
                 .to_string(),
         )),
     }
+}
+
+/// The end of a `ROWS` frame, counted from the current row; `None` if it is
+/// unbounded.
+fn frame_offset(bound: sp::WindowFrameBound) -> Result<Option<i64>, ParseError> {
+    let (rows, sign) = match bound {
+        sp::WindowFrameBound::CurrentRow => return Ok(Some(0)),
+        sp::WindowFrameBound::Preceding(None) | sp::WindowFrameBound::Following(None) => {
+            return Ok(None)
+        }
+        sp::WindowFrameBound::Preceding(Some(rows)) => (rows, -1),
+        sp::WindowFrameBound::Following(Some(rows)) => (rows, 1),
+    };
+    if let sp::Expr::Value(value) = rows.as_ref() {
+        if let ScalarValue::Int64(rows) = convert_value(value.value.clone())? {
+            return Ok(Some(sign * rows));
+        }
+    }
+    Err(ParseError::UnsupportedFeature(format!(
+        "window frame offset {rows}: it must be an integer literal of at least 0"
+    )))
+}
+
+thread_local! {
+    /// The `WINDOW` clause of the `SELECT` being converted.
+    static WINDOWS: RefCell<Vec<(sp::Ident, sp::WindowSpec)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes the windows of a `WINDOW` clause known to the functions converted
+/// while it lives. A subquery does not see those of the query around it.
+struct WindowScope {
+    outer: Vec<(sp::Ident, sp::WindowSpec)>,
+}
+
+impl WindowScope {
+    fn enter(clause: Vec<sp::NamedWindowDefinition>) -> Result<Self, ParseError> {
+        let scope = Self {
+            outer: WINDOWS.take(),
+        };
+        for sp::NamedWindowDefinition(name, window) in clause {
+            if named_window(&name).is_ok() {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "window {name} is defined twice"
+                )));
+            }
+            // A window may build on the ones before it.
+            let spec = match window {
+                sp::NamedWindowExpr::NamedWindow(base) => named_window(&base)?,
+                sp::NamedWindowExpr::WindowSpec(spec) => resolve_window_spec(spec)?,
+            };
+            WINDOWS.with_borrow_mut(|windows| windows.push((name, spec)));
+        }
+        Ok(scope)
+    }
+}
+
+impl Drop for WindowScope {
+    fn drop(&mut self) {
+        WINDOWS.set(std::mem::take(&mut self.outer));
+    }
+}
+
+fn named_window(name: &sp::Ident) -> Result<sp::WindowSpec, ParseError> {
+    WINDOWS.with_borrow(|windows| {
+        windows
+            .iter()
+            .find(|(known, _)| known.value.eq_ignore_ascii_case(&name.value))
+            .map(|(_, spec)| spec.clone())
+            .ok_or_else(|| ParseError::InvalidSyntax(format!("window {name} is not defined")))
+    })
+}
+
+/// `spec` without a reference to a named window: `(w ORDER BY x)` has the
+/// PARTITION BY of `w`, and may add the ORDER BY and the frame `w` has not.
+fn resolve_window_spec(spec: sp::WindowSpec) -> Result<sp::WindowSpec, ParseError> {
+    let Some(name) = spec.window_name else {
+        return Ok(spec);
+    };
+    let base = named_window(&name)?;
+    let invalid = |what: &str| {
+        Err(ParseError::InvalidSyntax(format!(
+            "OVER ({name} ...) {what} window {name}"
+        )))
+    };
+    if !spec.partition_by.is_empty() {
+        return invalid("cannot change the PARTITION BY of");
+    }
+    if !spec.order_by.is_empty() && !base.order_by.is_empty() {
+        return invalid("cannot change the ORDER BY of");
+    }
+    if base.window_frame.is_some() {
+        return invalid("cannot build on the frame of");
+    }
+    Ok(sp::WindowSpec {
+        window_name: None,
+        partition_by: base.partition_by,
+        order_by: if spec.order_by.is_empty() {
+            base.order_by
+        } else {
+            spec.order_by
+        },
+        window_frame: spec.window_frame,
+    })
 }
 
 /// `percentile_cont`/`percentile_disc(f) WITHIN GROUP (ORDER BY x)` as
@@ -2023,6 +2375,116 @@ fn convert_ordered_set_aggregate(
     })
 }
 
+/// `listagg(x [, sep]) WITHIN GROUP (ORDER BY ...)` is
+/// `array_join(array_agg(x ORDER BY ...) FILTER (WHERE x IS NOT NULL), sep)`.
+fn convert_listagg(
+    func: sp::Function,
+    within_group: Vec<sp::OrderByExpr>,
+    filter: Option<Box<sp::Expr>>,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    if func.over.is_some() {
+        return Err(ParseError::UnsupportedFeature(
+            "listagg(...) as a window function".to_string(),
+        ));
+    }
+    if within_group.is_empty() {
+        return Err(ParseError::InvalidSyntax(
+            "listagg requires WITHIN GROUP (ORDER BY ...)".to_string(),
+        ));
+    }
+    let sp::FunctionArguments::List(list) = func.args else {
+        return Err(ParseError::InvalidSyntax(
+            "listagg takes a value and an optional separator".to_string(),
+        ));
+    };
+    if list.duplicate_treatment == Some(sp::DuplicateTreatment::Distinct) {
+        return Err(ParseError::UnsupportedFeature(
+            "DISTINCT in listagg(...)".to_string(),
+        ));
+    }
+    if let Some(clause) = list.clauses.first() {
+        return Err(ParseError::UnsupportedFeature(format!(
+            "{clause} inside listagg(...)"
+        )));
+    }
+    let mut args = list.args.into_iter();
+    let (value, nodes) = match args.next() {
+        Some(arg) => match count_nodes(|| convert_function_arg(arg))? {
+            (ast::FunctionArg::Unnamed(value), nodes) => (value, nodes),
+            (ast::FunctionArg::Wildcard, _) => {
+                return Err(ParseError::InvalidSyntax("listagg(*)".to_string()))
+            }
+        },
+        None => {
+            return Err(ParseError::InvalidSyntax(
+                "listagg takes a value and an optional separator".to_string(),
+            ))
+        }
+    };
+    let separator = match args.next().map(convert_function_arg).transpose()? {
+        None => ast::Expr::Literal {
+            value: ScalarValue::Utf8(String::new()),
+            span,
+        },
+        Some(ast::FunctionArg::Unnamed(
+            literal @ ast::Expr::Literal {
+                value: ScalarValue::Utf8(_),
+                ..
+            },
+        )) => literal,
+        Some(_) => {
+            return Err(ParseError::InvalidSyntax(
+                "the separator of listagg must be a string literal".to_string(),
+            ))
+        }
+    };
+    if args.next().is_some() {
+        return Err(ParseError::InvalidSyntax(
+            "listagg takes a value and an optional separator".to_string(),
+        ));
+    }
+    copy_nodes(nodes)?;
+    let mut keep = ast::Expr::IsNotNull {
+        expr: Box::new(value.clone()),
+        span: value.span(),
+    };
+    if let Some(condition) = filter {
+        keep = ast::Expr::BinaryOp {
+            left: Box::new(convert_expr(*condition)?),
+            op: ast::BinaryOp::And,
+            right: Box::new(keep),
+            span,
+        };
+    }
+    let order_by = within_group
+        .into_iter()
+        .map(convert_order_by_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let values = ast::Expr::Function {
+        name: "ARRAY_AGG".to_string(),
+        args: filtered_aggregate_args(
+            "ARRAY_AGG",
+            vec![ast::FunctionArg::Unnamed(value)],
+            keep,
+            span,
+        )?,
+        distinct: false,
+        order_by,
+        span,
+    };
+    Ok(ast::Expr::Function {
+        name: "ARRAY_JOIN".to_string(),
+        args: vec![
+            ast::FunctionArg::Unnamed(values),
+            ast::FunctionArg::Unnamed(separator),
+        ],
+        distinct: false,
+        order_by: vec![],
+        span,
+    })
+}
+
 /// Convert a `sqlparser` [`sp::FunctionArg`] into a arneb [`ast::FunctionArg`].
 fn convert_function_arg(arg: sp::FunctionArg) -> Result<ast::FunctionArg, ParseError> {
     match arg {
@@ -2073,6 +2535,7 @@ fn convert_table_alias_columns(alias: &sp::TableAlias) -> Result<Vec<String>, Pa
 
 /// Convert a `sqlparser` [`sp::TableFactor`] into a arneb [`ast::TableFactor`].
 fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, ParseError> {
+    clauses::check_table_factor(&factor)?;
     match factor {
         sp::TableFactor::Table {
             name, alias, args, ..
@@ -2306,7 +2769,9 @@ fn convert_join_operator(
             let cond = convert_join_constraint(constraint)?;
             Ok((ast::JoinType::Full, cond))
         }
-        sp::JoinOperator::CrossJoin(_) => Ok((ast::JoinType::Cross, ast::JoinCondition::None)),
+        sp::JoinOperator::CrossJoin(sp::JoinConstraint::None) => {
+            Ok((ast::JoinType::Cross, ast::JoinCondition::None))
+        }
         _ => Err(ParseError::UnsupportedFeature(
             "unsupported join type".to_string(),
         )),
@@ -2355,6 +2820,7 @@ fn convert_order_by_clause(order_by: sp::OrderBy) -> Result<Vec<ast::OrderByExpr
 
 /// Convert a `sqlparser` [`sp::OrderByExpr`] into a arneb [`ast::OrderByExpr`].
 fn convert_order_by_expr(ob: sp::OrderByExpr) -> Result<ast::OrderByExpr, ParseError> {
+    clauses::check_order_by(&ob)?;
     let expr = convert_expr(ob.expr)?;
     let asc = match ob.options.sort {
         Some(sp::OrderBySort::Asc) => Some(true),
@@ -2620,8 +3086,10 @@ fn convert_unary_op(op: sp::UnaryOperator) -> Result<ast::UnaryOp, ParseError> {
     }
 }
 
-/// Convert a `sqlparser` [`sp::ObjectName`] into a arneb [`TableReference`].
-fn object_name_to_table_reference(name: &sp::ObjectName) -> Result<TableReference, ParseError> {
+/// Convert a `sqlparser` [`sp::ObjectName`] into an Arneb [`TableReference`].
+pub(super) fn object_name_to_table_reference(
+    name: &sp::ObjectName,
+) -> Result<TableReference, ParseError> {
     // Use Ident.value to get unquoted identifier names (not .to_string() which preserves quotes)
     let parts: Vec<String> = name
         .0

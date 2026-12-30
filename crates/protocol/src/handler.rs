@@ -1,4 +1,4 @@
-use arneb_engine::ParameterTemplate;
+use arneb_engine::{runtime_queries, ParameterTemplate};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_execution::ExecutionPlan;
 use arneb_planner::QueryPlanner;
+use arrow::datatypes::FieldRef;
 use async_trait::async_trait;
 use futures::stream;
 use futures::{Sink, SinkExt};
@@ -312,7 +313,7 @@ impl ConnectionHandler {
     async fn run_statement<C: ClientInfo>(
         &self,
         client: &C,
-        sql: &str,
+        bound_sql: &str,
         template: Option<&str>,
         catalog_manager: &Arc<CatalogManager>,
     ) -> PgWireResult<
@@ -325,18 +326,20 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let label = template.unwrap_or(sql);
+
+        // Track and route the original statement before parameter substitution.
+        let sql = template.unwrap_or(bound_sql);
 
         let (mut tracked, switch) = start_statement(
             &self.engine,
-            label,
+            sql,
             user,
             session_tags(client).effective(client.metadata()),
         );
-        let span = tracked.span();
+        let (id, span) = (tracked.id, tracked.span());
 
         let work = self.with_timeout(client, async {
-            let mut resources = self.admit(sql, label, &tracked).await?;
+            let mut resources = self.admit(bound_sql, sql, &tracked).await?;
 
             // A tracker cancellation can land while the statement waits for a slot.
             if let Err(error) = tracked.advance_to(QueryState::Running) {
@@ -348,8 +351,8 @@ impl ConnectionHandler {
 
             // Snapshot after admission so this statement sees itself as RUNNING.
             // Keep its reservation through execution, alongside the operators.
-            let runtime = if arneb_engine::runtime_queries::references_runtime_queries(sql) {
-                let catalog = arneb_engine::runtime_queries::reserved_runtime_catalog(
+            let runtime = if runtime_queries::references_runtime_queries(sql) {
+                let catalog = runtime_queries::reserved_runtime_catalog(
                     self.engine.query_tracker(),
                     catalog_manager,
                     resources.snapshot("pgwire-runtime-queries"),
@@ -372,9 +375,10 @@ impl ConnectionHandler {
                 ),
             };
 
-            Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
+            Ok(execute_query(bound_sql, cm, registry, executor, &resources.pool).await)
         });
 
+        let work = arneb_engine::with_query_id(id, work);
         let Some(result) = switch.guard(work).instrument(span).await else {
             tracked.complete_with_status(Outcome::Cancelled, Some("57014"), None);
             return Err(user_cancelled());
@@ -447,13 +451,15 @@ impl ConnectionHandler {
         template: Option<&str>,
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
+        read: &crate::pg_catalog::CatalogRead,
     ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
-        if !crate::pg_catalog::references_catalog_tables(sql) {
+        if !read.has_tables {
             return Some(crate::metadata::try_handle_metadata(sql)?.map_err(invalid_operation));
         }
 
         let error = match crate::pg_catalog::run(
             sql,
+            read,
             catalog_manager,
             self.engine.access_rules().current(),
             Some(cache),
@@ -465,7 +471,7 @@ impl ConnectionHandler {
             Err(error) => error,
         };
 
-        let Some(fixed) = crate::metadata::catalog_fallback(sql, &error, catalog_manager).await
+        let Some(fixed) = crate::metadata::catalog_fallback(read, &error, catalog_manager).await
         else {
             return Some(Err(arneb_error_to_pg_error(&error)));
         };
@@ -497,6 +503,7 @@ impl ConnectionHandler {
         catalog_manager: &CatalogManager,
     ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
         let current = client.session_extensions().get::<SearchPath>();
+
         if let Some((result, new_path)) = handle_search_path(
             sql,
             self.engine.catalog_manager(),
@@ -508,10 +515,20 @@ impl ConnectionHandler {
             if let Some(path) = new_path {
                 client.session_extensions().insert(path);
             }
+
             return Some(result.map_err(invalid_operation));
         }
-        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
-            .await
+
+        let read = crate::pg_catalog::catalog_read(template.unwrap_or(sql));
+
+        self.metadata(
+            sql,
+            template,
+            catalog_manager,
+            &catalog_cache(client),
+            &read,
+        )
+        .await
     }
 
     /// The parameter and result types Describe Statement reports for `sql`
@@ -539,9 +556,11 @@ impl ConnectionHandler {
 
         // A pg_catalog or information_schema statement is planned over its
         // catalog tables, so its parameters get types (pg-catalog-tables).
-        if crate::pg_catalog::references_catalog_tables(sql) {
+        let read = crate::pg_catalog::catalog_read(sql);
+
+        if read.has_tables {
             let built = crate::pg_catalog::catalog_for(
-                sql,
+                &read,
                 &catalog_manager,
                 self.engine.access_rules().current(),
                 Some(&catalog_cache(client)),
@@ -555,19 +574,11 @@ impl ConnectionHandler {
 
         // Intercept metadata queries for Describe too
         match self
-            .describe_intercept(client, sql.trim(), None, &catalog_manager)
+            .describe_intercept(client, sql.trim(), None, &catalog_manager, &read)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
-                let field_info: Vec<FieldInfo> = fields
-                    .iter()
-                    .map(|f| {
-                        let pg_type = arrow_type_to_pg(f.data_type());
-                        FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
-                    })
-                    .collect();
-
-                return Ok(describe(field_info, InferredTypes::new()));
+                return Ok(describe(metadata_fields(&fields), InferredTypes::new()));
             }
             Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
                 return Ok(describe(Vec::new(), InferredTypes::new()));
@@ -576,9 +587,13 @@ impl ConnectionHandler {
             None => {}
         }
 
+        let runtime = runtime_queries::runtime_catalog_for_describe(sql);
+        let catalog = runtime.as_ref().unwrap_or(&catalog_manager);
+
         // Keep the text fallback for parameters without a planning hint.
-        match plan_for_describe(statement, &catalog_manager).await {
+        match plan_for_describe(statement, catalog).await {
             Ok((fields, types)) => Ok(describe(fields, types)),
+            Err(error) if runtime.is_some() => Err(arneb_error_to_pg_error(&error)),
             Err(
                 error @ ArnebError::Plan(arneb_common::error::PlanError::ParameterTypeConflict {
                     ..
@@ -665,6 +680,7 @@ impl ConnectionHandler {
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
+        read: &crate::pg_catalog::CatalogRead,
     ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
         match crate::client_tags::parse(sql) {
             Some(Ok(crate::client_tags::Command::Show(parameter))) => {
@@ -683,6 +699,7 @@ impl ConnectionHandler {
             }
             None => {}
         }
+
         match crate::timeout::parse(sql) {
             Some(Ok(command)) => {
                 return Some(match command.tag() {
@@ -699,7 +716,9 @@ impl ConnectionHandler {
             }
             None => {}
         }
+
         let current = client.session_extensions().get::<SearchPath>();
+
         if let Some((result, _)) = handle_search_path(
             sql,
             self.engine.catalog_manager(),
@@ -710,7 +729,8 @@ impl ConnectionHandler {
         {
             return Some(result.map_err(invalid_operation));
         }
-        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
+
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client), read)
             .await
     }
 }
@@ -733,8 +753,7 @@ impl SimpleQueryHandler for ConnectionHandler {
             return response.map(|r| vec![r]);
         }
 
-        // Intercept session commands and metadata queries (pg_catalog,
-        // information_schema, version()).
+        // Intercept session commands and catalog queries.
         let catalog_manager = self.session_catalog(client)?;
         if let Some(meta_result) = self
             .intercept(client, trimmed, None, &catalog_manager)
@@ -846,14 +865,14 @@ fn extract_params(
                 .or_else(|| {
                     inferred.get(i).filter(|ty: &&Type| {
                         portal.parameter_format.is_binary(i)
+                            || is_exact_numeric(ty)
                             || matches!(
                                 **ty,
-                                Type::FLOAT4
+                                Type::TEXT
+                                    | Type::VARCHAR
+                                    | Type::BPCHAR
+                                    | Type::FLOAT4
                                     | Type::FLOAT8
-                                    | Type::NUMERIC
-                                    | Type::INT2
-                                    | Type::INT4
-                                    | Type::INT8
                             )
                     })
                 })
@@ -1301,23 +1320,26 @@ async fn plan_for_describe(
 
     let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
 
-    // Float widths affect expressions and the types of other parameters,
-    // so the planner needs them before computing the projection schema.
-    let mut declared_floats = InferredTypes::new();
+    // A declared operand can constrain an undeclared sibling during Describe.
+    let mut declared_types = InferredTypes::new();
 
     for (i, ty) in statement.parameter_types.iter().enumerate() {
         let ty = match ty {
+            Some(Type::INT2) => DataType::Int16,
+            Some(Type::INT4) => DataType::Int32,
+            Some(Type::INT8) => DataType::Int64,
+            Some(Type::TEXT | Type::VARCHAR | Type::BPCHAR) => DataType::Utf8,
             Some(Type::FLOAT4) => DataType::Float32,
             Some(Type::FLOAT8) => DataType::Float64,
             _ => continue,
         };
 
-        declared_floats.insert(i + 1, ty);
+        declared_types.insert(i + 1, ty);
     }
 
     let planner = QueryPlanner::new(catalog_manager)
         .for_describe()
-        .with_parameter_types(declared_floats);
+        .with_parameter_types(declared_types);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;
 
@@ -1600,21 +1622,15 @@ impl ExtendedQueryHandler for ConnectionHandler {
             return Ok(DescribePortalResponse::no_data());
         }
 
-        // Intercept metadata queries
+        let read = crate::pg_catalog::catalog_read(bound.template.unwrap_or(trimmed));
+
         match self
-            .describe_intercept(client, trimmed, bound.template, &catalog_manager)
+            .describe_intercept(client, trimmed, bound.template, &catalog_manager, &read)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
-                let field_info: Vec<FieldInfo> = fields
-                    .iter()
-                    .map(|f| {
-                        let pg_type = arrow_type_to_pg(f.data_type());
-                        FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
-                    })
-                    .collect();
                 return Ok(DescribePortalResponse::new(describe_formats(
-                    field_info,
+                    metadata_fields(&fields),
                     &target.result_column_format,
                 )));
             }
@@ -1625,9 +1641,15 @@ impl ExtendedQueryHandler for ConnectionHandler {
             None => {}
         }
 
-        let fields = plan_for_schema(trimmed, &catalog_manager)
-            .await
-            .unwrap_or_default();
+        let runtime = runtime_queries::runtime_catalog_for_describe(trimmed);
+        let catalog = runtime.as_ref().unwrap_or(&catalog_manager);
+
+        let fields = match plan_for_schema(trimmed, catalog).await {
+            Ok(fields) => fields,
+            Err(error) if runtime.is_some() => return Err(error),
+            Err(_) => Vec::new(),
+        };
+
         let fields = describe_formats(fields, &target.result_column_format);
 
         let fields = self
@@ -1660,7 +1682,18 @@ fn command_response(command: &arneb_engine::CommandExec) -> Response {
     Response::Execution(tag)
 }
 
-/// A session command's result as a pgwire response, in the result
+fn metadata_fields(fields: &[FieldRef]) -> Vec<FieldInfo> {
+    fields
+        .iter()
+        .map(|field: &FieldRef| {
+            let pg_type = arrow_type_to_pg(field.data_type());
+
+            FieldInfo::new(field.name().clone(), None, None, pg_type, FieldFormat::Text)
+        })
+        .collect()
+}
+
+/// A metadata query or session command as a pgwire response, in the result
 /// `format` the client asked for (text for the simple protocol).
 fn metadata_to_response(
     resp: crate::metadata::MetadataResponse,
@@ -1668,20 +1701,9 @@ fn metadata_to_response(
 ) -> PgWireResult<Response> {
     match resp {
         crate::metadata::MetadataResponse::Query(fields, batches) => {
-            let field_info: Vec<FieldInfo> = fields
-                .iter()
-                .map(|f| {
-                    FieldInfo::new(
-                        f.name().clone(),
-                        None,
-                        None,
-                        arrow_type_to_pg(f.data_type()),
-                        FieldFormat::Text,
-                    )
-                })
-                .collect();
-            let schema = Arc::new(with_result_formats(field_info, format)?);
+            let schema = Arc::new(with_result_formats(metadata_fields(&fields), format)?);
             let (rows, _) = encode_record_batches(&schema, &batches)?;
+
             Ok(Response::Query(QueryResponse::new(
                 schema,
                 stream::iter(rows),
@@ -3108,7 +3130,7 @@ mod tests {
             Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
         for (sql, needle) in [
             (
-                "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
+                "SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
                 "window frame",
             ),
             (

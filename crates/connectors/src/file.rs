@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider, TableStatistics};
-use arneb_common::error::{ConnectorError, ExecutionError};
+use arneb_catalog::{
+    CatalogProvider, SchemaProvider, TableGate, TableLookup, TableProvider, TableStatistics,
+};
+use arneb_common::error::{CatalogError, ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_execution::{DataSource, ScanContext};
@@ -180,7 +182,7 @@ impl ParquetDataSource {
             .map_err(|e| ConnectorError::ReadError(format!("Parquet metadata error: {e}")))?;
 
         let arrow_schema = builder.schema().clone();
-        let column_schema = arrow_schema_to_column_info(&arrow_schema)?;
+        let column_schema = parquet_columns(&arrow_schema);
 
         Ok(Self {
             store,
@@ -226,6 +228,13 @@ impl DataSource for ParquetDataSource {
             .await
             .map_err(|e| ExecutionError::InvalidOperation(format!("Parquet reader error: {e}")))?;
 
+        crate::parquet_scan::check_columns_read(
+            builder.schema(),
+            &self.path,
+            ctx,
+            self.column_schema.len(),
+            &Some,
+        )?;
         let buffer_bytes = crate::parquet_scan::row_group_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -351,9 +360,27 @@ impl TableProvider for FileTable {
 // FileConnectorFactory
 // ---------------------------------------------------------------------------
 
+/// A table in a directory whose own metadata says which files it has, and so
+/// may have others for the next query: a Delta Lake table. A connector that
+/// reads such a format implements it, to be registered next to plain files
+/// ([`FileConnectorFactory::register_format_table`]).
+#[async_trait]
+pub trait FormatTable: Send + Sync + fmt::Debug {
+    /// The table as it is now. Its properties name the state it was read in.
+    async fn provider(&self) -> Result<Arc<dyn TableProvider>, ConnectorError>;
+
+    /// The files of the state that `properties`, from a
+    /// [`provider`](Self::provider) on the planning node, name.
+    async fn data_source(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Result<Arc<dyn DataSource>, ConnectorError>;
+}
+
 /// Factory that creates data sources from registered file tables.
 pub struct FileConnectorFactory {
     tables: RwLock<HashMap<String, FileTableEntry>>,
+    format_tables: RwLock<HashMap<String, Arc<dyn FormatTable>>>,
     storage_registry: Arc<StorageRegistry>,
 }
 
@@ -362,8 +389,22 @@ impl FileConnectorFactory {
     pub fn new(storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             tables: RwLock::new(HashMap::new()),
+            format_tables: RwLock::new(HashMap::new()),
             storage_registry,
         }
+    }
+
+    /// Registers `table` under `name`. Like a file, it is found by that
+    /// exact name.
+    pub fn register_format_table(&self, name: impl Into<String>, table: Arc<dyn FormatTable>) {
+        self.format_tables
+            .write()
+            .unwrap()
+            .insert(name.into(), table);
+    }
+
+    fn format_table(&self, name: &str) -> Option<Arc<dyn FormatTable>> {
+        self.format_tables.read().unwrap().get(name).cloned()
     }
 
     /// The path of the file registered as `name`, if one is.
@@ -484,6 +525,9 @@ impl ConnectorFactory for FileConnectorFactory {
         _schema: &[ColumnInfo],
         properties: &std::collections::HashMap<String, String>,
     ) -> Result<Arc<dyn DataSource>, ConnectorError> {
+        if let Some(format_table) = self.format_table(&table.table) {
+            return format_table.data_source(properties).await;
+        }
         let tables = self.tables.read().unwrap();
         let entry = tables.get(&table.table).ok_or_else(|| {
             ConnectorError::TableNotFound(format!("file table '{}' not registered", table.table))
@@ -586,6 +630,13 @@ impl DataSource for PreResolvedParquetDataSource {
         let builder =
             crate::parquet_scan::open_named_parquet_builder(&self.store, &self.path, &self.name)
                 .await?;
+        crate::parquet_scan::check_columns_read(
+            builder.schema(),
+            &self.name,
+            ctx,
+            self.column_schema.len(),
+            &Some,
+        )?;
         let buffer_bytes = crate::parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
@@ -637,23 +688,45 @@ impl fmt::Debug for FileSchema {
 #[async_trait]
 impl SchemaProvider for FileSchema {
     async fn table_names(&self) -> Vec<String> {
-        self.factory
-            .tables
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
+        let mut names: Vec<String> = {
+            let files = self.factory.tables.read().unwrap();
+            files.keys().cloned().collect()
+        };
+        names.extend(self.factory.format_tables.read().unwrap().keys().cloned());
+        names
     }
 
     async fn table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+        match self.table_if_allowed(name, &|_, _| true).await {
+            Ok(table) => table.found(),
+            Err(e) => {
+                tracing::warn!("{e}");
+                None
+            }
+        }
+    }
+
+    /// A format table that cannot be read says why, instead of looking like
+    /// a missing one.
+    async fn table_if_allowed(
+        &self,
+        name: &str,
+        _allowed: TableGate<'_>,
+    ) -> Result<TableLookup, CatalogError> {
+        if let Some(format_table) = self.factory.format_table(name) {
+            return match format_table.provider().await {
+                Ok(table) => Ok(TableLookup::Found(table)),
+                Err(e) => Err(CatalogError::TableUnreadable(format!("{name}: {e}"))),
+            };
+        }
         let tables = self.factory.tables.read().unwrap();
-        tables.get(name).map(|e| {
-            Arc::new(FileTable::with_statistics(
+        Ok(match tables.get(name) {
+            Some(e) => TableLookup::Found(Arc::new(FileTable::with_statistics(
                 e.schema.clone(),
                 e.row_count,
                 e.size_bytes,
-            )) as Arc<dyn TableProvider>
+            ))),
+            None => TableLookup::Missing,
         })
     }
 
@@ -721,12 +794,12 @@ pub(crate) fn arrow_schema_to_column_info(
         .fields()
         .iter()
         .map(|f| {
-            let data_type = arneb_common::types::DataType::try_from(f.data_type().clone())
-                .map_err(|e| {
-                    ConnectorError::UnsupportedOperation(format!(
-                        "unsupported Arrow type in Parquet file: {e}"
-                    ))
-                })?;
+            let data_type = arneb_common::types::DataType::try_from(crate::parquet_scan::sql_type(
+                f.data_type(),
+            ))
+            .map_err(|e| {
+                ConnectorError::UnsupportedOperation(format!("column {}: {e}", f.name()))
+            })?;
             Ok(ColumnInfo {
                 name: f.name().clone(),
                 data_type,
@@ -734,6 +807,21 @@ pub(crate) fn arrow_schema_to_column_info(
             })
         })
         .collect()
+}
+
+/// The columns of a Parquet file. One of a type the engine has no counterpart
+/// of is listed as text, and only a query that reads it fails (see
+/// [`crate::parquet_scan::check_columns_read`]), as for a column of a remote
+/// database.
+pub(crate) fn parquet_columns(schema: &Schema) -> Vec<ColumnInfo> {
+    let column = |f: &arrow::datatypes::FieldRef| ColumnInfo {
+        name: f.name().clone(),
+        data_type: crate::parquet_scan::sql_type(f.data_type())
+            .try_into()
+            .unwrap_or(arneb_common::types::DataType::Utf8),
+        nullable: f.is_nullable(),
+    };
+    schema.fields().iter().map(column).collect()
 }
 
 #[cfg(test)]

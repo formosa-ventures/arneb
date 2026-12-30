@@ -26,6 +26,29 @@ const FIRST_DAY: i64 = -25_567;
 const LAST_DAY: i64 = 120_529;
 const DAY_MICROS: i64 = 86_400_000_000;
 
+impl ClickhouseDialect {
+    /// `sql`, a value of this kind, in the form the decoder reads.
+    pub(crate) fn read_expression(kind: &Kind, sql: String) -> String {
+        match kind {
+            Kind::Text => format!("toString({sql})"),
+            // `Date` and `DateTime` would arrive as plain numbers, `Date`
+            // depending on the server's version.
+            Kind::Date => format!("toDate32({sql})"),
+            Kind::Instant => format!("toDateTime64({sql}, 6)"),
+            // Moves the instant by the zone's offset, so that reading it as
+            // UTC gives the zone's wall clock.
+            Kind::Wall(zone) => format!(
+                "fromUTCTimestamp(toDateTime64({sql}, 6), {})",
+                quote_string(zone)
+            ),
+            Kind::WallNanos(zone) => {
+                format!("fromUTCTimestamp({sql}, {})", quote_string(zone))
+            }
+            _ => sql,
+        }
+    }
+}
+
 impl Dialect for ClickhouseDialect {
     fn quote_identifier(&self, ident: &str) -> String {
         format!("`{}`", ident.replace('\\', "\\\\").replace('`', "\\`"))
@@ -110,21 +133,8 @@ impl Dialect for ClickhouseDialect {
     fn select_expression(&self, column: &RemoteColumn) -> String {
         let name = self.quote_identifier(&column.name);
         match Kind::from_tag(&column.remote_type) {
-            Some(Kind::Text) => format!("toString({name})"),
-            // `Date` and `DateTime` would arrive as plain numbers, `Date`
-            // depending on the server's version.
-            Some(Kind::Date) => format!("toDate32({name})"),
-            Some(Kind::Instant) => format!("toDateTime64({name}, 6)"),
-            // Moves the instant by the zone's offset, so that reading it as
-            // UTC gives the zone's wall clock.
-            Some(Kind::Wall(zone)) => format!(
-                "fromUTCTimestamp(toDateTime64({name}, 6), {})",
-                quote_string(&zone)
-            ),
-            Some(Kind::WallNanos(zone)) => {
-                format!("fromUTCTimestamp({name}, {})", quote_string(&zone))
-            }
-            _ => name,
+            Some(kind) => Self::read_expression(&kind, name),
+            None => name,
         }
     }
 

@@ -71,8 +71,9 @@ claude mcp add arneb -- arneb mcp --read-only ./data
 | Option | Meaning |
 |---|---|
 | `PATH...` | Data files, or directories of them, to open as tables |
+| `--db DIR` | Open the [database](/guide/sql-cli#a-database-on-disk) in `DIR`; see below |
 | `--read-only` | Refuse statements that write. The default; the flag only says so |
-| `--allow-write` | Let statements create, fill and drop in-memory tables |
+| `--allow-write` | Let statements create, fill and drop tables, in memory or in `--db` |
 | `--memory-limit SIZE` | Cap the memory statements use (`4GB`, `512MiB`); joins, aggregations and sorts spill to stay under it |
 | `--allow-any-path` | Let queries read any file the process can, not only under the given paths |
 
@@ -85,8 +86,25 @@ outside them (through a symlinked file or directory). `--allow-any-path`
 lifts that. With `--allow-write`, `COPY ... TO` writes files under the same
 paths. Read-only covers `CREATE TABLE`, CTAS, `INSERT`, `DELETE`, `DROP
 TABLE` and `COPY`, which fail with `Access Denied:
-... (this engine is read-only)`. Tables live in memory and are gone when
-the client stops the process.
+... (this engine is read-only)`. Without `--db`, tables live in memory and
+are gone when the client stops the process.
+
+`--db` gives the agent the tables and views of a database that `arneb sql
+--db` or an embedded program made, next to any files you name:
+
+```bash
+claude mcp add arneb -- arneb mcp --db analytics.arneb
+```
+
+- By default the database must exist and is only read. Any number of
+  read-only processes can share it, but nothing can write it until they
+  stop: an `arneb sql --db` on it fails with `database ... is locked` while
+  the client keeps `arneb mcp` running.
+- With `--allow-write`, it is created when nothing is there, and what
+  statements change is on disk when they finish. The process is then the
+  only one that can have the database open.
+- `--db` does not widen the files queries may read: without paths, that is
+  still the current directory.
 
 The tools run as `$USER`. With no cluster around it, the worker and
 admission tools report an empty cluster and the configuration tools have

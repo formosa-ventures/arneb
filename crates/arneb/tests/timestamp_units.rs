@@ -277,6 +277,104 @@ async fn columns_of_different_units_work_together() {
     check(&conn, &cases).await;
 }
 
+/// A literal with a time zone is a moment. A column without one reads as UTC,
+/// the time zone of the session. `z` tables hold the rows of the others as
+/// moments.
+#[tokio::test]
+async fn a_literal_with_a_time_zone_compares_with_any_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = tables(dir.path()).await;
+    let ms = [Some(DAY3), Some(DAY3 + 123), None, Some(-1000)];
+    let times = |factor: i64| ms.iter().map(|v| v.map(|v| v * factor)).collect::<Vec<_>>();
+    let columns: [(&str, ArrayRef); 4] = [
+        (
+            "zms",
+            Arc::new(TimestampMillisecondArray::from(times(1)).with_timezone("UTC")),
+        ),
+        (
+            "zus",
+            Arc::new(TimestampMicrosecondArray::from(times(1000)).with_timezone("UTC")),
+        ),
+        (
+            "zns",
+            Arc::new(TimestampNanosecondArray::from(times(1_000_000)).with_timezone("UTC")),
+        ),
+        (
+            "taipei",
+            Arc::new(TimestampNanosecondArray::from(times(1_000_000)).with_timezone("+08:00")),
+        ),
+    ];
+    let mut names = TABLES.map(String::from).to_vec();
+    for (name, ts) in columns {
+        let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
+        let batch = RecordBatch::try_from_iter_with_nullable([("id", id, false), ("ts", ts, true)])
+            .unwrap();
+        conn.register_batches(name, vec![batch]).await.unwrap();
+        names.push(name.to_string());
+    }
+    let conditions: [(&str, &[&str]); 19] = [
+        // Dates that nanoseconds in 64 bits cannot hold.
+        ("ts < TIMESTAMP '9999-12-31 23:59:59 UTC'", &["1", "2", "4"]),
+        ("TIMESTAMP '9999-12-31 23:59:59 UTC' > ts", &["1", "2", "4"]),
+        ("ts < TIMESTAMP '9999-12-31 23:59:59 +08:00'", &["1", "2", "4"]),
+        ("ts >= TIMESTAMP '9999-12-31 23:59:59 UTC'", &[]),
+        ("ts = TIMESTAMP '9999-12-31 23:59:59 UTC'", &[]),
+        ("ts <> TIMESTAMP '9999-12-31 23:59:59 UTC'", &["1", "2", "4"]),
+        ("ts < TIMESTAMP '0001-01-01 00:00:00 UTC'", &[]),
+        (
+            "ts BETWEEN TIMESTAMP '0001-01-01 00:00:00 UTC' AND TIMESTAMP '9999-12-31 00:00:00 UTC'",
+            &["1", "2", "4"],
+        ),
+        (
+            "ts IN (TIMESTAMP '9999-12-31 00:00:00 UTC', TIMESTAMP '2020-01-03 06:00:00 UTC')",
+            &["1"],
+        ),
+        (
+            "ts NOT IN (TIMESTAMP '9999-12-31 00:00:00 UTC', TIMESTAMP '2020-01-03 06:00:00 UTC')",
+            &["2", "4"],
+        ),
+        (
+            "(ts < TIMESTAMP '9999-12-31 00:00:00 UTC') IS NULL",
+            &["3"],
+        ),
+        ("ts < TIMESTAMP '9999-12-31 23:59:59'", &["1", "2", "4"]),
+        // The same moment, written in two time zones.
+        ("ts = TIMESTAMP '2020-01-03 06:00:00 UTC'", &["1"]),
+        ("ts = TIMESTAMP '2020-01-03 14:00:00 +08:00'", &["1"]),
+        ("ts > TIMESTAMP '2020-01-03 14:00:00 +08:00'", &["2"]),
+        // A digit that milliseconds do not have.
+        ("ts > TIMESTAMP '2020-01-03 06:00:00.122999 UTC'", &["2"]),
+        ("ts = TIMESTAMP '2020-01-03 06:00:00.123001 UTC'", &[]),
+        (
+            "ts <= TIMESTAMP '2020-01-03 06:00:00.000001 UTC'",
+            &["1", "4"],
+        ),
+        ("ts >= TIMESTAMP '2020-01-03 06:00:00.123 UTC'", &["2"]),
+    ];
+    let mut cases = Vec::new();
+    for t in &names {
+        for (condition, expected) in conditions {
+            cases.push((
+                format!("SELECT id FROM {t} WHERE {condition} ORDER BY id"),
+                expected,
+            ));
+        }
+    }
+    check(&conn, &cases).await;
+
+    // The column stays a plain column that a scan can filter on.
+    for t in TABLES {
+        let plan = try_rows(
+            &conn,
+            &format!("EXPLAIN SELECT id FROM {t} WHERE ts < TIMESTAMP '2020-01-03 06:00:00 UTC'"),
+        )
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(!plan.contains("CAST"), "{plan}");
+    }
+}
+
 /// Digits below a microsecond are neither lost nor ignored.
 #[tokio::test]
 async fn nanoseconds_count() {

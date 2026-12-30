@@ -174,7 +174,7 @@ SQLSTATE the server sends over pgwire in `sqlstate`, which picks the class:
 | `ProgrammingError` | Syntax errors, missing tables, columns or functions, type mismatches, access denied, wrong parameter count | `42xxx`, `3D000` |
 | `DataError` | Bad values: a cast that does not fit, division by zero | `22xxx` |
 | `IntegrityError` | A NULL in a `NOT NULL` column | `23502` |
-| `OperationalError` | Cancelled, over the memory limit, a source that cannot be read, a write on a read-only table | `57014`, `53200`, `58030`, `25006` |
+| `OperationalError` | Cancelled, over the memory limit, a source that cannot be read, a write on a read-only table, a write that lost to other writers | `57014`, `53200`, `58030`, `25006`, `40001` |
 | `NotSupportedError` | A parameter type that cannot be bound, named parameters, `rollback()` | |
 | `InternalError` | An internal engine error | `XX000` |
 | `InterfaceError` | A closed connection or cursor, a malformed server response | |

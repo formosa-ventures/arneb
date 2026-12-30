@@ -598,8 +598,8 @@ format = "csv"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Table name used in SQL queries |
-| `path` | string | yes | File path (local or remote `s3://`, `gs://`, `az://`) |
-| `format` | string | yes | File format: `"parquet"` or `"csv"` |
+| `path` | string | yes | File path, or a Delta table's directory (local or remote `s3://`, `gs://`, `az://`) |
+| `format` | string | yes | `"parquet"`, `"csv"` or `"delta"` (see [Delta Lake](/connectors/delta)) |
 
 ## Reading Files in SQL
 
@@ -676,7 +676,7 @@ An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
 (or a bearer token) in `user` and `password`, and a `storage` override like a
 Hive catalog. `writes_enabled` (default `false`) is accepted for Iceberg REST
-catalogs only and allows `INSERT`. See [REST Catalog](/connectors/iceberg#rest-catalog)
+catalogs only and allows `INSERT`, `CREATE TABLE` and `DROP TABLE`. See [REST Catalog](/connectors/iceberg#rest-catalog)
 and [Writing](/connectors/iceberg#writing).
 
 A PostgreSQL catalog takes `connection_url`, `user`, `password` and the pool/split
@@ -688,6 +688,9 @@ overrides the password. For `aggregation_pushdown_enabled`, see
 [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown). For
 `topn_pushdown_enabled`, see [TopN pushdown](/connectors/postgresql#topn-pushdown). For
 `join_pushdown_enabled`, see [Join pushdown](/connectors/postgresql#join-pushdown).
+For `ssl_mode` and `ssl_root_cert`, see
+[Encrypted connections](/connectors/postgresql#encrypted-connections); the
+default encrypts when the server supports it, without checking its certificate.
 
 ```toml
 [[catalogs]]
@@ -708,8 +711,9 @@ schemas are the server's databases, so set `default_schema`. See
 
 A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `https://host:8443`, without credentials), `user`, `password`,
-`max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs` and
-`domain_compaction_threshold`. See [ClickHouse](/connectors/clickhouse).
+`max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
+`domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
+[ClickHouse](/connectors/clickhouse).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on
@@ -1213,7 +1217,8 @@ the source of truth from the config file to the [state store](#state):
   no rules**, not only after a runtime change.
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
-  database, user or parameters of `connection_url`, the `metastore_uri`,
+  database, user or parameters of `connection_url`, `ssl_mode`,
+  `ssl_root_cert`, the `metastore_uri`,
   an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.

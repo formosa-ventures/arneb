@@ -107,6 +107,9 @@ pub fn default_registry() -> FunctionRegistry {
         reg.register(f);
     }
 
+    // Array functions.
+    reg.register(super::array::array_join());
+
     // JSON functions.
     for f in super::json::all_json_functions() {
         reg.register(f);
@@ -436,6 +439,7 @@ mod tests {
             ),
             ("pg_get_serial_sequence", vec![s.clone(), s.clone()]),
             ("pg_collation_is_visible", vec![i.clone()]),
+            ("version", vec![]),
             ("current_setting", vec![s.clone(), DataType::Boolean]),
             ("current_schemas", vec![DataType::Boolean, s.clone()]),
             ("json_build_object", vec![s.clone(), i.clone()]),
@@ -452,6 +456,10 @@ mod tests {
             ("json_extract", vec![s.clone(), s.clone()]),
             ("__json_extract", vec![DataType::Json, s.clone()]),
             ("json_extract_scalar", vec![s.clone(), s.clone()]),
+            (
+                "array_join",
+                vec![DataType::List(Box::new(s.clone())), s.clone()],
+            ),
             ("json_parse", vec![s.clone()]),
             ("json_format", vec![DataType::Json]),
             ("__json_key", vec![DataType::Json]),

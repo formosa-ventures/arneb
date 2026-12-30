@@ -663,8 +663,11 @@ async fn run_query(
     let _ = state
         .tracker
         .advance_to(&query.tracker_id, TrackerState::Running);
-    let run = std::panic::AssertUnwindSafe(state.engine.run_statement(&session, &query.sql))
-        .catch_unwind();
+    let run = std::panic::AssertUnwindSafe(arneb_engine::with_query_id(
+        query.tracker_id,
+        state.engine.run_statement(&session, &query.sql),
+    ))
+    .catch_unwind();
     match with_deadline(exec_deadline, run).await {
         Some(outcome) => {
             outcome.unwrap_or_else(|_| Err(TrinoError::internal("query execution panicked")))

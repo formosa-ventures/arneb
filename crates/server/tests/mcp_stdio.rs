@@ -213,6 +213,89 @@ fn allow_write_lets_statements_create_tables() {
     assert_eq!(status["first_page"]["text"], "x\n1\n", "{status}");
 }
 
+/// Runs `arneb sql --db`; returns its output, or its error.
+fn sql(db: &Path, statement: &str) -> Result<String, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["sql", "--format", "csv", "--db"])
+        .arg(db)
+        .args(["-c", statement])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(String::from_utf8(out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8(out.stderr).unwrap())
+    }
+}
+
+#[test]
+fn a_database_is_shared_for_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    orders(dir.path());
+    let db = dir.path().join("sales.arneb");
+    sql(&db, "CREATE TABLE t AS SELECT 7 AS x").unwrap();
+    sql(&db, "CREATE VIEW doubled AS SELECT x * 2 AS y FROM t").unwrap();
+
+    let files = dir.path().join("orders.csv");
+    let args = ["--db", db.to_str().unwrap(), files.to_str().unwrap()];
+    let mut mcp = Mcp::start(&args, &[]);
+    let mut other = Mcp::start(&args, &[]);
+    for mcp in [&mut mcp, &mut other] {
+        let status = mcp.run("SELECT y, count(*) AS n FROM doubled, orders GROUP BY y");
+        assert_eq!(status["first_page"]["text"], "y,n\n14,3\n", "{status}");
+    }
+    let (table, is_error) = mcp.call(
+        "describe_table",
+        json!({"catalog": "memory", "schema": "default", "table": "t"}),
+    );
+    assert!(!is_error, "{table}");
+
+    let status = mcp.run("INSERT INTO t VALUES (8)");
+    assert_eq!(status["state"], "failed", "{status}");
+    let message = status["error"]["message"].as_str().unwrap();
+    assert!(message.contains("read-only"), "{message}");
+    let error = sql(&db, "INSERT INTO t VALUES (8)").unwrap_err();
+    assert!(error.contains("is locked"), "{error}");
+
+    drop(mcp);
+    drop(other);
+    sql(&db, "INSERT INTO t VALUES (8)").unwrap();
+}
+
+#[test]
+fn allow_write_keeps_changes_in_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("new.arneb");
+    let mut mcp = Mcp::start(&["--allow-write", "--db", db.to_str().unwrap()], &[]);
+    for statement in [
+        "CREATE TABLE t AS SELECT 1 AS x",
+        "INSERT INTO t VALUES (2)",
+    ] {
+        let status = mcp.run(statement);
+        assert_eq!(status["state"], "finished", "{status}");
+    }
+    // Killed, not closed: the changes were on disk when they finished.
+    drop(mcp);
+    assert_eq!(sql(&db, "SELECT sum(x) AS s FROM t").unwrap(), "s\n3\n");
+}
+
+#[test]
+fn a_database_to_read_must_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("none.arneb");
+    let out = Command::new(env!("CARGO_BIN_EXE_arneb"))
+        .args(["mcp", "--db", db.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout is for MCP messages only");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no database at"), "{stderr}");
+    assert!(!db.exists(), "a read-only open must not create it");
+}
+
 #[test]
 fn bad_arguments_fail_before_serving() {
     let out = Command::new(env!("CARGO_BIN_EXE_arneb"))

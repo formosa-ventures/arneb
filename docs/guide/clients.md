@@ -295,6 +295,14 @@ subscripts, field access, untyped literals) and
   `incremental` need `CREATE TABLE AS` / `CREATE VIEW` on a writable
   connector. `dbt seed` and snapshots need writes too.
 - **PostgreSQL catalog introspection** is partial.
+  - pgwire identifies catalog reads by table references. Names in comments,
+    string literals and bound values do not trigger metadata queries.
+    Spaces and comments between identifiers are allowed, including in
+    `system . runtime . queries`.
+  - `version()` and `pg_catalog.version()` call the same scalar function.
+    Queries such as `SELECT version()::text LIMIT 1` return the PostgreSQL
+    compatibility version, platform and Arneb version. Both `SELECT version()`
+    and `SELECT pg_catalog.version()` name the column `version` by default.
   - Over pgwire, `pg_catalog` reads run in the engine over tables that
     describe the session's catalog: `pg_namespace`, `pg_class`,
     `pg_attribute`, `pg_type`, `pg_database`, `pg_roles`, `pg_am` and
@@ -321,19 +329,28 @@ subscripts, field access, untyped literals) and
     of settings.
   - The catalog snapshot and `system.runtime.queries` are read-only.
     Writes such as `INSERT ... SELECT` and `CREATE TABLE AS` that read
-    these tables fail. Clients receive the original SQLSTATE for missing
-    columns (`42703`), missing tables (`42P01`) and execution errors.
-  - For compatibility, a catalog query with a syntax error or an invalid
-    or unsupported expression can receive a fixed response. The first SQL
-    token must be `SELECT`. Leading comments such as those from psql 19
-    are ignored. The response contains a whole supported `pg_catalog` table
-    or all rows of `information_schema.tables`, `columns` or `schemata`
-    across visible catalogs. Arneb counts these responses in
-    `arneb_pg_catalog_fallbacks_total` and logs the SQL or prepared statement
-    template at `warn` on `arneb::protocol`.
-  - So an `information_schema` statement answered by that fallback lists
-    every visible catalog, while the same statement run in the engine
-    lists only the session's catalog.
+    these tables fail. Arneb reports `42501` when the snapshot rejects
+    a write. Missing columns (`42703`), missing tables (`42P01`) and
+    execution errors keep their original SQLSTATE.
+  - If the engine reports a parse error or an invalid or unsupported
+    expression, pgwire can return a whole table. The first token after
+    comments must be `SELECT`, and the router must have identified a
+    schema-qualified reference to a supported table.
+    For example, `pg_catalog.pg_class` can trigger this fallback, while
+    `pg_class` alone preserves the error. A reference to a visible CTE
+    named `pg_class` resolves to the CTE.
+  - Fallback priority is independent of the order tables appear in SQL.
+    Within `pg_catalog`, the order is `pg_type`, `pg_class`, `pg_attribute`,
+    `pg_namespace`, then `pg_database`. For example, psql's `\dp` lists
+    relations even though its column privileges subquery mentions
+    `pg_attribute` before `pg_class`.
+  - The `information_schema` fallbacks have lower priority and cover
+    `tables`, `columns` and `schemata` in that order. They include every
+    visible catalog, while the same query run in the engine lists only
+    the session's catalog.
+  - Each fallback is logged at `warn` on `arneb::protocol` with its SQL
+    or prepared statement template and counted in
+    `arneb_pg_catalog_fallbacks_total`.
   - Array and correlated-subquery limits (see the expression and function
     pages for the full rules):
     - `array_agg` over `smallint`, `tinyint`, `bytea` and `decimal64`
@@ -354,17 +371,30 @@ subscripts, field access, untyped literals) and
 - **`JOIN … USING`** works with `INNER` and `LEFT` joins. `RIGHT` / `FULL`
   joins with `USING`, and `NATURAL JOIN`, are refused.
 - **Prepared statements.** Parse can declare parameter types for all or
-  part of the statement. Describe infers the remaining types. Repeated
-  references to the same parameter can use compatible numeric widths.
+  part of the statement. Describe infers the remaining types from other
+  operands in comparisons (including `IN` and `BETWEEN`), `CASE`,
+  `COALESCE`, `GREATEST`, `LEAST` and array constructors. Set operations
+  and `VALUES` use the corresponding column in other branches or rows.
+  Array subscripts take integers. In `$1 IN ($2) AND $1 = 1`, both
+  parameters take the integer type regardless of condition order.
+  Without a stronger type constraint, arithmetic expressions such as
+  `$1 + $2` and `-$1` use `numeric`. This default also applies to
+  parameters compared with those operands.
+  Repeated references to the same parameter can use compatible numeric widths.
   Incompatible parameter requirements return SQLSTATE `42P08`. Bind
   rejects missing or extra values with `08P01` before execution.
+  For `system.runtime.queries`, Describe uses the table schema. Execute
+  reads the query history visible to the current user at execution time.
   Direct projections of integer and `numeric` parameters keep their
   declared or inferred type in text and binary results, including NULLs.
   Explicit casts keep their own result type.
   Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
-- **Text parameters.** Declared and inferred integer types require integer
-  values. For example, sending `1.5` as `int4` returns `22P02`. For
+- **Text parameters.** When Describe infers a string type or defaults to
+  `text`, Bind preserves the original string. For example, `SELECT $1`
+  with the text value `017` keeps the leading zero.
+  Declared and inferred integer types require integer values. For
+  example, sending `1.5` as `int4` returns `22P02`. For
   `CAST($1 AS regclass)` or `$1::regclass`, an undeclared parameter accepts
   a relation name such as `pg_catalog.pg_constraint`.
 - **Exact decimals.** For a parameter declared or inferred as PostgreSQL `numeric`

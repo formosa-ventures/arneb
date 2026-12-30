@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arneb_common::error::ConnectorError;
 use arneb_connectors::storage::StorageRegistry;
 use arneb_connectors::CommitOutcome;
 use axum::extract::{Request, State};
@@ -22,7 +23,7 @@ use crate::rest::{RestCatalogConfig, RestClient};
 
 /// What happens to one commit request.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Fault {
+pub(crate) enum Fault {
     None,
     /// The request is applied (or not) and answered with this status.
     Status {
@@ -41,6 +42,8 @@ enum Fault {
     Overtaken,
     /// The same, and it also changes this field of the metadata.
     Changed(&'static str),
+    /// The metadata changes in this field only.
+    Altered(&'static str),
     /// Applied, built upon this many times by another writer and expired
     /// with all but the last of those, all before a 504.
     Expired {
@@ -51,7 +54,10 @@ enum Fault {
 }
 
 struct Catalog {
+    /// Null when the table does not exist.
     metadata: Mutex<Value>,
+    /// The answer to the next stage-create, if not the proper one.
+    staging: Mutex<Option<(u16, Value)>>,
     faults: Mutex<VecDeque<Fault>>,
     late: Mutex<Option<Value>>,
     /// Bodies of the commits as they came.
@@ -74,13 +80,22 @@ impl Catalog {
                 }
                 "assert-current-schema-id" => r["current-schema-id"] == table["current-schema-id"],
                 "assert-default-spec-id" => r["default-spec-id"] == table["default-spec-id"],
+                "assert-create" => table.is_null(),
                 other => panic!("{other}"),
             };
             if !holds {
                 return 409;
             }
         }
-        let updates = commit["updates"].as_array().unwrap();
+        let mut updates = commit["updates"].as_array().unwrap().as_slice();
+        if table.is_null() {
+            let (creation, rest) = updates.split_at(10);
+            updates = rest;
+            *table = created(creation);
+            if updates.is_empty() {
+                return 200;
+            }
+        }
         let snapshot = updates[0]["snapshot"].clone();
         assert_eq!(updates[0]["action"], "add-snapshot");
         assert_eq!(updates[1]["action"], "set-snapshot-ref");
@@ -110,22 +125,64 @@ impl Catalog {
     }
 }
 
+/// The new table that the updates of a create describe.
+fn created(updates: &[Value]) -> Value {
+    let update = |action: &str| updates.iter().find(|u| u["action"] == action).unwrap();
+    assert_eq!(update("set-current-schema")["schema-id"], -1);
+    assert_eq!(update("set-default-spec")["spec-id"], -1);
+    assert_eq!(update("set-default-sort-order")["sort-order-id"], -1);
+    json!({
+        "format-version": update("upgrade-format-version")["format-version"],
+        "table-uuid": update("assign-uuid")["uuid"],
+        "location": update("set-location")["location"],
+        "last-sequence-number": 0, "last-updated-ms": 1,
+        "current-schema-id": 0, "schemas": [update("add-schema")["schema"]],
+        "default-spec-id": 0, "partition-specs": [update("add-spec")["spec"]],
+        "default-sort-order-id": 0, "sort-orders": [update("add-sort-order")["sort-order"]],
+        "properties": update("set-properties")["updates"],
+        "current-snapshot-id": null, "snapshots": []
+    })
+}
+
 async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Response {
     let answer = |status: u16, body: Value| {
         (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
     };
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
+    if parts.method == Method::POST && path.ends_with("/tables") {
+        if let Some((status, body)) = catalog.staging.lock().unwrap().take() {
+            return answer(status, body);
+        }
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["stage-create"], true);
+        assert_eq!(request["name"], "t");
+        let mut staged = no_rows();
+        staged["table-uuid"] = "staged".into();
+        staged["schemas"] = json!([request["schema"]]);
+        staged["properties"] = json!({"from": "the catalog"});
+        return answer(200, json!({"metadata": staged}));
+    }
+    if path.ends_with("/tables") {
+        let tables = match catalog.metadata.lock().unwrap().is_null() {
+            true => json!([]),
+            false => json!([{"namespace": ["s"], "name": "t"}]),
+        };
+        return answer(200, json!({"identifiers": tables}));
+    }
     if !path.ends_with("/tables/t") {
         // Closed so that a client starts without an open connection.
         let close = [(header::CONNECTION, "close")];
-        return (close, axum::Json(json!({"namespaces": []}))).into_response();
+        return (close, axum::Json(json!({"namespaces": [["s"]]}))).into_response();
     }
     if parts.method == Method::GET {
-        assert_eq!(parts.uri.query(), Some("snapshots=all"));
         return match catalog.loads.lock().unwrap().pop_front() {
             None => {
                 let table = catalog.metadata.lock().unwrap().clone();
+                if table.is_null() {
+                    return answer(404, json!({}));
+                }
                 answer(
                     200,
                     json!({"metadata-location": "s3://lake/x", "metadata": table}),
@@ -133,6 +190,23 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
             }
             Some(status) => answer(status, json!({})),
         };
+    }
+    if parts.method == Method::DELETE {
+        assert_eq!(parts.uri.query(), Some("purgeRequested=false"));
+        let fault = catalog.faults.lock().unwrap().pop_front();
+        let (status, applied) = match fault {
+            None => (204, true),
+            Some(Fault::Status { status, applied }) => (status, applied),
+            Some(other) => panic!("{other:?}"),
+        };
+        let mut table = catalog.metadata.lock().unwrap();
+        if fault.is_none() && table.is_null() {
+            return answer(404, json!({}));
+        }
+        if applied {
+            *table = Value::Null;
+        }
+        return answer(status, json!({"error": {"message": "no"}}));
     }
     let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     let commit: Value = serde_json::from_slice(&body).unwrap();
@@ -165,6 +239,9 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
                 _ => json!(3),
             };
         }
+        Fault::Altered(field) => {
+            catalog.metadata.lock().unwrap()[field] = json!(3);
+        }
         Fault::Expired { after } => {
             assert_eq!(catalog.apply(&commit), 200);
             for _ in 0..after {
@@ -186,6 +263,17 @@ async fn handle(State(catalog): State<Arc<Catalog>>, request: Request) -> Respon
     }
     let status = catalog.apply(&commit);
     answer(status, json!({"error": {"message": "requirement failed"}}))
+}
+
+fn no_rows() -> Value {
+    json!({
+        "format-version": 2, "table-uuid": "u", "location": "s3://lake/t",
+        "last-sequence-number": 0, "last-updated-ms": 1, "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "n", "required": false, "type": "long"}]}],
+        "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+        "properties": {}, "current-snapshot-id": null, "snapshots": []
+    })
 }
 
 pub(crate) struct Env {
@@ -215,14 +303,8 @@ impl Env {
 
     pub(crate) async fn empty() -> Self {
         let catalog = Arc::new(Catalog {
-            metadata: Mutex::new(json!({
-                "format-version": 2, "table-uuid": "u", "location": "s3://lake/t",
-                "last-sequence-number": 0, "last-updated-ms": 1, "current-schema-id": 0,
-                "schemas": [{"type": "struct", "schema-id": 0, "fields": [
-                    {"id": 1, "name": "n", "required": false, "type": "long"}]}],
-                "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
-                "properties": {}, "current-snapshot-id": null, "snapshots": []
-            })),
+            metadata: Mutex::new(no_rows()),
+            staging: Mutex::default(),
             faults: Mutex::default(),
             late: Mutex::default(),
             commits: Mutex::default(),
@@ -246,12 +328,35 @@ impl Env {
         }
     }
 
+    /// A catalog without the table.
+    pub(crate) async fn without_table() -> Self {
+        let env = Self::empty().await;
+        *env.catalog.metadata.lock().unwrap() = Value::Null;
+        env
+    }
+
+    pub(crate) fn table(&self) -> Value {
+        self.catalog.metadata.lock().unwrap().clone()
+    }
+
+    pub(crate) fn answer_staging(&self, status: u16, body: Value) {
+        *self.catalog.staging.lock().unwrap() = Some((status, body));
+    }
+
+    /// Creates the table with one file of two rows.
+    async fn create(&self) -> CommitOutcome {
+        let mut staged = no_rows();
+        staged["table-uuid"] = "staged".into();
+        let staged = serde_json::from_value(staged).unwrap();
+        self.write(staged, "ctas", true).await
+    }
+
     /// Changes the table's metadata, as another engine would.
     pub(crate) fn set(&self, field: &str, value: Value) {
         self.catalog.metadata.lock().unwrap()[field] = value;
     }
 
-    fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
+    pub(crate) fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
         self.catalog.faults.lock().unwrap().extend(faults);
     }
 
@@ -266,6 +371,10 @@ impl Env {
     }
 
     async fn append_to(&self, base: TableState, query_id: &str) -> CommitOutcome {
+        self.write(base, query_id, false).await
+    }
+
+    async fn write(&self, base: TableState, query_id: &str, creates: bool) -> CommitOutcome {
         let files = [NewDataFile {
             file_path: format!("s3://lake/t/data/{query_id}.parquet"),
             record_count: 2,
@@ -280,7 +389,10 @@ impl Env {
             query_id,
             files: &files,
         };
-        append.commit(base).await
+        match creates {
+            true => append.create(base).await,
+            false => append.commit(base).await,
+        }
     }
 
     pub(crate) fn snapshots(&self) -> Vec<Value> {
@@ -361,7 +473,19 @@ fn committed(outcome: &CommitOutcome) -> bool {
 fn refused(outcome: CommitOutcome, reason: &str) {
     match outcome {
         CommitOutcome::NotCommitted(e) => {
+            assert!(!matches!(e, ConnectorError::WriteConflict(_)), "{e}");
             let message = e.to_string();
+            assert!(message.contains(reason), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Other writers were first: the statement can be run again.
+#[track_caller]
+fn lost(outcome: CommitOutcome, reason: &str) {
+    match outcome {
+        CommitOutcome::NotCommitted(ConnectorError::WriteConflict(message)) => {
             assert!(message.contains(reason), "{message}");
         }
         other => panic!("{other:?}"),
@@ -476,6 +600,24 @@ async fn another_commit_is_built_upon() {
 }
 
 #[tokio::test]
+async fn the_branch_keeps_how_long_its_snapshots_live() {
+    let env = Env::new().await;
+    let main = json!({"type": "branch", "snapshot-id": 1, "min-snapshots-to-keep": 3,
+                      "max-snapshot-age-ms": 5, "max-ref-age-ms": 7});
+    env.set(
+        "refs",
+        json!({"main": main, "audit": {"type": "tag", "snapshot-id": 1}}),
+    );
+    assert!(committed(&env.append("q").await));
+    let commits = env.catalog.commits.lock().unwrap();
+    let mut expected = main.clone();
+    expected["action"] = "set-snapshot-ref".into();
+    expected["ref-name"] = "main".into();
+    expected["snapshot-id"] = env.table()["current-snapshot-id"].clone();
+    assert_eq!(commits[0]["updates"][1], expected);
+}
+
+#[tokio::test]
 async fn files_that_no_longer_fit_are_not_committed() {
     for (field, reason) in [
         ("current-schema-id", "schema has changed"),
@@ -484,10 +626,29 @@ async fn files_that_no_longer_fit_are_not_committed() {
     ] {
         let env = Env::new().await;
         env.fail([Fault::Changed(field)]);
-        refused(env.append("a").await, reason);
+        lost(env.append("a").await, reason);
         assert_eq!(env.rows_of().await, names(&["seed"]));
         env.no_file_left_over().await;
     }
+}
+
+/// `ALTER TABLE` makes no snapshot.
+#[tokio::test]
+async fn an_altered_table_is_a_conflict() {
+    let env = Env::new().await;
+    env.fail([Fault::Altered("current-schema-id")]);
+    lost(env.append("a").await, "schema has changed");
+    assert_eq!(env.requests(), 1);
+    env.no_file_left_over().await;
+}
+
+#[tokio::test]
+async fn losing_to_other_writers_again_and_again_is_a_conflict() {
+    let env = Env::new().await;
+    env.fail([const { Fault::Overtaken }; 5]);
+    lost(env.append("a").await, "HTTP 409");
+    assert_eq!(env.requests(), 5);
+    env.no_file_left_over().await;
 }
 
 #[tokio::test]
@@ -676,7 +837,7 @@ async fn a_history_with_a_gap_leaves_the_outcome_open() {
 }
 
 #[tokio::test]
-async fn a_table_that_cannot_be_appended_to_is_refused_first() {
+async fn a_table_that_does_not_fit_the_files_is_refused_first() {
     let env = Env::new().await;
     env.set("format-version", json!(3));
     refused(env.append("a").await, "format version 3");
@@ -686,7 +847,7 @@ async fn a_table_that_cannot_be_appended_to_is_refused_first() {
         "partition-specs",
         json!([{"spec-id": 0, "fields": [field]}]),
     );
-    refused(env.append("a").await, "partitioned");
+    refused(env.append("a").await, "0 partition values");
     assert_eq!(env.requests(), 0);
     env.no_file_left_over().await;
 }
@@ -741,4 +902,131 @@ async fn concurrent_writers_lose_and_repeat_nothing() {
         }
     }
     assert!(successes >= STATEMENTS, "{successes}");
+}
+
+#[tokio::test]
+async fn a_new_table_comes_with_its_rows() {
+    let env = Env::without_table().await;
+    assert!(matches!(env.create().await, CommitOutcome::Committed));
+    assert_eq!(env.table()["table-uuid"], "staged");
+    assert_eq!(env.rows_of().await, BTreeSet::from(["ctas".to_owned()]));
+    assert_eq!(env.snapshots()[0]["summary"]["total-records"], "2");
+    env.no_file_left_over().await;
+}
+
+#[tokio::test]
+async fn an_open_outcome_of_a_create_is_settled_by_the_uuid() {
+    for (fault, requests) in [
+        (
+            Fault::Status {
+                applied: true,
+                status: 504,
+            },
+            1,
+        ),
+        (Fault::Disconnect { applied: true }, 1),
+        (Fault::Timeout { applied: true }, 1),
+        (
+            Fault::Status {
+                applied: false,
+                status: 504,
+            },
+            2,
+        ),
+        (
+            Fault::Status {
+                applied: false,
+                status: 429,
+            },
+            2,
+        ),
+        (Fault::Disconnect { applied: false }, 2),
+        // Applied just before the second request, which then conflicts.
+        (Fault::Late(504), 2),
+    ] {
+        let env = Env::without_table().await;
+        env.fail([fault]);
+        let outcome = env.create().await;
+        assert!(
+            matches!(outcome, CommitOutcome::Committed),
+            "{fault:?}: {outcome:?}"
+        );
+        assert_eq!(env.requests(), requests, "{fault:?}");
+        assert_eq!(env.rows_of().await, BTreeSet::from(["ctas".to_owned()]));
+        env.no_file_left_over().await;
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_was_taken_meanwhile_is_a_conflict() {
+    // The other table came first; the request for ours fails, or gets no
+    // answer.
+    for faults in [
+        vec![],
+        vec![Fault::Status {
+            applied: false,
+            status: 504,
+        }],
+    ] {
+        let env = Env::empty().await;
+        env.fail(faults);
+        let outcome = env.create().await;
+        let CommitOutcome::NotCommitted(e) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(matches!(e, ConnectorError::TableAlreadyExists(_)), "{e}");
+        assert_eq!(env.table()["table-uuid"], "u");
+        assert!(env.stored().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_create_that_fails_leaves_no_table() {
+    let refused = Fault::Status {
+        applied: false,
+        status: 403,
+    };
+    let env = Env::without_table().await;
+    env.fail([refused]);
+    let outcome = env.create().await;
+    assert!(
+        matches!(outcome, CommitOutcome::NotCommitted(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(env.requests(), 1);
+    assert!(env.table().is_null());
+    assert!(env.stored().await.is_empty());
+
+    // Nothing says whether the first one is still on its way.
+    let env = Env::without_table().await;
+    env.fail(
+        [Fault::Status {
+            applied: false,
+            status: 504,
+        }; 10],
+    );
+    let outcome = env.create().await;
+    let CommitOutcome::Unknown(e) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(e.to_string().contains("with the UUID staged"), "{e}");
+    assert_eq!(env.stored().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_conflict_of_a_create_decides_nothing_until_the_table_is_seen() {
+    for loads in [vec![404], vec![500; 10], vec![403; 10]] {
+        let env = Env::without_table().await;
+        env.fail([Fault::Status {
+            applied: true,
+            status: 409,
+        }]);
+        env.catalog.loads.lock().unwrap().extend(&loads);
+        let outcome = env.create().await;
+        assert!(
+            matches!(outcome, CommitOutcome::Unknown(_)),
+            "{loads:?}: {outcome:?}"
+        );
+        env.no_file_left_over().await;
+    }
 }

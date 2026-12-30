@@ -154,6 +154,10 @@ const QUERIES: &[&str] = &[
      percentile_disc(0.5) WITHIN GROUP (ORDER BY s), \
      percentile_cont(0.25) WITHIN GROUP (ORDER BY n DESC) \
      FROM t GROUP BY k",
+    // One kept row with text, sketches, and joined text.
+    "SELECT k, max_by(s, concat(s, '!')), min_by(n, s) IS NULL, arbitrary(k), \
+     approx_percentile(n, 0.5), approx_percentile(f, 0.9), count_if(b), \
+     listagg(s, ',') WITHIN GROUP (ORDER BY s) FROM t GROUP BY k",
     // Two keys, both nullable.
     "SELECT k, b, max(s), count(*), sum(n) FROM t GROUP BY k, b",
 ];

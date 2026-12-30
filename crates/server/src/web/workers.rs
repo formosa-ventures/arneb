@@ -472,7 +472,9 @@ pub(super) fn routes() -> Router<WebState> {
 #[cfg(test)]
 mod tests {
     use axum::http::{Method, StatusCode};
-    use serde_json::{json, Value};
+    #[cfg(unix)]
+    use serde_json::json;
+    use serde_json::Value;
 
     use super::*;
     use crate::web::v2::tests::{basic, call, web_state, with_authz};

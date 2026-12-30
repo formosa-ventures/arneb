@@ -27,7 +27,7 @@ use chrono::format::{Item, Parsed, StrftimeItems};
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime};
 
 use super::args::{
-    cast_result, check_arity, constant_str, float64, int64, invalid, timestamp_us,
+    cast_result, cast_to, check_arity, constant_str, float64, int64, invalid, timestamp_us,
     timestamp_us_type, utf8,
 };
 use super::registry::ScalarFunction;
@@ -133,12 +133,7 @@ fn is_date_like(dt: &ArrowDataType) -> bool {
 /// Normalise a DATE-ish argument (DATE, TIMESTAMP, VARCHAR, NULL) to
 /// `Date32`.
 fn date32(arr: &ArrayRef, name: &str) -> Result<Date32Array, ExecutionError> {
-    let casted = if arr.data_type() == &ArrowDataType::Date32 {
-        arr.clone()
-    } else {
-        arrow::compute::cast(arr, &ArrowDataType::Date32)
-            .map_err(|e| invalid(format!("{name}: cannot convert argument to DATE: {e}")))?
-    };
+    let casted = cast_to(arr, &ArrowDataType::Date32, name)?;
     Ok(casted
         .as_any()
         .downcast_ref::<Date32Array>()

@@ -92,7 +92,7 @@ an audit record
 | Local files | Parquet, CSV, NDJSON | Registered as tables, or read directly by path. See [File Connector](/connectors/file), [Reading Files](/sql/files) |
 | S3, GCS, Azure | Parquet, CSV, NDJSON | S3-compatible stores (MinIO, RustFS, LocalStack) included. See [Object Store](/connectors/object-store) |
 | Hive Metastore | Parquet, ORC | HMS 4.x; partitioned tables read the partitions registered in HMS. See [Hive](/connectors/hive) |
-| Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot; `INSERT` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
+| Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot; `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
@@ -100,7 +100,7 @@ an audit record
 
 ## Current status
 
-The latest release is **v0.3.7** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
+The latest release is **v0.3.8** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

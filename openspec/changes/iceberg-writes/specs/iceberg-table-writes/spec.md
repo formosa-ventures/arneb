@@ -22,6 +22,32 @@ Before writing any file, the system SHALL refuse a table whose format version is
 - **WHEN** an `INSERT` targets a table with a `struct` column
 - **THEN** it SHALL fail with an error that names the column, and no file SHALL be written
 
+### Requirement: Write to partitioned tables
+`INSERT INTO` SHALL accept tables partitioned by `identity`, `bucket`, `truncate`, `year`, `month`, `day` and `hour`. Every file SHALL have rows of one partition, and its partition values SHALL be those of the Iceberg specification. The number of open files SHALL be bounded.
+
+#### Scenario: Same partitions as Trino
+- **WHEN** Arneb and Trino insert the same rows into two tables with the same partitioning
+- **THEN** the partition values and their row counts SHALL be equal
+
+#### Scenario: Rows that jump between too many partitions
+- **WHEN** closed partitions keep getting more rows, beyond a fixed number of times
+- **THEN** the statement SHALL fail, leave the table unchanged and suggest an `ORDER BY`
+
+#### Scenario: Unknown transform
+- **WHEN** a table is partitioned by a transform Arneb does not know
+- **THEN** the `INSERT` SHALL fail before it writes a file
+
+### Requirement: Create and drop tables
+`CREATE TABLE` without a query SHALL create an empty table with the given types and `NOT NULL` columns. `DROP TABLE` SHALL remove a table from the catalog without asking it to purge the files. Both SHALL use a name only as the catalog lists it.
+
+#### Scenario: Options that would be left out
+- **WHEN** `CREATE TABLE` has a `WITH` clause or partitions
+- **THEN** it SHALL fail and create nothing
+
+#### Scenario: The answer to a drop is lost
+- **WHEN** the catalog does not answer a `DROP TABLE` and still has the table afterwards
+- **THEN** the statement SHALL fail, say that the outcome is unknown, and SHALL NOT send the request again
+
 ### Requirement: Column statistics never exclude a matching row
 Column bounds written to a manifest SHALL contain every value of the column in the file. A bound that cannot be computed SHALL be left out.
 
@@ -43,6 +69,10 @@ Every commit request of a statement SHALL carry the same snapshot ID and require
 #### Scenario: Schema changed meanwhile
 - **WHEN** the table's schema changes between the start of an `INSERT` and its commit
 - **THEN** the statement SHALL fail and leave the table unchanged
+
+#### Scenario: Snapshot retention of the branch
+- **WHEN** `main` has retention settings of its own
+- **THEN** an append SHALL keep them
 
 ### Requirement: Never delete files that may be committed
 The system SHALL delete only files the statement wrote, and only when it knows they are not part of the table.

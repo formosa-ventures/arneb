@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
+use arrow::compute::{cast_with_options, CastOptions};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit, DECIMAL128_MAX_PRECISION};
 use futures::Stream;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -128,8 +129,15 @@ pub async fn open_named_parquet_builder(
 ///
 /// Everything that needs a file's Arrow types opens it here, so that they
 /// agree on them. They are the types the parquet crate derives, except that
-/// an INT96 timestamp is read as microseconds: as nanoseconds, the crate's
-/// choice, a date outside 1677 to 2262 wraps around to another date.
+///
+/// - an INT96 timestamp is read as microseconds: as nanoseconds, the crate's
+///   choice, a date outside 1677 to 2262 wraps around to another date;
+/// - text, bytes and decimals have one layout each, `Utf8`, `Binary` and
+///   `Decimal128` (up to 38 digits), whether the writer had them as large,
+///   view or dictionary arrays, or as decimals of another width.
+///
+/// Types with no SQL type of their own are left for [`SplitStream`] to
+/// convert (see [`sql_type`]).
 pub(crate) async fn parquet_builder(
     store: &Arc<dyn ObjectStore>,
     meta: ObjectMeta,
@@ -137,7 +145,7 @@ pub(crate) async fn parquet_builder(
     let mut reader =
         ParquetObjectReader::new(store.clone(), meta.location).with_file_size(meta.size);
     let mut metadata = ArrowReaderMetadata::load_async(&mut reader, Default::default()).await?;
-    if let Some(schema) = int96_as_micros(&metadata) {
+    if let Some(schema) = read_schema(&metadata) {
         // From the footer already read, not from the file.
         metadata = ArrowReaderMetadata::try_new(
             metadata.metadata().clone(),
@@ -149,58 +157,142 @@ pub(crate) async fn parquet_builder(
     ))
 }
 
-/// The file's Arrow schema with its INT96 columns, nested ones included, as
-/// microseconds, or `None` when the file has no INT96 column.
-fn int96_as_micros(metadata: &ArrowReaderMetadata) -> Option<SchemaRef> {
-    let columns = metadata.parquet_schema().columns();
-    if !columns
-        .iter()
-        .any(|c| c.physical_type() == PhysicalType::INT96)
-    {
-        return None;
-    }
+/// The Arrow schema to read the file with, or `None` when it is the one the
+/// parquet crate derives.
+fn read_schema(metadata: &ArrowReaderMetadata) -> Option<SchemaRef> {
     let schema = metadata.schema();
-    let mut leaves = columns.iter().map(|c| c.physical_type());
+    let mut leaves = metadata
+        .parquet_schema()
+        .columns()
+        .iter()
+        .map(|c| c.physical_type());
     let fields: Vec<FieldRef> = schema
         .fields()
         .iter()
-        .map(|f| int96_field_as_micros(f, &mut leaves))
+        .map(|f| read_field(f, &mut leaves))
         .collect();
+    if schema.fields().iter().eq(&fields) {
+        return None;
+    }
     Some(Arc::new(Schema::new_with_metadata(
         fields,
         schema.metadata().clone(),
     )))
 }
 
-/// [`int96_as_micros`] for one field. `leaves` holds the physical types of
-/// the Parquet columns from this field on: a nested Arrow type has one leaf
-/// for each of its Parquet columns, in the same order.
-fn int96_field_as_micros(
-    field: &FieldRef,
-    leaves: &mut impl Iterator<Item = PhysicalType>,
-) -> FieldRef {
-    let data_type = match field.data_type() {
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| int96_field_as_micros(f, leaves))
-                .collect(),
-        ),
-        DataType::List(f) => DataType::List(int96_field_as_micros(f, leaves)),
-        DataType::LargeList(f) => DataType::LargeList(int96_field_as_micros(f, leaves)),
-        DataType::ListView(f) => DataType::ListView(int96_field_as_micros(f, leaves)),
-        DataType::LargeListView(f) => DataType::LargeListView(int96_field_as_micros(f, leaves)),
-        DataType::FixedSizeList(f, n) => {
-            DataType::FixedSizeList(int96_field_as_micros(f, leaves), *n)
-        }
-        DataType::Map(f, sorted) => DataType::Map(int96_field_as_micros(f, leaves), *sorted),
-        leaf => match (leaves.next(), leaf) {
-            (Some(PhysicalType::INT96), DataType::Timestamp(TimeUnit::Nanosecond, tz)) => {
-                DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+/// [`read_schema`] for one field. `leaves` holds the physical types of the
+/// Parquet columns from this field on: a nested Arrow type has one leaf for
+/// each of its Parquet columns, in the same order.
+fn read_field(field: &FieldRef, leaves: &mut impl Iterator<Item = PhysicalType>) -> FieldRef {
+    let data_type =
+        map_children(field.data_type(), &mut |f| read_field(f, leaves)).unwrap_or_else(|| {
+            match (leaves.next(), field.data_type()) {
+                (Some(PhysicalType::INT96), DataType::Timestamp(TimeUnit::Nanosecond, tz)) => {
+                    DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+                }
+                (_, leaf) => plain_layout(leaf),
             }
-            _ => return field.clone(),
-        },
+        });
+    with_type(field, data_type)
+}
+
+/// The layout the engine has for the values of a leaf.
+fn plain_layout(leaf: &DataType) -> DataType {
+    match leaf {
+        DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
+        DataType::LargeBinary | DataType::BinaryView => DataType::Binary,
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) => DataType::Decimal128(*p, *s),
+        DataType::Decimal256(p, s) if *p <= DECIMAL128_MAX_PRECISION => {
+            DataType::Decimal128(*p, *s)
+        }
+        DataType::Dictionary(_, values) => plain_layout(values),
+        other => other.clone(),
+    }
+}
+
+/// The type the engine has for a file column of type `data_type`: the type
+/// itself, or for one SQL has no counterpart of, a type that holds all its
+/// values. A type that has neither is returned as it is.
+pub fn sql_type(data_type: &DataType) -> DataType {
+    let mut child = |f: &FieldRef| with_type(f, sql_type(f.data_type()));
+    match map_children(data_type, &mut child).unwrap_or_else(|| data_type.clone()) {
+        DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt32 => DataType::Int64,
+        DataType::UInt64 => DataType::Decimal128(20, 0),
+        DataType::Float16 => DataType::Float32,
+        // Days, counted in milliseconds.
+        DataType::Date64 => DataType::Date32,
+        DataType::FixedSizeBinary(_) => DataType::Binary,
+        DataType::LargeList(f) | DataType::FixedSizeList(f, _) => DataType::List(f),
+        other => other,
+    }
+}
+
+/// Fails when a scan reads a column of a type the engine has no counterpart
+/// of. The table lists such a column as text (see
+/// [`crate::file::parquet_columns`]), so that queries on the other columns
+/// work. `ctx`'s columns are the table's; `root_of` gives their file column.
+pub(crate) fn check_columns_read(
+    file_schema: &arrow::datatypes::Schema,
+    file: &dyn fmt::Display,
+    ctx: &arneb_execution::ScanContext,
+    columns: usize,
+    root_of: &dyn Fn(usize) -> Option<usize>,
+) -> Result<(), ExecutionError> {
+    let mut read: Vec<usize> = match &ctx.projection {
+        Some(projection) => projection.clone(),
+        None => (0..columns).collect(),
     };
+    // A filter can drop every row before the column itself is read.
+    let filtered = std::cell::RefCell::new(Vec::new());
+    for filter in &ctx.filters {
+        let _ = crate::scan_adapter::remap_filter(filter, &|i| {
+            filtered.borrow_mut().push(i);
+            Some(i)
+        });
+    }
+    read.append(&mut filtered.into_inner());
+    read.extend(ctx.dynamic_filter_domains.iter().map(|d| d.column_index));
+    for field in read
+        .into_iter()
+        .filter_map(root_of)
+        .filter_map(|root| file_schema.fields().get(root))
+    {
+        if arneb_common::types::DataType::try_from(sql_type(field.data_type())).is_err() {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "column '{}' of '{file}' has the type {}, which cannot be read; \
+                 a query that does not use the column works",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `data_type` with `f` of each child field, or `None` when it is no nested
+/// type.
+fn map_children(
+    data_type: &DataType,
+    f: &mut dyn FnMut(&FieldRef) -> FieldRef,
+) -> Option<DataType> {
+    Some(match data_type {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(f).collect()),
+        DataType::List(child) => DataType::List(f(child)),
+        DataType::LargeList(child) => DataType::LargeList(f(child)),
+        DataType::ListView(child) => DataType::ListView(f(child)),
+        DataType::LargeListView(child) => DataType::LargeListView(f(child)),
+        DataType::FixedSizeList(child, n) => DataType::FixedSizeList(f(child), *n),
+        DataType::Map(child, sorted) => DataType::Map(f(child), *sorted),
+        _ => return None,
+    })
+}
+
+fn with_type(field: &FieldRef, data_type: DataType) -> FieldRef {
+    if field.data_type() == &data_type {
+        return Arc::clone(field);
+    }
     Arc::new(field.as_ref().clone().with_data_type(data_type))
 }
 
@@ -259,8 +351,7 @@ pub fn build_split_stream_without_rows(
     splits_per_file: usize,
     deleted_rows: &[u64],
 ) -> Result<SplitStream, ExecutionError> {
-    let (filters, dynamic_domains) =
-        roots_to_leaves(builder.parquet_schema(), filters, dynamic_domains);
+    let (filters, dynamic_domains) = roots_to_leaves(&builder, filters, dynamic_domains);
     let (filters, dynamic_domains) = (&filters[..], &dynamic_domains[..]);
     let total_rows: usize = builder
         .metadata()
@@ -375,9 +466,10 @@ pub struct SplitStream {
 
 /// How to get a projection from the reader's batches when they do not have
 /// it already: the reader returns the columns it reads in the file's order,
-/// each once.
+/// each once, and of the file's types.
 struct ColumnOrder {
-    /// The projected columns, in the order asked for.
+    /// The projected columns, in the order asked for, each of its
+    /// [`sql_type`].
     schema: SchemaRef,
     /// Where each of them is in the reader's batches.
     positions: Vec<usize>,
@@ -388,22 +480,42 @@ impl SplitStream {
         reader: ParquetRecordBatchStream<ParquetObjectReader>,
         projection_roots: Option<&[usize]>,
     ) -> Result<Self, ParquetError> {
-        let order = match projection_roots {
+        let positions: Option<Vec<usize>> = match projection_roots {
             // By position, since a file can have two columns of one name.
             Some(roots) if !roots.is_sorted_by(|a, b| a < b) => {
                 let mut read = roots.to_vec();
                 read.sort_unstable();
                 read.dedup();
-                let positions: Vec<usize> = roots
-                    .iter()
-                    .map(|root| read.partition_point(|r| r < root))
-                    .collect();
-                let schema = Arc::new(reader.schema().project(&positions)?);
-                Some(ColumnOrder { schema, positions })
+                Some(
+                    roots
+                        .iter()
+                        .map(|root| read.partition_point(|r| r < root))
+                        .collect(),
+                )
             }
             _ => None,
         };
-        Ok(Self { reader, order })
+        let read = reader.schema();
+        let converts = read
+            .fields()
+            .iter()
+            .any(|f| &sql_type(f.data_type()) != f.data_type());
+        if positions.is_none() && !converts {
+            return Ok(Self {
+                reader,
+                order: None,
+            });
+        }
+        let positions = positions.unwrap_or_else(|| (0..read.fields().len()).collect());
+        let fields: Vec<FieldRef> = positions
+            .iter()
+            .map(|&i| with_type(&read.fields()[i], sql_type(read.field(i).data_type())))
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(fields, read.metadata().clone()));
+        Ok(Self {
+            reader,
+            order: Some(ColumnOrder { schema, positions }),
+        })
     }
 
     /// The schema of the batches.
@@ -425,8 +537,21 @@ impl Stream for SplitStream {
                 let columns = order
                     .positions
                     .iter()
-                    .map(|&i| batch.column(i).clone())
-                    .collect();
+                    .zip(order.schema.fields())
+                    .map(|(&i, field)| {
+                        let column = batch.column(i);
+                        if column.data_type() == field.data_type() {
+                            return Ok(Arc::clone(column));
+                        }
+                        // The target holds every value; an error, not a NULL,
+                        // if one ever did not fit.
+                        let strict = CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        };
+                        cast_with_options(column, field.data_type(), &strict)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let batch = RecordBatch::try_new(order.schema.clone(), columns)?;
                 Poll::Ready(Some(Ok(batch)))
             }
@@ -441,18 +566,23 @@ impl Stream for SplitStream {
 ///
 /// Root and leaf indices differ as soon as a nested column (a struct or a
 /// map, which have several leaves) comes before the filtered one. A filter
-/// or domain on a nested root, or on a column the file does not have, is
-/// dropped: it still runs above the scan, which is what keeps this safe.
-pub fn roots_to_leaves(
-    schema: &parquet::schema::types::SchemaDescriptor,
+/// or domain on a nested root, on a column the file does not have, or on one
+/// that is converted after it is read (see [`sql_type`]: its values and
+/// statistics are not of the filter's type) is dropped: it still runs above
+/// the scan, which is what keeps this safe.
+fn roots_to_leaves(
+    builder: &ParquetRecordBatchStreamBuilder<ParquetObjectReader>,
     filters: &[PlanExpr],
     dynamic_domains: &[arneb_execution::DynamicFilterDomain],
 ) -> (Vec<PlanExpr>, Vec<arneb_execution::DynamicFilterDomain>) {
+    let schema = builder.parquet_schema();
+    let fields = builder.schema().fields();
     let roots = schema.root_schema().get_fields();
     let mut leaf_by_root: Vec<Option<usize>> = vec![None; roots.len()];
     for leaf in 0..schema.num_columns() {
         let root = schema.get_column_root_idx(leaf);
-        if roots[root].is_primitive() {
+        let data_type = fields[root].data_type();
+        if roots[root].is_primitive() && &sql_type(data_type) == data_type {
             leaf_by_root[root] = Some(leaf);
         }
     }

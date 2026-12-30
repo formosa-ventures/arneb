@@ -611,7 +611,6 @@ fn main() -> Result<()> {
     // the tokio runtime. A runtime decay-set purges all arenas and races
     // with concurrent allocation on the worker threads, which SIGSEGVs
     // intermittently. See configure_jemalloc_decay's doc comment.
-    #[cfg(not(target_env = "msvc"))]
     configure_jemalloc_decay();
 
     // Flight is served on its own small runtime (#244), so query operators
@@ -905,10 +904,17 @@ async fn run(
         let file_factory = Arc::new(FileConnectorFactory::new(file_storage_registry.clone()));
 
         for (table, format, schema) in file_tables {
-            if let Err(e) = file_factory
-                .register_table(&table.name, &table.path, format, schema)
-                .await
-            {
+            let registered = match format {
+                TableFormat::File(format) => {
+                    file_factory
+                        .register_table(&table.name, &table.path, format, schema)
+                        .await
+                }
+                TableFormat::Delta => {
+                    register_delta_table(&file_factory, &file_storage_registry, table)
+                }
+            };
+            if let Err(e) = registered {
                 tracing::warn!(
                     table = %table.name,
                     path = %table.path,
@@ -2673,23 +2679,46 @@ impl std::fmt::Debug for PreparedState {
     }
 }
 
+/// The `format` of a `[[tables]]` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableFormat {
+    /// One file.
+    File(FileFormat),
+    /// A Delta Lake table's directory.
+    Delta,
+}
+
 /// A `[[tables]]` entry, its format and, for CSV, its columns.
 type FileTable<'a> = (
     &'a config::TableConfig,
-    FileFormat,
+    TableFormat,
     Option<Vec<arneb_common::types::ColumnInfo>>,
 );
 
+/// Registers a Delta table by its path alone. Every query reads its log
+/// anew, so one that is not there yet, or that cannot be read now, is
+/// registered too, and a query on it says why.
+fn register_delta_table(
+    factory: &FileConnectorFactory,
+    storage: &Arc<StorageRegistry>,
+    table: &config::TableConfig,
+) -> Result<(), arneb_common::error::ConnectorError> {
+    let delta = arneb_delta::DeltaTable::new(storage.clone(), &table.path)?;
+    factory.register_format_table(&table.name, Arc::new(delta));
+    Ok(())
+}
+
 /// Each `[[tables]]` entry with its format and, for CSV, its schema. An
-/// unsupported format, a CSV table without a schema or a bad column type
-/// refuses the start; checked before the state store is written.
+/// unsupported format, a CSV table without a schema, a Delta table with one
+/// or a bad column type refuses the start; checked before the state store is written.
 fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>>> {
     tables
         .iter()
         .map(|table| {
             let format = match table.format.as_str() {
-                "csv" => FileFormat::Csv,
-                "parquet" => FileFormat::Parquet,
+                "csv" => TableFormat::File(FileFormat::Csv),
+                "parquet" => TableFormat::File(FileFormat::Parquet),
+                "delta" => TableFormat::Delta,
                 other => bail!(
                     "unsupported table format '{}' for table '{}'",
                     other,
@@ -2697,7 +2726,7 @@ fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>
                 ),
             };
             let schema = match format {
-                FileFormat::Csv => {
+                TableFormat::File(FileFormat::Csv) => {
                     let col_schemas = table.schema.as_ref().with_context(|| {
                         format!("CSV table '{}' requires an explicit schema", table.name)
                     })?;
@@ -2719,7 +2748,16 @@ fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>
                         .collect();
                     Some(columns?)
                 }
-                FileFormat::Parquet => None,
+                TableFormat::File(FileFormat::Parquet) => None,
+                TableFormat::Delta => {
+                    if table.schema.is_some() {
+                        bail!(
+                            "Delta table '{}' takes no schema: its log has one",
+                            table.name
+                        );
+                    }
+                    None
+                }
             };
             Ok((table, format, schema))
         })
@@ -3138,10 +3176,12 @@ mod tests {
         let ok = tables(
             "[[tables]]\nname = \"a\"\npath = \"/a.parquet\"\nformat = \"parquet\"\n\
              [[tables]]\nname = \"b\"\npath = \"/b.csv\"\nformat = \"csv\"\n\
-             schema = [{name = \"x\", type = \"int64\"}]",
+             schema = [{name = \"x\", type = \"int64\"}]\n\
+             [[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"",
         );
         let parsed = parse_file_tables(&ok).unwrap();
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[2].1, TableFormat::Delta);
         assert!(parsed[0].2.is_none() && parsed[1].2.as_ref().unwrap().len() == 1);
         for (bad, says) in [
             (
@@ -3151,6 +3191,11 @@ mod tests {
             (
                 "[[tables]]\nname = \"b\"\npath = \"/b\"\nformat = \"csv\"",
                 "requires an explicit schema",
+            ),
+            (
+                "[[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"\n\
+                 schema = [{name = \"x\", type = \"int64\"}]",
+                "takes no schema",
             ),
             (
                 "[[tables]]\nname = \"b\"\npath = \"/b\"\nformat = \"csv\"\n\

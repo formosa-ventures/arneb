@@ -58,8 +58,10 @@ pub struct QueryPlanner<'a> {
     /// when resolving an unqualified table name. Single-part names beat
     /// the catalog so the CTE shadows any same-named base table inside its
     /// scope. Scoping is enforced via snapshot-restore around each
-    /// `plan_query` call.
-    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
+    /// `plan_query` call. `None` is a `WITH RECURSIVE` query while its own
+    /// text is planned, where its name may not be read: recursion is not
+    /// supported, and a table of that name is not what the name means.
+    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<LogicalPlan>>>>,
     /// How much the statement's plan has been copied. See
     /// [`Self::copy_plan`]. Shared with the planners of the views the
     /// statement reads.
@@ -662,6 +664,7 @@ impl<'a> QueryPlanner<'a> {
             .map_err(|e| match e {
                 CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
                 CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                 _ => PlanError::TableNotFound(table.to_string()),
             })?;
         let target = table_provider.schema();
@@ -860,6 +863,12 @@ impl<'a> QueryPlanner<'a> {
         let saved_ctes = self.cte_plans.lock().unwrap().clone();
 
         for cte in &query.ctes {
+            if cte.recursive {
+                self.cte_plans
+                    .lock()
+                    .unwrap()
+                    .insert(cte.name.clone(), None);
+            }
             let cte_plan = self.plan_query(&cte.query).await?;
             // Apply column aliases by wrapping the CTE plan in a
             // projection that renames the output columns to match the
@@ -906,7 +915,7 @@ impl<'a> QueryPlanner<'a> {
             self.cte_plans
                 .lock()
                 .unwrap()
-                .insert(cte.name.clone(), Arc::new(cte_plan));
+                .insert(cte.name.clone(), Some(Arc::new(cte_plan)));
         }
 
         check_set_operation_depth(&query.body)?;
@@ -2712,6 +2721,14 @@ impl<'a> QueryPlanner<'a> {
                 if name.catalog.is_none() && name.schema.is_none() {
                     let cte_plan = self.cte_plans.lock().unwrap().get(&name.table).cloned();
                     if let Some(plan) = cte_plan {
+                        let plan = plan.ok_or_else(|| PlanError::UnsupportedExpression {
+                            message: format!(
+                                "WITH RECURSIVE: `{}` reads itself, and recursive queries are \
+                                 not supported",
+                                name.table
+                            ),
+                            location: None,
+                        })?;
                         let plan = self.copy_plan(&plan)?;
                         let plan = apply_table_column_aliases(
                             plan,
@@ -2732,6 +2749,7 @@ impl<'a> QueryPlanner<'a> {
                         // An outage is neither a missing table nor an
                         // engine bug.
                         CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                        CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                         _ => PlanError::TableNotFound(name.to_string()),
                     };
                 let name = &self
@@ -3074,6 +3092,7 @@ impl<'a> QueryPlanner<'a> {
                         ctx.columns.iter().map(|(_, col)| col.clone()).collect();
                     check_percentile_call(name, &plan_args, &schema, node_span)?;
                 }
+                let keeps_one_row = check_common_aggregate(name, &plan_args, *distinct, ctx, node_span)?;
                 let approx_distinct = name.eq_ignore_ascii_case("APPROX_DISTINCT");
                 if approx_distinct {
                     check_approx_distinct_call(&plan_args, node_span)?;
@@ -3081,8 +3100,9 @@ impl<'a> QueryPlanner<'a> {
                 Ok(PlanExpr::Function {
                     name: name.clone(),
                     args: plan_args,
-                    // DISTINCT changes nothing for a count of distinct values.
-                    distinct: *distinct && !approx_distinct,
+                    // DISTINCT changes nothing for a count of distinct values
+                    // or for one kept row.
+                    distinct: *distinct && !approx_distinct && !keeps_one_row,
                     order_by: plan_order_by,
                     span: node_span,
                 })
@@ -3501,8 +3521,9 @@ impl<'a> QueryPlanner<'a> {
             return Ok(None);
         }
 
-        // Folding leaves unary signs intact. Apply each minus separately
-        // because even a double negation can overflow on i64::MIN.
+        // Folding leaves the signs of a cast (`-(1::SMALLINT)`) and of an
+        // overflow (`-` of i64::MIN). Apply each minus separately because
+        // even a double negation can overflow.
         let mut expr = &folded;
         let mut negations = 0;
 
@@ -3567,6 +3588,11 @@ fn is_aggregate_function(name: &str) -> bool {
             | "BOOL_OR"
             | "BOOL_AND"
             | "ARRAY_AGG"
+            | "MAX_BY"
+            | "MIN_BY"
+            | "ARBITRARY"
+            | "ANY_VALUE"
+            | "APPROX_PERCENTILE"
             | "PERCENTILE_CONT"
             | "PERCENTILE_DISC"
             | "STDDEV_SAMP"
@@ -5533,15 +5559,14 @@ fn session_literal(
     })
 }
 
-/// The column name PostgreSQL gives an unaliased niladic session function
-/// (`current_catalog`, `current_database()`, ...) that the planner folds to
-/// a literal: the function's name, not the literal's text.
+/// PostgreSQL uses the function name as the column label for unaliased
+/// session functions, whether folded to a literal or evaluated at runtime.
 fn session_function_name(expr: &ast::Expr) -> Option<String> {
     let ast::Expr::Function { name, args, .. } = expr else {
         return None;
     };
     let lower = name.to_ascii_lowercase();
-    let folds = args.is_empty()
+    let is_session_function = args.is_empty()
         && matches!(
             lower.as_str(),
             "current_catalog"
@@ -5550,8 +5575,9 @@ fn session_function_name(expr: &ast::Expr) -> Option<String> {
                 | "current_user"
                 | "session_user"
                 | "current_role"
+                | "version"
         );
-    folds.then_some(lower)
+    is_session_function.then_some(lower)
 }
 
 /// The object kind `__has_privilege` checks for a privilege function.
@@ -5863,19 +5889,7 @@ fn check_percentile_call(
             location,
         });
     };
-    let value = match fraction {
-        PlanExpr::Literal { value, .. } => scalar_as_f64(value),
-        PlanExpr::UnaryOp {
-            op: ast::UnaryOp::Minus,
-            expr,
-            ..
-        } => match &**expr {
-            PlanExpr::Literal { value, .. } => scalar_as_f64(value).map(|v| -v),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(value) = value else {
+    let Some(value) = constant_number(fraction) else {
         return Err(PlanError::InvalidExpression {
             message: format!("{name} requires a constant numeric fraction"),
             location,
@@ -5887,29 +5901,137 @@ fn check_percentile_call(
             location,
         });
     }
-    if name.eq_ignore_ascii_case("PERCENTILE_CONT") {
-        let numeric = match plan_expr_type(key, schema) {
-            None => true,
-            Some(t) => matches!(
-                t,
-                DataType::Null
-                    | DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float32
-                    | DataType::Float64
-                    | DataType::Decimal128 { .. }
-            ),
-        };
-        if !numeric {
-            return Err(PlanError::InvalidExpression {
-                message: format!("{name} requires a numeric WITHIN GROUP expression"),
-                location,
-            });
-        }
+    if name.eq_ignore_ascii_case("PERCENTILE_CONT") && !is_numeric_or_untyped(key, schema) {
+        return Err(PlanError::InvalidExpression {
+            message: format!("{name} requires a numeric WITHIN GROUP expression"),
+            location,
+        });
     }
     Ok(())
+}
+
+/// A numeric literal, negated or not.
+fn constant_number(expr: &PlanExpr) -> Option<f64> {
+    match expr {
+        PlanExpr::Literal { value, .. } => scalar_as_f64(value),
+        PlanExpr::UnaryOp {
+            op: ast::UnaryOp::Minus,
+            expr,
+            ..
+        } => match &**expr {
+            PlanExpr::Literal { value, .. } => scalar_as_f64(value).map(|v| -v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_numeric_or_untyped(expr: &PlanExpr, schema: &[ColumnInfo]) -> bool {
+    match plan_expr_type(expr, schema) {
+        None => true,
+        Some(t) => matches!(
+            t,
+            DataType::Null
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal128 { .. }
+        ),
+    }
+}
+
+/// Validates `max_by`, `min_by`, `arbitrary`, `approx_percentile` and
+/// `array_join`. True for an aggregate that returns the value of one row.
+fn check_common_aggregate(
+    name: &str,
+    args: &[PlanExpr],
+    distinct: bool,
+    ctx: &PlanningContext,
+    span: Option<arneb_sql_parser::Span>,
+) -> Result<bool, PlanError> {
+    let invalid = |message: String| {
+        Err(PlanError::InvalidExpression {
+            message,
+            location: span.map(|s| s.start),
+        })
+    };
+    let upper = name.to_ascii_uppercase();
+    let schema = || -> Vec<ColumnInfo> { ctx.columns.iter().map(|(_, c)| c.clone()).collect() };
+    let wildcard = args.iter().any(|a| matches!(a, PlanExpr::Wildcard));
+    match upper.as_str() {
+        "ARBITRARY" | "ANY_VALUE" => match args {
+            [_] if !wildcard => Ok(true),
+            _ => invalid(format!("{name} takes one argument")),
+        },
+        "MAX_BY" | "MIN_BY" => {
+            let [_, key] = args else {
+                return invalid(format!(
+                    "{name} takes two arguments: the value to return and the key to compare"
+                ));
+            };
+            if wildcard {
+                return invalid(format!("{name}(*) is not a function"));
+            }
+            match plan_expr_type(key, &schema()) {
+                Some(t @ (DataType::Json | DataType::List(_))) => {
+                    invalid(format!("{name} cannot compare keys of type {t}"))
+                }
+                _ => Ok(true),
+            }
+        }
+        "APPROX_PERCENTILE" => {
+            let [value, fraction] = args else {
+                return invalid(format!(
+                    "{name} takes two arguments: the value and the percentile \
+                     (weights and an accuracy are not supported)"
+                ));
+            };
+            if distinct {
+                return invalid(format!("{name}(DISTINCT ...) is not supported"));
+            }
+            match constant_number(fraction) {
+                None => {
+                    return invalid(format!(
+                        "the percentile of {name} must be a constant number (one call per \
+                         percentile: arrays are not supported)"
+                    ))
+                }
+                Some(f) if !(0.0..=1.0).contains(&f) => {
+                    return invalid("Percentile must be between 0 and 1".to_string())
+                }
+                Some(_) => {}
+            }
+            if wildcard || !is_numeric_or_untyped(value, &schema()) {
+                return invalid(format!("{name} requires a numeric value"));
+            }
+            Ok(false)
+        }
+        "ARRAY_JOIN" => {
+            if !(2..=3).contains(&args.len()) {
+                return invalid(format!(
+                    "{name} takes an array, a delimiter and an optional text for NULL"
+                ));
+            }
+            let text = match plan_expr_type(&args[0], &schema()) {
+                None | Some(DataType::Null) => true,
+                Some(DataType::List(t)) => matches!(
+                    *t,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Char(_) | DataType::Null
+                ),
+                Some(_) => false,
+            };
+            if !text {
+                return invalid(
+                    "array_join and listagg take VARCHAR values only: cast them first".to_string(),
+                );
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Lowest maximum standard error `approx_distinct` accepts, as in Trino.
@@ -8211,6 +8333,120 @@ mod tests {
             };
             Ok((reference, Arc::new(SizedFiles)))
         }
+    }
+
+    #[tokio::test]
+    async fn describe_infers_parameter_types_from_other_operands() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog).for_describe();
+
+        for (sql, expected) in [
+            (
+                "SELECT id FROM users WHERE id IN ($1, $2)",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "DELETE FROM users WHERE id IN ($1, $2)",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "SELECT id FROM users WHERE age BETWEEN $1 AND $2",
+                vec![DataType::Int32; 2],
+            ),
+            (
+                "SELECT $1 IN (id, age), $2 BETWEEN id AND 3 FROM users",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "SELECT CASE id WHEN $1 THEN $2 ELSE name END FROM users",
+                vec![DataType::Int64, DataType::Utf8],
+            ),
+            (
+                "SELECT greatest(id, $1), least($2, id), coalesce(id, $3) FROM users",
+                vec![DataType::Int64; 3],
+            ),
+            (
+                "SELECT id, name FROM users UNION ALL SELECT $1, $2",
+                vec![DataType::Int64, DataType::Utf8],
+            ),
+            (
+                "SELECT $1 INTERSECT SELECT id FROM users",
+                vec![DataType::Int64],
+            ),
+            ("VALUES ($1), (2)", vec![DataType::Int64]),
+            ("SELECT $1 IN ($2) AND $1 = 1", vec![DataType::Int64; 2]),
+            ("SELECT $1 = 1 AND $1 IN ($2)", vec![DataType::Int64; 2]),
+            (
+                "SELECT $1 IN ($2) AND $2 IN ($1) AND $2 = 1",
+                vec![DataType::Int64; 2],
+            ),
+            (
+                "SELECT $1 IN ($2) AND $2 IN ($3) AND $3 = 1",
+                vec![DataType::Int64; 3],
+            ),
+            (
+                "SELECT id = ANY(ARRAY[$1, 3]) FROM users",
+                vec![DataType::Int64],
+            ),
+            ("SELECT (ARRAY[10, 20])[$1]", vec![DataType::Int64]),
+            (
+                "SELECT name IN ($1, $1, NULL) FROM users",
+                vec![DataType::Utf8],
+            ),
+        ] {
+            let stmt = arneb_sql_parser::parse(sql).unwrap();
+            let (_, ctx) = planner
+                .plan_statement_with_context(&stmt)
+                .await
+                .unwrap_or_else(|e: PlanError| panic!("{sql}: {e}"));
+
+            assert_eq!(ctx.param_types, (1..).zip(expected).collect(), "{sql}");
+            assert!(ctx.defaulted_params.is_empty(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_defaults_stay_with_linked_parameters() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog).for_describe();
+        let stmt =
+            arneb_sql_parser::parse("SELECT -$1, $1 IN ($2), $2 IN ($3), $4 IN ($5)").unwrap();
+
+        let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+
+        for index in 1..=3 {
+            assert!(
+                matches!(ctx.param_types[&index], DataType::Decimal128 { .. }),
+                "${index}"
+            );
+        }
+
+        assert_eq!(ctx.param_types[&4], DataType::Utf8);
+        assert_eq!(ctx.param_types[&5], DataType::Utf8);
+    }
+
+    #[tokio::test]
+    async fn repeated_parameters_combine_constraints_before_defaulting() {
+        let catalog = test_catalog();
+        let planner = QueryPlanner::new(&catalog).for_describe();
+
+        let stmt =
+            arneb_sql_parser::parse("SELECT -$1, age IN ($1, $2), id BETWEEN $1 AND $2 FROM users")
+                .unwrap();
+        let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+
+        assert_eq!(ctx.param_types[&1], DataType::Int64);
+        assert_eq!(ctx.param_types[&2], DataType::Int64);
+        assert!(ctx.defaulted_params.is_empty());
+
+        let stmt =
+            arneb_sql_parser::parse("SELECT id IN ($1, $2), name BETWEEN $1 AND $2 FROM users")
+                .unwrap();
+
+        assert!(matches!(
+            planner.plan_statement_with_context(&stmt).await,
+            Err(PlanError::ParameterTypeConflict { .. })
+        ));
     }
 
     #[tokio::test]

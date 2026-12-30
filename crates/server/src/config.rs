@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use arneb_common::types::DataType;
 use arneb_common::ServerConfig;
 use arneb_connectors::{CloudStorageConfig, S3StorageConfig};
+use arneb_postgresql::SslMode;
 use arneb_protocol::{AuthMethod, PgwireTlsMode, ScramVerifier, UserCredentials};
 use serde::{Deserialize, Serialize};
 
@@ -2001,7 +2002,7 @@ pub struct CatalogConfig {
     /// Maximum splits per table (default 16).
     pub max_splits: Option<usize>,
     /// Execute eligible aggregates in the remote database (default true;
-    /// postgresql and mysql).
+    /// postgresql, mysql and clickhouse).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
     /// Execute eligible ordered limits in the remote database (default
@@ -2022,6 +2023,15 @@ pub struct CatalogConfig {
     /// A dynamic-filter `IN` list longer than this is pushed as a range
     /// (default 1000).
     pub domain_compaction_threshold: Option<usize>,
+    /// TLS to the database: `disable`, `prefer` (default), `require`,
+    /// `verify-ca` (postgresql only) or `verify-full` (postgresql and
+    /// mysql; a clickhouse `https://` URL is always verified).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssl_mode: Option<String>,
+    /// PEM file with the CA certificates a verifying `ssl_mode` trusts
+    /// instead of the system's. Every node reads its own copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssl_root_cert: Option<PathBuf>,
 }
 
 impl CatalogConfig {
@@ -2142,7 +2152,20 @@ impl CatalogConfig {
             );
             c.domain_compaction_threshold = v;
         }
+        c.ssl_mode = self.parsed_ssl_mode()?;
+        c.ssl_root_cert = self.ssl_root_cert.clone();
+        c.validate_tls()
+            .map_err(|e| anyhow::anyhow!("catalog '{}': {e}", self.name))?;
         Ok(c)
+    }
+
+    /// `ssl_mode`, or an error naming the catalog.
+    fn parsed_ssl_mode(&self) -> Result<Option<SslMode>> {
+        self.ssl_mode
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("catalog '{}': {e}", self.name))
     }
 }
 
@@ -2216,6 +2239,10 @@ impl CatalogConfig {
             positive(v as u64, "domain_compaction_threshold")?;
             c.domain_compaction_threshold = v;
         }
+        c.ssl_mode = self.parsed_ssl_mode()?.unwrap_or_default();
+        c.ssl_root_cert = self.ssl_root_cert.clone();
+        c.validate_tls()
+            .map_err(|e| anyhow::anyhow!("catalog '{}': {e}", self.name))?;
         Ok(c)
     }
 }
@@ -2231,10 +2258,6 @@ impl CatalogConfig {
             (self.split_min_rows.is_some(), "split_min_rows"),
             (self.max_splits.is_some(), "max_splits"),
             (
-                self.aggregation_pushdown_enabled.is_some(),
-                "aggregation_pushdown_enabled",
-            ),
-            (
                 self.topn_pushdown_enabled.is_some(),
                 "topn_pushdown_enabled",
             ),
@@ -2246,6 +2269,8 @@ impl CatalogConfig {
                 self.unconstrained_numeric_scale.is_some(),
                 "unconstrained_numeric_scale",
             ),
+            (self.ssl_mode.is_some(), "ssl_mode"),
+            (self.ssl_root_cert.is_some(), "ssl_root_cert"),
         ] {
             anyhow::ensure!(
                 !set,
@@ -2275,6 +2300,9 @@ impl CatalogConfig {
         if let Some(v) = self.domain_compaction_threshold {
             positive(v as u64, "domain_compaction_threshold")?;
             c.domain_compaction_threshold = v;
+        }
+        if let Some(enabled) = self.aggregation_pushdown_enabled {
+            c.aggregation_pushdown_enabled = enabled;
         }
         Ok(c)
     }
@@ -4344,14 +4372,22 @@ metastore_uri = "127.0.0.1:9083"
             arneb_clickhouse::DEFAULT_POOL_WAIT_TIMEOUT_SECS
         );
         assert!(!format!("{c:?} {ch:?}").contains("hunter2"));
+        assert!(ch.aggregation_pushdown_enabled);
+        let off = catalog("aggregation_pushdown_enabled = false\n");
+        assert!(
+            !off.clickhouse_config()
+                .unwrap()
+                .aggregation_pushdown_enabled
+        );
 
         for (field, value) in [
             ("split_min_rows", "1"),
             ("max_splits", "1"),
-            ("aggregation_pushdown_enabled", "true"),
             ("topn_pushdown_enabled", "true"),
             ("join_pushdown_enabled", "false"),
             ("unconstrained_numeric_scale", "2"),
+            ("ssl_mode", "\"require\""),
+            ("ssl_root_cert", "\"/ca.pem\""),
             ("max_connections", "0"),
             ("pool_wait_timeout_secs", "0"),
         ] {
@@ -4368,6 +4404,47 @@ metastore_uri = "127.0.0.1:9083"
             .unwrap_err()
             .to_string()
             .contains("connection_url"));
+    }
+
+    #[test]
+    fn catalog_ssl_settings_reach_the_connectors() {
+        let catalog = |catalog_type: &str, extra: &str| -> CatalogConfig {
+            let parsed: CatalogConfig = toml::from_str(&format!(
+                "name = \"db\"\ntype = \"{catalog_type}\"\n\
+                 connection_url = \"{catalog_type}://h/db\"\n{extra}"
+            ))
+            .unwrap();
+            // As stored, and as sent to workers.
+            serde_json::from_value(serde_json::to_value(parsed).unwrap()).unwrap()
+        };
+        let verified = "ssl_mode = \"verify-full\"\nssl_root_cert = \"/ca.pem\"\n";
+        let pg = catalog("postgresql", verified).postgres_config().unwrap();
+        assert_eq!(pg.effective_ssl_mode(), SslMode::VerifyFull);
+        assert_eq!(pg.ssl_root_cert, Some(PathBuf::from("/ca.pem")));
+        let my = catalog("mysql", verified).mysql_config().unwrap();
+        assert_eq!(my.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(my.ssl_root_cert, Some(PathBuf::from("/ca.pem")));
+        let default = catalog("postgresql", "").postgres_config().unwrap();
+        assert_eq!(default.effective_ssl_mode(), SslMode::Prefer);
+        let default = catalog("mysql", "").mysql_config().unwrap();
+        assert_eq!(default.ssl_mode, SslMode::Prefer);
+
+        for bad in [
+            "ssl_mode = \"on\"\n",
+            "ssl_root_cert = \"/ca.pem\"\n",
+            "ssl_mode = \"require\"\nssl_root_cert = \"/ca.pem\"\n",
+        ] {
+            for e in [
+                catalog("postgresql", bad).postgres_config().err(),
+                catalog("mysql", bad).mysql_config().err(),
+            ] {
+                let e = e.expect(bad).to_string();
+                assert!(e.contains("catalog 'db'") && e.contains("ssl_"), "{e}");
+            }
+        }
+        let verify_ca = "ssl_mode = \"verify-ca\"\n";
+        assert!(catalog("postgresql", verify_ca).postgres_config().is_ok());
+        assert!(catalog("mysql", verify_ca).mysql_config().is_err());
     }
 
     #[test]

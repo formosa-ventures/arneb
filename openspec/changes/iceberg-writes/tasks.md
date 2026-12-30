@@ -38,27 +38,27 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 6. CREATE TABLE AS SELECT
 
-- [ ] 6.1 `stage-create`, type mapping, commit with `assert-create`
-- [ ] 6.2 Unknown outcome decided by table UUID; name conflicts
-- [ ] 6.3 Tests: a failed CTAS leaves no table; a catalog without `stage-create` gets a clear error
-- [ ] 6.4 Run the first version once against the production catalog chosen in Q4
+- [x] 6.1 `stage-create`, type mapping, commit with `assert-create`
+- [x] 6.2 Unknown outcome decided by table UUID; name conflicts
+- [x] 6.3 Tests: a failed CTAS leaves no table; a catalog without `stage-create` gets a clear error
+- [x] 6.4 Run the first version once against Polaris 1.10.0 and Lakekeeper 0.13.9, the candidates for Q4
 
 ## 7. Worker-side writes
 
-- [ ] 7.1 `TableWriter` plan node (`writes_data()` is true), fragmenter, worker execution
+- [ ] 7.1 `TableWriter` plan node (`writes_data()` is true), fragmenter with redistribution by partition, worker execution
 - [ ] 7.2 Fault tests that kill a worker; SF30 write numbers (Tier 3)
 
 ## 8. Partitioned tables
 
-- [ ] 8.1 Partition values for every transform the reader knows; partition summaries in the manifest list
-- [ ] 8.2 Bounded open files; redistribution by partition
-- [ ] 8.3 Avro partition schema for timestamps and decimals (D10)
-- [ ] 8.4 Tests: partition values equal Trino's
+- [x] 8.1 Partition values for every transform the reader knows; partition summaries in the manifest list
+- [x] 8.2 Bounded open files (redistribution by partition comes with the workers, section 7)
+- [x] 8.3 Avro partition schema for timestamps and decimals (D10)
+- [x] 8.4 Tests: partition values equal Trino's
 
 ## 9. CREATE TABLE and DROP TABLE
 
-- [ ] 9.1 Both over REST; drop the cached names on `DROP TABLE`
-- [ ] 9.2 Purge behavior as decided in Q3
+- [x] 9.1 Both over REST (the cached names may stay: a table that is gone is a 404 when it is loaded)
+- [x] 9.2 Purge behavior as decided in Q3
 
 ## 10. Hive Metastore
 

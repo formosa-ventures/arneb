@@ -1,0 +1,4 @@
+{"checkpointMetadata":{"version":2}}
+{"sidecar":{"path":"00000000000000000002.checkpoint.0000000001.0000000001.9a748fe5-f008-414b-8880-4034c4f38aaa.parquet","sizeInBytes":9862,"modificationTime":1798540585205}}
+{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["v2Checkpoint"],"writerFeatures":["v2Checkpoint","invariants","appendOnly"]}}
+{"metaData":{"id":"5055b360-b250-44dc-9c64-90e00a00e030","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{"delta.enableDeletionVectors":"false","delta.checkpointPolicy":"v2","delta.checkpointInterval":"2"},"createdTime":1798540583733}}

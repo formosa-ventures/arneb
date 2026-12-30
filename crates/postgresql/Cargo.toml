@@ -20,10 +20,11 @@ deadpool-postgres.workspace = true
 futures.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "net", "io-util"] }
 arneb-engine = { path = "../engine" }
 tracing.workspace = true
 tracing-subscriber.workspace = true

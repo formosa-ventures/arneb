@@ -16,7 +16,7 @@ use arneb_execution::{
     scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
 };
 use arneb_planner::{
-    JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect, SrfKind,
+    JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect,
 };
 use arrow::array::{AsArray, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
@@ -775,26 +775,23 @@ pub(crate) fn pad_char_batch(
     RecordBatch::try_new(schema, columns).map_err(arrow_error)
 }
 
-/// `resolve_plan_subqueries` for a `ProjectSet`. Out of line so the
-/// recursive future stays small.
-async fn resolve_project_set_subqueries(
-    ctx: &ExecutionContext,
-    distributed_executor: Option<&dyn DistributedExecutor>,
-    input: LogicalPlan,
-    srfs: Vec<(SrfKind, PlanExpr)>,
-    schema: Vec<arneb_common::types::ColumnInfo>,
-) -> Result<LogicalPlan, ArnebError> {
-    let input = walk_plan_subqueries(ctx, distributed_executor, input).await?;
-    let mut resolved = Vec::with_capacity(srfs.len());
-    for (kind, expr) in srfs {
-        let expr = resolve_expr_subqueries_distributed(ctx, distributed_executor, expr).await?;
-        resolved.push((kind, expr));
-    }
-    Ok(LogicalPlan::rebuild_project_set(
-        Box::new(input),
-        resolved,
-        schema,
-    ))
+/// Resolves the scalar subqueries in the expressions `plan` itself
+/// evaluates, whatever the operator. Not those of its inputs.
+fn resolve_own_subqueries<'a>(
+    ctx: &'a ExecutionContext,
+    distributed_executor: Option<&'a dyn DistributedExecutor>,
+    mut plan: LogicalPlan,
+) -> BoxFuture<'a, Result<LogicalPlan, ArnebError>> {
+    Box::pin(async move {
+        for slot in plan.own_exprs_mut() {
+            if with_planning_stack(|| expr_subplans(slot).is_empty()) {
+                continue;
+            }
+            let expr = std::mem::replace(slot, PlanExpr::Wildcard);
+            *slot = resolve_expr_subqueries_distributed(ctx, distributed_executor, expr).await?;
+        }
+        Ok(plan)
+    })
 }
 
 tokio::task_local! {
@@ -849,11 +846,10 @@ async fn walk_plan_level(
     distributed_executor: Option<&dyn DistributedExecutor>,
     plan: LogicalPlan,
 ) -> Result<LogicalPlan, ArnebError> {
+    let plan = resolve_own_subqueries(ctx, distributed_executor, plan).await?;
     match plan {
         LogicalPlan::Filter { input, predicate } => {
             let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
-            let predicate =
-                resolve_expr_subqueries_distributed(ctx, distributed_executor, predicate).await?;
             Ok(LogicalPlan::Filter {
                 input: Box::new(input),
                 predicate,
@@ -865,15 +861,9 @@ async fn walk_plan_level(
             schema,
         } => {
             let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
-            let mut resolved = Vec::with_capacity(exprs.len());
-            for expr in exprs {
-                let r =
-                    resolve_expr_subqueries_distributed(ctx, distributed_executor, expr).await?;
-                resolved.push(r);
-            }
             Ok(LogicalPlan::Projection {
                 input: Box::new(input),
-                exprs: resolved,
+                exprs,
                 schema,
             })
         }
@@ -938,14 +928,12 @@ async fn walk_plan_level(
             srfs,
             schema,
         } => {
-            Box::pin(resolve_project_set_subqueries(
-                ctx,
-                distributed_executor,
-                *input,
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
+            Ok(LogicalPlan::rebuild_project_set(
+                Box::new(input),
                 srfs,
                 schema,
             ))
-            .await
         }
         LogicalPlan::UnionAll { inputs } => {
             let mut resolved = Vec::with_capacity(inputs.len());
@@ -1027,6 +1015,29 @@ async fn walk_plan_level(
                 right_key,
                 residual,
                 probe_side_filter_ids: Vec::new(),
+            })
+        }
+        LogicalPlan::Intersect { left, right } => {
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
+            Ok(LogicalPlan::Intersect {
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+        }
+        LogicalPlan::Except { left, right } => {
+            let left = walk_plan_subqueries(ctx, distributed_executor, *left).await?;
+            let right = walk_plan_subqueries(ctx, distributed_executor, *right).await?;
+            Ok(LogicalPlan::Except {
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+        }
+        LogicalPlan::AssignUniqueId { input, id_column } => {
+            let input = walk_plan_subqueries(ctx, distributed_executor, *input).await?;
+            Ok(LogicalPlan::AssignUniqueId {
+                input: Box::new(input),
+                id_column,
             })
         }
         // For other plan types, return as-is
@@ -1715,6 +1726,12 @@ async fn register_data_sources(
     registry: &ConnectorRegistry,
     ctx: &mut ExecutionContext,
 ) -> Result<(), ArnebError> {
+    // A scalar subquery inside an expression may read a table nothing else
+    // in the plan scans; without workers it runs locally and needs that
+    // table's data source too.
+    for subplan in plan.own_exprs().into_iter().flat_map(expr_subplans) {
+        register_data_sources(subplan, catalog_manager, registry, ctx).await?;
+    }
     match plan {
         LogicalPlan::TableScan {
             table,
@@ -1738,22 +1755,9 @@ async fn register_data_sources(
                 ctx.register_data_source(key, ds);
             }
         }
-        // A scalar subquery inside an expression may read a table nothing
-        // else in the plan scans; without workers it runs locally and needs
-        // that table's data source too.
-        LogicalPlan::Filter { input, predicate } => {
-            for subplan in expr_subplans(predicate) {
-                register_data_sources(subplan, catalog_manager, registry, ctx).await?;
-            }
-            register_data_sources(input, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::Projection { input, exprs, .. } => {
-            for subplan in exprs.iter().flat_map(expr_subplans) {
-                register_data_sources(subplan, catalog_manager, registry, ctx).await?;
-            }
-            register_data_sources(input, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::Sort { input, .. }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Explain { input, .. } => {
             register_data_sources(input, catalog_manager, registry, ctx).await?;
@@ -2092,6 +2096,70 @@ mod tests {
                 span: None,
             }
         );
+    }
+
+    /// Subqueries in the expressions of other operators go to the workers as
+    /// those of a filter do, so no worker is sent an unresolved one (#601).
+    #[tokio::test]
+    async fn distributed_prepass_resolves_the_expressions_of_every_operator() {
+        let subquery = || scalar_subquery(one_col_plan());
+        let schema = || vec![col("v", DataType::Int64)];
+        let input = || Box::new(one_col_plan());
+        let sort_key = || arneb_planner::SortExpr {
+            expr: subquery(),
+            asc: true,
+            nulls_first: false,
+        };
+        let plans = [
+            LogicalPlan::Aggregate {
+                input: input(),
+                group_by: vec![subquery()],
+                aggr_exprs: vec![subquery()],
+                schema: schema(),
+            },
+            LogicalPlan::Sort {
+                input: input(),
+                order_by: vec![sort_key()],
+            },
+            LogicalPlan::Join {
+                left: input(),
+                right: input(),
+                join_type: ast::JoinType::Inner,
+                condition: JoinCondition::On(subquery()),
+                dynamic_filter_ids: Vec::new(),
+            },
+            LogicalPlan::Intersect {
+                left: input(),
+                right: Box::new(LogicalPlan::Filter {
+                    input: input(),
+                    predicate: subquery(),
+                }),
+            },
+        ];
+        for plan in plans {
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "v",
+                    arrow::datatypes::DataType::Int64,
+                    true,
+                )])),
+                vec![Arc::new(Int64Array::from(vec![42]))],
+            )
+            .unwrap();
+            let executor = MockDistributedExecutor {
+                has_workers: true,
+                batches: vec![batch],
+                calls: AtomicUsize::new(0),
+            };
+            let resolved = resolve_plan_subqueries(&ExecutionContext::new(), Some(&executor), plan)
+                .await
+                .unwrap();
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1, "{resolved:?}");
+            assert!(
+                !format!("{resolved:?}").contains("ScalarSubquery"),
+                "{resolved:?}"
+            );
+        }
     }
 
     /// Asserts that `expr` is a NULL of type `data_type`: a NULL literal,

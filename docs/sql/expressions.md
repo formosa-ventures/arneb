@@ -217,6 +217,10 @@ the column a query returns is a `VARCHAR` without a length, and the length of a
 `CHAR 'ab'` is as long as its text; in a cast, `CHAR` without a length is
 `CHAR(1)`.
 
+An array cast converts each element by the same rules:
+`CAST(ARRAY[1.7, 2.5] AS INTEGER[])` is `{2,3}`. An element the target type
+cannot hold fails the cast of the whole array.
+
 A cast is evaluated only on the rows the result depends on, where Arneb can
 tell which those are: the right side of `AND` / `OR` sees only the rows the
 left side leaves open, and a `CASE` branch or later `COALESCE` argument only
@@ -275,6 +279,16 @@ expression LIKE pattern
 ```sql
 SELECT * FROM products WHERE name LIKE 'Widget%';
 SELECT * FROM users WHERE email LIKE '%@example.com';
+```
+
+## IS TRUE / IS FALSE / IS UNKNOWN
+
+`b IS [NOT] TRUE`, `b IS [NOT] FALSE` and `b IS [NOT] UNKNOWN` test a boolean
+and are never NULL: where `b` is NULL, `b IS TRUE` and `b IS FALSE` are false
+and `b IS UNKNOWN` is true.
+
+```sql
+SELECT * FROM users WHERE active IS NOT TRUE;   -- false or NULL
 ```
 
 ## IS NULL / IS NOT NULL
@@ -356,6 +370,14 @@ SELECT
     name,
     (SELECT AVG(score) FROM scores WHERE scores.user_id = users.id) AS avg_score
 FROM users;
+```
+
+One that does not refer to the outer query runs once, before the query, and can
+stand wherever an expression can: also in `ORDER BY`, `GROUP BY`, a join
+condition, and the arguments of aggregate and window functions.
+
+```sql
+SELECT sum(amount * (SELECT max(rate) FROM rates)) FROM payments;
 ```
 
 ### IN Subquery

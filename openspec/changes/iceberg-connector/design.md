@@ -75,6 +75,8 @@ The subset we need is small and stable across spec versions: metadata JSON and t
 
 ### 4. Scan planning
 
+*Changed since: `create_data_source` reads only the manifest list, whose counts number the files, and a manifest is read when the first of its files is scanned (`crates/iceberg/src/planning.rs`, #639). Files a manifest should not have fail the scan instead of the setup.*
+
 - Manifest list: skip manifests whose counts prove they're empty (`added == existing == 0`). Fetch the rest with `buffered(8)`, which keeps the order deterministic.
 - Entries with `status = DELETED` are tombstones and are skipped.
 - Delete manifests (`content = 1`), or data files with `content ≠ 0`, that have any live entry fail the query with `UnsupportedOperation`. The message names the kind (position or equality), the snapshot, an example file, and how to fix it (compact with `optimize` / `rewrite_data_files`). Checking entries instead of snapshot-summary counters means a table whose delete files were all compacted away reads normally.
@@ -90,6 +92,8 @@ For each data file, `FileColumnMap` reads the Parquet schema's root fields and t
 - **No field IDs in the file** (for example, a table migrated from Hive): the reader falls back to the `schema.name-mapping.default` property, and then to current column names.
 
 ### 6. No manifest-level file pruning (yet)
+
+*Changed since: files are pruned at scan time (#645), and so are whole manifests (#639). `create_data_source` does not get the filters, and one source serves every scan of the table in a query, so pruned files keep an empty scan partition; that way all nodes number the partitions alike.*
 
 Parquet row-group pruning and `RowFilter` pushdown already guarantee correctness and skip most of the I/O inside each file; what manifest pruning adds is skipping the footer read of files that can't match. That matters for tables with many small files, and it's a real follow-up, but it should be done **once in `plan_files`** (drop files from the planned list, so they don't become scan partitions at all), not per split at scan time. It needs single-value bound decoding for every type plus conservative handling of casts, floats, and truncated bounds, so it's worth its own change with its own benchmark.
 

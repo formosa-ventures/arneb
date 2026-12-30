@@ -359,6 +359,30 @@ async fn hidden_objects_are_absent() {
 }
 
 #[tokio::test]
+async fn psql_privileges_fallback_lists_relations() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let client = connect(pg_server(None).await).await;
+    let before = pg_catalog_fallbacks();
+
+    // Reduced from psql 16 \dp. The visitor sees pg_attribute in the
+    // SELECT list before pg_class in the outer FROM clause.
+    let relations = rows(
+        &client,
+        "SELECT c.relname, ARRAY(SELECT a.attacl FROM pg_catalog.pg_attribute a \
+                                 WHERE a.attrelid = c.oid) \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+    )
+    .await;
+
+    let mut names = column(&relations, 1);
+    names.sort_unstable();
+
+    assert_eq!(names, ["nation", "raw", "region"]);
+    assert_eq!(pg_catalog_fallbacks(), before + 1);
+}
+
+#[tokio::test]
 async fn catalog_errors_do_not_return_whole_tables() {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let client = connect(pg_server(None).await).await;
@@ -367,6 +391,7 @@ async fn catalog_errors_do_not_return_whole_tables() {
     for (sql, expected) in [
         ("SELECT nosuch FROM information_schema.tables", "42703"),
         ("SELECT nosuch FROM pg_catalog.pg_class", "42703"),
+        ("SELECT nosuch FROM pg_class", "42703"),
         (
             "SELECT n_name FROM nation WHERE n_name IN (SELECT table_name FROM information_schema.tables)",
             "42P01",
@@ -389,7 +414,25 @@ async fn catalog_errors_do_not_return_whole_tables() {
 }
 
 #[tokio::test]
-async fn catalog_writes_cannot_succeed_in_a_temporary_catalog() {
+async fn catalog_name_in_a_literal_does_not_redirect_ctas() {
+    let port = pg_server(None).await;
+    let writer = connect(port).await;
+
+    writer
+        .simple_query("CREATE TABLE names AS SELECT 'pg_class' AS a")
+        .await
+        .unwrap();
+
+    let reader = connect(port).await;
+
+    assert_eq!(
+        column(&rows(&reader, "SELECT a FROM names").await, 0),
+        ["pg_class"]
+    );
+}
+
+#[tokio::test]
+async fn catalog_snapshot_rejects_writes_without_fallback() {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let client = connect(pg_server(None).await).await;
     let before = pg_catalog_fallbacks();
@@ -418,7 +461,9 @@ async fn catalog_writes_cannot_succeed_in_a_temporary_catalog() {
     );
 
     let error = client.simple_query("SELECT * FROM copy").await.unwrap_err();
+
     assert_eq!(error.code().unwrap().code(), "42P01");
+
     assert!(!rows(&client, "SELECT relname FROM pg_class")
         .await
         .is_empty());
@@ -437,11 +482,16 @@ async fn runtime_query_snapshot_rejects_writes() {
         "CREATE TABLE copy AS SELECT query_id FROM system.runtime.queries",
         "INSERT INTO ids SELECT query_id FROM system.runtime.queries",
     ] {
-        let err = client.simple_query(sql).await.unwrap_err();
-        assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
+        for err in [
+            client.simple_query(sql).await.unwrap_err(),
+            client.execute(sql, &[]).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
+        }
     }
 
     let err = client.simple_query("SELECT * FROM copy").await.unwrap_err();
+
     assert_eq!(err.code().unwrap().code(), "42P01");
     assert_eq!(
         column(&rows(&client, "SELECT count(*) FROM ids").await, 0),
@@ -478,12 +528,14 @@ async fn dbeaver_table_list() {
 
     for row in &result {
         names.push(row.get::<_, &str>("relname"));
+
         assert_eq!(row.get::<_, Option<&str>>("relpartbound"), None);
         assert_eq!(row.get::<_, Option<&str>>("partition_expr"), None);
         assert_eq!(row.get::<_, Option<&str>>("partition_key"), None);
     }
 
     names.sort_unstable();
+
     assert_eq!(names, ["nation", "region"]);
     assert_eq!(pg_catalog_fallbacks(), before);
 }

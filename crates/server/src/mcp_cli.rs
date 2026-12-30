@@ -4,8 +4,9 @@
 //! Two modes:
 //! - **Local** (the default): an embedded engine over the data files and
 //!   directories given as arguments, served by the same tool handler as a
-//!   server's `/mcp`, so the tool names and schemas match. Statements that
-//!   write are refused unless `--allow-write`.
+//!   server's `/mcp`, so the tool names and schemas match. `--db` opens a
+//!   database on disk for its tables. Statements that write are refused
+//!   unless `--allow-write`.
 //! - **Proxy** (`--url`): relays each JSON-RPC message to a server's `/mcp`
 //!   with the bearer token from `ARNEB_TOKEN` or `--token-file`, so the
 //!   agent sees that server's tools, as its user.
@@ -31,9 +32,17 @@ pub(crate) struct McpArgs {
     #[arg(conflicts_with = "url")]
     paths: Vec<String>,
 
+    /// Open the database in this directory (as `arneb sql --db` makes), so
+    /// that tools see its tables and views. It must exist, unless
+    /// --allow-write, which creates it when nothing is there and keeps what
+    /// statements change. Without --allow-write, others may read the
+    /// database at the same time, but not write it. Local mode only.
+    #[arg(long, value_name = "DIR", conflicts_with = "url")]
+    db: Option<PathBuf>,
+
     /// Let tools run statements that write (CREATE TABLE, INSERT, DELETE,
-    /// DROP TABLE) on the in-memory tables, and COPY ... TO files under
-    /// the given paths. Local mode only.
+    /// DROP TABLE) on the tables in memory or in --db, and COPY ... TO files
+    /// under the given paths. Local mode only.
     #[arg(long, conflicts_with_all = ["read_only", "url"])]
     allow_write: bool,
 
@@ -144,7 +153,11 @@ async fn local(args: &McpArgs) -> Result<(), String> {
             args.paths.clone()
         });
     }
-    let conn = arneb::Connection::open_in_memory_with(options).map_err(|e| e.to_string())?;
+    let conn = match &args.db {
+        Some(dir) => arneb::Connection::open_with(dir, options),
+        None => arneb::Connection::open_in_memory_with(options),
+    }
+    .map_err(|e| e.to_string())?;
     for path in &args.paths {
         for file in data_files(path)? {
             crate::sql::register_file(&conn, &file).await?;

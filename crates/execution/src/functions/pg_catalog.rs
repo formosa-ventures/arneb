@@ -1,8 +1,8 @@
-//! PostgreSQL catalog functions for pgwire reflection, including the
-//! runtime regclass and privilege checks emitted by the planner.
+//! PostgreSQL catalog functions for pgwire reflection, including server
+//! settings, version, regclass conversions and privilege checks.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arneb_common::error::ExecutionError;
 use arneb_common::pg_oid;
@@ -46,6 +46,7 @@ pub(crate) fn all_pg_catalog_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(RegclassName),
         Arc::new(RegclassOid),
         Arc::new(HasPrivilegeFunction),
+        Arc::new(VersionFunction),
         Arc::new(CurrentSettingFunction),
         Arc::new(CurrentSchemasFunction),
         Arc::new(FormatFunction),
@@ -370,6 +371,42 @@ impl ScalarFunction for CurrentSchemasFunction {
     }
 }
 
+#[derive(Debug)]
+struct VersionFunction;
+
+impl ScalarFunction for VersionFunction {
+    fn name(&self) -> &str {
+        "VERSION"
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Utf8)
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        self.invoke(args, 1)
+    }
+
+    fn invoke(&self, args: &[ArrayRef], num_rows: usize) -> Result<ArrayRef, ExecutionError> {
+        // SQLAlchemy parses the PostgreSQL version prefix when connecting.
+        static VERSION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "PostgreSQL {} on {}-{} (Arneb {})",
+                pg_settings::SERVER_VERSION,
+                std::env::consts::ARCH,
+                std::env::consts::OS,
+                env!("CARGO_PKG_VERSION")
+            )
+        });
+
+        check_arity(self.name(), args, 0, 0)?;
+
+        let values = std::iter::repeat_n(VERSION.as_str(), num_rows);
+
+        Ok(Arc::new(StringArray::from_iter_values(values)))
+    }
+}
+
 /// `current_setting(name [, missing_ok])`: the value of a server setting
 /// ([`pg_settings::server_setting`], the table `SHOW` reads). An unknown
 /// name is PostgreSQL's error, or NULL with `missing_ok`. `search_path` is
@@ -628,6 +665,7 @@ fn pretty_size(bytes: i64) -> String {
     }
 
     let rounded = (magnitude + divisor / 2) / divisor;
+
     format!("{} {unit}", bytes.signum() * rounded as i64)
 }
 
@@ -987,6 +1025,27 @@ mod tests {
     }
 
     #[test]
+    fn version_matches_the_batch_length() {
+        let result = VersionFunction.evaluate(&[]).unwrap();
+        let strings = result.as_any().downcast_ref::<StringArray>().unwrap();
+
+        assert_eq!(strings.len(), 1);
+        assert!(strings
+            .value(0)
+            .ends_with(concat!("(Arneb ", env!("CARGO_PKG_VERSION"), ")")));
+
+        for count in [0, 3] {
+            let batch = VersionFunction.invoke(&[], count).unwrap();
+            let values = batch.as_any().downcast_ref::<StringArray>().unwrap();
+
+            assert_eq!(values.len(), count);
+            assert!(values
+                .iter()
+                .all(|value: Option<&str>| value == Some(strings.value(0))));
+        }
+    }
+
+    #[test]
     fn current_setting_reads_server_settings() {
         let names: ArrayRef = Arc::new(StringArray::from(vec![
             Some("default_table_access_method"),
@@ -1111,6 +1170,7 @@ mod tests {
     fn pg_size_pretty_rounds_at_unit_boundaries() {
         let registry = crate::functions::default_registry();
         let function = registry.get("pg_size_pretty").unwrap();
+
         let sizes = ints(&[
             Some(0),
             Some(10_239),
@@ -1142,6 +1202,7 @@ mod tests {
                 None,
             ]
         );
+
         assert!(function.evaluate(&[]).is_err());
     }
 

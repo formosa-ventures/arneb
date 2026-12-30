@@ -62,6 +62,9 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-mys
 docker compose up -d clickhouse                             # ClickHouse 26.8 on :8124 (HTTP) for the clickhouse connector
 docker compose run --rm clickhouse-tpch-seed                # TPC-H dims into clickhouse.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-clickhouse.toml  # hive facts + clickhouse dims (queries-mixed-clickhouse/)
+docker compose up -d sqlserver                              # SQL Server 2022 (amd64 image) on :1434 for the sqlserver connector
+docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sqlserver.tpch_mixed
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -224,6 +227,11 @@ crates/
 │                  # stream with its end marker), type mapping from system.columns,
 │                  # projection/filter/aggregate pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
+├── sqlserver/     # Read-only SQL Server catalog (`type = "sqlserver"`, one database) on
+│                  # arneb-rdbms: TDS through `tiberius`, discovery from `sys.*`, filters
+│                  # pushed with typed literals (no strings), PK splits, SNAPSHOT
+│                  # isolation if the database allows it. Live tests need
+│                  # ARNEB_TEST_SQLSERVER_URL (docker compose up -d sqlserver).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
@@ -359,7 +367,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.6: E6 first slice, databases on disk: `Connection::open(dir)`, `arneb.connect(database=)`, `arneb sql --db` (#574, refs #371); A5 finished: TS client (`clients/typescript`, private), Python remote client and handler query parameters checked against the OpenAPI document (#570, closes #381); C5 CLI packaging: release binaries (Linux: glibc 2.28), `install.sh`, Homebrew, `cargo binstall` (#569, #589); Helm chart on GHCR (#615); MySQL same-catalog join pushdown, off by default (#587); wrong results fixed: Parquet scan column order (#604), look-alike expressions (#596), subquery key types (#597), join under OR subqueries (#595), long IN lists (#606), window call coercion (#607), scalar subquery types (#609); `mod()` is `%` (#611); long operator chains (#612); set-operation state and channel batches on the pool (#568, #575); partial aggregate state bounded (#580); AVG over DECIMAL split across workers (#593); 1 MiB HTTP/2 frames between nodes (#613); macOS tests run daily in `macos.yml`, not on PRs (#616)
 - v0.3.7: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625); A6 read-only Arrow Flight SQL endpoint, off by default (#566, #675, #681); `.deb`/`.rpm` packages (#592) and Python wheels (#588) on each release; Iceberg REST catalogs (#642), v2 delete files (#643), file pruning (#645) and `INSERT`, off by default (#656, #664, #678, #686, #692; #640); Hive files skipped by partition filters (#641); ClickHouse connector (#662); views (#660), CUBE / GROUPING SETS (#658), LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTILE (#657), `FILTER (WHERE ...)` (#663, #688), JSON functions and `approx_distinct` (#661); `DISTINCT` aggregates and set operations spill (#620, #621), top-k for `ORDER BY ... LIMIT` (#618, #677); planner (#585, #628); wrong results fixed: Hive Parquet columns by name (#627), INT96 dates (#650), `VARCHAR(n)` casts (#648), `-0.0` (#654), NaN (#674), group keys past 4 GiB (#676), `random()` sort keys (#691); pgwire parameters (#577, #582, #679, #682, #683)
 - v0.3.8: Iceberg REST catalogs: `CREATE TABLE AS` (#694, refs #640; check with `scripts/iceberg-write-smoke.py`), branch retention settings kept and lost races as `40001` (#709), whole manifests skipped by partition summaries (#699, closes #639); Parquet columns of types SQL does not have (#718, refs #708; left: a file with a `time64` or `duration` column); `arneb mcp --db` (#706, refs #371); the embedded engine on Windows, built from source, tests in `windows.yml` (#717); scalar subqueries in every operator (#703); wrong values fixed: `INSERT` (#696) and array casts (#715) convert as `CAST`, CSV codes with leading zeros are text (#716), text that is no number is an error (#697); `CREATE TABLE` refuses the clauses it ignored (#713, breaking); zoned literals next to nanosecond columns (#714); Describe over `system.runtime.queries` (#701)
-- on main since v0.3.8, not released yet: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs; Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone)
+- on main since v0.3.8, not released yet: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs; Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone); read-only SQL Server connector (#635)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
 - later: the rest of E6 (compaction, #371), publishing the TS client
 

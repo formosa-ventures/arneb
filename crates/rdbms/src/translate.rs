@@ -43,6 +43,43 @@ pub struct Translation {
     pub dynamic_skipped: usize,
 }
 
+impl Translation {
+    /// Leaves to Arneb the conjuncts that nest parentheses deeper than
+    /// `max_depth` or would make the filters longer than `max_bytes`, for a
+    /// server that refuses such statements.
+    pub fn drop_oversized(&mut self, max_depth: usize, max_bytes: usize) {
+        let before = self.conjuncts.len();
+        let mut bytes = 0;
+        self.conjuncts.retain(|sql| {
+            let fits = nesting(sql) <= max_depth && bytes + sql.len() <= max_bytes;
+            if fits {
+                bytes += sql.len();
+            }
+            fits
+        });
+        if self.conjuncts.len() != before {
+            self.complete = false;
+        }
+    }
+}
+
+/// How deep `sql` nests parentheses (those inside strings count too, which
+/// only makes the answer larger).
+fn nesting(sql: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0);
+    for b in sql.bytes() {
+        match b {
+            b'(' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Default for [`TranslateOptions::compaction_threshold`].
 pub const DEFAULT_DOMAIN_COMPACTION_THRESHOLD: usize = 1000;
 
@@ -285,7 +322,7 @@ impl<'a> Ctx<'a> {
                     let sym = comparison_symbol(*op)?;
                     let (l, r) = self.operands(left, right)?;
                     let range = !matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
-                    if !comparable(&l, &r, range) {
+                    if !comparable(&l, &r, range) || !self.pushable_operator(&l, *op, &r) {
                         return None;
                     }
                     Some(format!("({} {sym} {})", l.sql, r.sql))
@@ -305,6 +342,9 @@ impl<'a> Ctx<'a> {
                     return None;
                 }
                 let col = self.column(expr)?;
+                if !self.dialect.pushable_comparison(col.column?, BinaryOp::Eq) {
+                    return None;
+                }
                 let mut items = Vec::with_capacity(list.len());
                 for item in list {
                     let lit = self.literal_for(&col, item)?;
@@ -326,6 +366,12 @@ impl<'a> Ctx<'a> {
                 ..
             } => {
                 let col = self.column(expr)?;
+                let remote = col.column?;
+                if !(self.dialect.pushable_comparison(remote, BinaryOp::GtEq)
+                    && self.dialect.pushable_comparison(remote, BinaryOp::LtEq))
+                {
+                    return None;
+                }
                 let lo = self.literal_for(&col, low)?;
                 let hi = self.literal_for(&col, high)?;
                 if !comparable(&col, &lo, true) || !comparable(&col, &hi, true) {
@@ -338,6 +384,16 @@ impl<'a> Ctx<'a> {
                 ))
             }
             _ => None,
+        }
+    }
+
+    /// Asks the dialect about a column compared with a literal. Two columns
+    /// were settled by [`Dialect::comparable_columns`].
+    fn pushable_operator(&self, left: &Operand<'_>, op: BinaryOp, right: &Operand<'_>) -> bool {
+        match (left.column, right.column) {
+            (Some(column), None) => self.dialect.pushable_comparison(column, op),
+            (None, Some(column)) => self.dialect.pushable_comparison(column, mirrored(op)),
+            _ => true,
         }
     }
 
@@ -455,6 +511,17 @@ fn widens_losslessly(from: &DataType, to: &DataType) -> bool {
     false
 }
 
+/// The operator that says the same with the operands swapped.
+fn mirrored(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        other => other,
+    }
+}
+
 fn comparison_symbol(op: BinaryOp) -> Option<&'static str> {
     Some(match op {
         BinaryOp::Eq => "=",
@@ -543,6 +610,23 @@ mod tests {
             distinct: false,
             span: None,
         }
+    }
+
+    #[test]
+    fn conjuncts_the_server_would_refuse_stay_local() {
+        let deep = format!("{}a = 1{}", "(".repeat(201), ")".repeat(201));
+        let long = format!("(a = '{}')", "x".repeat(1000));
+        let mut t = Translation {
+            conjuncts: vec!["(a = 1)".into(), deep, long, "((b) = (2))".into()],
+            complete: true,
+            ..Default::default()
+        };
+        t.drop_oversized(200, 1000);
+        assert_eq!(t.conjuncts, ["(a = 1)", "((b) = (2))"]);
+        assert!(!t.complete, "a LIMIT must not be pushed then");
+        t.complete = true;
+        t.drop_oversized(200, 1000);
+        assert!(t.complete);
     }
 
     #[test]

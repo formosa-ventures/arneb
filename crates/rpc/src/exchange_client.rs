@@ -247,18 +247,19 @@ impl ExchangeClient {
 
     /// Wrap a response so a transport break mid-stream (#139) reopens the
     /// ticket from the first row not yet delivered (`ticket:from_row`), so
-    /// the producer sends only the remainder. Only broadcast output can be
-    /// read again, and the resume rests on two producer-side contracts:
+    /// the producer sends only the remainder. Only broadcast output and
+    /// output that several stages read can be read again, and the resume
+    /// rests on two producer-side contracts:
     ///
-    /// - every `subscribe` of a `BroadcastOutputBuffer` replays the buffer
-    ///   from its first row, and `subscribe_from_row` skips exactly the
-    ///   rows already delivered;
-    /// - the task manager keeps a broadcast buffer registered while a
-    ///   stream is open on it, and for a grace period after the last one
-    ///   closed (#181), so the reopened ticket still finds it.
+    /// - every `subscribe` of a `BroadcastOutputBuffer` or a
+    ///   `SharedOutputBuffer` replays the same rows in the same order, and
+    ///   one from a row skips exactly the rows already delivered;
+    /// - the task manager keeps such a buffer registered while a stream is
+    ///   open on it, and for a grace period after the last one closed
+    ///   (#181), so the reopened ticket still finds it.
     ///
-    /// A partitioned ticket refuses the reopen, and the original error is
-    /// surfaced as before.
+    /// The ticket of an output with one reader refuses the reopen, and the
+    /// original error is surfaced as before.
     fn resumable(
         self,
         peer: FlightPeer,

@@ -12,7 +12,7 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL, MySQL and ClickHouse.**
+PostgreSQL, MySQL, ClickHouse and SQL Server.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -214,6 +214,8 @@ database in one statement*.
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
   with filter and aggregate pushdown.
+- **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
+  parallel key-range reads and, where the database allows it, snapshot isolation.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
@@ -383,7 +385,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server   (Arrow Flight)
 ```
 
 ```
@@ -405,6 +407,7 @@ crates/
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
 ├── clickhouse/      Read-only ClickHouse catalogs                         Phase 3
+├── sqlserver/       Read-only SQL Server catalogs                         Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)
 ├── arneb/           The embedding crate: no network listeners             Phase 3 (v0.3)

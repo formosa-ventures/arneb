@@ -1175,7 +1175,12 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 ast::Expr::Cast {
                     expr: Box::new(e),
                     length: varchar_length(&data_type),
-                    data_type: convert_data_type(data_type)?,
+                    data_type: match data_type {
+                        // Only here: no table can be created with JSON
+                        // columns.
+                        sp::DataType::JSON => DataType::Json,
+                        data_type => convert_data_type(data_type)?,
+                    },
                     span,
                 }
             };

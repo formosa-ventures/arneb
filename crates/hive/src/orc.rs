@@ -35,7 +35,7 @@ use orc_rust::{ArrowReaderBuilder, ArrowSchemaOptions, TimestampPrecision};
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
-use arneb_connectors::scan_adapter::{adapt_batch, ColumnSource};
+use arneb_connectors::scan_adapter::{adapt_batch, field_by_name, ColumnSource, ValueSource};
 
 /// Column layout of a Hive ACID (transactional) ORC data file.
 const ACID_COLUMNS: [&str; 6] = [
@@ -297,16 +297,20 @@ pub(crate) async fn scan(s: OrcScan<'_>) -> Result<SendableRecordBatchStream, Ex
             .data_type()
             .to_arrow_data_type_with_options(options.clone());
         let table_type: ArrowDataType = col.data_type.clone().into();
-        if !can_read_as(&file_type, &table_type) {
-            return Err(err(format!(
+        let source = ValueSource::checked(&file_type, &table_type, &field_by_name, &can_read_as);
+        let source = source.map_err(|_| {
+            err(format!(
                 "column '{}' has ORC type {} which cannot be read as the table type {}",
                 col.name,
                 file_cols[pos].data_type(),
                 col.data_type
-            )));
-        }
+            ))
+        })?;
         let rank = file_positions.binary_search(&pos).unwrap_or_default();
-        sources.push(ColumnSource::File(rank));
+        sources.push(match source {
+            ValueSource::Value => ColumnSource::File(rank),
+            nested => ColumnSource::Nested(rank, nested),
+        });
     }
 
     let stripes: Vec<(u64, u64)> = meta

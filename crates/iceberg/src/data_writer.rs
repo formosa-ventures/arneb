@@ -111,6 +111,7 @@ impl FileSchema {
                     IcebergType::Fixed(length) => i32::try_from(*length)
                         .ok()
                         .map(ArrowDataType::FixedSizeBinary),
+                    nested if nested.is_nested() => None,
                     other => other.to_arneb().map(ArrowDataType::from),
                 };
                 let data_type = data_type.ok_or_else(|| {

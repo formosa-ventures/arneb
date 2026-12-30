@@ -109,6 +109,8 @@ pub fn default_registry() -> FunctionRegistry {
 
     // Array functions.
     reg.register(super::array::array_join());
+    reg.register(super::array::map_keys());
+    reg.register(super::array::map_values());
 
     // JSON functions.
     for f in super::json::all_json_functions() {
@@ -469,6 +471,15 @@ mod tests {
                 "array_join",
                 vec![DataType::List(Box::new(s.clone())), s.clone()],
             ),
+            (
+                "map_keys",
+                vec![DataType::Map(Box::new(s.clone()), Box::new(i.clone()))],
+            ),
+            (
+                "map_values",
+                vec![DataType::Map(Box::new(s.clone()), Box::new(i.clone()))],
+            ),
+            ("map_keys", vec![DataType::Null]),
             ("json_parse", vec![s.clone()]),
             ("json_format", vec![DataType::Json]),
             ("__json_key", vec![DataType::Json]),

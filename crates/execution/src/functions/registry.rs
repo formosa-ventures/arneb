@@ -107,6 +107,9 @@ pub fn default_registry() -> FunctionRegistry {
         reg.register(f);
     }
 
+    // Array functions.
+    reg.register(super::array::array_join());
+
     // JSON functions.
     for f in super::json::all_json_functions() {
         reg.register(f);
@@ -320,6 +323,7 @@ mod tests {
         let cases: Vec<(&str, Vec<DataType>)> = vec![
             ("__single_row_check", vec![i.clone(), s.clone()]),
             ("__single_row_check", vec![i.clone(), dec.clone()]),
+            ("__is_distinct_from", vec![s.clone(), s.clone()]),
             ("__decimal_avg", vec![dec38.clone(), i.clone()]),
             ("greatest", vec![i32t.clone(), i.clone()]),
             ("least", vec![i.clone(), f.clone()]),
@@ -450,6 +454,10 @@ mod tests {
             ("json_extract", vec![s.clone(), s.clone()]),
             ("__json_extract", vec![DataType::Json, s.clone()]),
             ("json_extract_scalar", vec![s.clone(), s.clone()]),
+            (
+                "array_join",
+                vec![DataType::List(Box::new(s.clone())), s.clone()],
+            ),
             ("json_parse", vec![s.clone()]),
             ("json_format", vec![DataType::Json]),
             ("__json_key", vec![DataType::Json]),

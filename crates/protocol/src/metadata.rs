@@ -12,6 +12,7 @@ use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 
 use crate::encoding::datatype_to_pg_type;
+use pgwire::api::Type;
 
 /// Result from a metadata query.
 pub(crate) enum MetadataResponse {
@@ -83,6 +84,7 @@ fn pg_type_name(dt: &DataType) -> &'static str {
         DataType::Binary => "bytea",
         DataType::Date32 => "date",
         DataType::Timestamp { .. } => "timestamp",
+        _ if datatype_to_pg_type(dt) == Type::JSON => "json",
         _ => "text",
     }
 }

@@ -903,10 +903,22 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                     span,
                 })
             }
-            _ => Err(ParseError::UnsupportedFeature(format!(
-                "compound identifier with {} parts",
-                idents.len()
-            ))),
+            // More parts than a table's full name and a column: the others
+            // are fields of a struct column.
+            _ => {
+                let mut idents = idents;
+                let fields = idents.split_off(idents.len().min(4));
+                let _levels = Level::enter(fields.len())?;
+                let mut expr = convert_expr(sp::Expr::CompoundIdentifier(idents))?;
+                for field in fields {
+                    expr = ast::Expr::FieldAccess {
+                        expr: Box::new(expr),
+                        field: field.value,
+                        span,
+                    };
+                }
+                Ok(expr)
+            }
         },
         sp::Expr::Value(val_with_span) => {
             // Recognise extended-query protocol placeholders
@@ -1315,6 +1327,8 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
         sp::Expr::IsNotTrue(expr) => truth_test(*expr, false, false, span),
         sp::Expr::IsFalse(expr) => truth_test(*expr, true, true, span),
         sp::Expr::IsNotFalse(expr) => truth_test(*expr, true, false, span),
+        sp::Expr::IsDistinctFrom(left, right) => distinct_from(*left, *right, false, span),
+        sp::Expr::IsNotDistinctFrom(left, right) => distinct_from(*left, *right, true, span),
         sp::Expr::IsUnknown(expr) => Ok(ast::Expr::IsNull {
             expr: Box::new(convert_expr(*expr)?),
             span,
@@ -1446,6 +1460,60 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             "expression: {other}"
         ))),
     }
+}
+
+/// `left IS [NOT] DISTINCT FROM right`, a comparison that is never NULL:
+/// a call of `__is_distinct_from`, or a NULL test against a literal NULL.
+#[inline(never)]
+fn distinct_from(
+    left: sp::Expr,
+    right: sp::Expr,
+    negated: bool,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    let left = convert_expr(left)?;
+    let right = convert_expr(right)?;
+    let is_null = |expr: &ast::Expr| {
+        matches!(
+            expr,
+            ast::Expr::Literal {
+                value: ScalarValue::Null,
+                ..
+            }
+        )
+    };
+    let tested = match (is_null(&left), is_null(&right)) {
+        (_, true) => Some(left.clone()),
+        (true, false) => Some(right.clone()),
+        (false, false) => None,
+    };
+    if let Some(expr) = tested {
+        let expr = Box::new(expr);
+        return Ok(if negated {
+            ast::Expr::IsNull { expr, span }
+        } else {
+            ast::Expr::IsNotNull { expr, span }
+        });
+    }
+    let distinct = ast::Expr::Function {
+        order_by: vec![],
+        name: "__is_distinct_from".to_string(),
+        args: vec![
+            ast::FunctionArg::Unnamed(left),
+            ast::FunctionArg::Unnamed(right),
+        ],
+        distinct: false,
+        span,
+    };
+    Ok(if negated {
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOp::Not,
+            expr: Box::new(distinct),
+            span,
+        }
+    } else {
+        distinct
+    })
 }
 
 /// `expr IS [NOT] TRUE` and `expr IS [NOT] FALSE`, which are never NULL:
@@ -1784,7 +1852,7 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
     // `pg_catalog.` qualifier: PostgreSQL's search path always holds
     // pg_catalog, so clients qualify its functions freely.
     let parts: Vec<_> = func.name.0.iter().map(|p| p.as_ident()).collect();
-    let name = match parts.as_slice() {
+    let mut name = match parts.as_slice() {
         [Some(f)] => f.value.clone(),
         [Some(schema), Some(f)] if schema.value.eq_ignore_ascii_case("pg_catalog") => {
             f.value.clone()
@@ -1805,13 +1873,17 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
     // the aggregate's ORDER BY. Every other function refuses WITHIN GROUP.
     let is_ordered_set = matches!(name_upper.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC");
     let within_group = std::mem::take(&mut func.within_group);
-    if !within_group.is_empty() && !is_ordered_set {
+    let is_listagg = name_upper == "LISTAGG";
+    if !within_group.is_empty() && !is_ordered_set && !is_listagg {
         return Err(ParseError::UnsupportedFeature(format!(
             "WITHIN GROUP on {name}(...)"
         )));
     }
     if is_ordered_set {
         return convert_ordered_set_aggregate(func, name, within_group, span);
+    }
+    if is_listagg {
+        return convert_listagg(func, within_group, filter, span);
     }
 
     // Desugar COALESCE(a, b, ...) → CASE WHEN a IS NOT NULL THEN a WHEN b IS NOT NULL THEN b ... ELSE last END
@@ -2006,6 +2078,28 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
             "array_agg takes one argument".to_string(),
         ));
     }
+    // `count_if(b)` is `count(CASE WHEN b THEN 1 END)`.
+    if name_upper == "COUNT_IF" {
+        let condition = match (args.pop(), args.is_empty()) {
+            (Some(ast::FunctionArg::Unnamed(condition)), true) => condition,
+            _ => {
+                return Err(ParseError::InvalidSyntax(
+                    "count_if takes one argument".to_string(),
+                ))
+            }
+        };
+        args = vec![ast::FunctionArg::Unnamed(ast::Expr::Case {
+            operand: None,
+            conditions: vec![condition],
+            results: vec![ast::Expr::Literal {
+                value: ScalarValue::Int64(1),
+                span,
+            }],
+            else_result: None,
+            span,
+        })];
+        name = "COUNT".to_string();
+    }
     if let Some(condition) = filter {
         args = filtered_aggregate_args(&name, args, convert_expr(*condition)?, span)?;
     }
@@ -2077,6 +2171,13 @@ fn takes_filter(name_upper: &str) -> bool {
             | "BOOL_OR"
             | "ARRAY_AGG"
             | "APPROX_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "ARBITRARY"
+            | "ANY_VALUE"
+            | "COUNT_IF"
+            | "LISTAGG"
+            | "MAX_BY"
+            | "MIN_BY"
             | "STDDEV"
             | "STDDEV_SAMP"
             | "STDDEV_POP"
@@ -2117,11 +2218,21 @@ fn filtered_aggregate_args(
             vec![value, keep]
         }
         (Some(ast::FunctionArg::Unnamed(value)), error)
-            if name.eq_ignore_ascii_case("APPROX_DISTINCT") =>
+            if ["APPROX_DISTINCT", "APPROX_PERCENTILE"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
         {
-            // The planner checks the error and refuses further arguments.
+            // The planner checks the second argument and refuses more.
             let mut filtered = vec![case(value, None)];
             filtered.extend(error);
+            filtered.extend(args);
+            filtered
+        }
+        // A row with a NULL key is skipped.
+        (Some(value), Some(ast::FunctionArg::Unnamed(key)))
+            if name.eq_ignore_ascii_case("MAX_BY") || name.eq_ignore_ascii_case("MIN_BY") =>
+        {
+            let mut filtered = vec![value, case(key, None)];
             filtered.extend(args);
             filtered
         }
@@ -2328,6 +2439,116 @@ fn convert_ordered_set_aggregate(
         ],
         distinct: false,
         order_by: vec![key],
+        span,
+    })
+}
+
+/// `listagg(x [, sep]) WITHIN GROUP (ORDER BY ...)` is
+/// `array_join(array_agg(x ORDER BY ...) FILTER (WHERE x IS NOT NULL), sep)`.
+fn convert_listagg(
+    func: sp::Function,
+    within_group: Vec<sp::OrderByExpr>,
+    filter: Option<Box<sp::Expr>>,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    if func.over.is_some() {
+        return Err(ParseError::UnsupportedFeature(
+            "listagg(...) as a window function".to_string(),
+        ));
+    }
+    if within_group.is_empty() {
+        return Err(ParseError::InvalidSyntax(
+            "listagg requires WITHIN GROUP (ORDER BY ...)".to_string(),
+        ));
+    }
+    let sp::FunctionArguments::List(list) = func.args else {
+        return Err(ParseError::InvalidSyntax(
+            "listagg takes a value and an optional separator".to_string(),
+        ));
+    };
+    if list.duplicate_treatment == Some(sp::DuplicateTreatment::Distinct) {
+        return Err(ParseError::UnsupportedFeature(
+            "DISTINCT in listagg(...)".to_string(),
+        ));
+    }
+    if let Some(clause) = list.clauses.first() {
+        return Err(ParseError::UnsupportedFeature(format!(
+            "{clause} inside listagg(...)"
+        )));
+    }
+    let mut args = list.args.into_iter();
+    let (value, nodes) = match args.next() {
+        Some(arg) => match count_nodes(|| convert_function_arg(arg))? {
+            (ast::FunctionArg::Unnamed(value), nodes) => (value, nodes),
+            (ast::FunctionArg::Wildcard, _) => {
+                return Err(ParseError::InvalidSyntax("listagg(*)".to_string()))
+            }
+        },
+        None => {
+            return Err(ParseError::InvalidSyntax(
+                "listagg takes a value and an optional separator".to_string(),
+            ))
+        }
+    };
+    let separator = match args.next().map(convert_function_arg).transpose()? {
+        None => ast::Expr::Literal {
+            value: ScalarValue::Utf8(String::new()),
+            span,
+        },
+        Some(ast::FunctionArg::Unnamed(
+            literal @ ast::Expr::Literal {
+                value: ScalarValue::Utf8(_),
+                ..
+            },
+        )) => literal,
+        Some(_) => {
+            return Err(ParseError::InvalidSyntax(
+                "the separator of listagg must be a string literal".to_string(),
+            ))
+        }
+    };
+    if args.next().is_some() {
+        return Err(ParseError::InvalidSyntax(
+            "listagg takes a value and an optional separator".to_string(),
+        ));
+    }
+    copy_nodes(nodes)?;
+    let mut keep = ast::Expr::IsNotNull {
+        expr: Box::new(value.clone()),
+        span: value.span(),
+    };
+    if let Some(condition) = filter {
+        keep = ast::Expr::BinaryOp {
+            left: Box::new(convert_expr(*condition)?),
+            op: ast::BinaryOp::And,
+            right: Box::new(keep),
+            span,
+        };
+    }
+    let order_by = within_group
+        .into_iter()
+        .map(convert_order_by_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let values = ast::Expr::Function {
+        name: "ARRAY_AGG".to_string(),
+        args: filtered_aggregate_args(
+            "ARRAY_AGG",
+            vec![ast::FunctionArg::Unnamed(value)],
+            keep,
+            span,
+        )?,
+        distinct: false,
+        order_by,
+        span,
+    };
+    Ok(ast::Expr::Function {
+        name: "ARRAY_JOIN".to_string(),
+        args: vec![
+            ast::FunctionArg::Unnamed(values),
+            ast::FunctionArg::Unnamed(separator),
+        ],
+        distinct: false,
+        order_by: vec![],
         span,
     })
 }
@@ -2714,12 +2935,32 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
         }
         sp::Value::SingleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
         sp::Value::DoubleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
+        sp::Value::HexStringLiteral(s) => binary_literal(&s),
         sp::Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         sp::Value::Null => Ok(ScalarValue::Null),
         other => Err(ParseError::UnsupportedFeature(format!(
             "literal value: {other}"
         ))),
     }
+}
+
+/// The bytes of a `VARBINARY` literal, `X'65683F'`. As in Trino, the digits
+/// may have white space between them.
+fn binary_literal(digits: &str) -> Result<ScalarValue, ParseError> {
+    let invalid = |why: &str| ParseError::InvalidSyntax(format!("X'{digits}': {why}"));
+    let nibbles: Vec<u8> = digits
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("a binary literal can only contain hexadecimal digits"))?;
+    if !nibbles.len().is_multiple_of(2) {
+        return Err(invalid(
+            "a binary literal must contain an even number of digits",
+        ));
+    }
+    let bytes = nibbles.chunks(2).map(|pair| (pair[0] << 4) | pair[1]);
+    Ok(ScalarValue::Binary(bytes.collect()))
 }
 
 /// Types a literal like `100.00` as Trino does: DECIMAL(p,s) where `s` is

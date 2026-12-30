@@ -13,8 +13,12 @@ wrong rows, because it includes files the log has removed (#634, part of #629).
   next to plain files.
 - **Server**: `[[tables]] format = "delta"`.
 
-Not in this change, each its own later one: skipping files by partition values
-and statistics, Delta tables in a Hive Metastore, `read_delta('path')`, earlier
+Files that the log's partition values and statistics rule out are not opened.
+
+A `hive` catalog serves the Delta tables in its metastore through the same
+reader.
+
+Not in this change, each its own later one: `read_delta('path')`, earlier
 versions, writes, Unity Catalog.
 
 ## Impact

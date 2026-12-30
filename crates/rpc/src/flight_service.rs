@@ -21,6 +21,7 @@ use crate::dynamic_filter::{NotifyDynamicFilterRequest, ReportDynamicFilterReque
 use crate::flight_conn::FlightConn;
 use crate::heartbeat::{HeartbeatMessage, HeartbeatReply};
 use crate::output_buffer::{BroadcastOutputBuffer, OutputBuffer};
+use crate::shared_output::SharedOutputBuffer;
 use crate::task_descriptor::TaskDescriptor;
 
 /// Task liveness as reported by the worker's `TaskManager`.
@@ -91,6 +92,9 @@ pub enum BufferKind {
     /// Broadcast producer — consumers call `subscribe()` (multi-call,
     /// each call returns an independent `BroadcastStream`).
     Broadcast(Arc<BroadcastOutputBuffer>),
+    /// Partitioned producer whose output several stages read: a ticket
+    /// names a reader and a partition, and can be read again.
+    Shared(Arc<SharedOutputBuffer>),
 }
 
 /// Shared state for the Flight service — holds output buffers keyed by task ID.
@@ -237,6 +241,13 @@ impl FlightState {
         self.insert(task_id, BufferKind::Broadcast(buffer), failure);
     }
 
+    /// Register a partitioned output that several stages read. As for a
+    /// broadcast output, the task and the Flight `do_get` handler share it.
+    pub fn register_shared_buffer(&self, task_id: String, buffer: Arc<SharedOutputBuffer>) {
+        let failure = buffer.failure_handle();
+        self.insert(task_id, BufferKind::Shared(buffer), failure);
+    }
+
     fn insert(&self, task_id: String, kind: BufferKind, failure: FailureHandle) {
         self.buffers
             .write()
@@ -261,9 +272,10 @@ impl FlightState {
     /// Mark task `task_id`'s output failed unless it already is, so its
     /// consumers end on an error frame instead of a clean EOF, and close a
     /// broadcast buffer (its producer is gone and would never finish it)
-    /// so subscribed consumers wake and read the failure. Takes no buffer
-    /// lock, so a cancel can't miss a partitioned buffer a `do_get` holds
-    /// (#156). `false` when no buffer is registered.
+    /// so subscribed consumers wake and read the failure. An output kept for
+    /// several stages is freed as well. Takes no buffer lock, so a cancel
+    /// can't miss a partitioned buffer a `do_get` holds (#156). `false` when
+    /// no buffer is registered.
     pub fn fail_output(&self, task_id: &str, failure: impl FnOnce() -> crate::TaskFailure) -> bool {
         let Some(BufferEntry {
             kind,
@@ -272,12 +284,15 @@ impl FlightState {
         else {
             return false;
         };
-        handle
+        let failure = handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(failure);
-        if let BufferKind::Broadcast(buffer) = kind {
-            buffer.finish();
+            .get_or_insert_with(failure)
+            .clone();
+        match kind {
+            BufferKind::Partitioned(_) => {}
+            BufferKind::Broadcast(buffer) => buffer.finish(),
+            BufferKind::Shared(buffer) => buffer.fail(failure),
         }
         true
     }
@@ -424,7 +439,9 @@ impl FlightService for TrinoFlightService {
     /// buffers use the existing one-shot `take_receiver(partition_id)`
     /// path; broadcast buffers ignore `partition_id` and subscribe an
     /// independent `BroadcastStream` per call — so multiple consumer
-    /// tasks can each pull the full output set.
+    /// tasks can each pull the full output set. For an output that several
+    /// stages read, `partition_id` is `reader * n + partition` of its `n`
+    /// partitions.
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -435,7 +452,8 @@ impl FlightService for TrinoFlightService {
             .map_err(|_| Status::invalid_argument("invalid ticket encoding"))?;
 
         // `task_id:partition_id`, or `task_id:partition_id:from_row` for a
-        // consumer resuming a broken broadcast read (#139).
+        // consumer resuming a broken read of a broadcast or shared output
+        // (#139).
         let parts: Vec<&str> = ticket_str.split(':').collect();
         if !(2..=3).contains(&parts.len()) {
             return Err(Status::invalid_argument(
@@ -515,6 +533,20 @@ impl FlightService for TrinoFlightService {
                     self.on_execution(flight_stream),
                     ticket_str,
                     "broadcast",
+                    peer,
+                )))
+            }
+            Some(BufferKind::Shared(buffer)) => {
+                let stream = buffer.subscribe(partition_id, from_row).ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "no reader {partition_id} of the output of task '{task_id}'"
+                    ))
+                })?;
+                let flight_stream = async_stream_shared(buffer.schema(), stream);
+                Ok(Response::new(ServedStream::wrap(
+                    self.on_execution(flight_stream),
+                    ticket_str,
+                    "shared",
                     peer,
                 )))
             }
@@ -950,6 +982,50 @@ fn async_stream_broadcast(
                     stream.rows_short()
                 ),
             )))) as Result<arrow::array::RecordBatch, arrow_flight::error::FlightError>;
+        }
+    };
+
+    let encoder = FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .build(batch_stream);
+
+    #[allow(clippy::result_large_err)]
+    let mapped = futures::StreamExt::map(encoder, |result| {
+        result.map_err(crate::task_error::stream_error_status)
+    });
+
+    Box::pin(mapped)
+}
+
+/// `async_stream_broadcast` for an output that several stages read. Its
+/// stream carries the failure itself, so rows that were already sent never
+/// end cleanly when the task fails later, in this partition or another.
+fn async_stream_shared(
+    schema: Arc<arrow::datatypes::Schema>,
+    mut stream: crate::shared_output::SharedStream,
+) -> BoxedStream<FlightData> {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_flight::error::FlightError;
+
+    let batch_stream = async_stream::stream! {
+        while let Some(batch) = stream.next().await {
+            match batch {
+                Ok(batch) => yield Ok::<_, FlightError>(batch),
+                Err(failure) => {
+                    // The status (and so the error class) reaches the
+                    // consumer as is.
+                    yield Err(FlightError::Tonic(Box::new(
+                        failure.to_status("producer task failed"),
+                    )));
+                    return;
+                }
+            }
+        }
+        if stream.rows_short() > 0 {
+            yield Err(FlightError::Tonic(Box::new(Status::out_of_range(format!(
+                "resume past the end of the shared output ({} rows short)",
+                stream.rows_short()
+            )))));
         }
     };
 
@@ -1682,6 +1758,90 @@ mod tests {
             .expect("resumed read succeeds over TLS with the secret");
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 200_000);
+        handle.abort();
+    }
+
+    /// State with an output `q.shared` that two readers read: partition 0
+    /// holds the 100 numbered batches of 1,000 rows before 100_000 in memory
+    /// and 100 more on disk, partition 1 is empty.
+    fn shared_state() -> (FlightState, Arc<SharedOutputBuffer>) {
+        let schema = test_schema();
+        let pool = Arc::new(arneb_common::memory_pool::UnboundedMemoryPool::new());
+        let buffer = Arc::new(SharedOutputBuffer::new(2, 2, schema.clone(), pool));
+        for b in 0..100 {
+            buffer.keep(0, numbered_batch(&schema, b, 1000)).unwrap();
+        }
+        buffer.spilled(
+            0,
+            Arc::new(move || {
+                let schema = schema.clone();
+                let batches = (100..200).map(move |b| Ok(numbered_batch(&schema, b, 1000)));
+                Ok(Box::new(batches))
+            }),
+        );
+        let state = FlightState::new();
+        state.register_shared_buffer("q.shared".into(), Arc::clone(&buffer));
+        (state, buffer)
+    }
+
+    /// #139 for an output that several stages read: a read that breaks, in
+    /// the part kept in memory or in the part on disk, resumes at the row
+    /// where it broke. The other reader of the partition is not concerned.
+    #[tokio::test]
+    async fn shared_read_resumes_after_connection_cut() {
+        let (state, buffer) = shared_state();
+        buffer.finish();
+        let (addr, handle) = start_server_at(state).await;
+        let direct = crate::ExchangeClient::new(format!("http://{addr}"));
+        // ~800 KB in total, half of it on disk.
+        for (cut_after, ticket) in [(200_007, 0), (600_007, 2)] {
+            let client = cut_client(cutting_proxy(addr, cut_after).await);
+            let cut = format!("q.shared:{ticket}");
+            let batches = read_all(&client, &cut).await.expect("resumed read");
+            assert_eq!(int_values(&batches), (0..200_000).collect::<Vec<i32>>());
+        }
+        assert!(read_all(&direct, "q.shared:1").await.unwrap().is_empty());
+        assert!(read_all(&direct, "q.shared:3").await.unwrap().is_empty());
+        let consumed = async {
+            while !buffer.fully_consumed(std::time::Duration::ZERO) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), consumed)
+            .await
+            .expect("both readers read both partitions");
+
+        let err = read_all(&direct, "q.shared:4").await.unwrap_err();
+        assert!(err.to_string().contains("no reader 4"), "{err}");
+        handle.abort();
+    }
+
+    /// A cancelled or failed shared output ends every read with the failure
+    /// and its class, also one that has all rows of its partition already.
+    #[tokio::test]
+    async fn every_reader_of_a_shared_output_sees_the_failure() {
+        use futures::StreamExt;
+        let (state, _buffer) = shared_state();
+        let (addr, handle) = start_server_at(state.clone()).await;
+        let client = crate::ExchangeClient::new(format!("http://{addr}"));
+        let mut early = client.fetch_partition("q.shared", 0).await.unwrap();
+        let mut rows = 0;
+        while rows < 200_000 {
+            rows += early.next().await.unwrap().unwrap().num_rows();
+        }
+
+        let too_big = || crate::TaskFailure::resource_exhausted("no memory left");
+        assert!(state.fail_output("q.shared", too_big));
+        let mut errors = vec![early.next().await.expect("no clean end").unwrap_err()];
+        for ticket in 0..4 {
+            let late = read_all(&client, &format!("q.shared:{ticket}")).await;
+            errors.push(late.unwrap_err());
+        }
+        for error in errors {
+            use arneb_common::error::{ArnebError, ExecutionError};
+            let exhausted = matches!(&error, ArnebError::Execution(ExecutionError::ResourceExhausted(m)) if m == "no memory left");
+            assert!(exhausted, "{error}");
+        }
         handle.abort();
     }
 

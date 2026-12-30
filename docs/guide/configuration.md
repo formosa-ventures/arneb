@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server or a ClickHouse server:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server or a SQL Server database:
 
 ```toml
 [[catalogs]]
@@ -668,9 +668,9 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"` or `"clickhouse"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"` or `"sqlserver"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
-| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
+| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
 
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
@@ -714,6 +714,11 @@ A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
 `domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
 [ClickHouse](/connectors/clickhouse).
+
+A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,
+without the password), `user`, `password`, the same pool, split and TLS fields as
+MySQL, and `snapshot_isolation_enabled` (default `true`). It has no pushdown
+switches. See [SQL Server](/connectors/sqlserver).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

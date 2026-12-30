@@ -7,6 +7,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
+use tracing::debug;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -19,6 +20,7 @@ use arneb_connectors::scan_adapter::{
 use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
+use crate::prune;
 use crate::schema::{file_root, has_field_ids, partition_value, Place};
 use crate::table::Version;
 
@@ -85,6 +87,10 @@ impl DataSource for DeltaDataSource {
         self.columns.clone()
     }
 
+    fn uses_skip_filters(&self) -> bool {
+        true
+    }
+
     fn partition_count(&self) -> usize {
         (self.version.files.len() * self.splits_per_file).max(1)
     }
@@ -120,6 +126,11 @@ impl DataSource for DeltaDataSource {
             self.splits_per_file,
         )?;
         let file = &self.version.files[file_idx];
+        // The scan keeps the partition, empty, so every node numbers them alike.
+        if prune::rule_out(file, &snapshot.columns, ctx) {
+            debug!(path = %file.name, split_idx, "skipped file: ruled out by the Delta log");
+            return Ok(stream_from_batches(output_schema, vec![]));
+        }
         let deleted_rows = self.deleted_rows(file_idx, ctx).await?;
         let builder =
             parquet_scan::open_named_parquet_builder(&file.store, &file.path, &file.name).await?;

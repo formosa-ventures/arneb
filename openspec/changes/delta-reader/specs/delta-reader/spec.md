@@ -41,3 +41,27 @@ of storage as the table.
 #### Scenario: Local file in a remote log
 - **WHEN** the log of a table in an object store names a `file://` path
 - **THEN** the query fails
+
+### Requirement: Skipping files
+A data file SHALL NOT be opened when its partition values or statistics in the
+log show that no row of it passes the scan's filters. A file SHALL be read when
+the log does not settle that.
+
+#### Scenario: Partition value
+- **WHEN** a query filters on a value of a partition column
+- **THEN** only files with that partition value are opened
+
+#### Scenario: Timestamp cut to milliseconds
+- **WHEN** the highest value in the statistics is below the real one because it
+  was cut to milliseconds, and a query looks for the real one
+- **THEN** the row is found
+
+### Requirement: Tables in a Hive Metastore
+A `hive` catalog SHALL read a table whose metastore entry names `delta` as its
+Spark provider from its transaction log. A table whose log cannot be read SHALL
+be an error that says why, not a missing table.
+
+#### Scenario: Removed files
+- **WHEN** rows of such a table were deleted and its old files are still in its
+  directory
+- **THEN** a query through the `hive` catalog does not return them

@@ -12,8 +12,10 @@ use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::datatypes;
 
 use crate::approx_distinct::{self, ApproxDistinctAccumulator, GroupedApproxDistinctAccumulator};
+use crate::approx_percentile::{ApproxPercentileAccumulator, GroupedApproxPercentileAccumulator};
 use crate::fast_hash::FastHashSet;
 use crate::group_key::{DistinctKey, GroupKey};
+use crate::max_by::{GroupedPickAccumulator, Pick, PickAccumulator};
 
 // Vec::resize uses amortized growth when the requested length exceeds capacity.
 pub(crate) fn vec_bytes<T>(values: &Vec<T>, groups: usize) -> usize {
@@ -918,6 +920,7 @@ enum OrdScalar {
     Float32(f32),
     Float64(f64),
     Utf8(String),
+    Binary(Vec<u8>),
     Date32(i32),
     Decimal128(i128, u8, i8),
     Timestamp(i64, arneb_common::types::TimeUnit, Option<String>),
@@ -927,6 +930,7 @@ impl OrdScalar {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Utf8(s) | Self::Timestamp(_, _, Some(s)) => s.capacity(),
+            Self::Binary(b) => b.capacity(),
             _ => 0,
         }
     }
@@ -942,6 +946,7 @@ impl OrdScalar {
             OrdScalar::Float32(v) => ScalarValue::Float32(*v),
             OrdScalar::Float64(v) => ScalarValue::Float64(*v),
             OrdScalar::Utf8(v) => ScalarValue::Utf8(v.clone()),
+            OrdScalar::Binary(v) => ScalarValue::Binary(v.clone()),
             OrdScalar::Date32(v) => ScalarValue::Date32(*v),
             OrdScalar::Decimal128(v, p, s) => ScalarValue::Decimal128 {
                 value: *v,
@@ -981,6 +986,7 @@ impl Ord for OrdScalar {
             (OrdScalar::Float32(a), OrdScalar::Float32(b)) => a.total_cmp(b),
             (OrdScalar::Float64(a), OrdScalar::Float64(b)) => a.total_cmp(b),
             (OrdScalar::Utf8(a), OrdScalar::Utf8(b)) => a.cmp(b),
+            (OrdScalar::Binary(a), OrdScalar::Binary(b)) => a.cmp(b),
             (OrdScalar::Date32(a), OrdScalar::Date32(b)) => a.cmp(b),
             (OrdScalar::Decimal128(a, _, _), OrdScalar::Decimal128(b, _, _)) => a.cmp(b),
             (OrdScalar::Timestamp(a, _, _), OrdScalar::Timestamp(b, _, _)) => a.cmp(b),
@@ -996,6 +1002,12 @@ fn ord_input_payload_bytes(values: &ArrayRef) -> usize {
             .iter()
             .flatten()
             .map(str::len)
+            .sum(),
+        datatypes::DataType::Binary => values
+            .as_binary::<i32>()
+            .iter()
+            .flatten()
+            .map(<[u8]>::len)
             .sum(),
         datatypes::DataType::Timestamp(_, Some(zone)) => {
             zone.len() * (values.len() - values.null_count())
@@ -1014,7 +1026,9 @@ fn ord_state_as_input(
 ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
     if !matches!(
         input_type,
-        datatypes::DataType::Utf8 | datatypes::DataType::Timestamp(_, Some(_))
+        datatypes::DataType::Utf8
+            | datatypes::DataType::Binary
+            | datatypes::DataType::Timestamp(_, Some(_))
     ) {
         return Ok(None);
     }
@@ -1035,7 +1049,10 @@ fn ord_state_as_input(
 
 /// `values` as an array of exactly `data_type`, or `None` if they do not
 /// convert to it.
-fn exact_array(values: &[ScalarValue], data_type: &datatypes::DataType) -> Option<ArrayRef> {
+pub(crate) fn exact_array(
+    values: &[ScalarValue],
+    data_type: &datatypes::DataType,
+) -> Option<ArrayRef> {
     let array = crate::operator::scalars_to_array(values, data_type).ok()?;
     (array.data_type() == data_type && array.len() == values.len()).then_some(array)
 }
@@ -1071,6 +1088,9 @@ fn extract_ordscalar(arr: &ArrayRef, index: usize) -> Result<OrdScalar, Executio
             let a = arr.as_string::<i32>();
             Ok(OrdScalar::Utf8(a.value(index).to_string()))
         }
+        Binary => Ok(OrdScalar::Binary(
+            arr.as_binary::<i32>().value(index).to_vec(),
+        )),
         Date32 => {
             let a = arr.as_primitive::<datatypes::Date32Type>();
             Ok(OrdScalar::Date32(a.value(index)))
@@ -1125,6 +1145,10 @@ pub(crate) fn create_accumulator(
     if let Some(step) = approx_distinct::Step::from_name(&upper) {
         return Ok(Box::new(ApproxDistinctAccumulator::new(step)));
     }
+    // Nor for these, which keep one row.
+    if let Some(pick) = Pick::from_name(&upper) {
+        return Ok(Box::new(PickAccumulator::new(pick)));
+    }
     let inner: Box<dyn Accumulator> = match upper.as_str() {
         "COUNT" => {
             if is_count_star {
@@ -1150,6 +1174,12 @@ pub(crate) fn create_accumulator(
                 "{upper}(DISTINCT) is not supported"
             )))
         }
+        "APPROX_PERCENTILE" if distinct => {
+            return Err(ExecutionError::InvalidOperation(
+                "APPROX_PERCENTILE(DISTINCT) is not supported".to_string(),
+            ))
+        }
+        "APPROX_PERCENTILE" => Box::new(ApproxPercentileAccumulator::default()),
         "PERCENTILE_CONT" => Box::new(PercentileAccumulator::new(true)),
         "PERCENTILE_DISC" => Box::new(PercentileAccumulator::new(false)),
         name if variance_mode(name).is_some() => {
@@ -1597,7 +1627,7 @@ fn cmp_array_agg_keys(
 
 /// Total order over two non-NULL scalars of the same type. `-0.0` and `0.0`
 /// are equal.
-fn cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
+pub(crate) fn cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
     use ScalarValue as S;
     match (a, b) {
         (S::Boolean(x), S::Boolean(y)) => x.cmp(y),
@@ -3330,6 +3360,9 @@ pub(crate) fn create_grouped_accumulator(
     if let Some(step) = approx_distinct::Step::from_name(&upper) {
         return Ok(Box::new(GroupedApproxDistinctAccumulator::new(step)));
     }
+    if let Some(pick) = Pick::from_name(&upper) {
+        return Ok(Box::new(GroupedPickAccumulator::new(pick)));
+    }
     if distinct && !is_count_star && upper != "MIN" && upper != "MAX" {
         // Refuses the functions that have no DISTINCT form.
         create_accumulator(func_name, false, true)?;
@@ -3350,6 +3383,7 @@ pub(crate) fn create_grouped_accumulator(
         "BOOL_OR" => Box::new(GroupedBoolOrAccumulator::new()),
         "BOOL_AND" => Box::new(GroupedBoolAndAccumulator::default()),
         "ARRAY_AGG" => Box::new(GroupedArrayAggAccumulator::default()),
+        "APPROX_PERCENTILE" => Box::new(GroupedApproxPercentileAccumulator::default()),
         "PERCENTILE_CONT" => Box::new(GroupedPercentileAccumulator::new(true)),
         "PERCENTILE_DISC" => Box::new(GroupedPercentileAccumulator::new(false)),
         name if variance_mode(name).is_some() => {
@@ -3698,6 +3732,9 @@ pub(crate) fn scalar_from_array(
         LargeUtf8 => Ok(ScalarValue::Utf8(
             arr.as_string::<i64>().value(index).to_string(),
         )),
+        Binary => Ok(ScalarValue::Binary(
+            arr.as_binary::<i32>().value(index).to_vec(),
+        )),
         Boolean => Ok(ScalarValue::Boolean(arr.as_boolean().value(index))),
         Date32 => Ok(ScalarValue::Date32(
             arr.as_primitive::<datatypes::Date32Type>().value(index),
@@ -3887,6 +3924,9 @@ mod tests {
             ints.clone(),
         )]));
         let fraction: ArrayRef = Arc::new(Float64Array::from(vec![0.5; 4]));
+        let approx_percentile =
+            crate::approx_percentile::pack_input(ints.clone(), fraction.clone()).unwrap();
+        let pair = crate::max_by::pack_input(bools.clone(), ints.clone()).unwrap();
         let percentile = pack_percentile_input(fraction, ints.clone(), false).unwrap();
         let cases: Vec<(&str, &ArrayRef)> = vec![
             ("SUM", &ints),
@@ -3898,6 +3938,10 @@ mod tests {
             ("BOOL_AND", &bools),
             ("BOOL_OR", &bools),
             ("ARRAY_AGG", &packed),
+            ("APPROX_PERCENTILE", &approx_percentile),
+            ("MAX_BY", &pair),
+            ("MIN_BY", &pair),
+            ("ARBITRARY", &ints),
             ("PERCENTILE_CONT", &percentile),
             ("PERCENTILE_DISC", &percentile),
         ];

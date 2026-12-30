@@ -866,6 +866,139 @@ async fn sqlalchemy_pk_reflection_binds_regclass_with_binary_integers() {
 }
 
 #[tokio::test]
+async fn unspecified_text_preserves_numeric_looking_strings() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, input, expected) in [
+        ("SELECT $1", "01", "01"),
+        ("SELECT $1 || 'x'", "007", "007x"),
+        ("SELECT $1::VARCHAR", "+1.00e2", "+1.00e2"),
+        (
+            "SELECT code FROM (VALUES ('017'), ('17')) AS t(code) WHERE code = $1",
+            "017",
+            "017",
+        ),
+    ] {
+        for oids in [&[][..], &[0], &[Type::UNKNOWN.oid()]] {
+            let out = parse_and_bind(sql, oids, &[0], &[input.as_bytes()]);
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                Ok(expected),
+                "{sql} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unspecified_numeric_text_uses_expression_context() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let two: &[&[u8]] = &[b"1", b"3"];
+    let one: &[&[u8]] = &[b"1"];
+
+    for (sql, params, expected) in [
+        (
+            "SELECT count(*) FROM (VALUES (1),(2),(3)) t(id) WHERE id IN ($1,$2)",
+            two,
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM (VALUES (1),(2),(3)) t(id) WHERE id BETWEEN $1 AND $2",
+            two,
+            "3",
+        ),
+        (
+            "SELECT $1 IN (id, qty) FROM (VALUES (1,2)) t(id, qty)",
+            one,
+            "t",
+        ),
+        (
+            "SELECT $1 BETWEEN id AND 3 FROM (VALUES (1)) t(id)",
+            one,
+            "t",
+        ),
+        (
+            "SELECT CASE id WHEN $1 THEN 42 ELSE 0 END FROM (VALUES (1)) t(id)",
+            one,
+            "42",
+        ),
+        (
+            "SELECT sum(id) FROM (SELECT 2 AS id UNION ALL SELECT $1) t",
+            one,
+            "3",
+        ),
+        ("SELECT 1 INTERSECT SELECT $1", one, "1"),
+        ("SELECT sum(id) FROM (VALUES ($1), (2)) t(id)", one, "3"),
+        (
+            "SELECT greatest(i, $1) FROM typed WHERE i IS NOT NULL",
+            one,
+            "70000",
+        ),
+        (
+            "SELECT least(n, $1) FROM typed WHERE n IS NOT NULL",
+            one,
+            "-123.45",
+        ),
+        (
+            "SELECT coalesce(price, $1) FROM (SELECT CAST(NULL AS DECIMAL(12,2)) AS price) t",
+            &[b"9.999"],
+            "9.999",
+        ),
+        (
+            "SELECT id = ANY(ARRAY[$1,3]) FROM (VALUES (1)) t(id)",
+            one,
+            "t",
+        ),
+        ("SELECT $1 + $2", two, "4"),
+        ("SELECT $1 IN ($2) AND $1 = 1", two, "f"),
+        ("SELECT $1 = 1 AND $1 IN ($2)", two, "f"),
+        ("SELECT 1 = ANY(ARRAY[$1, $2])", two, "t"),
+        ("SELECT $1 IN ($2) AND -$1 < 0", &[b"1.5", b"1.5"], "t"),
+        ("SELECT $1 + $2", &[b"1.25", b"2.50"], "3.75"),
+        ("SELECT -$1", &[b"0.125"], "-0.125"),
+        ("SELECT -$1", one, "-1"),
+        ("SELECT (ARRAY[10,20])[$1]", one, "10"),
+    ] {
+        let out = parse_and_bind(sql, &[], &[0], params);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(single_text_result(&messages), Ok(expected), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn partially_declared_parameters_use_the_known_operand_type() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let int4 = Type::INT4.oid();
+
+    for oids in [&[int4][..], &[int4, 0], &[0, int4], &[int4, int4]] {
+        let out = parse_and_bind("SELECT $1 IN ($2)", oids, &[0], &[b"1", b"1"]);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(single_text_result(&messages), Ok("t"), "{oids:?}");
+    }
+}
+
+#[tokio::test]
+async fn inferred_integer_operand_rejects_fractional_text() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let int4 = Type::INT4.oid();
+
+    for oids in [[int4, 0], [int4, int4]] {
+        let out = parse_and_bind("SELECT $1 + $2", &oids, &[0], &[b"1", b"1.5"]);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(
+            single_text_result(&messages),
+            Err("22P02".to_owned()),
+            "{oids:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn inferred_numeric_text_matches_explicit_parameter_types() {
     let mut stream = raw_connect(pg_server().await).await;
     let digits = "12345678901234567890123456789012345678";
@@ -1143,28 +1276,23 @@ async fn simple_query_stays_text() {
     );
 }
 
-/// A struct column is sent in text, over the simple and the extended
-/// protocol, as Arrow displays it; a binary request for it is refused, since
-/// there is no binary composite encoding here.
+/// A struct column is `json`, whose binary format is its text.
 #[tokio::test]
-async fn struct_columns_go_as_text_and_refuse_binary() {
+async fn struct_columns_go_as_json_in_both_formats() {
     let port = pg_server().await;
     let client = connect(port).await;
     let row = single_row(&client, "SELECT p FROM composite").await;
 
-    assert_eq!(row.get(0), Some("{x: 1, n: a}"));
+    assert_eq!(row.get(0), Some(r#"{"x":1,"n":"a"}"#));
 
     let mut stream = raw_connect(port).await;
-    let (formats, cells) = bound_query(&mut stream, "SELECT p FROM composite", &[0])
-        .await
-        .unwrap();
-    assert_eq!(formats, vec![0]);
-    assert_eq!(cells[0].as_deref(), Some(&b"{x: 1, n: a}"[..]));
-
-    let err = bound_query(&mut stream, "SELECT p FROM composite", &[1])
-        .await
-        .unwrap_err();
-    assert!(err.starts_with("0A000"), "{err}");
+    for format in [0, 1] {
+        let (formats, cells) = bound_query(&mut stream, "SELECT p FROM composite", &[format])
+            .await
+            .unwrap();
+        assert_eq!(formats, vec![format]);
+        assert_eq!(cells[0].as_deref(), Some(&br#"{"x":1,"n":"a"}"#[..]));
+    }
 }
 
 fn captured_statement(pred: impl Fn(&str) -> bool) -> String {

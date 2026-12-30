@@ -183,6 +183,17 @@ async fn run(sql: &str, executor: Option<&dyn DistributedExecutor>) -> Vec<Vec<S
     cells(&batches)
 }
 
+/// The error `sql` fails with.
+pub(crate) async fn plan_error(sql: &str) -> String {
+    let (cm, cr) = setup();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+    arneb_protocol::__private::execute_query(sql, &cm, &cr, None, &pool)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected an error: {sql}"))
+        .to_string()
+}
+
 /// Run `sql`; return every cell as text (`NULL` for nulls). The query also
 /// runs split into stages as on a cluster, and must return the same rows.
 pub(crate) async fn rows(sql: &str) -> Vec<Vec<String>> {

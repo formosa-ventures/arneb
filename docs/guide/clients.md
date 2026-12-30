@@ -363,8 +363,16 @@ subscripts, field access, untyped literals) and
 - **`JOIN … USING`** works with `INNER` and `LEFT` joins. `RIGHT` / `FULL`
   joins with `USING`, and `NATURAL JOIN`, are refused.
 - **Prepared statements.** Parse can declare parameter types for all or
-  part of the statement. Describe infers the remaining types. Repeated
-  references to the same parameter can use compatible numeric widths.
+  part of the statement. Describe infers the remaining types from other
+  operands in comparisons (including `IN` and `BETWEEN`), `CASE`,
+  `COALESCE`, `GREATEST`, `LEAST` and array constructors. Set operations
+  and `VALUES` use the corresponding column in other branches or rows.
+  Array subscripts take integers. In `$1 IN ($2) AND $1 = 1`, both
+  parameters take the integer type regardless of condition order.
+  Without a stronger type constraint, arithmetic expressions such as
+  `$1 + $2` and `-$1` use `numeric`. This default also applies to
+  parameters compared with those operands.
+  Repeated references to the same parameter can use compatible numeric widths.
   Incompatible parameter requirements return SQLSTATE `42P08`. Bind
   rejects missing or extra values with `08P01` before execution.
   For `system.runtime.queries`, Describe uses the table schema. Execute
@@ -374,8 +382,11 @@ subscripts, field access, untyped literals) and
   Explicit casts keep their own result type.
   Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
-- **Text parameters.** Declared and inferred integer types require integer
-  values. For example, sending `1.5` as `int4` returns `22P02`. For
+- **Text parameters.** When Describe infers a string type or defaults to
+  `text`, Bind preserves the original string. For example, `SELECT $1`
+  with the text value `017` keeps the leading zero.
+  Declared and inferred integer types require integer values. For
+  example, sending `1.5` as `int4` returns `22P02`. For
   `CAST($1 AS regclass)` or `$1::regclass`, an undeclared parameter accepts
   a relation name such as `pg_catalog.pg_constraint`.
 - **Exact decimals.** For a parameter declared or inferred as PostgreSQL `numeric`
@@ -408,9 +419,10 @@ subscripts, field access, untyped literals) and
   5th execution on, and tokio-postgres asks for binary always. Binary
   encodings cover `bool`, `int2`/`int4`/`int8`, `float4`/`float8`,
   `numeric`, `text`/`varchar`/`bpchar`, `bytea`, `date`, `timestamp` and
-  one-dimensional arrays of these. A result column of another type
-  requested in binary is refused with SQLSTATE `0A000` naming the type
-  (multi-dimensional arrays, for example); a binary `timestamp` keeps
+  arrays of these. Structs, maps and arrays of nested values are `json`
+  (see [Nested values in results](/sql/expressions#nested-values-in-results)),
+  whose binary form is its text. A result column of another type
+  requested in binary is refused with SQLSTATE `0A000` naming the type; a binary `timestamp` keeps
   microseconds, as PostgreSQL does. The simple query protocol is always
   text.
 

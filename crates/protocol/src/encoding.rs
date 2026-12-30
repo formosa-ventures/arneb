@@ -30,9 +30,21 @@ pub fn datatype_to_pg_type(dt: &DataType) -> Type {
         DataType::Binary => Type::BYTEA,
         DataType::Date32 => Type::DATE,
         DataType::Timestamp { .. } => Type::TIMESTAMP,
+        DataType::Struct(_) | DataType::Map(..) => Type::JSON,
+        DataType::List(element) if is_nested(element) => Type::JSON,
         DataType::List(element) => array_pg_type(element),
         _ => Type::TEXT,
     }
+}
+
+/// Whether values of this type go as JSON inside an array, and make the array
+/// JSON as well: PostgreSQL has no maps, its composite types need an OID the
+/// client can look up, and its arrays cannot have rows of different length.
+fn is_nested(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Struct(_) | DataType::Map(..) | DataType::List(_)
+    )
 }
 
 /// The PostgreSQL array type over `element`'s type (`int8[]` for `Int64`),
@@ -249,6 +261,12 @@ fn encode_value(array: &dyn Array, row: usize) -> Option<String> {
             let materialized = arrow::compute::cast(array, value_type.as_ref()).ok()?;
             encode_value(materialized.as_ref(), row)
         }
+        arrow_types::DataType::Struct(_) | arrow_types::DataType::Map(..) => json_text(array, row),
+        arrow_types::DataType::List(f) | arrow_types::DataType::LargeList(f)
+            if f.data_type().is_nested() =>
+        {
+            json_text(array, row)
+        }
         arrow_types::DataType::List(_) | arrow_types::DataType::LargeList(_) => {
             Some(encode_pg_array_text(array, row))
         }
@@ -261,8 +279,8 @@ fn encode_value(array: &dyn Array, row: usize) -> Option<String> {
 /// An element is double-quoted when it is empty, equals `NULL` in any case,
 /// or contains a comma, double quote, backslash, brace or whitespace;
 /// inside the quotes only `"` and `\` are backslash-escaped. A NULL element
-/// prints bare `NULL`, and a nested list prints as a nested `{...}` without
-/// quotes. A NULL list prints as `NULL`; a non-list array prints the value
+/// prints bare `NULL`. Arrays of nested values are JSON instead (see
+/// [`datatype_to_pg_type`]). A NULL list prints as `NULL`; a non-list array prints the value
 /// itself.
 pub fn encode_pg_array_text(array: &dyn Array, row: usize) -> String {
     if array.is_null(row) {
@@ -273,10 +291,6 @@ pub fn encode_pg_array_text(array: &dyn Array, row: usize) -> String {
         arrow_types::DataType::LargeList(_) => array.as_list::<i64>().value(row),
         _ => return encode_value(array, row).unwrap_or_else(|| "NULL".to_string()),
     };
-    let nested = matches!(
-        elements.data_type(),
-        arrow_types::DataType::List(_) | arrow_types::DataType::LargeList(_)
-    );
     let mut out = String::from("{");
     for i in 0..elements.len() {
         if i > 0 {
@@ -284,8 +298,6 @@ pub fn encode_pg_array_text(array: &dyn Array, row: usize) -> String {
         }
         if elements.is_null(i) {
             out.push_str("NULL");
-        } else if nested {
-            out.push_str(&encode_pg_array_text(elements.as_ref(), i));
         } else {
             match encode_value(elements.as_ref(), i) {
                 Some(text) => push_array_element(&mut out, &text),
@@ -373,28 +385,92 @@ pub(crate) fn format_decimal128(value: i128, scale: i8) -> String {
     )
 }
 
-/// The error for a struct (composite) column requested in binary: there is
-/// no binary composite encoding here. In text, a struct goes as Arrow
-/// displays it (`{x: 1, n: a}`).
-fn composite_binary_error(field: &FieldInfo) -> PgWireError {
-    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-        "ERROR".to_string(),
-        "0A000".to_string(),
-        format!(
-            "binary result format is not supported for composite values (column \"{}\")",
-            field.name()
-        ),
-    )))
+/// The JSON text of a struct, map or array of those.
+fn json_text(array: &dyn Array, row: usize) -> Option<String> {
+    let mut out = String::new();
+    write_json(array, row, &mut out);
+    Some(out)
 }
 
-fn has_arrow_struct(dt: &arrow_types::DataType) -> bool {
-    match dt {
-        arrow_types::DataType::Struct(_) => true,
-        arrow_types::DataType::List(f) | arrow_types::DataType::LargeList(f) => {
-            has_arrow_struct(f.data_type())
-        }
-        _ => false,
+/// Appends the value at `row` as JSON, as PostgreSQL's `to_json` writes it:
+/// numbers with all their digits, timestamps in ISO 8601. A struct and a map
+/// are objects, a map's keys their text.
+fn write_json(array: &dyn Array, row: usize, out: &mut String) {
+    use arrow_types::DataType as A;
+    if array.is_null(row) {
+        return out.push_str("null");
     }
+    let list = |elements: ArrayRef, out: &mut String| {
+        out.push('[');
+        for i in 0..elements.len() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json(elements.as_ref(), i, out);
+        }
+        out.push(']');
+    };
+    match array.data_type() {
+        A::List(_) => list(array.as_list::<i32>().value(row), out),
+        A::LargeList(_) => list(array.as_list::<i64>().value(row), out),
+        A::Struct(fields) => {
+            out.push('{');
+            for (i, (field, column)) in fields.iter().zip(array.as_struct().columns()).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_string(out, field.name());
+                out.push(':');
+                write_json(column.as_ref(), row, out);
+            }
+            out.push('}');
+        }
+        A::Map(..) => {
+            let entries = array.as_map().value(row);
+            out.push('{');
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let mut key = String::new();
+                write_json(entries.column(0).as_ref(), i, &mut key);
+                if key.starts_with('"') {
+                    out.push_str(&key);
+                } else {
+                    push_json_string(out, &key);
+                }
+                out.push(':');
+                write_json(entries.column(1).as_ref(), i, out);
+            }
+            out.push('}');
+        }
+        dt => {
+            let Some(text) = encode_value(array, row) else {
+                return out.push_str("null");
+            };
+            match dt {
+                A::Boolean => out.push_str(if array.as_boolean().value(row) {
+                    "true"
+                } else {
+                    "false"
+                }),
+                // NaN and the infinities have no JSON number.
+                dt if dt.is_numeric() && !text.ends_with(['N', 'y']) => out.push_str(&text),
+                A::Timestamp(_, zone) => {
+                    let mut text = text.replacen(' ', "T", 1);
+                    if zone.is_some() {
+                        text.push_str("+00:00");
+                    }
+                    push_json_string(out, &text);
+                }
+                _ => push_json_string(out, &text),
+            }
+        }
+    }
+}
+
+fn push_json_string(out: &mut String, text: &str) {
+    out.push_str(&serde_json::Value::from(text).to_string());
 }
 
 /// Encodes `Vec<RecordBatch>` into a vector of pgwire `PgWireResult<DataRow>` entries
@@ -432,9 +508,6 @@ pub fn encode_record_batches(
             .collect();
         for (field, array) in schema.iter().zip(&columns) {
             if field.format() == FieldFormat::Binary {
-                if has_arrow_struct(array.data_type()) {
-                    return Err(composite_binary_error(field));
-                }
                 check_binary(field, array.data_type())?;
             }
         }
@@ -786,21 +859,6 @@ mod tests {
             encode_pg_array_text(&list, 0),
             r#"{a,"","x y","Null",NULL}"#
         );
-
-        // A list of lists nests without quoting the inner braces.
-        let inner: ArrayRef = Arc::new(strings);
-        let outer_field = Arc::new(arrow::datatypes::Field::new(
-            "item",
-            inner.data_type().clone(),
-            true,
-        ));
-        let outer = ListArray::new(
-            outer_field,
-            arrow::buffer::OffsetBuffer::from_lengths([2]),
-            inner.slice(0, 2),
-            None,
-        );
-        assert_eq!(encode_pg_array_text(&outer, 0), "{{1,NULL,3},NULL}");
     }
 
     #[test]
@@ -835,11 +893,14 @@ mod tests {
             datatype_to_pg_type(&DT::List(Box::new(DT::Utf8))).oid(),
             1015
         );
-        // A struct element maps to text, whose array type is text[].
-        assert_eq!(
-            datatype_to_pg_type(&DT::List(Box::new(DT::Struct(vec![])))).oid(),
-            1009
-        );
+        // Arrays of nested values are JSON.
+        for element in [
+            DT::Struct(vec![]),
+            DT::List(Box::new(DT::Int32)),
+            DT::Map(Box::new(DT::Utf8), Box::new(DT::Int32)),
+        ] {
+            assert_eq!(datatype_to_pg_type(&DT::List(Box::new(element))).oid(), 114);
+        }
     }
     use super::*;
     use arrow::datatypes::{Field, Schema};

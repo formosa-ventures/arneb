@@ -24,11 +24,19 @@ pub(crate) enum Kind {
     Int64,
     Float32,
     Float64,
-    Decimal { precision: u8, scale: i8 },
+    Decimal {
+        precision: u8,
+        scale: i8,
+    },
     Text,
+    /// `CHAR(n)`, stored without its padding as Arneb does. MySQL strips it
+    /// itself; StarRocks and Doris return the spaces that were inserted.
+    Char,
     Binary,
     Date,
-    Timestamp { timezone: Option<Arc<str>> },
+    Timestamp {
+        timezone: Option<Arc<str>>,
+    },
 }
 
 impl Kind {
@@ -67,6 +75,7 @@ impl Kind {
                 precision: *precision,
                 scale: *scale,
             },
+            ("char", DataType::Char(_)) => Kind::Char,
             (
                 "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum"
                 | "set" | "json",
@@ -100,6 +109,7 @@ enum Builder {
     F64(Float64Builder),
     Decimal(Decimal128Builder, u8, i8),
     Text(StringBuilder),
+    Char(StringBuilder),
     Binary(BinaryBuilder),
     Date(Date32Builder),
     Timestamp(TimestampMicrosecondBuilder, Option<Arc<str>>),
@@ -121,6 +131,7 @@ impl Builder {
                 *scale,
             ),
             Kind::Text => Builder::Text(StringBuilder::with_capacity(capacity, 0)),
+            Kind::Char => Builder::Char(StringBuilder::with_capacity(capacity, 0)),
             Kind::Binary => Builder::Binary(BinaryBuilder::with_capacity(capacity, 0)),
             Kind::Date => Builder::Date(Date32Builder::with_capacity(capacity)),
             Kind::Timestamp { timezone } => Builder::Timestamp(
@@ -144,7 +155,7 @@ impl Builder {
                     .with_precision_and_scale(*p, *s)
                     .map_err(|e| e.to_string())?,
             ),
-            Builder::Text(b) => Arc::new(b.finish()),
+            Builder::Text(b) | Builder::Char(b) => Arc::new(b.finish()),
             Builder::Binary(b) => Arc::new(b.finish()),
             Builder::Date(b) => Arc::new(b.finish()),
             Builder::Timestamp(b, tz) => Arc::new(b.finish().with_timezone_opt(tz.clone())),
@@ -162,7 +173,7 @@ impl Builder {
                 Builder::F32(b) => b.append_null(),
                 Builder::F64(b) => b.append_null(),
                 Builder::Decimal(b, ..) => b.append_null(),
-                Builder::Text(b) => b.append_null(),
+                Builder::Text(b) | Builder::Char(b) => b.append_null(),
                 Builder::Binary(b) => b.append_null(),
                 Builder::Date(b) => b.append_null(),
                 Builder::Timestamp(b, _) => b.append_null(),
@@ -202,14 +213,8 @@ impl Builder {
                 };
                 b.append_value(v);
             }
-            Builder::Text(b) => match value {
-                Value::Bytes(bytes) => {
-                    let s = String::from_utf8(bytes)
-                        .map_err(|_| "string value is not valid UTF-8".to_string())?;
-                    b.append_value(s);
-                }
-                other => return Err(unexpected("string", &other)),
-            },
+            Builder::Text(b) => b.append_value(string(value)?),
+            Builder::Char(b) => b.append_value(string(value)?.trim_end_matches(' ')),
             Builder::Binary(b) => match value {
                 Value::Bytes(bytes) => b.append_value(bytes),
                 other => return Err(unexpected("binary", &other)),
@@ -225,6 +230,15 @@ impl Builder {
             }
         }
         Ok(())
+    }
+}
+
+fn string(value: Value) -> Result<String, String> {
+    match value {
+        Value::Bytes(bytes) => {
+            String::from_utf8(bytes).map_err(|_| "string value is not valid UTF-8".to_string())
+        }
+        other => Err(unexpected("string", &other)),
     }
 }
 
@@ -443,7 +457,7 @@ mod tests {
                 scale: 0
             }
         );
-        assert_eq!(kind("char bin", DataType::Char(5)), Kind::Text);
+        assert_eq!(kind("char bin", DataType::Char(5)), Kind::Char);
         assert_eq!(kind("json", DataType::Utf8), Kind::Text);
         assert!(Kind::for_column("c", "!time(3)", &DataType::Utf8)
             .unwrap_err()

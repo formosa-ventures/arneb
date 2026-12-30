@@ -13,7 +13,7 @@ use arneb_delta::DeltaTable;
 use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
-use arrow::array::RecordBatch;
+use arrow::array::{Array, RecordBatch};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 
 fn data(table: &str) -> PathBuf {
@@ -197,18 +197,165 @@ fn column(index: usize, name: &str) -> PlanExpr {
     }
 }
 
+fn compare(index: usize, name: &str, op: BinaryOp, value: ScalarValue) -> PlanExpr {
+    PlanExpr::BinaryOp {
+        left: Box::new(column(index, name)),
+        op,
+        right: Box::new(PlanExpr::Literal { value, span: None }),
+        span: None,
+    }
+}
+
+/// The rows of the files that `filter` does not rule out.
+async fn not_skipped(source: &dyn DataSource, filter: PlanExpr) -> Vec<String> {
+    let ctx = ScanContext::default().with_skip_filters([filter]);
+    rows(&scan(source, &ctx).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_skipped_by_partition_values_and_statistics() {
+    let text = |s: &str| ScalarValue::Utf8(s.to_string());
+    let int = ScalarValue::Int32;
+    // Partition columns that are not next to each other, by delta-rs and by
+    // Spark, one of them NULL in a file.
+    let partitioned = source(&table(&data("spark/partitioned"))).await;
+    let names: Vec<String> = partitioned.schema().into_iter().map(|c| c.name).collect();
+    let region = names.iter().position(|n| n == "region").unwrap();
+    let plain = compare(region, "region", BinaryOp::Eq, text("plain"));
+    let found = not_skipped(partitioned.as_ref(), plain).await;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].starts_with("3|"), "{found:?}");
+    let null = PlanExpr::IsNull {
+        expr: Box::new(column(region, "region")),
+        span: None,
+    };
+    let found = not_skipped(partitioned.as_ref(), null).await;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].starts_with("2|"), "{found:?}");
+
+    // Statistics are under the mapped names, with mapping by ID as well, and
+    // in checkpoints.
+    for name in ["spark/mapped_by_name", "spark/mapped_by_id"] {
+        let mapped = source(&table(&data(name))).await;
+        let two = compare(0, "id", BinaryOp::Gt, int(1));
+        assert_eq!(not_skipped(mapped.as_ref(), two).await.len(), 1, "{name}");
+        let one = compare(1, "b", BinaryOp::Eq, text("one"));
+        assert_eq!(not_skipped(mapped.as_ref(), one).await.len(), 1, "{name}");
+        // The file written before the column was added says nothing of it.
+        let old = compare(4, "a", BinaryOp::Eq, int(7));
+        assert_eq!(not_skipped(mapped.as_ref(), old).await.len(), 1, "{name}");
+    }
+    let checkpoint = source(&table(&data("spark/v2_checkpoint"))).await;
+    let two = compare(0, "id", BinaryOp::Eq, int(2));
+    assert_eq!(not_skipped(checkpoint.as_ref(), two).await, ["2"]);
+}
+
+/// A file that is skipped is not opened: it does not even have to exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_file_is_not_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    copy(&data("spark/v2_checkpoint"), dir.path());
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "parquet") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let source = source(&table(dir.path())).await;
+    let ctx = |value| {
+        let filter = compare(0, "id", BinaryOp::Eq, ScalarValue::Int32(value));
+        ScanContext::default().with_skip_filters([filter])
+    };
+    assert!(scan(source.as_ref(), &ctx(9)).await.is_empty());
+    let mut errors = 0;
+    for partition in 0..source.partition_count() {
+        errors += usize::from(source.scan(&ctx(2), partition).await.is_err());
+    }
+    assert!(errors > 0);
+}
+
+/// Value `row` of a column as a literal, `None` for types that filters have
+/// no literal of here.
+fn literal(array: &dyn Array, row: usize) -> Option<ScalarValue> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{DataType as ArrowType, *};
+    Some(match array.data_type() {
+        ArrowType::Int8 => ScalarValue::Int32(array.as_primitive::<Int8Type>().value(row).into()),
+        ArrowType::Int16 => ScalarValue::Int32(array.as_primitive::<Int16Type>().value(row).into()),
+        ArrowType::Int32 => ScalarValue::Int32(array.as_primitive::<Int32Type>().value(row)),
+        ArrowType::Int64 => ScalarValue::Int64(array.as_primitive::<Int64Type>().value(row)),
+        ArrowType::Float32 => ScalarValue::Float32(array.as_primitive::<Float32Type>().value(row)),
+        ArrowType::Float64 => ScalarValue::Float64(array.as_primitive::<Float64Type>().value(row)),
+        ArrowType::Date32 => ScalarValue::Date32(array.as_primitive::<Date32Type>().value(row)),
+        ArrowType::Boolean => ScalarValue::Boolean(array.as_boolean().value(row)),
+        ArrowType::Utf8 => ScalarValue::Utf8(array.as_string::<i32>().value(row).to_string()),
+        ArrowType::Decimal128(precision, scale) => ScalarValue::Decimal128 {
+            value: array.as_primitive::<Decimal128Type>().value(row),
+            precision: *precision,
+            scale: *scale,
+        },
+        ArrowType::Timestamp(_, timezone) => ScalarValue::Timestamp {
+            value: array.as_primitive::<TimestampMicrosecondType>().value(row),
+            unit: arneb_common::types::TimeUnit::Microsecond,
+            timezone: timezone.as_ref().map(|t| t.to_string()),
+        },
+        _ => return None,
+    })
+}
+
+/// A row is found by each of its values, whatever the log says of its file:
+/// timestamps lose digits there, for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_row_is_lost_to_skipping() {
+    let mut checked = 0;
+    for name in [
+        "spark/types",
+        "spark/partitioned",
+        "spark/rewritten",
+        "spark/deletion_vectors",
+        "spark/mapped_by_name",
+        "spark/mapped_by_id",
+        "spark/widened",
+        "delta-rs/partitioned",
+    ] {
+        let source = source(&table(&data(name))).await;
+        for batch in scan(source.as_ref(), &ScanContext::default()).await {
+            for row in (0..batch.num_rows()).step_by(97) {
+                let wanted = &rows(&[batch.slice(row, 1)])[0];
+                for (index, array) in batch.columns().iter().enumerate() {
+                    let filters = if array.is_null(row) {
+                        vec![PlanExpr::IsNull {
+                            expr: Box::new(column(index, "c")),
+                            span: None,
+                        }]
+                    } else {
+                        let Some(value) = literal(array.as_ref(), row) else {
+                            continue;
+                        };
+                        [BinaryOp::Eq, BinaryOp::LtEq, BinaryOp::GtEq]
+                            .map(|op| compare(index, "c", op, value.clone()))
+                            .into()
+                    };
+                    for filter in filters {
+                        let context = format!("{name}: {filter:?}");
+                        let found = not_skipped(source.as_ref(), filter).await;
+                        assert!(found.contains(wanted), "{context}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 200, "{checked}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn projections_and_filters_use_table_columns() {
     // Columns out of order, one twice, and a filter on a column that is not
     // projected. In one of the files `a` does not exist.
     let source_of = |name: &str| table(&data(name));
     let source = source(&source_of("spark/mapped_by_name")).await;
-    let filter = |index, name, value| PlanExpr::BinaryOp {
-        left: Box::new(column(index, name)),
-        op: BinaryOp::Eq,
-        right: Box::new(PlanExpr::Literal { value, span: None }),
-        span: None,
-    };
+    let filter = |index, name, value| compare(index, name, BinaryOp::Eq, value);
     let ctx = |projection: Vec<usize>, filters| {
         ScanContext::default()
             .with_projection(projection)
@@ -218,10 +365,10 @@ async fn projections_and_filters_use_table_columns() {
     let batches = scan(source.as_ref(), &ctx(vec![4, 2, 1, 4], vec![id])).await;
     assert_eq!(rows(&batches), ["20|y|two|20"]);
 
-    // A filter on a partition column is left to the engine.
+    // A filter on a partition column only skips files.
     let x = filter(2, "part", ScalarValue::Utf8("x".to_string()));
     let batches = scan(source.as_ref(), &ctx(vec![0], vec![x])).await;
-    assert_eq!(rows(&batches), ["1", "2"]);
+    assert_eq!(rows(&batches), ["1"]);
 
     // No column at all, for COUNT(*).
     let batches = scan(source.as_ref(), &ctx(vec![], vec![])).await;

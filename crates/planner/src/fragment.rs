@@ -4831,6 +4831,8 @@ fn is_decomposable_for_split(aggr_exprs: &[PlanExpr]) -> bool {
                     | "MAX"
                     | "BOOL_AND"
                     | "BOOL_OR"
+                    | "ARBITRARY"
+                    | "ANY_VALUE"
                     | "__APPROX_SET"
                     | "__APPROX_SET_MERGE"
             )

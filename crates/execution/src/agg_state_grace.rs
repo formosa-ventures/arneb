@@ -179,7 +179,8 @@ impl StateGrace {
             .enumerate()
             .filter(|(_, name)| {
                 let name = name.to_ascii_uppercase();
-                name == "ARRAY_AGG" || name.starts_with("PERCENTILE_")
+                matches!(name.as_str(), "ARRAY_AGG" | "APPROX_PERCENTILE")
+                    || name.starts_with("PERCENTILE_")
             })
             .map(|(i, _)| i)
             .collect();

@@ -15,9 +15,10 @@
 //! error naming the feature, never wrong rows.
 
 mod datasource;
+mod prune;
 mod schema;
 mod snapshot;
 mod table;
 
 pub use datasource::DeltaDataSource;
-pub use table::{DeltaTable, DeltaTableProvider};
+pub use table::{DeltaTable, DeltaTableProvider, DeltaTables};

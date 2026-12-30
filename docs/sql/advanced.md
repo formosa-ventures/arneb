@@ -394,7 +394,7 @@ ORDER BY level, region, category;
 
 ## Arrays
 
-Arneb has one-dimensional arrays with PostgreSQL's syntax, so clients that
+Arneb has arrays with PostgreSQL's syntax, so clients that
 read or send arrays over pgwire (SQLAlchemy's reflection, Metabase, ORMs)
 work as they do against PostgreSQL.
 
@@ -407,22 +407,39 @@ work as they do against PostgreSQL.
 | `UNNEST`, `GENERATE_SUBSCRIPTS` | `SELECT unnest(ARRAY[1, 2, 3])` | [Functions](/sql/functions#array-and-json-functions) |
 
 Not yet supported: `UNNEST` in `FROM` (`CROSS JOIN UNNEST`), `WITH
-ORDINALITY`, array functions such as `cardinality`, and multi-dimensional
-arrays.
+ORDINALITY`, and array functions such as `cardinality`. For maps, structs and
+arrays of arrays, see [Struct Fields](/sql/expressions#struct-fields).
 
 ## Aggregate Functions
 
 COUNT, SUM, AVG, MIN and MAX; `BOOL_AND` and `BOOL_OR` (NULL inputs are
 skipped, and a group with none left is NULL); `ARRAY_AGG` (see
 [Array and JSON functions](/sql/functions#array-and-json-functions));
-[`APPROX_DISTINCT`](#approx_distinct); and Trino's variance family:
+[`APPROX_DISTINCT`](#approx_distinct) and
+[`APPROX_PERCENTILE`](#approx_percentile); and these from Trino:
 
 | Function | Result |
 |----------|--------|
+| `MAX_BY(x, y)`, `MIN_BY(x, y)` | The `x` of the row with the greatest or least `y` |
+| `ARBITRARY(x)`, `ANY_VALUE(x)` | Some value of `x` that is not NULL |
+| `COUNT_IF(b)` | The number of rows for which `b` is true |
+| `LISTAGG(x [, 'sep']) WITHIN GROUP (ORDER BY ...)` | The values joined into one string |
 | `STDDEV_SAMP(x)`, `STDDEV(x)` | Sample standard deviation |
 | `STDDEV_POP(x)` | Population standard deviation |
 | `VAR_SAMP(x)`, `VARIANCE(x)` | Sample variance |
 | `VAR_POP(x)` | Population variance |
+
+- `MAX_BY` and `MIN_BY` skip rows whose `y` is NULL; a NULL `x` in the best row
+  is the result. The first of several rows with the best `y` wins, but which row
+  comes first depends on how the table is read. A NaN `y` loses to every number.
+- `LISTAGG` skips NULLs. `x` must be VARCHAR (cast it if it is not), and the
+  separator a string literal; without one the values are joined directly.
+  `DISTINCT` and `ON OVERFLOW` are refused, and there is no limit on the length
+  of the result.
+- `COUNT_IF` also works with `OVER (...)`; the others in this table do not.
+- `MAX_BY(x, y, n)`, which returns an array in Trino, is refused.
+- In a cluster, `ARBITRARY` and `COUNT_IF` run partly on the workers. The others
+  send the rows of a group to one node first.
 
 ### FILTER
 
@@ -451,6 +468,29 @@ PostgreSQL; Trino has no FILTER there.
 The variance family returns DOUBLE and skips NULL inputs. It returns NULL
 when there are too few non-NULL values: none for the population forms,
 fewer than two for the sample forms.
+
+### APPROX_PERCENTILE
+
+The value at a given fraction of the ordered values:
+
+```sql
+APPROX_PERCENTILE(x, p)
+
+SELECT o_orderpriority, approx_percentile(o_totalprice, 0.95) FROM orders GROUP BY 1;
+```
+
+- `x` is numeric. The result is BIGINT for integers, DOUBLE for DOUBLE, and REAL
+  for REAL and DECIMAL, as in Trino. NULLs are skipped, and no values give NULL.
+- `p` is a constant between 0 and 1. The result is the value of row
+  `floor(p * n)`, counted from 0: the median of 1, 2, 3, 4 is 3.
+- The result is exact for up to 4,096 values in a group. Larger groups are
+  summarized in at most 64 KiB; the rank of the result is then off by about 0.2%
+  of the rows or less.
+- NaN, infinite values, and integers that DOUBLE cannot hold exactly (only beyond
+  2^53) are an error, as in Trino.
+- An array of percentiles, weights, `DISTINCT` and `OVER (...)` are refused.
+- For exact results use
+  [`PERCENTILE_CONT` or `PERCENTILE_DISC`](/sql/functions#ordered-set-aggregates).
 
 ### APPROX_DISTINCT
 

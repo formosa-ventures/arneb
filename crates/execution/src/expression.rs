@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
+use arneb_common::comparison::{compare, CompareOp};
 use arneb_common::error::{DataErrorKind, ExecutionError};
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits};
 use arneb_common::numeric_cast::cast_fractional_to_integer;
 use arneb_common::stack::with_room;
 use arneb_common::types::{char_storage_value, ColumnInfo, DataType, ScalarValue};
@@ -16,10 +18,11 @@ use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast;
 use arrow::array::{
     Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, Float32Array, Float64Array, Int32Array,
-    Int64Array, NullArray, StringArray, UInt32Array,
+    Int64Array, ListArray, NullArray, StringArray, UInt32Array,
 };
+use arrow::buffer::OffsetBuffer;
 use arrow::compute::kernels;
-use arrow::datatypes::DataType as ArrowDataType;
+use arrow::datatypes::{DataType as ArrowDataType, Field};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use crate::functions::{default_registry, FunctionRegistry};
@@ -43,6 +46,48 @@ fn char_storage_array(array: &ArrayRef, length: u32) -> Result<ArrayRef, Executi
     Ok(Arc::new(stored))
 }
 
+/// The stored form of a CHAR(n) target, or of a list of them, applied to
+/// `cast`, the values already cast to the Arrow type of `target`. Any other
+/// target returns `cast` as it is.
+fn apply_char_storage(cast: ArrayRef, target: &DataType) -> Result<ArrayRef, ExecutionError> {
+    match target {
+        DataType::Char(length) => char_storage_array(&cast, *length),
+        DataType::List(element) if holds_char(element) => {
+            map_elements(cast.as_list(), |values| apply_char_storage(values, element))
+        }
+        _ => Ok(cast),
+    }
+}
+
+fn holds_char(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Char(_) => true,
+        DataType::List(element) => holds_char(element),
+        _ => false,
+    }
+}
+
+/// `list` with its elements replaced by `f` of them, which returns one value
+/// for each it is given.
+fn map_elements(
+    list: &ListArray,
+    f: impl FnOnce(ArrayRef) -> Result<ArrayRef, ExecutionError>,
+) -> Result<ArrayRef, ExecutionError> {
+    // A slice shares its values with rows outside it, which must not fail
+    // this one.
+    let offsets = list.value_offsets();
+    let (first, last) = (offsets[0] as usize, offsets[list.len()] as usize);
+    let values = f(list.values().slice(first, last - first))?;
+    // Same field shape as `DataType::List` converts to.
+    let field = Field::new("item", values.data_type().clone(), true);
+    Ok(Arc::new(ListArray::try_new(
+        Arc::new(field),
+        OffsetBuffer::from_lengths(list.offsets().lengths()),
+        values,
+        list.nulls().cloned(),
+    )?))
+}
+
 /// `cast`, the values of `source` cast to the Arrow type of `target`, with
 /// the length of a VARCHAR(n) target applied.
 fn varchar_array(
@@ -54,6 +99,63 @@ fn varchar_array(
         kind: DataErrorKind::InvalidTextRepresentation,
         message,
     })
+}
+
+/// `array` cast to `target` by the rules of `CAST`, which `INSERT` uses too.
+/// The length of a VARCHAR(n) or CHAR(n) target is not applied.
+///
+/// Strict, as in Trino and as the plan-time fold (`cast_scalar`): a value
+/// the target cannot hold (`3000000000` as INTEGER, `'abc'` as INTEGER, NaN
+/// as BIGINT) is an error, never a silent NULL. `TRY(CAST(...))` turns the
+/// failing rows into NULL. The elements of an array follow the same rules.
+///
+/// The error of a failed Arrow cast is returned as it is, in
+/// [`ExecutionError::ArrowError`]: the caller decides its kind and text.
+pub fn cast_array(array: &ArrayRef, target: &DataType) -> Result<ArrayRef, ExecutionError> {
+    if let DataType::List(element) = target {
+        if is_text(array.data_type()) {
+            return text_to_list(array, element);
+        }
+        if let ArrowDataType::List(_) = array.data_type() {
+            return map_elements(array.as_list(), |values| cast_array(&values, element));
+        }
+    }
+    let arrow_type: ArrowDataType = target.clone().into();
+    cast_fractional_to_integer(array, &arrow_type, &CHECKED_CAST)
+        .and_then(|result| match result {
+            Some(result) => Ok(Some(result)),
+            None => arneb_common::timestamp_text::cast_timestamp_to_text(
+                array,
+                &arrow_type,
+                &CHECKED_CAST,
+            ),
+        })
+        .and_then(|result| match result {
+            Some(result) => Ok(result),
+            None => arrow::compute::cast_with_options(array, &arrow_type, &CHECKED_CAST),
+        })
+        .map_err(ExecutionError::ArrowError)
+}
+
+/// The error `CAST` reports when [`cast_array`] fails with `err`.
+fn cast_error(err: ExecutionError, from: &ArrowDataType, target: &DataType) -> ExecutionError {
+    let ExecutionError::ArrowError(err) = err else {
+        return err;
+    };
+    let array_text = is_text(from) && matches!(target, DataType::List(_));
+    let to: ArrowDataType = target.clone().into();
+    // A cast Arrow cannot do at all is an engine error, not a bad value; the
+    // analyzer should not have planned it.
+    if !array_text && arrow::compute::can_cast_types(from, &to) {
+        let kind = DataErrorKind::of_cast_error(from, &to, &err);
+        data_error(err, kind)
+    } else {
+        ExecutionError::from(err)
+    }
+}
+
+fn is_text(data_type: &ArrowDataType) -> bool {
+    matches!(data_type, ArrowDataType::Utf8 | ArrowDataType::LargeUtf8)
 }
 
 /// Process-wide default registry, lazily initialised on first use.
@@ -161,45 +263,10 @@ fn evaluate_node(
             expr, data_type, ..
         } => {
             let arr = evaluate(expr, batch, registry)?;
-            if let DataType::List(element) = data_type {
-                if matches!(arr.data_type(), ArrowDataType::Utf8 | ArrowDataType::LargeUtf8) {
-                    return varchar_array(&arr, text_to_list(&arr, element)?, data_type);
-                }
-            }
-            let arrow_type: ArrowDataType = data_type.clone().into();
-            // Strict, as in Trino and as the plan-time fold (`cast_scalar`):
-            // a value the target cannot hold (`3000000000` as INTEGER,
-            // `'abc'` as INTEGER, NaN as BIGINT) is an error, never a silent
-            // NULL. `TRY(CAST(...))` turns the failing rows into NULL.
-            let options = arrow::compute::CastOptions {
-                safe: false,
-                ..Default::default()
-            };
-            let result = cast_fractional_to_integer(&arr, &arrow_type, &options)
-                .and_then(|result| match result {
-                    Some(result) => Ok(Some(result)),
-                    None => arneb_common::timestamp_text::cast_timestamp_to_text(
-                        &arr, &arrow_type, &options,
-                    ),
-                })
-                .and_then(|result| match result {
-                    Some(result) => Ok(result),
-                    None => arrow::compute::cast_with_options(&arr, &arrow_type, &options),
-                })
-                .map_err(|e| {
-                    // A cast Arrow cannot do at all is an engine error, not
-                    // a bad value; the analyzer should not have planned it.
-                    if arrow::compute::can_cast_types(arr.data_type(), &arrow_type) {
-                        let kind = DataErrorKind::of_cast_error(arr.data_type(), &arrow_type, &e);
-                        data_error(e, kind)
-                    } else {
-                        ExecutionError::from(e)
-                    }
-                })?;
-            match data_type {
-                DataType::Char(length) => char_storage_array(&result, *length),
-                _ => varchar_array(&arr, result, data_type),
-            }
+            let result =
+                cast_array(&arr, data_type).map_err(|e| cast_error(e, arr.data_type(), data_type))?;
+            let result = apply_char_storage(result, data_type)?;
+            varchar_array(&arr, result, data_type)
         }
 
         PlanExpr::Between {
@@ -626,17 +693,17 @@ fn inlist_mask(
     use arrow::datatypes::*;
 
     // For one type: the array, what two of its values are compared by, and
-    // the same for a literal of that type.
+    // the value of a literal of that type.
     macro_rules! lookup {
         ($cast:ident $(::<$arrow_type:ty>)?, $key:expr
-         $(, $literal:pat $(if $same_type:expr)? => $literal_key:expr)?) => {
+         $(, $literal:pat $(if $same_type:expr)? => $literal_value:expr)?) => {
             inlist_lookup(
                 value.$cast$(::<$arrow_type>)?(),
                 computed.$cast$(::<$arrow_type>)?(),
                 literals,
                 $key,
                 |literal| match literal {
-                    $($literal $(if $same_type)? => Some($literal_key),)?
+                    $($literal $(if $same_type)? => Some($literal_value),)?
                     _ => None,
                 },
             )
@@ -644,38 +711,38 @@ fn inlist_mask(
     }
 
     match value.data_type() {
-        ArrowDataType::Boolean => lookup!(as_boolean, |v| v, ScalarValue::Boolean(v) => *v),
+        ArrowDataType::Boolean => lookup!(as_boolean, Some, ScalarValue::Boolean(v) => *v),
         // No literal has one of these two types.
-        ArrowDataType::Int8 => lookup!(as_primitive::<Int8Type>, |v| v),
-        ArrowDataType::Int16 => lookup!(as_primitive::<Int16Type>, |v| v),
+        ArrowDataType::Int8 => lookup!(as_primitive::<Int8Type>, Some),
+        ArrowDataType::Int16 => lookup!(as_primitive::<Int16Type>, Some),
         ArrowDataType::Int32 => {
-            lookup!(as_primitive::<Int32Type>, |v| v, ScalarValue::Int32(v) => *v)
+            lookup!(as_primitive::<Int32Type>, Some, ScalarValue::Int32(v) => *v)
         }
         ArrowDataType::Int64 => {
-            lookup!(as_primitive::<Int64Type>, |v| v, ScalarValue::Int64(v) => *v)
+            lookup!(as_primitive::<Int64Type>, Some, ScalarValue::Int64(v) => *v)
         }
-        // Arrow's `eq` compares floating-point values by their bits.
+        // As `compare` does: `-0.0` is `0.0`, and NaN equals nothing.
         ArrowDataType::Float32 => {
-            lookup!(as_primitive::<Float32Type>, f32::to_bits,
-                ScalarValue::Float32(v) => v.to_bits())
+            lookup!(as_primitive::<Float32Type>, |v| (!v.is_nan()).then(|| f32_key_bits(v)),
+                ScalarValue::Float32(v) => *v)
         }
         ArrowDataType::Float64 => {
-            lookup!(as_primitive::<Float64Type>, f64::to_bits,
-                ScalarValue::Float64(v) => v.to_bits())
+            lookup!(as_primitive::<Float64Type>, |v| (!v.is_nan()).then(|| f64_key_bits(v)),
+                ScalarValue::Float64(v) => *v)
         }
-        ArrowDataType::Utf8 => lookup!(as_string::<i32>, |v| v, ScalarValue::Utf8(v) => v.as_str()),
+        ArrowDataType::Utf8 => lookup!(as_string::<i32>, Some, ScalarValue::Utf8(v) => v.as_str()),
         ArrowDataType::Date32 => {
-            lookup!(as_primitive::<Date32Type>, |v| v, ScalarValue::Date32(v) => *v)
+            lookup!(as_primitive::<Date32Type>, Some, ScalarValue::Date32(v) => *v)
         }
         ArrowDataType::Decimal128(p, s) => {
-            lookup!(as_primitive::<Decimal128Type>, |v| v,
+            lookup!(as_primitive::<Decimal128Type>, Some,
                 ScalarValue::Decimal128 { value, precision, scale }
                     if (precision, scale) == (p, s) => *value)
         }
         ArrowDataType::Timestamp(unit, tz) => {
             macro_rules! timestamp {
                 ($arrow_type:ty) => {
-                    lookup!(as_primitive::<$arrow_type>, |v| v,
+                    lookup!(as_primitive::<$arrow_type>, Some,
                         ScalarValue::Timestamp { value, unit: u, timezone }
                             if TimeUnit::from(*u) == *unit
                                 && timezone.as_deref() == tz.as_deref() => *value)
@@ -693,13 +760,14 @@ fn inlist_mask(
 }
 
 /// [`inlist_mask`] for one type. Two values are equal when `key` gives equal
-/// keys; `literal_key` is `None` for a literal of another type.
+/// keys, and a value without a key equals nothing; `literal_value` is `None`
+/// for a literal of another type.
 fn inlist_lookup<'a, A, K>(
     rows: A,
     computed: A,
     literals: &[&'a ScalarValue],
-    key: impl Fn(A::Item) -> K,
-    literal_key: impl Fn(&'a ScalarValue) -> Option<K>,
+    key: impl Fn(A::Item) -> Option<K>,
+    literal_value: impl Fn(&'a ScalarValue) -> Option<A::Item>,
 ) -> Result<Option<BooleanArray>, ExecutionError>
 where
     A: ArrayAccessor,
@@ -712,8 +780,8 @@ where
     for &literal in literals {
         if matches!(literal, ScalarValue::Null) {
             has_null = true;
-        } else if let Some(key) = literal_key(literal) {
-            set.insert(key);
+        } else if let Some(value) = literal_value(literal) {
+            set.extend(key(value));
         } else {
             return Ok(None);
         }
@@ -722,7 +790,7 @@ where
         if computed.is_null(i) {
             has_null = true;
         } else {
-            set.insert(key(computed.value(i)));
+            set.extend(key(computed.value(i)));
         }
     }
 
@@ -730,7 +798,7 @@ where
         if rows.is_null(i) {
             None
         } else {
-            Some(set.contains(&key(rows.value(i))))
+            Some(key(rows.value(i)).is_some_and(|key| set.contains(&key)))
         }
     });
     if has_null {
@@ -1091,16 +1159,6 @@ fn text_to_list(array: &ArrayRef, element: &DataType) -> Result<ArrayRef, Execut
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-enum CompareOp {
-    Eq,
-    NotEq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
-}
-
 /// Type-dispatch comparison producing a BooleanArray.
 ///
 /// Operands MUST have the same Arrow type — the planner's
@@ -1209,15 +1267,7 @@ fn typed_cmp<T: arrow::array::Datum>(
     right: &T,
     op: CompareOp,
 ) -> Result<BooleanArray, ExecutionError> {
-    let result = match op {
-        CompareOp::Eq => kernels::cmp::eq(left, right)?,
-        CompareOp::NotEq => kernels::cmp::neq(left, right)?,
-        CompareOp::Lt => kernels::cmp::lt(left, right)?,
-        CompareOp::LtEq => kernels::cmp::lt_eq(left, right)?,
-        CompareOp::Gt => kernels::cmp::gt(left, right)?,
-        CompareOp::GtEq => kernels::cmp::gt_eq(left, right)?,
-    };
-    Ok(result)
+    Ok(compare(left, right, op)?)
 }
 
 /// Evaluate a binary operation (arithmetic, comparison, logical, string).
@@ -2699,6 +2749,38 @@ mod tests {
                 "{data_type}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn an_array_cast_reads_only_its_own_rows_and_reports_the_element_kind() {
+        let doubles = |values: Vec<Option<f64>>| {
+            list_from_values(
+                Arc::new(Float64Array::from(values)),
+                &ArrowDataType::Float64,
+                &[1, 1, 1],
+            )
+            .unwrap()
+        };
+        let to = DataType::List(Box::new(DataType::Int32));
+        // The first row does not fit, but is outside the slice.
+        let list = doubles(vec![Some(1e30), Some(1.5), None]);
+        let cast = cast_array(&list.slice(1, 2), &to).unwrap();
+        let cast = cast.as_list::<i32>();
+        assert_eq!(cast.len(), 2);
+        assert_eq!(
+            cast.values().as_primitive::<arrow::datatypes::Int32Type>(),
+            &Int32Array::from(vec![Some(2), None])
+        );
+
+        let list = doubles(vec![Some(f64::NAN), None, None]);
+        let err = cast_array(&list, &to).unwrap_err();
+        assert!(matches!(
+            cast_error(err, list.data_type(), &to),
+            ExecutionError::Data {
+                kind: DataErrorKind::NanToInteger,
+                ..
+            }
+        ));
     }
 
     #[test]

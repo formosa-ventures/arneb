@@ -31,7 +31,7 @@ Start here: [Quickstart](/guide/quickstart), [Configuration](/guide/configuratio
 - **The SQL real workloads use** — joins of every kind, CTEs, set operations,
   window functions, correlated subqueries, `GROUP BY` with `ROLLUP`,
   `CUBE` and `GROUPING SETS`, arrays,
-  DDL/DML, and [90 scalar functions](/sql/functions) with Trino's semantics.
+  DDL/DML, and [94 scalar functions](/sql/functions) with Trino's semantics.
 - **Trino's client protocol** — the `trino` CLI, Trino JDBC,
   `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino.
 - **Measured against Trino** on the same hardware: TPC-H 2.3× faster at SF10
@@ -60,14 +60,19 @@ one statement.
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
 [Prometheus metrics, a slow-query log](/guide/observability) and
-`system.runtime.queries`; [images and a Helm chart](/guide/kubernetes) on GHCR.
+`system.runtime.queries`; [images and a Helm chart](/guide/kubernetes) on GHCR,
+and [`.deb` and `.rpm` packages](/guide/install#debian-ubuntu-rhel-and-fedora-packages).
+Besides pgwire and Trino's protocol, a read-only
+[Arrow Flight SQL](/guide/clients#arrow-flight-sql) endpoint serves ADBC and
+JDBC, off by default.
 
 **Driven by agents.** Every operation is a versioned [HTTP API](/guide/http-api)
 and an [MCP](/guide/mcp) tool, with API tokens or OAuth, described by an
 [OpenAPI 3.1 document](/guide/http-api#openapi) and driven from a terminal
 with [`arneb admin`](/guide/admin-cli) or a
 [typed client](/guide/http-api#typed-clients). Agent statements can run read-only,
-under a scan-byte budget and with query tags
+with read-only API tokens, under a scan-byte budget, and with query tags and
+an audit record
 ([agent guardrails](/guide/configuration#agent-guardrails)).
 
 **Everywhere.** The same engine without a server:
@@ -87,7 +92,7 @@ under a scan-byte budget and with query tags
 | Local files | Parquet, CSV, NDJSON | Registered as tables, or read directly by path. See [File Connector](/connectors/file), [Reading Files](/sql/files) |
 | S3, GCS, Azure | Parquet, CSV, NDJSON | S3-compatible stores (MinIO, RustFS, LocalStack) included. See [Object Store](/connectors/object-store) |
 | Hive Metastore | Parquet, ORC | HMS 4.x; partitioned tables read the partitions registered in HMS. See [Hive](/connectors/hive) |
-| Iceberg (via HMS or a REST catalog) | Parquet | Read-only, current snapshot. See [Iceberg](/connectors/iceberg) |
+| Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot; `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
@@ -95,7 +100,7 @@ under a scan-byte budget and with query tags
 
 ## Current status
 
-The latest release is **v0.3.6** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
+The latest release is **v0.3.8** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

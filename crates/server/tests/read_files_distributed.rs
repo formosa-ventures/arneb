@@ -1,7 +1,8 @@
 //! Files read directly in a cluster: a coordinator with `[files] enabled`
-//! and two workers that know no tables run `read_parquet` over a glob as
+//! and two workers run `read_parquet` over a glob as
 //! separate `arneb` processes. The workers read the files the coordinator
-//! listed, and the result matches the data.
+//! listed, and the result matches the data. The Delta tables every node has
+//! configured are read at the version the coordinator planned.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -50,16 +51,12 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
-    /// A node has exited because its port was taken.
-    fn lost_a_port(&mut self) -> bool {
-        let exited = self
-            .nodes
-            .iter_mut()
-            .any(|node| matches!(node.try_wait(), Ok(Some(_))));
-        exited
-            && ["coordinator", "worker-1", "worker-2"]
-                .iter()
-                .any(|name| self.log(name).contains("Address already in use"))
+    /// The port of a node was taken. It need not have exited: a coordinator
+    /// keeps running without its Web UI, which reports the workers.
+    fn lost_a_port(&self) -> bool {
+        ["coordinator", "worker-1", "worker-2"]
+            .iter()
+            .any(|name| self.log(name).contains("Address already in use"))
     }
 
     fn log(&self, name: &str) -> String {
@@ -161,6 +158,20 @@ fn start_cluster() -> Cluster {
     panic!("no free ports for the cluster after three tries");
 }
 
+/// The `[[tables]]` entries of every node: Delta tables that Spark wrote,
+/// and one that is not there.
+fn delta_tables() -> String {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../delta/tests/data/spark");
+    ["deletion_vectors", "partitioned", "missing"]
+        .iter()
+        .map(|name| {
+            format!(
+                "\n[[tables]]\nname = \"{name}\"\npath = \"{data}/{name}\"\nformat = \"delta\"\n"
+            )
+        })
+        .collect()
+}
+
 /// `None` when a node exited because another process bound its port
 /// between `free_port` and the node's own bind.
 fn try_start_cluster() -> Option<Cluster> {
@@ -172,7 +183,8 @@ fn try_start_cluster() -> Option<Cluster> {
         dir.path().join("coordinator.toml"),
         format!(
             "bind_address = \"127.0.0.1\"\nport = {pg_port}\n\n[cluster]\nrole = \"coordinator\"\n\
-             rpc_port = {coord_rpc}\n\n[files]\nenabled = true\n"
+             rpc_port = {coord_rpc}\n\n[files]\nenabled = true\n{}",
+            delta_tables()
         ),
     )
     .unwrap();
@@ -181,8 +193,9 @@ fn try_start_cluster() -> Option<Cluster> {
             dir.path().join(format!("worker-{n}.toml")),
             format!(
                 "bind_address = \"127.0.0.1\"\n\n[cluster]\nrole = \"worker\"\nrpc_port = {}\n\
-                 coordinator_address = \"127.0.0.1:{coord_rpc}\"\nworker_id = \"worker-{n}\"\n",
-                free_port()
+                 coordinator_address = \"127.0.0.1:{coord_rpc}\"\nworker_id = \"worker-{n}\"\n{}",
+                free_port(),
+                delta_tables()
             ),
         )
         .unwrap();
@@ -312,6 +325,64 @@ async fn workers_read_the_files_the_coordinator_planned() {
         .lines()
         .any(|line| line.contains("starting distributed execution"));
     assert!(distributed, "{}", cluster.logs());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_read_delta_tables() {
+    let cluster = start_cluster();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let rows = run(
+        &client,
+        &cluster,
+        "SELECT id % 10, count(*), sum(id) FROM file.default.deletion_vectors \
+         WHERE id >= 5 GROUP BY id % 10 ORDER BY 1"
+            .to_string(),
+    )
+    .await;
+    let expected: Vec<Vec<String>> = (0..10i64)
+        .filter(|last| *last != 3)
+        .map(|last| {
+            let ids = (5..1000).filter(|id| id % 10 == last && !(500..600).contains(id));
+            let ids: Vec<i64> = ids.collect();
+            let sum: i64 = ids.iter().sum();
+            vec![last.to_string(), ids.len().to_string(), sum.to_string()]
+        })
+        .collect();
+    assert_eq!(rows, expected, "{}", cluster.logs());
+    assert!(
+        cluster
+            .log("coordinator")
+            .contains("starting distributed execution"),
+        "{}",
+        cluster.logs()
+    );
+
+    // A filter on a partition column, which no data file has.
+    let rows = run(
+        &client,
+        &cluster,
+        "SELECT p.id, d.v FROM file.default.partitioned p \
+         JOIN file.default.deletion_vectors d ON d.id = p.id WHERE p.day < DATE '2025-01-01' \
+         ORDER BY p.id"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(rows, [["1", "v1"]], "{}", cluster.logs());
+
+    // A table that cannot be read says so.
+    let error = client
+        .simple_query("SELECT * FROM file.default.missing")
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_string();
+    assert!(message.contains("cannot read table missing"), "{message}");
 }
 
 /// A plan travels to the workers as JSON. Its parser stopped at 128 levels,

@@ -9,7 +9,7 @@ the v0.3.x work.
 
 | Item | Status |
 |---|---|
-| Memory accounting | Under a per-query limit, aggregates, sorts, joins, window functions and, from the next release, set operations spill instead of failing, and since v0.3.6 the batches between operators count against it. The SF30 queries that used to run out of memory or fail under a limit now pass and match Trino. Left: the SF100 spill smoke. See the [known limitations](/guide/production-checklist#_10-known-limitations). |
+| Memory accounting | Under a per-query limit, aggregates, sorts, joins, window functions and, since v0.3.7, set operations spill instead of failing, and since v0.3.6 the batches between operators count against it. The SF30 queries that used to run out of memory or fail under a limit now pass and match Trino. Left: the SF100 spill smoke. See the [known limitations](/guide/production-checklist#_10-known-limitations). |
 | Production on a real deployment | The [production checklist](/guide/production-checklist) exists; walking it on a real team deployment remains. |
 | Join pushdown | Done for `INNER` and key-only `LEFT` joins within one PostgreSQL or MySQL catalog ([PostgreSQL](/connectors/postgresql#join-pushdown), [MySQL](/connectors/mysql#join-pushdown), off by default there). Left: TopN over a pushed join, `RIGHT`/`FULL` joins. |
 
@@ -17,12 +17,13 @@ the v0.3.x work.
 
 | Release | Planned |
 |---|---|
-| next | **Publishing the [Python](/guide/python) package** to PyPI. It shipped in 0.3.2; from the next release on, each release has wheels to install until then. |
-| later | An **Arrow Flight SQL** endpoint for ADBC and Flight SQL JDBC. The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: compaction of many small `INSERT` files, and `arneb mcp` over a database. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
+| next | **Publishing the [Python](/guide/python) package** to PyPI. It shipped in 0.3.2; since 0.3.7 each release has wheels to install until then. |
+| later | The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: compaction of many small `INSERT` files. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
 
 ## After Phase 3
 
-Candidates for a later phase: Iceberg writes, Delta Lake, AWS Glue, writes to
+Candidates for a later phase: more Iceberg writes (partitioned tables,
+`DELETE`, `MERGE`), Delta Lake, AWS Glue, writes to
 PostgreSQL catalogs, task-level retry with exchange spooling, and more
 connectors (SQL Server, BigQuery, Snowflake). The
 [connector tracking issue](https://github.com/formosa-ventures/arneb/issues/629)

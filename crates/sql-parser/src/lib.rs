@@ -18,6 +18,7 @@
 //! passes) should use [`Span::empty()`].
 
 pub mod ast;
+mod clauses;
 mod convert;
 mod nesting;
 
@@ -27,6 +28,7 @@ use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
 use arneb_common::stack::with_parser_stack;
+use arneb_common::types::TableReference;
 
 pub use ast::*;
 /// Re-export of sqlparser's [`Span`] and [`Location`] so downstream
@@ -34,7 +36,7 @@ pub use ast::*;
 /// without a direct dependency on `sqlparser-rs`.
 pub use sqlparser::tokenizer::{Location, Span};
 
-/// Parse a SQL string into a arneb [`Statement`].
+/// Parse a SQL string into an Arneb [`Statement`].
 ///
 /// Uses `sqlparser-rs` with the [`GenericDialect`] for lexing and parsing,
 /// then converts to arneb's AST representation.
@@ -45,11 +47,25 @@ pub use sqlparser::tokenizer::{Location, Span};
 /// [`ParseError::UnsupportedFeature`] for valid SQL that arneb
 /// does not yet support, and for a statement that nests too deeply.
 pub fn parse(sql: &str) -> Result<Statement, ParseError> {
+    with_tokens(sql, |tokens: Vec<TokenWithSpan>| {
+        let statement = parse_tokens(tokens)?;
+
+        nesting::start_statement();
+        convert::convert_statement(statement)
+    })
+}
+
+fn with_tokens<T>(
+    sql: &str,
+    consume: impl FnOnce(Vec<TokenWithSpan>) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()
-        .map_err(|e| syntax_error(e.into()))?;
+        .map_err(|e: sqlparser::tokenizer::TokenizerError| syntax_error(e.into()))?;
+
     let depth = nesting::check_tokens(&tokens)?;
-    with_parser_stack(depth, || parse_tokens(tokens))
+
+    with_parser_stack(depth, || consume(tokens))
 }
 
 fn syntax_error(e: ParserError) -> ParseError {
@@ -59,7 +75,7 @@ fn syntax_error(e: ParserError) -> ParseError {
     }
 }
 
-fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
     let statements = Parser::new(&GenericDialect {})
         .with_recursion_limit(nesting::PARSER_RECURSION)
         .with_tokens_with_locations(tokens)
@@ -76,8 +92,87 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Statement, ParseError> {
         ));
     }
 
-    nesting::start_statement();
-    convert::convert_statement(statements.into_iter().next().unwrap())
+    Ok(statements.into_iter().next().unwrap())
+}
+
+/// Collect table references in traversal order, excluding visible CTE names.
+/// Routing uses the parsed statement before conversion to Arneb's SQL subset.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
+pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
+    use sqlparser::ast::{ObjectName, Query, VisitMut, VisitorMut};
+    use sqlparser::tokenizer::Token;
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct TableCollector {
+        tables: Vec<TableReference>,
+        visible_ctes: Vec<String>,
+        scope_starts: Vec<usize>,
+    }
+
+    impl VisitorMut for TableCollector {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.scope_starts.push(self.visible_ctes.len());
+
+            // Take WITH so the visitor won't walk it twice. Each CTE is
+            // visible to later definitions and, under RECURSIVE, to itself.
+            if let Some(with) = query.with.take() {
+                for mut cte in with.cte_tables {
+                    let name = cte.alias.name.value;
+
+                    if with.recursive {
+                        self.visible_ctes.push(name);
+                        cte.query.visit(self)?;
+                    } else {
+                        cte.query.visit(self)?;
+                        self.visible_ctes.push(name);
+                    }
+                }
+            }
+
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.visible_ctes.truncate(self.scope_starts.pop().unwrap());
+
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, name: &mut ObjectName) -> ControlFlow<()> {
+            let Ok(table) = convert::object_name_to_table_reference(name) else {
+                return ControlFlow::Continue(());
+            };
+
+            if table.schema.is_some() || !self.visible_ctes.contains(&table.table) {
+                self.tables.push(table);
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
+
+    with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
+        // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
+        // accepts ESCAPE after LIKE. Normalize the operator for routing only.
+        for token in &mut tokens {
+            if token.token == Token::DoubleTilde {
+                token.token = Token::make_keyword("LIKE");
+            }
+        }
+
+        let mut statement = parse_tokens(tokens)?;
+        let mut collector = TableCollector::default();
+
+        let _ = statement.visit(&mut collector);
+
+        Ok(collector.tables)
+    })
 }
 
 /// A `$N` parameter placeholder in a SQL string, as the tokenizer sees it.
@@ -558,6 +653,22 @@ mod tests {
                 "sum(x) OVER (ORDER BY y GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
                 "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
             ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS 2 PRECEDING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING)",
+                "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+            ),
         ] {
             let stmt = parse(&format!("SELECT {sql} FROM t")).unwrap();
             let Statement::Query { query, .. } = stmt else {
@@ -567,6 +678,109 @@ mod tests {
                 SelectItem::UnnamedExpr(expr) => assert_eq!(expr.to_string(), written),
                 other => panic!("expected an expression, got {other:?}"),
             }
+        }
+    }
+
+    /// The first select item of `sql`, as text.
+    fn first_item(sql: &str) -> Result<String, ParseError> {
+        let Statement::Query { query, .. } = parse(sql)? else {
+            panic!("expected Query");
+        };
+        match &select_body(&query).projection[0] {
+            SelectItem::UnnamedExpr(expr) => Ok(expr.to_string()),
+            other => panic!("expected an expression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn named_windows_stand_for_their_definition() {
+        for (sql, written) in [
+            (
+                "SELECT sum(x) OVER w FROM t WINDOW w AS (PARTITION BY p ORDER BY y ROWS 1 PRECEDING)",
+                "sum(x) OVER (PARTITION BY p ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "SELECT sum(x) OVER (W ORDER BY y) FROM t WINDOW w AS (PARTITION BY p)",
+                "sum(x) OVER (PARTITION BY p ORDER BY y)",
+            ),
+            (
+                "SELECT sum(x) OVER (b ROWS 1 PRECEDING) FROM t \
+                 WINDOW a AS (PARTITION BY p), b AS (a ORDER BY y)",
+                "sum(x) OVER (PARTITION BY p ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "SELECT rank() OVER w FROM (SELECT sum(x) OVER w AS y FROM t WINDOW w AS (ORDER BY x)) s \
+                 WINDOW w AS (ORDER BY y)",
+                "rank() OVER (ORDER BY y)",
+            ),
+        ] {
+            assert_eq!(first_item(sql).unwrap(), written, "{sql}");
+        }
+        // The query's ORDER BY sees them too.
+        parse("SELECT x FROM t WINDOW w AS (ORDER BY x) ORDER BY rank() OVER w").unwrap();
+        for (sql, message) in [
+            ("SELECT sum(x) OVER w FROM t", "is not defined"),
+            (
+                "SELECT (SELECT sum(x) OVER w FROM t) FROM t WINDOW w AS (ORDER BY x)",
+                "is not defined",
+            ),
+            (
+                "SELECT x FROM t WINDOW b AS (a ORDER BY y), a AS (PARTITION BY p)",
+                "is not defined",
+            ),
+            (
+                "SELECT x FROM t WINDOW a AS (ORDER BY x), A AS (ORDER BY y)",
+                "defined twice",
+            ),
+            (
+                "SELECT sum(x) OVER (w PARTITION BY q) FROM t WINDOW w AS (ORDER BY x)",
+                "cannot change the PARTITION BY",
+            ),
+            (
+                "SELECT sum(x) OVER (w ORDER BY y) FROM t WINDOW w AS (ORDER BY x)",
+                "cannot change the ORDER BY",
+            ),
+            (
+                "SELECT sum(x) OVER (w ORDER BY y) FROM t WINDOW w AS (ROWS 1 PRECEDING)",
+                "cannot build on the frame",
+            ),
+        ] {
+            let error = parse(sql).unwrap_err().to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn frames_that_end_before_they_start_are_refused() {
+        for frame in [
+            "ROWS BETWEEN CURRENT ROW AND 1 PRECEDING",
+            "ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW",
+            "ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING",
+            "ROWS 1 FOLLOWING",
+            "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+            "ROWS BETWEEN 1 PRECEDING AND UNBOUNDED PRECEDING",
+        ] {
+            let sql = format!("SELECT sum(x) OVER (ORDER BY y {frame}) FROM t");
+            assert!(
+                matches!(parse(&sql), Err(ParseError::InvalidSyntax(_))),
+                "{sql}: {:?}",
+                parse(&sql)
+            );
+        }
+        for frame in [
+            "ROWS y PRECEDING",
+            "ROWS -1 PRECEDING",
+            "ROWS 1.5 PRECEDING",
+            "RANGE 1 PRECEDING",
+            "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            "GROUPS 1 PRECEDING",
+        ] {
+            let sql = format!("SELECT sum(x) OVER (ORDER BY y {frame}) FROM t");
+            assert!(
+                matches!(parse(&sql), Err(ParseError::UnsupportedFeature(_))),
+                "{sql}: {:?}",
+                parse(&sql)
+            );
         }
     }
 
@@ -897,6 +1111,79 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn create_table_refuses_what_it_would_ignore() {
+        for (sql, named) in [
+            ("CREATE TEMP TABLE t (n INT)", "TEMPORARY"),
+            ("CREATE TEMPORARY TABLE t AS SELECT 1 AS n", "TEMPORARY"),
+            ("CREATE UNLOGGED TABLE t (n INT)", "UNLOGGED"),
+            ("CREATE EXTERNAL TABLE t (n INT)", "EXTERNAL"),
+            ("CREATE TABLE t AS SELECT 1 AS n WITH NO DATA", "NO DATA"),
+            // Column names and types of its own; the query has others.
+            ("CREATE TABLE t (a INT) AS SELECT 'x' AS n", "column list"),
+            (
+                "CREATE TABLE t WITH (partitioning = ARRAY['n']) AS SELECT 1 AS n",
+                "options",
+            ),
+            ("CREATE TABLE t (n INT) WITH (format = 'ORC')", "options"),
+            ("CREATE TABLE t (n INT) PARTITION BY (n)", "options"),
+            ("CREATE TABLE t (n INT) INHERITS (u)", "options"),
+            ("CREATE TABLE t (n INT) ON COMMIT DROP", "options"),
+            ("CREATE TABLE t (n INT) COMMENT 'x'", "options"),
+            ("CREATE TABLE t LIKE u", "LIKE"),
+            ("CREATE TABLE t CLONE u", "CLONE"),
+            ("CREATE TABLE t (n INT DEFAULT 5)", "DEFAULT"),
+            ("CREATE TABLE t (n INT NOT NULL DEFAULT 5)", "DEFAULT"),
+            ("CREATE TABLE t (n INT PRIMARY KEY)", "PRIMARY KEY"),
+            ("CREATE TABLE t (n INT UNIQUE)", "UNIQUE"),
+            ("CREATE TABLE t (n INT CHECK (n > 0))", "CHECK"),
+            ("CREATE TABLE t (n INT REFERENCES u (n))", "REFERENCES"),
+            (
+                "CREATE TABLE t (n INT GENERATED ALWAYS AS IDENTITY)",
+                "GENERATED",
+            ),
+            ("CREATE TABLE t (s VARCHAR COLLATE \"C\")", "COLLATE"),
+            ("CREATE TABLE t (n INT, PRIMARY KEY (n))", "PRIMARY KEY"),
+            ("CREATE TABLE t (n INT, UNIQUE (n))", "UNIQUE"),
+            ("CREATE TABLE t (n INT, CHECK (n > 0))", "CHECK"),
+            (
+                "CREATE TABLE t (n INT, FOREIGN KEY (n) REFERENCES u (n))",
+                "FOREIGN KEY",
+            ),
+        ] {
+            match parse(sql) {
+                Err(ParseError::UnsupportedFeature(message)) => {
+                    assert!(message.contains(named), "{sql}: {message}")
+                }
+                other => panic!("{sql}: expected UnsupportedFeature, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn create_table_keeps_what_it_can_do() {
+        for sql in [
+            "CREATE TABLE s.t (a INT, b VARCHAR(5) NULL, c DOUBLE NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS t (a INT)",
+            "CREATE TABLE t (a INT CONSTRAINT a_set NOT NULL)",
+            "CREATE TABLE t AS SELECT 1 AS n",
+            "CREATE TABLE t AS SELECT 1 AS n WITH DATA",
+            "CREATE TABLE t AS (SELECT 1 AS n UNION ALL SELECT 2)",
+            // An existing table is an error, not left as it was in silence.
+            "CREATE TABLE IF NOT EXISTS t AS SELECT 1 AS n",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS n",
+        ] {
+            let stmt = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(
+                matches!(
+                    stmt,
+                    Statement::CreateTable { .. } | Statement::CreateTableAsSelect { .. }
+                ),
+                "{sql}: {stmt:?}"
+            );
+        }
     }
 
     #[test]
@@ -2301,6 +2588,76 @@ mod tests {
 
         assert!(number_question_marks("SELECT $1, ?").is_err());
         assert!(number_question_marks("SELECT 'broken").is_err());
+    }
+
+    #[test]
+    fn referenced_tables_ignore_literals_and_include_subqueries() {
+        let tables = referenced_tables(
+            "SELECT 'pg_class' FROM example \
+             JOIN (SELECT * FROM system./*x*/runtime.queries) q ON true",
+        )
+        .unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table, "example");
+        assert_eq!(tables[1].table, "queries");
+        assert_eq!(tables[1].schema.as_deref(), Some("runtime"));
+        assert_eq!(tables[1].catalog.as_deref(), Some("system"));
+    }
+
+    #[test]
+    fn referenced_tables_respect_cte_scope() {
+        let tables = referenced_tables(
+            "WITH pg_class AS (SELECT * FROM pg_class), \
+                  pg_type AS (SELECT * FROM pg_class) \
+             SELECT * FROM pg_type JOIN pg_catalog.pg_class ON true",
+        )
+        .unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table, "pg_class");
+        assert_eq!(tables[0].schema, None);
+        assert_eq!(tables[1].schema.as_deref(), Some("pg_catalog"));
+        assert_eq!(tables[1].table, "pg_class");
+
+        let tables = referenced_tables(
+            "SELECT * FROM (WITH pg_class AS (SELECT * FROM nation) \
+                            SELECT * FROM pg_class) c JOIN pg_class ON true",
+        )
+        .unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table, "nation");
+        assert_eq!(tables[1].table, "pg_class");
+
+        let tables = referenced_tables(
+            "WITH RECURSIVE pg_class(n) AS (SELECT 1 UNION ALL \
+             SELECT n + 1 FROM pg_class WHERE n < 2) SELECT * FROM pg_class",
+        )
+        .unwrap();
+
+        assert!(tables.is_empty());
+    }
+
+    #[test]
+    fn routing_accepts_driver_like_syntax_without_changing_execution() {
+        let sql = "SELECT * FROM information_schema.tables WHERE table_name ~~ 'n%' ESCAPE '\\'";
+        let tables = referenced_tables(sql).unwrap();
+
+        assert_eq!(tables[0].table, "tables");
+        assert!(parse(sql).is_err());
+    }
+
+    #[test]
+    fn referenced_tables_reject_invalid_or_multiple_statements() {
+        for sql in [
+            "",
+            "SELECT 'broken",
+            "SELECT * FROM",
+            "SELECT 1; SELECT version()",
+        ] {
+            assert!(referenced_tables(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]

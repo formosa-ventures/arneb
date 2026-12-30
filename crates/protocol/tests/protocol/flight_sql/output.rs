@@ -16,6 +16,7 @@ async fn schema_reservation_failure_releases_the_pool() {
         stream::pending(),
         pool.clone(),
         1024,
+        1024,
     );
     let err = frames.try_next().await.unwrap_err();
 
@@ -43,6 +44,7 @@ async fn output_reports_one_profile_per_stream() {
         stream::iter([Ok(batch.clone())]),
         pool.clone(),
         1024,
+        1024,
     );
     let data: Vec<_> = frames.try_collect().await.unwrap();
     let bytes: usize = data.iter().map(Message::encoded_len).sum();
@@ -55,6 +57,7 @@ async fn output_reports_one_profile_per_stream() {
         stream::iter([Err(Status::unavailable("worker lost"))]),
         pool.clone(),
         1024,
+        1024,
     );
     failed.try_next().await.unwrap().unwrap();
     assert_eq!(
@@ -63,7 +66,7 @@ async fn output_reports_one_profile_per_stream() {
     );
     drop(failed);
 
-    let mut cancelled = encode(batch.schema(), stream::pending(), pool.clone(), 1024);
+    let mut cancelled = encode(batch.schema(), stream::pending(), pool.clone(), 1024, 1024);
     cancelled.try_next().await.unwrap().unwrap();
     drop(cancelled);
 
@@ -115,6 +118,7 @@ async fn list_frames_count_only_the_sliced_values() {
         stream::iter([Ok(batch.clone())]),
         pool.clone(),
         1024,
+        1024,
     )
     .try_collect()
     .await
@@ -143,6 +147,7 @@ async fn a_small_result_does_not_reserve_the_full_frame_limit() {
         stream::iter([Ok(super::SAMPLE_BATCH.clone())]),
         pool.clone(),
         2 * 1024 * 1024,
+        2 * 1024 * 1024,
     );
 
     assert_eq!(frames.try_collect::<Vec<_>>().await.unwrap().len(), 2);
@@ -165,6 +170,7 @@ async fn frames_are_bounded_and_dropping_the_stream_releases_its_budget() {
             batch.schema(),
             stream::iter([Ok(batch.clone())]),
             pool.clone(),
+            1024,
             1024,
         )
     };
@@ -210,12 +216,46 @@ async fn oversized_row_fails_instead_of_ending_the_stream() {
         stream::iter([Ok(batch)]),
         pool.clone(),
         1024,
+        1024,
     );
 
     frames.try_next().await.unwrap().unwrap();
     assert_eq!(
         frames.try_next().await.unwrap_err().code(),
         tonic::Code::ResourceExhausted
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn a_large_row_gets_a_frame_of_its_own() {
+    use arneb_common::memory_pool::GreedyMemoryPool;
+    use arrow::array::StringArray;
+    use futures::TryStreamExt;
+    let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let sizes = [10, 10, 4000, 10, 10, 10, 4000];
+    let values = sizes.map(|n: usize| "x".repeat(n));
+    let batch =
+        RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(values.to_vec())) as _)])
+            .unwrap();
+    let frames: Vec<_> = encode(
+        batch.schema(),
+        stream::iter([Ok(batch.clone())]),
+        pool.clone(),
+        1024,
+        8192,
+    )
+    .try_collect()
+    .await
+    .unwrap();
+
+    let decoded = arrow_flight::utils::flight_data_to_batches(&frames).unwrap();
+    for (frame, rows) in frames[1..].iter().zip(&decoded) {
+        assert!(frame.encoded_len() <= 1024 || rows.num_rows() == 1);
+    }
+    assert_eq!(
+        arrow::compute::concat_batches(batch.schema_ref(), &decoded).unwrap(),
+        batch
     );
     assert_eq!(pool.reserved(), 0);
 }

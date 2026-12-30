@@ -23,6 +23,17 @@ Arneb supports a wide range of SQL expressions for filtering, transforming, and 
 | `<=` | Less than or equal | `age <= 65` |
 | `>=` | Greater than or equal | `score >= 90` |
 
+The floating-point values `-0.0` and `0.0` are equal, also in joins,
+`GROUP BY`, `DISTINCT`, set operations and `ORDER BY`. A group of both is
+returned with either of them.
+
+NaN is not equal to any value, itself included, and neither less nor greater:
+a comparison with it is false, except for `<>`, which is true. So
+`x > 1e0` and `x <= 1e0` both leave out a row where `x` is NaN, and
+`NOT (x > 1e0)` keeps it. A NaN join key matches nothing. Use `is_nan(x)` to
+find NaN. For `GROUP BY`, `DISTINCT` and `ORDER BY`, NaN is a value like any
+other.
+
 ## Regular Expression Match Operators
 
 PostgreSQL's POSIX match operators. Each is the same as a
@@ -206,6 +217,10 @@ the column a query returns is a `VARCHAR` without a length, and the length of a
 `CHAR 'ab'` is as long as its text; in a cast, `CHAR` without a length is
 `CHAR(1)`.
 
+An array cast converts each element by the same rules:
+`CAST(ARRAY[1.7, 2.5] AS INTEGER[])` is `{2,3}`. An element the target type
+cannot hold fails the cast of the whole array.
+
 A cast is evaluated only on the rows the result depends on, where Arneb can
 tell which those are: the right side of `AND` / `OR` sees only the rows the
 left side leaves open, and a `CASE` branch or later `COALESCE` argument only
@@ -264,6 +279,16 @@ expression LIKE pattern
 ```sql
 SELECT * FROM products WHERE name LIKE 'Widget%';
 SELECT * FROM users WHERE email LIKE '%@example.com';
+```
+
+## IS TRUE / IS FALSE / IS UNKNOWN
+
+`b IS [NOT] TRUE`, `b IS [NOT] FALSE` and `b IS [NOT] UNKNOWN` test a boolean
+and are never NULL: where `b` is NULL, `b IS TRUE` and `b IS FALSE` are false
+and `b IS UNKNOWN` is true.
+
+```sql
+SELECT * FROM users WHERE active IS NOT TRUE;   -- false or NULL
 ```
 
 ## IS NULL / IS NOT NULL
@@ -345,6 +370,14 @@ SELECT
     name,
     (SELECT AVG(score) FROM scores WHERE scores.user_id = users.id) AS avg_score
 FROM users;
+```
+
+One that does not refer to the outer query runs once, before the query, and can
+stand wherever an expression can: also in `ORDER BY`, `GROUP BY`, a join
+condition, and the arguments of aggregate and window functions.
+
+```sql
+SELECT sum(amount * (SELECT max(rate) FROM rates)) FROM payments;
 ```
 
 ### IN Subquery

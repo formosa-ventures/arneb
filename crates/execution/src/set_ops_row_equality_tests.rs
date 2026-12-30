@@ -307,12 +307,12 @@ async fn intersect_of_millions_of_rows_with_few_distinct_values() {
     assert_eq!(rows, 500);
 }
 
-/// Float rows compare bit for bit, as `GROUP BY` and `DISTINCT` keys do
-/// elsewhere in arneb: NaNs with different bits stay two rows, and so do
-/// `0.0` and `-0.0`. Equal bits still collapse. This pins the current
-/// behaviour; canonicalizing NaN would belong in a shared normalization.
+/// Float rows compare as `GROUP BY` and `DISTINCT` keys do elsewhere in
+/// arneb: `0.0` and `-0.0` are one row, and NaNs with different bits stay two.
+/// The latter pins the current behaviour; canonicalizing NaN would belong in
+/// `arneb_common::float_zero`.
 #[tokio::test]
-async fn float_rows_compare_bit_for_bit() {
+async fn float_rows_compare_by_bits_except_for_zero() {
     use arrow::array::Float64Array;
 
     let schema = vec![ColumnInfo {
@@ -349,7 +349,8 @@ async fn float_rows_compare_bit_for_bit() {
         bits.extend(col.values().iter().map(|v| v.to_bits()));
     }
     bits.sort();
-    let mut expected: Vec<u64> = [f64::NAN, -f64::NAN, 0.0, -0.0, 1.0]
+    // `-0.0` is `0.0`; the first of the two stays.
+    let mut expected: Vec<u64> = [f64::NAN, -f64::NAN, 0.0, 1.0]
         .iter()
         .map(|v| v.to_bits())
         .collect();

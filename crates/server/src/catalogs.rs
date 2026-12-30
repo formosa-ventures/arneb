@@ -654,6 +654,7 @@ impl LiveCatalogs {
         let client = arneb_iceberg::RestClient::connect(config)
             .await
             .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+        let client = Arc::new(client);
         tracing::info!(
             catalog = %spec.name,
             %uri,
@@ -662,12 +663,13 @@ impl LiveCatalogs {
             writes_enabled = spec.writes_enabled(),
             "connected to iceberg rest catalog"
         );
+        let mut connector = arneb_iceberg::IcebergConnectorFactory::new(storage.clone());
+        if spec.writes_enabled() {
+            connector = connector.with_writes(Arc::clone(&client));
+        }
         Ok(BuiltCatalog {
-            provider: Arc::new(arneb_iceberg::IcebergRestCatalog::new(
-                client,
-                storage.clone(),
-            )),
-            connector: Arc::new(arneb_iceberg::IcebergConnectorFactory::new(storage)),
+            provider: Arc::new(arneb_iceberg::IcebergRestCatalog::new(client, storage)),
+            connector: Arc::new(connector),
         })
     }
 
@@ -1230,6 +1232,8 @@ async fn build_postgresql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
         topn_pushdown_enabled = c.topn_pushdown_enabled,
         join_pushdown_enabled = c.join_pushdown_enabled,
         unconstrained_numeric_scale = c.unconstrained_numeric_scale,
+        ssl_mode = %c.effective_ssl_mode(),
+        encrypted = ?catalog.encrypted(),
         connect_timeout_secs = c.connect_timeout_secs,
         pool_wait_timeout_secs = c.pool_wait_timeout_secs,
         domain_compaction_threshold = c.domain_compaction_threshold,
@@ -1265,6 +1269,8 @@ async fn build_mysql(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildE
         aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
         topn_pushdown_enabled = c.topn_pushdown_enabled,
         join_pushdown_enabled = c.join_pushdown_enabled,
+        ssl_mode = %c.ssl_mode,
+        encrypted = catalog.encrypted(),
         "connected to mysql"
     );
     let connector = Arc::new(catalog.connector_factory());
@@ -1292,6 +1298,7 @@ async fn build_clickhouse(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
         connect_timeout_secs = c.connect_timeout_secs,
         pool_wait_timeout_secs = c.pool_wait_timeout_secs,
         domain_compaction_threshold = c.domain_compaction_threshold,
+        aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
         "connected to clickhouse"
     );
     let connector = Arc::new(catalog.connector_factory());
@@ -1796,8 +1803,8 @@ fn at_in_query_value(rest: &str, at: usize) -> bool {
 
 /// Whether `a` and `b` send their secrets to the same places (Ruling R10):
 /// the same `connection_url` apart from its passwords (host, port,
-/// database, user, parameters), `metastore_uri`, `uri`, the OAuth2 token
-/// endpoint, S3 `endpoint` and `region`, and Azure `storage_account`.
+/// database, user, parameters) and TLS settings, `metastore_uri`, `uri`, the
+/// OAuth2 token endpoint, S3 `endpoint` and `region`, and Azure `storage_account`.
 pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     fn destinations(spec: &CatalogConfig) -> serde_json::Value {
         let redacted = redacted_spec(spec);
@@ -1805,6 +1812,9 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
         let s3 = storage.and_then(|s| s.s3.as_ref());
         serde_json::json!({
             "connection_url": redacted["connection_url"],
+            // Without the checks these ask for, another server could answer.
+            "ssl_mode": spec.ssl_mode,
+            "ssl_root_cert": spec.ssl_root_cert,
             "metastore_uri": spec.metastore_uri,
             "uri": spec.uri,
             "oauth2_server_uri": spec.oauth2_server_uri,
@@ -3396,6 +3406,13 @@ mod tests {
             "connection_url": "mysql://app@elsewhere:3306/sales", "password": "hunter2"
         }));
         assert!(!same_destination(&ok, &moved));
+        // So is the same host without checking that it is the same.
+        let mut verified = ok.clone();
+        verified.ssl_mode = Some("verify-full".into());
+        assert!(!same_destination(&verified, &ok));
+        let mut other_ca = verified.clone();
+        other_ca.ssl_root_cert = Some("/other-ca.pem".into());
+        assert!(!same_destination(&verified, &other_ca));
 
         for url in [
             "mysql://app:hunter2@db/sales",

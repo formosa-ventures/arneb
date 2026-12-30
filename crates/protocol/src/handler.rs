@@ -1,4 +1,4 @@
-use arneb_engine::ParameterTemplate;
+use arneb_engine::{runtime_queries, ParameterTemplate};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -312,7 +312,7 @@ impl ConnectionHandler {
     async fn run_statement<C: ClientInfo>(
         &self,
         client: &C,
-        sql: &str,
+        bound_sql: &str,
         template: Option<&str>,
         catalog_manager: &Arc<CatalogManager>,
     ) -> PgWireResult<
@@ -325,18 +325,20 @@ impl ConnectionHandler {
         >,
     > {
         let user = client.metadata().get(pgwire::api::METADATA_USER).cloned();
-        let label = template.unwrap_or(sql);
+
+        // Track and route the original statement before parameter substitution.
+        let sql = template.unwrap_or(bound_sql);
 
         let (mut tracked, switch) = start_statement(
             &self.engine,
-            label,
+            sql,
             user,
             session_tags(client).effective(client.metadata()),
         );
-        let span = tracked.span();
+        let (id, span) = (tracked.id, tracked.span());
 
         let work = self.with_timeout(client, async {
-            let mut resources = self.admit(sql, label, &tracked).await?;
+            let mut resources = self.admit(bound_sql, sql, &tracked).await?;
 
             // A tracker cancellation can land while the statement waits for a slot.
             if let Err(error) = tracked.advance_to(QueryState::Running) {
@@ -348,8 +350,8 @@ impl ConnectionHandler {
 
             // Snapshot after admission so this statement sees itself as RUNNING.
             // Keep its reservation through execution, alongside the operators.
-            let runtime = if arneb_engine::runtime_queries::references_runtime_queries(sql) {
-                let catalog = arneb_engine::runtime_queries::reserved_runtime_catalog(
+            let runtime = if runtime_queries::references_runtime_queries(sql) {
+                let catalog = runtime_queries::reserved_runtime_catalog(
                     self.engine.query_tracker(),
                     catalog_manager,
                     resources.snapshot("pgwire-runtime-queries"),
@@ -372,9 +374,10 @@ impl ConnectionHandler {
                 ),
             };
 
-            Ok(execute_query(sql, cm, registry, executor, &resources.pool).await)
+            Ok(execute_query(bound_sql, cm, registry, executor, &resources.pool).await)
         });
 
+        let work = arneb_engine::with_query_id(id, work);
         let Some(result) = switch.guard(work).instrument(span).await else {
             tracked.complete_with_status(Outcome::Cancelled, Some("57014"), None);
             return Err(user_cancelled());
@@ -439,20 +442,20 @@ impl ConnectionHandler {
             .map_err(|e| arneb_error_to_pg_error(&e))
     }
 
-    /// Answer a metadata statement: a `pg_catalog` or `information_schema`
-    /// read runs in the engine over the session's catalog tables
-    /// (pg-catalog-tables), falling back to the fixed result when the engine
-    /// cannot run it; everything else goes to the fixed handlers.
+    /// Run catalog reads over the session's catalog tables. Only an explicit
+    /// schema-qualified reference can select a fixed result on failure.
     async fn metadata(
         &self,
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
+        read: &crate::pg_catalog::CatalogRead,
     ) -> Option<crate::metadata::MetadataResult> {
-        if crate::pg_catalog::references_catalog_tables(sql) {
+        if read.has_tables {
             let error = match crate::pg_catalog::run(
                 sql,
+                read,
                 catalog_manager,
                 self.engine.access_rules().current(),
                 Some(cache),
@@ -463,30 +466,29 @@ impl ConnectionHandler {
                 Ok(response) => return Some(Ok(response)),
                 Err(error) => error,
             };
-            let mut fixed = None;
-            if crate::pg_catalog::references_pg_catalog(sql) {
-                fixed = crate::metadata::fixed_pg_catalog(sql, catalog_manager).await;
-            }
-            if fixed.is_none() && crate::pg_catalog::references_information_schema(sql) {
-                fixed = crate::metadata::try_handle_metadata(sql, catalog_manager).await;
-            }
-            let Some(fixed) = fixed else {
+
+            let Some(fixed) = crate::metadata::fixed_catalog(read, catalog_manager).await else {
                 return Some(Err(error.to_string()));
             };
+
             arneb_common::metrics::pg_catalog_fallback();
+
             let error_text = match template {
                 Some(_) => error.without_values(),
                 None => error.to_string(),
             };
+
             tracing::warn!(
                 target: "arneb::protocol",
                 error = %error_text,
                 sql = template.unwrap_or(sql),
                 "pg_catalog statement answered with the fixed result"
             );
+
             return Some(fixed);
         }
-        crate::metadata::try_handle_metadata(sql, catalog_manager).await
+
+        crate::metadata::try_handle_metadata(sql)
     }
 
     /// Handle `SET`/`SHOW`/`RESET search_path` (updating the connection's
@@ -512,8 +514,17 @@ impl ConnectionHandler {
             }
             return Some(result);
         }
-        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
-            .await
+
+        let read = crate::pg_catalog::catalog_read(template.unwrap_or(sql));
+
+        self.metadata(
+            sql,
+            template,
+            catalog_manager,
+            &catalog_cache(client),
+            &read,
+        )
+        .await
     }
 
     /// The parameter and result types Describe Statement reports for `sql`
@@ -531,27 +542,21 @@ impl ConnectionHandler {
 
         let param_count = parameter_slots(statement)?;
 
-        let describe = |fields, param_type_map: InferredTypes| {
+        let describe = |fields: Vec<FieldInfo>, inferred: InferredTypes| {
             let param_types = (0..param_count)
-                .map(|i| {
-                    declared_type(statement, i)
-                        .cloned()
-                        .or_else(|| {
-                            param_type_map
-                                .get(&(i + 1))
-                                .map(arneb_type_to_pg_param_type)
-                        })
-                        .unwrap_or(Type::TEXT)
-                })
+                .map(|i: usize| parameter_type(statement, &inferred, i))
                 .collect();
+
             DescribeStatementResponse::new(param_types, fields)
         };
 
         // A pg_catalog or information_schema statement is planned over its
         // catalog tables, so its parameters get types (pg-catalog-tables).
-        if crate::pg_catalog::references_catalog_tables(sql) {
+        let read = crate::pg_catalog::catalog_read(sql);
+
+        if read.has_tables {
             let built = crate::pg_catalog::catalog_for(
-                sql,
+                &read,
                 &catalog_manager,
                 self.engine.access_rules().current(),
                 Some(&catalog_cache(client)),
@@ -565,7 +570,7 @@ impl ConnectionHandler {
 
         // Intercept metadata queries for Describe too
         match self
-            .describe_intercept(client, sql.trim(), None, &catalog_manager)
+            .describe_intercept(client, sql.trim(), None, &catalog_manager, &read)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
@@ -585,9 +590,13 @@ impl ConnectionHandler {
             _ => {}
         }
 
+        let runtime = runtime_queries::runtime_catalog_for_describe(sql);
+        let catalog = runtime.as_ref().unwrap_or(&catalog_manager);
+
         // Keep the text fallback for parameters without a planning hint.
-        match plan_for_describe(statement, &catalog_manager).await {
+        match plan_for_describe(statement, catalog).await {
             Ok((fields, types)) => Ok(describe(fields, types)),
+            Err(error) if runtime.is_some() => Err(arneb_error_to_pg_error(&error)),
             Err(
                 error @ ArnebError::Plan(arneb_common::error::PlanError::ParameterTypeConflict {
                     ..
@@ -613,19 +622,8 @@ impl ConnectionHandler {
             });
         }
 
-        // In $1 + $2 a declared float can determine the other input's
-        // precision, including for text and NULL parameters.
-        let has_declared_float = portal
-            .statement
-            .parameter_types
-            .iter()
-            .any(|ty: &Option<Type>| matches!(ty, Some(Type::FLOAT4 | Type::FLOAT8)));
-
-        let needs_inference = (0..portal.parameter_len()).any(|i: usize| {
-            declared_type(&portal.statement, i).is_none()
-                && (has_declared_float
-                    || (portal.parameter_format.is_binary(i) && portal.parameters[i].is_some()))
-        });
+        let needs_inference = (0..portal.parameter_len())
+            .any(|i: usize| declared_type(&portal.statement, i).is_none());
 
         // Reuse the description for input and result types. Keep the
         // planner future off the Execute stack.
@@ -648,7 +646,7 @@ impl ConnectionHandler {
         })
     }
 
-    /// Preserve described binary types and declared integer widths in text results.
+    /// Preserve described binary types and numeric parameter types in text results.
     async fn fields_as_described<C: ClientInfo + Sync>(
         &self,
         client: &C,
@@ -660,15 +658,13 @@ impl ConnectionHandler {
             return Ok(fields);
         }
 
-        let binary = fields.iter().any(|f| f.format() == FieldFormat::Binary);
-        let declared_integer = portal
-            .statement
-            .parameter_types
+        let binary = fields
             .iter()
-            .flatten()
-            .any(|ty| matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8));
+            .any(|f: &FieldInfo| f.format() == FieldFormat::Binary);
+        let needs_numeric_type = (0..portal.parameter_len())
+            .any(|i: usize| declared_type(&portal.statement, i).is_none_or(is_exact_numeric));
 
-        if !binary && !declared_integer {
+        if !binary && !needs_numeric_type {
             return Ok(fields);
         }
 
@@ -687,6 +683,7 @@ impl ConnectionHandler {
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
+        read: &crate::pg_catalog::CatalogRead,
     ) -> Option<crate::metadata::MetadataResult> {
         match crate::client_tags::parse(sql) {
             Some(Ok(crate::client_tags::Command::Show(parameter))) => {
@@ -727,7 +724,7 @@ impl ConnectionHandler {
         {
             return Some(result);
         }
-        self.metadata(sql, template, catalog_manager, &catalog_cache(client))
+        self.metadata(sql, template, catalog_manager, &catalog_cache(client), read)
             .await
     }
 }
@@ -750,8 +747,7 @@ impl SimpleQueryHandler for ConnectionHandler {
             return response.map(|r| vec![r]);
         }
 
-        // Intercept session commands and metadata queries (pg_catalog,
-        // information_schema, version()).
+        // Intercept session commands and catalog queries.
         let catalog_manager = self.session_catalog(client)?;
         if let Some(meta_result) = self
             .intercept(client, trimmed, None, &catalog_manager)
@@ -841,6 +837,21 @@ fn declared_type(
         .filter(|ty| **ty != Type::UNKNOWN)
 }
 
+fn parameter_type(
+    statement: &StoredStatement<Arc<ParameterTemplate>>,
+    inferred: &InferredTypes,
+    index: usize,
+) -> Type {
+    declared_type(statement, index)
+        .cloned()
+        .or_else(|| inferred.get(&(index + 1)).map(arneb_type_to_pg_param_type))
+        .unwrap_or(Type::TEXT)
+}
+
+fn is_exact_numeric(ty: &Type) -> bool {
+    matches!(*ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC)
+}
+
 /// Portal values and described parameter types follow the same wire order.
 fn extract_params(
     portal: &Portal<Arc<ParameterTemplate>>,
@@ -852,7 +863,15 @@ fn extract_params(
                 .or_else(|| {
                     inferred.get(i).filter(|ty: &&Type| {
                         portal.parameter_format.is_binary(i)
-                            || matches!(**ty, Type::FLOAT4 | Type::FLOAT8)
+                            || is_exact_numeric(ty)
+                            || matches!(
+                                **ty,
+                                Type::TEXT
+                                    | Type::VARCHAR
+                                    | Type::BPCHAR
+                                    | Type::FLOAT4
+                                    | Type::FLOAT8
+                            )
                     })
                 })
                 .unwrap_or(&Type::UNKNOWN);
@@ -991,13 +1010,13 @@ fn parameter_error(code: &str, message: String) -> PgWireError {
     )))
 }
 
-fn supported_format(code: i16) -> bool {
+fn is_supported_format_code(code: i16) -> bool {
     matches!(code, FORMAT_CODE_TEXT | FORMAT_CODE_BINARY)
 }
 
 fn validate_format_codes(codes: &[i16], kind: &str) -> PgWireResult<()> {
     for &code in codes {
-        if !supported_format(code) {
+        if !is_supported_format_code(code) {
             return Err(parameter_error(
                 "22023",
                 format!("unsupported {kind} format code: {code}"),
@@ -1299,37 +1318,43 @@ async fn plan_for_describe(
 
     let parsed = arneb_sql_parser::parse(statement.statement.sql())?;
 
-    // Float widths affect expressions and the types of other parameters,
-    // so the planner needs them before computing the projection schema.
-    let mut declared_floats = InferredTypes::new();
+    // A declared operand can constrain an undeclared sibling during Describe.
+    let mut declared_types = InferredTypes::new();
 
     for (i, ty) in statement.parameter_types.iter().enumerate() {
         let ty = match ty {
+            Some(Type::INT2) => DataType::Int16,
+            Some(Type::INT4) => DataType::Int32,
+            Some(Type::INT8) => DataType::Int64,
+            Some(Type::TEXT | Type::VARCHAR | Type::BPCHAR) => DataType::Utf8,
             Some(Type::FLOAT4) => DataType::Float32,
             Some(Type::FLOAT8) => DataType::Float64,
             _ => continue,
         };
 
-        declared_floats.insert(i + 1, ty);
+        declared_types.insert(i + 1, ty);
     }
 
     let planner = QueryPlanner::new(catalog_manager)
         .for_describe()
-        .with_parameter_types(declared_floats);
+        .with_parameter_types(declared_types);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;
 
     let mut fields = column_info_to_field_info(&plan.schema());
 
-    // Bare integer and NUMERIC literals can have a different width from
-    // their declared input. Explicit SQL casts keep their own result type.
-    if !statement.parameter_types.is_empty() {
+    // A later use of a parameter can determine its type. Only restore
+    // direct projections so explicit SQL casts keep their result types.
+    if !statement.parameter_types.is_empty() || !ctx.param_types.is_empty() {
         for (column, field) in fields.iter_mut().enumerate() {
-            if let Some(ty) = projected_parameter(&plan, column)
-                .and_then(|i| declared_type(statement, i))
-                .filter(|ty| matches!(**ty, Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC))
-            {
-                *field = crate::encoding::rebuild_field(field, ty.clone(), FieldFormat::Text);
+            let Some(index) = projected_parameter(&plan, column) else {
+                continue;
+            };
+
+            let ty = parameter_type(statement, &ctx.param_types, index);
+
+            if is_exact_numeric(&ty) && field.datatype() != &ty {
+                *field = crate::encoding::rebuild_field(field, ty, FieldFormat::Text);
             }
         }
     }
@@ -1466,11 +1491,12 @@ impl ExtendedQueryHandler for ConnectionHandler {
             Entry::Value(statement) => {
                 let mut portal = Portal::try_new(&message, statement)?;
 
-                // pgwire normalizes a single unknown code to text. Preserve it
-                // until Execute, when PostgreSQL reports invalid output formats.
+                // pgwire converts a single unknown result code to text.
+                // Keep the original code so Execute can report 22023.
                 if let [code] = message.result_column_format_codes.as_slice() {
-                    if !supported_format(*code) {
-                        portal.result_column_format = Format::Individual(vec![*code]);
+                    if !is_supported_format_code(*code) {
+                        portal.result_column_format =
+                            Format::Individual(message.result_column_format_codes);
                     }
                 }
 
@@ -1599,9 +1625,10 @@ impl ExtendedQueryHandler for ConnectionHandler {
             return Ok(DescribePortalResponse::no_data());
         }
 
-        // Intercept metadata queries
+        let read = crate::pg_catalog::catalog_read(bound.template.unwrap_or(trimmed));
+
         match self
-            .describe_intercept(client, trimmed, bound.template, &catalog_manager)
+            .describe_intercept(client, trimmed, bound.template, &catalog_manager, &read)
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
@@ -1623,9 +1650,15 @@ impl ExtendedQueryHandler for ConnectionHandler {
             _ => {}
         }
 
-        let fields = plan_for_schema(trimmed, &catalog_manager)
-            .await
-            .unwrap_or_default();
+        let runtime = runtime_queries::runtime_catalog_for_describe(trimmed);
+        let catalog = runtime.as_ref().unwrap_or(&catalog_manager);
+
+        let fields = match plan_for_schema(trimmed, catalog).await {
+            Ok(fields) => fields,
+            Err(error) if runtime.is_some() => return Err(error),
+            Err(_) => Vec::new(),
+        };
+
         let fields = describe_formats(fields, &target.result_column_format);
 
         let fields = self
@@ -3106,7 +3139,7 @@ mod tests {
             Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
         for (sql, needle) in [
             (
-                "SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
+                "SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
                 "window frame",
             ),
             (

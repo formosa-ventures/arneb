@@ -114,6 +114,9 @@ fn drop_page_cache(file: &File) {
     }
 }
 
+#[cfg(not(unix))]
+fn drop_page_cache(_file: &File) {}
+
 /// Default `ARNEB_SPILL_MIN_FREE_BYTES`: always leave 1 GiB free on the
 /// spill directory's filesystem for the rest of the host. An absolute
 /// floor rather than Trino's used-space fraction
@@ -403,17 +406,14 @@ impl SpillWriter {
             match writer.into_inner() {
                 Ok(buf_writer) => match buf_writer.into_inner() {
                     Ok(file) => {
-                        #[cfg(unix)]
-                        {
-                            if spill_fadvise {
+                        if spill_fadvise {
+                            drop_page_cache(&file);
+                        }
+                        if spill_fadvise_buildwrite {
+                            let filename =
+                                self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                            if !filename.contains("probe") {
                                 drop_page_cache(&file);
-                            }
-                            if spill_fadvise_buildwrite {
-                                let filename =
-                                    self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                                if !filename.contains("probe") {
-                                    drop_page_cache(&file);
-                                }
                             }
                         }
                     }
@@ -556,7 +556,6 @@ impl SpillReader {
             return;
         }
         self.page_cache_dropped = true;
-        #[cfg(unix)]
         drop_page_cache(self.reader.get_ref().get_ref());
     }
 }

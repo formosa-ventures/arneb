@@ -1,7 +1,9 @@
 //! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `CREATE VIEW`,
 //! `DROP VIEW`, `INSERT INTO` and `DELETE FROM`, run against the target
-//! catalog's connector through its [`DDLProvider`]. A source query (`INSERT ... SELECT`, CTAS) runs through
-//! the same pipeline as any query.
+//! catalog's connector through its [`DDLProvider`], or for an `INSERT` into
+//! an external catalog through its `TableWriteProvider`
+//! ([`write_table`](crate::write_table)). A source query (`INSERT ... SELECT`,
+//! CTAS) runs through the same pipeline as any query.
 //!
 //! The result is a [`CommandExec`]: pgwire answers it with a command tag
 //! (`CREATE TABLE`, `INSERT 0 3`, ...); other entry points see its rows
@@ -10,14 +12,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arneb_catalog::CatalogManager;
-use arneb_catalog::TablePrivilege;
+use arneb_catalog::{CatalogManager, TablePrivilege, TableProvider};
 use arneb_common::error::{
     ArnebError, CatalogError, ConnectorError, DataErrorKind, ExecutionError, PlanError,
 };
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
-use arneb_connectors::{ConnectorRegistry, DDLProvider};
+use arneb_connectors::{ConnectorRegistry, DDLProvider, TableWriteProvider};
 use arneb_execution::ExecutionPlan;
 use arneb_planner::{Analyzer, AnalyzerContext, LogicalPlan};
 use arrow::array::{ArrayRef, Int64Array};
@@ -168,6 +169,14 @@ async fn run(
             schema,
             if_not_exists,
         } => {
+            if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
+                match crate::write_table::create(provider, &table, &schema).await {
+                    Err(ArnebError::Connector(ConnectorError::TableAlreadyExists(_)))
+                        if if_not_exists => {}
+                    result => result?,
+                }
+                return done("CREATE TABLE", None);
+            }
             let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE")?;
             match provider.create_table(&table, &schema) {
                 Err(ConnectorError::TableAlreadyExists(_)) if if_not_exists => {}
@@ -176,15 +185,20 @@ async fn run(
             done("CREATE TABLE", None)
         }
         LogicalPlan::DropTable { name, if_exists } => {
-            let (provider, table) = writable(&name, catalogs, connectors, "DROP TABLE")?;
-            match provider.drop_table(&table) {
+            let dropped = match write_provider(&name, catalogs, connectors) {
+                Some((provider, table)) => provider.drop_table(&table).await,
+                None => {
+                    let (provider, table) = writable(&name, catalogs, connectors, "DROP TABLE")?;
+                    provider.drop_table(&table)
+                }
+            };
+            match dropped {
                 Err(ConnectorError::TableNotFound(_)) if if_exists => {}
                 result => result?,
             }
             done("DROP TABLE", None)
         }
         LogicalPlan::CreateTableAsSelect { name, source } => {
-            let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE AS")?;
             // As in PostgreSQL, a created table's columns all take NULL,
             // whatever the query's column nullability.
             let schema: Vec<ColumnInfo> = source
@@ -195,6 +209,26 @@ async fn run(
                     ..column
                 })
                 .collect();
+            if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
+                let handle = provider
+                    .begin_create(crate::statement_query_id(), &table, &schema)
+                    .await?;
+                let rows = Box::pin(crate::write_table::write(
+                    provider,
+                    handle,
+                    true,
+                    &name,
+                    *source,
+                    analyzer_ctx,
+                    catalogs,
+                    connectors,
+                    distributed_executor,
+                    memory_pool,
+                ))
+                .await?;
+                return done("SELECT", Some(rows));
+            }
+            let (provider, table) = writable(&name, catalogs, connectors, "CREATE TABLE AS")?;
             let (_, batches) = Box::pin(run_source(*source)).await?;
             let batches = batches
                 .into_iter()
@@ -208,20 +242,35 @@ async fn run(
         }
         LogicalPlan::InsertInto {
             table: name,
+            planned,
             source,
         } => {
-            let (provider, table) = writable(&name, catalogs, connectors, "INSERT")?;
-            let target = catalogs
-                .resolve_table_for(&name, TablePrivilege::Insert, "insert into")
-                .await
-                .map_err(|e| match e {
-                    CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
-                    CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
-                    _ => PlanError::TableNotFound(name.to_string()),
-                })?;
-            if target.view().is_some() {
-                return Err(arneb_connectors::relation_errors::is_a_view(&name).into());
+            if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
+                let target = insert_target(&name, catalogs).await?;
+                let planned = match planned.is_empty() {
+                    true => target.properties(),
+                    false => planned,
+                };
+                let handle = provider
+                    .begin_insert(crate::statement_query_id(), &table, &planned)
+                    .await?;
+                let rows = Box::pin(crate::write_table::write(
+                    provider,
+                    handle,
+                    false,
+                    &name,
+                    *source,
+                    analyzer_ctx,
+                    catalogs,
+                    connectors,
+                    distributed_executor,
+                    memory_pool,
+                ))
+                .await?;
+                return done("INSERT", Some(rows));
             }
+            let (provider, table) = writable(&name, catalogs, connectors, "INSERT")?;
+            let target = insert_target(&name, catalogs).await?;
             let target = target.schema();
             let (_, batches) = Box::pin(run_source(*source)).await?;
             let batches = batches
@@ -290,6 +339,26 @@ async fn run(
     }
 }
 
+/// The table an `INSERT` names, which cannot be a view.
+async fn insert_target(
+    name: &TableReference,
+    catalogs: &CatalogManager,
+) -> Result<Arc<dyn TableProvider>, ArnebError> {
+    let target = catalogs
+        .resolve_table_for(name, TablePrivilege::Insert, "insert into")
+        .await
+        .map_err(|e| match e {
+            CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+            CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+            CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
+            _ => PlanError::TableNotFound(name.to_string()),
+        })?;
+    if target.view().is_some() {
+        return Err(arneb_connectors::relation_errors::is_a_view(name).into());
+    }
+    Ok(target)
+}
+
 /// The planned properties of the scan of `table` under the unanalyzed
 /// kept-rows query of a `DELETE` (`SELECT * FROM table WHERE ...`: a
 /// projection over a filter over the scan); empty when there is none.
@@ -334,23 +403,45 @@ fn writable(
 ) -> Result<(Arc<dyn DDLProvider>, TableReference), ArnebError> {
     let name = catalogs.qualify_table_reference(&qualified(name, catalogs));
     let catalog = name.catalog.clone().unwrap_or_default();
-    connectors
-        .get(&catalog)
+    let factory = connectors.get(&catalog);
+    if factory
+        .as_ref()
+        .is_some_and(|f| f.write_provider().is_some())
+    {
+        return Err(ConnectorError::UnsupportedOperation(format!(
+            "{statement}: catalog {catalog} takes only INSERT, CREATE TABLE [AS] and DROP TABLE"
+        ))
+        .into());
+    }
+    factory
         .and_then(|factory| factory.ddl_provider())
         .map(|provider| (provider, name))
         .ok_or_else(|| {
             ExecutionError::InvalidOperation(format!(
-                "{statement}: catalog {catalog} is read-only (only the memory catalog \
-                 takes writes)"
+                "{statement}: catalog {catalog} is read-only (the memory catalog \
+                 takes writes, and an Iceberg REST catalog with writes_enabled)"
             ))
             .into()
         })
 }
 
-/// `batch` with its columns cast to `target`'s types and named as its
-/// columns, after checking the column count. A value the column's type
-/// cannot hold, or a NULL in a `NOT NULL` column, is a data error.
-fn conform(
+/// The two-phase write provider of the catalog `name` is in, if it has one,
+/// and `name` with its catalog and schema filled in.
+fn write_provider(
+    name: &TableReference,
+    catalogs: &CatalogManager,
+    connectors: &ConnectorRegistry,
+) -> Option<(Arc<dyn TableWriteProvider>, TableReference)> {
+    let name = catalogs.qualify_table_reference(&qualified(name, catalogs));
+    let factory = connectors.get(name.catalog.as_deref()?)?;
+    Some((factory.write_provider()?, name))
+}
+
+/// `batch` with its columns cast to `target`'s types, as `CAST` does it, and
+/// named as its columns, after checking the column count. A value the
+/// column's type cannot hold, or a NULL in a `NOT NULL` column, is a data
+/// error. The length of a VARCHAR(n) or CHAR(n) column is not enforced.
+pub(crate) fn conform(
     batch: RecordBatch,
     target: &[ColumnInfo],
     name: &TableReference,
@@ -366,35 +457,33 @@ fn conform(
         ))
         .into());
     }
-    let strict = arrow::compute::CastOptions {
-        safe: false,
-        ..Default::default()
-    };
     let schema = arneb_execution::column_info_to_arrow_schema(target);
     let columns = batch
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(column, field)| {
+        .zip(target)
+        .map(|((column, field), info)| {
             let column = if column.data_type() == field.data_type() {
                 column.clone()
             } else {
-                arrow::compute::cast_with_options(column, field.data_type(), &strict).map_err(
-                    |e| ExecutionError::Data {
-                        kind: DataErrorKind::of_cast_error(
-                            column.data_type(),
-                            field.data_type(),
-                            &e,
-                        ),
+                arneb_execution::cast_array(column, &info.data_type).map_err(|e| {
+                    let (from, to) = (column.data_type(), field.data_type());
+                    let (kind, why) = match e {
+                        ExecutionError::ArrowError(e) => {
+                            (DataErrorKind::of_cast_error(from, to, &e), e.to_string())
+                        }
+                        e => (DataErrorKind::of_cast(from, to), e.to_string()),
+                    };
+                    ExecutionError::Data {
+                        kind,
                         message: format!(
-                            "INSERT into {}: column {} is {}: cannot store {} in it: {e}",
+                            "INSERT into {}: column {} is {to}: cannot store {from} in it: {why}",
                             name.table,
                             field.name(),
-                            field.data_type(),
-                            column.data_type()
                         ),
-                    },
-                )?
+                    }
+                })?
             };
             if !field.is_nullable() && column.null_count() > 0 {
                 return Err(ExecutionError::Data {

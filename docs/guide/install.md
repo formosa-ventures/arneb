@@ -31,7 +31,7 @@ after `sh -s --`:
 ```bash
 # A given release, into another directory
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
-  | sh -s -- --version v0.3.6 --dir /usr/local/bin
+  | sh -s -- --version v0.3.8 --dir /usr/local/bin
 ```
 <!-- x-release-please-end -->
 
@@ -75,12 +75,12 @@ unit. They need the same glibc as the archives above.
 <!-- x-release-please-start-version -->
 ```bash
 # Debian, Ubuntu
-v=0.3.6 arch=$(dpkg --print-architecture)      # amd64 or arm64
+v=0.3.8 arch=$(dpkg --print-architecture)      # amd64 or arm64
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb_$v-1_$arch.deb"
 sudo apt install "./arneb_$v-1_$arch.deb"
 
 # RHEL, AlmaLinux, Rocky Linux, Fedora
-v=0.3.6 arch=$(uname -m)                       # x86_64 or aarch64
+v=0.3.8 arch=$(uname -m)                       # x86_64 or aarch64
 sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
 ```
 <!-- x-release-please-end -->
@@ -143,7 +143,7 @@ Every [release](https://github.com/formosa-ventures/arneb/releases) has
 
 <!-- x-release-please-start-version -->
 ```bash
-tag=v0.3.6 target=aarch64-apple-darwin
+tag=v0.3.8 target=aarch64-apple-darwin
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz.sha256"
 shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux
@@ -175,10 +175,132 @@ cargo build --release      # target/release/arneb
 The [Quickstart](./quickstart.md) covers building a given release from its
 tag.
 
+On Windows, `arneb sql` and `arneb mcp` work on local files since v0.3.8. There
+is no prebuilt binary, so build from source; the result is
+`target\release\arneb.exe`. Running a server or a worker there is not
+supported.
+
 ## Container image
 
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
+
+## Upgrading to v0.3.8
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**`CREATE TABLE` refuses what it used to ignore** ([#713](https://github.com/formosa-ventures/arneb/pull/713)). These
+statements ran before, but a part of them did nothing. They fail with
+SQLSTATE `0A000` now:
+
+- `PRIMARY KEY`, `UNIQUE`, `CHECK`, `REFERENCES` and `DEFAULT` on a column or a
+  table. `NOT NULL` is still accepted.
+- `CREATE TEMPORARY TABLE`, which made a permanent table.
+- `WITH (...)`, `PARTITION BY`, `WITH NO DATA`, and a column list before
+  `AS SELECT`. For a table without rows, add `LIMIT 0` to the query.
+
+This stops SQLAlchemy's `metadata.create_all()` for a table with a primary key,
+and dbt's incremental models, which use `CREATE TEMPORARY TABLE ... AS`. Take
+these parts out of your scripts before you upgrade.
+
+**Check data written by earlier releases.** These wrote a wrong value without
+an error. Rows that are already stored stay as they are:
+
+- **`INSERT` of a fraction into an integer column** cut it off: `1.7` was stored
+  as `1`. It is rounded now, as `CAST` does, so `2` ([#696](https://github.com/formosa-ventures/arneb/pull/696)). A value that
+  does not fit, such as `32767.5` for a `SMALLINT`, is an error. A timestamp
+  put into a `VARCHAR` column has a space in the middle now, not a `T`.
+- **Casts between array types** did the same with each element, also in
+  `INSERT`, and `CHAR(n)[]` kept the whole string ([#715](https://github.com/formosa-ventures/arneb/pull/715)).
+- **CSV columns with leading zeros**, such as the postal code `01234`, were
+  read as numbers, so the zeros were lost ([#716](https://github.com/formosa-ventures/arneb/pull/716)).
+- **`INSERT` into an Iceberg table** dropped the retention settings of its
+  `main` branch (`min-snapshots-to-keep`, `max-snapshot-age-ms`,
+  `max-ref-age-ms`), so a later snapshot expiry used the table's defaults
+  ([#709](https://github.com/formosa-ventures/arneb/pull/709)). If you had set them, set them again.
+
+**Other changes that a query or a client can notice:**
+
+- A CSV column with leading zeros is `VARCHAR` now, also a month written `01`
+  to `12`. `WHERE month = 1` is a type error: write `month = '01'` or
+  `CAST(month AS INTEGER) = 1` ([#716](https://github.com/formosa-ventures/arneb/pull/716)).
+- A function that needs a number or a date fails with `22P02` or `22007` for
+  text that is none, where it returned `NULL`: `abs('4,5')`, `year('2024-13-45')`
+  ([#697](https://github.com/formosa-ventures/arneb/pull/697)). `TRY(...)` gives the `NULL` back.
+- `id = 'abc'` on a number column has SQLSTATE `22P02`, no longer `42P01`
+  ([#697](https://github.com/formosa-ventures/arneb/pull/697)).
+- An `INSERT` into an Iceberg table that loses to other writers fails with
+  `40001`, and can be run again ([#709](https://github.com/formosa-ventures/arneb/pull/709)).
+- An Iceberg table that Arneb cannot read, for example one with ORC files,
+  fails when it is scanned, with `XX000` instead of `58030` ([#699](https://github.com/formosa-ventures/arneb/pull/699)).
+
+## Upgrading to v0.3.7
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**Check data written by earlier releases.** These queries returned wrong
+values without an error. A file or table written from one (`COPY (query) TO`,
+`CREATE TABLE AS`, an export by a client) holds the wrong values and has to be
+written again.
+
+- **Hive tables in Parquet whose files do not have exactly the table's
+  columns in the table's order**, for example after a column was dropped, or
+  when the table has a column of a type Arneb does not read. Columns were
+  matched by position, so a query could return another column's values
+  ([#627](https://github.com/formosa-ventures/arneb/pull/627)). They are matched by name now, as in Trino. A renamed column
+  therefore reads as `NULL` from files written before the rename.
+- **INT96 timestamps before 1677-09-21 or after 2262-04-11** in Parquet files,
+  such as `9999-12-31` for "no end", were read as another date. Hive writes
+  its timestamps as INT96, and so does Trino for Hive tables ([#650](https://github.com/formosa-ventures/arneb/pull/650)).
+  Digits below a microsecond are cut now.
+- **`CAST(x AS VARCHAR(n))`** kept the whole string, and a `CHAR 'ab'` literal
+  only its first character ([#648](https://github.com/formosa-ventures/arneb/pull/648)).
+
+Other queries that returned wrong rows and now return the right ones:
+
+- Conditions, joins and groups over `-0.0` and `0.0`, which are one value now
+  ([#654](https://github.com/formosa-ventures/arneb/pull/654)).
+- Conditions and join keys that meet `NaN`: it is not equal to, less or
+  greater than any value, itself included, so `x > 1` no longer keeps it
+  ([#674](https://github.com/formosa-ventures/arneb/pull/674)). `GROUP BY`, `DISTINCT` and `ORDER BY` treat it as before.
+- `GROUP BY` and `COUNT(DISTINCT ...)` with more than 4 GiB of keys in one hash
+  table ([#676](https://github.com/formosa-ventures/arneb/pull/676)).
+- `ORDER BY random()` when the sort spills, and window functions ordered or
+  partitioned by `random()` ([#691](https://github.com/formosa-ventures/arneb/pull/691)).
+
+**Some statements that ignored a part of the query are refused now:**
+
+- `GROUP BY a WITH ROLLUP`, `WITH CUBE` and `WITH TOTALS`
+  ([#658](https://github.com/formosa-ventures/arneb/pull/658)). Write `GROUP BY ROLLUP (a)`.
+- `IGNORE NULLS` on a function other than `LAG`, `LEAD`, `FIRST_VALUE` and
+  `LAST_VALUE` ([#657](https://github.com/formosa-ventures/arneb/pull/657)), and `array_agg` with more than one argument
+  ([#663](https://github.com/formosa-ventures/arneb/pull/663)).
+
+**Other changes that a query or a client can notice:**
+
+- `CAST(12345 AS VARCHAR(3))` is an error, as the text of a number, date or
+  boolean has to fit; `TRY_CAST` gives `NULL`. Without an alias, the name of
+  such a column has the length in it ([#648](https://github.com/formosa-ventures/arneb/pull/648)).
+- `GREATEST` and `LEAST` fail for a value that does not fit the common type,
+  where they returned `NULL` ([#649](https://github.com/formosa-ventures/arneb/pull/649)).
+- `TIMESTAMP '2026-01-01 00:00:00 UTC'`, a literal that names a zone or an
+  offset, is a `TIMESTAMP WITH TIME ZONE` ([#647](https://github.com/formosa-ventures/arneb/pull/647)).
+- A number in `ROLLUP (1, 2)` is a position in the `SELECT` list, and
+  `GROUPING(...)` is an `INTEGER` ([#658](https://github.com/formosa-ventures/arneb/pull/658)). A `ROLLUP` has at most 256
+  grouping sets ([#619](https://github.com/formosa-ventures/arneb/pull/619)).
+- Over pgwire, parameters are checked more strictly: `1.5` for an integer is
+  `22P02`, a missing or extra value `08P01`, and an unknown format code
+  `22023` ([#577](https://github.com/formosa-ventures/arneb/pull/577), [#679](https://github.com/formosa-ventures/arneb/pull/679), [#683](https://github.com/formosa-ventures/arneb/pull/683)). See
+  [Not supported yet](./clients.md#not-supported-yet).
+- The slow-query log line starts with `protocol` and `query_id`. Check rules
+  that parse it ([Observability](./observability.md)).
+
+**Before you go back to v0.3.6:** revoke the
+[read-only API tokens](./http-api.md#read-only-tokens), because v0.3.6 gives
+them all of their user's rights. It also refuses to open a
+[database on disk](./embedding.md#databases-on-disk) that has views.
 
 ## Upgrading to v0.3.6
 

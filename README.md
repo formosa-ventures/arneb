@@ -20,7 +20,7 @@ It got its answer in three phases.
 | | Phase 1 — **one node** | Phase 2 — **many nodes** | Phase 3 — **a team, and beyond** |
 |---|---|---|---|
 | **Goal** | A correct SQL engine in one process | Distribute it, finish the SQL, beat Trino | Make it safe to share, federate it, put it everywhere |
-| **Built** | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | Streaming execution, Flight RPC, coordinator/workers, joins, optimizer, 90 functions, subqueries, windows | Memory limits, auth, access control, PostgreSQL and MySQL federation, failure handling, Kubernetes, HTTP API + MCP, embedded crate, `arneb sql`, `arneb mcp` |
+| **Built** | Parser, planner, Arrow executor, file connectors, PostgreSQL wire protocol | Streaming execution, Flight RPC, coordinator/workers, joins, optimizer, 94 functions, subqueries, windows | Memory limits, auth, access control, PostgreSQL and MySQL federation, failure handling, Kubernetes, HTTP API + MCP, embedded crate, `arneb sql`, `arneb mcp` |
 | **Proof** | `psql` runs queries over Parquet and CSV | TPC-H 22/22 cell-identical to Trino, faster on all 22, ~⅐ the memory | TPC-H 22/22 with dimensions in PostgreSQL or MySQL; TPC-DS 103/103; agents query files with no server |
 
 The full story, phase by phase, is at **[arneb.io/story](https://arneb.io/story/)**.
@@ -141,7 +141,7 @@ they are shuffled.
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
 `GROUPING`, arrays, `CAST`/`TRY_CAST` with Trino's strictness, and
-[90 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
+[95 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
 
@@ -212,9 +212,12 @@ database in one statement*.
   where its collation compares exactly as Arneb does), plus aggregate and TopN
   pushdown and, off by default, joins between tables of one catalog. With
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
+- **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
+  with filter and aggregate pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog; S3, GCS and Azure through one storage layer.
+  table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
+  `CREATE TABLE` and `DROP TABLE` when turned on; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -271,7 +274,7 @@ The last chapter of Phase 3 removes "first, run a server":
   settings and the audit log. Every write shows the server's dry-run summary
   and asks first unless `--yes` is given; `--output json` for scripts.
 - **`arneb mcp`** — MCP over stdio: an embedded engine limited to the paths you
-  give it, or a relay to a remote cluster. Results come as JSON, CSV or
+  give it or a database on disk, or a relay to a remote cluster. Results come as JSON, CSV or
   markdown, with a column summary when truncated, plus a `profile_table` tool.
   Catalogs, schemas and tables are browsable MCP resources
   (`arneb://catalog/schema/table`), with prompts to explore a dataset or
@@ -280,17 +283,21 @@ The last chapter of Phase 3 removes "first, run a server":
   and the same calls against a server over `/api/v2`: `.to_arrow()`, `.df()`,
   `.pl()` and DB-API 2.0.
 - **Guardrails for agents** — statements on `/api/v2` and `/mcp` can run
-  read-only, under a scan-byte budget checked before they are admitted, and
-  with tags (`agent=…`) shown in `system.runtime.queries`.
+  read-only, under a scan-byte budget checked before they are admitted, with
+  tags (`agent=…`) shown in `system.runtime.queries`, and recorded in the audit
+  log. An API token can be read-only on every protocol.
+- **Arrow Flight SQL** — a read-only endpoint for ADBC and Flight SQL JDBC, off
+  by default.
 - **An OpenAPI 3.1 document** of every `/api/v2` route at
   `/api/v2/openapi.json`. The Python remote client and a TypeScript client
   ([`clients/typescript`](clients/typescript), not on npm yet) are checked
   against it in CI.
 - **Prebuilt binaries** for macOS and Linux with each release, through an
-  install script, Homebrew or `cargo binstall`.
+  install script, Homebrew or `cargo binstall`, `.deb` and `.rpm` packages, and
+  Python wheels. On Windows, `arneb sql` and `arneb mcp` build from source.
 
 What is left — publishing the Python package to PyPI and the TypeScript client
-to npm, and an Arrow Flight SQL endpoint — is on the [roadmap](https://arneb.io/story/roadmap).
+to npm — is on the [roadmap](https://arneb.io/story/roadmap).
 
 ## Running a server
 
@@ -375,7 +382,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · PostgreSQL · MySQL · ClickHouse   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse   (Arrow Flight)
 ```
 
 ```
@@ -384,14 +391,15 @@ crates/
 ├── sql-parser/      SQL → AST via sqlparser-rs                            Phase 1
 ├── catalog/         Catalog / schema / table provider traits              Phase 1
 ├── planner/         AST → LogicalPlan, optimizer, plan fragmenter         Phase 1–2
-├── execution/       Physical operators, 90 scalar functions, spill        Phase 1–2
+├── execution/       Physical operators, 95 scalar functions, spill        Phase 1–2
 ├── connectors/      Memory + file connectors, object stores, read_* files Phase 1, 3
 ├── protocol/        pgwire, pg_catalog, Trino REST protocol, agent API    Phase 1–3
 ├── scheduler/       Query state machine, node registry, admission         Phase 2–3
 ├── rpc/             Arrow Flight between coordinator and workers          Phase 2
 ├── hive/            Hive Metastore catalog (Parquet, ORC, partitions)     Phase 2–3
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
-├── iceberg/         Read-only Iceberg (from HMS or a REST catalog)        Phase 3
+├── iceberg/         Iceberg (HMS or REST catalog; writes with REST)       Phase 3
+├── delta/           Read-only Delta Lake tables by path                   Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
@@ -406,14 +414,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.6** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.8** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.6 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.8 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

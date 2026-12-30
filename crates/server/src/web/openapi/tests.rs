@@ -22,6 +22,7 @@ use crate::web::auth::requires_auth;
 use crate::web::v2::tests::{basic, call, web_state, with_authz};
 use crate::web::WebState;
 
+mod query_limits;
 mod query_params;
 
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];

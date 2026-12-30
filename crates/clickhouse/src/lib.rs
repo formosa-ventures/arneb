@@ -6,6 +6,7 @@
 //!   `system.columns` ([`ClickhouseCatalog`]).
 //! - Filter / projection / limit pushdown through the shared
 //!   [`arneb_rdbms`] framework with [`ClickhouseDialect`].
+//! - Aggregates that ClickHouse computes exactly as Arneb does run there.
 //! - Reads over the HTTP interface with `FORMAT ArrowStream`: the answer is
 //!   already Arrow and is decoded as it arrives.
 //!
@@ -16,6 +17,7 @@ mod client;
 mod config;
 mod decode;
 mod dialect;
+mod pushdown;
 mod source;
 mod types;
 

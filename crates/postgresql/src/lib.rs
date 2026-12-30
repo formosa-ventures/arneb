@@ -19,6 +19,7 @@ mod source;
 mod time;
 mod types;
 
+pub use arneb_rdbms::tls::SslMode;
 pub use catalog::{PostgresCatalog, PostgresSchema, PostgresTable};
 pub use config::{
     at_outside_authority, is_password_key, percent_decode, query_params_from, PostgresConfig,

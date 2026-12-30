@@ -297,7 +297,7 @@ impl TopNSource {
                 "postgresql catalog '{}', table '{table}': {e}", state.name
             ));
             let object = state.pool.get().await.map_err(|e| fail(pool_error(&e)))?;
-            let mut conn = Connection { object: Some(object), completed: false };
+            let mut conn = Connection { object: Some(object), completed: false, tls: state.tls.clone() };
             let client = conn.object.as_mut().expect("connection acquired");
             let tx = client.build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)

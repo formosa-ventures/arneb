@@ -201,6 +201,141 @@ async fn connect(port: u16) -> tokio_postgres::Client {
     client
 }
 
+async fn single_row(
+    client: &tokio_postgres::Client,
+    query: &str,
+) -> tokio_postgres::SimpleQueryRow {
+    let messages = client.simple_query(query).await.unwrap();
+    let mut rows = messages.into_iter().filter_map(
+        |message: tokio_postgres::SimpleQueryMessage| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row),
+            _ => None,
+        },
+    );
+
+    let row = rows.next().expect("expected one row");
+
+    assert!(rows.next().is_none(), "{query}");
+
+    row
+}
+
+#[tokio::test]
+async fn metadata_names_in_values_and_comments_do_not_redirect_reads() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT n_name FROM nation WHERE n_nationkey = 1";
+
+    let statement = client
+        .prepare_typed(&format!("{sql} AND n_name <> $1"), &[Type::TEXT])
+        .await
+        .unwrap();
+
+    for value in [
+        "ordinary",
+        "information_schema.tables",
+        "pg_catalog.pg_class",
+        "version()",
+        "system.runtime.queries",
+        "ordinary again",
+    ] {
+        for suffix in [
+            format!("AND n_name <> '{value}'"),
+            format!("/* {value} */"),
+            format!("-- {value}"),
+        ] {
+            let query = format!("{sql} {suffix}");
+            let row = single_row(&client, &query).await;
+
+            assert_eq!(row.len(), 1, "{query}");
+            assert_eq!(row.get("n_name"), Some("ARGENTINA"), "{query}");
+        }
+
+        let row = client.query_one(&statement, &[&value]).await.unwrap();
+
+        assert_eq!(row.len(), 1, "{value}");
+        assert_eq!(row.get::<_, String>("n_name"), "ARGENTINA", "{value}");
+    }
+
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_reports_missing_column() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT nosuch FROM pg_class";
+
+    crate::support::assert_query_error(&client, sql, "column not found: nosuch").await;
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_insert_reports_missing_table() {
+    let client = connect(pg_server().await).await;
+    let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
+
+    crate::support::assert_query_error(&client, sql, "table not found").await;
+
+    let row = single_row(&client, "SELECT count(*) FROM nation").await;
+
+    assert_eq!(row.get(0), Some("2"));
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_join_reports_missing_table() {
+    let client = connect(pg_server().await).await;
+    let sql = "SELECT n_name FROM nation JOIN pg_class ON relname = n_name";
+
+    crate::support::assert_query_error(&client, sql, "table not found").await;
+}
+
+#[tokio::test]
+async fn unqualified_pg_class_resolves_to_visible_cte() {
+    let client = connect(pg_server().await).await;
+    let sql = "WITH pg_class AS (SELECT * FROM nation) SELECT * FROM pg_class";
+
+    let mut names = Vec::new();
+
+    for message in client.simple_query(sql).await.unwrap() {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+            assert_eq!(row.len(), 2);
+            names.push(row.get("n_name").unwrap().to_owned());
+        }
+    }
+
+    names.sort_unstable();
+
+    assert_eq!(names, ["ALGERIA", "ARGENTINA"]);
+
+    let statement = client.prepare(sql).await.unwrap();
+    let rows = client.query(&statement, &[]).await.unwrap();
+    let mut prepared_names: Vec<&str> = rows
+        .iter()
+        .map(|row: &tokio_postgres::Row| row.get("n_name"))
+        .collect();
+
+    prepared_names.sort_unstable();
+
+    assert_eq!(prepared_names, names);
+}
+
+#[tokio::test]
+async fn runtime_table_accepts_comments_and_spaces_between_identifiers() {
+    let client = connect(pg_server().await).await;
+
+    for name in [
+        "system.runtime.queries",
+        "system . runtime . queries",
+        "system./*test*/runtime.queries",
+        r#""system"."runtime"."queries""#,
+    ] {
+        let query = format!("SELECT 1 FROM {name} LIMIT 1");
+        let row = single_row(&client, &query).await;
+
+        assert_eq!(row.get(0), Some("1"), "{query}");
+    }
+}
+
 /// The raw binary bytes of a `numeric` value, for a value past
 /// `rust_decimal`'s range: decoding succeeds and yields the base-10000
 /// digits.
@@ -358,13 +493,13 @@ async fn raw_connect(port: u16) -> TcpStream {
 }
 
 fn parse_and_bind(sql: &str, oids: &[u32], formats: &[i16], params: &[&[u8]]) -> BytesMut {
-    parse_and_bind_with_formats(sql, oids, formats, params, &[])
+    parse_and_bind_with_result_formats(sql, oids, formats, params, &[])
 }
 
-fn parse_and_bind_with_formats(
+fn parse_and_bind_with_result_formats(
     sql: &str,
     oids: &[u32],
-    formats: &[i16],
+    parameter_formats: &[i16],
     params: &[&[u8]],
     result_formats: &[i16],
 ) -> BytesMut {
@@ -374,7 +509,7 @@ fn parse_and_bind_with_formats(
     frontend::bind(
         "",
         "",
-        formats.iter().copied(),
+        parameter_formats.iter().copied(),
         params.iter(),
         |value: &&[u8], buf: &mut BytesMut| {
             buf.extend_from_slice(value);
@@ -409,18 +544,15 @@ async fn text_portals_preserve_declared_integer_widths() {
     let mut stream = raw_connect(pg_server().await).await;
     let types = [Type::INT2, Type::INT4, Type::INT8];
     let oids = types.map(|ty| ty.oid());
-    let mut out = parse_and_bind(
+    let out = parse_and_bind(
         "SELECT $1 AS small, $2 AS medium, $3 AS large, $1 AS repeated, 1 AS literal",
         &oids,
         &[0],
         &[b"-7", b"42", b"9000000000"],
     );
 
-    frontend::describe(b'P', "", &mut out).unwrap();
-    frontend::execute("", 0, &mut out).unwrap();
-    frontend::sync(&mut out);
+    let messages = execute_bound_portal(&mut stream, out).await;
 
-    let messages = exchange(&mut stream, out).await;
     let fields = messages.iter().find_map(|message| match message {
         backend::Message::RowDescription(body) => Some(
             body.fields()
@@ -447,6 +579,88 @@ async fn text_portals_preserve_declared_integer_widths() {
 }
 
 #[tokio::test]
+async fn projected_numeric_parameters_keep_statement_oids() {
+    use backend::Message::*;
+    use fallible_iterator::FallibleIterator;
+
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, oids, expected, input) in [
+        ("SELECT $1", &[1700][..], &[1700][..], None),
+        ("SELECT $1::BIGINT, $1", &[21], &[20, 21], None),
+        ("SELECT $1::SMALLINT, $1", &[], &[21, 21], None),
+        (
+            "SELECT $1::SMALLINT, $1",
+            &[],
+            &[21, 21],
+            Some(b"1".as_slice()),
+        ),
+    ] {
+        for format in [0, 1] {
+            let mut out = BytesMut::new();
+
+            frontend::parse("", sql, oids.iter().copied(), &mut out).unwrap();
+            frontend::describe(b'S', "", &mut out).unwrap();
+
+            frontend::bind(
+                "",
+                "",
+                [0],
+                [input],
+                |value: Option<&[u8]>, buf: &mut BytesMut| {
+                    if let Some(bytes) = value {
+                        buf.extend_from_slice(bytes);
+                        Ok(postgres_protocol::IsNull::No)
+                    } else {
+                        Ok(postgres_protocol::IsNull::Yes)
+                    }
+                },
+                [format],
+                &mut out,
+            )
+            .map_err(|_: frontend::BindError| "bind")
+            .unwrap();
+
+            frontend::describe(b'P', "", &mut out).unwrap();
+            frontend::execute("", 0, &mut out).unwrap();
+            frontend::sync(&mut out);
+
+            let messages = exchange(&mut stream, out).await;
+            let [ParseComplete, ParameterDescription(_), RowDescription(statement), BindComplete, RowDescription(portal), DataRow(row), CommandComplete(_), ReadyForQuery(_)] =
+                messages.as_slice()
+            else {
+                panic!("unexpected response for {sql}, format {format}");
+            };
+
+            for description in [statement, portal] {
+                let types = description
+                    .fields()
+                    .map(|f: backend::Field<'_>| Ok(f.type_oid()))
+                    .collect::<Vec<_>>()
+                    .unwrap();
+
+                assert_eq!(types, expected, "{sql}, format {format}");
+            }
+
+            let wanted = if format == 1 {
+                input.map(|_: &[u8]| &[0, 1][..])
+            } else {
+                input
+            };
+            let cells = row.ranges().collect::<Vec<_>>().unwrap();
+
+            assert_eq!(cells.len(), expected.len());
+
+            for cell in cells {
+                let bytes = cell.map(|r: std::ops::Range<usize>| &row.buffer()[r]);
+
+                assert_eq!(bytes, wanted, "{sql}, format {format}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn text_portals_preserve_declared_float_special_values() {
     use fallible_iterator::FallibleIterator;
 
@@ -458,12 +672,9 @@ async fn text_portals_preserve_declared_float_special_values() {
         (Type::FLOAT4, "NaN"),
         (Type::VARCHAR, "NaN"),
     ] {
-        let mut out = parse_and_bind("SELECT $1 AS x", &[ty.oid()], &[0], &[input.as_bytes()]);
-        frontend::describe(b'P', "", &mut out).unwrap();
-        frontend::execute("", 0, &mut out).unwrap();
-        frontend::sync(&mut out);
+        let out = parse_and_bind("SELECT $1 AS x", &[ty.oid()], &[0], &[input.as_bytes()]);
+        let messages = execute_bound_portal(&mut stream, out).await;
 
-        let messages = exchange(&mut stream, out).await;
         let mut oid = None;
         let mut value = None;
         for message in &messages {
@@ -498,10 +709,329 @@ async fn text_portals_preserve_declared_float_special_values() {
     }
 }
 
-#[tokio::test]
-async fn declared_text_inputs_are_checked_before_sql_coercion() {
+fn single_text_result(messages: &[backend::Message]) -> Result<&str, String> {
     use fallible_iterator::FallibleIterator;
 
+    let mut value = None;
+
+    for message in messages {
+        match message {
+            backend::Message::ErrorResponse(body) => {
+                let code = body
+                    .fields()
+                    .find(|field: &backend::ErrorField<'_>| Ok(field.type_() == b'C'))
+                    .unwrap()
+                    .unwrap();
+
+                return Err(std::str::from_utf8(code.value_bytes()).unwrap().to_owned());
+            }
+            backend::Message::DataRow(row) => {
+                let range = row.ranges().next().unwrap().unwrap().unwrap();
+
+                value = Some(std::str::from_utf8(&row.buffer()[range]).unwrap());
+            }
+            backend::Message::CommandComplete(_) => return Ok(value.expect("missing DataRow")),
+            _ => {}
+        }
+    }
+
+    panic!("expected CommandComplete or ErrorResponse");
+}
+
+async fn execute_bound_portal(stream: &mut TcpStream, mut out: BytesMut) -> Vec<backend::Message> {
+    frontend::describe(b'P', "", &mut out).unwrap();
+    frontend::execute("", 0, &mut out).unwrap();
+    frontend::sync(&mut out);
+
+    exchange(stream, out).await
+}
+
+#[tokio::test]
+async fn regclass_text_bind_resolves_relation_names() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for oids in [&[Type::TEXT.oid()][..], &[Type::VARCHAR.oid()], &[], &[0]] {
+        for cast in ["CAST($1 AS REGCLASS)", "$1::regclass"] {
+            let sql = format!("SELECT relname FROM pg_catalog.pg_class WHERE oid = {cast}");
+            let out = parse_and_bind(&sql, oids, &[0], &[b"pg_catalog.pg_constraint"]);
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                Ok("pg_constraint"),
+                "{cast} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn regclass_and_bigint_text_inputs_are_decoded_independently() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let sql = "SELECT $2::bigint FROM pg_catalog.pg_class WHERE oid = $1::regclass";
+
+    for name_type in [Type::TEXT.oid(), 0] {
+        // Reuse the connection after Sync to check recovery from invalid integers.
+        for (input, expected) in [
+            ("7", Ok("7")),
+            ("1.5", Err("22P02")),
+            ("abc", Err("22P02")),
+            ("9223372036854775808", Err("22003")),
+            ("42", Ok("42")),
+        ] {
+            let out = parse_and_bind(
+                sql,
+                &[name_type, 0],
+                &[0],
+                &[b"pg_catalog.pg_constraint", input.as_bytes()],
+            );
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                expected.map_err(str::to_owned),
+                "name type {name_type}, bigint input {input}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn runtime_describe_portal_matches_execute() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for format in [0, 1] {
+        let out = parse_and_bind_with_result_formats(
+            "SELECT state FROM system.runtime.queries WHERE state = $1",
+            &[0],
+            &[0],
+            &[b"RUNNING"],
+            &[format],
+        );
+
+        let (formats, cells) = portal_result(&mut stream, out).await.unwrap();
+
+        assert_eq!(formats, [format]);
+        assert_eq!(cells, [Some(b"RUNNING".to_vec())]);
+    }
+
+    let sql = "SELECT missing FROM system.runtime.queries";
+    let mut out = parse_and_bind(sql, &[], &[], &[]);
+    frontend::describe(b'P', "", &mut out).unwrap();
+    frontend::sync(&mut out);
+
+    let messages = exchange(&mut stream, out).await;
+
+    assert_eq!(single_text_result(&messages), Err("42703".to_owned()));
+}
+
+#[tokio::test]
+async fn sqlalchemy_pk_reflection_binds_regclass_with_binary_integers() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = arneb_common::metrics::pg_catalog_fallbacks();
+    let mut stream = raw_connect(pg_server().await).await;
+
+    let mut query = BytesMut::new();
+    frontend::query(
+        "SELECT oid FROM pg_class WHERE relname = 'nation'",
+        &mut query,
+    )
+    .unwrap();
+    let rows = exchange(&mut stream, query).await;
+    let nation_oid: i32 = single_text_result(&rows).unwrap().parse().unwrap();
+
+    // psycopg reuses the same OID parameter in both IN clauses.
+    let sql = include_str!("../data/sqlalchemy_reflection/pk_psycopg.sql")
+        .replace("indkey, 1::INTEGER", "indkey, $1::INTEGER")
+        .replace("'pg_catalog.pg_constraint'", "$2")
+        .replace("'p'::VARCHAR", "$3::VARCHAR")
+        .replace("1778988401", "$4");
+
+    let out = parse_and_bind(
+        &sql,
+        &[Type::INT2.oid(), 0, 0, Type::INT4.oid()],
+        &[1, 0, 0, 1],
+        &[
+            &1i16.to_be_bytes(),
+            b"pg_catalog.pg_constraint",
+            b"p",
+            &nation_oid.to_be_bytes(),
+        ],
+    );
+    let (formats, cells) = portal_result(&mut stream, out).await.unwrap();
+
+    assert_eq!(formats, [0; 6]);
+    assert!(cells.is_empty(), "nation has no primary key");
+    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn unspecified_text_preserves_numeric_looking_strings() {
+    let mut stream = raw_connect(pg_server().await).await;
+
+    for (sql, input, expected) in [
+        ("SELECT $1", "01", "01"),
+        ("SELECT $1 || 'x'", "007", "007x"),
+        ("SELECT $1::VARCHAR", "+1.00e2", "+1.00e2"),
+        (
+            "SELECT code FROM (VALUES ('017'), ('17')) AS t(code) WHERE code = $1",
+            "017",
+            "017",
+        ),
+    ] {
+        for oids in [&[][..], &[0], &[Type::UNKNOWN.oid()]] {
+            let out = parse_and_bind(sql, oids, &[0], &[input.as_bytes()]);
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                Ok(expected),
+                "{sql} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unspecified_numeric_text_uses_expression_context() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let two: &[&[u8]] = &[b"1", b"3"];
+    let one: &[&[u8]] = &[b"1"];
+
+    for (sql, params, expected) in [
+        (
+            "SELECT count(*) FROM (VALUES (1),(2),(3)) t(id) WHERE id IN ($1,$2)",
+            two,
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM (VALUES (1),(2),(3)) t(id) WHERE id BETWEEN $1 AND $2",
+            two,
+            "3",
+        ),
+        (
+            "SELECT $1 IN (id, qty) FROM (VALUES (1,2)) t(id, qty)",
+            one,
+            "t",
+        ),
+        (
+            "SELECT $1 BETWEEN id AND 3 FROM (VALUES (1)) t(id)",
+            one,
+            "t",
+        ),
+        (
+            "SELECT CASE id WHEN $1 THEN 42 ELSE 0 END FROM (VALUES (1)) t(id)",
+            one,
+            "42",
+        ),
+        (
+            "SELECT sum(id) FROM (SELECT 2 AS id UNION ALL SELECT $1) t",
+            one,
+            "3",
+        ),
+        ("SELECT 1 INTERSECT SELECT $1", one, "1"),
+        ("SELECT sum(id) FROM (VALUES ($1), (2)) t(id)", one, "3"),
+        (
+            "SELECT greatest(i, $1) FROM typed WHERE i IS NOT NULL",
+            one,
+            "70000",
+        ),
+        (
+            "SELECT least(n, $1) FROM typed WHERE n IS NOT NULL",
+            one,
+            "-123.45",
+        ),
+        (
+            "SELECT coalesce(price, $1) FROM (SELECT CAST(NULL AS DECIMAL(12,2)) AS price) t",
+            &[b"9.999"],
+            "9.999",
+        ),
+        (
+            "SELECT id = ANY(ARRAY[$1,3]) FROM (VALUES (1)) t(id)",
+            one,
+            "t",
+        ),
+        ("SELECT $1 + $2", two, "4"),
+        ("SELECT $1 IN ($2) AND $1 = 1", two, "f"),
+        ("SELECT $1 = 1 AND $1 IN ($2)", two, "f"),
+        ("SELECT 1 = ANY(ARRAY[$1, $2])", two, "t"),
+        ("SELECT $1 IN ($2) AND -$1 < 0", &[b"1.5", b"1.5"], "t"),
+        ("SELECT $1 + $2", &[b"1.25", b"2.50"], "3.75"),
+        ("SELECT -$1", &[b"0.125"], "-0.125"),
+        ("SELECT -$1", one, "-1"),
+        ("SELECT (ARRAY[10,20])[$1]", one, "10"),
+    ] {
+        let out = parse_and_bind(sql, &[], &[0], params);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(single_text_result(&messages), Ok(expected), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn partially_declared_parameters_use_the_known_operand_type() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let int4 = Type::INT4.oid();
+
+    for oids in [&[int4][..], &[int4, 0], &[0, int4], &[int4, int4]] {
+        let out = parse_and_bind("SELECT $1 IN ($2)", oids, &[0], &[b"1", b"1"]);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(single_text_result(&messages), Ok("t"), "{oids:?}");
+    }
+}
+
+#[tokio::test]
+async fn inferred_integer_operand_rejects_fractional_text() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let int4 = Type::INT4.oid();
+
+    for oids in [[int4, 0], [int4, int4]] {
+        let out = parse_and_bind("SELECT $1 + $2", &oids, &[0], &[b"1", b"1.5"]);
+        let messages = execute_bound_portal(&mut stream, out).await;
+
+        assert_eq!(
+            single_text_result(&messages),
+            Err("22P02".to_owned()),
+            "{oids:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inferred_numeric_text_matches_explicit_parameter_types() {
+    let mut stream = raw_connect(pg_server().await).await;
+    let digits = "12345678901234567890123456789012345678";
+
+    for (cast, ty, value, expected) in [
+        (
+            "NUMERIC(38,4)",
+            Type::NUMERIC,
+            "1.234567890123456e+15",
+            Ok("1234567890123456.0000"),
+        ),
+        ("NUMERIC(38,0)", Type::NUMERIC, digits, Ok(digits)),
+        ("INTEGER", Type::INT4, "1.8", Err("22P02")),
+        ("SMALLINT", Type::INT2, "1.5", Err("22P02")),
+        ("BIGINT", Type::INT8, "9223372036854775808", Err("22003")),
+    ] {
+        let sql = format!("SELECT $1::{cast}");
+
+        for oids in [&[][..], &[0], &[ty.oid()]] {
+            let out = parse_and_bind(&sql, oids, &[0], &[value.as_bytes()]);
+            let messages = execute_bound_portal(&mut stream, out).await;
+
+            assert_eq!(
+                single_text_result(&messages),
+                expected.map_err(str::to_owned),
+                "{cast} {oids:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn declared_text_inputs_are_checked_before_sql_coercion() {
     let mut stream = raw_connect(pg_server().await).await;
 
     for (ty, input, expected) in [
@@ -523,75 +1053,49 @@ async fn declared_text_inputs_are_checked_before_sql_coercion() {
         (Type::INT4, " +42 ", Ok("42")),
     ] {
         let mut out = parse_and_bind("SELECT $1 AS v", &[ty.oid()], &[0], &[input.as_bytes()]);
+
         frontend::execute("", 0, &mut out).unwrap();
         frontend::sync(&mut out);
 
         let messages = exchange(&mut stream, out).await;
 
-        let actual = messages.iter().find_map(|m| match m {
-            backend::Message::ErrorResponse(body) => {
-                let code = body
-                    .fields()
-                    .find(|f| Ok(f.type_() == b'C'))
-                    .unwrap()
-                    .unwrap();
-                Some(Err(std::str::from_utf8(code.value_bytes())
-                    .unwrap()
-                    .to_owned()))
-            }
-            backend::Message::DataRow(row) => {
-                let range = row.ranges().next().unwrap().unwrap().unwrap();
-                Some(Ok(std::str::from_utf8(&row.buffer()[range]).unwrap()))
-            }
-            _ => None,
-        });
-
         assert_eq!(
-            actual,
-            Some(expected.map_err(str::to_owned)),
+            single_text_result(&messages),
+            expected.map_err(str::to_owned),
             "{ty} input {input}"
         );
     }
 }
 
 #[tokio::test]
-async fn unsupported_bind_formats_fail_at_the_expected_stage_and_recover() {
+async fn invalid_formats_fail_at_bind_for_parameters_and_execute_for_results() {
     use backend::Message::*;
-    use fallible_iterator::FallibleIterator;
 
     let mut stream = raw_connect(pg_server().await).await;
 
-    for (inputs, outputs) in [
-        (&[2][..], &[0][..]),
-        (&[0, -1], &[0]),
-        (&[0], &[2]),
-        (&[0], &[1, -1]),
-    ] {
-        let mut out =
-            parse_and_bind_with_formats("SELECT $1, $2", &[21, 21], inputs, &[b"1", b"2"], outputs);
+    for formats in [&[2][..], &[0, -1]] {
+        let messages = bind_only(&mut stream, "SELECT $1, $2", formats, &[b"1", b"2"]).await;
 
-        frontend::describe(b'P', "", &mut out).unwrap();
-        frontend::execute("", 0, &mut out).unwrap();
-        frontend::sync(&mut out);
+        assert!(matches!(
+            messages.as_slice(),
+            [ParseComplete, ErrorResponse(_), ReadyForQuery(_)]
+        ));
+        assert_eq!(single_text_result(&messages).unwrap_err(), "22023");
 
-        let messages = exchange(&mut stream, out).await;
-        let error = match messages.as_slice() {
-            [ParseComplete, ErrorResponse(error), ReadyForQuery(_)] if outputs == [0] => error,
-            [ParseComplete, BindComplete, RowDescription(_), ErrorResponse(error), ReadyForQuery(_)]
-                if inputs == [0] =>
-            {
-                error
-            }
-            _ => panic!("unexpected response for inputs {inputs:?}, outputs {outputs:?}"),
-        };
+        let out = parse_and_bind_with_result_formats("SELECT 1, 2", &[], &[], &[], formats);
+        let messages = execute_bound_portal(&mut stream, out).await;
 
-        let code = error
-            .fields()
-            .find(|field: &backend::ErrorField<'_>| Ok(field.type_() == b'C'))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(code.value_bytes(), b"22023");
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                ParseComplete,
+                BindComplete,
+                RowDescription(_),
+                ErrorResponse(_),
+                ReadyForQuery(_)
+            ]
+        ));
+        assert_eq!(single_text_result(&messages).unwrap_err(), "22023");
 
         let (_, row) = bound_query(&mut stream, "SELECT 1", &[0]).await.unwrap();
 
@@ -654,21 +1158,33 @@ async fn bound_query(
     sql: &str,
     result_formats: &[i16],
 ) -> Result<(Vec<i16>, Vec<Option<Vec<u8>>>), String> {
+    let out = parse_and_bind_with_result_formats(sql, &[], &[], &[], result_formats);
+
+    portal_result(stream, out).await
+}
+
+async fn portal_result(
+    stream: &mut TcpStream,
+    out: BytesMut,
+) -> Result<(Vec<i16>, Vec<Option<Vec<u8>>>), String> {
     use fallible_iterator::FallibleIterator;
 
-    let mut out = parse_and_bind_with_formats(sql, &[], &[], &[], result_formats);
-
-    frontend::describe(b'P', "", &mut out).unwrap();
-    frontend::execute("", 0, &mut out).unwrap();
-    frontend::sync(&mut out);
     let mut formats = None;
     let mut cells = None;
-    for message in exchange(stream, out).await {
+
+    for message in execute_bound_portal(stream, out).await {
         match message {
             backend::Message::ErrorResponse(body) => {
                 let fields: Vec<_> = body.fields().collect().unwrap();
-                let code = fields.iter().find(|f| f.type_() == b'C').unwrap();
-                let msg = fields.iter().find(|f| f.type_() == b'M').unwrap();
+                let code = fields
+                    .iter()
+                    .find(|f: &&backend::ErrorField<'_>| f.type_() == b'C')
+                    .unwrap();
+                let msg = fields
+                    .iter()
+                    .find(|f: &&backend::ErrorField<'_>| f.type_() == b'M')
+                    .unwrap();
+
                 return Err(format!(
                     "{} {}",
                     String::from_utf8_lossy(code.value_bytes()),
@@ -678,7 +1194,7 @@ async fn bound_query(
             backend::Message::RowDescription(body) => {
                 formats = Some(
                     body.fields()
-                        .map(|f| Ok(f.format()))
+                        .map(|f: backend::Field<'_>| Ok(f.format()))
                         .collect::<Vec<_>>()
                         .unwrap(),
                 );
@@ -687,15 +1203,24 @@ async fn bound_query(
                 let buf = body.buffer();
                 cells = Some(
                     body.ranges()
-                        .map(|r| Ok(r.map(|r| buf[r].to_vec())))
+                        .map(|range: Option<std::ops::Range<usize>>| {
+                            Ok(range.map(|r: std::ops::Range<usize>| buf[r].to_vec()))
+                        })
                         .collect::<Vec<_>>()
                         .unwrap(),
                 );
             }
+            backend::Message::CommandComplete(_) => {
+                return Ok((
+                    formats.expect("missing RowDescription"),
+                    cells.unwrap_or_default(),
+                ));
+            }
             _ => {}
         }
     }
-    Ok((formats.unwrap(), cells.unwrap_or_default()))
+
+    panic!("expected CommandComplete or ErrorResponse");
 }
 
 #[tokio::test]
@@ -731,18 +1256,13 @@ async fn mixed_formats_per_column() {
 #[tokio::test]
 async fn simple_query_stays_text() {
     let client = connect(pg_server().await).await;
-    let messages = client
-        .simple_query("SELECT l, n, dt, ts, la, b FROM typed WHERE s = -7")
-        .await
-        .unwrap();
-    let row = messages
-        .iter()
-        .find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
-            _ => None,
-        })
-        .unwrap();
-    let cells: Vec<_> = (0..row.len()).map(|i| row.get(i).unwrap()).collect();
+    let row = single_row(
+        &client,
+        "SELECT l, n, dt, ts, la, b FROM typed WHERE s = -7",
+    )
+    .await;
+    let cells: Vec<_> = (0..row.len()).map(|i: usize| row.get(i).unwrap()).collect();
+
     assert_eq!(
         cells,
         vec![
@@ -763,17 +1283,8 @@ async fn simple_query_stays_text() {
 async fn struct_columns_go_as_text_and_refuse_binary() {
     let port = pg_server().await;
     let client = connect(port).await;
-    let messages = client
-        .simple_query("SELECT p FROM composite")
-        .await
-        .unwrap();
-    let row = messages
-        .iter()
-        .find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
-            _ => None,
-        })
-        .unwrap();
+    let row = single_row(&client, "SELECT p FROM composite").await;
+
     assert_eq!(row.get(0), Some("{x: 1, n: a}"));
 
     let mut stream = raw_connect(port).await;

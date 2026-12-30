@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "arneb"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-catalog"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-common"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arrow",
  "async-trait",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-connectors"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-engine"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-execution"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "ahash",
  "arneb-common",
@@ -184,11 +184,12 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "twox-hash",
 ]
 
 [[package]]
 name = "arneb-planner"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -202,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-python"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb",
  "arneb-engine",
@@ -216,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-scheduler"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-common",
  "thiserror",
@@ -227,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-sql-parser"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "arneb-common",
  "chrono",
@@ -2387,6 +2388,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
 dependencies = [
  "log",
+ "sqlparser_derive",
+]
+
+[[package]]
+name = "sqlparser_derive"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fa4939c717eaef717f244768d35a5f93c62e1d440865097d2edef7d86ddb7e0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

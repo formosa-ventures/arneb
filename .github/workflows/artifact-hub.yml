@@ -1,0 +1,45 @@
+name: Artifact Hub
+
+# Pushes charts/artifacthub-repo.yml next to the chart on GHCR, under the tag
+# `artifacthub.io`. Artifact Hub reads it there and shows the chart as coming
+# from a verified publisher. The file belongs to the repository of the chart
+# and not to a release, so this runs when the file changes. Artifact Hub looks
+# at it when it processes the next version of the chart.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - charts/artifacthub-repo.yml
+      - .github/workflows/artifact-hub.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  CHART: ghcr.io/formosa-ventures/charts/arneb
+
+jobs:
+  metadata:
+    name: Publish repository metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oras-project/setup-oras@v2
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GITHUB_TOKEN" | oras login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Push
+        working-directory: charts
+        run: |
+          oras push "$CHART:artifacthub.io" \
+            --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+            artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+      - name: Read it back
+        run: |
+          oras pull "$CHART:artifacthub.io" --output "$RUNNER_TEMP/metadata"
+          diff charts/artifacthub-repo.yml "$RUNNER_TEMP/metadata/artifacthub-repo.yml"

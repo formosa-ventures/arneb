@@ -58,7 +58,8 @@ so a different schema ID there fails the statement.
 
 ### D3. Refuse what cannot be written faithfully, before writing a file
 
-- A format version other than 2; a partitioned default spec (until D10).
+- A format version other than 2; a default partition spec with a transform
+  Arneb does not know, or one on a `uuid` column itself (D10).
 - Columns Arneb hides (`time`, nested types): they would become `NULL`
   without the user knowing.
 - `write.format.default` other than Parquet.
@@ -95,21 +96,28 @@ empty table), `assert-current-schema-id` and `assert-default-spec-id`.
 | Answer | Action |
 |---|---|
 | 200 | Committed |
-| Connection failed before sending | Send again |
+| Connection failed before sending, 429 | Send again |
 | 401, 419 | Renew the token once, send again |
-| 409, any 5xx, timeout, broken connection | Reload the table (below) |
-| Any other 4xx | Not committed, unless an earlier request on this S0 is unresolved |
+| 409, 408, any 5xx, timeout, broken connection | Reload the table (below) |
+| Any other 4xx | Not committed. If an earlier request on this S0 is unresolved, reload the table first |
 
 After a reload (`snapshots=all`; `load_table` asks for `refs`, which hides a
 snapshot another writer has already built on):
 
-1. Our snapshot is there: committed.
-2. `main` moved: no request that required S0 can succeed any more. Take the
+0. The table cannot be loaded, is gone, or has another UUID: `Unknown`, and
+   the files stay. This holds after a 409 as well, because a proxy that
+   repeats a request may answer 409 to one that was applied.
+1. Our snapshot is there, or named as a parent: committed.
+2. `main` moved, but the history does not reach back to S0: snapshots have
+   expired, and ours may be one of them. If the current manifest list has a
+   manifest that our snapshot added: committed. If not, and the last outcome
+   was unknown: `Unknown`, as the manifests may have been rewritten.
+3. `main` moved: no request that required S0 can succeed any more. Take the
    new `main` as S0, rewrite the manifest list, send again. If the schema or
    partition spec changed, stop: not committed.
-3. `main` is still S0 and the last outcome was unknown: send the same request
+4. `main` is still S0 and the last outcome was unknown: send the same request
    again. If the first one lands after all, the second gets a 409.
-4. `main` is still S0 after a 409: stop. Not committed, unless an earlier
+5. `main` is still S0 after a 409 or another 4xx: stop. Not committed, unless an earlier
    request on this S0 is unresolved, in which case the outcome is `Unknown`.
 
 The REST specification defines 500, 502 and 504 as "commit state unknown" and
@@ -160,6 +168,16 @@ and closes the least recently used one beyond that. Two `apache-avro` 0.23
 quirks (checked with a small program) must be handled for partition values:
 it drops `adjust-to-utc` on timestamps and writes `precision` and `scale`
 twice on decimals. It keeps `field-id`, `element-id` and `logicalType: map`.
+So Arneb writes the header of the Avro files itself, with the schema as is.
+
+A partition whose file was closed to make room gets another one, at most 1,000
+times in a statement. After that the statement fails and asks for an `ORDER BY`:
+rows in random order over thousands of partitions would make a file for every
+few rows.
+
+Readers disagree on the order of `uuid` values (signed or unsigned), so a
+manifest list summary that is right for one would make another skip rows.
+Tables partitioned by the identity of a `uuid` column are refused.
 
 ### D11. Hive Metastore last
 

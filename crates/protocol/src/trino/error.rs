@@ -167,7 +167,9 @@ impl TrinoError {
                 PlanError::TypeMismatch { .. } => (58, "TYPE_MISMATCH", USER_ERROR),
                 PlanError::UnsupportedExpression { .. } => (13, "NOT_SUPPORTED", USER_ERROR),
                 PlanError::InternalError(_) => (65536, "GENERIC_INTERNAL_ERROR", INTERNAL_ERROR),
-                PlanError::SourceUnavailable(_) => SOURCE_UNAVAILABLE,
+                PlanError::SourceUnavailable(_) | PlanError::TableUnreadable(_) => {
+                    SOURCE_UNAVAILABLE
+                }
                 _ => (0, "GENERIC_USER_ERROR", USER_ERROR),
             },
             ArnebError::Catalog(e) => match e {
@@ -189,6 +191,9 @@ impl TrinoError {
             ArnebError::Connector(ConnectorError::ReadOnly(_)) => (13, "NOT_SUPPORTED", USER_ERROR),
             ArnebError::Connector(ConnectorError::UnsupportedOperation(_)) => {
                 (13, "NOT_SUPPORTED", USER_ERROR)
+            }
+            ArnebError::Connector(ConnectorError::WriteConflict(_)) => {
+                (17, "TRANSACTION_CONFLICT", USER_ERROR)
             }
             ArnebError::Connector(ConnectorError::WrongObjectType(_)) => {
                 (0, "GENERIC_USER_ERROR", USER_ERROR)
@@ -257,6 +262,13 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_conflict_is_a_transaction_conflict() {
+        let err = ArnebError::Connector(ConnectorError::WriteConflict("altered".into()));
+        let e = TrinoError::from_arneb(&err, None);
+        assert_eq!((e.code, e.name), (17, "TRANSACTION_CONFLICT"));
+    }
 
     #[test]
     fn classifies_common_errors() {

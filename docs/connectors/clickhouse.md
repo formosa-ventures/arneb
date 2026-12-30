@@ -32,6 +32,7 @@ default_schema = "web"      # a ClickHouse database
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
 # domain_compaction_threshold = 1000
+# aggregation_pushdown_enabled = true
 ```
 
 | Field | Default | Description |
@@ -43,11 +44,13 @@ default_schema = "web"      # a ClickHouse database
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits when all `max_connections` are busy, before the query fails. |
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
+| `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in ClickHouse. See [Aggregate pushdown](#aggregate-pushdown). |
 
 The split and pushdown options of the other databases (`split_min_rows`,
-`max_splits`, `aggregation_pushdown_enabled`, `topn_pushdown_enabled`,
-`join_pushdown_enabled`, `unconstrained_numeric_scale`) are an error on a
-`clickhouse` catalog.
+`max_splits`, `topn_pushdown_enabled`, `join_pushdown_enabled`,
+`unconstrained_numeric_scale`, `ssl_mode`, `ssl_root_cert`) are an error on a
+`clickhouse` catalog. An `https://` URL is always encrypted, and its certificate
+is checked against the system's CAs.
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog
 name in upper case, with every non-alphanumeric character replaced by `_`.
@@ -155,14 +158,41 @@ Kept in Arneb:
 - Range comparisons on strings, `LIKE` patterns with a backslash, comparisons
   between two decimal columns, function calls, arithmetic and comparisons with a
   NULL literal.
-- Negative literals written in a query (`x > -1`): they reach the connector as
-  an expression.
 - Dates and timestamps outside the years 1900–2299.
 - Filters nested more than 200 levels deep, and what goes past 128 KiB of filter
   text: ClickHouse refuses such statements.
 
 A conjunct kept in Arneb costs transfer, never correctness. To see the SQL of
 each scan, set `RUST_LOG=arneb::rdbms=debug` (the `remote query` event).
+
+## Aggregate pushdown
+
+With `aggregation_pushdown_enabled = true` (the default), an aggregate directly
+over one ClickHouse table or view runs in ClickHouse when ClickHouse computes
+exactly what Arneb would: the same values in the same types. Otherwise the whole
+aggregate runs in Arneb. Set it to `false` to always aggregate in Arneb, for
+example to keep the memory of a `GROUP BY` with many groups off the ClickHouse
+server.
+
+| Arneb | ClickHouse statement | Notes |
+|---|---|---|
+| `COUNT(*)`, `COUNT(col)` | `count()`, `count(col)` | any column; for `COUNT(DISTINCT col)` alone, only `GROUP BY col` runs in ClickHouse |
+| `SUM` of integers | `sumOrNull(toDecimal128(col, 0))` | ClickHouse's own integer `sum` wraps around without an error. This one cannot, and a result past `BIGINT` fails the query |
+| `SUM` of `Decimal(p, s)` | `sumOrNull(col)`, for p > 18 `sumOrNull(toDecimal256(col, s))` | for the same reason |
+| `AVG` of `Int8` … `Int32`, `UInt8`, `UInt16` | `avgOrNull(col)` | distributed, Arneb asks for the `SUM` and the `COUNT` instead, also for a `Decimal(p, s)` with p ≤ 20 |
+| `MIN`, `MAX` of integers, decimals, `String`, dates and timestamps | `minOrNull(col)`, `maxOrNull(col)` | |
+| `BOOL_AND`, `BOOL_OR` | `minOrNull(col)`, `maxOrNull(col)` | |
+| `GROUP BY` columns, with or without aggregate functions | `GROUP BY` the expression a scan reads the column with | every type but `Float32` / `Float64` |
+
+The `OrNull` forms return NULL when there is nothing to aggregate, as Arneb does.
+
+Every filter of the query must run in ClickHouse (see [Pushdown](#pushdown));
+otherwise the aggregate runs in Arneb. So do `SUM`, `AVG`, `MIN` and `MAX` of
+floats, `AVG` of 64-bit integers and (standalone) of decimals, `MIN` and `MAX` of the types whose
+filters stay in Arneb, expressions as arguments (`SUM(a * b)`), and other
+`DISTINCT` aggregates.
+
+With `RUST_LOG=arneb::rdbms=debug`, each statement is a `remote aggregate` event.
 
 ## Failures and cancellation
 
@@ -178,8 +208,7 @@ Arneb closes the connection and ClickHouse stops the query.
 - **Read-only**: `INSERT`, `DELETE` and DDL against a ClickHouse catalog fail,
   and nothing is sent to the server.
 - A table is read as one stream, by one worker in distributed mode.
-- Aggregates, `ORDER BY … LIMIT` and joins between tables of the catalog run in
-  Arneb.
+- `ORDER BY … LIMIT` and joins between tables of the catalog run in Arneb.
 - Metadata is read on each query that references a table, with no cache.
 
 ## Local environment

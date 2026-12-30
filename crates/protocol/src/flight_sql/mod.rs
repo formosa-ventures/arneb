@@ -43,8 +43,11 @@ pub struct Limits {
     pub claim_timeout: Duration,
     /// Maximum wait for the next client poll after a stream is claimed.
     pub idle_timeout: Duration,
-    /// Maximum encoded size of one FlightData message.
+    /// Maximum encoded size of one FlightData message with several rows.
     pub frame_bytes: usize,
+    /// Maximum encoded size of a message with a single row, when that row
+    /// does not fit into `frame_bytes`.
+    pub row_bytes: usize,
 }
 
 impl Default for Limits {
@@ -55,6 +58,8 @@ impl Default for Limits {
             claim_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
             frame_bytes: 2 * 1024 * 1024,
+            // The largest message ADBC drivers accept by default.
+            row_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -71,6 +76,7 @@ fn execution_status(error: ArnebError) -> Status {
         (_, "42P01" | "42703" | "42883" | "3D000") => Code::NotFound,
         (_, "42P07") => Code::AlreadyExists,
         (_, "25006") => Code::FailedPrecondition,
+        (_, "40001") => Code::Aborted,
         (_, s) if s.starts_with("22") || s.starts_with("23") => Code::InvalidArgument,
         (ArnebError::Parse(_) | ArnebError::Plan(_), _) => Code::InvalidArgument,
         _ => Code::Internal,
@@ -615,7 +621,7 @@ impl Running {
             })
             .map_err(execution_status);
 
-        let mut frames = encode(schema, batches, pool, limits.frame_bytes);
+        let mut frames = encode(schema, batches, pool, limits.frame_bytes, limits.row_bytes);
         let mut frame_number = 0;
 
         loop {

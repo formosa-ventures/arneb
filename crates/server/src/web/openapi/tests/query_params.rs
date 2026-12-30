@@ -232,7 +232,7 @@ fn check(at: &str, params: &Params, documented: &BTreeMap<String, Value>) {
 }
 
 /// Every routed operation's documented query parameters, by name.
-fn documented_query(spec: &Value, method: &str, path: &str) -> BTreeMap<String, Value> {
+pub(super) fn documented_query(spec: &Value, method: &str, path: &str) -> BTreeMap<String, Value> {
     let op = &spec["paths"][path][method];
     assert!(op.is_object(), "{method} {path} is not documented");
     op["parameters"]

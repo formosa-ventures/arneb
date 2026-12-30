@@ -189,15 +189,22 @@ includes that wait and result delivery. Each execution returns one ticket
 that only the submitting session can use. Fetch it within 30 seconds. A stream
 idle for 60 seconds expires. Each service accepts up to 128 outstanding
 queries, including at most 16 per authenticated user or per anonymous
-connection. Password sessions and direct API tokens share the user's quota.
+connection ([configurable](/guide/configuration#arrow-flight-sql)). Password sessions and direct API tokens share the user's quota.
 A listener allows 1,024 password sessions, up to 64 per user. At a limit, a
 new login replaces the least recently used session with no open connection,
 because some drivers, such as JDBC, close without ending their session. The
-login is refused only when every session is in use. Prepared
+login is refused only when every session has an open connection. A connection
+that logs in several times without `CloseSession` keeps all those sessions
+until it closes. Prepared
 statements are limited to 64 per session, 256 per authenticated user and
 4,096 per listener. TLS handshakes time out after 10 seconds. At 512 pending
 handshakes, one from the address with the most of them gives way to a new
 connection (an IPv6 /64 counts as one address).
+
+Results arrive in messages of up to 2 MiB. A larger row is sent in a message of
+its own, up to `max_row_bytes` (16 MiB by default). ADBC accepts messages of
+16 MiB unless `adbc.flight.sql.client_option.with_max_msg_size` is set. Other
+gRPC clients can have a lower limit: Rust's tonic stops at 4 MiB.
 
 If a worker fails midstream, discard
 partial results before resubmitting the query. See [metrics](/guide/observability#flight-sql).
@@ -288,6 +295,14 @@ subscripts, field access, untyped literals) and
   `incremental` need `CREATE TABLE AS` / `CREATE VIEW` on a writable
   connector. `dbt seed` and snapshots need writes too.
 - **PostgreSQL catalog introspection** is partial.
+  - pgwire identifies catalog reads by table references. Names in comments,
+    string literals and bound values do not trigger metadata queries.
+    Spaces and comments between identifiers are allowed, including in
+    `system . runtime . queries`.
+  - `version()` and `pg_catalog.version()` call the same scalar function.
+    Queries such as `SELECT version()::text LIMIT 1` return the PostgreSQL
+    compatibility version, platform and Arneb version. Both `SELECT version()`
+    and `SELECT pg_catalog.version()` name the column `version` by default.
   - Over pgwire, `pg_catalog` reads run in the engine over tables that
     describe the session's catalog: `pg_namespace`, `pg_class`,
     `pg_attribute`, `pg_type`, `pg_database`, `pg_roles`, `pg_am` and
@@ -312,15 +327,22 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - A statement the engine cannot plan still gets the old fixed answer:
-    the whole first `pg_catalog` table it names (or the whole of
-    `information_schema.tables`, `columns` or `schemata` across every
-    visible catalog), whatever it asks for. Each
-    such answer is logged at `warn` on `arneb::protocol` with its SQL and
-    counted in `arneb_pg_catalog_fallbacks_total`.
-  - So an `information_schema` statement answered by that fallback lists
-    every visible catalog, while the same statement run in the engine
-    lists only the session's catalog.
+  - When the engine cannot run a catalog query, pgwire can return a whole
+    table only if the query names it with its schema. For example,
+    `pg_catalog.pg_class` can trigger this fallback, while `pg_class` alone
+    preserves the error. A reference to a visible CTE named `pg_class`
+    resolves to the CTE.
+  - Fallback priority is independent of the order tables appear in SQL.
+    Within `pg_catalog`, the order is `pg_type`, `pg_class`, `pg_attribute`,
+    `pg_namespace`, then `pg_database`. For example, psql's `\dp` lists
+    relations even though its column privileges subquery mentions
+    `pg_attribute` before `pg_class`.
+  - The `information_schema` fallbacks have lower priority and cover
+    `tables`, `columns` and `schemata` in that order. They include every
+    visible catalog, while the same query run in the engine lists only
+    the session's catalog.
+  - Each fallback is logged at `warn` on `arneb::protocol` with its SQL
+    and counted in `arneb_pg_catalog_fallbacks_total`.
   - Array and correlated-subquery limits (see the expression and function
     pages for the full rules):
     - `array_agg` over `smallint`, `tinyint`, `bytea` and `decimal64`
@@ -328,8 +350,7 @@ subscripts, field access, untyped literals) and
     - Aggregate `ORDER BY` works in `array_agg` only, and `WITHIN GROUP`
       in `percentile_cont`/`percentile_disc` only. `FILTER` is refused.
     - `unnest` and `generate_subscripts` work only as whole `SELECT`
-      items. `generate_subscripts` takes dimension 1 only, and an untyped
-      argument is refused.
+      items. `generate_subscripts` takes dimension 1 only.
     - A correlated subquery in the `SELECT` list needs at least one
       equality correlation. A correlated subquery over a CTE, a derived
       table or `LATERAL`, or correlated through two levels, is refused.
@@ -342,16 +363,33 @@ subscripts, field access, untyped literals) and
 - **`JOIN … USING`** works with `INNER` and `LEFT` joins. `RIGHT` / `FULL`
   joins with `USING`, and `NATURAL JOIN`, are refused.
 - **Prepared statements.** Parse can declare parameter types for all or
-  part of the statement. Describe infers the remaining types. Repeated
-  references to the same parameter can use compatible numeric widths.
+  part of the statement. Describe infers the remaining types from other
+  operands in comparisons (including `IN` and `BETWEEN`), `CASE`,
+  `COALESCE`, `GREATEST`, `LEAST` and array constructors. Set operations
+  and `VALUES` use the corresponding column in other branches or rows.
+  Array subscripts take integers. In `$1 IN ($2) AND $1 = 1`, both
+  parameters take the integer type regardless of condition order.
+  Without a stronger type constraint, arithmetic expressions such as
+  `$1 + $2` and `-$1` use `numeric`. This default also applies to
+  parameters compared with those operands.
+  Repeated references to the same parameter can use compatible numeric widths.
   Incompatible parameter requirements return SQLSTATE `42P08`. Bind
   rejects missing or extra values with `08P01` before execution.
-  A directly projected integer parameter keeps its declared width for
-  both text and binary results. Describe infers `int4` for an undeclared
+  For `system.runtime.queries`, Describe uses the table schema. Execute
+  reads the query history visible to the current user at execution time.
+  Direct projections of integer and `numeric` parameters keep their
+  declared or inferred type in text and binary results, including NULLs.
+  Explicit casts keep their own result type.
+  Describe infers `int4` for an undeclared
   `generate_subscripts` dimension. Execution still requires dimension 1.
-- **Text parameters.** A declared integer requires an integer value.
-  For example, sending `1.5` as `int4` returns `22P02`.
-- **Exact decimals.** For a parameter declared as PostgreSQL `numeric`
+- **Text parameters.** When Describe infers a string type or defaults to
+  `text`, Bind preserves the original string. For example, `SELECT $1`
+  with the text value `017` keeps the leading zero.
+  Declared and inferred integer types require integer values. For
+  example, sending `1.5` as `int4` returns `22P02`. For
+  `CAST($1 AS regclass)` or `$1::regclass`, an undeclared parameter accepts
+  a relation name such as `pg_catalog.pg_constraint`.
+- **Exact decimals.** For a parameter declared or inferred as PostgreSQL `numeric`
   (OID 1700), pgwire accepts decimal text, exponent notation and binary
   values. It preserves the input scale before applying any SQL cast.
   Precision and scale must fit within 38 digits. Malformed text returns
@@ -374,9 +412,9 @@ subscripts, field access, untyped literals) and
   has already been rounded to binary floating point before conversion.
 - **Result formats.** Over the extended protocol, each result column comes
   back in the format the client asked for in Bind: text, binary, or one
-  format per column. Only text (0) and binary (1) are supported. An invalid
-  parameter format fails at Bind and an invalid result format fails at
-  Execute. Both return SQLSTATE `22023`.
+  format per column. For both parameters and results, the supported format
+  codes are text (`0`) and binary (`1`). An unsupported code returns SQLSTATE
+  `22023` at Bind for parameters and at Execute for results.
   pgJDBC switches a statement to binary results from its
   5th execution on, and tokio-postgres asks for binary always. Binary
   encodings cover `bool`, `int2`/`int4`/`int8`, `float4`/`float8`,

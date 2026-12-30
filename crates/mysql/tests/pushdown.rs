@@ -221,6 +221,8 @@ async fn aggregates_match_local_results_and_push_only_exact_ones() {
         "SELECT grp, SUM(amount) FROM $t WHERE s_bin = 'b' GROUP BY grp",
         "SELECT grp, COUNT(*) FROM $t WHERE s_bin LIKE 'b%' OR s_bin IS NULL GROUP BY grp",
         "SELECT COUNT(*), MAX(amount) FROM $t WHERE id > 3 AND d >= DATE '2010-01-01'",
+        "SELECT COUNT(*) FROM $t WHERE tiny > -2 AND amount BETWEEN -1.25 AND 1000",
+        "SELECT COUNT(*) FROM $t WHERE tiny IN (-1, 1) OR big = -9223372036854775807",
         "SELECT COUNT(*) FROM $t WHERE grp = 99",
         "SELECT SUM(tiny), BOOL_AND(flag), MAX(s_bin) FROM $t WHERE grp = 5",
         // The values come from a remote GROUP BY and are counted locally.

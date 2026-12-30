@@ -34,6 +34,8 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 # connect_timeout_secs = 10
 # pool_wait_timeout_secs = 60
 # domain_compaction_threshold = 1000
+# ssl_mode = "prefer"
+# ssl_root_cert = "/etc/arneb/db-ca.pem"
 ```
 
 | Field | Default | Description |
@@ -51,6 +53,8 @@ password = "..."            # or ARNEB_CATALOG_PG_PASSWORD
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. A `connect_timeout` in `connection_url` takes precedence for the TCP connect. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [Cross-source joins](#cross-source-joins). |
+| `ssl_mode` | `prefer` | How connections are encrypted and what is checked. See [Encrypted connections](#encrypted-connections). |
+| `ssl_root_cert` | the system's CAs | PEM file with the CA certificates that `verify-ca` and `verify-full` trust. Every node reads it from this path. |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`. `<NAME>` is the catalog
 name in upper case, with every non-alphanumeric character replaced by `_`. For
@@ -69,6 +73,52 @@ database cannot be reached when a node builds the catalog, it logs a warning,
 skips the catalog and keeps serving the rest. An unreachable Hive Metastore is handled the
 same way. Each mounted catalog logs its effective settings, without the
 password, at startup.
+
+## Encrypted connections
+
+`ssl_mode` takes the names and meanings of PostgreSQL's own `sslmode`:
+
+| `ssl_mode` | Encrypted | Server certificate |
+|---|---|---|
+| `disable` | never | |
+| `prefer` (default) | if the server supports it | not checked |
+| `require` | always, or the catalog fails to load | not checked |
+| `verify-ca` | always | issued by a trusted CA |
+| `verify-full` | always | issued by a trusted CA, for the host in `connection_url` |
+
+Use `verify-full` across a network you do not control. Without a certificate
+check, a server that sits between Arneb and the database can read everything.
+
+```toml
+[[catalogs]]
+name = "pg"
+type = "postgresql"
+connection_url = "postgresql://sales.example.com:5432/sales"
+user = "arneb"
+ssl_mode = "verify-full"
+ssl_root_cert = "/etc/arneb/db-ca.pem"
+```
+
+Without `ssl_root_cert`, the CAs of the operating system are trusted. A managed
+database often has a CA of its own: for Amazon RDS, download the certificate
+bundle from AWS and name it in `ssl_root_cert`. RDS for PostgreSQL 15 and later
+refuses unencrypted connections by default, and the default `prefer` connects
+to it. The file has to be at the same path on the coordinator and every worker.
+
+- `ssl_root_cert` with `disable`, `prefer` or `require` is an error, because
+  those modes would not use it.
+- `sslmode=disable`, `prefer` or `require` in `connection_url` also works;
+  `ssl_mode` wins over it. `verify-ca`, `verify-full` and `sslrootcert` are only
+  accepted as catalog fields.
+- Under `prefer`, if the TLS handshake fails or the server's `pg_hba.conf` has
+  no entry for encrypted connections, the catalog connects unencrypted and logs
+  a warning. That is decided once, when the catalog is mounted.
+- The `connected to postgresql` log line shows `ssl_mode` and whether the
+  connection is `encrypted`.
+- `verify-ca` and `verify-full` need a certificate that a CA issued. A
+  self-signed server certificate that is marked as a CA is refused, even when
+  `ssl_root_cert` names it.
+- Client certificates are not supported.
 
 ## Tables and types
 
@@ -184,8 +234,6 @@ but the partitions are uneven.
 
 - **Read-only**: `INSERT`, `DELETE` and DDL against a PostgreSQL catalog fail,
   and nothing is sent to the database.
-- **No TLS to PostgreSQL yet**: connections use plaintext. Use a trusted network
-  or an SSH/TLS tunnel until `sslmode` support lands.
 - Only `INNER` and key-only `LEFT` joins between tables of one catalog are
   pushed down (see [Join pushdown](#join-pushdown)); other joins run in Arneb.
 - Metadata is read on each query that references a table, with no cache.
@@ -320,7 +368,9 @@ pushed, set `join_pushdown_enabled = false`.
 
 `docker compose up -d postgres` starts PostgreSQL 18 on `127.0.0.1:5433`,
 seeded from `docker/postgres/init` with TPC-H `nation`/`region` in schema `tpch`
-and type-coverage and split fixtures in schema `arneb_test`. The bundled
+and type-coverage and split fixtures in schema `arneb_test`. TLS is on, with a
+certificate for `127.0.0.1` from a CA made at first start; a volume from before
+that has to be recreated for the TLS tests. The bundled
 Trino has a `postgresql` catalog over the same database for comparisons.
 After adding the catalog file, restart Trino once so it picks it up.
 

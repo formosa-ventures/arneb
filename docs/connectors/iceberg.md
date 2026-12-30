@@ -8,7 +8,8 @@ engine (Trino, Spark, Flink) writes, in place. It finds them through:
 - an **[Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)**:
   `iceberg.catalog.type=rest` in Trino.
 
-Reads are **read-only** and use the table's **current snapshot**.
+Reads use the table's **current snapshot**. Tables in a REST catalog can also
+take [`INSERT` and `CREATE TABLE AS SELECT`](#writing), if you turn that on. Everything else is read-only.
 
 ## Hive Metastore
 
@@ -65,7 +66,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow writes to the catalog's tables (default `false`). Writes are being built ([#640](https://github.com/formosa-ventures/arneb/issues/640)): this version accepts the setting, but the tables are still read-only |
+| `writes_enabled` | no | Allow [`INSERT`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -91,6 +92,150 @@ SELECT count(*) FROM lake.sales.orders;
   WARN at startup. Redirects are not followed, nor is a different `uri` in the
   server's configuration answer, so the credential goes only where the
   configuration says.
+
+## Writing
+
+In a REST catalog that has `writes_enabled = true`, `INSERT INTO` appends to a
+table, `CREATE TABLE` makes a new one, empty or from a query (CTAS), and `DROP
+TABLE` removes one:
+
+```toml
+[[catalogs]]
+name = "lake"
+type = "iceberg"
+uri = "https://catalog.example.com/api/catalog"
+writes_enabled = true
+```
+
+```sql
+INSERT INTO lake.sales.orders SELECT * FROM postgresql.public.new_orders;
+INSERT INTO lake.sales.orders (id, note) VALUES (7, 'by hand');
+CREATE TABLE lake.sales.big_orders AS SELECT * FROM lake.sales.orders WHERE total > 1000;
+CREATE TABLE IF NOT EXISTS lake.sales.notes (id BIGINT NOT NULL, note VARCHAR);
+DROP TABLE IF EXISTS lake.sales.big_orders;
+```
+
+The storage credentials need to create, list and delete objects under the
+table's location, and the catalog's credential needs to be allowed to change
+the table. [Access rules](/guide/configuration) and read-only API tokens apply
+as for any other write. `DELETE` and views are refused.
+
+### Catalogs it was tested with
+
+`scripts/iceberg-write-smoke.py` passes with these catalogs. It writes with
+Arneb, reads with Trino and Spark, loses answers of the catalog and kills the
+server around the commit.
+
+| Catalog | Version | Settings besides `uri` |
+|---------|---------|------------------------|
+| [Apache Polaris](https://polaris.apache.org/) | 1.10.0 | `uri` ends in `/api/catalog`; `warehouse` is the catalog's name, `user` and `password` the principal's client ID and secret, `oauth2_scope = "PRINCIPAL_ROLE:ALL"` |
+| [Lakekeeper](https://lakekeeper.io/) | 0.13.9 | `uri` ends in `/catalog`; `warehouse` is the warehouse's name. Tested without authentication |
+| Iceberg's `iceberg-rest-fixture` | 1.10.1 | none; it is for tests only, and CI uses it |
+
+All three support the `stage-create` that `CREATE TABLE` needs. The tests used an
+S3-compatible store and the same storage credentials for every engine.
+
+### What a statement guarantees
+
+- **All rows or none.** The rows of a statement appear in one new snapshot.
+  Each statement commits on its own. A table made by CTAS appears together
+  with its rows: a statement that fails leaves no empty table.
+- **Other writers are safe.** If Trino, Spark or another Arneb changes the
+  table meanwhile, Arneb puts its rows on top of the new state and tries
+  again, up to four times. After that the statement fails with SQLSTATE
+  `40001` and has written nothing, so it is safe to run it again. The same
+  goes for a table whose schema or partitioning has changed meanwhile.
+- **A commit that has started finishes.** Cancelling the query or closing the
+  connection before that point discards the statement. Afterwards it no longer
+  stops it, but the client still gets the error of the cancel or the timeout.
+  So after either of them, **look at the table before you run the statement
+  again**.
+- **An unknown outcome is reported as one.** If the catalog's answer is lost,
+  Arneb looks in the table's history for its snapshot. If it cannot find out
+  even so, the error says that the outcome is unknown and names the snapshot
+  ID. **Look for it before you run the statement again**, or the rows may be
+  there twice. In Trino:
+
+  ```sql
+  SELECT * FROM "orders$snapshots" WHERE snapshot_id = 1234567890;
+  ```
+
+  For CTAS, look whether the table is there. The error names the table UUID
+  that tells it from a table somebody else has made.
+
+### Creating tables
+
+New tables have format version 2 and no partitions. `CREATE TABLE` keeps `NOT
+NULL`; the columns of CTAS all take `NULL`. The catalog chooses the location. The namespace must exist, and the catalog
+must support `stage-create`, as the reference implementation does; one that
+does not gets an error.
+
+- `TINYINT` and `SMALLINT` become `int`, `CHAR(n)` becomes `string`.
+- Timestamps are kept in microseconds. Finer digits are cut off.
+- `WITH (...)` and `PARTITIONED BY` are refused. Make a partitioned table with
+  Trino or Spark; Arneb can [write to it](#partitioned-tables).
+- Arrays, maps, structs and untyped `NULL` columns are refused. Give the
+  latter a type: `CAST(NULL AS VARCHAR) AS note`.
+- Two columns may not have the same name, also when only the case differs.
+
+### Dropping tables
+
+`DROP TABLE` takes the table out of the catalog and asks it to keep the files
+(`purgeRequested=false`), so that a mistake can be undone with Trino's
+`register_table`. What happens to them after that is up to the catalog. To
+get rid of the files as well, drop the table with Trino or Spark.
+
+If the catalog's answer is lost, Arneb looks whether the table is still there.
+If it is, the error says that the outcome is unknown, and Arneb does not send
+the request again by itself.
+
+### Files left behind
+
+A statement that fails deletes its files. If the server is killed while it
+writes, or the outcome of a commit is unknown, files can stay behind. They are
+not part of the table and no query reads them. Remove them from time to time
+with Trino's `ALTER TABLE t EXECUTE remove_orphan_files` or Spark's
+`remove_orphan_files`. **Keep the retention longer than your longest
+statement**: files of a statement that still runs look the same.
+
+Also give the bucket a lifecycle rule that aborts incomplete multipart
+uploads. A killed server cannot do so, and object stores bill their parts
+without listing them.
+
+Small statements make small files. Compact a table that gets many of them with
+Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
+
+### Partitioned tables
+
+`INSERT` writes to partitioned tables, with every transform: `identity`,
+`bucket`, `truncate`, `year`, `month`, `day` and `hour`. The partition values
+equal those Trino computes for the same rows.
+
+Each partition gets files of its own, and 100 of them are open at a time. When
+the rows reach more partitions than that, the files that have waited longest are
+closed. If their partitions keep coming back, the table would fill up with tiny
+files, so after 1,000 such files the statement fails and writes nothing. Sort
+the rows by the partition columns to load many partitions at once:
+
+```sql
+INSERT INTO lake.sales.events SELECT * FROM hive.raw.events ORDER BY event_day;
+```
+
+### Tables that are refused
+
+Arneb refuses a table it could not write correctly, before it writes a file:
+
+- a format version other than 2;
+- a table partitioned by a transform Arneb does not know, or by a `uuid`
+  column itself (`bucket(id, 16)` is fine);
+- a table with a column of a type Arneb does not read (`time`, `struct`,
+  `list`, `map`) or cannot write;
+- a table whose `write.format.default` is not Parquet;
+- a table whose schema changed between planning and writing. Run the statement
+  again.
+
+A sort order is not applied: the rows are correct, but filters skip fewer
+files until the table is compacted.
 
 ## Schema Evolution
 
@@ -136,11 +281,13 @@ property isn't set, it matches columns by their current names.
 | Schema evolution resolved by field ID | ✅ |
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
-| File pruning from manifest column bounds / partition values | ✅ See [below](#file-pruning) |
+| File pruning from manifest column bounds / partition values, and manifest pruning from partition summaries | ✅ See [below](#file-pruning) |
 | Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
 | Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
-| Writes (`INSERT`, `CTAS`, `DELETE`, `MERGE`) | ❌ Read-only |
+| `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
+| Writes to tables in a Hive Metastore | ❌ Read-only |
+| `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
 
@@ -161,10 +308,23 @@ delete files that only apply to such files.
 - **Not used**: bounds of a floating-point column unless the manifest says the
   file has no NaN in it, and conditions that apply a function to the column.
 
-All manifests of the snapshot are still read when the scan is set up. With
-`--profile`, a scan that skipped files logs an `arneb::profile` event with
-`op="IcebergScan"`, `files`, and `skipped_files`. In distributed mode each
-worker logs the files it skipped itself.
+Whole manifests are skipped the same way. The manifest list holds the lowest
+and highest partition value of each manifest, so for a filter on a partition
+column, a manifest that has none of the wanted partitions is not read. This
+works best when each manifest covers few partitions, as after daily loads into
+a table partitioned by day. Spark's `rewrite_manifests` and Trino's `ALTER
+TABLE t EXECUTE optimize_manifests` regroup the manifests of a table where they
+do not. Manifests of delete files are not skipped.
+
+The other manifests are read when the first of their files is scanned, so in
+distributed mode the coordinator reads none, and a worker only those of the
+files it scans. In a table with delete files, a scan reads all the manifests
+it needs at once.
+
+With `--profile`, a scan that skipped files logs an `arneb::profile` event with
+`op="IcebergScan"`, `files`, `skipped_files`, `manifests` and
+`skipped_manifests`. In distributed mode each worker logs what it skipped
+itself.
 
 ### Row-level deletes
 

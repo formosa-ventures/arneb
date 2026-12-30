@@ -81,7 +81,7 @@ fn setup() -> (Arc<CatalogManager>, Arc<ConnectorRegistry>) {
 /// it and the whole plan runs in this process. Partial and final aggregates
 /// run as plain aggregates here, so the rows match a cluster's.
 #[derive(Default)]
-struct Fragmented {
+pub(super) struct Fragmented {
     /// Each executed plan, after fragmenting and inlining (`{:?}`).
     plans: std::sync::Mutex<Vec<String>>,
 }
@@ -151,7 +151,7 @@ fn inline(fragment: PlanFragment) -> LogicalPlan {
 }
 
 /// Every cell as text (`NULL` for nulls).
-fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+pub(super) fn cells(batches: &[RecordBatch]) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for batch in batches {
         for r in 0..batch.num_rows() {
@@ -181,6 +181,17 @@ async fn run(sql: &str, executor: Option<&dyn DistributedExecutor>) -> Vec<Vec<S
         .await
         .unwrap_or_else(|e| panic!("query failed: {sql}\n{e}"));
     cells(&batches)
+}
+
+/// The error `sql` fails with.
+pub(crate) async fn plan_error(sql: &str) -> String {
+    let (cm, cr) = setup();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
+    arneb_protocol::__private::execute_query(sql, &cm, &cr, None, &pool)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected an error: {sql}"))
+        .to_string()
 }
 
 /// Run `sql`; return every cell as text (`NULL` for nulls). The query also

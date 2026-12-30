@@ -295,6 +295,14 @@ pub const PG_TYPES: &[PgType] = &[
         category: "S",
     },
     PgType {
+        oid: 114,
+        name: "json",
+        sql_name: "json",
+        len: -1,
+        array_oid: 199,
+        category: "U",
+    },
+    PgType {
         oid: 1082,
         name: "date",
         sql_name: "date",

@@ -18,7 +18,9 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
+use arneb_common::comparison::{compare, CompareOp};
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::{f32_key_bits, f64_key_bits};
 use arneb_common::memory_profile::LiveBytesGuard;
 use arneb_common::stack::with_room;
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
@@ -588,8 +590,9 @@ impl<'a> TypedKey<'a> {
         })
     }
 
+    /// Whether no key equals this one: it is NULL or NaN.
     #[inline]
-    fn is_null(&self, row: usize) -> bool {
+    fn matches_nothing(&self, row: usize) -> bool {
         match self {
             TypedKey::Int8(a) => a.is_null(row),
             TypedKey::Int16(a) => a.is_null(row),
@@ -598,8 +601,8 @@ impl<'a> TypedKey<'a> {
             TypedKey::Int64(a) => a.is_null(row),
             TypedKey::Utf8(a) => a.is_null(row),
             TypedKey::Boolean(a) => a.is_null(row),
-            TypedKey::Float32(a) => a.is_null(row),
-            TypedKey::Float64(a) => a.is_null(row),
+            TypedKey::Float32(a) => a.is_null(row) || a.value(row).is_nan(),
+            TypedKey::Float64(a) => a.is_null(row) || a.value(row).is_nan(),
             TypedKey::Date32(a) => a.is_null(row),
             TypedKey::Decimal128(a) => a.is_null(row),
         }
@@ -618,8 +621,8 @@ impl<'a> TypedKey<'a> {
             TypedKey::Int64(a) => a.value(row).hash(&mut hasher),
             TypedKey::Utf8(a) => a.value(row).hash(&mut hasher),
             TypedKey::Boolean(a) => a.value(row).hash(&mut hasher),
-            TypedKey::Float32(a) => a.value(row).to_bits().hash(&mut hasher),
-            TypedKey::Float64(a) => a.value(row).to_bits().hash(&mut hasher),
+            TypedKey::Float32(a) => f32_key_bits(a.value(row)).hash(&mut hasher),
+            TypedKey::Float64(a) => f64_key_bits(a.value(row)).hash(&mut hasher),
             TypedKey::Date32(a) => a.value(row).hash(&mut hasher),
             TypedKey::Decimal128(a) => a.value(row).hash(&mut hasher),
         }
@@ -1596,7 +1599,7 @@ impl SemiJoinExec {
             let values = batch.column(spec.right_value_idx);
             right_rows += batch.num_rows();
             for row in 0..batch.num_rows() {
-                if !typed_keys.is_null(row) {
+                if !typed_keys.matches_nothing(row) {
                     compact.insert(typed_keys.hash_row(row), values, row);
                 }
             }
@@ -1699,7 +1702,7 @@ impl SemiJoinExec {
                             let values = batch.column(spec.left_value_idx);
                             let mut keep = Vec::new();
                             for row in 0..batch.num_rows() {
-                                let matched = !typed_keys.is_null(row)
+                                let matched = !typed_keys.matches_nothing(row)
                                     && compact.matches(typed_keys.hash_row(row), values, row);
                                 if matched != anti {
                                     keep.push(row as u32);
@@ -2327,7 +2330,7 @@ impl SemiJoinExec {
                         if *m {
                             continue;
                         }
-                        if left_typed.is_null(row) {
+                        if left_typed.matches_nothing(row) {
                             continue; // NULL never matches; handled in null_probe path
                         }
                         let h = left_typed.hash_row(row);
@@ -2695,7 +2698,7 @@ async fn probe_chunk_no_residual(
                 // on first match per probe row.
                 continue;
             }
-            if left_typed.is_null(row) {
+            if left_typed.matches_nothing(row) {
                 continue;
             }
             let h = left_typed.hash_row(row);
@@ -2786,7 +2789,7 @@ async fn probe_chunk_residual(
 }
 
 /// Fast-path probe: hash each left row, route by partition, look up
-/// against that partition's flat `HashSet<u64>`. NULL keys never
+/// against that partition's flat `HashSet<u64>`. NULL and NaN keys never
 /// match, so they're kept for ANTI and dropped for SEMI (matches the
 /// existing NULL semantics).
 fn probe_batch_set(
@@ -2797,7 +2800,7 @@ fn probe_batch_set(
 ) -> Vec<u32> {
     let mut keep_idx: Vec<u32> = Vec::with_capacity(n_rows);
     for row in 0..n_rows {
-        let matched = if left_typed.is_null(row) {
+        let matched = if left_typed.matches_nothing(row) {
             false
         } else {
             right_set.contains(left_typed.hash_row(row))
@@ -2968,20 +2971,16 @@ fn typed_compare_mask(
     op: arneb_sql_parser::ast::BinaryOp,
 ) -> Result<BooleanArray, ExecutionError> {
     use arneb_sql_parser::ast::BinaryOp as B;
-    use arrow::compute::kernels::cmp;
-    // `cmp::*` kernels take `&dyn Datum`; `&ArrayRef` deref-converts.
-    let l: &dyn arrow::array::Datum = left;
-    let r: &dyn arrow::array::Datum = right;
-    let mask = match op {
-        B::Eq => cmp::eq(l, r)?,
-        B::NotEq => cmp::neq(l, r)?,
-        B::Lt => cmp::lt(l, r)?,
-        B::LtEq => cmp::lt_eq(l, r)?,
-        B::Gt => cmp::gt(l, r)?,
-        B::GtEq => cmp::gt_eq(l, r)?,
+    let op = match op {
+        B::Eq => CompareOp::Eq,
+        B::NotEq => CompareOp::NotEq,
+        B::Lt => CompareOp::Lt,
+        B::LtEq => CompareOp::LtEq,
+        B::Gt => CompareOp::Gt,
+        B::GtEq => CompareOp::GtEq,
         _ => unreachable!("SpecializedResidual::try_from filtered other ops"),
     };
-    Ok(mask)
+    Ok(compare(left, right, op)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3026,7 +3025,7 @@ fn probe_batch_residual(
         .map(|_| (Vec::new(), Vec::new()))
         .collect();
     for row in 0..n_rows {
-        if left_typed.is_null(row) {
+        if left_typed.matches_nothing(row) {
             continue;
         }
         let hash = left_typed.hash_row(row);
@@ -3144,7 +3143,7 @@ fn mark_left_matches_for_right_batch(
         .map(|_| (Vec::new(), Vec::new()))
         .collect();
     for right_row in 0..right_batch.num_rows() {
-        if right_typed.is_null(right_row) {
+        if right_typed.matches_nothing(right_row) {
             continue;
         }
         let hash = right_typed.hash_row(right_row);
@@ -3842,7 +3841,7 @@ fn choose_partition_count(n_rows: usize) -> usize {
 
 /// Compute per-batch hashes for the right-side build. Returns a
 /// flat `Vec<Vec<Option<u64>>>` — one inner Vec per batch, one
-/// `Option<u64>` per row (None for NULL keys). Single-threaded but
+/// `Option<u64>` per row (None for NULL and NaN keys). Single-threaded but
 /// fast: ~5ns/row × 6M = ~30ms.
 fn compute_right_hashes(
     right_key: &PlanExpr,
@@ -3855,7 +3854,7 @@ fn compute_right_hashes(
         let n = batch.num_rows();
         let mut hashes: Vec<Option<u64>> = Vec::with_capacity(n);
         for row in 0..n {
-            if typed.is_null(row) {
+            if typed.matches_nothing(row) {
                 hashes.push(None);
             } else {
                 hashes.push(Some(typed.hash_row(row)));
@@ -4092,7 +4091,11 @@ mod tests {
         for array in arrays {
             assert!(crate::hash_join::is_hash_join_key_type(array.data_type()));
             let key = TypedKey::from_array(&array).unwrap();
-            assert!(key.is_null(0) && !key.is_null(1), "{}", array.data_type());
+            assert!(
+                key.matches_nothing(0) && !key.matches_nothing(1),
+                "{}",
+                array.data_type()
+            );
         }
     }
 

@@ -182,7 +182,7 @@ crates/
 │                  # PlanFragmenter for distributed execution
 ├── execution/     # Physical operators (scan, filter, project, join, aggregate,
 │                  # sort, limit, semi-join, set ops, window, explain),
-│                  # ScalarFunction trait + 90 built-in functions,
+│                  # ScalarFunction trait + 95 built-in functions,
 │                  # DataSource trait, ExecutionContext
 ├── connectors/    # ConnectorFactory/ConnectorRegistry/DDLProvider traits,
 │                  # memory + file (CSV/Parquet) connectors,
@@ -192,13 +192,17 @@ crates/
 │                  # HiveConnectorFactory wired through StorageRegistry.
 │                  # Parquet + ORC (orc-rust, git-pinned until orc-rust#91
 │                  # ships), partitions (values + locations) from HMS, ACID rejected.
-├── iceberg/       # Read-only Iceberg reader; hive catalogs redirect
+├── iceberg/       # Iceberg reader, and appends to REST catalogs (`writes_enabled`); hive catalogs redirect
 │                  # table_type=ICEBERG tables here; `type = "iceberg"` is a REST
 │                  # catalog (rest.rs, rest_catalog.rs). Metadata JSON (v1/v2),
 │                  # manifest list/manifests (Avro via apache-avro), field-ID
 │                  # column resolution over the shared connectors::parquet_scan.
 │                  # v2 delete files applied in the scan (deletes.rs).
 │                  # See docs/connectors/iceberg.md.
+├── delta/         # Read-only Delta Lake tables by path (`[[tables]] format = "delta"`):
+│                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
+│                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
+│                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
 ├── rdbms/         # Remote-SQL connector framework: Dialect trait, conservative
 │                  # PlanExpr→SQL filter translation (unsafe conjuncts stay
 │                  # local), SELECT building, PK-range SplitPlan carried in
@@ -216,7 +220,7 @@ crates/
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
 │                  # stream with its end marker), type mapping from system.columns,
-│                  # projection/filter pushdown, one stream per table.
+│                  # projection/filter/aggregate pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
@@ -293,10 +297,12 @@ SQL String
 CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, BETWEEN, IN, LIKE, IS NULL/NOT NULL, arithmetic, comparison, logical operators, subqueries (IN/EXISTS/scalar)
 
 ### Statements
-SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog, run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE [OR REPLACE] VIEW / DROP VIEW on the same catalogs: expanded by the planner (`planner/views.rs`), kept in a database's manifest, `SECURITY INVOKER`
+SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog (all but DELETE also on Iceberg REST catalogs with `writes_enabled`, `write_table.rs`), run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE [OR REPLACE] VIEW / DROP VIEW on the same catalogs: expanded by the planner (`planner/views.rs`), kept in a database's manifest, `SECURITY INVOKER`
 
 ### Advanced DQL
 CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
+
+Also MAX_BY, MIN_BY, ARBITRARY / ANY_VALUE (`max_by.rs`), APPROX_PERCENTILE (`approx_percentile.rs`), COUNT_IF and LISTAGG (rewritten in the parser, the latter to `ARRAY_JOIN(ARRAY_AGG(...))`)
 
 Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as window functions
 
@@ -306,12 +312,17 @@ Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as 
 ### Arrays
 `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
 
-### Scalar Functions (90, Trino semantics — full reference in `docs/sql/functions.md`)
+### APPROX_DISTINCT
+Trino's HyperLogLog aggregate with the optional maximum error (`crates/execution/src/approx_distinct.rs`); workers send mergeable sketches (`docs/sql/advanced.md#approx_distinct`)
+
+### Scalar Functions (95, Trino semantics — full reference in `docs/sql/functions.md`)
 Conditional: IF (desugared to CASE in the parser), TRY (handled in `expression.rs`), GREATEST, LEAST
 String: UPPER, LOWER, SUBSTRING, TRIM, LTRIM, RTRIM, CONCAT (`||`), CONCAT_WS, LENGTH, REPLACE, POSITION, STRPOS, SPLIT_PART, STARTS_WITH, REVERSE, LPAD, RPAD, CHR, CODEPOINT, TRANSLATE, LEVENSHTEIN_DISTANCE, HAMMING_DISTANCE
 Regex: REGEXP_LIKE, REGEXP_EXTRACT, REGEXP_REPLACE, REGEXP_COUNT
 Math: ABS, ROUND, CEIL, FLOOR, TRUNCATE, MOD, POWER, SQRT, CBRT, EXP, LN, LOG2, LOG10, LOG, SIGN, PI, E, RANDOM, DEGREES, RADIANS, SIN/COS/TAN, ASIN/ACOS/ATAN/ATAN2, SINH/COSH/TANH, NAN, INFINITY, IS_NAN, IS_FINITE, IS_INFINITE
 Date: EXTRACT, CURRENT_DATE, NOW, DATE_TRUNC, DATE_ADD, DATE_DIFF, YEAR, QUARTER, MONTH, WEEK, DAY, DAY_OF_WEEK, DAY_OF_YEAR, YEAR_OF_WEEK, HOUR, MINUTE, SECOND, MILLISECOND, LAST_DAY_OF_MONTH, DATE, FROM_UNIXTIME, TO_UNIXTIME, DATE_FORMAT, DATE_PARSE, FORMAT_DATETIME
+JSON (`DataType::Json`, stored as text; casts and `=` are lowered by the planner in `analyzer/json.rs`): JSON_EXTRACT, JSON_EXTRACT_SCALAR, JSON_PARSE, JSON_FORMAT
+Array: ARRAY_JOIN
 Aliases: CEILING, POW, RAND, DAY_OF_MONTH, DOW, DOY, WEEK_OF_YEAR, YOW, CURRENT_TIMESTAMP, LOCALTIMESTAMP
 
 Adding a function: implement `ScalarFunction` in `crates/execution/src/functions/`, register it, and add its return type to `function_return_type` in `crates/planner/src/analyzer/mod.rs` (the `planner_and_registry_return_types_agree` test enforces they match — `ProjectionExec` casts results to the planned type).
@@ -344,9 +355,11 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.4: C3 `arneb sql --server` remote mode + `arneb login` profiles (#544); A3 MCP resources and prompts (#541); spill under a per-query cap for sorts, joins and windows, and aggregate partition split (#522–#525, #528); Parquet scan back-pressure (#538); outbound Flight connections on their own runtime + runtime stall probe (#530, refs #512); dynamic-filter wait/publish made consistent, `ARNEB_BROADCAST_DF` removed, `ARNEB_DISTRIBUTED_DF` read from the coordinator (#536); flat UNION ALL + set-operation nesting limit (#537); dynamic filters through a PartialAggregate group key (#531); SQLAlchemy 1.4 reflection, boolean string literals in the PostgreSQL dialect only (#529); `arneb-spool` crate, #248 step 1, not wired in yet (#527, #547)
 - v0.3.5: C4 `arneb admin` over the manage routes (#552, closes #375); A5 OpenAPI 3.1 document for `/api/v2` at `/api/v2/openapi.json` with a router sync test (#560, refs #381); A4 first slice, agent guardrails: `[agent_api] read_only`, scan-byte budget `max_scan_bytes`, query tags in `system.runtime.queries` (#561, refs #380); grace pass-2 chunk floor + yield (#548); spilling aggregate merge yields (#554); UNION/INTERSECT/EXCEPT compare rows by value and stream (#562; their state is not reserved yet, #564); a join's dynamic filter resolved in its own task (#546); local joins avoid building on the fact table, standalone/embedded only (#521); A/B switches `ARNEB_S3_IO_THREADS` (off by default, #549) and `ARNEB_FLIGHT_IO_THREADS` (#558, for #557), both logged at startup (#563)
 - v0.3.6: E6 first slice, databases on disk: `Connection::open(dir)`, `arneb.connect(database=)`, `arneb sql --db` (#574, refs #371); A5 finished: TS client (`clients/typescript`, private), Python remote client and handler query parameters checked against the OpenAPI document (#570, closes #381); C5 CLI packaging: release binaries (Linux: glibc 2.28), `install.sh`, Homebrew, `cargo binstall` (#569, #589); Helm chart on GHCR (#615); MySQL same-catalog join pushdown, off by default (#587); wrong results fixed: Parquet scan column order (#604), look-alike expressions (#596), subquery key types (#597), join under OR subqueries (#595), long IN lists (#606), window call coercion (#607), scalar subquery types (#609); `mod()` is `%` (#611); long operator chains (#612); set-operation state and channel batches on the pool (#568, #575); partial aggregate state bounded (#580); AVG over DECIMAL split across workers (#593); 1 MiB HTTP/2 frames between nodes (#613); macOS tests run daily in `macos.yml`, not on PRs (#616)
-- on main since v0.3.6, not released yet: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625; refs #380); `.deb`/`.rpm` packages (#592) and Python wheels (#588) attached to each release from the next one on; Iceberg REST catalogs (#642), v2 delete files (#643) and file pruning (#645); Hive files skipped by partition filters (#641); ClickHouse connector (#633)
+- v0.3.7: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625); A6 read-only Arrow Flight SQL endpoint, off by default (#566, #675, #681); `.deb`/`.rpm` packages (#592) and Python wheels (#588) on each release; Iceberg REST catalogs (#642), v2 delete files (#643), file pruning (#645) and `INSERT`, off by default (#656, #664, #678, #686, #692; #640); Hive files skipped by partition filters (#641); ClickHouse connector (#662); views (#660), CUBE / GROUPING SETS (#658), LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTILE (#657), `FILTER (WHERE ...)` (#663, #688), JSON functions and `approx_distinct` (#661); `DISTINCT` aggregates and set operations spill (#620, #621), top-k for `ORDER BY ... LIMIT` (#618, #677); planner (#585, #628); wrong results fixed: Hive Parquet columns by name (#627), INT96 dates (#650), `VARCHAR(n)` casts (#648), `-0.0` (#654), NaN (#674), group keys past 4 GiB (#676), `random()` sort keys (#691); pgwire parameters (#577, #582, #679, #682, #683)
+- v0.3.8: Iceberg REST catalogs: `CREATE TABLE AS` (#694, refs #640; check with `scripts/iceberg-write-smoke.py`), branch retention settings kept and lost races as `40001` (#709), whole manifests skipped by partition summaries (#699, closes #639); Parquet columns of types SQL does not have (#718, refs #708; left: a file with a `time64` or `duration` column); `arneb mcp --db` (#706, refs #371); the embedded engine on Windows, built from source, tests in `windows.yml` (#717); scalar subqueries in every operator (#703); wrong values fixed: `INSERT` (#696) and array casts (#715) convert as `CAST`, CSV codes with leading zeros are text (#716), text that is no number is an error (#697); `CREATE TABLE` refuses the clauses it ignored (#713, breaking); zoned literals next to nanosecond columns (#714); Describe over `system.runtime.queries` (#701)
+- on main since v0.3.8, not released yet: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
-- later: A6 Arrow Flight SQL (#382), the rest of E6 (compaction, `arneb mcp` over a database, #371), publishing the TS client
+- later: the rest of E6 (compaction, #371), publishing the TS client
 
 ### OpenSpec Structure
 

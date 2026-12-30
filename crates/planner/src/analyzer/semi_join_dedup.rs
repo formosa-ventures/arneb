@@ -224,8 +224,13 @@ fn rewrite(plan: LogicalPlan) -> LogicalPlan {
             name,
             source: Box::new(rewrite(*source)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(rewrite(*source)),
         },
         L::CreateView { name, view, plan } => L::CreateView {
@@ -632,6 +637,7 @@ mod tests {
                 "INSERT INTO ... SELECT",
                 LogicalPlan::InsertInto {
                     table: table(),
+                    planned: Default::default(),
                     source: Box::new(semi_join_over_a_joined_build()),
                 },
             ),

@@ -4,17 +4,21 @@
 //! scalar result. Used by [`super::operator::HashAggregateExec`].
 
 use arneb_common::error::ExecutionError;
+use arneb_common::float_zero::{positive_zero_f32, positive_zero_f64};
 use arneb_common::types::{ScalarValue, TimeUnit};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::datatypes;
 
+use crate::approx_distinct::{self, ApproxDistinctAccumulator, GroupedApproxDistinctAccumulator};
+use crate::approx_percentile::{ApproxPercentileAccumulator, GroupedApproxPercentileAccumulator};
 use crate::fast_hash::FastHashSet;
 use crate::group_key::{DistinctKey, GroupKey};
+use crate::max_by::{GroupedPickAccumulator, Pick, PickAccumulator};
 
 // Vec::resize uses amortized growth when the requested length exceeds capacity.
-fn vec_bytes<T>(values: &Vec<T>, groups: usize) -> usize {
+pub(crate) fn vec_bytes<T>(values: &Vec<T>, groups: usize) -> usize {
     let size = size_of::<T>();
     let capacity = values.capacity();
     if groups <= capacity {
@@ -1033,7 +1037,10 @@ fn ord_state_as_input(
 
 /// `values` as an array of exactly `data_type`, or `None` if they do not
 /// convert to it.
-fn exact_array(values: &[ScalarValue], data_type: &datatypes::DataType) -> Option<ArrayRef> {
+pub(crate) fn exact_array(
+    values: &[ScalarValue],
+    data_type: &datatypes::DataType,
+) -> Option<ArrayRef> {
     let array = crate::operator::scalars_to_array(values, data_type).ok()?;
     (array.data_type() == data_type && array.len() == values.len()).then_some(array)
 }
@@ -1119,6 +1126,14 @@ pub(crate) fn create_accumulator(
             "{upper}(DISTINCT) is not supported"
         )));
     }
+    // DISTINCT changes nothing for a count of distinct values.
+    if let Some(step) = approx_distinct::Step::from_name(&upper) {
+        return Ok(Box::new(ApproxDistinctAccumulator::new(step)));
+    }
+    // Nor for these, which keep one row.
+    if let Some(pick) = Pick::from_name(&upper) {
+        return Ok(Box::new(PickAccumulator::new(pick)));
+    }
     let inner: Box<dyn Accumulator> = match upper.as_str() {
         "COUNT" => {
             if is_count_star {
@@ -1144,6 +1159,12 @@ pub(crate) fn create_accumulator(
                 "{upper}(DISTINCT) is not supported"
             )))
         }
+        "APPROX_PERCENTILE" if distinct => {
+            return Err(ExecutionError::InvalidOperation(
+                "APPROX_PERCENTILE(DISTINCT) is not supported".to_string(),
+            ))
+        }
+        "APPROX_PERCENTILE" => Box::new(ApproxPercentileAccumulator::default()),
         "PERCENTILE_CONT" => Box::new(PercentileAccumulator::new(true)),
         "PERCENTILE_DISC" => Box::new(PercentileAccumulator::new(false)),
         name if variance_mode(name).is_some() => {
@@ -1589,15 +1610,16 @@ fn cmp_array_agg_keys(
     Ordering::Equal
 }
 
-/// Total order over two non-NULL scalars of the same type.
-fn cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
+/// Total order over two non-NULL scalars of the same type. `-0.0` and `0.0`
+/// are equal.
+pub(crate) fn cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering {
     use ScalarValue as S;
     match (a, b) {
         (S::Boolean(x), S::Boolean(y)) => x.cmp(y),
         (S::Int32(x), S::Int32(y)) | (S::Date32(x), S::Date32(y)) => x.cmp(y),
         (S::Int64(x), S::Int64(y)) => x.cmp(y),
-        (S::Float32(x), S::Float32(y)) => x.total_cmp(y),
-        (S::Float64(x), S::Float64(y)) => x.total_cmp(y),
+        (S::Float32(x), S::Float32(y)) => positive_zero_f32(*x).total_cmp(&positive_zero_f32(*y)),
+        (S::Float64(x), S::Float64(y)) => positive_zero_f64(*x).total_cmp(&positive_zero_f64(*y)),
         (S::Utf8(x), S::Utf8(y)) => x.cmp(y),
         (S::Binary(x), S::Binary(y)) => x.cmp(y),
         (S::Decimal128 { value: x, .. }, S::Decimal128 { value: y, .. }) => x.cmp(y),
@@ -3320,6 +3342,12 @@ pub(crate) fn create_grouped_accumulator(
 ) -> Result<Box<dyn GroupedAccumulator>, ExecutionError> {
     let upper = func_name.to_uppercase();
     // Like `create_accumulator`: DISTINCT changes nothing for these.
+    if let Some(step) = approx_distinct::Step::from_name(&upper) {
+        return Ok(Box::new(GroupedApproxDistinctAccumulator::new(step)));
+    }
+    if let Some(pick) = Pick::from_name(&upper) {
+        return Ok(Box::new(GroupedPickAccumulator::new(pick)));
+    }
     if distinct && !is_count_star && upper != "MIN" && upper != "MAX" {
         // Refuses the functions that have no DISTINCT form.
         create_accumulator(func_name, false, true)?;
@@ -3340,6 +3368,7 @@ pub(crate) fn create_grouped_accumulator(
         "BOOL_OR" => Box::new(GroupedBoolOrAccumulator::new()),
         "BOOL_AND" => Box::new(GroupedBoolAndAccumulator::default()),
         "ARRAY_AGG" => Box::new(GroupedArrayAggAccumulator::default()),
+        "APPROX_PERCENTILE" => Box::new(GroupedApproxPercentileAccumulator::default()),
         "PERCENTILE_CONT" => Box::new(GroupedPercentileAccumulator::new(true)),
         "PERCENTILE_DISC" => Box::new(GroupedPercentileAccumulator::new(false)),
         name if variance_mode(name).is_some() => {
@@ -3877,6 +3906,9 @@ mod tests {
             ints.clone(),
         )]));
         let fraction: ArrayRef = Arc::new(Float64Array::from(vec![0.5; 4]));
+        let approx_percentile =
+            crate::approx_percentile::pack_input(ints.clone(), fraction.clone()).unwrap();
+        let pair = crate::max_by::pack_input(bools.clone(), ints.clone()).unwrap();
         let percentile = pack_percentile_input(fraction, ints.clone(), false).unwrap();
         let cases: Vec<(&str, &ArrayRef)> = vec![
             ("SUM", &ints),
@@ -3888,6 +3920,10 @@ mod tests {
             ("BOOL_AND", &bools),
             ("BOOL_OR", &bools),
             ("ARRAY_AGG", &packed),
+            ("APPROX_PERCENTILE", &approx_percentile),
+            ("MAX_BY", &pair),
+            ("MIN_BY", &pair),
+            ("ARBITRARY", &ints),
             ("PERCENTILE_CONT", &percentile),
             ("PERCENTILE_DISC", &percentile),
         ];

@@ -1,8 +1,10 @@
 # Functions
 
-Arneb provides 90 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
+Arneb provides 95 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
+
+Text given where a function needs a number or a date is read as `CAST` reads it, so `sqrt('2.25')` is `1.5` and `sqrt('abc')` is a [data error](/sql/overview#data-errors). [`TRY`](#try) turns the error into `NULL`.
 
 | Category | Functions |
 |---|---|
@@ -10,7 +12,7 @@ Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. 
 | [String](#string-functions) | `UPPER`, `LOWER`, `SUBSTRING`/`SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `CONCAT`, `\|\|`, `CONCAT_WS`, `LENGTH`, `REPLACE`, `POSITION`, `STRPOS`, `SPLIT_PART`, `STARTS_WITH`, `REVERSE`, `LPAD`, `RPAD`, `CHR`, `CODEPOINT`, `TRANSLATE`, `LEVENSHTEIN_DISTANCE`, `HAMMING_DISTANCE` |
 | [Regular expression](#regular-expression-functions) | `REGEXP_LIKE`, `REGEXP_EXTRACT`, `REGEXP_REPLACE`, `REGEXP_COUNT` |
 | [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE` |
-| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
+| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
 | [Ordered-set aggregates](#ordered-set-aggregates) | `PERCENTILE_CONT`, `PERCENTILE_DISC` (`WITHIN GROUP`) |
 | [Date and time](#date-and-time-functions) | `CURRENT_DATE`, `NOW`/`CURRENT_TIMESTAMP`/`LOCALTIMESTAMP`, `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`/`WEEK_OF_YEAR`, `DAY`/`DAY_OF_MONTH`, `DAY_OF_WEEK`/`DOW`, `DAY_OF_YEAR`/`DOY`, `YEAR_OF_WEEK`/`YOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `DATE_TRUNC`, `DATE_ADD`, `DATE_DIFF`, `LAST_DAY_OF_MONTH`, `DATE`, `FROM_UNIXTIME`, `TO_UNIXTIME`, `DATE_FORMAT`, `DATE_PARSE`, `FORMAT_DATETIME` |
 
@@ -492,14 +494,16 @@ SINH(x) COSH(x) TANH(x)  DEGREES(x)  RADIANS(x)
 
 ## Array and JSON Functions
 
-These exist mainly for PostgreSQL clients reading `pg_catalog`; they also
-work on your own tables, in standalone and distributed mode.
+The array functions and `JSON_BUILD_OBJECT` exist mainly for PostgreSQL
+clients reading `pg_catalog`; they also work on your own tables, in standalone
+and distributed mode. Trino's JSON functions are [below](#json_extract).
 
 | Function | Result |
 |---|---|
 | `ARRAY_AGG(x [ORDER BY k [ASC\|DESC] [NULLS FIRST\|LAST], ...])` | The values of `x` in a group as an array, `NULL`s included. An empty input gives one `NULL` row (no `GROUP BY`). `DISTINCT` is refused. |
 | `BOOL_AND(b)` | `true` if every non-`NULL` value is true, `NULL` for no values. The counterpart of `BOOL_OR`. |
 | `UNNEST(array)` | One row per element. |
+| `ARRAY_JOIN(array, delimiter [, null_text])` | The elements of an array of `VARCHAR` as one string. `NULL` elements are left out, or written as `null_text`. |
 | `GENERATE_SUBSCRIPTS(array, 1)` | One row per index, from 1. Only dimension 1. |
 | `JSON_BUILD_OBJECT(k1, v1, k2, v2, ...)` | A JSON object as text, e.g. `{"a" : 1, "b" : "x"}` (PostgreSQL's spacing). An odd argument count is a planning error. |
 
@@ -510,7 +514,8 @@ SELECT r, unnest(a), generate_subscripts(a, 1) FROM (SELECT 1 r, ARRAY[10, 20] a
 
 Rules and limits:
 - `array_agg` is the only aggregate that accepts `ORDER BY`, and the
-  [percentiles](#ordered-set-aggregates) the only ones that accept
+  [percentiles](#ordered-set-aggregates) and
+  [`LISTAGG`](/sql/advanced#aggregate-functions) the only ones that accept
   `WITHIN GROUP`. Every aggregate but the percentiles takes
   [`FILTER (WHERE ...)`](/sql/advanced#filter). `array_agg` runs in a single phase
   (no partial aggregation on workers), and fails at run time over `smallint`,
@@ -519,9 +524,53 @@ Rules and limits:
   items, not nested in another expression, and an argument with no type
   (a bare `NULL`) is refused. Several in one `SELECT` zip by position and
   pad the shorter ones with `NULL`; a `NULL` or empty array yields no rows.
-- `JSON_BUILD_OBJECT` returns text, not a JSON type.
+- `JSON_BUILD_OBJECT` returns text, not the `JSON` type; its text can be
+  given to the functions below.
 - A `smallint` column compared with a literal is widened to a wider integer,
   so the comparison is not pushed into the connector.
+
+### JSON_EXTRACT
+
+The value at a path in a JSON document, as `JSON`. A path that leads nowhere
+gives `NULL`, and so does text that is not JSON.
+
+```sql
+JSON_EXTRACT(json, path) → JSON          -- json: VARCHAR or JSON
+JSON_EXTRACT_SCALAR(json, path) → VARCHAR
+JSON_PARSE(varchar) → JSON
+JSON_FORMAT(json) → VARCHAR
+```
+
+```sql
+SELECT json_extract(payload, '$.user') FROM events;             -- {"id":7,"name":"Ann"}
+SELECT json_extract_scalar(payload, '$.user.name') FROM events; -- Ann
+SELECT CAST(json_extract(payload, '$.items[0].price') AS DOUBLE) FROM events;
+```
+
+- `JSON_EXTRACT_SCALAR` returns a string without its quotes, and a number or
+  boolean as text. It gives `NULL` for an object, an array or JSON `null`.
+- `JSON_PARSE` fails on text that is not JSON; wrap it in [`TRY`](#try) to get
+  `NULL`. `JSON_FORMAT` is its counterpart, without spaces.
+- A path is `$` followed by `.name`, `["name"]` or `[index]` steps, counted
+  from 0. Any other path is an error.
+- `CAST` from `JSON` reads the value, so the JSON string `"12"` becomes `12` as
+  `BIGINT` and `x` without quotes as `VARCHAR`. The targets are `VARCHAR`,
+  the integer types, `REAL`, `DOUBLE`, `DECIMAL`, `BOOLEAN` and `DATE`. An
+  object or array casts to none of them; use `JSON_FORMAT`.
+- `=`, `<>`, `IN` (a list or a subquery), `CASE x WHEN`, joins, `PARTITION BY`
+  and `COUNT(DISTINCT ...)` compare values: `1` equals `1.0`, and the order of
+  an object's keys does not count.
+- `JSON` values have no order: `<`, `BETWEEN`, `ORDER BY`, `MIN`, `MAX`,
+  `GREATEST` and `LEAST` are refused. Cast them, or use `JSON_EXTRACT_SCALAR`.
+- PostgreSQL clients see the type `json`, and Trino clients `json`.
+
+Limits:
+- `GROUP BY`, `SELECT DISTINCT`, `UNION`, `INTERSECT` and `EXCEPT` on a `JSON`
+  value compare its text, unlike `=` and unlike Trino: `1` and `1.0` are two
+  groups, and `SELECT json_parse('1') EXCEPT SELECT json_parse('1.0')` returns
+  a row. Use `JSON_EXTRACT_SCALAR` or a cast there instead.
+- `CAST(x AS JSON)`, `JSON '...'` literals, casts to arrays, and `JSON`
+  columns in `CREATE TABLE` are not available.
 
 ## Ordered-Set Aggregates
 
@@ -538,7 +587,8 @@ FROM orders GROUP BY o_orderstatus;
 ```
 
 These are PostgreSQL's ordered-set aggregates, which Metabase's "Median" and
-"Percentile" use. Trino has `approx_percentile` instead; these are exact.
+"Percentile" use. [`APPROX_PERCENTILE`](/sql/advanced#approx_percentile) needs less memory; these
+are exact.
 
 - `NULL` values of `x` are skipped. A group with no non-`NULL` value gives
   `NULL`.
@@ -744,6 +794,7 @@ accepted on any function name.
 |---|---|
 | `FORMAT_TYPE(type_oid, typmod)` | The SQL name of a type, such as `integer`, `numeric(12,2)` or `character varying`. `???` for an unknown oid. |
 | `PG_GET_USERBYID(role_oid)` | `arneb`, the role that owns every object. `unknown (OID=n)` for any other oid. |
+| `VERSION()` | A `varchar` starting with `PostgreSQL` and the version reported by `SHOW server_version`, followed by the platform and Arneb version. |
 | `PG_TABLE_IS_VISIBLE(oid)` | `true` |
 | `PG_IS_OTHER_TEMP_SCHEMA(oid)` | `false` |
 | `OBJ_DESCRIPTION(oid[, catalog])`, `COL_DESCRIPTION(oid, column)` | `NULL`, because Arneb stores no comments. |
@@ -778,4 +829,4 @@ such as `atttypid::regtype`, gives the type's name, as `FORMAT_TYPE` does.
 - **`TRY`** turns every evaluation error into `NULL`; Trino only catches a fixed set of error codes (in practice the same ones scalar evaluation raises).
 - **`GREATEST`/`LEAST` with `NaN`** use IEEE total order (`NaN` is the largest value).
 - **`FORMAT_DATETIME`** fraction widths other than 3, 6 or 9 `S` letters round up to the next of those widths.
-- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), `TO_HEX`/`FROM_HEX` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions and URL functions.
+- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), `TO_HEX`/`FROM_HEX` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...) and URL functions.

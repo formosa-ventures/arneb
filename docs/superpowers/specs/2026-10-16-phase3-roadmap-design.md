@@ -494,3 +494,15 @@ several columns, still has to fit in the pool. Left for M1: the SF100 spill
 smoke. Iceberg delete files, listed as out of scope above, are read since #643.
 Task-level retry (#248) and walking the production checklist on a real
 deployment are unchanged.
+
+**Status (2026-12-27, v0.3.7):** M1's spill items ship in this release. For M4,
+a read-only ClickHouse connector (#662), Iceberg REST catalogs (#642) and
+`INSERT` into their tables, off by default (#692; #640 has the plan), landed.
+Left for M1: the SF100 spill smoke. Task-level retry (#248) and walking the
+production checklist on a real deployment are unchanged.
+
+**Status (2026-12-28, v0.3.8):** for M4, Iceberg REST catalogs take
+`CREATE TABLE AS` (#694), which completes the first version of #640, and scans
+skip whole manifests (#699, closing #639). Left for M1: the SF100 spill smoke.
+Task-level retry (#248) and walking the production checklist on a real
+deployment are unchanged.

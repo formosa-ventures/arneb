@@ -1,13 +1,12 @@
-//! Iceberg scan planning and data source.
+//! Iceberg data source.
 //!
-//! Scan planning resolves the pinned snapshot's manifest list and
-//! manifests into the set of live Parquet data files. Each file is then
-//! read through the shared split-based Parquet scan
-//! ([`arneb_connectors::parquet_scan`], also used by the Hive connector),
-//! with one Iceberg-specific layer on top: columns are matched to the file
-//! **by field ID**, not by name or position, so renamed, reordered, added,
-//! and type-promoted columns read correctly. Rows that delete files name
-//! are left out ([`crate::deletes`]).
+//! The live Parquet data files of the pinned snapshot come from its manifest
+//! list and manifests ([`crate::planning`]). Each file is read through the
+//! shared split-based Parquet scan ([`arneb_connectors::parquet_scan`], also
+//! used by the Hive connector), with one Iceberg-specific layer on top:
+//! columns are matched to the file **by field ID**, not by name or position,
+//! so renamed, reordered, added, and type-promoted columns read correctly.
+//! Rows that delete files name are left out ([`crate::deletes`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -17,7 +16,6 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::schema::types::SchemaDescriptor;
@@ -35,12 +33,11 @@ use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::catalog::{METADATA_LOCATION_PARAM, SNAPSHOT_ID_PROP};
-use crate::deletes::{drop_deleted, DeleteReader, Deletes, LiveFile, ScanFile, ScanPlan};
-use crate::manifest::{read_manifest, read_manifest_list, DataFileContent, EntryStatus};
-use crate::metadata::{PartitionField, TableMetadata};
-
-/// Manifests fetched concurrently during scan planning.
-const MANIFEST_FETCH_CONCURRENCY: usize = 8;
+use crate::deletes::{drop_deleted, DeleteReader};
+use crate::manifest::ManifestFile;
+use crate::metadata::TableMetadata;
+use crate::planning::SnapshotFiles;
+use crate::prune::manifest_ruled_out;
 
 // ---------------------------------------------------------------------------
 // Object store helpers
@@ -57,7 +54,10 @@ pub(crate) fn resolve(
 }
 
 /// Read a whole object.
-async fn read_object(storage: &StorageRegistry, uri: &str) -> Result<Bytes, ConnectorError> {
+pub(crate) async fn read_object(
+    storage: &StorageRegistry,
+    uri: &str,
+) -> Result<Bytes, ConnectorError> {
     let (store, path) = resolve(storage, uri)?;
     let read_err = |e| ConnectorError::ReadError(format!("failed to read '{uri}': {e}"));
     store
@@ -83,94 +83,9 @@ pub async fn load_metadata(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Scan planning
-// ---------------------------------------------------------------------------
-
-/// Resolve the live data files of `snapshot_id` and the delete files that
-/// concern them.
-///
-/// Fails with [`ConnectorError::UnsupportedOperation`] when the snapshot has
-/// live files Arneb cannot read (deletion vectors, files that are not
-/// Parquet): leaving them out would silently return wrong results.
-pub async fn plan_files(
-    storage: &StorageRegistry,
-    metadata: &TableMetadata,
-    snapshot_id: i64,
-    table_name: &str,
-) -> Result<ScanPlan, ConnectorError> {
-    let snapshot = metadata.snapshot(snapshot_id).ok_or_else(|| {
-        ConnectorError::ReadError(format!(
-            "Iceberg table {table_name}: snapshot {snapshot_id} not found in metadata"
-        ))
-    })?;
-    let list = snapshot.manifest_list.as_deref().ok_or_else(|| {
-        ConnectorError::UnsupportedOperation(format!(
-            "Iceberg table {table_name}: snapshot {snapshot_id} has no manifest list \
-             (legacy v1 inline manifests are not supported)"
-        ))
-    })?;
-    let to_read: Vec<_> = read_manifest_list(&read_object(storage, list).await?)?
-        .into_iter()
-        .filter(|m| !m.provably_empty())
-        .collect();
-
-    let per_manifest: Vec<_> = futures::stream::iter(to_read.into_iter().map(|m| async move {
-        let entries = read_manifest(&read_object(storage, &m.manifest_path).await?)?;
-        Ok::<_, ConnectorError>((m, entries))
-    }))
-    .buffered(MANIFEST_FETCH_CONCURRENCY)
-    .try_collect()
-    .await?;
-
-    let (mut data, mut deletes) = (Vec::new(), Vec::new());
-    let mut unnumbered = None;
-    for (manifest, entries) in per_manifest {
-        for entry in entries {
-            if entry.status == EntryStatus::Deleted {
-                continue;
-            }
-            let sequence_number = entry.sequence_number_in(&manifest);
-            let file = entry.data_file;
-            if sequence_number.is_none() {
-                unnumbered = Some(file.file_path.clone());
-            }
-            let is_data = file.content == DataFileContent::Data;
-            if is_data && file.file_format != "PARQUET" {
-                return Err(ConnectorError::UnsupportedOperation(format!(
-                    "Iceberg table {table_name}: data file format {} is not supported \
-                     (only PARQUET): '{}'",
-                    file.file_format, file.file_path
-                )));
-            }
-            let files = if is_data { &mut data } else { &mut deletes };
-            files.push(LiveFile {
-                spec_id: manifest.partition_spec_id,
-                sequence_number: sequence_number.unwrap_or_default(),
-                file,
-            });
-        }
-    }
-    // Only deletes need the numbers.
-    if let Some(path) = unnumbered.filter(|_| !deletes.is_empty()) {
-        return Err(ConnectorError::ReadError(format!(
-            "Iceberg table {table_name}: the manifest gives no sequence number for '{path}', \
-             so which delete files apply is unknown"
-        )));
-    }
-    debug!(
-        table = table_name,
-        snapshot_id,
-        files = data.len(),
-        delete_files = deletes.len(),
-        "planned Iceberg scan"
-    );
-    ScanPlan::new(metadata, table_name, data, deletes)
-}
-
 /// Build the data source for an Iceberg table from the properties
-/// produced by [`crate::IcebergTableProvider`]: loads the metadata, plans
-/// the pinned snapshot, and returns an [`IcebergDataSource`].
+/// produced by [`crate::IcebergTableProvider`]: loads the metadata and the
+/// manifest list of the pinned snapshot, and returns an [`IcebergDataSource`].
 pub async fn create_data_source(
     storage: &Arc<StorageRegistry>,
     table: &TableReference,
@@ -188,15 +103,23 @@ pub async fn create_data_source(
         })?),
         None => metadata.current_snapshot_id,
     };
-    let plan = match snapshot_id {
-        Some(id) => plan_files(storage, &metadata, id, &table.to_string()).await?,
-        None => ScanPlan::default(),
-    };
-    let mut ds = IcebergDataSource::new(storage.clone(), &metadata, plan);
+    let metadata = Arc::new(metadata);
+    let files = SnapshotFiles::open(
+        storage.clone(),
+        metadata.clone(),
+        snapshot_id,
+        table.to_string(),
+    )
+    .await?;
     // Same partitions on every node (#157).
-    ds.splits_per_file =
-        parquet_scan::splits_per_file(ds.files.len(), parquet_scan::scan_parallelism(properties));
-    Ok(Arc::new(ds))
+    let splits_per_file =
+        parquet_scan::splits_per_file(files.len(), parquet_scan::scan_parallelism(properties));
+    Ok(Arc::new(IcebergDataSource::new(
+        storage.clone(),
+        metadata,
+        files,
+        splits_per_file,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -212,20 +135,20 @@ pub struct IcebergDataSource {
     field_ids: Vec<i32>,
     /// Name → field ID fallback for files written without field IDs.
     name_mapping: HashMap<String, i32>,
-    files: Vec<ScanFile>,
-    /// Shared by every partition of the scan.
-    deletes: Deletes,
-    /// Partition specs of the files, by ID.
-    partition_specs: HashMap<i32, Vec<PartitionField>>,
+    files: SnapshotFiles,
+    metadata: Arc<TableMetadata>,
     /// Files the filters ruled out so far, for the `arneb::profile` event.
     skipped: Vec<AtomicBool>,
     splits_per_file: usize,
 }
 
 impl IcebergDataSource {
-    /// Build a data source from a planned scan.
-    pub fn new(storage: Arc<StorageRegistry>, metadata: &TableMetadata, plan: ScanPlan) -> Self {
-        let ScanPlan { files, deletes } = plan;
+    fn new(
+        storage: Arc<StorageRegistry>,
+        metadata: Arc<TableMetadata>,
+        files: SnapshotFiles,
+        splits_per_file: usize,
+    ) -> Self {
         let (field_ids, columns) = metadata.current_schema.to_columns().0.into_iter().unzip();
         let mut name_mapping = metadata.name_mapping();
         if name_mapping.is_empty() {
@@ -236,16 +159,12 @@ impl IcebergDataSource {
         }
         Self {
             storage,
-            deletes,
-            partition_specs: metadata.partition_specs.clone(),
-            skipped: files.iter().map(|_| AtomicBool::new(false)).collect(),
+            metadata,
+            skipped: (0..files.len()).map(|_| AtomicBool::new(false)).collect(),
             columns,
             field_ids,
             name_mapping,
-            splits_per_file: parquet_scan::splits_per_file(
-                files.len(),
-                parquet_scan::local_scan_parallelism(),
-            ),
+            splits_per_file,
             files,
         }
     }
@@ -271,6 +190,8 @@ impl Drop for IcebergDataSource {
                 op = "IcebergScan",
                 files = self.files.len(),
                 skipped_files = skipped,
+                manifests = self.files.manifest_count(),
+                skipped_manifests = self.files.skipped_manifests(),
                 "files the filters ruled out were not opened"
             );
         }
@@ -338,7 +259,7 @@ impl DataSource for IcebergDataSource {
                 .collect::<Vec<_>>(),
         ));
 
-        if self.files.is_empty() {
+        if self.files.len() == 0 {
             return Ok(stream_from_batches(output_schema, vec![]));
         }
         let (file_idx, split_idx) = parquet_scan::split_index(
@@ -347,8 +268,6 @@ impl DataSource for IcebergDataSource {
             self.files.len(),
             self.splits_per_file,
         )?;
-        let file = &self.files[file_idx];
-        let uri = &file.uri;
 
         // The scan keeps the partition, empty, so every node numbers them
         // alike.
@@ -356,12 +275,33 @@ impl DataSource for IcebergDataSource {
             let id = *self.field_ids.get(index)?;
             Some((id, self.columns[index].data_type.clone()))
         };
-        let spec = self.partition_specs.get(&file.contents.spec_id);
-        let spec = spec.map_or(&[][..], Vec::as_slice);
-        if file.contents.rule_out(ctx, &column, spec) {
-            debug!(path = %uri, split_idx, "skipped file: ruled out by its manifest entry");
+        let spec_of = |id: i32| {
+            let spec = self.metadata.partition_specs.get(&id);
+            spec.map_or(&[][..], Vec::as_slice)
+        };
+        let skip = || {
             self.skipped[file_idx].store(true, Ordering::Relaxed);
-            return Ok(stream_from_batches(output_schema, vec![]));
+            Ok(stream_from_batches(output_schema.clone(), vec![]))
+        };
+        let rule_out =
+            |m: &ManifestFile| manifest_ruled_out(m, ctx, &column, spec_of(m.partition_spec_id));
+        let planned = self.files.file(file_idx, &rule_out).await;
+        let planned = planned.map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
+        let Some(planned) = planned else {
+            debug!(
+                file_idx,
+                split_idx, "skipped file: its manifest is ruled out"
+            );
+            return skip();
+        };
+        let file = planned.file();
+        let uri = &file.uri;
+        if file
+            .contents
+            .rule_out(ctx, &column, spec_of(file.contents.spec_id))
+        {
+            debug!(path = %uri, split_idx, "skipped file: ruled out by its manifest entry");
+            return skip();
         }
 
         let reader = DeleteReader {
@@ -369,8 +309,8 @@ impl DataSource for IcebergDataSource {
             name_mapping: &self.name_mapping,
             pool: &ctx.memory_pool,
         };
-        let deleted_rows = self.deletes.positions(reader, file).await?;
-        let mut equality = self.deletes.equality(reader, file).await?;
+        let deleted_rows = planned.deletes().positions(reader, file).await?;
+        let mut equality = planned.deletes().equality(reader, file).await?;
         let (store, path) = resolve(&self.storage, uri)
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
         let builder = parquet_scan::open_parquet_builder(&store, &path).await?;

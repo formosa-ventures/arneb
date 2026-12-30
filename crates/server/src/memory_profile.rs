@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use arneb_common::memory_profile::live_bytes_snapshot;
 use arneb_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryProfileSnapshot};
@@ -218,6 +218,7 @@ struct JemallocMemoryStats {
 
 #[cfg(not(target_env = "msvc"))]
 fn jemalloc_memory_stats() -> Option<JemallocMemoryStats> {
+    use std::sync::OnceLock;
     use tikv_jemalloc_ctl::{epoch, stats};
 
     #[derive(Copy, Clone)]

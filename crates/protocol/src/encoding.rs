@@ -26,6 +26,7 @@ pub fn datatype_to_pg_type(dt: &DataType) -> Type {
         DataType::Decimal128 { .. } => Type::NUMERIC,
         DataType::Utf8 | DataType::LargeUtf8 => Type::VARCHAR,
         DataType::Char(_) => Type::BPCHAR,
+        DataType::Json => Type::JSON,
         DataType::Binary => Type::BYTEA,
         DataType::Date32 => Type::DATE,
         DataType::Timestamp { .. } => Type::TIMESTAMP,
@@ -107,7 +108,7 @@ pub(crate) fn rebuild_field(f: &FieldInfo, datatype: Type, format: FieldFormat) 
     .with_type_modifier(f.type_modifier())
 }
 
-/// Restore described binary types and integer widths lost when a bound
+/// Restore described binary and numeric types lost when a bound
 /// parameter is planned as a BIGINT literal or an untyped NULL.
 ///
 /// A statement with `$N` placeholders is described before its parameters
@@ -127,8 +128,11 @@ pub fn with_described_types(fields: Vec<FieldInfo>, described: &[FieldInfo]) -> 
         .map(|(f, d)| {
             let integer = matches!(*d.datatype(), Type::INT2 | Type::INT4 | Type::INT8)
                 && matches!(*f.datatype(), Type::INT8 | Type::TEXT);
+            let numeric_null = *d.datatype() == Type::NUMERIC && *f.datatype() == Type::TEXT;
 
-            if f.datatype() != d.datatype() && (f.format() == FieldFormat::Binary || integer) {
+            if f.datatype() != d.datatype()
+                && (f.format() == FieldFormat::Binary || integer || numeric_null)
+            {
                 rebuild_field(&f, d.datatype().clone(), f.format())
             } else {
                 f
@@ -515,8 +519,8 @@ fn binary_supported(ty: &Type, dt: &arrow_types::DataType) -> bool {
         };
     }
     // OIDs: 16 bool, 21 int2, 23 int4, 20 int8, 700 float4, 701 float8,
-    // 1700 numeric, 25 text, 1043 varchar, 1042 bpchar, 19 name, 17 bytea,
-    // 1082 date, 1114 timestamp, 1184 timestamptz.
+    // 1700 numeric, 25 text, 1043 varchar, 1042 bpchar, 19 name, 114 json,
+    // 17 bytea, 1082 date, 1114 timestamp, 1184 timestamptz.
     match ty.oid() {
         16 => matches!(dt, A::Boolean),
         20 | 21 | 23 => matches!(dt, A::Int8 | A::Int16 | A::Int32 | A::Int64),
@@ -534,7 +538,7 @@ fn binary_supported(ty: &Type, dt: &arrow_types::DataType) -> bool {
         ),
         // Text types: the binary form is the text form's UTF-8 bytes (an
         // array value's `{...}` literal included).
-        25 | 1043 | 1042 | 19 => true,
+        25 | 1043 | 1042 | 19 | 114 => true,
         17 => matches!(dt, A::Binary | A::LargeBinary),
         1082 => matches!(dt, A::Date32),
         1114 | 1184 => matches!(dt, A::Timestamp(..)),

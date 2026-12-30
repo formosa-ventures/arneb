@@ -6,6 +6,7 @@
 
 pub mod array_text;
 pub mod catalog_version;
+pub mod comparison;
 pub mod config;
 pub mod diagnostic;
 pub mod dialect;
@@ -13,6 +14,7 @@ pub mod domain;
 pub mod duration;
 pub mod dynamic_filter;
 pub mod error;
+pub mod float_zero;
 pub mod identifiers;
 pub mod inflight_budget;
 pub mod like_pattern;

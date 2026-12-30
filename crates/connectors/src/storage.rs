@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use object_store::aws::AmazonS3Builder;
@@ -146,6 +146,17 @@ impl std::fmt::Display for StorageScheme {
     }
 }
 
+impl StorageScheme {
+    /// Whether `c` separates the names in a path of this scheme: `/`, and in
+    /// a local path on Windows also `\`.
+    pub(crate) fn separates(&self, c: char) -> bool {
+        match self {
+            StorageScheme::Local => std::path::is_separator(c),
+            _ => c == '/',
+        }
+    }
+}
+
 impl StorageUri {
     /// Parse a URI string into a `StorageUri`.
     ///
@@ -157,14 +168,17 @@ impl StorageUri {
     /// - `az://container/path` → Azure
     /// - `file:///path/to/file` → Local
     /// - `/path/to/file` or `relative/path` → Local
+    /// - on Windows, `C:\dir\file`, `C:/dir/file`, `\\?\C:\dir\file` and
+    ///   `file:///C:/dir/file` → Local
     ///
     /// This is the one place that decides what a path opens. In an object
     /// store, the path is the object's key, literally: `%2F` in it is those
     /// three characters. Empty segments do not count. A local path is the
     /// file the system finds by it: a relative one starts in the current
-    /// directory, and `..` after a symlink goes up from where that leads. A
-    /// path that names nothing (`..` after a missing directory, or in a key)
-    /// is an error.
+    /// directory, and `..` after a symlink goes up from where that leads (on
+    /// Windows, from the symlink). A path that names nothing (`..` after a
+    /// missing directory, or in a key) is an error, and so is one without a
+    /// drive on Windows (a network share).
     pub fn parse(uri: &str) -> Result<Self, ConnectorError> {
         let (scheme, bucket, path) = split_uri(uri);
         let object = match scheme {
@@ -183,7 +197,7 @@ impl StorageUri {
     }
 
     /// Get the object store path for this URI. The local store is rooted at
-    /// `/`.
+    /// `/`; on Windows its first name is the drive (`C:/dir/file`).
     pub fn object_path(&self) -> ObjectPath {
         self.object.clone()
     }
@@ -192,9 +206,15 @@ impl StorageUri {
     /// object store.
     pub fn local_file(&self) -> Option<PathBuf> {
         match self.scheme {
-            StorageScheme::Local => Some(PathBuf::from(format!("/{}", self.object))),
+            StorageScheme::Local => Some(PathBuf::from(local_path(&self.object))),
             _ => None,
         }
+    }
+
+    /// Whether this is a whole drive on Windows, which the local store cannot
+    /// list: it takes `C:` for the current directory of that drive.
+    pub(crate) fn is_drive(&self) -> bool {
+        self.scheme == StorageScheme::Local && is_drive(&self.object)
     }
 
     /// The same file or object, by where its path leads: with every symlink
@@ -254,7 +274,24 @@ pub(crate) fn split_uri(uri: &str) -> (StorageScheme, &str, &str) {
     } else {
         // A local path, with or without `file://`.
         let path = uri.strip_prefix("file://").unwrap_or(uri);
-        (StorageScheme::Local, "", path)
+        (StorageScheme::Local, "", from_drive(path))
+    }
+}
+
+/// On Windows, the local path `path` from its drive on: `C:/dir` for
+/// `/C:/dir` (what `file:///C:/dir` leaves) and `C:\dir` for `\\?\C:\dir`
+/// (what `std::fs::canonicalize` answers). Any other path is unchanged.
+fn from_drive(path: &str) -> &str {
+    if !cfg!(windows) {
+        return path;
+    }
+    let rest = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix('/'))
+        .unwrap_or(path);
+    match rest.as_bytes() {
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => rest,
+        _ => path,
     }
 }
 
@@ -275,11 +312,41 @@ fn literal_object(key: &str) -> Result<ObjectPath, String> {
 }
 
 /// The object that `file`, absolute and without `..`, is in the local store.
+/// On Windows, where the path starts with a prefix, that is `C:/dir/file`.
 fn local_object(file: &Path) -> Result<ObjectPath, String> {
-    match file.to_str() {
-        Some(path) => literal_object(path),
-        None => Err(format!("{} is not valid UTF-8", file.display())),
+    let Some(path) = file.to_str() else {
+        return Err(format!("{} is not valid UTF-8", file.display()));
+    };
+    let Some(Component::Prefix(prefix)) = file.components().next() else {
+        return literal_object(path);
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            let names = path[prefix.as_os_str().len()..].replace('\\', "/");
+            literal_object(&format!("{}:{names}", char::from(letter)))
+        }
+        _ => Err(
+            "a path needs a drive, as in C:\\data: map the network share to one, or copy \
+             the files"
+                .to_string(),
+        ),
     }
+}
+
+/// The path by which the system finds `object` of the local store.
+pub(crate) fn local_path(object: &ObjectPath) -> String {
+    if is_drive(object) {
+        // `C:` alone is the current directory of that drive.
+        format!("{object}/")
+    } else if cfg!(windows) {
+        object.to_string()
+    } else {
+        format!("/{object}")
+    }
+}
+
+fn is_drive(object: &ObjectPath) -> bool {
+    cfg!(windows) && object.parts().count() == 1
 }
 
 /// The file that the system finds by the local path `path`, absolute and
@@ -289,6 +356,13 @@ fn local_object(file: &Path) -> Result<ObjectPath, String> {
 /// file.
 fn resolve_local(path: &str) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
+    if cfg!(windows) {
+        // Before the system looks for anything, which would ask the server
+        // of a network share.
+        local_object(&absolute).map_err(io::Error::other)?;
+        check_directories(path, &absolute)?;
+        return Ok(absolute);
+    }
     if path.ends_with(['/', '.']) {
         // The system finds no file by `file/` or `file/.`.
         match std::fs::metadata(path) {
@@ -306,11 +380,44 @@ fn resolve_local(path: &str) -> io::Result<PathBuf> {
     Ok(file)
 }
 
+/// Windows takes `..` away before it looks for a file, whatever stands before
+/// it. Fails, as other systems do, unless what stands before each `..` in
+/// `path` is a directory, and what stands before a `/` at its end is not a
+/// file. `absolute` is `path` made absolute.
+fn check_directories(path: &str, absolute: &Path) -> io::Result<()> {
+    let mut before = PathBuf::new();
+    for part in Path::new(path).components() {
+        if part == Component::ParentDir
+            && !before.as_os_str().is_empty()
+            && !std::fs::metadata(&before)?.is_dir()
+        {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        before.push(part);
+    }
+    // Put together again, it has no `/` at its end.
+    let file: PathBuf = absolute.components().collect();
+    if path.ends_with(std::path::is_separator) && file.is_file() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(())
+}
+
 /// `std::fs::canonicalize`, for a path the system finds: on macOS alone, it
-/// also takes `file/..`.
+/// also takes `file/..`. On Windows, a path on a network drive keeps its
+/// drive, where the system answers with the share.
 fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     std::fs::metadata(path)?;
-    std::fs::canonicalize(path)
+    let found = std::fs::canonicalize(path)?;
+    if let Some(Component::Prefix(drive)) = path.components().next() {
+        if local_object(&found).is_err() {
+            let drive = Path::new(drive.as_os_str()).join(std::path::MAIN_SEPARATOR_STR);
+            if let Ok(names) = found.strip_prefix(std::fs::canonicalize(&drive)?) {
+                return Ok(drive.join(names));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Where the absolute path `path` leads once every symlink is followed. A
@@ -318,7 +425,7 @@ fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 /// path before it leads; a symlink to such a name leads to it, as it does for
 /// the system.
 fn where_symlinks_lead(mut path: PathBuf) -> io::Result<PathBuf> {
-    use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    use io::ErrorKind::{InvalidFilename, NotADirectory, NotFound, PermissionDenied};
     let mut kept = Vec::new();
     loop {
         let error = match canonicalize(&path) {
@@ -328,7 +435,10 @@ fn where_symlinks_lead(mut path: PathBuf) -> io::Result<PathBuf> {
             }
             Err(e) => e,
         };
-        if !matches!(error.kind(), NotFound | NotADirectory | PermissionDenied) {
+        // On Windows, `*` and `?` cannot be in a name.
+        let unknown = matches!(error.kind(), NotFound | NotADirectory | PermissionDenied)
+            || (cfg!(windows) && error.kind() == InvalidFilename);
+        if !unknown {
             // Symlinks that go round, a path that is too long.
             return Err(error);
         }
@@ -640,24 +750,94 @@ mod tests {
             "t/a~b/{x}/c#d/100%/e.parquet",
             "t/\u{53f0}\u{5317}/\u{e9}t\u{e9} 1.parquet",
         ] {
-            for uri in [
+            let mut uris = vec![
                 format!("s3://b/{path}"),
                 format!("s3a://b/{path}"),
                 format!("gs://b/{path}"),
                 format!("az://b/{path}"),
                 format!("abfss://b@account.dfs.core.windows.net/{path}"),
-                format!("file:///{path}"),
-                format!("/{path}"),
-            ] {
+            ];
+            if cfg!(unix) {
+                uris.extend([format!("file:///{path}"), format!("/{path}")]);
+            }
+            for uri in uris {
                 let parsed = StorageUri::parse(&uri).unwrap();
                 assert_eq!(parsed.object_path().as_ref(), path, "{uri}");
             }
         }
         // Empty segments still do not count.
         for uri in ["s3://b/t//a.parquet", "//t///a.parquet"] {
+            if cfg!(windows) && uri.starts_with('/') {
+                continue; // A network share there.
+            }
             let parsed = StorageUri::parse(uri).unwrap();
             assert_eq!(parsed.object_path().as_ref(), "t/a.parquet", "{uri}");
         }
+    }
+
+    /// Every way to write a path on Windows names the one file, which the
+    /// local store knows by its drive, in upper case, and with `/`.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_the_file_the_system_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a b.csv"), "x").unwrap();
+        // `\\?\C:\...`, with short names (`RUNNER~1`) written out.
+        let verbatim = std::fs::canonicalize(dir.path()).unwrap();
+        let verbatim = verbatim.to_str().unwrap();
+        let plain = verbatim.strip_prefix(r"\\?\").unwrap();
+        let slashes = plain.replace('\\', "/");
+        let lower = plain[..1].to_ascii_lowercase() + &plain[1..];
+        for path in [
+            format!(r"{plain}\a b.csv"),
+            format!("{slashes}/a b.csv"),
+            format!(r"{slashes}\a b.csv"),
+            format!(r"{lower}\a b.csv"),
+            format!(r"{verbatim}\a b.csv"),
+            format!(r"{plain}\.\sub\..\\a b.csv"),
+            format!("file:///{slashes}/a b.csv"),
+            format!("file:///{slashes}/sub/../a b.csv"),
+        ] {
+            let uri = StorageUri::parse(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(uri.scheme, StorageScheme::Local, "{path}");
+            assert_eq!(
+                uri.object_path().as_ref(),
+                format!("{slashes}/a b.csv"),
+                "{path}"
+            );
+            assert_eq!(
+                uri.local_file(),
+                Some(PathBuf::from(format!(r"{plain}\a b.csv"))),
+                "{path}"
+            );
+            let followed = uri.follow_symlinks().unwrap();
+            assert_eq!(
+                followed.object_path().as_ref(),
+                format!("{slashes}/a b.csv"),
+                "{path}"
+            );
+        }
+
+        // A relative path starts in the working directory.
+        let here = std::env::current_dir().unwrap();
+        let here = here.to_str().unwrap();
+        let here = here.strip_prefix(r"\\?\").unwrap_or(here);
+        for path in [
+            r"no such dir\x.csv",
+            "no such dir/x.csv",
+            r".\no such dir\x.csv",
+        ] {
+            assert_eq!(
+                StorageUri::parse(path).unwrap().local_file(),
+                Some(PathBuf::from(format!(r"{here}\no such dir\x.csv"))),
+                "{path}"
+            );
+        }
+
+        // A share has no drive for the local store to name it by.
+        let error = StorageUri::parse(r"\\server\share\x.csv").unwrap_err();
+        assert!(error.to_string().contains("drive"), "{error}");
     }
 
     #[test]

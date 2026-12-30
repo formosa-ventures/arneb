@@ -37,6 +37,7 @@ pub mod decorrelate_exists;
 pub mod eager_aggregation;
 pub mod inner_join_below_left_join;
 pub mod join_reorder;
+pub(crate) mod json;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
 pub mod narrow_keys;
@@ -50,6 +51,7 @@ pub mod semi_join_reduction;
 pub mod semi_join_to_inner;
 mod timestamp_units;
 pub mod type_coercion;
+pub mod volatile_keys;
 
 pub use assign_dynamic_filter_ids::AssignDynamicFilterIds;
 pub use correlated_exists_to_leftjoin::CorrelatedExistsToLeftJoin;
@@ -69,6 +71,7 @@ pub use semi_join_dedup::SemiJoinDedupBuild;
 pub use semi_join_reduction::SemiJoinReduction;
 pub use semi_join_to_inner::SemiJoinToInnerJoin;
 pub use type_coercion::TypeCoercion;
+pub use volatile_keys::VolatileKeys;
 
 #[cfg(test)]
 mod hint_tests {
@@ -517,7 +520,7 @@ pub(crate) fn function_return_type(
     schema: &[ColumnInfo],
 ) -> Option<DataType> {
     match name.to_uppercase().as_str() {
-        "COUNT" => Some(DataType::Int64),
+        "COUNT" | "APPROX_DISTINCT" => Some(DataType::Int64),
         // Trino result types. The accumulators in
         // `crates/execution/src/aggregate.rs` MUST produce exactly these
         // (enforced by `planner_and_accumulator_types_agree` there):
@@ -547,10 +550,15 @@ pub(crate) fn function_return_type(
                 _ => DataType::Float64,
             })
             .or(Some(DataType::Float64)),
-        "MIN" | "MAX" => args.first().and_then(|a| plan_expr_type(a, schema)),
+        "MIN" | "MAX" | "MAX_BY" | "MIN_BY" | "ARBITRARY" | "ANY_VALUE" => {
+            args.first().and_then(|a| plan_expr_type(a, schema))
+        }
         "BOOL_OR" | "BOOL_AND" => Some(DataType::Boolean),
         // Planted by the fragmenter's split of a DECIMAL AVG: the sum's type.
         "__DECIMAL_AVG" => args.first().and_then(|a| plan_expr_type(a, schema)),
+        // Planted by the fragmenter's split of an `approx_distinct`.
+        "__APPROX_SET" | "__APPROX_SET_MERGE" => Some(DataType::Binary),
+        "__APPROX_SET_CARDINALITY" => Some(DataType::Int64),
         // Planted by SELECT-list subquery decorrelation: returns its value.
         "__SINGLE_ROW_CHECK" => args.get(1).and_then(|a| plan_expr_type(a, schema)),
         "ARRAY_AGG" => args
@@ -562,6 +570,14 @@ pub(crate) fn function_return_type(
         }
         // `percentile_*(f, x)`: DOUBLE, or the type of the WITHIN GROUP key.
         "PERCENTILE_CONT" => Some(DataType::Float64),
+        // As in Trino, which has no DECIMAL form and takes it as REAL.
+        "APPROX_PERCENTILE" => match args.first().and_then(|a| plan_expr_type(a, schema)) {
+            Some(DataType::Float64) => Some(DataType::Float64),
+            Some(DataType::Float32 | DataType::Decimal128 { .. } | DataType::Decimal64 { .. }) => {
+                Some(DataType::Float32)
+            }
+            _ => Some(DataType::Int64),
+        },
         "PERCENTILE_DISC" => args.get(1).and_then(|a| plan_expr_type(a, schema)),
 
         // Scalar built-ins. Return types here MUST match the
@@ -632,7 +648,15 @@ pub(crate) fn function_return_type(
         | "PG_GET_INDEXDEF"
         | "PG_GET_SERIAL_SEQUENCE"
         | "JSON_BUILD_OBJECT"
+        | "ARRAY_JOIN"
+        | "JSON_EXTRACT_SCALAR"
+        | "JSON_FORMAT"
+        | "__JSON_KEY"
+        | "__JSON_TO_VARCHAR"
+        | "__JSON_TO_DECIMAL_TEXT"
+        | "__JSON_TO_DATE_TEXT"
         | "FORMAT"
+        | "VERSION"
         | "CURRENT_SETTING"
         | "__REGCLASS_NAME" => Some(DataType::Utf8),
         "PG_TABLE_IS_VISIBLE"
@@ -640,6 +664,10 @@ pub(crate) fn function_return_type(
         | "PG_COLLATION_IS_VISIBLE"
         | "__HAS_PRIVILEGE" => Some(DataType::Boolean),
         "TO_REGTYPE" | "__REGCLASS_OID" => Some(DataType::Int64),
+        "JSON_EXTRACT" | "__JSON_EXTRACT" | "JSON_PARSE" => Some(DataType::Json),
+        "__JSON_TO_BIGINT" => Some(DataType::Int64),
+        "__JSON_TO_DOUBLE" => Some(DataType::Float64),
+        "__JSON_TO_BOOLEAN" => Some(DataType::Boolean),
         "CURRENT_SCHEMAS" => Some(DataType::List(Box::new(DataType::Utf8))),
 
         // Math — Trino types these as the input type: an integer keeps
@@ -1074,6 +1102,8 @@ impl Analyzer {
             // in A1.6); presence of annotations alone must not affect
             // results — trino-diff verifies this.
             Box::new(AssignDynamicFilterIds::new()),
+            // Runs last: a pass after it could put a call back into the key.
+            Box::new(VolatileKeys::new()),
         ];
         if narrow_keys_enabled() {
             passes.insert(2, Box::new(NarrowKeys::new()));

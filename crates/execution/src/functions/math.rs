@@ -14,6 +14,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Decimal128Type, Float64Type, I
 use super::args::{check_arity, float64, int64, invalid};
 use super::registry::ScalarFunction;
 use crate::aggregate::div_round_half_up;
+use crate::approx_distinct::Sketch;
 use crate::expression::evaluate_binary_op;
 
 /// Return all built-in math functions.
@@ -57,24 +58,8 @@ pub(crate) fn all_math_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(TruncateFunction),
         Arc::new(RandomFunction),
         Arc::new(DecimalAvgFunction),
+        Arc::new(ApproxSetCardinality),
     ]
-}
-
-fn as_f64_array(arr: &ArrayRef) -> Result<Float64Array, ExecutionError> {
-    // Try to cast to Float64 for uniform handling
-    match arr.data_type() {
-        ArrowDataType::Float64 => Ok(arr.as_any().downcast_ref::<Float64Array>().unwrap().clone()),
-        _ => {
-            let casted = arrow::compute::cast(arr, &ArrowDataType::Float64).map_err(|e| {
-                ExecutionError::InvalidOperation(format!("cannot cast to Float64: {e}"))
-            })?;
-            Ok(casted
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap()
-                .clone())
-        }
-    }
 }
 
 fn is_integer_arrow(dt: &ArrowDataType) -> bool {
@@ -579,6 +564,38 @@ impl ScalarFunction for DecimalAvgFunction {
     }
 }
 
+/// `__approx_set_cardinality(sketch)`: internal, planted by the fragmenter
+/// when it splits an `approx_distinct`. A group without values has no sketch
+/// and counts 0.
+#[derive(Debug)]
+struct ApproxSetCardinality;
+
+impl ScalarFunction for ApproxSetCardinality {
+    fn name(&self) -> &str {
+        "__APPROX_SET_CARDINALITY"
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Int64)
+    }
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("__approx_set_cardinality", args, 1, 1)?;
+        if *args[0].data_type() == ArrowDataType::Null {
+            return Ok(Arc::new(Int64Array::from(vec![0; args[0].len()])));
+        }
+        let sketches = args[0]
+            .as_binary_opt::<i32>()
+            .ok_or_else(|| invalid("__approx_set_cardinality requires a sketch"))?;
+        let counts = sketches
+            .iter()
+            .map(|sketch| match sketch {
+                Some(bytes) => Sketch::from_bytes(bytes).map(|s| s.cardinality()),
+                None => Ok(0),
+            })
+            .collect::<Result<Vec<i64>, _>>()?;
+        Ok(Arc::new(Int64Array::from(counts)))
+    }
+}
+
 // -- ABS --
 
 #[derive(Debug)]
@@ -605,7 +622,7 @@ impl ScalarFunction for AbsFunction {
         if let Some(out) = integer_abs(&args[0])? {
             return Ok(out);
         }
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.abs())).collect();
         Ok(Arc::new(result))
     }
@@ -728,7 +745,7 @@ impl ScalarFunction for RoundFunction {
             return Ok(Arc::new(result));
         }
 
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
 
         let result: Float64Array = (0..arr.len())
             .map(|i| {
@@ -772,7 +789,7 @@ impl ScalarFunction for CeilFunction {
         if let Some(out) = decimal_ceil_floor(&args[0], true)? {
             return Ok(out);
         }
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.ceil())).collect();
         Ok(Arc::new(result))
     }
@@ -802,7 +819,7 @@ impl ScalarFunction for FloorFunction {
         if let Some(out) = decimal_ceil_floor(&args[0], false)? {
             return Ok(out);
         }
-        let arr = as_f64_array(&args[0])?;
+        let arr = float64(&args[0], self.name())?;
         let result: Float64Array = arr.iter().map(|v| v.map(|x| x.floor())).collect();
         Ok(Arc::new(result))
     }
@@ -852,8 +869,8 @@ impl ScalarFunction for PowerFunction {
                 "POWER requires 2 arguments".to_string(),
             ));
         }
-        let base = as_f64_array(&args[0])?;
-        let exp = as_f64_array(&args[1])?;
+        let base = float64(&args[0], self.name())?;
+        let exp = float64(&args[1], self.name())?;
         let result: Float64Array = (0..base.len())
             .map(|i| {
                 if base.is_null(i) || exp.is_null(i) {

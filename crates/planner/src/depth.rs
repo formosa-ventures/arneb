@@ -12,7 +12,7 @@
 use arneb_common::error::PlanError;
 
 use crate::explain::plan_children;
-use crate::plan::{JoinCondition, LogicalPlan, PlanExpr, SortExpr};
+use crate::plan::{LogicalPlan, PlanExpr};
 
 /// How many levels of operators a plan may have, over the subqueries in its
 /// expressions too. The passes that run on it add a few per level.
@@ -86,7 +86,7 @@ impl PlanSize {
                 _ => {}
             }
             plans.extend(plan_children(plan).into_iter().map(|p| (p, level + 1)));
-            push_exprs(plan, &mut exprs);
+            exprs.extend(plan.own_exprs());
             while let Some(expr) = exprs.pop() {
                 size.nodes += 1;
                 if let PlanExpr::ScalarSubquery { subplan, .. } = expr {
@@ -96,83 +96,6 @@ impl PlanSize {
             }
         }
         size
-    }
-}
-
-/// Appends the expressions `plan` itself evaluates.
-fn push_exprs<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a PlanExpr>) {
-    use LogicalPlan as L;
-    let keys = |order_by: &'a [SortExpr]| order_by.iter().map(|key| &key.expr);
-    match plan {
-        L::Projection { exprs, .. } => out.extend(exprs),
-        L::Filter { predicate, .. } => out.push(predicate),
-        L::Join {
-            condition: JoinCondition::On(on),
-            ..
-        } => out.push(on),
-        L::SemiJoin {
-            left_key,
-            right_key,
-            residual,
-            ..
-        }
-        | L::AntiJoin {
-            left_key,
-            right_key,
-            residual,
-            ..
-        } => {
-            out.extend([left_key, right_key]);
-            out.extend(residual);
-        }
-        L::Aggregate {
-            group_by,
-            aggr_exprs,
-            ..
-        }
-        | L::RollupAggregate {
-            group_by,
-            aggr_exprs,
-            ..
-        }
-        | L::PartialAggregate {
-            group_by,
-            aggr_exprs,
-            ..
-        }
-        | L::FinalAggregate {
-            group_by,
-            aggr_exprs,
-            ..
-        } => out.extend(group_by.iter().chain(aggr_exprs)),
-        L::Sort { order_by, .. } => out.extend(keys(order_by)),
-        L::Window { functions, .. } => {
-            for function in functions {
-                out.extend(function.args.iter().chain(&function.partition_by));
-                out.extend(keys(&function.order_by));
-            }
-        }
-        L::ProjectSet { srfs, .. } => out.extend(srfs.iter().map(|(_, expr)| expr)),
-        L::TableScan { .. }
-        | L::Join { .. }
-        | L::Limit { .. }
-        | L::Explain { .. }
-        | L::ExchangeNode { .. }
-        | L::ScalarSubquery { .. }
-        | L::UnionAll { .. }
-        | L::Distinct { .. }
-        | L::Intersect { .. }
-        | L::Except { .. }
-        | L::CreateTable { .. }
-        | L::DropTable { .. }
-        | L::CreateTableAsSelect { .. }
-        | L::InsertInto { .. }
-        | L::DeleteFrom { .. }
-        | L::CreateView { .. }
-        | L::DropView { .. }
-        | L::AssignUniqueId { .. }
-        | L::OneRow
-        | L::EmptyRelation { .. } => {}
     }
 }
 

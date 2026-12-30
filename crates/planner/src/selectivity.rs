@@ -467,6 +467,11 @@ fn is_aggregate_function_call(expr: &PlanExpr) -> bool {
                 | "BOOL_OR"
                 | "BOOL_AND"
                 | "ARRAY_AGG"
+                | "MAX_BY"
+                | "MIN_BY"
+                | "ARBITRARY"
+                | "ANY_VALUE"
+                | "APPROX_PERCENTILE"
                 | "PERCENTILE_CONT"
                 | "PERCENTILE_DISC"
                 | "STDDEV_SAMP"
@@ -475,6 +480,7 @@ fn is_aggregate_function_call(expr: &PlanExpr) -> bool {
                 | "VAR_SAMP"
                 | "VARIANCE"
                 | "VAR_POP"
+                | "APPROX_DISTINCT"
         ),
         PlanExpr::Cast { expr, .. } => is_aggregate_function_call(expr),
         PlanExpr::BinaryOp { left, right, .. } => {

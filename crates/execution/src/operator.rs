@@ -37,12 +37,15 @@ use crate::agg_output::{
 };
 use crate::agg_resident_spill::{Finish, ResidentGroups};
 use crate::aggregate::{self, Accumulator, GroupedAccumulator};
+use crate::approx_distinct;
+use crate::approx_percentile;
 use crate::datasource::DataSource;
 use crate::dynamic_filter_collector::{domain_to_filter_expr, DynamicFilterCollector};
 use crate::expression;
 use crate::group_by_hash::{
     agg_presize_adaptive_enabled, group_partition_assignments, GroupByHash,
 };
+use crate::max_by;
 use crate::scan_context::{DynamicFilterDomain, ScanContext};
 use crate::sort_comparator::{evaluate_sort_key, sort_options};
 use crate::spill::PartitionedSpillWriter;
@@ -2552,8 +2555,9 @@ impl AggrInfo {
 
     /// Evaluates the aggregate's input column for `batch`. `ARRAY_AGG`
     /// receives its value and ORDER BY keys packed into one struct (see
-    /// [`aggregate::pack_array_agg_input`]); every other aggregate gets its
-    /// first argument.
+    /// [`aggregate::pack_array_agg_input`]), percentiles,
+    /// `max_by`, `min_by` and `approx_distinct(x, e)` their two arguments; every other aggregate
+    /// gets its first argument.
     fn eval_arg(&self, batch: &RecordBatch) -> Result<ArrayRef, ExecutionError> {
         if self.name.eq_ignore_ascii_case("ARRAY_AGG") {
             let value = expression::evaluate(&self.args[0], batch, None)?;
@@ -2585,7 +2589,28 @@ impl AggrInfo {
             let value = expression::evaluate(key, batch, None)?;
             return aggregate::pack_percentile_input(fraction, value, *asc);
         }
-        expression::evaluate(&self.args[0], batch, None)
+        let value = expression::evaluate(&self.args[0], batch, None)?;
+        match (self.name.to_uppercase().as_str(), self.args.get(1)) {
+            ("MAX_BY" | "MIN_BY", Some(key)) => {
+                let key = expression::evaluate(key, batch, None)?;
+                return max_by::pack_input(value, key);
+            }
+            ("APPROX_PERCENTILE", Some(fraction)) => {
+                let fraction = expression::evaluate(fraction, batch, None)?;
+                return approx_percentile::pack_input(value, fraction);
+            }
+            _ => {}
+        }
+        match self.args.get(1) {
+            // `approx_distinct(x, e)`: the value and the standard error.
+            Some(error)
+                if approx_distinct::Step::from_name(&self.name.to_uppercase()).is_some() =>
+            {
+                let error = expression::evaluate(error, batch, None)?;
+                approx_distinct::pack_input(materialize_dictionary_array(&value)?, error)
+            }
+            _ => Ok(value),
+        }
     }
 }
 
@@ -5124,6 +5149,16 @@ pub(crate) fn scalars_to_array(
                 .map(|v| match v {
                     ScalarValue::Utf8(s) => Some(s.as_str()),
                     ScalarValue::Null => None,
+                    _ => None,
+                })
+                .collect();
+            Ok(Arc::new(arr))
+        }
+        Some(ScalarValue::Binary(_)) => {
+            let arr: arrow::array::BinaryArray = values
+                .iter()
+                .map(|v| match v {
+                    ScalarValue::Binary(b) => Some(b.as_slice()),
                     _ => None,
                 })
                 .collect();

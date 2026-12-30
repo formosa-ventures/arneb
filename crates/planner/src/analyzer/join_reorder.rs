@@ -866,9 +866,14 @@ fn recurse_remap(
             None,
         ),
 
-        L::InsertInto { table, source } => (
+        L::InsertInto {
+            table,
+            planned,
+            source,
+        } => (
             L::InsertInto {
                 table,
+                planned,
                 source: Box::new(transform(*source, stats, config)),
             },
             None,
@@ -1077,8 +1082,13 @@ where
             name,
             source: Box::new(f(*source)),
         },
-        L::InsertInto { table, source } => L::InsertInto {
+        L::InsertInto {
             table,
+            planned,
+            source,
+        } => L::InsertInto {
+            table,
+            planned,
             source: Box::new(f(*source)),
         },
         L::CreateView { name, view, plan } => L::CreateView {
@@ -4697,6 +4707,7 @@ mod tests {
             }),
             Box::new(|query| LogicalPlan::InsertInto {
                 table: name(),
+                planned: Default::default(),
                 source: Box::new(query),
             }),
             Box::new(|query| LogicalPlan::CreateView {

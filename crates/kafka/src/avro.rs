@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arneb_common::types::{DataType, TimeUnit};
 use serde_json::Value as Json;
 
-use crate::value::Value;
+use crate::value::{Failure, Value};
 
 /// The largest schema read, counting a type again wherever it is used: types
 /// that use each other twice grow without limit.
@@ -542,15 +542,6 @@ enum Bytes {
     /// With at most this many digits.
     Decimal(u8),
     Uuid,
-}
-
-/// Why a message could not be read.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Failure {
-    /// The bytes are not a message of the schema.
-    Corrupt,
-    /// They are, but the table's column has no place for a value.
-    Mismatch(String),
 }
 
 fn units_per_second(unit: TimeUnit) -> i64 {

@@ -477,7 +477,7 @@
             "type": "string"
           },
           "schema_registry_url": {
-            "description": "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns.",
+            "description": "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro and Protobuf messages become columns.",
             "type": "string"
           },
           "schema_registry_user": {

@@ -10,5 +10,6 @@
 
 ## 2. Protobuf
 
-- [ ] 2.1 Schemas to columns, decoding; tests
-- [ ] 2.2 Live tests and docs
+- [x] 2.1 Schemas to columns, decoding; tests with messages written by `prost`
+- [x] 2.2 Live test and docs
+- [x] 2.3 Messages of Confluent's own producer, read on a coordinator with a worker

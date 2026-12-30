@@ -32,7 +32,9 @@ use arneb_common::error::{ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
-use arneb_connectors::scan_adapter::{adapt_batch, remap_filter, ColumnSource};
+use arneb_connectors::scan_adapter::{
+    adapt_batch, field_by_name, remap_filter, ColumnSource, ValueSource,
+};
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::ConnectorFactory;
 use arneb_delta::DeltaTables;
@@ -336,13 +338,27 @@ impl HiveDataSource {
         let sources: Vec<ColumnSource> = projection
             .iter()
             .map(|&i| match (i.checked_sub(n_data), file_root_of(i)) {
-                (Some(p), _) => ColumnSource::Constant(file.partition_values[p].clone()),
+                (Some(p), _) => Ok(ColumnSource::Constant(file.partition_values[p].clone())),
                 (None, Some(root)) => {
-                    ColumnSource::File(roots.binary_search(&root).unwrap_or_default())
+                    let at = roots.binary_search(&root).unwrap_or_default();
+                    let column = &self.column_schema[i];
+                    let table_type = ArrowDataType::from(column.data_type.clone());
+                    if !table_type.is_nested() {
+                        return Ok(ColumnSource::File(at));
+                    }
+                    let file_type = builder.schema().field(root).data_type();
+                    let source = ValueSource::new(file_type, &table_type, &field_by_name);
+                    let source = source.map_err(|e| {
+                        ExecutionError::InvalidOperation(format!(
+                            "column '{}' in '{}': {e}",
+                            column.name, file.path
+                        ))
+                    })?;
+                    Ok(ColumnSource::Nested(at, source))
                 }
-                (None, None) => ColumnSource::Null,
+                (None, None) => Ok(ColumnSource::Null),
             })
-            .collect();
+            .collect::<Result<_, ExecutionError>>()?;
         // Filters and dynamic filter domains are pushed only on columns the
         // file has with the table's type: the row-group statistics and the
         // Parquet predicates are compared with values of that type. The

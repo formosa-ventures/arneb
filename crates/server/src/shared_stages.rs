@@ -48,19 +48,30 @@ struct SharedOutput {
 impl SharedStages {
     /// The equal stages of the tree under `root`, which itself runs on the
     /// coordinator, when `workers` workers run the others.
-    pub(crate) fn find(root: &PlanFragment, workers: usize) -> Self {
+    /// Those in `writing` write their rows to files and send descriptions of
+    /// them: each has to run, as a table must not list a file twice.
+    pub(crate) fn find(root: &PlanFragment, workers: usize, writing: &HashSet<StageId>) -> Self {
         Self::find_with(
             root,
             workers,
             crate::dynamic_filter::distributed_df_enabled(),
+            writing,
         )
     }
 
-    fn find_with(root: &PlanFragment, workers: usize, dynamic_filters: bool) -> Self {
+    fn find_with(
+        root: &PlanFragment,
+        workers: usize,
+        dynamic_filters: bool,
+        writing: &HashSet<StageId>,
+    ) -> Self {
         with_planning_stack(|| {
             let mut classes = Classes::default();
             let described = classes.describe(root, dynamic_filters);
             classes.classify(described);
+            classes
+                .shareable
+                .retain(|stage, _| !writing.contains(stage));
             let mut shared = Self::default();
             shared.share(root, 1, &classes.shareable, workers, &mut HashMap::new());
             shared
@@ -547,7 +558,7 @@ mod tests {
     }
 
     fn find(root: &PlanFragment, dynamic_filters: bool) -> String {
-        SharedStages::find_with(root, 2, dynamic_filters).to_string()
+        SharedStages::find_with(root, 2, dynamic_filters, &HashSet::new()).to_string()
     }
 
     /// What two leaf stages with these plans share, without dynamic filters.
@@ -669,7 +680,7 @@ mod tests {
                 layer(40),
             ],
         );
-        let shared = SharedStages::find_with(&root, 2, false);
+        let shared = SharedStages::find_with(&root, 2, false, &HashSet::new());
         assert_eq!(shared.to_string(), "10 for 20, 40; 11 for 31");
         assert!(shared.any());
         let runs = |id| shared.runs(StageId(id));
@@ -681,6 +692,20 @@ mod tests {
         assert_eq!(shared.readers(StageId(10)), 3);
         assert_eq!(shared.readers(StageId(11)), 2);
         assert_eq!(shared.readers(StageId(32)), 1);
+    }
+
+    /// Equal stages that write files each run, and share what they read.
+    #[test]
+    fn stages_that_write_all_run() {
+        let layer = |id| reading(id, vec![stage(id + 1, scan("t"), vec![])]);
+        let root = reading(0, vec![layer(10), layer(20), layer(30)]);
+        let share = |writing: &[u32]| {
+            let writing = writing.iter().copied().map(StageId).collect();
+            SharedStages::find_with(&root, 2, false, &writing).to_string()
+        };
+        assert_eq!(share(&[]), "10 for 20, 30");
+        assert_eq!(share(&[10, 20, 30]), "11 for 21, 31");
+        assert_eq!(share(&[10]), "11 for 21; 20 for 30");
     }
 
     /// Every reader has tickets of its own: one for each partition, or for
@@ -714,11 +739,16 @@ mod tests {
         let tickets =
             |shared: &SharedStages| [11, 21, 31].map(|stage| shared.first_ticket(StageId(stage)));
 
-        let shared = SharedStages::find_with(&tree(hash(3)), 2, false);
+        let shared = SharedStages::find_with(&tree(hash(3)), 2, false, &HashSet::new());
         assert_eq!(shared.to_string(), "11 for 21, 31");
         assert_eq!(tickets(&shared), [0, 3, 6]);
 
-        let shared = SharedStages::find_with(&tree(PartitioningScheme::Broadcast), 2, false);
+        let shared = SharedStages::find_with(
+            &tree(PartitioningScheme::Broadcast),
+            2,
+            false,
+            &HashSet::new(),
+        );
         assert_eq!(shared.to_string(), "11 for 21, 31");
         assert_eq!(tickets(&shared), [0, 3, 4]);
         assert_eq!(shared.broadcast_consumers(StageId(11), 3), 5);
@@ -726,7 +756,8 @@ mod tests {
 
         // Three tasks cannot read one partition: that stays an error of its
         // own stage and is not taken for three readers.
-        let shared = SharedStages::find_with(&tree(PartitioningScheme::Single), 2, false);
+        let shared =
+            SharedStages::find_with(&tree(PartitioningScheme::Single), 2, false, &HashSet::new());
         assert_eq!(shared.to_string(), "21 for 31");
     }
 

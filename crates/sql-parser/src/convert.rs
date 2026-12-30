@@ -1485,7 +1485,7 @@ fn distinct_from(
     }
     let distinct = ast::Expr::Function {
         order_by: vec![],
-        name: "__is_distinct_from".to_string(),
+        name: ast::IS_DISTINCT_FROM.to_string(),
         args: vec![
             ast::FunctionArg::Unnamed(left),
             ast::FunctionArg::Unnamed(right),

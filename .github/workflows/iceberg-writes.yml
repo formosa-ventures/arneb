@@ -10,7 +10,10 @@ on:
     branches: [main]
     paths:
       - "crates/iceberg/**"
+      - "crates/engine/src/remote_write.rs"
       - "crates/engine/src/write_table.rs"
+      - "crates/planner/src/write_stages.rs"
+      - "crates/server/src/coordinator.rs"
       - "docker/iceberg-spark/**"
       - "docker-compose.yml"
       - "scripts/iceberg-write-smoke.py"

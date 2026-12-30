@@ -203,6 +203,9 @@ async fn a_worker_restarted_on_the_same_address_is_reached_again() {
     // The worker stops: its port and every open connection go away.
     stop.abort();
     let _ = stop.await;
+    // Aborting only schedules the proxied connections to close; let that
+    // happen, or the old worker can still answer the next call.
+    tokio::task::yield_now().await;
     let down = channels.cancel_query(&addr, QueryId::new()).await;
     assert!(down.is_err(), "a stopped worker must not ack");
     assert!(channels.is_empty(), "the failed call evicts the channel");

@@ -2,7 +2,7 @@ use arneb_common::types::{ScalarValue, TimeUnit};
 use arneb_rdbms::{Dialect, RemoteColumn};
 
 use crate::time::{civil_from_days, format_timestamp_micros};
-use crate::types::{base_type, has_exact_collation, unsupported_type};
+use crate::types::{base_type, has_exact_collation, unsupported_type, wants_cast_literal};
 
 /// MySQL SQL rendering.
 ///
@@ -57,6 +57,17 @@ impl Dialect for MysqlDialect {
                 format!("TIMESTAMP '{}'", format_timestamp_micros(micros)?)
             }
             _ => return None,
+        })
+    }
+
+    fn render_literal_for(&self, column: &RemoteColumn, value: &ScalarValue) -> Option<String> {
+        let sql = self.render_literal(value)?;
+        if !wants_cast_literal(&column.remote_type) {
+            return Some(sql);
+        }
+        Some(match sql.strip_prefix("TIMESTAMP ") {
+            Some(text) => format!("CAST({text} AS DATETIME)"),
+            None => sql,
         })
     }
 
@@ -176,6 +187,21 @@ mod tests {
             timezone: Some("UTC".into()),
         };
         assert!(render(tz).is_none());
+        // StarRocks does not parse TIMESTAMP '...'.
+        let starrocks = |value| {
+            MysqlDialect
+                .render_literal_for(&column("datetime castliteral"), &value)
+                .unwrap()
+        };
+        assert_eq!(
+            starrocks(ScalarValue::Timestamp {
+                value: 1_500_000,
+                unit: TimeUnit::Microsecond,
+                timezone: None,
+            }),
+            "CAST('1970-01-01 00:00:01.500000' AS DATETIME)"
+        );
+        assert_eq!(starrocks(ScalarValue::Date32(10471)), "DATE '1998-09-02'");
         assert!(render(ScalarValue::Boolean(true)).is_none());
         assert!(render(ScalarValue::Float64(1.5)).is_none());
     }

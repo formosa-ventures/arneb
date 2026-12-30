@@ -55,7 +55,9 @@ fn format_node(plan: &LogicalPlan, stats: &CatalogStats, depth: usize, out: &mut
 fn summarize_node(plan: &LogicalPlan) -> String {
     use LogicalPlan as L;
     match plan {
-        L::TableScan { table, .. } => format!("TableScan({})", table),
+        L::TableScan {
+            table, properties, ..
+        } => format!("TableScan({})", crate::scan_name(table, properties)),
         L::Projection { exprs, .. } => format!("Projection (n={})", exprs.len()),
         L::Filter { predicate, .. } => format!("Filter [{}]", predicate),
         L::Sort { order_by, .. } => format!("Sort (n={})", order_by.len()),

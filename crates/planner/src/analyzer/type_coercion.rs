@@ -69,7 +69,7 @@ impl TypeCoercion {
 
 // Casts can convert an input of a different type. Keep their hints separate
 // until comparisons and arithmetic have established the required input types.
-struct CoercionContext<'a> {
+pub(super) struct CoercionContext<'a> {
     dialect: SqlDialect,
     param_types: &'a mut HashMap<usize, DataType>,
     cast_hints: HashMap<usize, DataType>,
@@ -939,6 +939,8 @@ fn coerce_expr(
                 )?;
             }
 
+            args = super::array_functions::coerce_arguments(&name, args, schema, span, ctx)?;
+
             let order_by = coerce_order_by(order_by, schema, ctx)?;
             json::check_function(&name, &args, schema, span)?;
             let (name, args) = json::function_call(name, args, distinct, schema);
@@ -959,13 +961,17 @@ fn coerce_expr(
 
             // A direct cast can supply a missing input type. Further casts of
             // the same parameter convert that input to their own target types.
-            if let Some(index) = untyped_parameter_index(&expr) {
+            let parameter = untyped_parameter_index(&expr).filter(|_| data_type != DataType::Json);
+            if let Some(index) = parameter {
                 ctx.cast_hints
                     .entry(index)
                     .or_insert_with(|| data_type.cast_result_type());
             }
             if plan_expr_type(&expr, schema) == Some(DataType::Json) {
                 return json::cast_from_json(expr, data_type, span);
+            }
+            if data_type == DataType::Json {
+                return super::array_functions::cast_to_json(expr, schema, span);
             }
 
             Ok(PlanExpr::Cast {
@@ -1653,7 +1659,7 @@ fn coerce_array_element(
 /// The subscript of a map with keys of type `key`, in the common type of the
 /// two: `m[3000000000]` on a map with INTEGER keys has no entry, it is no
 /// overflow. The lookup casts the keys to it.
-fn coerce_map_key(
+pub(super) fn coerce_map_key(
     index: PlanExpr,
     key: &DataType,
     schema: &[ColumnInfo],
@@ -1706,7 +1712,7 @@ fn coerce_get_field(
 /// (`$n` in the array position is `List(type of expr)`), and a bare NULL
 /// array is a NULL of `List(type of expr)`.
 #[inline(never)]
-fn unify_array_contains(
+pub(super) fn unify_array_contains(
     expr: PlanExpr,
     array: PlanExpr,
     schema: &[ColumnInfo],

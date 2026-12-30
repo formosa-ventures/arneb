@@ -1211,7 +1211,7 @@ fn text_to_list(array: &ArrayRef, element: &DataType) -> Result<ArrayRef, Execut
 /// mismatched call here indicates the analyzer was bypassed or
 /// regressed; we fail loudly with a clear error rather than silently
 /// coercing (historical behavior).
-fn compare_op(
+pub(crate) fn compare_op(
     left: &ArrayRef,
     right: &ArrayRef,
     op: CompareOp,

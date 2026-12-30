@@ -300,6 +300,26 @@ SELECT * FROM orders WHERE shipped_at IS NULL;
 SELECT * FROM users WHERE email IS NOT NULL;
 ```
 
+## IS DISTINCT FROM
+
+`a IS DISTINCT FROM b` is `a <> b` with `NULL` as a value like any other, and
+`a IS NOT DISTINCT FROM b` is `a = b` that way. Neither is ever NULL.
+
+| `a` | `b` | `a = b` | `a IS NOT DISTINCT FROM b` |
+|-----|-----|---------|----------------------------|
+| `1` | `1` | true | true |
+| `1` | `NULL` | NULL | false |
+| `NULL` | `NULL` | NULL | true |
+| `nan()` | `nan()` | false | true |
+
+```sql
+SELECT * FROM orders WHERE status IS DISTINCT FROM 'shipped';   -- NULL too
+```
+
+As the only condition of a join it compares every pair of rows, so give a
+join of large tables an `=` condition too. The condition of an `EXISTS`
+subquery on the outer row needs an `=` as well.
+
 ## ARRAY constructor and ANY / ALL
 
 `ARRAY[a, b, ...]` builds a one-dimensional array. The elements must have

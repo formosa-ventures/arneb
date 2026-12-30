@@ -41,7 +41,8 @@ pub(crate) fn check_arity(
 }
 
 /// Casts an argument to `to`. Text is read as `CAST` reads it: what is no
-/// value of `to` is an error, never a silent NULL.
+/// value of `to` is an error, never a silent NULL, and so are bytes that are
+/// no UTF-8 where text is expected.
 pub(crate) fn cast_to(
     arr: &ArrayRef,
     to: &ArrowDataType,
@@ -56,7 +57,7 @@ pub(crate) fn cast_to(
         ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
     );
     let options = CastOptions {
-        safe: !is_text,
+        safe: !is_text && !matches!(from, ArrowDataType::Binary),
         ..Default::default()
     };
     arrow::compute::cast_with_options(arr, to, &options).map_err(|e| {

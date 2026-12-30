@@ -11,5 +11,6 @@ mod pg_catalog;
 mod regexp;
 mod registry;
 mod string;
+mod varbinary;
 
 pub use registry::{default_registry, FunctionRegistry, ScalarFunction};

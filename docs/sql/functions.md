@@ -94,6 +94,7 @@ Negative starting positions count characters from the end of the string, with `-
 ```sql
 SUBSTRING(string FROM start [FOR length]) → VARCHAR
 SUBSTRING(string, start [, length]) → VARCHAR
+SUBSTRING(binary, start [, length]) → VARBINARY
 ```
 
 ```sql
@@ -140,6 +141,7 @@ Concatenates strings. Returns `NULL` if any argument is `NULL`.
 ```sql
 CONCAT(string1, string2, ...) → VARCHAR
 string1 || string2 → VARCHAR
+binary1 || binary2 → VARBINARY
 ```
 
 ```sql
@@ -165,6 +167,7 @@ Returns the number of characters in a string.
 
 ```sql
 LENGTH(string) → BIGINT
+LENGTH(binary) → BIGINT   -- the number of bytes
 ```
 
 ```sql
@@ -230,6 +233,7 @@ Reverses the characters of a string.
 
 ```sql
 REVERSE(string) → VARCHAR
+REVERSE(binary) → VARBINARY
 ```
 
 ```sql
@@ -243,6 +247,8 @@ Pad `string` on the left / right to `size` characters with `padstring` (repeated
 ```sql
 LPAD(string, size, padstring) → VARCHAR
 RPAD(string, size, padstring) → VARCHAR
+LPAD(binary, size, padbinary) → VARBINARY
+RPAD(binary, size, padbinary) → VARBINARY
 ```
 
 ```sql

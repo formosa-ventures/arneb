@@ -4,20 +4,22 @@
 //! `table_type=ICEBERG` and `metadata_location=<uri>` table parameters
 //! (the convention shared by Trino, Spark, and Flink's `hive` Iceberg
 //! catalogs). The Hive catalog redirects such tables here: the provider
-//! reads the metadata file and exposes the *current* Iceberg schema; the
+//! reads the metadata file and exposes the Iceberg schema; the
 //! storage descriptor columns HMS keeps are ignored because they carry no
 //! field IDs and may be stale.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tracing::warn;
 
-use arneb_catalog::{TableProvider, TableStatistics};
-use arneb_common::error::ConnectorError;
+use arneb_catalog::{TableProvider, TableStatistics, TableVersion};
+use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::storage::StorageRegistry;
 
 use crate::datasource::load_metadata;
+use crate::metadata::{IcebergSchema, Snapshot, TableMetadata};
 
 /// HMS parameter (and table property) naming the table format.
 pub const TABLE_TYPE_PARAM: &str = "table_type";
@@ -42,9 +44,13 @@ pub fn is_iceberg_table(parameters: &HashMap<String, String>) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("ICEBERG"))
 }
 
-/// A resolved Iceberg table: current schema plus the pinned snapshot.
+/// A resolved Iceberg table: its schema plus the pinned snapshot, the current
+/// ones or those of a past version.
 #[derive(Debug, Clone)]
 pub struct IcebergTableProvider {
+    name: String,
+    location: String,
+    metadata: Arc<TableMetadata>,
     columns: Vec<ColumnInfo>,
     properties: HashMap<String, String>,
     statistics: Option<TableStatistics>,
@@ -71,11 +77,30 @@ impl IcebergTableProvider {
                 "Iceberg table {qualified_name} has no metadata_location parameter"
             ))
         })?;
-        let md = load_metadata(storage, location).await?;
-        let (cols, skipped) = md.current_schema.to_columns();
+        let md = Arc::new(load_metadata(storage, location).await?);
+        let snapshot = md.current_snapshot_id.map(|id| (id, md.current_snapshot()));
+        Ok(Self::describe(
+            qualified_name.to_string(),
+            location.clone(),
+            md.clone(),
+            &md.current_schema,
+            snapshot,
+        ))
+    }
+
+    /// The table with the columns of `schema`, reading `snapshot`: its ID,
+    /// and what the metadata says about it.
+    fn describe(
+        name: String,
+        location: String,
+        metadata: Arc<TableMetadata>,
+        schema: &IcebergSchema,
+        snapshot: Option<(i64, Option<&Snapshot>)>,
+    ) -> Self {
+        let (cols, skipped) = schema.to_columns();
         if !skipped.is_empty() {
             warn!(
-                table = qualified_name,
+                table = name,
                 "skipping Iceberg columns with unsupported types: {}",
                 skipped.join(", ")
             );
@@ -84,16 +109,16 @@ impl IcebergTableProvider {
             (TABLE_TYPE_PARAM.to_string(), "ICEBERG".to_string()),
             (METADATA_LOCATION_PARAM.to_string(), location.clone()),
         ]);
-        if let Some(uuid) = &md.table_uuid {
+        if let Some(uuid) = &metadata.table_uuid {
             properties.insert(TABLE_UUID_PROP.to_string(), uuid.clone());
         }
-        if let Some(id) = md.current_schema.schema_id {
+        if let Some(id) = schema.schema_id {
             properties.insert(SCHEMA_ID_PROP.to_string(), id.to_string());
         }
-        let statistics = match md.current_snapshot_id {
-            Some(id) => {
+        let statistics = match snapshot {
+            Some((id, snapshot)) => {
                 properties.insert(SNAPSHOT_ID_PROP.to_string(), id.to_string());
-                md.current_snapshot().map(|s| TableStatistics {
+                snapshot.map(|s| TableStatistics {
                     row_count: s.total_records(),
                     size_bytes: s.total_files_size(),
                     columns: HashMap::new(),
@@ -106,12 +131,15 @@ impl IcebergTableProvider {
                 columns: HashMap::new(),
             }),
         };
-        Ok(Self {
+        Self {
             columns: cols.into_iter().map(|(_, c)| c).collect(),
+            name,
+            location,
+            metadata,
             properties,
             statistics,
             canonical_name: None,
-        })
+        }
     }
 }
 
@@ -122,6 +150,36 @@ impl TableProvider for IcebergTableProvider {
 
     fn schema(&self) -> Vec<ColumnInfo> {
         self.columns.clone()
+    }
+
+    /// The columns are those the table had when the snapshot was made, as in
+    /// Trino. A snapshot that does not say (format v1) has the current ones.
+    fn at_version(
+        &self,
+        version: &TableVersion,
+    ) -> Result<Option<Arc<dyn TableProvider>>, CatalogError> {
+        let md = &self.metadata;
+        let snapshot = md.snapshot_at(version).map_err(|why| {
+            CatalogError::VersionNotFound(format!("table {} {version}: {why}", self.name))
+        })?;
+        let past = match snapshot.schema_id {
+            Some(id) => Some(
+                TableMetadata::clone(md)
+                    .with_schema(id)
+                    .map_err(|e| CatalogError::TableUnreadable(format!("{}: {e}", self.name)))?,
+            ),
+            None => None,
+        };
+        let mut table = Self::describe(
+            self.name.clone(),
+            self.location.clone(),
+            md.clone(),
+            past.as_ref()
+                .map_or(&md.current_schema, |md| &md.current_schema),
+            Some((snapshot.snapshot_id, Some(snapshot))),
+        );
+        table.canonical_name = self.canonical_name.clone();
+        Ok(Some(Arc::new(table)))
     }
 
     fn properties(&self) -> HashMap<String, String> {

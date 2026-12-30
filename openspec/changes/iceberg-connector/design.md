@@ -31,7 +31,7 @@ Trino tables in HMS carry `table_type=ICEBERG` and `metadata_location=s3://.../m
 - Applying position or equality delete files (merge-on-read). These tables are rejected with a clear error.
 - Manifest-level file pruning (column bounds, partition values). See decision 6.
 - Writes: `INSERT`, `CTAS`, `DELETE`, `MERGE`, `OPTIMIZE`.
-- Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`).
+- Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`). Added later, see tasks 11.3.
 - REST, Glue, Nessie, and JDBC catalogs.
 - ORC and Avro data files; legacy v1 snapshots that list manifests inline instead of through a manifest list.
 - Nested types (`struct`, `list`, `map`) and `time`. These columns are hidden with a warning, which matches the Hive connector.

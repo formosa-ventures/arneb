@@ -15,6 +15,7 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde::Deserialize;
 use serde_json::Value;
 
+use arneb_catalog::TableVersion;
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, DataType, TimeUnit};
 
@@ -326,6 +327,24 @@ pub struct Snapshot {
     /// Snapshot summary (`total-records`, `total-files-size`, ...).
     #[serde(default)]
     pub summary: HashMap<String, String>,
+    /// ID of the table's schema when the snapshot was made (optional in v1).
+    #[serde(rename = "schema-id")]
+    pub schema_id: Option<i32>,
+}
+
+/// An entry of the snapshot log: which snapshot was current from when on.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct LogEntry {
+    timestamp_ms: i64,
+    snapshot_id: i64,
+}
+
+/// A branch or tag.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct SnapshotRef {
+    snapshot_id: i64,
 }
 
 impl Snapshot {
@@ -349,8 +368,13 @@ impl Snapshot {
 pub struct TableMetadata {
     /// Identity of the table; optional in v1.
     pub table_uuid: Option<String>,
-    /// The current schema.
+    /// The schema to read with: the current one, or that of the snapshot
+    /// [`Self::with_schema`] was asked for.
     pub current_schema: IcebergSchema,
+    /// Every schema the table has had, as far as the metadata lists them.
+    schemas: Vec<IcebergSchema>,
+    snapshot_log: Vec<LogEntry>,
+    refs: HashMap<String, SnapshotRef>,
     /// All snapshots still referenced by the metadata.
     pub snapshots: Vec<Snapshot>,
     /// Current snapshot ID, `None` for a table with no data yet.
@@ -382,6 +406,10 @@ struct RawMetadata {
     #[serde(default)]
     snapshots: Vec<Snapshot>,
     current_snapshot_id: Option<i64>,
+    #[serde(default)]
+    snapshot_log: Vec<LogEntry>,
+    #[serde(default)]
+    refs: HashMap<String, SnapshotRef>,
     #[serde(default)]
     properties: HashMap<String, String>,
 }
@@ -462,8 +490,9 @@ impl TableMetadata {
         let current_schema = match raw.current_schema_id {
             Some(cur) if !raw.schemas.is_empty() => raw
                 .schemas
-                .into_iter()
+                .iter()
                 .find(|s| s.schema_id == Some(cur))
+                .cloned()
                 .ok_or_else(|| bad(&format!("current-schema-id {cur} not in 'schemas'")))?,
             _ => raw
                 .schema
@@ -481,6 +510,9 @@ impl TableMetadata {
                 .into_iter()
                 .map(|s| (s.spec_id, s.fields))
                 .collect(),
+            schemas: raw.schemas,
+            snapshot_log: raw.snapshot_log,
+            refs: raw.refs,
             snapshots: raw.snapshots,
             // `-1` (v1 convention) and `null` both mean "no current snapshot".
             current_snapshot_id: raw.current_snapshot_id.filter(|id| *id != -1),
@@ -503,6 +535,49 @@ impl TableMetadata {
     /// The current snapshot, `None` for an empty table.
     pub fn current_snapshot(&self) -> Option<&Snapshot> {
         self.current_snapshot_id.and_then(|id| self.snapshot(id))
+    }
+
+    /// This metadata, reading with the schema `id`.
+    pub fn with_schema(mut self, id: i32) -> Result<Self, ConnectorError> {
+        if self.current_schema.schema_id != Some(id) {
+            self.current_schema = self
+                .schemas
+                .iter()
+                .find(|s| s.schema_id == Some(id))
+                .cloned()
+                .ok_or_else(|| bad(&format!("schema-id {id} not in 'schemas'")))?;
+            let fields = self.current_schema.fields.iter();
+            self.all_fields.extend(fields.map(|f| (f.id, f.clone())));
+        }
+        Ok(self)
+    }
+
+    /// The snapshot `version` stands for; `Err` says why there is none.
+    pub fn snapshot_at(&self, version: &TableVersion) -> Result<&Snapshot, String> {
+        let id = match version {
+            TableVersion::Id(id) => *id,
+            TableVersion::Name(name) => match (self.refs.get(name), self.current_snapshot_id) {
+                (Some(r), _) => r.snapshot_id,
+                // Older metadata has no refs. The main branch is always there.
+                (None, Some(current)) if name == "main" => current,
+                _ => return Err(format!("no tag or branch '{name}'")),
+            },
+            TableVersion::Timestamp(micros) => {
+                let millis = micros.div_euclid(1000);
+                let last = self
+                    .snapshot_log
+                    .iter()
+                    .filter(|e| e.timestamp_ms <= millis)
+                    // The last one of those at the same time.
+                    .max_by_key(|e| e.timestamp_ms);
+                last.ok_or("no snapshot from that time or earlier")?
+                    .snapshot_id
+            }
+        };
+        self.snapshot(id).ok_or_else(|| match version {
+            TableVersion::Id(_) => "no such snapshot".to_string(),
+            _ => format!("snapshot {id} is no longer there"),
+        })
     }
 
     /// The names that files without field IDs have for the table's fields:

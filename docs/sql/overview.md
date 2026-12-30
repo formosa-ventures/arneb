@@ -115,6 +115,7 @@ Arneb supports the following query features:
 - **CTEs**: Common Table Expressions via `WITH` clauses
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
 - **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
+- **Time travel**: `FROM orders FOR VERSION AS OF 123` and `FROM orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 09:00:00'` read an earlier state of an Iceberg table — see [Time Travel](/connectors/iceberg#time-travel)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
 - **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column), and `FETCH FIRST n ROWS ONLY`, which is `LIMIT n`
 
@@ -204,6 +205,6 @@ Arneb does. A quoted integer next to a number is read by the planner, so
 ## Further Reading
 
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
-- [Functions](/sql/functions) — all 97 built-in scalar functions (Trino-compatible)
+- [Functions](/sql/functions) — all 108 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
 - [Reading Files](/sql/files) — `read_parquet`, `read_csv` and `FROM 'path'`

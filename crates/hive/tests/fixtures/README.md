@@ -26,3 +26,18 @@ Column types: `tinyint, smallint, integer, bigint, real, double, boolean,
 varchar, varchar, varbinary, decimal(12,2), decimal(30,10), date,
 timestamp(3)`. The expected values in `crates/hive/src/scan_tests.rs` are the
 ones `SELECT * FROM hive.orc_extra.types` returns in Trino.
+
+## `trino_nested.orc`
+
+Written the same way, 3000 rows (not sorted by `id`):
+
+```sql
+CREATE TABLE hive.nest.nested WITH (format = 'ORC') AS SELECT i id,
+  if(i % 7 = 0, NULL, CAST(row(if(i % 3 = 0, NULL, i),
+                               if(i % 5 = 0, NULL, CAST(i AS varchar)),
+                               if(i % 11 = 0, NULL, array[i, NULL]))
+    AS row(a integer, B varchar, c array(integer)))) s,
+  if(i % 4 = 0, NULL, if(i % 4 = 1, map(),
+    map(array['k', 'j'], array[CAST(row(i) AS row(v integer)), NULL]))) m
+FROM unnest(sequence(0, 2999)) t(i);
+```

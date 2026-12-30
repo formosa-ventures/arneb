@@ -81,6 +81,8 @@ impl ArnebError {
                 PlanError::SourceUnavailable(_) | PlanError::TableUnreadable(_) => "58030",
                 // invalid_object_definition
                 PlanError::View(_) => "42P17",
+                // invalid_parameter_value
+                PlanError::TableVersion(_) => "22023",
                 _ => "42P01",
             },
             // A query over its memory limit is `out_of_memory`, which clients
@@ -324,6 +326,11 @@ pub enum PlanError {
     #[error("cannot read table {0}")]
     TableUnreadable(String),
 
+    /// The table does not have the version a query asks for
+    /// ([`CatalogError::VersionNotFound`]), or the version given can be none.
+    #[error("{0}")]
+    TableVersion(String),
+
     /// Files a query reads directly (`read_parquet`, `FROM 'path'`) could
     /// not be read: none match, a format is unknown, schemas disagree, or
     /// reading files is turned off.
@@ -357,6 +364,7 @@ impl PlanError {
             | PlanError::View(_)
             | PlanError::SourceUnavailable(_)
             | PlanError::TableUnreadable(_)
+            | PlanError::TableVersion(_)
             | PlanError::Files(_)
             | PlanError::InternalError(_) => None,
         }
@@ -661,6 +669,11 @@ pub enum CatalogError {
     /// this table only, so a listing leaves the table out and goes on.
     #[error("cannot read table {0}")]
     TableUnreadable(String),
+
+    /// The table does not have the version a query asks for with
+    /// `FOR VERSION AS OF` or `FOR TIMESTAMP AS OF`. The message names both.
+    #[error("{0}")]
+    VersionNotFound(String),
 
     /// Files a query reads directly could not be resolved (see
     /// [`PlanError::Files`]), or a `COPY ... TO` asked for a file that

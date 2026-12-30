@@ -140,7 +140,7 @@ they are shuffled.
 
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
-`GROUPING`, arrays, `CAST`/`TRY_CAST` with Trino's strictness, and
+`GROUPING`, arrays, maps and structs with `UNNEST`, `CAST`/`TRY_CAST` with Trino's strictness, and
 [108 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
@@ -212,6 +212,7 @@ database in one statement*.
   where its collation compares exactly as Arneb does), plus aggregate and TopN
   pushdown and, off by default, joins between tables of one catalog. With
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
+  It also reads MariaDB, StarRocks and Doris.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
   with filter and aggregate pushdown.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
@@ -222,7 +223,8 @@ database in one statement*.
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
   `CREATE TABLE` and `DROP TABLE` when turned on; earlier snapshots with
-  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; S3, GCS and Azure through one storage layer.
+  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake tables; S3,
+  GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 

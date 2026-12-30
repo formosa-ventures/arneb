@@ -506,3 +506,14 @@ production checklist on a real deployment are unchanged.
 skip whole manifests (#699, closing #639). Left for M1: the SF100 spill smoke.
 Task-level retry (#248) and walking the production checklist on a real
 deployment are unchanged.
+
+**Status (2026-12-31, v0.3.9):** for M4, read-only connectors for Delta Lake
+(#726, #739), SQL Server (#752) and Kafka (#754), and MariaDB, StarRocks and
+Doris through the MySQL connector (#750). Iceberg REST catalogs take `INSERT`
+into partitioned tables, `CREATE TABLE` and `DROP TABLE`, with the files written
+by the workers (#719, #734, #738). Hive and Iceberg tables list their array,
+map and struct columns (#751, #753). For M3, the coordinator looks for the
+lost worker behind a lost reader before it gives up (#764); some of these
+queries are still not run again. Left for M1: the SF100 spill smoke.
+Task-level retry (#248) and walking the production checklist on a real
+deployment are unchanged.

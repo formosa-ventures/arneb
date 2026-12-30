@@ -260,6 +260,22 @@ impl Client {
         }
     }
 
+    /// Waits until the leaders know that the committed messages go up to the
+    /// given end of each partition. See [`behind`].
+    pub(crate) async fn reach(&self, topic: &Topic, ends: &[(i32, i64)]) -> Result<(), String> {
+        let latest: Vec<_> = ends.iter().map(|(p, _)| (*p, LATEST)).collect();
+        let mut topic = topic.clone();
+        let mut backoff = Backoff::new();
+        loop {
+            let known = self.offsets(&topic, &latest).await?;
+            let Some((partition, _)) = ends.iter().find(|(p, end)| known[p] < *end) else {
+                return Ok(());
+            };
+            backoff.wait(behind(*partition, known[partition])).await?;
+            topic = self.same_topic(&topic).await?;
+        }
+    }
+
     async fn offsets_once(
         &self,
         leader: &Server,
@@ -350,6 +366,11 @@ impl Client {
         if answer.error_code != 0 {
             return Err(Failure::broker(answer.error_code, "fetch"));
         }
+        let throttle = Duration::from_millis(answer.throttle_time_ms.max(0) as u64);
+        // Over a quota, the broker leaves the partitions out.
+        if answer.responses.is_empty() && !throttle.is_zero() {
+            return Ok((PartitionData::default(), throttle));
+        }
         let data = answer
             .responses
             .into_iter()
@@ -360,7 +381,6 @@ impl Client {
                     "the broker did not answer for partition {partition}"
                 ))
             })?;
-        let throttle = Duration::from_millis(answer.throttle_time_ms.max(0) as u64);
         match ResponseError::try_from_code(data.error_code) {
             None if data.error_code == 0 => Ok((data, throttle)),
             Some(ResponseError::OffsetOutOfRange) => Err(Failure::Permanent(format!(
@@ -551,6 +571,16 @@ impl Backoff {
 
 fn no_leader(partition: i32) -> Failure {
     Failure::Transient(format!("partition {partition} has no leader"))
+}
+
+/// The leader has committed messages up to `known` only, but there were more
+/// when the query was planned. A new leader learns only after a while how far
+/// they go, and until then answers as if there were no more.
+pub(crate) fn behind(partition: i32, known: i64) -> Failure {
+    Failure::Transient(format!(
+        "the leader of partition {partition} has messages only up to offset {known}, fewer than \
+         when the query was planned: it has not caught up yet, or messages were lost"
+    ))
 }
 
 fn topic_name(name: &str) -> TopicName {

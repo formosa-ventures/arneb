@@ -33,7 +33,13 @@ the same name fails too. A partition without a leader is an error, not an empty
 partition.
 
 A range can end in a gap that compaction left, and then the broker answers with
-nothing. After three such answers the range is done, unless the broker says it is
+nothing. After three such answers the range is done, provided that the answer's
+last stable offset is at or past the end of the range. A new leader can be
+behind for a while and answers in the same way; it is asked again like a
+partition without a leader, and then the query fails. The lookup of a time
+waits for the same, because such a leader finds no message at that time.
+
+The range is also not done when the broker says it is
 over its quota (then Arneb waits as asked) or the offset is in remote storage,
 where an empty answer can mean that reading takes long.
 

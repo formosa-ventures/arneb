@@ -137,7 +137,10 @@ A query fails, rather than returning part of the topic, when:
 
 Run it again to read what is there now. When a partition moves to another
 broker, the read continues there. A partition without a leader is tried for
-about 6 seconds before the query fails.
+about 6 seconds before the query fails, and so is a new leader that does not know
+yet how far the committed messages go.
+
+A client quota (`consumer_byte_rate`) makes queries wait, not fail.
 
 ## Limitations
 

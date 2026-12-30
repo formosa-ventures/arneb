@@ -1,7 +1,7 @@
 //! Execution side: one scan partition reads its offset ranges one after the
 //! other.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures::stream::{BoxStream, Stream, StreamExt};
 
 use crate::catalog::CatalogState;
-use crate::client::{Backoff, Topic};
+use crate::client::{behind, Backoff, Topic};
 use crate::prune::Bounds;
 use crate::records::{columns, BatchBuilder, Batches};
 use crate::split::{OffsetRange, ReadPlan};
@@ -32,8 +32,8 @@ const FETCH_BYTES: i32 = 4 << 20;
 /// How long a broker may wait for messages. They are all there already, so
 /// this matters only for remote storage.
 const FETCH_WAIT: Duration = Duration::from_millis(500);
-/// Empty answers in a row after which the rest of a range is taken to have
-/// no messages.
+/// Empty answers in a row, from a leader that knows the whole range, after
+/// which the rest of it is taken to have no messages.
 const EMPTY_ANSWERS: u32 = 3;
 /// The same when the messages are in remote storage, where an empty answer
 /// can also mean that they take long; then it is an error.
@@ -219,9 +219,15 @@ impl Scan {
             topic = client.same_topic(&topic).await?;
         }
         if let (Some(min), false) = (self.min_timestamp.filter(|t| *t >= 0), ranges.is_empty()) {
-            let mut wanted: Vec<_> = ranges.iter().map(|r| (r.partition, min)).collect();
-            wanted.sort_unstable();
-            wanted.dedup();
+            let mut ends: BTreeMap<i32, i64> = BTreeMap::new();
+            for range in &ranges {
+                let end = ends.entry(range.partition).or_default();
+                *end = range.end.max(*end);
+            }
+            // A leader that is behind would find no message at that time.
+            let ends: Vec<_> = ends.into_iter().collect();
+            client.reach(&topic, &ends).await?;
+            let wanted: Vec<_> = ends.iter().map(|(p, _)| (*p, min)).collect();
             let first = client.offsets(&topic, &wanted).await?;
             ranges.retain_mut(|range| match first.get(&range.partition) {
                 // Every message before this one is older; without one, all.
@@ -307,9 +313,9 @@ impl Reader {
                     continue;
                 }
             };
-            self.backoff = Backoff::new();
             let bytes = data.records.unwrap_or_default();
             if !bytes.is_empty() {
+                self.backoff = Backoff::new();
                 self.empty = 0;
                 return Ok(Some(Fetched {
                     range,
@@ -323,6 +329,14 @@ impl Reader {
                 tokio::time::sleep(throttle).await;
                 continue;
             }
+            if data.last_stable_offset < range.end {
+                self.empty = 0;
+                let failure = behind(range.partition, data.last_stable_offset);
+                self.backoff.wait(failure).await?;
+                self.topic = client.same_topic(&self.topic).await?;
+                continue;
+            }
+            self.backoff = Backoff::new();
             // Compaction can remove the last messages of the range, and then
             // the broker has nothing to send.
             self.empty += 1;

@@ -39,6 +39,11 @@ planned, on every node, each exactly once.
 - **WHEN** retention removes planned messages before they are read
 - **THEN** the query fails
 
+#### Scenario: A new leader that is behind
+
+- **WHEN** a partition gets a new leader that does not know yet that the planned messages are committed
+- **THEN** the query waits for it, and fails if it does not catch up
+
 #### Scenario: Topic created again
 - **WHEN** a planned topic is deleted and created again before it is read
 - **THEN** the query fails

@@ -811,6 +811,18 @@ pub enum TableFactor {
         /// Column names supplied with the alias.
         column_aliases: Vec<String>,
     },
+    /// `UNNEST(array_or_map, ...) [WITH ORDINALITY]`: one row per element.
+    /// The arguments may read the columns of the FROM items to its left.
+    Unnest {
+        /// The arrays and maps, read side by side.
+        arrays: Vec<Expr>,
+        /// Whether a last column counts the elements, from 1.
+        with_ordinality: bool,
+        /// Optional alias for the rows.
+        alias: Option<String>,
+        /// Column names supplied with the alias.
+        column_aliases: Vec<String>,
+    },
 }
 
 /// The past state of a table that a query reads. The expressions are

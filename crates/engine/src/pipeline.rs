@@ -11,7 +11,7 @@ use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
 use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue};
-use arneb_connectors::ConnectorRegistry;
+use arneb_connectors::{ConnectorRegistry, WrittenFile};
 use arneb_execution::{
     scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
 };
@@ -24,6 +24,8 @@ use arrow::record_batch::RecordBatch;
 use async_recursion::async_recursion;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+
+use crate::remote_write::RemoteWrite;
 
 /// Trait for distributed query execution. Implemented by QueryCoordinator
 /// in the server crate and injected into the protocol handler.
@@ -295,6 +297,19 @@ pub trait BatchSink: Send {
     /// the start (retry after a lost worker), so its rows will come again.
     fn reset(&mut self);
 
+    /// How a cluster can write the rows on its workers, if they go to files.
+    /// An executor that does so calls [`push_files`](Self::push_files)
+    /// instead of [`push`](Self::push), and asks again after a
+    /// [`reset`](Self::reset).
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        None
+    }
+
+    /// Takes the files that the tasks of a [`RemoteWrite`] have written.
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        let _ = files;
+    }
+
     /// Resolves once the sink can take another batch. The query waits on it
     /// after each [`push`](Self::push), so a sink that hands batches to a
     /// slower consumer holds the query back instead of buffering. Ready at
@@ -337,6 +352,15 @@ impl BatchSink for CharPaddingSink<'_> {
     fn reset(&mut self) {
         self.error = None;
         self.sink.reset();
+    }
+
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        let write = self.sink.remote_write()?;
+        Some(write.with_char_columns(self.columns.clone()))
+    }
+
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        self.sink.push_files(files);
     }
 
     fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {

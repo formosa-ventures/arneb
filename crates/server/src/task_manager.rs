@@ -9,6 +9,7 @@ use arneb_common::stack::planning_step;
 use arneb_common::types::TableReference;
 use arneb_common::{Domain, DynamicFilterId, QueryId, TaskId};
 use arneb_connectors::ConnectorRegistry;
+use arneb_engine::RemoteWrite;
 use arneb_execution::memory_pool::{MemoryPool, QueryMemoryPool};
 use arneb_execution::DynamicFilterCollector;
 use arneb_planner::LogicalPlan;
@@ -314,17 +315,18 @@ impl TaskManager {
         self
     }
 
-    /// Register a data source for every scan in a task's plan. With a
-    /// puller and a `planned` catalog version (the coordinator's set the
-    /// query was planned against), the scans resolve against exactly that
-    /// set: this worker pulls once when its own differs, and the task fails
-    /// when it still does.
-    async fn register_data_sources(
+    /// Registers a data source for every scan in a task's plan, and returns
+    /// the connector of the table it writes, if any. With a puller and a
+    /// `planned` catalog version (the coordinator's set the query was planned
+    /// against), they resolve against exactly that set: this worker pulls
+    /// once when its own differs, and the task fails when it still does.
+    async fn register_task_sources(
         &self,
         plan: &LogicalPlan,
         ctx: &mut arneb_execution::ExecutionContext,
         planned: Option<arneb_common::CatalogVersion>,
-    ) -> Result<(), String> {
+        write: Option<&RemoteWrite>,
+    ) -> Result<Option<Arc<dyn arneb_connectors::ConnectorFactory>>, String> {
         let mut sources = TaskSources {
             catalog_manager: &self.catalog_manager,
             connector_registry: &self.connector_registry,
@@ -333,7 +335,25 @@ impl TaskManager {
             resolved: HashMap::new(),
             planned,
         };
-        sources.register(plan, ctx).await
+        sources.register(plan, ctx).await?;
+        match write {
+            Some(write) => sources.connector(write.catalog()).await,
+            None => Ok(None),
+        }
+    }
+
+    /// [`register_task_sources`](Self::register_task_sources) of a task that
+    /// writes nothing.
+    #[cfg(test)]
+    async fn register_data_sources(
+        &self,
+        plan: &LogicalPlan,
+        ctx: &mut arneb_execution::ExecutionContext,
+        planned: Option<arneb_common::CatalogVersion>,
+    ) -> Result<(), String> {
+        let written = self.register_task_sources(plan, ctx, planned, None).await?;
+        assert!(written.is_none());
+        Ok(())
     }
 
     /// Remember `handle` as part of task `task_key` of `query_id`, so
@@ -923,8 +943,20 @@ impl TaskManager {
                 &descriptor,
                 crate::dynamic_filter::distributed_df_enabled,
             ));
-        planning_step(self.register_data_sources(&plan, &mut exec_ctx, descriptor.catalog_version))
-            .await?;
+        let write: Option<RemoteWrite> = match descriptor.write {
+            Some(write) => Some(
+                serde_json::from_value(write)
+                    .map_err(|e| format!("failed to deserialize write: {e}"))?,
+            ),
+            None => None,
+        };
+        let writer = planning_step(self.register_task_sources(
+            &plan,
+            &mut exec_ctx,
+            descriptor.catalog_version,
+            write.as_ref(),
+        ))
+        .await?;
 
         // W2 (2026-05-20): if the coord told us about upstream stages, hand
         // them to the physical planner so it can wire `ExchangeNode`
@@ -1038,6 +1070,14 @@ impl TaskManager {
             } else {
                 physical_plan
             };
+        let physical_plan = match (write, writer) {
+            // The coordinator gives a stage that writes a single output.
+            (Some(write), Some(connector)) if n_out == 1 => write
+                .over(physical_plan, &*connector, query_pool.clone())
+                .map_err(|e| e.to_string())?,
+            (Some(_), _) => return Err("this task cannot write to its table".to_owned().into()),
+            (None, _) => physical_plan,
+        };
         let output_schema_arrow =
             arneb_execution::column_info_to_arrow_schema(&physical_plan.schema());
 
@@ -2924,6 +2964,7 @@ mod tests {
             source_exchanges: Vec::new(),
             scan_task_count: 1,
             must_drain: false,
+            write: None,
             catalog_version: None,
             dynamic_filtering: None,
         }

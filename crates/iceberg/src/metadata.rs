@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 
+use arrow::datatypes::{DataType as ArrowDataType, Field};
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -66,7 +69,13 @@ pub enum IcebergType {
     Fixed(usize),
     /// `binary`
     Binary,
-    /// Nested (`struct` / `list` / `map`) or any type Arneb does not model.
+    /// `struct`
+    Struct(Vec<IcebergField>),
+    /// `list`, with the type of its elements.
+    List(Box<IcebergType>),
+    /// `map`, with the types of its keys and values.
+    Map(Box<IcebergType>, Box<IcebergType>),
+    /// Any type Arneb does not model.
     Unsupported(String),
 }
 
@@ -78,7 +87,19 @@ impl IcebergType {
             Value::String(s) => Self::parse_primitive(s),
             Value::Object(o) => {
                 let kind = o.get("type").and_then(Value::as_str).unwrap_or("unknown");
-                IcebergType::Unsupported(kind.to_string())
+                let part = |name: &str| o.get(name).map(|t| Box::new(Self::from_json(t)));
+                let nested = match kind {
+                    "struct" => o
+                        .get("fields")
+                        .and_then(|fields| Vec::deserialize(fields).ok())
+                        .map(IcebergType::Struct),
+                    "list" => part("element").map(IcebergType::List),
+                    "map" => part("key")
+                        .zip(part("value"))
+                        .map(|(key, value)| IcebergType::Map(key, value)),
+                    _ => None,
+                };
+                nested.unwrap_or_else(|| IcebergType::Unsupported(kind.to_string()))
             }
             other => IcebergType::Unsupported(other.to_string()),
         }
@@ -125,7 +146,7 @@ impl IcebergType {
     /// Map to an Arneb [`DataType`]. The mapping is chosen to equal what
     /// the Arrow Parquet reader produces for spec-compliant files, so the
     /// common path needs no cast. Returns `None` for types Arneb cannot
-    /// represent (nested types, `time`).
+    /// represent (`time`), and for a nested type with one in it.
     pub fn to_arneb(&self) -> Option<DataType> {
         Some(match self {
             IcebergType::Boolean => DataType::Boolean,
@@ -157,12 +178,88 @@ impl IcebergType {
             },
             IcebergType::String => DataType::Utf8,
             IcebergType::Uuid | IcebergType::Fixed(_) | IcebergType::Binary => DataType::Binary,
+            IcebergType::Struct(fields) => DataType::Struct(
+                fields
+                    .iter()
+                    .map(|f| Some((f.name.clone(), f.field_type.to_arneb()?)))
+                    .collect::<Option<_>>()?,
+            ),
+            IcebergType::List(element) => DataType::List(Box::new(element.to_arneb()?)),
+            IcebergType::Map(key, value) => {
+                DataType::Map(Box::new(key.to_arneb()?), Box::new(value.to_arneb()?))
+            }
             IcebergType::Time | IcebergType::Unsupported(_) => return None,
         })
     }
+
+    /// [`Self::to_arneb`] as an Arrow type whose struct fields carry their
+    /// field IDs, as those of a data file do.
+    pub(crate) fn with_field_ids(&self) -> Option<ArrowDataType> {
+        let part = |name: &str, field_type: &IcebergType, nullable: bool| {
+            Some(Field::new(name, field_type.with_field_ids()?, nullable))
+        };
+        Some(match self {
+            IcebergType::Struct(fields) => ArrowDataType::Struct(
+                fields
+                    .iter()
+                    .map(|f| Some(with_field_id(part(&f.name, &f.field_type, true)?, f.id)))
+                    .collect::<Option<_>>()?,
+            ),
+            IcebergType::List(element) => {
+                ArrowDataType::List(Arc::new(part("element", element, true)?))
+            }
+            IcebergType::Map(key, value) => {
+                let entry = [part("key", key, false)?, part("value", value, true)?];
+                let entry = ArrowDataType::Struct(entry.into_iter().collect());
+                ArrowDataType::Map(Arc::new(Field::new("entries", entry, false)), false)
+            }
+            other => other.to_arneb()?.into(),
+        })
+    }
+
+    /// Whether this is a struct, list or map.
+    pub fn is_nested(&self) -> bool {
+        matches!(
+            self,
+            IcebergType::Struct(_) | IcebergType::List(_) | IcebergType::Map(..)
+        )
+    }
+
+    /// The names by which a file without field IDs has the parts of a value
+    /// of this type, if the table has no name mapping: the current ones.
+    fn current_names(&self) -> Vec<MappedField> {
+        let part = |name: &str, field_type: &IcebergType| MappedField {
+            field_id: None,
+            names: vec![name.to_string()],
+            fields: field_type.current_names(),
+        };
+        match self {
+            IcebergType::Struct(fields) => fields.iter().map(MappedField::current).collect(),
+            IcebergType::List(element) => vec![part("element", element)],
+            IcebergType::Map(key, value) => vec![part("key", key), part("value", value)],
+            _ => Vec::new(),
+        }
+    }
 }
 
-/// A top-level field of an Iceberg schema.
+/// `field`, marked as Parquet readers mark the field with that ID.
+pub(crate) fn with_field_id(field: Field, id: i32) -> Field {
+    field.with_metadata(HashMap::from([(
+        PARQUET_FIELD_ID_META_KEY.to_string(),
+        id.to_string(),
+    )]))
+}
+
+/// The ID [`with_field_id`] gave a field.
+pub(crate) fn field_id(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)?
+        .parse()
+        .ok()
+}
+
+/// A field of an Iceberg schema or struct.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct IcebergField {
     /// Stable field ID — the identity of the column across renames.
@@ -181,7 +278,7 @@ fn de_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IcebergType, D::Err
     Ok(IcebergType::from_json(&Value::deserialize(d)?))
 }
 
-/// An Iceberg schema (only top-level fields are modelled).
+/// An Iceberg schema.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct IcebergSchema {
     /// Schema ID (absent in v1 metadata).
@@ -336,13 +433,30 @@ pub struct PartitionField {
     pub transform: String,
 }
 
-/// One entry of the `schema.name-mapping.default` property.
-#[derive(Deserialize)]
-struct NameMappingEntry {
+/// One entry of the `schema.name-mapping.default` property: the field that a
+/// name in a file without field IDs stands for.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MappedField {
+    /// The field, if the names stand for one.
     #[serde(rename = "field-id")]
-    field_id: Option<i32>,
+    pub field_id: Option<i32>,
+    /// Its names in files.
     #[serde(default)]
-    names: Vec<String>,
+    pub names: Vec<String>,
+    /// The parts of a nested field: those of a struct, `element` of a list,
+    /// `key` and `value` of a map.
+    #[serde(default)]
+    pub fields: Vec<MappedField>,
+}
+
+impl MappedField {
+    fn current(field: &IcebergField) -> Self {
+        Self {
+            field_id: Some(field.id),
+            names: vec![field.name.clone()],
+            fields: field.field_type.current_names(),
+        }
+    }
 }
 
 impl TableMetadata {
@@ -475,18 +589,19 @@ impl TableMetadata {
         })
     }
 
-    /// Parse the table's default name mapping, if one is set:
-    /// `name -> field id` for top-level fields.
-    pub fn name_mapping(&self) -> HashMap<String, i32> {
-        let Some(raw) = self.properties.get(NAME_MAPPING_PROPERTY) else {
-            return HashMap::new();
-        };
-        let entries: Vec<NameMappingEntry> = serde_json::from_str(raw).unwrap_or_default();
-        entries
-            .into_iter()
-            .filter_map(|e| Some((e.field_id?, e.names)))
-            .flat_map(|(id, names)| names.into_iter().map(move |n| (n, id)))
-            .collect()
+    /// The names that files without field IDs have for the table's fields:
+    /// its default name mapping, or the current names if none is set.
+    pub fn name_mapping(&self) -> Vec<MappedField> {
+        let mapping = self
+            .properties
+            .get(NAME_MAPPING_PROPERTY)
+            .and_then(|raw| serde_json::from_str::<Vec<MappedField>>(raw).ok())
+            .unwrap_or_default();
+        if mapping.iter().any(|f| f.field_id.is_some()) {
+            return mapping;
+        }
+        let fields = &self.current_schema.fields;
+        fields.iter().map(MappedField::current).collect()
     }
 }
 
@@ -579,7 +694,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn schema_to_columns_maps_types_and_skips_nested() {
+    fn schema_to_columns_maps_types() {
         let md = TableMetadata::parse(V2_METADATA.as_bytes()).unwrap();
         let (cols, skipped) = md.current_schema.to_columns();
         let names: Vec<_> = cols.iter().map(|(_, c)| c.name.as_str()).collect();
@@ -591,7 +706,8 @@ pub(crate) mod tests {
                 "n_regionkey",
                 "n_comment",
                 "added_at",
-                "price"
+                "price",
+                "tags"
             ]
         );
         assert_eq!(cols[0].0, 1);
@@ -612,8 +728,45 @@ pub(crate) mod tests {
                 scale: 2
             }
         );
-        assert_eq!(skipped.len(), 1);
-        assert!(skipped[0].starts_with("tags"));
+        assert_eq!(
+            cols[6].1.data_type,
+            DataType::List(Box::new(DataType::Utf8))
+        );
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn nested_types() {
+        let parse = |json: &str| IcebergType::from_json(&serde_json::from_str(json).unwrap());
+        let row = |b: &str| {
+            format!(
+                r#"{{"type": "struct", "fields": [
+                  {{"id": 5, "name": "a", "required": true, "type": "int"}},
+                  {{"id": 6, "name": "b", "required": false, "type": "{b}"}}]}}"#
+            )
+        };
+        let map = |value: &str| {
+            format!(
+                r#"{{"type": "map", "key-id": 3, "key": "string", "value-id": 4,
+                  "value-required": false, "value": {value}}}"#
+            )
+        };
+        assert_eq!(
+            parse(&map(&row("uuid"))).to_arneb(),
+            Some(DataType::Map(
+                Box::new(DataType::Utf8),
+                Box::new(DataType::Struct(vec![
+                    ("a".into(), DataType::Int32),
+                    ("b".into(), DataType::Binary)
+                ]))
+            ))
+        );
+        // One part that cannot be represented hides the whole.
+        assert_eq!(parse(&map(&row("time"))).to_arneb(), None);
+        assert!(matches!(
+            parse(r#"{"type": "list"}"#),
+            IcebergType::Unsupported(_)
+        ));
     }
 
     #[test]
@@ -697,8 +850,15 @@ pub(crate) mod tests {
                 .into(),
         );
         let m = md.name_mapping();
-        assert_eq!(m.get("id"), Some(&1));
-        assert_eq!(m.get("ID"), Some(&1));
-        assert_eq!(m.get("name"), Some(&2));
+        assert_eq!((m[0].field_id, m[0].names.len()), (Some(1), 2));
+        assert_eq!((m[1].field_id, m[1].names[0].as_str()), (Some(2), "name"));
+        // Without one, the current names.
+        md.properties.clear();
+        let m = md.name_mapping();
+        assert_eq!(
+            (m[1].field_id, m[1].names[0].as_str()),
+            (Some(2), "nation_name")
+        );
+        assert_eq!(m[6].fields[0].names, ["element"]);
     }
 }

@@ -137,6 +137,20 @@ server around the commit.
 All three support the `stage-create` that `CREATE TABLE` needs. The tests used an
 S3-compatible store and the same storage credentials for every engine.
 
+### Writing on a cluster
+
+With workers, the tasks that produce the rows also write them: each task has
+files of its own, and the coordinator only commits. The workers need the same
+access to the bucket as the coordinator. A table can thus get a file per
+worker from a small `INSERT ... SELECT`.
+
+The coordinator writes the rows itself when it has to handle them last, as for
+a `LIMIT` or `VALUES`. With an `ORDER BY`, one task writes all rows, in order.
+
+If a worker is lost, the statement fails and has written nothing, or runs again
+with [`retry_policy = "query"`](/guide/distributed). Files of the lost worker
+can [stay behind](#files-left-behind).
+
 ### What a statement guarantees
 
 - **All rows or none.** The rows of a statement appear in one new snapshot.
@@ -223,6 +237,10 @@ the rows by the partition columns to load many partitions at once:
 INSERT INTO lake.sales.events SELECT * FROM hive.raw.events ORDER BY event_day;
 ```
 
+On a cluster every task writes the partitions of its own rows, so a partition
+gets up to one file per task. The `ORDER BY` helps there too: one task then
+writes everything.
+
 ### Tables that are refused
 
 Arneb refuses a table it could not write correctly, before it writes a file:
@@ -230,8 +248,8 @@ Arneb refuses a table it could not write correctly, before it writes a file:
 - a format version other than 2;
 - a table partitioned by a transform Arneb does not know, or by a `uuid`
   column itself (`bucket(id, 16)` is fine);
-- a table with a column of a type Arneb does not read (`time`, `struct`,
-  `list`, `map`) or cannot write;
+- a table with a `struct`, `list`, `map` or `time` column, or one of another
+  type Arneb cannot write;
 - a table whose `write.format.default` is not Parquet;
 - a table whose schema changed between planning and writing. Run the statement
   again.
@@ -317,7 +335,16 @@ property isn't set, it matches columns by their current names.
 | `timestamptz` / `timestamptz_ns` | Timestamp(µs / ns, UTC) |
 | `string` | Utf8 |
 | `uuid`, `fixed[L]`, `binary` | Binary |
-| `time`, `struct`, `list`, `map` | Not supported yet. The column is hidden and a warning is logged |
+| `struct` / `list` / `map` | Struct / List / Map of the types above |
+| `time` | Not supported yet. The column is hidden and a warning is logged, also when the `time` is inside a nested type |
+
+The fields of a struct follow schema changes as columns do, at every level:
+renamed and reordered fields read correctly, a field that a data file does not
+have is NULL, and a dropped field does not come back under a new one of the
+same name. A query reads all of a nested column, even if it uses one field, and
+filters on a field do not skip files. See
+[Struct Fields](../sql/expressions.md#struct-fields) and
+[ARRAY](../sql/expressions.md#array-constructor-and-any-all) for how to read the parts.
 
 ## Supported and Unsupported Features
 

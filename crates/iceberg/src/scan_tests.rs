@@ -546,3 +546,127 @@ async fn metadata_without_history_still_has_its_snapshots() {
     }
     assert!(current.at_version(&V::Timestamp(i64::MAX)).is_err());
 }
+
+/// Parts of nested columns are found by field ID, or by the table's name
+/// mapping in a file without field IDs, whatever the file calls them.
+#[tokio::test]
+async fn nested_columns_follow_schema_changes() {
+    let f = Fixture::new().await;
+    let part = |name: &str, dt: ArrowDataType, id: Option<i32>| match id {
+        Some(id) => field(name, dt, id),
+        None => Field::new(name, dt, true),
+    };
+    // `ids`: whether the file has field IDs. A field `added` was dropped
+    // before the present one of that name was added.
+    let file = |ids: bool, rows: &str| {
+        let id = |id: i32| ids.then_some(id);
+        let element = ArrowDataType::Struct(vec![part("x", ArrowDataType::Int32, id(14))].into());
+        let list = ArrowDataType::List(Arc::new(part("element", element, id(13))));
+        let mut fields = vec![
+            part("l", list, id(12)),
+            part("old_n", ArrowDataType::Int32, id(10)),
+        ];
+        if ids {
+            fields.push(part("added", ArrowDataType::Utf8, id(99)));
+        }
+        let value = ArrowDataType::Struct(vec![part("v", ArrowDataType::Int32, id(17))].into());
+        let entry = vec![
+            part("key", ArrowDataType::Utf8, id(15)).with_nullable(false),
+            part("value", value, id(16)),
+        ];
+        let entry = Field::new("key_value", ArrowDataType::Struct(entry.into()), false);
+        let schema = Arc::new(Schema::new(vec![
+            part("m", ArrowDataType::Map(Arc::new(entry), false), id(2)),
+            part("s", ArrowDataType::Struct(fields.into()), id(1)),
+        ]));
+        let mut json = arrow_json::ReaderBuilder::new(schema.clone())
+            .build(rows.as_bytes())
+            .unwrap();
+        let batch = json.next().unwrap().unwrap();
+        let mut buf = Vec::new();
+        // Without the Arrow schema in the file, as other writers do.
+        let options =
+            parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(!ids);
+        let mut w = ArrowWriter::try_new_with_options(&mut buf, schema, options).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    };
+    let rows = r#"
+{"s":{"l":[{"x":1},null],"old_n":5,"added":"dropped"},"m":{"k":{"v":7},"j":null}}
+{"s":null,"m":null}
+{"s":{"l":null,"old_n":null},"m":{}}"#;
+    f.put(&format!("{BASE}/data/region=1/a.parquet"), file(true, rows))
+        .await;
+    let rows = r#"{"s":{"l":[],"old_n":6},"m":{"k":{"v":8}}}"#;
+    f.put(
+        &format!("{BASE}/data/region=2/b.parquet"),
+        file(false, rows),
+    )
+    .await;
+
+    let mut metadata: serde_json::Value = serde_json::from_str(&metadata_json(Some(&format!(
+        "{BASE}/metadata/snap-7.avro"
+    ))))
+    .unwrap();
+    metadata["schemas"][0]["fields"] = serde_json::from_str(
+        r#"[
+      {"id": 1, "name": "s", "required": false, "type": {"type": "struct", "fields": [
+        {"id": 10, "name": "n", "required": false, "type": "long"},
+        {"id": 18, "name": "added", "required": false, "type": "string"},
+        {"id": 12, "name": "l", "required": false, "type": {"type": "list", "element-id": 13,
+          "element-required": false, "element": {"type": "struct", "fields": [
+            {"id": 14, "name": "y", "required": false, "type": "long"}]}}}]}},
+      {"id": 2, "name": "m", "required": false, "type": {"type": "map", "key-id": 15,
+        "key": "string", "value-id": 16, "value-required": false,
+        "value": {"type": "struct", "fields": [
+          {"id": 17, "name": "w", "required": false, "type": "long"}]}}},
+      {"id": 3, "name": "t", "required": false,
+        "type": {"type": "list", "element-id": 19, "element-required": false, "element": "time"}}]"#,
+    )
+    .unwrap();
+    metadata["properties"]["schema.name-mapping.default"] = r#"[
+      {"field-id": 1, "names": ["s"], "fields": [
+        {"field-id": 10, "names": ["n", "old_n"]},
+        {"field-id": 18, "names": ["added"]},
+        {"field-id": 12, "names": ["l"], "fields": [
+          {"field-id": 13, "names": ["element"], "fields": [
+            {"field-id": 14, "names": ["y", "x"]}]}]}]},
+      {"field-id": 2, "names": ["m"], "fields": [
+        {"field-id": 15, "names": ["key"]},
+        {"field-id": 16, "names": ["value"], "fields": [
+          {"field-id": 17, "names": ["w", "v"]}]}]}]"#
+        .into();
+    f.put(
+        &format!("{BASE}/metadata/00002.metadata.json"),
+        metadata.to_string().into_bytes(),
+    )
+    .await;
+    let ds = f.source("00002.metadata.json").await.unwrap();
+    // `t` has a part that cannot be read, so it is hidden.
+    let names: Vec<_> = ds.schema().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["s", "m"]);
+    let mut rows = Vec::new();
+    for p in 0..ds.partition_count() {
+        let stream = ds.scan(&ScanContext::default(), p).await.unwrap();
+        let mut json = arrow_json::WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+        for batch in collect_stream(stream).await.unwrap() {
+            assert_eq!(batch.schema().fields().len(), 2);
+            json.write(&batch).unwrap();
+        }
+        rows.extend(json.into_inner());
+    }
+    let mut rows: Vec<_> = std::str::from_utf8(&rows).unwrap().lines().collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            r#"{"s":null,"m":null}"#,
+            r#"{"s":{"n":5,"added":null,"l":[{"y":1},null]},"m":{"k":{"w":7},"j":null}}"#,
+            r#"{"s":{"n":6,"added":null,"l":[]},"m":{"k":{"w":8}}}"#,
+            r#"{"s":{"n":null,"added":null,"l":null},"m":{}}"#,
+        ]
+    );
+}

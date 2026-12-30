@@ -217,6 +217,26 @@ pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseEr
             table_with_joins: _,
             alias,
         } => check_table_alias(alias.as_ref()),
+        sp::TableFactor::UNNEST {
+            alias,
+            array_exprs: _,
+            with_offset,
+            with_offset_alias,
+            with_ordinality: _,
+        } => {
+            check_table_alias(alias.as_ref())?;
+            refuse([(
+                *with_offset || with_offset_alias.is_some(),
+                "UNNEST ... WITH OFFSET (use WITH ORDINALITY, which counts from 1)",
+            )])
+        }
+        sp::TableFactor::Function {
+            lateral: _,
+            name: _,
+            args: _,
+            with_ordinality: _,
+            alias,
+        } => check_table_alias(alias.as_ref()),
         // The conversion refuses the others.
         _ => Ok(()),
     }

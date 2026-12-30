@@ -1435,15 +1435,23 @@ pub enum SrfKind {
     /// `information_schema._pg_expandarray(array)`: one
     /// `STRUCT(x elem, n INT4)` per element, `n` its 1-based subscript.
     ExpandArray,
+    /// `unnest(array)` of a `LEFT JOIN UNNEST(...)`: a row for which every
+    /// array is NULL or empty is kept, with NULL in the columns of all the
+    /// functions beside it.
+    UnnestOuter,
+    /// `WITH ORDINALITY`: the number of each row among those of its input
+    /// row, a BIGINT from 1. The argument is a NULL literal.
+    Ordinality,
 }
 
 impl SrfKind {
     /// The SQL function name.
     pub fn name(self) -> &'static str {
         match self {
-            SrfKind::Unnest => "unnest",
+            SrfKind::Unnest | SrfKind::UnnestOuter => "unnest",
             SrfKind::GenerateSubscripts => "generate_subscripts",
             SrfKind::ExpandArray => "_pg_expandarray",
+            SrfKind::Ordinality => "ordinality",
         }
     }
 
@@ -1466,8 +1474,11 @@ impl SrfKind {
     /// type for `unnest`, `Int32` for `generate_subscripts`.
     pub fn output_type(self, array: &DataType) -> DataType {
         match (self, array) {
-            (SrfKind::Unnest, DataType::List(element)) => (**element).clone(),
-            (SrfKind::Unnest, _) => DataType::Null,
+            (SrfKind::Unnest | SrfKind::UnnestOuter, DataType::List(element)) => {
+                (**element).clone()
+            }
+            (SrfKind::Unnest | SrfKind::UnnestOuter, _) => DataType::Null,
+            (SrfKind::Ordinality, _) => DataType::Int64,
             (SrfKind::GenerateSubscripts, _) => DataType::Int32,
             (SrfKind::ExpandArray, DataType::List(element)) => DataType::Struct(vec![
                 ("x".to_string(), (**element).clone()),
@@ -1481,6 +1492,8 @@ impl SrfKind {
     pub fn display(self, arg: &PlanExpr) -> String {
         match self {
             SrfKind::Unnest => format!("unnest({arg})"),
+            SrfKind::UnnestOuter => format!("outer unnest({arg})"),
+            SrfKind::Ordinality => "ordinality".to_string(),
             SrfKind::GenerateSubscripts => format!("generate_subscripts({arg}, 1)"),
             SrfKind::ExpandArray => format!("_pg_expandarray({arg})"),
         }

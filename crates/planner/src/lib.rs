@@ -21,6 +21,7 @@ pub mod pushdown;
 pub mod remote_join;
 pub mod selectivity;
 pub mod topn;
+mod write_stages;
 
 pub use analyzer::{
     parse_hints, AnalysisPass, Analyzer, AnalyzerContext, Hint, HintSet, SqlDialect,
@@ -50,3 +51,4 @@ pub use planner::{
 };
 pub use properties::ActualProperties;
 pub use selectivity::{selectivity, ColumnStatsLookup, EmptyLookup};
+pub use write_stages::write_in_stages;

@@ -10,7 +10,8 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
   4. a proxy in front of the catalog loses answers, and the server is killed
      while it writes, before its commit and after it. Trino then checks that
      the table has all rows of a statement or none, and never twice;
-  5. Arneb and Trino read the same rows of earlier snapshots.
+  5. the two workers of a cluster write, and one of them is killed.
+  6. Arneb and Trino read the same rows of earlier snapshots.
 
 Needs psql, and these services:
 
@@ -31,6 +32,7 @@ Environment:
 
 import concurrent.futures
 import http.server
+import json
 import os
 import re
 import shlex
@@ -135,6 +137,8 @@ def free_port():
 
 
 class Arneb:
+    options = ["serve", "--no-trino"]
+
     def __init__(self, directory, catalog_url):
         self.directory = directory
         self.port = free_port()
@@ -147,41 +151,44 @@ uri = "{catalog_url}"
 writes_enabled = %s
 {SETTINGS}
 """
-        with open(self.config, "w") as f:
-            f.write(
-                f"""bind_address = "127.0.0.1"
-port = {self.port}
+        self.rpc_port = free_port()
+        storage = f"""
 [storage.s3]
 region = "us-east-1"
 endpoint = "{S3}"
 allow_http = true
 access_key_id = "s3admin"
 secret_access_key = "s3adminsecret"
-[cluster]
-rpc_port = {free_port()}
 """
+        self.settings = f'bind_address = "127.0.0.1"\n{storage}'
+        with open(self.config, "w") as f:
+            f.write(
+                f"port = {self.port}\n{self.settings}[cluster]\nrpc_port = {self.rpc_port}\n"
                 + catalog % ("lake", "true")
                 + catalog % ("readonly", "false")
             )
         self.start()
 
     def start(self):
-        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
-        env["RUST_LOG"] = "warn,arneb_engine=info"
-        self.log = open(os.path.join(self.directory, "arneb.log"), "a")
-        self.process = subprocess.Popen(
-            [ARNEB, "serve", "--config", self.config, "--no-trino"],
-            cwd=self.directory,
-            env=env,
-            stdout=self.log,
-            stderr=self.log,
-        )
+        self.process = self.run(*self.options, "--config", self.config)
         for _ in range(120):
             if self.psql("SELECT 1").returncode == 0:
                 return
             assert self.process.poll() is None, "arneb has stopped"
             time.sleep(0.5)
         raise AssertionError("arneb does not start")
+
+    def run(self, *arguments):
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env["RUST_LOG"] = "warn,arneb_engine=info"
+        # The nodes of a cluster refuse each other without one once a
+        # catalog has a password.
+        env["ARNEB_CLUSTER_SECRET"] = "only-for-the-nodes-of-this-smoke-test"
+        env["ARNEB_RETRY_POLICY"] = getattr(self, "retry", "none")
+        log = open(os.path.join(self.directory, "arneb.log"), "a")
+        return subprocess.Popen(
+            [ARNEB, *arguments], cwd=self.directory, env=env, stdout=log, stderr=log
+        )
 
     def kill(self):
         self.process.send_signal(signal.SIGKILL)
@@ -210,6 +217,46 @@ rpc_port = {free_port()}
         assert done.returncode != 0 and reason in done.stderr, f"{sql}: {done}"
 
 
+class Cluster(Arneb):
+    """A coordinator and two workers, which get the catalogs from it."""
+
+    options = [*Arneb.options, "--role", "coordinator"]
+    workers = ()
+    retry = "none"
+
+    def start(self):
+        super().start()
+        self.workers = [self.start_worker(n) for n in (1, 2)]
+        self.wait_for_workers(2)
+
+    def start_worker(self, n):
+        config = os.path.join(self.directory, f"worker-{n}.toml")
+        with open(config, "w") as f:
+            f.write(
+                f"""{self.settings}[cluster]
+rpc_port = {free_port()}
+coordinator_address = "127.0.0.1:{self.rpc_port}"
+worker_id = "worker-{n}"
+"""
+            )
+        return self.run("worker", "--config", config)
+
+    def wait_for_workers(self, n):
+        url = f"http://127.0.0.1:{self.port + 1000}/api/v1/cluster/workers"
+        for _ in range(120):
+            with OPENER.open(url, timeout=10) as answer:
+                workers = json.load(answer)
+            if len([w for w in workers if w["alive"] and w["state"] == "active"]) == n:
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"not {n} workers: {workers}")
+
+    def kill(self):
+        for process in (*self.workers, self.process):
+            process.kill()
+            process.wait()
+
+
 def run(command):
     done = subprocess.run(command, capture_output=True, text=True)
     assert done.returncode == 0, f"{command}: {done.stdout}{done.stderr}"
@@ -221,8 +268,12 @@ def trino(sql):
     return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
 
 
+ONE_SPARK = threading.Lock()  # Its embedded metastore takes one process.
+
+
 def spark(*statements):
-    out = run([*SPARK, "-e", "USE lake.smoke; " + "; ".join(statements)])
+    with ONE_SPARK:
+        out = run([*SPARK, "-e", "USE lake.smoke; " + "; ".join(statements)])
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -415,6 +466,74 @@ def partitioning(arneb):
     arneb.refuses(many, "ORDER BY")
 
 
+def on_workers(arneb):
+    """The workers write, each its part of the rows."""
+    trino("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS copied; DROP TABLE IF EXISTS joined; "
+          "DROP TABLE IF EXISTS copied_parts; DROP TABLE IF EXISTS twice; DROP TABLE IF EXISTS strict; "
+          "CREATE TABLE facts WITH (partitioning = ARRAY['part']) AS "
+          "SELECT a * 1000 + b AS n, mod(b, 8) AS part, CAST(a AS varchar) AS s "
+          "FROM UNNEST(sequence(0, 999)) x(a) CROSS JOIN UNNEST(sequence(0, 999)) y(b); "
+          "CREATE TABLE copied (n bigint, part bigint, s varchar); "
+          "CREATE TABLE strict (n integer NOT NULL); "
+          "CREATE TABLE copied_parts (n bigint, part bigint, s varchar) "
+          "WITH (partitioning = ARRAY['part', 'bucket(s, 3)'])")
+    facts = "SELECT count(*), count(DISTINCT n), sum(n) FROM "
+    everything = ['1000000","1000000","499999500000']
+
+    def files(table):
+        return int(trino(f'SELECT count(*) FROM "{table}$files"')[0])
+
+    arneb.sql("INSERT INTO lake.smoke.copied SELECT * FROM lake.smoke.facts")
+    check("workers copy a table", trino(facts + "copied"), everything)
+    assert files("copied") >= 2, "one node has written all rows"
+    arneb.sql("INSERT INTO lake.smoke.copied_parts SELECT * FROM lake.smoke.facts")
+    check("into partitions", trino(facts + "copied_parts"), everything)
+    check("each with its rows", trino("SELECT count(*) FROM copied_parts WHERE part = 3"), ["125000"])
+    arneb.sql(
+        "CREATE TABLE lake.smoke.joined AS SELECT a.s, count(*) AS n, sum(b.n) AS total "
+        "FROM lake.smoke.facts a JOIN lake.smoke.copied b ON a.n = b.n GROUP BY a.s "
+        "UNION ALL SELECT s, 0, n FROM lake.smoke.facts WHERE n < 10"
+    )
+    check("a join, an aggregate and a union", trino("SELECT count(*), sum(n), sum(total) FROM joined"),
+          ['1010","1000000","499999500045'])
+    # Two stages with the same plan. Each has to write files of its own.
+    arneb.sql("CREATE TABLE lake.smoke.twice AS SELECT * FROM lake.smoke.facts UNION ALL SELECT * FROM lake.smoke.facts")
+    check("the same rows twice", trino(facts + "twice"), ['2000000","1000000","999999000000'])
+    check("in different files", trino('SELECT count(*) - count(DISTINCT file_path) FROM "twice$files"'), ["0"])
+    arneb.sql("INSERT INTO lake.smoke.copied SELECT * FROM lake.smoke.facts ORDER BY n DESC LIMIT 5")
+    check("a limit stays one", trino("SELECT count(*) FROM copied"), ["1000005"])
+    check("Spark reads them", spark("SELECT count(*) FROM copied"), ["1000005"])
+
+    arneb.refuses("INSERT INTO lake.smoke.strict SELECT nullif(n, 999999) FROM lake.smoke.facts", "not-null")
+    arneb.refuses("INSERT INTO lake.smoke.strict SELECT 1 / (n - 5) FROM lake.smoke.facts", "zero")
+    check("a failure on a worker writes nothing", trino("SELECT count(*) FROM strict"), ["0"])
+
+    def lose_a_worker(times):
+        """Kills one during an INSERT of `times` million rows."""
+        insert = arneb.begin(
+            "INSERT INTO lake.smoke.copied SELECT a.* FROM lake.smoke.facts a, "
+            f"lake.smoke.facts b WHERE b.n < {times}"
+        )
+        time.sleep(3)
+        assert insert.poll() is None, "too fast to kill a worker"
+        arneb.workers[0].kill()
+        arneb.workers[0].wait()
+        return insert.wait(300)
+
+    before = trino("SELECT count(*) FROM copied")
+    assert lose_a_worker(40) != 0
+    check("a lost worker: nothing is written", trino("SELECT count(*) FROM copied"), before)
+    arneb.wait_for_workers(1)
+    arneb.sql("INSERT INTO lake.smoke.copied SELECT * FROM lake.smoke.facts WHERE n < 10")
+    check("the other one goes on", trino("SELECT count(*) FROM copied"), ["1000015"])
+
+    arneb.kill()
+    arneb.retry = "query"
+    arneb.start()
+    assert lose_a_worker(10) == 0
+    check("run again: every row once", trino("SELECT count(*) FROM copied"), ["11000015"])
+
+
 def taking_turns(arneb):
     spark(
         "DROP TABLE IF EXISTS turns",
@@ -596,12 +715,12 @@ def faults_creating(arneb, proxy):
         arneb.start()
 
 
-def on_server(catalog_url, *parts):
+def on_server(catalog_url, *parts, server=Arneb):
     """Runs the parts one after the other on an Arneb of their own."""
     with tempfile.TemporaryDirectory(prefix="arneb-iceberg-") as directory:
         arneb = None
         try:
-            arneb = Arneb(directory, catalog_url)
+            arneb = server(directory, catalog_url)
             for part in parts:
                 part(arneb)
         except BaseException:
@@ -623,6 +742,7 @@ def main():
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning),
             pool.submit(on_server, REST, taking_turns, time_travel, refusals),
+            pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),
         ]

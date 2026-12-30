@@ -45,6 +45,7 @@ arneb-iceberg = { path = "../iceberg" }
 arneb-delta = { path = "../delta" }
 arneb-postgresql = { path = "../postgresql" }
 arneb-mysql = { path = "../mysql" }
+arneb-sqlserver = { path = "../sqlserver" }
 arneb-clickhouse = { path = "../clickhouse" }
 arneb-kafka = { path = "../kafka" }
 arrow = { workspace = true, features = ["prettyprint"] }

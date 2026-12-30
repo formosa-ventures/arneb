@@ -32,5 +32,6 @@ apache-avro = { version = "0.23", default-features = false, features = ["snappy"
 flate2 = "1"
 
 [dev-dependencies]
+arrow-json.workspace = true
 axum = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net"] }

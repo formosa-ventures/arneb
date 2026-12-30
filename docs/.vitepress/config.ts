@@ -109,6 +109,7 @@ export default defineConfig({
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
             { text: 'MySQL', link: '/connectors/mysql' },
             { text: 'ClickHouse', link: '/connectors/clickhouse' },
+            { text: 'SQL Server', link: '/connectors/sqlserver' },
             { text: 'Kafka', link: '/connectors/kafka' }
           ]
         }

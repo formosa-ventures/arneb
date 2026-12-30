@@ -903,10 +903,22 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                     span,
                 })
             }
-            _ => Err(ParseError::UnsupportedFeature(format!(
-                "compound identifier with {} parts",
-                idents.len()
-            ))),
+            // More parts than a table's full name and a column: the others
+            // are fields of a struct column.
+            _ => {
+                let mut idents = idents;
+                let fields = idents.split_off(idents.len().min(4));
+                let _levels = Level::enter(fields.len())?;
+                let mut expr = convert_expr(sp::Expr::CompoundIdentifier(idents))?;
+                for field in fields {
+                    expr = ast::Expr::FieldAccess {
+                        expr: Box::new(expr),
+                        field: field.value,
+                        span,
+                    };
+                }
+                Ok(expr)
+            }
         },
         sp::Expr::Value(val_with_span) => {
             // Recognise extended-query protocol placeholders
@@ -2672,10 +2684,69 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
                 column_aliases,
             })
         }
+        sp::TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_ordinality,
+            ..
+        } => convert_unnest(array_exprs, with_ordinality, alias),
+        // `LATERAL UNNEST(...)`: UNNEST is lateral without the word.
+        sp::TableFactor::Function {
+            name,
+            args,
+            with_ordinality,
+            alias,
+            ..
+        } if is_unnest(&name) => {
+            let arrays = args
+                .into_iter()
+                .map(|arg| match arg {
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(expr)) => Ok(expr),
+                    other => Err(ParseError::InvalidSyntax(format!(
+                        "UNNEST takes arrays and maps, not {other}"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?;
+            convert_unnest(arrays, with_ordinality, alias)
+        }
         _ => Err(ParseError::UnsupportedFeature(
             "unsupported table factor".to_string(),
         )),
     }
+}
+
+fn is_unnest(name: &sp::ObjectName) -> bool {
+    matches!(
+        name.0.as_slice(),
+        [sp::ObjectNamePart::Identifier(ident)] if ident.value.eq_ignore_ascii_case("unnest")
+    )
+}
+
+/// `UNNEST(...)` as a FROM item.
+fn convert_unnest(
+    arrays: Vec<sp::Expr>,
+    with_ordinality: bool,
+    alias: Option<sp::TableAlias>,
+) -> Result<ast::TableFactor, ParseError> {
+    if arrays.is_empty() {
+        return Err(ParseError::InvalidSyntax(
+            "UNNEST needs an array or a map".to_string(),
+        ));
+    }
+    let column_aliases = alias
+        .as_ref()
+        .map(convert_table_alias_columns)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(ast::TableFactor::Unnest {
+        arrays: arrays
+            .into_iter()
+            .map(convert_expr)
+            .collect::<Result<_, _>>()?,
+        with_ordinality,
+        alias: alias.map(|a| a.name.value),
+        column_aliases,
+    })
 }
 
 /// `FROM 'path'`: a one-part name written as a single-quoted string.
@@ -2923,12 +2994,32 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
         }
         sp::Value::SingleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
         sp::Value::DoubleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
+        sp::Value::HexStringLiteral(s) => binary_literal(&s),
         sp::Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         sp::Value::Null => Ok(ScalarValue::Null),
         other => Err(ParseError::UnsupportedFeature(format!(
             "literal value: {other}"
         ))),
     }
+}
+
+/// The bytes of a `VARBINARY` literal, `X'65683F'`. As in Trino, the digits
+/// may have white space between them.
+fn binary_literal(digits: &str) -> Result<ScalarValue, ParseError> {
+    let invalid = |why: &str| ParseError::InvalidSyntax(format!("X'{digits}': {why}"));
+    let nibbles: Vec<u8> = digits
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("a binary literal can only contain hexadecimal digits"))?;
+    if !nibbles.len().is_multiple_of(2) {
+        return Err(invalid(
+            "a binary literal must contain an even number of digits",
+        ));
+    }
+    let bytes = nibbles.chunks(2).map(|pair| (pair[0] << 4) | pair[1]);
+    Ok(ScalarValue::Binary(bytes.collect()))
 }
 
 /// Types a literal like `100.00` as Trino does: DECIMAL(p,s) where `s` is

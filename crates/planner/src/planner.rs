@@ -19,6 +19,7 @@ use crate::plan::{
 
 mod select_clauses;
 mod select_subquery;
+mod unnest;
 mod views;
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
@@ -289,6 +290,45 @@ impl PlanningContext {
         self.resolve_column(&col_ref.name, &col_ref.qualifier(), location)
     }
 
+    /// [`Self::resolve_column_ref`], or the struct column and its fields that
+    /// `col_ref` names. A dotted name is a column if there is one; only then
+    /// are its last parts taken as fields, as few of them as possible.
+    fn resolve_path(
+        &self,
+        col_ref: &ast::ColumnRef,
+        location: Option<arneb_common::error::Location>,
+    ) -> Result<ColumnPath, PlanError> {
+        let not_found = match self.resolve_column_ref(col_ref, location) {
+            Ok((index, column)) => {
+                return Ok(ColumnPath {
+                    index,
+                    column,
+                    fields: Vec::new(),
+                })
+            }
+            Err(e @ PlanError::ColumnNotFound { .. }) => e,
+            Err(e) => return Err(e),
+        };
+        let mut parts = col_ref.qualifier();
+        parts.push(&col_ref.name);
+        for prefix in (1..parts.len()).rev() {
+            let (qualifier, name) = (&parts[..prefix - 1], parts[prefix - 1]);
+            match self.resolve_column(name, qualifier, location) {
+                Ok((index, column)) if matches!(column.data_type, DataType::Struct(_)) => {
+                    let fields = parts[prefix..].iter().map(|f| f.to_string()).collect();
+                    return Ok(ColumnPath {
+                        index,
+                        column,
+                        fields,
+                    });
+                }
+                Ok(_) | Err(PlanError::ColumnNotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(not_found)
+    }
+
     /// Return all columns as ColumnInfo.
     #[allow(dead_code)]
     fn all_columns(&self) -> Vec<ColumnInfo> {
@@ -304,6 +344,36 @@ impl PlanningContext {
             .filter(|(_, (q, _))| q.as_ref().is_some_and(|q| q.matches(qualifier)))
             .map(|(i, (_, c))| (i, c.clone()))
             .collect()
+    }
+}
+
+/// A column, or a field of a struct column, that a dotted name means.
+struct ColumnPath {
+    index: usize,
+    column: ColumnInfo,
+    /// The fields to take, from the column inwards. Empty for the column.
+    fields: Vec<String>,
+}
+
+impl ColumnPath {
+    #[inline(never)]
+    fn into_expr(self, span: Option<arneb_sql_parser::Span>) -> Result<PlanExpr, PlanError> {
+        let mut expr = PlanExpr::Column {
+            index: self.index,
+            name: self.column.name,
+            span,
+        };
+        let mut data_type = self.column.data_type;
+        for field in self.fields {
+            crate::analyzer::check_get_field(Some(&data_type), &field)?;
+            if let DataType::Struct(fields) = &data_type {
+                data_type = crate::analyzer::struct_field_type(fields, &field)
+                    .cloned()
+                    .unwrap_or(DataType::Null);
+            }
+            expr = PlanExpr::GetField(Box::new((expr, field)));
+        }
+        Ok(expr)
     }
 }
 
@@ -2603,6 +2673,24 @@ impl<'a> QueryPlanner<'a> {
 
         // Multiple FROM items → implicit CROSS JOIN
         for twj in &from[1..] {
+            if unnest::reads_columns(&twj.relation) {
+                (plan, ctx) = self
+                    .plan_unnest_join(plan, ctx, &unnest::cross_join(&twj.relation))
+                    .await?;
+                // `t, UNNEST(t.a) JOIN c` joins `c` to UNNEST alone, which is
+                // the same rows as joining it to `t` and UNNEST, unless the
+                // join keeps the rows of `c`.
+                if twj.joins.iter().any(|j| j.join_type.null_extends_left()) {
+                    return Err(PlanError::UnsupportedExpression {
+                        message: "RIGHT and FULL JOIN after an UNNEST that reads an earlier FROM \
+                                  item are not supported"
+                            .to_string(),
+                        location: None,
+                    });
+                }
+                (plan, ctx) = self.plan_joins(plan, ctx, &twj.joins).await?;
+                continue;
+            }
             let (right_plan, right_ctx) = self
                 .plan_table_with_joins(twj)
                 .await
@@ -2625,9 +2713,22 @@ impl<'a> QueryPlanner<'a> {
         &self,
         twj: &ast::TableWithJoins,
     ) -> Result<(LogicalPlan, PlanningContext), PlanError> {
-        let (mut plan, mut ctx) = self.plan_table_factor(&twj.relation).await?;
+        let (plan, ctx) = self.plan_table_factor(&twj.relation).await?;
+        self.plan_joins(plan, ctx, &twj.joins).await
+    }
 
-        for join in &twj.joins {
+    /// Joins `joins` one after the other to `plan`, whose columns `ctx` holds.
+    async fn plan_joins(
+        &self,
+        mut plan: LogicalPlan,
+        mut ctx: PlanningContext,
+        joins: &[ast::Join],
+    ) -> Result<(LogicalPlan, PlanningContext), PlanError> {
+        for join in joins {
+            if unnest::reads_columns(&join.relation) {
+                (plan, ctx) = self.plan_unnest_join(plan, ctx, join).await?;
+                continue;
+            }
             let (right_plan, right_ctx) = self
                 .plan_table_factor(&join.relation)
                 .await
@@ -2847,6 +2948,10 @@ impl<'a> QueryPlanner<'a> {
                 ctx.add_table_columns(Some(qualifier.into()), &plan.schema());
                 Ok((plan, ctx))
             }
+            ast::TableFactor::Unnest { .. } => {
+                let one_row = (LogicalPlan::OneRow, PlanningContext::new());
+                self.plan_unnest(one_row, factor, SrfKind::Unnest).await
+            }
             ast::TableFactor::Subquery {
                 query,
                 alias,
@@ -2946,12 +3051,8 @@ impl<'a> QueryPlanner<'a> {
         let node_span = Some(expr.span());
         match expr {
             ast::Expr::Column { col_ref, .. } => {
-                let (index, col_info) = ctx.resolve_column_ref(col_ref, Some(col_ref.span.start))?;
-                Ok(PlanExpr::Column {
-                    index,
-                    name: col_info.name,
-                    span: node_span,
-                })
+                let path = ctx.resolve_path(col_ref, Some(col_ref.span.start))?;
+                path.into_expr(node_span)
             }
             ast::Expr::Literal { value, .. } => Ok(PlanExpr::Literal {
                 value: value.clone(),
@@ -4634,13 +4735,12 @@ fn same_correlation(
     outer_ctx: &PlanningContext,
     inner_ctx: &PlanningContext,
 ) -> bool {
-    fn column_index(expr: &ast::Expr, ctx: &PlanningContext) -> Option<usize> {
+    fn column_index(expr: &ast::Expr, ctx: &PlanningContext) -> Option<(usize, Vec<String>)> {
         let ast::Expr::Column { col_ref, .. } = expr else {
             return None;
         };
-        ctx.resolve_column_ref(col_ref, None)
-            .ok()
-            .map(|(index, _)| index)
+        let path = ctx.resolve_path(col_ref, None).ok()?;
+        Some((path.index, path.fields))
     }
     column_index(&left.0, outer_ctx) == column_index(&right.0, outer_ctx)
         && column_index(&left.1, inner_ctx) == column_index(&right.1, inner_ctx)
@@ -4701,7 +4801,7 @@ fn factor_or_correlations(
 /// of this scope too, not one of the scopes around it.
 fn in_scope(col_ref: &ast::ColumnRef, ctx: &PlanningContext) -> bool {
     !matches!(
-        ctx.resolve_column_ref(col_ref, None),
+        ctx.resolve_path(col_ref, None),
         Err(PlanError::ColumnNotFound { .. })
     )
 }
@@ -4889,6 +4989,9 @@ fn srf_array_argument(kind: SrfKind, call: &ast::Expr) -> Result<&ast::Expr, Pla
             message: "_pg_expandarray takes exactly one array argument".to_string(),
             location: None,
         }),
+        (SrfKind::UnnestOuter | SrfKind::Ordinality, _) => {
+            unreachable!("no function name denotes these")
+        }
     }
 }
 

@@ -27,9 +27,9 @@ use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
 use arrow::array::{
-    cast::AsArray, Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, RecordBatchOptions, StringArray,
-    UInt32Array,
+    cast::AsArray, Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, RecordBatchOptions,
+    StringArray, UInt32Array,
 };
 use arrow::compute;
 use arrow::datatypes::{
@@ -549,6 +549,7 @@ enum TypedKey<'a> {
     Int32(&'a Int32Array),
     Int64(&'a Int64Array),
     Utf8(&'a StringArray),
+    Binary(&'a BinaryArray),
     Boolean(&'a BooleanArray),
     Float32(&'a Float32Array),
     Float64(&'a Float64Array),
@@ -571,6 +572,7 @@ impl<'a> TypedKey<'a> {
             ArrowDataType::Int32 => TypedKey::Int32(arr.as_primitive::<Int32Type>()),
             ArrowDataType::Int64 => TypedKey::Int64(arr.as_primitive::<Int64Type>()),
             ArrowDataType::Utf8 => TypedKey::Utf8(arr.as_string::<i32>()),
+            ArrowDataType::Binary => TypedKey::Binary(arr.as_binary::<i32>()),
             ArrowDataType::Boolean => TypedKey::Boolean(
                 arr.as_any()
                     .downcast_ref::<BooleanArray>()
@@ -600,6 +602,7 @@ impl<'a> TypedKey<'a> {
             TypedKey::Int32(a) => a.is_null(row),
             TypedKey::Int64(a) => a.is_null(row),
             TypedKey::Utf8(a) => a.is_null(row),
+            TypedKey::Binary(a) => a.is_null(row),
             TypedKey::Boolean(a) => a.is_null(row),
             TypedKey::Float32(a) => a.is_null(row) || a.value(row).is_nan(),
             TypedKey::Float64(a) => a.is_null(row) || a.value(row).is_nan(),
@@ -620,6 +623,7 @@ impl<'a> TypedKey<'a> {
             TypedKey::Int32(a) => i64::from(a.value(row)).hash(&mut hasher),
             TypedKey::Int64(a) => a.value(row).hash(&mut hasher),
             TypedKey::Utf8(a) => a.value(row).hash(&mut hasher),
+            TypedKey::Binary(a) => a.value(row).hash(&mut hasher),
             TypedKey::Boolean(a) => a.value(row).hash(&mut hasher),
             TypedKey::Float32(a) => f32_key_bits(a.value(row)).hash(&mut hasher),
             TypedKey::Float64(a) => f64_key_bits(a.value(row)).hash(&mut hasher),
@@ -781,6 +785,7 @@ enum CompactNeMap {
     Date32(FastHashMap<u64, CompactNe<i32>>),
     Decimal128(FastHashMap<u64, CompactNe<i128>>),
     Utf8(FastHashMap<u64, CompactNe<String>>),
+    Binary(FastHashMap<u64, CompactNe<Vec<u8>>>),
     /// A timestamp of any unit and time zone; both sides have one type.
     Timestamp(FastHashMap<u64, CompactNe<i64>>),
 }
@@ -814,6 +819,7 @@ impl CompactNeMap {
             ArrowDataType::Date32 => Self::Date32(FastHashMap::default()),
             ArrowDataType::Decimal128(_, _) => Self::Decimal128(FastHashMap::default()),
             ArrowDataType::Utf8 => Self::Utf8(FastHashMap::default()),
+            ArrowDataType::Binary => Self::Binary(FastHashMap::default()),
             _ => return None,
         })
     }
@@ -862,6 +868,13 @@ impl CompactNeMap {
                     entry.insert(values.value(row).to_owned());
                 }
             }
+            Self::Binary(map) => {
+                let values = values.as_binary::<i32>();
+                let entry = map.entry(hash).or_default();
+                if !values.is_null(row) {
+                    entry.insert(values.value(row).to_owned());
+                }
+            }
         }
     }
 
@@ -894,6 +907,14 @@ impl CompactNeMap {
             Self::Decimal128(map) => {
                 primitive_matches!(map, values.as_primitive::<Decimal128Type>())
             }
+            Self::Binary(map) => {
+                let values = values.as_binary::<i32>();
+                !values.is_null(row)
+                    && map.get(&hash).is_some_and(|entry| {
+                        entry.distinct >= 2
+                            || (entry.distinct == 1 && entry.v0 != values.value(row))
+                    })
+            }
             Self::Utf8(map) => {
                 let values = values.as_string::<i32>();
                 !values.is_null(row)
@@ -922,6 +943,9 @@ impl CompactNeMap {
             Self::Decimal128(map) => fixed_bytes!(map, i128),
             Self::Utf8(map) => {
                 fixed_bytes!(map, String) + map.values().map(|v| v.v0.capacity()).sum::<usize>()
+            }
+            Self::Binary(map) => {
+                fixed_bytes!(map, Vec<u8>) + map.values().map(|v| v.v0.capacity()).sum::<usize>()
             }
         }
     }

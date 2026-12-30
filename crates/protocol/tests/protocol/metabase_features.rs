@@ -572,13 +572,13 @@ async fn array_subscripts_and_composites() {
             cells(&[Some("3"), Some("2")]),
         ]
     );
-    // A composite reaching the client goes in text, as Arrow displays it.
+    // A composite reaching the client is JSON.
     assert_eq!(
         rows(
             &client,
             "SELECT information_schema._pg_expandarray(ARRAY[7])"
         )
         .await,
-        [cells(&[Some("{x: 7, n: 1}")])]
+        [cells(&[Some(r#"{"x":7,"n":1}"#)])]
     );
 }

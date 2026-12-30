@@ -37,6 +37,7 @@ use arneb_connectors::scan_adapter::{
 };
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::ConnectorFactory;
+use arneb_delta::DeltaTables;
 use arneb_execution::{ConstantColumns, DataSource, DynamicFilterDomain, ScanContext};
 use arneb_planner::PlanExpr;
 
@@ -793,12 +794,25 @@ fn column_info_to_arrow_schema(columns: &[ColumnInfo]) -> Arc<arrow::datatypes::
 pub struct HiveConnectorFactory {
     /// Storage registry for resolving object stores.
     storage_registry: Arc<StorageRegistry>,
+    delta: Arc<DeltaTables>,
 }
 
 impl HiveConnectorFactory {
     /// Create a new Hive connector factory.
     pub fn new(storage_registry: Arc<StorageRegistry>) -> Self {
-        Self { storage_registry }
+        let delta = Arc::new(DeltaTables::new(storage_registry.clone()));
+        Self::with_delta_tables(storage_registry, delta)
+    }
+
+    /// [`Self::new`], with what `delta` has read already.
+    pub(crate) fn with_delta_tables(
+        storage_registry: Arc<StorageRegistry>,
+        delta: Arc<DeltaTables>,
+    ) -> Self {
+        Self {
+            storage_registry,
+            delta,
+        }
     }
 }
 
@@ -826,6 +840,11 @@ impl ConnectorFactory for HiveConnectorFactory {
         if arneb_iceberg::is_iceberg_table(properties) {
             return arneb_iceberg::create_data_source(&self.storage_registry, table, properties)
                 .await;
+        }
+
+        // Likewise the planned version of a Delta table.
+        if let Some(source) = self.delta.data_source(properties).await {
+            return source;
         }
 
         let prop = |key: &str| properties.get(key).map(String::as_str).unwrap_or_default();
@@ -1410,6 +1429,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("metadata_location"), "{err}");
+    }
+
+    /// A Delta table is planned and read from its log. A directory listing
+    /// would also find the files that its commits removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn factory_reads_the_planned_delta_version() {
+        let table = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../delta/tests/data/spark/rewritten");
+        let storage = Arc::new(StorageRegistry::new());
+        let provider = DeltaTables::new(storage.clone())
+            .provider(table.to_str().unwrap(), ("db".into(), "t".into()))
+            .await
+            .unwrap();
+        assert_eq!(provider.canonical_name(), Some(("db".into(), "t".into())));
+
+        // As on a worker, which has only the plan.
+        let source = HiveConnectorFactory::new(storage)
+            .create_data_source(
+                &TableReference::table("t"),
+                &provider.schema(),
+                &provider.properties(),
+            )
+            .await
+            .unwrap();
+        let mut rows = 0;
+        for partition in 0..source.partition_count() {
+            let stream = source.scan(&ScanContext::default(), partition).await;
+            let batches = arneb_common::stream::collect_stream(stream.unwrap()).await;
+            rows += batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>();
+        }
+        assert_eq!(rows, 4);
     }
 
     #[tokio::test]

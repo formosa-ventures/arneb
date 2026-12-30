@@ -137,6 +137,13 @@ read through the Hive catalog automatically, using their current Iceberg
 snapshot rather than a listing of the table location. See
 [Iceberg](/connectors/iceberg).
 
+## Delta Lake Tables
+
+Delta tables registered in the same metastore by Spark or Trino
+(`spark.sql.sources.provider=delta`) are read through the Hive catalog too, at
+the latest version in their transaction log. See
+[Delta Lake](/connectors/delta#tables-in-a-hive-metastore).
+
 ## Storage Configuration
 
 Hive tables are typically stored in object stores. Configure storage credentials either globally or per-catalog:

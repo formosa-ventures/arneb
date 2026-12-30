@@ -612,6 +612,7 @@ fn hash_one_cell_ahash<H: std::hash::Hasher>(
             .unwrap()
             .value(row)
             .hash(hasher),
+        ArrowDataType::Binary => col.as_binary::<i32>().value(row).hash(hasher),
         ArrowDataType::Date32 => col
             .as_any()
             .downcast_ref::<Date32Array>()

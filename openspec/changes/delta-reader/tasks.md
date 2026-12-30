@@ -22,7 +22,11 @@
 - [x] 4.2 By the log's statistics; the range logic of Iceberg moved to `arneb_execution::ValueRange`
 - [x] 4.3 Tests: a skipped file is not opened, and no row of the fixtures is lost
 
+## 5. Hive Metastore
+
+- [x] 5.1 `hive` catalogs redirect tables with `spark.sql.sources.provider=delta`, by the SerDe parameter `path`
+- [x] 5.2 Checked with tables that Trino 484 and Spark 4.0.1 registered in HMS 4.2
+
 ## Later
 
-- [ ] Delta tables in a Hive Metastore (`spark.sql.sources.provider=delta`)
 - [ ] `read_delta('path')`

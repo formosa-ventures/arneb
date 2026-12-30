@@ -604,8 +604,8 @@ impl LiveCatalogs {
         }
     }
 
-    /// Hive (Iceberg tables in the same metastore are redirected to the
-    /// Iceberg reader by the Hive catalog).
+    /// Hive (Iceberg and Delta tables in the same metastore are redirected to
+    /// their readers by the Hive catalog).
     async fn build_hive(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
         let metastore_uri = spec.metastore_uri.as_deref().ok_or_else(|| {
             CatalogBuildError::Invalid("hive catalog requires metastore_uri".into())
@@ -620,9 +620,9 @@ impl LiveCatalogs {
             .map_err(|e| CatalogBuildError::Unreachable(format!("{metastore_uri}: {e}")))?;
         let provider = Arc::new(arneb_hive::catalog::HiveCatalogProvider::new(
             Arc::new(hms_client),
-            storage.clone(),
+            storage,
         ));
-        let connector = Arc::new(arneb_hive::datasource::HiveConnectorFactory::new(storage));
+        let connector = Arc::new(provider.connector_factory());
         tracing::info!(
             catalog = %spec.name,
             metastore = %metastore_uri,

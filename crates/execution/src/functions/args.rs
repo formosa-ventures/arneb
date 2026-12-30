@@ -52,6 +52,13 @@ pub(crate) fn cast_to(
     if from == to {
         return Ok(arr.clone());
     }
+    // Arrow would write the elements as text, `[1, 2]`.
+    if from.is_nested() {
+        return Err(invalid(format!(
+            "{} does not take an array, map or struct",
+            name.to_lowercase()
+        )));
+    }
     let is_text = matches!(
         from,
         ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View

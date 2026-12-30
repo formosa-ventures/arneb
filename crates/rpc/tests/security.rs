@@ -76,6 +76,7 @@ fn descriptor() -> TaskDescriptor {
         pending_dynamic_filters: Vec::new(),
         scan_task_count: 1,
         must_drain: false,
+        write: None,
         catalog_version: None,
         dynamic_filtering: None,
     }

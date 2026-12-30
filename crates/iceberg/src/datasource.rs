@@ -13,11 +13,12 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType as ArrowDataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
+use parquet::arrow::parquet_to_arrow_schema;
 use parquet::schema::types::SchemaDescriptor;
 use tracing::debug;
 
@@ -26,16 +27,16 @@ use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{
-    adapt_batch, literal_types_match, remap_filter, ColumnSource,
+    adapt_batch, literal_types_match, remap_filter, ColumnSource, ValueSource,
 };
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
-use crate::catalog::{METADATA_LOCATION_PARAM, SNAPSHOT_ID_PROP};
+use crate::catalog::{METADATA_LOCATION_PARAM, SCHEMA_ID_PROP, SNAPSHOT_ID_PROP};
 use crate::deletes::{drop_deleted, DeleteReader};
 use crate::manifest::ManifestFile;
-use crate::metadata::TableMetadata;
+use crate::metadata::{field_id, with_field_id, MappedField, TableMetadata};
 use crate::planning::SnapshotFiles;
 use crate::prune::manifest_ruled_out;
 
@@ -103,6 +104,14 @@ pub async fn create_data_source(
         })?),
         None => metadata.current_snapshot_id,
     };
+    // The schema that was planned, which is not the current one for a past
+    // version of the table.
+    let metadata = match properties.get(SCHEMA_ID_PROP) {
+        Some(s) => metadata.with_schema(s.parse().map_err(|_| {
+            ConnectorError::ReadError(format!("invalid schema_id property '{s}'"))
+        })?)?,
+        None => metadata,
+    };
     let metadata = Arc::new(metadata);
     let files = SnapshotFiles::open(
         storage.clone(),
@@ -129,12 +138,15 @@ pub async fn create_data_source(
 /// Data source over the live data files of one Iceberg snapshot.
 pub struct IcebergDataSource {
     storage: Arc<StorageRegistry>,
-    /// Exposed schema (current Iceberg schema, supported columns only).
+    /// Exposed schema (that of the snapshot read, supported columns only).
     columns: Vec<ColumnInfo>,
     /// Field ID of each exposed column (parallel to `columns`).
     field_ids: Vec<i32>,
-    /// Name → field ID fallback for files written without field IDs.
-    name_mapping: HashMap<String, i32>,
+    /// For the exposed columns that are nested, their types with the field IDs
+    /// of the parts (parallel to `columns`).
+    nested: Vec<Option<ArrowDataType>>,
+    /// The fields' names in files written without field IDs.
+    name_mapping: Vec<MappedField>,
     files: SnapshotFiles,
     metadata: Arc<TableMetadata>,
     /// Files the filters ruled out so far, for the `arneb::profile` event.
@@ -149,15 +161,21 @@ impl IcebergDataSource {
         files: SnapshotFiles,
         splits_per_file: usize,
     ) -> Self {
-        let (field_ids, columns) = metadata.current_schema.to_columns().0.into_iter().unzip();
-        let mut name_mapping = metadata.name_mapping();
-        if name_mapping.is_empty() {
-            // No explicit mapping: fall back to current column names.
-            for f in &metadata.current_schema.fields {
-                name_mapping.insert(f.name.clone(), f.id);
-            }
-        }
+        let (field_ids, columns): (Vec<i32>, _) =
+            metadata.current_schema.to_columns().0.into_iter().unzip();
+        let nested = field_ids
+            .iter()
+            .map(|id| {
+                let mut fields = metadata.current_schema.fields.iter();
+                let field_type = &fields.find(|f| f.id == *id)?.field_type;
+                field_type
+                    .is_nested()
+                    .then(|| field_type.with_field_ids())?
+            })
+            .collect();
+        let name_mapping = metadata.name_mapping();
         Self {
+            nested,
             storage,
             metadata,
             skipped: (0..files.len()).map(|_| AtomicBool::new(false)).collect(),
@@ -198,29 +216,96 @@ impl Drop for IcebergDataSource {
     }
 }
 
+/// `fields` of a file without field IDs, with the IDs `mapping` gives them.
+fn fields_by_name(fields: &Fields, mapping: &[MappedField]) -> Fields {
+    let mapping: HashMap<&str, &MappedField> = mapping
+        .iter()
+        .flat_map(|m| m.names.iter().map(move |name| (name.as_str(), m)))
+        .collect();
+    let with_id = |field: &FieldRef| {
+        let Some(mapped) = mapping.get(field.name().as_str()) else {
+            return field.clone();
+        };
+        let field = parts_by_name(field, &mapped.fields);
+        Arc::new(match mapped.field_id {
+            Some(id) => with_field_id(field, id),
+            None => field,
+        })
+    };
+    fields.iter().map(with_id).collect()
+}
+
+/// [`fields_by_name`] for the parts of `field`. Those of a list are mapped as
+/// `element`, those of a map as `key` and `value`, whatever the file calls
+/// them.
+fn parts_by_name(field: &Field, mapping: &[MappedField]) -> Field {
+    let part = |field: &Field, name: &str| {
+        let mapped = mapping.iter().find(|m| m.names.iter().any(|n| n == name));
+        Arc::new(parts_by_name(
+            field,
+            mapped.map_or(&[][..], |m| &m.fields[..]),
+        ))
+    };
+    let data_type = match field.data_type() {
+        ArrowDataType::Struct(fields) => ArrowDataType::Struct(fields_by_name(fields, mapping)),
+        ArrowDataType::List(element) => ArrowDataType::List(part(element, "element")),
+        ArrowDataType::Map(entries, sorted) => match entries.data_type() {
+            ArrowDataType::Struct(entry) if entry.len() == 2 => {
+                let entry = [part(&entry[0], "key"), part(&entry[1], "value")];
+                let entry = ArrowDataType::Struct(entry.into_iter().collect());
+                let entries = entries.as_ref().clone().with_data_type(entry);
+                ArrowDataType::Map(Arc::new(entries), *sorted)
+            }
+            _ => field.data_type().clone(),
+        },
+        other => other.clone(),
+    };
+    field.clone().with_data_type(data_type)
+}
+
 /// Per-file mapping from the table schema to the physical file schema.
 pub(crate) struct FileColumnMap {
+    /// The file's columns. Their types have the field IDs of nested parts.
+    fields: Fields,
     /// Field ID → root column index in the file.
     pub(crate) root_by_field: HashMap<i32, usize>,
 }
 
 impl FileColumnMap {
-    pub(crate) fn build(schema: &SchemaDescriptor, name_mapping: &HashMap<String, i32>) -> Self {
-        let roots = schema.root_schema().get_fields();
+    pub(crate) fn build(
+        schema: &SchemaDescriptor,
+        name_mapping: &[MappedField],
+    ) -> Result<Self, ExecutionError> {
+        // Not the reader's schema: that has the field IDs of the Arrow schema
+        // some writers put in the file, which need not have any.
+        let schema = parquet_to_arrow_schema(schema, None)
+            .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
+        let has_ids = schema.fields().iter().any(|f| field_id(f).is_some());
+        let fields = if has_ids {
+            schema.fields().clone()
+        } else {
+            fields_by_name(schema.fields(), name_mapping)
+        };
         let mut root_by_field = HashMap::new();
-        let has_ids = roots.iter().any(|f| f.get_basic_info().has_id());
-        for (idx, f) in roots.iter().enumerate() {
-            let info = f.get_basic_info();
-            let id = if has_ids {
-                info.has_id().then(|| info.id())
-            } else {
-                name_mapping.get(info.name()).copied()
-            };
-            if let Some(id) = id {
+        for (idx, f) in fields.iter().enumerate() {
+            if let Some(id) = field_id(f) {
                 root_by_field.entry(id).or_insert(idx);
             }
         }
-        Self { root_by_field }
+        Ok(Self {
+            fields,
+            root_by_field,
+        })
+    }
+
+    /// How to read the column at `root` as the nested type `table`, whose
+    /// parts are matched by field ID.
+    fn nested(&self, root: usize, table: &ArrowDataType) -> Result<ValueSource, String> {
+        let find = |file: &Fields, wanted: &Field| {
+            let id = field_id(wanted)?;
+            file.iter().position(|f| field_id(f) == Some(id))
+        };
+        ValueSource::new(self.fields[root].data_type(), table, &find)
     }
 }
 
@@ -315,7 +400,7 @@ impl DataSource for IcebergDataSource {
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
         let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
 
-        let fmap = FileColumnMap::build(builder.parquet_schema(), &self.name_mapping);
+        let fmap = FileColumnMap::build(builder.parquet_schema(), &self.name_mapping)?;
         let file_arrow = builder.schema().clone();
 
         // Which file roots to read, and how to assemble output columns.
@@ -342,8 +427,17 @@ impl DataSource for IcebergDataSource {
         };
         let sources: Vec<ColumnSource> = projection
             .iter()
-            .map(|&i| source_of(file_root_of(i)))
-            .collect();
+            .map(|&i| match (source_of(file_root_of(i)), &self.nested[i]) {
+                (ColumnSource::File(at), Some(table)) => {
+                    let source = fmap.nested(roots[at], table).map_err(|e| {
+                        let name = &self.columns[i].name;
+                        ExecutionError::InvalidOperation(format!("column '{name}' in '{uri}': {e}"))
+                    })?;
+                    Ok(ColumnSource::Nested(at, source))
+                }
+                (source, _) => Ok(source),
+            })
+            .collect::<Result<_, ExecutionError>>()?;
         for f in &mut equality {
             f.sources = f
                 .field_ids

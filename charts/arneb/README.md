@@ -1,8 +1,8 @@
 # Arneb
 
 [Arneb](https://arneb.io) is a distributed SQL query engine written in Rust:
-federated queries over Hive, Iceberg, PostgreSQL, MySQL, ClickHouse, SQL Server and
-files on object storage, for PostgreSQL and Trino clients. This chart runs one coordinator
+federated queries over Hive, Iceberg, PostgreSQL, MySQL, ClickHouse, SQL Server,
+Kafka and files on object storage, for PostgreSQL and Trino clients. This chart runs one coordinator
 and a set of workers from the release image
 `ghcr.io/formosa-ventures/arneb`.
 

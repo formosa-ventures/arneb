@@ -12,6 +12,7 @@
 //! Add a test file as `tests/protocol/<name>.rs` and declare it below.
 
 mod aggregate_filter;
+mod array_functions;
 mod support;
 mod token_source;
 
@@ -91,6 +92,7 @@ mod subquery_key_types;
 mod subquery_under_or_and_not;
 mod subquery_under_or_at_scale;
 mod subquery_under_or_with_comma_join;
+mod table_versions;
 mod timeout;
 mod trino;
 mod trino_auth;

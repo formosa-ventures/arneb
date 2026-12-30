@@ -36,7 +36,7 @@ use crate::datasource::{resolve, FileColumnMap};
 use crate::manifest::{
     DataFile, DataFileContent, PartitionValue, DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID,
 };
-use crate::metadata::TableMetadata;
+use crate::metadata::{MappedField, TableMetadata};
 use crate::prune::FileContents;
 
 /// Delete files read at the same time for one data file.
@@ -249,7 +249,9 @@ fn equality_columns(
                      which is not a top-level column"
                 ))
             })?;
-            let data_type = field.field_type.to_arneb().ok_or_else(|| {
+            let data_type = field.field_type.to_arneb();
+            let data_type = data_type.filter(|_| !field.field_type.is_nested());
+            let data_type = data_type.ok_or_else(|| {
                 ConnectorError::UnsupportedOperation(format!(
                     "Iceberg table {table}: equality delete file '{uri}' compares column '{}' \
                      of unsupported type {:?}",
@@ -335,8 +337,8 @@ impl PositionIndex {
 #[derive(Clone, Copy)]
 pub(crate) struct DeleteReader<'a> {
     pub storage: &'a StorageRegistry,
-    /// Column name → field ID, for files written without field IDs.
-    pub name_mapping: &'a HashMap<String, i32>,
+    /// The fields' names in files written without field IDs.
+    pub name_mapping: &'a [MappedField],
     /// The query's pool. The deletes have to be in memory whole, so a query
     /// they do not fit fails.
     pub pool: &'a Arc<dyn MemoryPool>,
@@ -352,12 +354,12 @@ impl DeleteReader<'_> {
         &self,
         uri: &str,
         wanted: &[(i32, Field)],
-        name_mapping: &HashMap<String, i32>,
+        name_mapping: &[MappedField],
     ) -> Result<ParquetBatchStream, ExecutionError> {
         let (store, path) = resolve(self.storage, uri)
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
         let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
-        let columns = FileColumnMap::build(builder.parquet_schema(), name_mapping);
+        let columns = FileColumnMap::build(builder.parquet_schema(), name_mapping)?;
         let roots = wanted
             .iter()
             .map(|(id, field)| {
@@ -412,10 +414,11 @@ impl PositionDeletes {
             (DELETE_FILE_POS_ID, Field::new("pos", DataType::Int64, true)),
         ];
         // Should the file have no field IDs.
-        let names = wanted
-            .iter()
-            .map(|(id, f)| (f.name().clone(), *id))
-            .collect();
+        let names = wanted.each_ref().map(|(id, f)| MappedField {
+            field_id: Some(*id),
+            names: vec![f.name().clone()],
+            fields: vec![],
+        });
         let mut stream = reader.open(&self.uri, &wanted, &names).await?;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(read_error)?;

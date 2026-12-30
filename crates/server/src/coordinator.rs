@@ -11,6 +11,7 @@ use arneb_common::identifiers::{QueryId, StageId, TaskId};
 use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::DynamicFilterId;
+use arneb_engine::RemoteWrite;
 use arneb_planner::LogicalPlan;
 use arneb_protocol::{BatchSink, DistributedExecutor};
 use arneb_scheduler::{DynamicFilterService, DynamicFilterServiceRegistry, NodeRegistry};
@@ -288,9 +289,14 @@ impl QueryCoordinator {
         exec_ctx: &ExecutionContext,
         sink: Option<&tokio::sync::Mutex<&mut dyn BatchSink>>,
     ) -> Result<Vec<RecordBatch>, ExecutionError> {
-        if let Some(sink) = sink {
-            sink.lock().await.reset();
-        }
+        let write = match sink {
+            Some(sink) => {
+                let mut sink = sink.lock().await;
+                sink.reset();
+                sink.remote_write()
+            }
+            None => None,
+        };
         // The protocol layer records the statement in the query tracker;
         // this id only keys the distributed tasks.
         let query_id = QueryId::new();
@@ -330,6 +336,10 @@ impl QueryCoordinator {
         // `fragment_pruning.rs` for the algorithm; based on Trino's
         // `PruneExchangeColumns` rule.
         prune_fragment_tree(&mut root_fragment);
+        let writing = match write {
+            Some(write) => WriteStages::of(&write, &mut root_fragment)?,
+            None => None,
+        };
 
         // dist-mxn-nested-joins T2 (2026-06-05): env-gated fragment-tree dump.
         if fragments_traced() {
@@ -359,7 +369,14 @@ impl QueryCoordinator {
 
         // Equal stages run once: a copy is neither submitted nor known to
         // the dynamic filters, and its reader reads the stage that runs.
-        let shared = SharedStages::find(&root_fragment, workers.len());
+        let shared = SharedStages::find(
+            &root_fragment,
+            workers.len(),
+            &writing
+                .as_ref()
+                .map(|w| w.stages.clone())
+                .unwrap_or_default(),
+        );
         if shared.any() {
             tracing::debug!(
                 target: "arneb::cluster",
@@ -445,6 +462,7 @@ impl QueryCoordinator {
                     // The coordinator's root plan is the one consumer.
                     1,
                     exec_ctx.catalog_version(),
+                    writing.as_ref(),
                 )
                 .await?;
             }
@@ -593,9 +611,15 @@ impl QueryCoordinator {
             let mut rows = 0;
             while let Some(batch) = futures::StreamExt::next(&mut stream).await {
                 let batch = batch.map_err(collected)?;
-                rows += batch.num_rows();
                 let mut sink = sink.lock().await;
-                sink.push(batch);
+                if writing.is_some() {
+                    let files = RemoteWrite::files(&batch)?;
+                    rows += files.iter().map(|f| f.rows as usize).sum::<usize>();
+                    sink.push_files(files);
+                } else {
+                    rows += batch.num_rows();
+                    sink.push(batch);
+                }
                 // Not read from the workers until the sink has room, so
                 // their output buffers fill and hold the stages back.
                 sink.ready().await;
@@ -845,13 +869,46 @@ fn attribute_worker_failure(
     }
 }
 
+/// The stages whose tasks write the rows of a statement to files.
+struct WriteStages {
+    stages: std::collections::HashSet<StageId>,
+    /// The [`RemoteWrite`], as the tasks get it.
+    write: serde_json::Value,
+    /// The catalog of the table.
+    catalog: String,
+}
+
+impl WriteStages {
+    /// Has stages of `root` write, if they can.
+    fn of(
+        write: &RemoteWrite,
+        root: &mut arneb_planner::PlanFragment,
+    ) -> Result<Option<Self>, ExecutionError> {
+        let stages = with_planning_stack(|| {
+            arneb_planner::write_in_stages(root, &RemoteWrite::file_columns())
+        });
+        if stages.is_empty() {
+            return Ok(None);
+        }
+        tracing::info!(stages = stages.len(), "workers write the rows");
+        Ok(Some(Self {
+            stages,
+            write: serde_json::to_value(write).map_err(|e| {
+                ExecutionError::InvalidOperation(format!("write serialization failed: {e}"))
+            })?,
+            catalog: write.catalog().to_owned(),
+        }))
+    }
+}
+
 /// `version` with only the catalogs `plan` (a serialized fragment) scans:
 /// every `TableScan`'s catalog, or the default catalog for one that names
 /// none, as the worker qualifies it. A scan inside a subquery expression
-/// counts too, since the whole tree is searched.
+/// counts too, since the whole tree is searched. And `written`.
 fn scanned_catalog_version(
     version: &arneb_common::CatalogVersion,
     plan: &serde_json::Value,
+    written: Option<&str>,
 ) -> arneb_common::CatalogVersion {
     fn scanned(value: &serde_json::Value, default: &str, out: &mut BTreeSet<String>) {
         match value {
@@ -877,7 +934,7 @@ fn scanned_catalog_version(
         }
     }
     use std::collections::BTreeSet;
-    let mut names = BTreeSet::new();
+    let mut names: BTreeSet<_> = written.map(str::to_owned).into_iter().collect();
     scanned(plan, &version.default_catalog, &mut names);
     let mut filtered = version.clone();
     filtered.catalogs.retain(|name, _| names.contains(name));
@@ -885,7 +942,7 @@ fn scanned_catalog_version(
 }
 
 /// A fragment's plan as the JSON its tasks carry, with `version` cut down
-/// to the catalogs the fragment scans: the worker checks no others, and
+/// to the catalogs the fragment scans, and `written`, the one it writes: the worker checks no others, and
 /// the rest (secret-derived) need not go to every task. The plan goes
 /// through `to_string`, which writes any `i128` (a large `Decimal128`
 /// literal); `to_value` refuses one outside the i64/u64 range. The scans
@@ -894,6 +951,7 @@ fn scanned_catalog_version(
 fn serialize_fragment_plan(
     root: &LogicalPlan,
     version: Option<&arneb_common::CatalogVersion>,
+    written: Option<&str>,
 ) -> Result<(String, Option<arneb_common::CatalogVersion>), ExecutionError> {
     let failed = |e: serde_json::Error| {
         ExecutionError::InvalidOperation(format!("plan serialization failed: {e}"))
@@ -903,7 +961,7 @@ fn serialize_fragment_plan(
         let version = match version {
             Some(v) => {
                 let plan: serde_json::Value = plan_json::from_json(&plan_json).map_err(failed)?;
-                Some(scanned_catalog_version(v, &plan))
+                Some(scanned_catalog_version(v, &plan, written))
             }
             None => None,
         };
@@ -1038,6 +1096,7 @@ async fn execute_child_on_worker(
     consumer_tasks: u32,
     // The catalog set the query was planned against, for every task.
     catalog_version: Option<Arc<arneb_common::CatalogVersion>>,
+    writing: Option<&WriteStages>,
 ) -> Result<(), ExecutionError> {
     if !shared.runs(fragment.id) {
         let outputs = stage_results
@@ -1088,14 +1147,19 @@ async fn execute_child_on_worker(
             child_must_drain,
             task_count,
             catalog_version.clone(),
+            writing,
         )))
         .await?;
     }
 
     let stage_id = fragment.id;
 
-    let (plan_json, catalog_version) =
-        serialize_fragment_plan(&fragment.root, catalog_version.as_deref())?;
+    let write = writing.filter(|w| w.stages.contains(&stage_id));
+    let (plan_json, catalog_version) = serialize_fragment_plan(
+        &fragment.root,
+        catalog_version.as_deref(),
+        write.map(|w| w.catalog.as_str()),
+    )?;
 
     // W3-Hash.6 (2026-05-20): distinguish β producer from α consumer.
     // Trino uses α: N parallel tasks each emitting 1 output partition.
@@ -1242,6 +1306,7 @@ async fn execute_child_on_worker(
             // resolved Domains. Until then the worker collector
             // starts empty and the scan side has nothing to consume.
             pending_dynamic_filters: Vec::new(),
+            write: write.map(|w| w.write.clone()),
             // Multi-worker scan parallelism: M (one task per worker) for an
             // A1-fused scan SOURCE fragment, else 1. The worker strides the
             // scan by (task_id.partition_id, scan_task_count).
@@ -1923,7 +1988,7 @@ mod tests {
             "left": scan(Some("pg")),
             "right": {"Filter": {"input": scan(None)}}
         }});
-        let filtered = scanned_catalog_version(&version, &plan);
+        let filtered = scanned_catalog_version(&version, &plan, None);
         assert_eq!(filtered.catalogs.keys().collect::<Vec<_>>(), ["lake", "pg"]);
         assert_eq!(
             (
@@ -1945,8 +2010,12 @@ mod tests {
             properties: Default::default(),
             dynamic_filters_consumed: Default::default(),
         };
-        let filtered = scanned_catalog_version(&version, &serde_json::to_value(&real).unwrap());
-        assert_eq!(filtered.catalogs.keys().collect::<Vec<_>>(), ["other"]);
+        let filtered =
+            scanned_catalog_version(&version, &serde_json::to_value(&real).unwrap(), Some("pg"));
+        assert_eq!(
+            filtered.catalogs.keys().collect::<Vec<_>>(),
+            ["other", "pg"]
+        );
     }
 
     /// Round 6: a fragment holding a `Decimal128` literal outside the
@@ -1999,7 +2068,7 @@ mod tests {
         let mut scanned = Vec::new();
         while let Some(fragment) = fragments.pop() {
             fragments.extend(&fragment.source_fragments);
-            let (json, filtered) = serialize_fragment_plan(&fragment.root, Some(&version))
+            let (json, filtered) = serialize_fragment_plan(&fragment.root, Some(&version), None)
                 .unwrap_or_else(|e| panic!("{e}"));
             assert!(serde_json::from_str::<LogicalPlan>(&json).is_ok(), "{json}");
             scanned.extend(filtered.unwrap().catalogs.into_keys());

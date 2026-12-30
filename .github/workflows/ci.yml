@@ -121,6 +121,11 @@ jobs:
         run: |
           docker compose up -d --wait sqlserver
           echo "ARNEB_TEST_SQLSERVER_URL=sqlserver://arneb:arneb@127.0.0.1:1434/arneb" >> "$GITHUB_ENV"
+      # The same for the Kafka connector (docker/kafka/start.sh).
+      - name: Start Kafka
+        run: |
+          docker compose up -d --wait kafka
+          echo "ARNEB_TEST_KAFKA_URL=kafka://127.0.0.1:9094" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
 

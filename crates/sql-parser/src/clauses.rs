@@ -166,9 +166,9 @@ pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseEr
     const SAMPLE: &str = "TABLESAMPLE";
     match factor {
         sp::TableFactor::Table {
-            name: _,
+            name,
             alias,
-            args: _,
+            args,
             with_hints,
             version,
             with_ordinality,
@@ -183,7 +183,19 @@ pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseEr
             check_table_alias(alias.as_ref())?;
             refuse([
                 (!with_hints.is_empty(), "table hints (WITH (...))"),
-                (version.is_some(), "reading a table as of a version or time"),
+                (
+                    version.is_some() && (args.is_some() || crate::convert::is_quoted_path(name)),
+                    "FOR VERSION / TIMESTAMP AS OF on files",
+                ),
+                (
+                    !matches!(
+                        version,
+                        None | Some(
+                            sp::TableVersion::VersionAsOf(_) | sp::TableVersion::TimestampAsOf(_)
+                        )
+                    ),
+                    "reading a table as of a version or time in this syntax",
+                ),
                 (*with_ordinality, "WITH ORDINALITY"),
                 (!partitions.is_empty(), "PARTITION (...) in FROM"),
                 (json_path.is_some(), "a JSON path in FROM"),
@@ -203,6 +215,26 @@ pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseEr
         }
         sp::TableFactor::NestedJoin {
             table_with_joins: _,
+            alias,
+        } => check_table_alias(alias.as_ref()),
+        sp::TableFactor::UNNEST {
+            alias,
+            array_exprs: _,
+            with_offset,
+            with_offset_alias,
+            with_ordinality: _,
+        } => {
+            check_table_alias(alias.as_ref())?;
+            refuse([(
+                *with_offset || with_offset_alias.is_some(),
+                "UNNEST ... WITH OFFSET (use WITH ORDINALITY, which counts from 1)",
+            )])
+        }
+        sp::TableFactor::Function {
+            lateral: _,
+            name: _,
+            args: _,
+            with_ordinality: _,
             alias,
         } => check_table_alias(alias.as_ref()),
         // The conversion refuses the others.

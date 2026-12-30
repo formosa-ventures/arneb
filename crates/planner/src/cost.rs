@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arneb_catalog::{ColumnStatistics, TableStatistics};
-use arneb_common::types::TableReference;
+use arneb_common::types::{ScalarValue, TableReference};
 use arneb_sql_parser::ast;
 
-use crate::plan::{JoinCondition, LogicalPlan, PlanExpr};
+use crate::plan::{JoinCondition, LogicalPlan, PlanExpr, SrfKind};
 use crate::selectivity::{self, ColumnStatsLookup};
 
 /// Cost of a logical plan node. Currently expected output row count.
@@ -25,6 +25,26 @@ pub type Cost = f64;
 /// known-larger tables on the probe side, but large enough not to dwarf
 /// real stats.
 pub const DEFAULT_TABLE_SIZE: u64 = 10_000;
+
+/// Assumed elements of an array or map that is not a literal.
+const DEFAULT_ARRAY_LENGTH: Cost = 10.0;
+
+/// The rows a set-returning function makes of one row.
+fn array_length(kind: SrfKind, array: &PlanExpr) -> Cost {
+    match (kind, array) {
+        (SrfKind::Ordinality, _) => 0.0,
+        (_, PlanExpr::Cast { expr, .. }) => array_length(kind, expr),
+        (_, PlanExpr::Array { elements, .. }) => elements.len() as Cost,
+        (
+            _,
+            PlanExpr::Literal {
+                value: ScalarValue::List { values, .. },
+                ..
+            },
+        ) => values.len() as Cost,
+        _ => DEFAULT_ARRAY_LENGTH,
+    }
+}
 
 /// Per-query snapshot of statistics for every `TableScan`-referenced table.
 ///
@@ -296,8 +316,13 @@ pub fn estimated_cardinality(plan: &LogicalPlan, stats: &CatalogStats) -> Cost {
 
         LogicalPlan::Window { input, .. } => estimated_cardinality(input, stats),
 
-        // Unknown fan-out per row; assume one row per input row.
-        LogicalPlan::ProjectSet { input, .. } => estimated_cardinality(input, stats),
+        LogicalPlan::ProjectSet { input, srfs, .. } => {
+            estimated_cardinality(input, stats)
+                * srfs
+                    .iter()
+                    .map(|(kind, array)| array_length(*kind, array))
+                    .fold(1.0, f64::max)
+        }
 
         LogicalPlan::AssignUniqueId { input, .. } => estimated_cardinality(input, stats),
 
@@ -1189,6 +1214,38 @@ mod tests {
             right: Box::new(right),
             span: None,
         }
+    }
+
+    #[test]
+    fn unnest_multiplies_the_rows_by_the_length_of_the_longest_array() {
+        let mut stats = CatalogStats::new();
+        stats.insert(TableReference::table("t"), make_stats(100));
+        let rows = |srfs: Vec<(SrfKind, PlanExpr)>| {
+            let input = make_scan("t", vec!["a"]);
+            let mut schema = input.schema();
+            schema.extend(srfs.iter().map(|_| col("u")));
+            let plan = LogicalPlan::ProjectSet {
+                input: Box::new(input),
+                srfs,
+                schema,
+            };
+            estimated_cardinality(&plan, &stats)
+        };
+        let literal = PlanExpr::Array {
+            elements: vec![lit(ScalarValue::Int64(1)); 3],
+            element_type: DataType::Int64,
+            span: None,
+        };
+        let count = (SrfKind::Ordinality, lit(ScalarValue::Null));
+        assert_eq!(rows(vec![(SrfKind::Unnest, literal.clone())]), 300.0);
+        assert_eq!(
+            rows(vec![
+                (SrfKind::UnnestOuter, literal),
+                (SrfKind::UnnestOuter, col_expr(0, "a")),
+                count
+            ]),
+            1000.0
+        );
     }
 
     // -- Planning parallelism (#442) --

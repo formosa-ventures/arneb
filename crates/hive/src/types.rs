@@ -7,9 +7,11 @@ use arneb_common::types::DataType;
 
 /// Convert a Hive type string to an Arrow DataType.
 ///
-/// Supports common Hive primitive types. Returns an error for
-/// unsupported complex types (MAP, ARRAY, STRUCT).
+/// Returns an error for `uniontype`, also inside another type.
 pub fn hive_type_to_arrow(hive_type: &str) -> Result<ArrowDataType, ConnectorError> {
+    if let Some(nested) = nested_type(hive_type) {
+        return Ok(nested?.into());
+    }
     let normalized = hive_type.trim().to_uppercase();
 
     // Handle parameterized types first
@@ -44,18 +46,8 @@ pub fn hive_type_to_arrow(hive_type: &str) -> Result<ArrowDataType, ConnectorErr
         "DATE" => Ok(ArrowDataType::Date32),
         "TIMESTAMP" => Ok(ArrowDataType::Timestamp(TimeUnit::Microsecond, None)),
 
-        // Unsupported complex types
-        t if t.starts_with("MAP") => Err(ConnectorError::UnsupportedOperation(format!(
-            "unsupported Hive type: {hive_type} (complex types not yet supported)"
-        ))),
-        t if t.starts_with("ARRAY") => Err(ConnectorError::UnsupportedOperation(format!(
-            "unsupported Hive type: {hive_type} (complex types not yet supported)"
-        ))),
-        t if t.starts_with("STRUCT") => Err(ConnectorError::UnsupportedOperation(format!(
-            "unsupported Hive type: {hive_type} (complex types not yet supported)"
-        ))),
         t if t.starts_with("UNIONTYPE") => Err(ConnectorError::UnsupportedOperation(format!(
-            "unsupported Hive type: {hive_type} (complex types not yet supported)"
+            "unsupported Hive type: {hive_type}"
         ))),
 
         _ => Err(ConnectorError::UnsupportedOperation(format!(
@@ -68,8 +60,11 @@ pub fn hive_type_to_arrow(hive_type: &str) -> Result<ArrowDataType, ConnectorErr
 ///
 /// Same mapping as [`hive_type_to_arrow`], except that `char(n)` keeps its
 /// length as [`DataType::Char`]; in Arrow it is indistinguishable from
-/// varchar.
+/// varchar. Inside an array, map or struct a `char(n)` is a varchar.
 pub fn hive_type_to_data_type(hive_type: &str) -> Result<DataType, ConnectorError> {
+    if let Some(nested) = nested_type(hive_type) {
+        return nested;
+    }
     let normalized = hive_type.trim().to_uppercase();
     if let Some(rest) = normalized.strip_prefix("CHAR") {
         return rest
@@ -86,6 +81,57 @@ pub fn hive_type_to_data_type(hive_type: &str) -> Result<DataType, ConnectorErro
     let arrow_dt = hive_type_to_arrow(hive_type)?;
     DataType::try_from(arrow_dt)
         .map_err(|e| ConnectorError::UnsupportedOperation(format!("{hive_type}: {e}")))
+}
+
+/// The type of an `array<...>`, `map<..., ...>` or `struct<name:...>`, `None`
+/// for any other.
+fn nested_type(hive_type: &str) -> Option<Result<DataType, ConnectorError>> {
+    let (kind, rest) = hive_type.trim().split_once('<')?;
+    let kind = kind.trim().to_lowercase();
+    if !["array", "map", "struct"].contains(&kind.as_str()) {
+        return None;
+    }
+    let invalid =
+        || ConnectorError::UnsupportedOperation(format!("invalid Hive type: {hive_type}"));
+    let part = |t: &str| {
+        hive_type_to_data_type(t).map(|t| match t {
+            DataType::Char(_) => DataType::Utf8,
+            t => t,
+        })
+    };
+    let parse = || {
+        let parts = split_parts(rest.strip_suffix('>').ok_or_else(invalid)?);
+        match (kind.as_str(), parts.as_slice()) {
+            ("array", [element]) => Ok(DataType::List(Box::new(part(element)?))),
+            ("map", [key, value]) => {
+                Ok(DataType::Map(Box::new(part(key)?), Box::new(part(value)?)))
+            }
+            ("struct", fields) => {
+                let field = |f: &&str| {
+                    let (name, t) = f.split_once(':').ok_or_else(invalid)?;
+                    Ok((name.trim().to_string(), part(t)?))
+                };
+                let fields: Result<_, ConnectorError> = fields.iter().map(field).collect();
+                Ok(DataType::Struct(fields?))
+            }
+            _ => Err(invalid()),
+        }
+    };
+    Some(parse())
+}
+
+/// Splits at the commas that are not inside brackets.
+fn split_parts(s: &str) -> Vec<&str> {
+    let mut depth = 0;
+    s.split(|c: char| {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+    .collect()
 }
 
 fn parse_decimal(normalized: &str) -> Result<ArrowDataType, ConnectorError> {
@@ -221,10 +267,44 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_complex_types() {
-        assert!(hive_type_to_arrow("map<string,int>").is_err());
-        assert!(hive_type_to_arrow("array<string>").is_err());
-        assert!(hive_type_to_arrow("struct<name:string,age:int>").is_err());
+    fn nested_types() {
+        let of = |t: &str| hive_type_to_data_type(t).unwrap();
+        assert_eq!(
+            of("array<char(3)>"),
+            DataType::List(Box::new(DataType::Utf8))
+        );
+        let price = DataType::Decimal128 {
+            precision: 10,
+            scale: 2,
+        };
+        let row = DataType::Struct(vec![
+            ("Name".into(), DataType::Utf8),
+            (
+                "prices".into(),
+                DataType::Map(Box::new(DataType::Date32), Box::new(price)),
+            ),
+        ]);
+        let text = "struct<Name:varchar(20),prices:map<date,decimal(10,2)>>";
+        assert_eq!(of(text), row);
+        assert_eq!(
+            of(&format!("MAP<int, array<{text}>>")),
+            DataType::Map(
+                Box::new(DataType::Int32),
+                Box::new(DataType::List(Box::new(row)))
+            )
+        );
+        assert_eq!(hive_type_to_arrow(text).unwrap(), of(text).into());
+        for bad in [
+            "uniontype<int,string>",
+            "array<uniontype<int,string>>",
+            "struct<a:int,b:foo>",
+            "array<int",
+            "array<int,int>",
+            "map<int>",
+            "struct<int>",
+        ] {
+            assert!(hive_type_to_data_type(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

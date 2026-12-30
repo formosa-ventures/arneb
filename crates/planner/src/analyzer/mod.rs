@@ -29,6 +29,7 @@ use arneb_sql_parser::ast;
 use crate::cost::CatalogStats;
 use crate::plan::{LogicalPlan, PlanExpr};
 
+mod array_functions;
 pub mod assign_dynamic_filter_ids;
 pub mod cast_scalar;
 pub mod coercion_matrix;
@@ -689,6 +690,13 @@ pub(crate) fn function_return_type(
         "__JSON_TO_BIGINT" => Some(DataType::Int64),
         "__JSON_TO_DOUBLE" => Some(DataType::Float64),
         "__JSON_TO_BOOLEAN" => Some(DataType::Boolean),
+        "__TO_JSON" => Some(DataType::Json),
+        array @ ("CARDINALITY" | "ELEMENT_AT" | "CONTAINS" | "ARRAY_POSITION"
+        | "ARRAY_DISTINCT" | "ARRAY_SORT" | "ARRAY_MAX" | "ARRAY_MIN" | "SLICE"
+        | "SEQUENCE" | "MAP_KEYS" | "MAP_VALUES" | "MAP_ENTRIES") => array_functions::return_type(
+            array,
+            args.first().and_then(|a| plan_expr_type(a, schema)),
+        ),
         "CURRENT_SCHEMAS" => Some(DataType::List(Box::new(DataType::Utf8))),
 
         // Math — Trino types these as the input type: an integer keeps

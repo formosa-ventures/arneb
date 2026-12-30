@@ -86,6 +86,11 @@ pub struct TaskDescriptor {
     /// coordinator via `arneb_planner::LogicalPlan::may_stop_exchange_early`.
     #[serde(default)]
     pub must_drain: bool,
+    /// Set on a task that writes its rows to files of a table (an
+    /// `INSERT` or `CREATE TABLE AS`) and sends their descriptions instead:
+    /// an `arneb_engine::RemoteWrite`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<serde_json::Value>,
     /// runtime-config: the coordinator's catalog set the query was planned
     /// against: its `(epoch, generation)`, each catalog's fingerprint and
     /// the default catalog and schema. A worker whose copy of a scanned

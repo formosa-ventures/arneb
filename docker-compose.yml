@@ -19,6 +19,7 @@
 #   docker compose run --rm clickhouse-tpch-seed # TPC-H dimensions into clickhouse.tpch_mixed
 #   docker compose up -d sqlserver          # SQL Server for the sqlserver connector
 #   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
+#   docker compose up -d kafka              # Kafka for the kafka connector
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -515,6 +516,32 @@ services:
       timeout: 5s
       retries: 36
       start_period: 60s
+
+  # Kafka for Arneb's `kafka` catalog (crates/kafka): one node, no volume.
+  # Plaintext on 9094, SASL on 9095 and SASL with TLS on 9096; see
+  # docker/kafka/start.sh for the user and the certificates. The live tests
+  # create their own topics.
+  kafka:
+    image: apache/kafka:4.4.0
+    entrypoint: ["/bin/bash", "/fixture/start.sh"]
+    environment:
+      # The broker tells clients where to connect, so it has to know the ports.
+      HOST_PORT: "${KAFKA_HOST_PORT:-9094}"
+      SASL_PORT: "${KAFKA_SASL_HOST_PORT:-9095}"
+      TLS_PORT: "${KAFKA_TLS_HOST_PORT:-9096}"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    ports:
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9094}:9094"
+      - "127.0.0.1:${KAFKA_SASL_HOST_PORT:-9095}:9095"
+      - "127.0.0.1:${KAFKA_TLS_HOST_PORT:-9096}:9096"
+    volumes:
+      - ./docker/kafka:/fixture:ro
+    healthcheck:
+      test: ["CMD", "test", "-e", "/tmp/arneb/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
 
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login

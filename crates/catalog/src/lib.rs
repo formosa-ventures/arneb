@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod conformance;
+mod version;
 mod view;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ pub use access::{
     TablePrivilege,
 };
 
+pub use version::{TableVersion, TABLE_VERSION_PROPERTY};
 pub use view::ViewDefinition;
 
 use arneb_common::error::CatalogError;
@@ -211,6 +213,18 @@ pub trait TableProvider: fmt::Debug + Send + Sync {
     /// planner falls back to conservative defaults in that case.
     fn statistics(&self) -> Option<TableStatistics> {
         None
+    }
+
+    /// This table as it was at `version`, with the schema, statistics and
+    /// properties of that state; the properties make the connector read it.
+    /// [`CatalogError::VersionNotFound`] when the table has no such state.
+    /// `None`, the default, from a connector that reads the current state
+    /// only.
+    fn at_version(
+        &self,
+        _version: &TableVersion,
+    ) -> Result<Option<Arc<dyn TableProvider>>, CatalogError> {
+        Ok(None)
     }
 
     /// The query this name stands for, when it is a view: the planner plans

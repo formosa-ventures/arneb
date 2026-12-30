@@ -570,10 +570,16 @@ fn collect_scans<'a>(
     out: &'a mut Vec<ScanEstimate>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        if let arneb_planner::LogicalPlan::TableScan { table, .. } = plan {
+        if let arneb_planner::LogicalPlan::TableScan {
+            table, properties, ..
+        } = plan
+        {
+            let past = properties.contains_key(arneb_planner::TABLE_VERSION_PROPERTY);
             let stats = match cm.resolve_table(table).await {
-                Ok(provider) => provider.statistics(),
-                Err(_) => None,
+                // These are the table's current ones, which say nothing
+                // about a past version of it.
+                Ok(provider) if !past => provider.statistics(),
+                _ => None,
             };
             let name = format!(
                 "{}.{}.{}",

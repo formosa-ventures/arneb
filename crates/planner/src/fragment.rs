@@ -1575,7 +1575,9 @@ pub const DEFAULT_MAX_HASH_PARTITIONS: usize = 2;
 /// Diagnostic-only: short label for a plan node, used by `[BCASTTRACE]`.
 fn plan_kind_label(plan: &LogicalPlan) -> String {
     match plan {
-        LogicalPlan::TableScan { table, .. } => format!("TableScan({table})"),
+        LogicalPlan::TableScan {
+            table, properties, ..
+        } => format!("TableScan({})", crate::scan_name(table, properties)),
         LogicalPlan::ExchangeNode { stage_id, .. } => format!("ExchangeNode(stage={stage_id:?})"),
         LogicalPlan::Projection { input, .. } => format!("Projection<{}>", plan_kind_label(input)),
         LogicalPlan::Filter { input, .. } => format!("Filter<{}>", plan_kind_label(input)),

@@ -41,8 +41,9 @@ def _binary():
     pytest.skip("no arneb server binary (set ARNEB_BIN to run the remote tests)")
 
 
-def _free_port_pair():
-    """A port P with P and P + 1000 free (pgwire and the Web port)."""
+def _free_ports():
+    """A port P with P and P + 1000 free (pgwire and the Web port), and a
+    third free port for Flight."""
     # macOS hands out ports in order, so 1,000 in a row can be too high.
     for _ in range(5_000):
         with socket.socket() as s:
@@ -55,8 +56,15 @@ def _free_port_pair():
                 s.bind(("127.0.0.1", port + 1000))
             except OSError:
                 continue
-        return port
-    raise RuntimeError("no free port pair")
+            # Both ports are held here, so this is another one.
+            with socket.socket() as pgwire, socket.socket() as flight:
+                try:
+                    pgwire.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                flight.bind(("127.0.0.1", 0))
+                return port, flight.getsockname()[1]
+    raise RuntimeError("no free ports")
 
 
 def _post(url, body, token=None):
@@ -121,8 +129,7 @@ def _serve(work, extra_config=""):
         text=True,
         check=True,
     ).stdout.strip()
-    port = _free_port_pair()
-    rpc_port = _free_port_pair()
+    port, rpc_port = _free_ports()
     config = work / "arneb.toml"
     config.write_text(
         f"""bind_address = "127.0.0.1"

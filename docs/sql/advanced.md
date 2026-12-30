@@ -394,7 +394,7 @@ ORDER BY level, region, category;
 
 ## Arrays
 
-Arneb has one-dimensional arrays with PostgreSQL's syntax, so clients that
+Arneb has arrays with PostgreSQL's syntax, so clients that
 read or send arrays over pgwire (SQLAlchemy's reflection, Metabase, ORMs)
 work as they do against PostgreSQL.
 
@@ -407,8 +407,8 @@ work as they do against PostgreSQL.
 | `UNNEST`, `GENERATE_SUBSCRIPTS` | `SELECT unnest(ARRAY[1, 2, 3])` | [Functions](/sql/functions#array-and-json-functions) |
 
 Not yet supported: `UNNEST` in `FROM` (`CROSS JOIN UNNEST`), `WITH
-ORDINALITY`, array functions such as `cardinality`, and multi-dimensional
-arrays.
+ORDINALITY`, and array functions such as `cardinality`. For maps, structs and
+arrays of arrays, see [Struct Fields](/sql/expressions#struct-fields).
 
 ## Aggregate Functions
 

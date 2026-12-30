@@ -53,17 +53,13 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
-    /// A node has exited because its port was taken.
-    fn lost_a_port(&mut self) -> bool {
-        let exited = self
-            .nodes
-            .iter_mut()
-            .any(|node| matches!(node.try_wait(), Ok(Some(_))));
-        exited
-            && ["coordinator", "worker-1", "worker-2"].iter().any(|name| {
-                std::fs::read_to_string(self.dir.path().join(format!("{name}.log")))
-                    .is_ok_and(|log| log.contains("Address already in use"))
-            })
+    /// The port of a node was taken. It need not have exited: a coordinator
+    /// keeps running without its Web UI, which reports the workers.
+    fn lost_a_port(&self) -> bool {
+        ["coordinator", "worker-1", "worker-2"].iter().any(|name| {
+            std::fs::read_to_string(self.dir.path().join(format!("{name}.log")))
+                .is_ok_and(|log| log.contains("Address already in use"))
+        })
     }
 
     fn logs(&self) -> String {

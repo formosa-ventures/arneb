@@ -199,7 +199,8 @@ crates/
 │                  # column resolution over the shared connectors::parquet_scan.
 │                  # v2 delete files applied in the scan (deletes.rs).
 │                  # See docs/connectors/iceberg.md.
-├── delta/         # Read-only Delta Lake tables by path (`[[tables]] format = "delta"`):
+├── delta/         # Read-only Delta Lake tables, by path (`[[tables]] format = "delta"`) and
+│                  # in a hive catalog's metastore (`DeltaTables`):
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
 │                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
@@ -216,6 +217,7 @@ crates/
 │                  # mapping, collation-aware MysqlDialect (strings pushed only
 │                  # under *_bin NO PAD), mysql_async binary protocol → Arrow.
 │                  # Aggregate, TopN and same-catalog join pushdown (pushdown.rs).
+│                  # MariaDB, StarRocks and Doris too, told apart at connect (product.rs).
 │                  # Live tests need ARNEB_TEST_MYSQL_URL (docker compose up -d mysql).
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a

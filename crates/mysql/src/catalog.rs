@@ -2,7 +2,8 @@
 //!
 //! A MySQL database is an Arneb schema. Everything is read from
 //! `information_schema` (MySQL 8.0 or later: the text-column pushdown rule
-//! needs `information_schema.COLLATIONS.PAD_ATTRIBUTE`).
+//! needs `information_schema.COLLATIONS.PAD_ATTRIBUTE`; see
+//! [`Product`](crate::Product) for the other servers).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use mysql_async::{Conn, Pool, Row};
 use crate::config::MysqlConfig;
 use crate::source::MysqlConnectorFactory;
 use crate::types::{base_type, is_unsigned, map_type, ColumnMeta};
-use crate::{mysql_error, MysqlDialect};
+use crate::{mysql_error, MysqlDialect, Product};
 
 /// Shared state of one mounted MySQL catalog.
 pub(crate) struct CatalogState {
@@ -39,6 +40,8 @@ pub(crate) struct CatalogState {
 /// catalog connects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ServerInfo {
+    /// The product that answered.
+    pub(crate) product: Product,
     /// `VERSION()`, e.g. `8.4.13` or `8.0.36-0ubuntu0.22.04.1`.
     pub(crate) version: String,
     /// `@@max_sort_length`: how many bytes of a string MySQL's sort keys
@@ -47,12 +50,26 @@ pub(crate) struct ServerInfo {
 }
 
 impl ServerInfo {
-    /// The statement reading it.
-    const QUERY: &'static str = "SELECT VERSION(), @@max_sort_length";
+    /// Reads the settings of the server behind `conn`.
+    async fn read(conn: &mut Conn) -> Result<Self, ConnectError> {
+        let product = Product::detect(conn).await.map_err(ConnectError::Driver)?;
+        let sql = if product.is_columnar() {
+            "SELECT @@version_comment, NULL"
+        } else {
+            "SELECT VERSION(), @@max_sort_length"
+        };
+        let row: Option<Row> = conn.query_first(sql).await.map_err(ConnectError::Driver)?;
+        let mut info = row
+            .map_or(Ok(Self::default()), |row| Self::from_row(&row))
+            .map_err(ConnectError::Other)?;
+        info.product = product;
+        Ok(info)
+    }
 
     #[cfg(test)]
     pub(crate) fn new(version: &str, max_sort_length: Option<u64>) -> Self {
         Self {
+            product: Product::default(),
             version: version.to_string(),
             max_sort_length,
         }
@@ -60,16 +77,17 @@ impl ServerInfo {
 
     fn from_row(row: &Row) -> Result<Self, String> {
         Ok(Self {
+            product: Product::default(),
             version: opt_text(row, 0)?.unwrap_or_default(),
             max_sort_length: opt_u64(row, 1)?,
         })
     }
 
-    /// `major.minor.patch` of a MySQL server; `None` for MariaDB (whose
-    /// version numbers mean other features) or a version that does not
-    /// parse.
+    /// `major.minor.patch` of a MySQL server; `None` for another product
+    /// (whose version numbers mean other features) or a version that does
+    /// not parse.
     pub(crate) fn mysql_version(&self) -> Option<(u32, u32, u32)> {
-        if self.version.to_ascii_lowercase().contains("mariadb") {
+        if self.product != Product::Mysql {
             return None;
         }
         let number = self.version.split(['-', ' ']).next()?;
@@ -77,11 +95,23 @@ impl ServerInfo {
         Some((parts.next()??, parts.next()??, parts.next()??))
     }
 
-    /// Whether `CAST(… AS DOUBLE)` parses: MySQL 8.0.17 and later. Before
-    /// that it is a syntax error, so `AVG` (pushed as
+    /// Whether `CAST(… AS DOUBLE)` parses: MySQL 8.0.17 and later, and
+    /// every other product. Before that it is a syntax error, so `AVG` (pushed as
     /// `AVG(CAST(col AS DOUBLE))`) runs in Arneb.
     pub(crate) fn cast_as_double(&self) -> bool {
-        self.mysql_version().is_some_and(|v| v >= (8, 0, 17))
+        self.product != Product::Mysql || self.mysql_version().is_some_and(|v| v >= (8, 0, 17))
+    }
+
+    /// The widest `decimal` whose `SUM` cannot overflow on the server.
+    /// MySQL and MariaDB sum in 65 digits. StarRocks and Doris sum in 38
+    /// and return a wrong number past that, without an error, so there
+    /// 20 digits stay free for the row count.
+    pub(crate) fn max_sum_precision(&self) -> u8 {
+        if self.product.is_columnar() {
+            18
+        } else {
+            37
+        }
     }
 }
 
@@ -130,12 +160,7 @@ impl std::fmt::Display for ConnectError {
 async fn server_info(pool: &Pool, config: &MysqlConfig) -> Result<ServerInfo, ConnectError> {
     let check = async {
         let mut conn = pool.get_conn().await.map_err(ConnectError::Driver)?;
-        let row: Option<Row> = conn
-            .query_first(ServerInfo::QUERY)
-            .await
-            .map_err(ConnectError::Driver)?;
-        row.map_or(Ok(ServerInfo::default()), |row| ServerInfo::from_row(&row))
-            .map_err(ConnectError::Other)
+        ServerInfo::read(&mut conn).await
     };
     tokio::time::timeout(config.connect_timeout(), check)
         .await
@@ -204,6 +229,14 @@ impl MysqlCatalog {
                 "MySQL before 8.0.17 (no CAST AS DOUBLE): AVG runs in Arneb"
             );
         }
+        if server.product != Product::Mysql {
+            tracing::info!(
+                catalog = name,
+                product = %server.product,
+                version = %server.version,
+                "connected to a MySQL-compatible server"
+            );
+        }
         let state = Arc::new(CatalogState {
             name: name.to_string(),
             pool,
@@ -212,6 +245,11 @@ impl MysqlCatalog {
             encrypted,
         });
         Ok(Self { state })
+    }
+
+    /// The product the server turned out to be.
+    pub fn product(&self) -> Product {
+        self.state.server.product
     }
 
     /// Whether connections to the server are encrypted.
@@ -232,7 +270,8 @@ impl MysqlCatalog {
     async fn list_schemas(&self) -> Result<Vec<String>, String> {
         let sql = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
                    WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', \
-                   'performance_schema', 'sys') ORDER BY 1";
+                   'performance_schema', 'sys', '_statistics_', \
+                   '__internal_schema') ORDER BY 1";
         query_strings(&self.state, sql, ()).await
     }
 }
@@ -291,8 +330,9 @@ pub struct MysqlSchema {
     name: String,
 }
 
-/// Relation kinds read as tables.
-const TABLE_TYPES: &str = "('BASE TABLE', 'VIEW', 'SYSTEM VIEW')";
+/// Relation kinds read as tables (`SYSTEM VERSIONED` is a MariaDB table
+/// that keeps its history; a plain `SELECT` reads its current rows).
+const TABLE_TYPES: &str = "('BASE TABLE', 'VIEW', 'SYSTEM VIEW', 'SYSTEM VERSIONED')";
 
 #[async_trait]
 impl SchemaProvider for MysqlSchema {
@@ -530,16 +570,28 @@ async fn load_table(
         .iter()
         .position(|n| *n == resolved)
         .expect("resolved name comes from rels");
-    let table_rows = opt_u64(&rels[index], 1)?;
+    let product = state.server.product;
+    // StarRocks and Doris report 0 rows until their statistics catch up
+    // with a load, so there 0 means unknown, not empty.
+    let table_rows = opt_u64(&rels[index], 1)?.filter(|&rows| rows > 0 || !product.is_columnar());
 
+    let (pad, join) = if product.has_pad_attribute() {
+        (
+            "co.PAD_ATTRIBUTE",
+            "LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME",
+        )
+    } else {
+        ("NULL", "")
+    };
     let cols = query_rows(
         &mut conn,
-        "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE, c.NUMERIC_PRECISION, \
-         c.NUMERIC_SCALE, c.CHARACTER_MAXIMUM_LENGTH, c.IS_NULLABLE, c.COLLATION_NAME, \
-         co.PAD_ATTRIBUTE, c.CHARACTER_OCTET_LENGTH \
-         FROM information_schema.COLUMNS c \
-         LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME \
-         WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION",
+        &format!(
+            "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE, c.NUMERIC_PRECISION, \
+             c.NUMERIC_SCALE, c.CHARACTER_MAXIMUM_LENGTH, c.IS_NULLABLE, c.COLLATION_NAME, \
+             {pad}, c.CHARACTER_OCTET_LENGTH \
+             FROM information_schema.COLUMNS c {join} \
+             WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION"
+        ),
         (schema, resolved.as_str()),
     )
     .await?;
@@ -552,6 +604,7 @@ async fn load_table(
         let collation = opt_text(row, 7)?;
         let pad = opt_text(row, 8)?;
         let meta = ColumnMeta {
+            product,
             data_type: &data_type,
             column_type: &column_type,
             precision: opt_u64(row, 3)?,
@@ -699,8 +752,6 @@ mod tests {
             ("8.0.16", Some((8, 0, 16)), false),
             ("8.0.11-log", Some((8, 0, 11)), false),
             ("5.7.44", Some((5, 7, 44)), false),
-            ("10.11.6-MariaDB", None, false),
-            ("5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204", None, false),
             ("8.0", None, false),
             ("", None, false),
         ];
@@ -708,6 +759,21 @@ mod tests {
             let server = ServerInfo::new(version, None);
             assert_eq!(server.mysql_version(), parsed, "{version}");
             assert_eq!(server.cast_as_double(), cast, "{version}");
+            assert_eq!(server.max_sum_precision(), 37, "{version}");
+        }
+        // Another product's version number says nothing about MySQL.
+        for (product, version, sum) in [
+            (Product::MariaDb, "10.11.6-MariaDB", 37),
+            (Product::StarRocks, "8.0.33", 18),
+            (Product::Doris, "5.7.99", 18),
+        ] {
+            let server = ServerInfo {
+                product,
+                ..ServerInfo::new(version, None)
+            };
+            assert_eq!(server.mysql_version(), None, "{version}");
+            assert!(server.cast_as_double(), "{version}");
+            assert_eq!(server.max_sum_precision(), sum, "{version}");
         }
     }
 

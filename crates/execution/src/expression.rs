@@ -731,6 +731,9 @@ fn inlist_mask(
                 ScalarValue::Float64(v) => *v)
         }
         ArrowDataType::Utf8 => lookup!(as_string::<i32>, Some, ScalarValue::Utf8(v) => v.as_str()),
+        ArrowDataType::Binary => {
+            lookup!(as_binary::<i32>, Some, ScalarValue::Binary(v) => v.as_slice())
+        }
         ArrowDataType::Date32 => {
             lookup!(as_primitive::<Date32Type>, Some, ScalarValue::Date32(v) => *v)
         }
@@ -1260,6 +1263,11 @@ fn compare_op(
         ArrowDataType::Utf8 => {
             let l = left.as_string::<i32>();
             let r = right.as_string::<i32>();
+            typed_cmp(l, r, op)
+        }
+        ArrowDataType::Binary => {
+            let l = left.as_binary::<i32>();
+            let r = right.as_binary::<i32>();
             typed_cmp(l, r, op)
         }
         ArrowDataType::Boolean => {

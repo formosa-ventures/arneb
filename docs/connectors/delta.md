@@ -1,8 +1,9 @@
 # Delta Lake Tables
 
 Arneb reads [Delta Lake](https://delta.io/) tables that another engine (Spark,
-Databricks, delta-rs) writes, in place and read-only. A table is registered by
-its directory, the one with `_delta_log` in it:
+Databricks, delta-rs) writes, in place and read-only. They are found in a
+[Hive Metastore](#tables-in-a-hive-metastore), or registered by their directory,
+the one with `_delta_log` in it:
 
 ```toml
 [[tables]]
@@ -26,6 +27,24 @@ needs the entry, as for any `[[tables]]` entry.
 
 Reading the directory with [`read_parquet`](/sql/files) instead gives wrong
 results: it also has the files that the log has removed.
+
+## Tables in a Hive Metastore
+
+A [`hive` catalog](/connectors/hive) serves the Delta tables that Spark or
+Trino's Delta Lake connector registered in its metastore, next to its Hive and
+Iceberg tables. Nothing has to be configured for them:
+
+```sql
+SELECT count(*) FROM datalake.sales.events;
+```
+
+The metastore only gives the table's directory. Columns, partitions and files
+come from the log, so columns that Spark could not record in the metastore are
+right too. The files are read with the catalog's `[catalogs.storage]` settings,
+and workers need the same catalog entry.
+
+A table that cannot be read is an error that says why. It stays in table
+listings.
 
 ## What a Query Reads
 
@@ -96,7 +115,7 @@ as UTC. Spark writes such values in its session's time zone unless
 
 - Read-only: no `INSERT`, `DELETE` or `CREATE TABLE`.
 - Only the latest version can be read.
-- Tables in a Hive Metastore or Unity Catalog are not found by name.
+- Tables in Unity Catalog or AWS Glue are not found by name.
 - A shallow clone can be read if its files are in the same kind of storage as
   the clone, with the same credentials.
 - `arneb sql` without a server, and the embedded library, do not read Delta

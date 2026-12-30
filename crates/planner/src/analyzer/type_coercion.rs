@@ -724,6 +724,26 @@ fn coerce_mod_args(
     }
 }
 
+/// `__is_distinct_from(a, b)`, planned for `a IS [NOT] DISTINCT FROM b`,
+/// compares what `a = b` compares. Out of line as [`coerce_mod_args`].
+#[inline(never)]
+fn coerce_distinct_from_args(
+    args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    location: Option<arneb_common::error::Location>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<Vec<PlanExpr>, PlanError> {
+    match <[PlanExpr; 2]>::try_from(args) {
+        Ok([left, right]) => {
+            let op = ast::BinaryOp::Eq;
+            let (left, right) = json::comparison_operands(left, &op, right, schema, location)?;
+            let (left, right) = unify_binary_operands(left, right, &op, schema, location, ctx)?;
+            Ok(vec![left, right])
+        }
+        Err(args) => Ok(args),
+    }
+}
+
 fn coerce_expr(
     expr: PlanExpr,
     schema: &[ColumnInfo],
@@ -902,6 +922,10 @@ fn coerce_expr(
 
             if name.eq_ignore_ascii_case("mod") {
                 args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
+            }
+
+            if name.eq_ignore_ascii_case("__is_distinct_from") {
+                args = coerce_distinct_from_args(args, schema, span.map(|s| s.start), ctx)?;
             }
 
             if name.eq_ignore_ascii_case("round")

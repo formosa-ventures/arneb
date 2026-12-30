@@ -124,6 +124,21 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
   from 1677 to 2262: a column value outside that range next to a nanosecond
   column is an error, a literal is just an earlier or later date.
 
+## Binary Values
+
+`X'65683F'` is a `VARBINARY` literal, as in Trino: two hexadecimal digits for
+each byte, with white space allowed between them.
+
+```sql
+SELECT id FROM files WHERE checksum = X'9f86d081';
+```
+
+- `VARBINARY` values compare byte by byte, a shorter value before a longer one
+  it starts. They work as join keys and in `IN`, `GROUP BY`, `ORDER BY`,
+  `MIN` and `MAX`.
+- A quoted string is not converted: `checksum = 'abc'` is an error. Write
+  `CAST('abc' AS VARBINARY)`, the bytes of the text in UTF-8.
+
 ## Logical Operators
 
 | Operator | Description | Example |
@@ -299,6 +314,26 @@ Test for NULL values.
 SELECT * FROM orders WHERE shipped_at IS NULL;
 SELECT * FROM users WHERE email IS NOT NULL;
 ```
+
+## IS DISTINCT FROM
+
+`a IS DISTINCT FROM b` is `a <> b` with `NULL` as a value like any other, and
+`a IS NOT DISTINCT FROM b` is `a = b` that way. Neither is ever NULL.
+
+| `a` | `b` | `a = b` | `a IS NOT DISTINCT FROM b` |
+|-----|-----|---------|----------------------------|
+| `1` | `1` | true | true |
+| `1` | `NULL` | NULL | false |
+| `NULL` | `NULL` | NULL | true |
+| `nan()` | `nan()` | false | true |
+
+```sql
+SELECT * FROM orders WHERE status IS DISTINCT FROM 'shipped';   -- NULL too
+```
+
+As the only condition of a join it compares every pair of rows, so give a
+join of large tables an `=` condition too. The condition of an `EXISTS`
+subquery on the outer row needs an `=` as well.
 
 ## ARRAY constructor and ANY / ALL
 

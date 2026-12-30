@@ -573,7 +573,11 @@ impl fmt::Display for ScalarValue {
             ScalarValue::Float32(v) => write!(f, "{v}"),
             ScalarValue::Float64(v) => write!(f, "{v}"),
             ScalarValue::Utf8(v) => write!(f, "'{v}'"),
-            ScalarValue::Binary(v) => write!(f, "<binary({} bytes)>", v.len()),
+            ScalarValue::Binary(v) => {
+                write!(f, "X'")?;
+                v.iter().try_for_each(|byte| write!(f, "{byte:02x}"))?;
+                write!(f, "'")
+            }
             ScalarValue::Decimal128 {
                 value,
                 precision,

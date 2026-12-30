@@ -261,7 +261,8 @@ The last chapter of Phase 3 removes "first, run a server":
 - **Databases on disk** — `Connection::open(dir)`, `arneb.connect(database=dir)`
   in Python and `arneb sql --db DIR` keep tables in a directory of Parquet
   files plus a manifest. Each statement commits as a whole.
-- **Query files directly** — `read_parquet`, `read_csv`, `read_json` and
+- **Query files directly** — `read_parquet`, `read_csv`, `read_json`,
+  `read_delta` (on a server) and
   `FROM 'path'`, local or on S3/GCS/Azure, with globs, `union_by_name`,
   row-group pruning and pushdown. **`COPY (query) TO`** writes Parquet, CSV
   and JSON.

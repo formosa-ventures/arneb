@@ -65,3 +65,11 @@ be an error that says why, not a missing table.
 - **WHEN** rows of such a table were deleted and its old files are still in its
   directory
 - **THEN** a query through the `hive` catalog does not return them
+
+### Requirement: Reading by path
+`read_delta('path')` SHALL read the latest version of the table in that
+directory for the users who may read files, and be refused for others.
+
+#### Scenario: Reading files is off
+- **WHEN** a server without `[files] enabled` gets `read_delta('path')`
+- **THEN** the query fails as `read_parquet` does

@@ -2,8 +2,9 @@
 
 Arneb reads [Delta Lake](https://delta.io/) tables that another engine (Spark,
 Databricks, delta-rs) writes, in place and read-only. They are found in a
-[Hive Metastore](#tables-in-a-hive-metastore), or registered by their directory,
-the one with `_delta_log` in it:
+[Hive Metastore](#tables-in-a-hive-metastore), named [in a
+query](#by-path-in-a-query), or registered by their directory, the one with
+`_delta_log` in it:
 
 ```toml
 [[tables]]
@@ -27,6 +28,16 @@ needs the entry, as for any `[[tables]]` entry.
 
 Reading the directory with [`read_parquet`](/sql/files) instead gives wrong
 results: it also has the files that the log has removed.
+
+## By Path in a Query
+
+[`read_delta`](/sql/files#delta-lake-tables) reads a table that is not
+configured, on a server that allows
+[reading files](/sql/files#turning-it-on):
+
+```sql
+SELECT count(*) FROM read_delta('s3://lake/events');
+```
 
 ## Tables in a Hive Metastore
 

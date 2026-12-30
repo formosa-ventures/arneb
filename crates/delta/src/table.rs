@@ -24,12 +24,12 @@ const VERSION_PROP: &str = "delta.version";
 /// Table property carrying the ID of the table that was planned.
 const TABLE_ID_PROP: &str = "delta.table_id";
 
-/// Table property carrying the directory of a table that a metastore names.
+/// Table property carrying the directory of a table of [`DeltaTables`].
 const LOCATION_PROP: &str = "delta.location";
 /// Tables whose last version [`DeltaTables`] keeps.
 const KEPT_TABLES: usize = 16;
 
-/// The Delta tables of a metastore, which names their directories.
+/// Delta tables that a metastore or a query names by their directories.
 pub struct DeltaTables {
     storage: Arc<StorageRegistry>,
     /// Those used last, the latest at the end.
@@ -65,17 +65,17 @@ impl DeltaTables {
     }
 
     /// The latest version of the table at `location`, for planning a query.
-    /// `canonical_name` is its schema and name in the metastore.
+    /// `canonical_name` is its schema and name in a metastore that has it.
     pub async fn provider(
         &self,
         location: &str,
-        canonical_name: (String, String),
+        canonical_name: Option<(String, String)>,
     ) -> Result<Arc<dyn TableProvider>, ConnectorError> {
         let mut provider = self.table(location)?.latest_provider().await?;
         provider
             .properties
             .insert(LOCATION_PROP.to_string(), location.to_string());
-        provider.canonical_name = Some(canonical_name);
+        provider.canonical_name = canonical_name;
         Ok(Arc::new(provider))
     }
 

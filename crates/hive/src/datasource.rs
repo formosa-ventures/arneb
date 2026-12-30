@@ -1423,7 +1423,7 @@ mod tests {
             .join("../delta/tests/data/spark/rewritten");
         let storage = Arc::new(StorageRegistry::new());
         let provider = DeltaTables::new(storage.clone())
-            .provider(table.to_str().unwrap(), ("db".into(), "t".into()))
+            .provider(table.to_str().unwrap(), Some(("db".into(), "t".into())))
             .await
             .unwrap();
         assert_eq!(provider.canonical_name(), Some(("db".into(), "t".into())));

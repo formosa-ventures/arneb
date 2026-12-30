@@ -1627,6 +1627,10 @@ mod tests {
 
         let (scan, _) = files_of("SELECT * FROM read_json('logs/*.ndjson')");
         assert_eq!(scan.format, Some(FileScanFormat::Json));
+
+        let (scan, _) = files_of("SELECT * FROM read_delta('s3://lake/events')");
+        assert_eq!(scan.format, Some(FileScanFormat::Delta));
+        assert_eq!(scan.default_qualifier(), "read_delta");
     }
 
     #[test]
@@ -1637,6 +1641,7 @@ mod tests {
                 "supported table functions",
             ),
             ("SELECT * FROM read_parquet()", "needs a path"),
+            ("SELECT * FROM read_delta()", "read_delta('data/table')"),
             ("SELECT * FROM read_parquet(1)", "string literal"),
             ("SELECT * FROM read_parquet('a', 'b')", "one path"),
             ("SELECT * FROM read_csv('a', header => x)", "literal"),

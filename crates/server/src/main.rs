@@ -859,14 +859,18 @@ async fn run(
     let files_storage = Arc::new(StorageRegistry::with_config(
         config.storage.to_cloud_config(),
     ));
+    let delta_tables = Arc::new(arneb_delta::DeltaTables::new(files_storage.clone()));
     let files_enabled = config.files.enabled && !matches!(role, ServerRole::Worker);
     let mut catalog_manager = CatalogManager::new(default_catalog, default_schema);
     if files_enabled {
         catalog_manager = catalog_manager
             .with_file_resolver(
-                Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
-                    &files_storage,
-                ))),
+                Arc::new(arneb_delta::DeltaFilesResolver::new(
+                    Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
+                        &files_storage,
+                    ))),
+                    delta_tables.clone(),
+                )),
                 config.files.users.clone(),
             )
             .with_file_writes(config.files.writes);
@@ -894,6 +898,10 @@ async fn run(
         Arc::new(arneb_connectors::files::FilesConnectorFactory::new(
             files_storage,
         )),
+    );
+    connector_registry.register(
+        arneb_delta::DELTA_CATALOG,
+        Arc::new(arneb_delta::DeltaConnectorFactory::new(delta_tables)),
     );
 
     // 6. Register file tables from config

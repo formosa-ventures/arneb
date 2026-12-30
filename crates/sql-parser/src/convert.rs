@@ -2721,7 +2721,7 @@ fn convert_file_scan(
     .ok_or_else(|| {
         ParseError::UnsupportedFeature(format!(
             "table function {function}: the supported table functions are read_parquet, \
-             read_csv and read_json"
+             read_csv, read_json and read_delta"
         ))
     })?;
     if args.settings.is_some() {
@@ -2764,7 +2764,11 @@ fn convert_file_scan(
     }
     let path = path.ok_or_else(|| {
         ParseError::InvalidSyntax(format!(
-            "{function} needs a path: {function}('data/*.parquet')"
+            "{function} needs a path: {function}('{}')",
+            match format {
+                ast::FileScanFormat::Delta => "data/table",
+                _ => "data/*.parquet",
+            }
         ))
     })?;
     Ok(ast::FileScan {

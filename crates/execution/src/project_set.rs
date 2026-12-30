@@ -1,31 +1,43 @@
 //! `ProjectSetExec`: evaluates the set-returning functions of a `SELECT`
-//! list (`unnest`, `generate_subscripts`).
+//! list (`unnest`, `generate_subscripts`), and `UNNEST` in `FROM`.
 
+use std::collections::BTreeSet;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 
-use arneb_common::error::ExecutionError;
-use arneb_common::stream::SendableRecordBatchStream;
+use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
 use arneb_planner::{PlanExpr, SrfKind};
-use arrow::array::{Array, ArrayRef, Int32Array, ListArray, StructArray, UInt32Array};
+use arrow::array::{
+    new_null_array, Array, ArrayRef, Int32Array, Int64Array, ListArray, StructArray, UInt32Array,
+};
 use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+use futures::Stream;
 
+use crate::agg_output::OUTPUT_BATCH_ROWS;
 use crate::expression;
-use crate::operator::{profile_stream, ExecutionPlan, MapStream};
+use crate::operator::{profile_stream, ExecutionPlan};
 
 /// For each input row, emits `max(len_i)` rows over the SRF arguments: the
 /// input columns repeated, then one column per SRF, padded with NULL where
 /// an array is shorter. A NULL or empty array has length 0, so a row whose
-/// arrays are all NULL or empty yields no rows (PostgreSQL 10+ semantics).
+/// arrays are all NULL or empty yields no rows (PostgreSQL 10+ semantics),
+/// or one with [`SrfKind::UnnestOuter`]. An output batch has at most
+/// [`OUTPUT_BATCH_ROWS`] rows, however long the arrays are.
 #[derive(Debug)]
 pub(crate) struct ProjectSetExec {
     input: Arc<dyn ExecutionPlan>,
     srfs: Vec<(SrfKind, PlanExpr)>,
     output_schema: Vec<ColumnInfo>,
+    /// Which output columns the node above reads; `None` for all. The others
+    /// are not copied, which matters most for the arrays themselves.
+    used: Option<Vec<bool>>,
 }
 
 impl ProjectSetExec {
@@ -38,7 +50,18 @@ impl ProjectSetExec {
             input,
             srfs,
             output_schema,
+            used: None,
         }
+    }
+
+    /// Fills the output columns that are not in `columns` with NULL.
+    pub(crate) fn reading_only(mut self, columns: &BTreeSet<usize>) -> Self {
+        self.used = Some(
+            (0..self.output_schema.len())
+                .map(|column| columns.contains(&column))
+                .collect(),
+        );
+        self
     }
 }
 
@@ -79,12 +102,13 @@ impl ExecutionPlan for ProjectSetExec {
             .map(|f| f.as_ref().clone().with_nullable(true))
             .collect();
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        let srfs = self.srfs.clone();
-        let out_schema = schema.clone();
-        let stream: SendableRecordBatchStream =
-            Box::pin(MapStream::new(input_stream, schema, move |batch| {
-                project_set_batch(&batch, &srfs, &out_schema)
-            }));
+        let stream = Box::pin(ProjectSetStream {
+            input: input_stream,
+            srfs: self.srfs.clone(),
+            used: self.used.clone(),
+            schema,
+            current: None,
+        });
         Ok(profile_stream("ProjectSetExec", partition, stream))
     }
 
@@ -96,7 +120,9 @@ impl ExecutionPlan for ProjectSetExec {
 /// The array argument of an SRF, or `None` when it is NULL for every row
 /// (an untyped `NULL` literal).
 fn srf_argument(array: &ArrayRef) -> Result<Option<&ListArray>, ExecutionError> {
-    if array.null_count() == array.len() && array.as_any().downcast_ref::<ListArray>().is_none() {
+    if array.logical_null_count() == array.len()
+        && array.as_any().downcast_ref::<ListArray>().is_none()
+    {
         return Ok(None);
     }
     array
@@ -136,7 +162,7 @@ fn expand_array_column(
         )));
     };
     let Some(list) = list else {
-        return Ok(arrow::array::new_null_array(data_type, positions.len()));
+        return Ok(new_null_array(data_type, positions.len()));
     };
     let indices = UInt32Array::from(positions.to_vec());
     let x = compute::take(list.values().as_ref(), &indices, None)?;
@@ -159,80 +185,195 @@ fn expand_array_column(
     )?))
 }
 
-fn project_set_batch(
-    batch: &RecordBatch,
-    srfs: &[(SrfKind, PlanExpr)],
-    schema: &SchemaRef,
-) -> Result<RecordBatch, ExecutionError> {
-    let args: Vec<ArrayRef> = srfs
-        .iter()
-        .map(|(_, e)| expression::evaluate(e, batch, None))
-        .collect::<Result<_, _>>()?;
-    let lists: Vec<Option<&ListArray>> = args.iter().map(srf_argument).collect::<Result<_, _>>()?;
+/// The output rows of one input batch, made in batches of at most
+/// [`OUTPUT_BATCH_ROWS`] rows.
+struct Expansion {
+    batch: RecordBatch,
+    /// The argument of each SRF.
+    args: Vec<ArrayRef>,
+    /// Where the next output batch starts: an input row, and how many of its
+    /// output rows were made.
+    row: usize,
+    done: usize,
+}
 
-    // Row `r` of the input repeats once per output row it yields.
-    let mut take_rows: Vec<u32> = Vec::new();
-    // Per SRF: the element index (unnest) or subscript of each output row.
-    let mut positions: Vec<Vec<Option<u32>>> = vec![Vec::new(); srfs.len()];
-    for row in 0..batch.num_rows() {
-        let lens: Vec<usize> = lists.iter().map(|l| list_len(*l, row)).collect();
-        let n = lens.iter().copied().max().unwrap_or(0);
-        for k in 0..n {
-            take_rows.push(row as u32);
+impl Expansion {
+    fn new(batch: RecordBatch, srfs: &[(SrfKind, PlanExpr)]) -> Result<Self, ExecutionError> {
+        let args = srfs
+            .iter()
+            .map(|(_, e)| expression::evaluate(e, &batch, None))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            batch,
+            args,
+            row: 0,
+            done: 0,
+        })
+    }
+
+    /// The next output batch, or `None` after the last one. The columns that
+    /// `used` marks as unread are NULL.
+    fn next(
+        &mut self,
+        srfs: &[(SrfKind, PlanExpr)],
+        used: Option<&[bool]>,
+        schema: &SchemaRef,
+    ) -> Result<Option<RecordBatch>, ExecutionError> {
+        let is_used = |column: usize| used.is_none_or(|used| used[column]);
+        let lists: Vec<Option<&ListArray>> = self
+            .args
+            .iter()
+            .map(srf_argument)
+            .collect::<Result<_, _>>()?;
+        let outer = srfs.iter().any(|(kind, _)| *kind == SrfKind::UnnestOuter);
+
+        // Row `r` of the input repeats once per output row it yields.
+        let mut take_rows: Vec<u32> = Vec::new();
+        // Per SRF: the element index (unnest) or subscript of each output row.
+        let mut positions: Vec<Vec<Option<u32>>> = vec![Vec::new(); srfs.len()];
+        let mut lens = vec![0; srfs.len()];
+        while self.row < self.batch.num_rows() && take_rows.len() < OUTPUT_BATCH_ROWS {
+            let row = self.row;
+            for (len, list) in lens.iter_mut().zip(&lists) {
+                *len = list_len(*list, row);
+            }
+            let elements = lens.iter().copied().max().unwrap_or(0);
+            let rows = if outer { elements.max(1) } else { elements };
+            let room = OUTPUT_BATCH_ROWS - take_rows.len();
+            let range = self.done..rows.min(self.done + room);
+            take_rows.extend(std::iter::repeat_n(row as u32, range.len()));
             for (i, (kind, _)) in srfs.iter().enumerate() {
-                positions[i].push((k < lens[i]).then(|| match kind {
-                    SrfKind::Unnest | SrfKind::ExpandArray => {
-                        let list = lists[i].expect("non-empty array");
-                        (list.value_offsets()[row] as usize + k) as u32
+                let (len, first) = match kind {
+                    SrfKind::Unnest | SrfKind::UnnestOuter | SrfKind::ExpandArray => {
+                        let first = lists[i].map_or(0, |list| list.value_offsets()[row] as usize);
+                        (lens[i], first)
                     }
-                    SrfKind::GenerateSubscripts => (k + 1) as u32,
-                }));
+                    SrfKind::GenerateSubscripts => (lens[i], 1),
+                    SrfKind::Ordinality => (elements, 1),
+                };
+                positions[i].extend(range.clone().map(|k| (k < len).then(|| (first + k) as u32)));
+            }
+            if range.end == rows {
+                self.row += 1;
+                self.done = 0;
+            } else {
+                self.done = range.end;
+            }
+        }
+        if take_rows.is_empty() {
+            return Ok(None);
+        }
+
+        let rows = take_rows.len();
+        let take_rows = UInt32Array::from(take_rows);
+        let input_width = self.batch.num_columns();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+        for (index, column) in self.batch.columns().iter().enumerate() {
+            columns.push(if is_used(index) {
+                compute::take(column.as_ref(), &take_rows, None)?
+            } else {
+                new_null_array(column.data_type(), rows)
+            });
+        }
+        for (i, (kind, _)) in srfs.iter().enumerate() {
+            let data_type = schema.field(input_width + i).data_type();
+            if !is_used(input_width + i) {
+                columns.push(new_null_array(data_type, rows));
+                continue;
+            }
+            let positions = std::mem::take(&mut positions[i]);
+            let column: ArrayRef = match kind {
+                SrfKind::Unnest | SrfKind::UnnestOuter => match lists[i] {
+                    Some(list) => {
+                        compute::take(list.values().as_ref(), &UInt32Array::from(positions), None)?
+                    }
+                    None => new_null_array(data_type, rows),
+                },
+                SrfKind::ExpandArray => {
+                    expand_array_column(lists[i], &positions, &take_rows, data_type)?
+                }
+                SrfKind::GenerateSubscripts => Arc::new(
+                    positions
+                        .iter()
+                        .map(|p| p.map(|v| v as i32))
+                        .collect::<Int32Array>(),
+                ),
+                SrfKind::Ordinality => Arc::new(
+                    positions
+                        .iter()
+                        .map(|p| p.map(i64::from))
+                        .collect::<Int64Array>(),
+                ),
+            };
+            columns.push(if column.data_type() != data_type {
+                compute::cast(&column, data_type)?
+            } else {
+                column
+            });
+        }
+        Ok(Some(RecordBatch::try_new(schema.clone(), columns)?))
+    }
+}
+
+struct ProjectSetStream {
+    input: SendableRecordBatchStream,
+    srfs: Vec<(SrfKind, PlanExpr)>,
+    used: Option<Vec<bool>>,
+    schema: SchemaRef,
+    current: Option<Expansion>,
+}
+
+impl Stream for ProjectSetStream {
+    type Item = Result<RecordBatch, ArnebError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(current) = &mut this.current {
+                match current.next(&this.srfs, this.used.as_deref(), &this.schema) {
+                    Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                    Ok(None) => this.current = None,
+                    Err(e) => {
+                        this.current = None;
+                        return Poll::Ready(Some(Err(e.into())));
+                    }
+                }
+            }
+            match ready!(Pin::new(&mut this.input).poll_next(cx)) {
+                Some(Ok(batch)) => match Expansion::new(batch, &this.srfs) {
+                    Ok(expansion) => this.current = Some(expansion),
+                    Err(e) => return Poll::Ready(Some(Err(e.into()))),
+                },
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => return Poll::Ready(None),
             }
         }
     }
+}
 
-    let take_rows = UInt32Array::from(take_rows);
-    let mut columns: Vec<ArrayRef> = batch
-        .columns()
-        .iter()
-        .map(|c| compute::take(c.as_ref(), &take_rows, None))
-        .collect::<Result<_, _>>()?;
-    let input_width = batch.num_columns();
-    for (i, (kind, _)) in srfs.iter().enumerate() {
-        let field = schema.field(input_width + i);
-        let column: ArrayRef = match kind {
-            SrfKind::Unnest => match lists[i] {
-                Some(list) => {
-                    let indices = UInt32Array::from(std::mem::take(&mut positions[i]));
-                    compute::take(list.values().as_ref(), &indices, None)?
-                }
-                None => arrow::array::new_null_array(field.data_type(), positions[i].len()),
-            },
-            SrfKind::ExpandArray => {
-                expand_array_column(lists[i], &positions[i], &take_rows, field.data_type())?
-            }
-            SrfKind::GenerateSubscripts => Arc::new(Int32Array::from(
-                positions[i]
-                    .iter()
-                    .map(|p| p.map(|v| v as i32))
-                    .collect::<Vec<_>>(),
-            )),
-        };
-        let column = if column.data_type() != field.data_type() {
-            compute::cast(&column, field.data_type())?
-        } else {
-            column
-        };
-        columns.push(column);
+impl RecordBatchStream for ProjectSetStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
     }
-    Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Int64Array, Int64Builder, ListBuilder, StringArray};
+    use arrow::array::{Int64Builder, ListBuilder, StringArray};
     use arrow::datatypes::DataType as ArrowDataType;
+
+    /// The output rows of `batch`, which fit one output batch.
+    fn project_set_batch(
+        batch: &RecordBatch,
+        srfs: &[(SrfKind, PlanExpr)],
+        schema: &SchemaRef,
+    ) -> Result<RecordBatch, ExecutionError> {
+        let mut expansion = Expansion::new(batch.clone(), srfs)?;
+        let out = expansion.next(srfs, None, schema)?.unwrap();
+        assert!(expansion.next(srfs, None, schema)?.is_none());
+        Ok(out)
+    }
 
     fn col(index: usize) -> PlanExpr {
         PlanExpr::Column {
@@ -387,5 +528,85 @@ mod tests {
         let out = project_set_batch(&batch, &[(SrfKind::Unnest, col(0))], &out_schema).unwrap();
         let u = out.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(u.iter().collect::<Vec<_>>(), [Some(3), Some(4), Some(5)]);
+    }
+
+    /// `(id, a)` rows, `a` with the given number of elements 0, 1, ...
+    fn arrays_of(lengths: &[usize]) -> RecordBatch {
+        let mut a = ListBuilder::new(Int64Builder::new());
+        for &length in lengths {
+            a.append_value((0..length as i64).map(Some));
+        }
+        let ids = Int64Array::from_iter_values(0..lengths.len() as i64);
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(ids) as ArrayRef),
+            ("a", Arc::new(a.finish()) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    fn unnested(batch: &RecordBatch) -> SchemaRef {
+        let mut fields: Vec<Field> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect();
+        fields.push(Field::new("u", ArrowDataType::Int64, true));
+        fields.push(Field::new("n", ArrowDataType::Int64, true));
+        Arc::new(Schema::new(fields))
+    }
+
+    fn values(batch: &RecordBatch, column: usize) -> Vec<Option<i64>> {
+        let column = batch.column(column);
+        column
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn output_batches_are_bounded_and_unread_columns_are_not_copied() {
+        let batch = arrays_of(&[3, 20_000, 0, OUTPUT_BATCH_ROWS, 1]);
+        let schema = unnested(&batch);
+        let null = PlanExpr::Literal {
+            value: arneb_common::types::ScalarValue::Null,
+            span: None,
+        };
+        let srfs = [(SrfKind::Unnest, col(1)), (SrfKind::Ordinality, null)];
+        let mut expansion = Expansion::new(batch, &srfs).unwrap();
+        let used = [true, false, true, true];
+        let (mut ids, mut elements, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(out) = expansion.next(&srfs, Some(&used), &schema).unwrap() {
+            sizes.push(out.num_rows());
+            assert_eq!(out.column(1).null_count(), out.num_rows());
+            ids.extend(values(&out, 0));
+            elements.extend(values(&out, 2).into_iter().zip(values(&out, 3)));
+        }
+        let total = 3 + 20_000 + OUTPUT_BATCH_ROWS + 1;
+        assert_eq!(sizes.iter().sum::<usize>(), total);
+        assert!(sizes.iter().all(|&n| n <= OUTPUT_BATCH_ROWS), "{sizes:?}");
+        assert_eq!(sizes.len(), total.div_ceil(OUTPUT_BATCH_ROWS));
+        let expected = [(0, 3), (1, 20_000), (3, OUTPUT_BATCH_ROWS), (4, 1)]
+            .into_iter()
+            .flat_map(|(id, n)| (0..n as i64).map(move |k| (id, k)));
+        let got = ids.into_iter().zip(elements);
+        assert!(got.eq(expected.map(|(id, k)| (Some(id), (Some(k), Some(k + 1))))));
+    }
+
+    #[test]
+    fn an_outer_unnest_keeps_rows_without_elements() {
+        let batch = arrays_of(&[0, 2, 0]);
+        let schema = unnested(&batch);
+        let null = PlanExpr::Literal {
+            value: arneb_common::types::ScalarValue::Null,
+            span: None,
+        };
+        let srfs = [(SrfKind::UnnestOuter, col(1)), (SrfKind::Ordinality, null)];
+        let out = project_set_batch(&batch, &srfs, &schema).unwrap();
+        assert_eq!(values(&out, 0), [Some(0), Some(1), Some(1), Some(2)]);
+        assert_eq!(values(&out, 2), [None, Some(0), Some(1), None]);
+        assert_eq!(values(&out, 3), [None, Some(1), Some(2), None]);
     }
 }

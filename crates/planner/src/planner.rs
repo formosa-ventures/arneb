@@ -19,6 +19,7 @@ use crate::plan::{
 
 mod select_clauses;
 mod select_subquery;
+mod unnest;
 mod views;
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
@@ -2672,6 +2673,24 @@ impl<'a> QueryPlanner<'a> {
 
         // Multiple FROM items → implicit CROSS JOIN
         for twj in &from[1..] {
+            if unnest::reads_columns(&twj.relation) {
+                (plan, ctx) = self
+                    .plan_unnest_join(plan, ctx, &unnest::cross_join(&twj.relation))
+                    .await?;
+                // `t, UNNEST(t.a) JOIN c` joins `c` to UNNEST alone, which is
+                // the same rows as joining it to `t` and UNNEST, unless the
+                // join keeps the rows of `c`.
+                if twj.joins.iter().any(|j| j.join_type.null_extends_left()) {
+                    return Err(PlanError::UnsupportedExpression {
+                        message: "RIGHT and FULL JOIN after an UNNEST that reads an earlier FROM \
+                                  item are not supported"
+                            .to_string(),
+                        location: None,
+                    });
+                }
+                (plan, ctx) = self.plan_joins(plan, ctx, &twj.joins).await?;
+                continue;
+            }
             let (right_plan, right_ctx) = self
                 .plan_table_with_joins(twj)
                 .await
@@ -2694,9 +2713,22 @@ impl<'a> QueryPlanner<'a> {
         &self,
         twj: &ast::TableWithJoins,
     ) -> Result<(LogicalPlan, PlanningContext), PlanError> {
-        let (mut plan, mut ctx) = self.plan_table_factor(&twj.relation).await?;
+        let (plan, ctx) = self.plan_table_factor(&twj.relation).await?;
+        self.plan_joins(plan, ctx, &twj.joins).await
+    }
 
-        for join in &twj.joins {
+    /// Joins `joins` one after the other to `plan`, whose columns `ctx` holds.
+    async fn plan_joins(
+        &self,
+        mut plan: LogicalPlan,
+        mut ctx: PlanningContext,
+        joins: &[ast::Join],
+    ) -> Result<(LogicalPlan, PlanningContext), PlanError> {
+        for join in joins {
+            if unnest::reads_columns(&join.relation) {
+                (plan, ctx) = self.plan_unnest_join(plan, ctx, join).await?;
+                continue;
+            }
             let (right_plan, right_ctx) = self
                 .plan_table_factor(&join.relation)
                 .await
@@ -2915,6 +2947,10 @@ impl<'a> QueryPlanner<'a> {
                 let mut ctx = PlanningContext::new();
                 ctx.add_table_columns(Some(qualifier.into()), &plan.schema());
                 Ok((plan, ctx))
+            }
+            ast::TableFactor::Unnest { .. } => {
+                let one_row = (LogicalPlan::OneRow, PlanningContext::new());
+                self.plan_unnest(one_row, factor, SrfKind::Unnest).await
             }
             ast::TableFactor::Subquery {
                 query,
@@ -4953,6 +4989,9 @@ fn srf_array_argument(kind: SrfKind, call: &ast::Expr) -> Result<&ast::Expr, Pla
             message: "_pg_expandarray takes exactly one array argument".to_string(),
             location: None,
         }),
+        (SrfKind::UnnestOuter | SrfKind::Ordinality, _) => {
+            unreachable!("no function name denotes these")
+        }
     }
 }
 

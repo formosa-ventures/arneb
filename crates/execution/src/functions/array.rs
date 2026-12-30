@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
-use arrow::array::{new_null_array, Array, ArrayRef, AsArray, StringBuilder};
+use arrow::array::{new_null_array, Array, ArrayRef, AsArray, ListArray, StringBuilder};
 use arrow::datatypes::{DataType as ArrowDataType, Field};
 
 use super::args::check_arity;
@@ -12,6 +12,69 @@ use super::ScalarFunction;
 
 pub(crate) fn array_join() -> Arc<dyn ScalarFunction> {
     Arc::new(ArrayJoin)
+}
+
+/// `map_keys(map)`: the keys, in the order of `map_values(map)`.
+pub(crate) fn map_keys() -> Arc<dyn ScalarFunction> {
+    Arc::new(MapPart { values: false })
+}
+
+/// `map_values(map)`.
+pub(crate) fn map_values() -> Arc<dyn ScalarFunction> {
+    Arc::new(MapPart { values: true })
+}
+
+#[derive(Debug)]
+struct MapPart {
+    values: bool,
+}
+
+impl ScalarFunction for MapPart {
+    fn name(&self) -> &str {
+        if self.values {
+            "MAP_VALUES"
+        } else {
+            "MAP_KEYS"
+        }
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        match arg_types {
+            [DataType::Map(key, value)] => Ok(DataType::List(if self.values {
+                value.clone()
+            } else {
+                key.clone()
+            })),
+            [DataType::Null] => Ok(DataType::Null),
+            _ => Err(ExecutionError::InvalidOperation(format!(
+                "{} takes a map",
+                self.name().to_lowercase()
+            ))),
+        }
+    }
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity(self.name(), args, 1, 1)?;
+        if args[0].data_type().is_null() {
+            return Ok(args[0].clone());
+        }
+        let Some(map) = args[0].as_map_opt() else {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "{} takes a map, got {}",
+                self.name().to_lowercase(),
+                args[0].data_type()
+            )));
+        };
+        let part = if self.values {
+            map.values()
+        } else {
+            map.keys()
+        };
+        Ok(Arc::new(ListArray::try_new(
+            Arc::new(Field::new_list_field(part.data_type().clone(), true)),
+            map.offsets().clone(),
+            part.clone(),
+            map.nulls().cloned(),
+        )?))
+    }
 }
 
 /// `array_join(array, delimiter [, null_text])`: the elements as one string.

@@ -6,7 +6,8 @@ SHALL submit one of them and SHALL let the readers of the others read its
 output. Results SHALL be the same as when every stage runs.
 
 Stages SHALL NOT be shared when they wait for a dynamic filter made outside
-of them, or when they contain a volatile function.
+of them, when they contain a volatile function, or when they write files of a
+table.
 
 #### Scenario: A query read twice
 - **WHEN** a `WITH` query with a `GROUP BY` is joined to itself in a cluster
@@ -19,6 +20,10 @@ of them, or when they contain a volatile function.
 #### Scenario: Volatile function
 - **WHEN** the repeated part calls `random()`
 - **THEN** every copy runs
+
+#### Scenario: Copies that write
+- **WHEN** an `INSERT` reads `SELECT * FROM t UNION ALL SELECT * FROM t` and the workers write its files
+- **THEN** both stages run, and every file is in the table once
 
 ### Requirement: Shared output is kept for every reader
 A worker SHALL give each reader of a shared stage all of its rows from the

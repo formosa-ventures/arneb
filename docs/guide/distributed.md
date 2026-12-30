@@ -213,8 +213,9 @@ on the coordinator, a query that fails because one of its workers was lost
 runs again from the start on the remaining workers, like Trino's
 `retry_policy=QUERY`. It is off by default.
 
-- Only read-only queries are re-run. `INSERT`, `CREATE TABLE AS` and other
-  writes fail as before.
+- Read-only queries are re-run, and so are `INSERT` and `CREATE TABLE AS` into
+  an [Iceberg catalog](/connectors/iceberg#writing): their rows count only
+  once everything has been written. Other writes fail as before.
 - Only a loss of one of the query's workers triggers a re-run: a crash, a
   broken connection, a missed heartbeat deadline, or a worker that left the
   cluster. A query that fails for any other reason (a SQL error, the memory
@@ -367,7 +368,8 @@ stage that reads it, or a copy of it, has read all of it. What a worker keeps
 of a partitioned output counts against the query's memory limit, and the part
 that does not fit is written to disk. A stage with a volatile function
 (`random()`) always runs for itself, and so does one that waits for a dynamic
-filter of a join outside of the repeated part.
+filter of a join outside of the repeated part, or one that writes the files of
+an `INSERT` or `CREATE TABLE AS`.
 
 `EXPLAIN` still lists every copy. With `RUST_LOG=arneb::cluster=debug` the
 coordinator logs `equal stages run once` for a query that shares stages, with

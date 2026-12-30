@@ -252,6 +252,17 @@ impl TableWriteProvider for IcebergWriteProvider {
         self.client.drop_table(namespace, name).await
     }
 
+    fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError> {
+        let mut state = WriteState::of(handle)?;
+        // Listings go by whole path segments, so neither is in the other.
+        state.directory.push_str("-again");
+        Ok(WriteHandle {
+            state: serde_json::to_value(state)
+                .map_err(|e| ConnectorError::WriteError(e.to_string()))?,
+            ..handle.clone()
+        })
+    }
+
     async fn writer(
         &self,
         handle: &WriteHandle,
@@ -281,6 +292,15 @@ impl TableWriteProvider for IcebergWriteProvider {
             let files = files.map_err(|e| {
                 ConnectorError::WriteError(format!("invalid description of a data file: {e}"))
             })?;
+            // A table must not list a file twice, and rows a query returns
+            // twice are in two files.
+            let mut paths = HashSet::new();
+            if let Some(twice) = files.iter().find(|f| !paths.insert(&f.file_path)) {
+                return Err(ConnectorError::WriteError(format!(
+                    "the data file '{}' was reported twice",
+                    twice.file_path
+                )));
+            }
             Ok((WriteState::of(handle)?, files, names(&handle.table)?))
         };
         let (state, files, (namespace, table)) = match prepared() {

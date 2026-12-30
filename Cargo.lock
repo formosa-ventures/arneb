@@ -397,6 +397,7 @@ dependencies = [
  "arneb-planner",
  "arneb-sql-parser",
  "arrow",
+ "arrow-json",
  "async-trait",
  "axum",
  "bytes",

@@ -12,7 +12,8 @@ use async_trait::async_trait;
 
 use crate::client::{Client, Lookup, Topic, EARLIEST, LATEST};
 use crate::config::KafkaConfig;
-use crate::records::columns;
+use crate::decode::{Schemas, Table};
+use crate::registry::Registry;
 use crate::source::KafkaConnectorFactory;
 use crate::split::{plan_splits, OffsetRange, ReadPlan};
 
@@ -24,6 +25,7 @@ pub const SCHEMA: &str = "default";
 pub(crate) struct CatalogState {
     pub(crate) name: String,
     pub(crate) client: Client,
+    pub(crate) registry: Option<Arc<Registry>>,
     config: KafkaConfig,
 }
 
@@ -50,10 +52,22 @@ impl KafkaCatalog {
             );
         }
         client.check().await.map_err(fail)?;
+        config.validate_registry().map_err(fail)?;
+        let registry = Registry::new(&config).map_err(fail)?.map(Arc::new);
+        if let Some(registry) = &registry {
+            if config.sends_registry_password_in_clear() {
+                tracing::warn!(
+                    catalog = name,
+                    "the schema registry password is sent unencrypted; use an https:// URL"
+                );
+            }
+            registry.check().await.map_err(fail)?;
+        }
         Ok(Self {
             state: Arc::new(CatalogState {
                 name: name.to_string(),
                 client,
+                registry,
                 config,
             }),
         })
@@ -139,6 +153,7 @@ impl SchemaProvider for KafkaSchema {
 /// A topic and the messages it held when the query was planned.
 #[derive(Debug)]
 pub struct KafkaTable {
+    columns: Vec<ColumnInfo>,
     plan: ReadPlan,
 }
 
@@ -149,7 +164,7 @@ impl TableProvider for KafkaTable {
     }
 
     fn schema(&self) -> Vec<ColumnInfo> {
-        columns()
+        self.columns.clone()
     }
 
     fn properties(&self) -> HashMap<String, String> {
@@ -193,6 +208,25 @@ async fn load_table(
     if !allowed(SCHEMA, &topic.name) {
         return Ok(TableLookup::Denied);
     }
+    let schemas = match &state.registry {
+        Some(registry) => Schemas::look_up(registry, &topic.name).await?,
+        None => Schemas::default(),
+    };
+    let table = Table::new(&schemas, |schema, fields| {
+        if state
+            .registry
+            .as_ref()
+            .is_some_and(|r| r.first_warning(schema.id))
+        {
+            tracing::warn!(
+                catalog = %state.name,
+                topic = %topic.name,
+                schema = schema.id,
+                fields = fields.join(", "),
+                "fields without an SQL type are left out"
+            );
+        }
+    })?;
     let at = |time: i64| topic.leaders.keys().map(|p| (*p, time)).collect::<Vec<_>>();
     // The end first: retention can move the start past an end read later,
     // never the other way around.
@@ -213,9 +247,11 @@ async fn load_table(
         state.config.max_splits,
     );
     Ok(TableLookup::Found(Arc::new(KafkaTable {
+        columns: table.columns,
         plan: ReadPlan {
             topic: topic.name,
             topic_id: topic.id,
+            schemas,
             splits,
         },
     })))

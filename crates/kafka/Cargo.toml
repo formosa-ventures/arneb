@@ -23,6 +23,8 @@ bytes.workspace = true
 futures.workspace = true
 # The encoding of Kafka's messages and record batches; the client is ours.
 kafka-protocol = "0.19"
+# For the schema registry.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +34,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# A schema registry that fails in the ways a test asks for.
+axum.workspace = true
+# Writes the messages that the tests decode with our own reader.
+apache-avro = { version = "0.23", default-features = false }
 arneb-engine = { path = "../engine" }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tracing-subscriber.workspace = true

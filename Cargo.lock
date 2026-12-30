@@ -489,6 +489,7 @@ dependencies = [
  "arneb-sql-parser",
  "arrow",
  "arrow-flight",
+ "arrow-json",
  "async-recursion",
  "async-trait",
  "aws-lc-rs",

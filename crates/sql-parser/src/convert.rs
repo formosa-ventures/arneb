@@ -903,10 +903,22 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                     span,
                 })
             }
-            _ => Err(ParseError::UnsupportedFeature(format!(
-                "compound identifier with {} parts",
-                idents.len()
-            ))),
+            // More parts than a table's full name and a column: the others
+            // are fields of a struct column.
+            _ => {
+                let mut idents = idents;
+                let fields = idents.split_off(idents.len().min(4));
+                let _levels = Level::enter(fields.len())?;
+                let mut expr = convert_expr(sp::Expr::CompoundIdentifier(idents))?;
+                for field in fields {
+                    expr = ast::Expr::FieldAccess {
+                        expr: Box::new(expr),
+                        field: field.value,
+                        span,
+                    };
+                }
+                Ok(expr)
+            }
         },
         sp::Expr::Value(val_with_span) => {
             // Recognise extended-query protocol placeholders

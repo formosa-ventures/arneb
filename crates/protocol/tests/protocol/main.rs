@@ -60,6 +60,7 @@ mod memory_limit;
 mod metabase_features;
 mod nested_aggregates;
 mod nested_join;
+mod nested_types;
 mod not_in_null_semantics;
 mod not_in_null_semantics_at_scale;
 mod or_subquery_join_columns;

@@ -2022,7 +2022,19 @@ mod tests {
             // The span covers the whole reference, from the first part on.
             assert_eq!(col_ref.span.start.column, 8, "{sql}");
         }
-        assert!(parse("SELECT a.b.c.d.e FROM t").is_err());
+        // The parts past a full name are fields of a struct column.
+        let Statement::Query { query, .. } = parse("SELECT a.b.c.d.e FROM t").unwrap() else {
+            panic!("expected Query");
+        };
+        let SelectItem::UnnamedExpr(Expr::FieldAccess { expr, field, .. }) =
+            &select_body(&query).projection[0]
+        else {
+            panic!("expected field access");
+        };
+        assert_eq!(
+            (expr.to_string().as_str(), field.as_str()),
+            ("a.b.c.d", "e")
+        );
     }
 
     #[test]

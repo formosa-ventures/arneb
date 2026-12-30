@@ -18,9 +18,10 @@ are read in parallel as primary-key
 ranges, across workers in distributed mode. Types follow Trino's MySQL
 connector, so a query returns the same values on both engines.
 
-Needs MySQL 8.0 or newer: loading the catalog reads
-`information_schema.COLLATIONS.PAD_ATTRIBUTE`, which MySQL 5.7 and MariaDB do
-not have, so on those servers the catalog fails to load. Tested with MySQL 8.4.
+Needs MySQL 8.0 or newer: reading a table's columns uses
+`information_schema.COLLATIONS.PAD_ATTRIBUTE`, which MySQL 5.7 does not have.
+Tested with MySQL 8.4. The same catalog type reads
+[MariaDB, StarRocks and Doris](#mariadb-starrocks-and-doris).
 
 ## Configuration
 
@@ -328,6 +329,50 @@ open-ended, so rows inserted after planning are still read exactly once.
 InnoDB keeps `TABLE_ROWS` current without `ANALYZE TABLE`, but it is an
 estimate and can be far off right after a bulk load.
 
+## MariaDB, StarRocks and Doris
+
+These servers speak MySQL's protocol. Use `type = "mysql"` with their MySQL
+port (9030 by default on a StarRocks or Doris frontend). Arneb asks the server
+what it is when the catalog connects, logs it (`connected to a MySQL-compatible
+server`), and adapts. Everything above holds except for what this section says.
+
+| | MariaDB | StarRocks | Doris |
+|---|---|---|---|
+| Tested with | 11.8, 10.11 | 4.2 | 4.1 |
+| String comparisons pushed | on `utf8mb4_nopad_bin` columns (also `utf8mb4_0900_bin`, its alias in newer versions) | on every `varchar` / `string` column | same as StarRocks |
+| `SUM` of `decimal(p,s)` pushed | p < 38 | p ≤ 18 | p ≤ 18 |
+| Key-range reads | yes | no, one statement per table | no, one statement per table |
+
+- **StarRocks and Doris compare strings by their bytes**, as Arneb does, so
+  the collation rules do not apply. `char(n)` columns are still compared in
+  Arneb, because trailing spaces count there.
+- **Wide decimal sums stay in Arneb.** StarRocks and Doris sum decimals in 38
+  digits and return a wrong number, without an error, when that overflows.
+- **A StarRocks or Doris table is read by one connection**, through the
+  frontend, whatever its size. Filter or aggregate large tables so that most of
+  the work is pushed down.
+- **Time limits.** StarRocks cancels a query after `query_timeout` (300 seconds
+  by default), Doris after 900. A long scan then fails with the server's error.
+  Raise the limit for Arneb's user if you need to.
+- **Row estimates** of 0 from StarRocks and Doris count as unknown: they report
+  0 for a while after a load.
+
+Types that differ from the table above:
+
+| Type | Arneb |
+|---|---|
+| StarRocks / Doris `boolean` | TINYINT (reported as `tinyint(1)`) |
+| StarRocks / Doris `string` | VARCHAR |
+| StarRocks / Doris `largeint`, `array`, `map`, `struct`, `bitmap`, `hll`, `variant`, `ipv4`, `ipv6` | unsupported: reading the column fails |
+| MariaDB `json` | VARCHAR (MariaDB stores it as `longtext`) |
+| MariaDB `uuid`, `inet4`, `inet6` | unsupported: reading the column fails |
+
+MariaDB's system-versioned tables show their current rows. The databases
+`_statistics_` and `__internal_schema` are hidden as well.
+
+A server that is none of the four is treated as MySQL. TiDB and others are not
+tested.
+
 ## Limitations
 
 - **Read-only**: `INSERT`, `DELETE` and DDL against a MySQL catalog fail, and
@@ -383,3 +428,21 @@ The connector's integration tests run against this server:
 ARNEB_TEST_MYSQL_URL=mysql://arneb:arneb@127.0.0.1:3307 \
   cargo test -p arneb-mysql --test live
 ```
+
+MariaDB, StarRocks and Doris have services too. The last two are opt-in, because
+their images are about 3 GB each:
+
+```bash
+docker compose up -d --wait mariadb                          # 127.0.0.1:3308
+docker compose --profile starrocks up -d --wait starrocks    # 127.0.0.1:9130, user root
+docker compose run --rm starrocks-seed
+docker compose --profile doris up -d --wait doris            # 127.0.0.1:9230, user root
+docker compose run --rm doris-seed
+
+ARNEB_TEST_MARIADB_URL=mysql://arneb:arneb@127.0.0.1:3308 \
+ARNEB_TEST_STARROCKS_URL=mysql://root@127.0.0.1:9130 \
+ARNEB_TEST_DORIS_URL=mysql://root@127.0.0.1:9230 \
+  cargo test -p arneb-mysql --test compat
+```
+
+A test whose variable is not set is skipped.

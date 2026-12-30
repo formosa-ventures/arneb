@@ -444,6 +444,39 @@ FROM orders o LEFT JOIN UNNEST(o.items) WITH ORDINALITY AS i(sku, qty, n) ON TRU
   still skips partitions and files. One on the elements does not: Parquet
   files are not skipped by the values inside an array.
 
+### UNNEST in FROM
+
+`UNNEST` makes a row of each element of an array or map. Its arguments may read
+the columns of the `FROM` items to its left, whose values are repeated for every
+element:
+
+```sql
+SELECT o.id, i.sku, i.qty
+FROM orders o CROSS JOIN UNNEST(o.items) AS i(sku, qty);
+
+-- Orders without items too, with NULL in sku, qty and n.
+SELECT o.id, i.sku, i.n
+FROM orders o LEFT JOIN UNNEST(o.items) WITH ORDINALITY AS i(sku, qty, n) ON TRUE;
+```
+
+| Argument | Columns | Names without a column list |
+|---|---|---|
+| Array | The element | `unnest`, or the alias when it is the only argument |
+| Array of structs | One per field | The names of the fields |
+| Map | The key and the value | `key`, `value` |
+| `WITH ORDINALITY` | The number of the element, from 1 (`BIGINT`) | `ordinality` |
+
+- Several arguments are read side by side, and the shorter ones end in `NULL`.
+- A row whose arrays are all `NULL` or empty gives no rows, or one with `NULL`s
+  in a `LEFT JOIN`.
+- When `UNNEST` reads a column of the other side, a `LEFT JOIN` takes
+  `ON TRUE` only, and `RIGHT JOIN`, `FULL JOIN` and `USING` are refused. A
+  `JOIN ... ON` takes any condition.
+- In a subquery, `UNNEST` cannot read the columns of the outer query.
+- A filter on the table's own columns runs before the arrays are unnested, and
+  still skips partitions and files. One on the elements does not: Parquet
+  files are not skipped by the values inside an array.
+
 ## Aggregate Functions
 
 COUNT, SUM, AVG, MIN and MAX; `BOOL_AND` and `BOOL_OR` (NULL inputs are

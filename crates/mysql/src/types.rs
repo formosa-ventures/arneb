@@ -11,6 +11,8 @@
 
 use arneb_common::types::{DataType, TimeUnit};
 
+use crate::Product;
+
 /// Marker prefix for an unsupported remote type.
 pub(crate) const UNSUPPORTED_PREFIX: char = '!';
 
@@ -20,6 +22,8 @@ const MAX_PRECISION: u64 = 38;
 /// One `information_schema.COLUMNS` row, as the type mapping reads it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ColumnMeta<'a> {
+    /// The server's product.
+    pub product: Product,
     /// `DATA_TYPE`, e.g. `int`, `varchar`, `decimal`.
     pub data_type: &'a str,
     /// `COLUMN_TYPE`, e.g. `int unsigned`, `tinyint(1)`, `bit(1)`.
@@ -57,7 +61,11 @@ pub(crate) fn map_type(meta: &ColumnMeta<'_>) -> (DataType, String) {
             (signed, tag(None))
         }
     };
+    // StarRocks does not parse `TIMESTAMP '...'`.
+    let datetime_literal = (meta.product == Product::StarRocks).then_some("castliteral");
     match data_type.as_str() {
+        // StarRocks and Doris describe LARGEINT (128 bits) this way.
+        "bigint unsigned" if meta.product.is_columnar() => unsupported("largeint"),
         // Trino maps TINYINT(1) / BOOLEAN to TINYINT as well.
         "tinyint" => int(DataType::Int8, DataType::Int16),
         "smallint" => int(DataType::Int16, DataType::Int32),
@@ -101,13 +109,13 @@ pub(crate) fn map_type(meta: &ColumnMeta<'_>) -> (DataType, String) {
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
             (DataType::Binary, tag(None))
         }
-        "date" => (DataType::Date32, tag(None)),
+        "date" => (DataType::Date32, tag(datetime_literal)),
         "datetime" => (
             DataType::Timestamp {
                 unit: TimeUnit::Microsecond,
                 timezone: None,
             },
-            tag(None),
+            tag(datetime_literal),
         ),
         // Read in the session time zone, which the connector sets to UTC.
         "timestamp" => (
@@ -125,16 +133,35 @@ pub(crate) fn map_type(meta: &ColumnMeta<'_>) -> (DataType, String) {
 /// trailing-space padding), plus ` sortkey` when every value also fits in
 /// the server's sort key; else `<type>`.
 fn text_tag(data_type: &str, meta: &ColumnMeta<'_>) -> String {
-    let exact = meta
-        .collation
-        .is_some_and(|c| c == "binary" || c.ends_with("_bin"))
-        && meta
-            .pad_attribute
-            .is_some_and(|p| p.eq_ignore_ascii_case("NO PAD"));
-    let fits = meta
-        .octet_length
-        .zip(meta.max_sort_length)
-        .is_some_and(|(len, max)| len <= max);
+    let exact = match meta.product {
+        Product::Mysql => {
+            meta.collation
+                .is_some_and(|c| c == "binary" || c.ends_with("_bin"))
+                && meta
+                    .pad_attribute
+                    .is_some_and(|p| p.eq_ignore_ascii_case("NO PAD"))
+        }
+        // By name: MariaDB has no PAD_ATTRIBUTE. Only character sets whose
+        // byte order is code-point order.
+        Product::MariaDb => meta.collation.is_some_and(|c| {
+            matches!(
+                c,
+                "utf8mb4_nopad_bin"
+                    | "utf8mb4_0900_bin"
+                    | "utf8mb3_nopad_bin"
+                    | "utf8_nopad_bin"
+                    | "ascii_nopad_bin"
+            )
+        }),
+        // They compare bytes whatever the collation says. CHAR(n) stays
+        // out: its trailing spaces count there and not in Arneb.
+        Product::StarRocks | Product::Doris => data_type != "char",
+    };
+    let fits = meta.product.is_columnar()
+        || meta
+            .octet_length
+            .zip(meta.max_sort_length)
+            .is_some_and(|(len, max)| len <= max);
     match (exact, fits) {
         (true, true) => format!("{data_type} bin sortkey"),
         (true, false) => format!("{data_type} bin"),
@@ -164,6 +191,12 @@ pub(crate) fn is_unsigned(remote_type: &str) -> bool {
 /// Whether a remote type tag marks a text column with an exact collation.
 pub(crate) fn has_exact_collation(remote_type: &str) -> bool {
     remote_type.split(' ').skip(1).any(|t| t == "bin")
+}
+
+/// Whether a remote type tag marks a column whose server wants a timestamp
+/// literal written as a cast.
+pub(crate) fn wants_cast_literal(remote_type: &str) -> bool {
+    remote_type.split(' ').skip(1).any(|t| t == "castliteral")
 }
 
 /// Whether a remote type tag marks a text column whose values all fit in
@@ -281,6 +314,50 @@ mod tests {
             ..meta("char", "char(10)")
         };
         assert_eq!(map_type(&c), (DataType::Char(10), "char bin".into()));
+    }
+
+    #[test]
+    fn other_products() {
+        let text = |product, data_type, collation| {
+            map_type(&ColumnMeta {
+                product,
+                char_length: Some(5),
+                octet_length: Some(20),
+                max_sort_length: Some(1024),
+                collation,
+                ..meta(data_type, data_type)
+            })
+            .1
+        };
+        let maria = |collation| text(Product::MariaDb, "varchar", Some(collation));
+        assert_eq!(maria("utf8mb4_nopad_bin"), "varchar bin sortkey");
+        assert_eq!(maria("utf8mb4_bin"), "varchar");
+        assert_eq!(maria("utf8mb4_general_nopad_ci"), "varchar");
+        // UTF-16 byte order is not code-point order.
+        assert_eq!(maria("utf16_nopad_bin"), "varchar");
+        for product in [Product::StarRocks, Product::Doris] {
+            assert_eq!(text(product, "varchar", None), "varchar bin sortkey");
+            assert_eq!(text(product, "char", None), "char");
+            let large = ColumnMeta {
+                product,
+                ..meta("bigint unsigned", "bigint(20) unsigned")
+            };
+            assert_eq!(map_type(&large).1, "!largeint");
+            let array = ColumnMeta {
+                product,
+                ..meta("array", "array<int(11)>")
+            };
+            assert_eq!(map_type(&array).1, "!array<int(11)>");
+        }
+        let datetime = |product| {
+            map_type(&ColumnMeta {
+                product,
+                ..meta("datetime", "datetime")
+            })
+            .1
+        };
+        assert!(wants_cast_literal(&datetime(Product::StarRocks)));
+        assert_eq!(datetime(Product::Doris), "datetime");
     }
 
     #[test]

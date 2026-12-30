@@ -10,12 +10,16 @@
 //! - Reads over the binary protocol (`mysql_async`), decoded straight into
 //!   Arrow builders.
 //!
+//! MariaDB, StarRocks and Doris speak the same protocol and are read
+//! through this catalog too; [`Product`] holds how they differ.
+//!
 //! See `docs/connectors/mysql.md`.
 
 mod catalog;
 mod config;
 mod decode;
 mod dialect;
+mod product;
 mod pushdown;
 mod source;
 mod time;
@@ -28,6 +32,7 @@ pub use config::{
     DEFAULT_POOL_WAIT_TIMEOUT_SECS, DEFAULT_SPLIT_MIN_ROWS,
 };
 pub use dialect::MysqlDialect;
+pub use product::Product;
 pub use source::{MysqlConnectorFactory, MysqlDataSource};
 
 /// A driver error as text. Server errors carry MySQL's code and message;

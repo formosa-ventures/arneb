@@ -210,35 +210,7 @@ impl DataSource for ClickhouseAggregateSource {
 /// Leaves to Arneb the filters that would make ClickHouse refuse the
 /// statement.
 pub(crate) fn drop_oversized(translation: &mut Translation) {
-    let before = translation.conjuncts.len();
-    let mut bytes = 0;
-    translation.conjuncts.retain(|sql| {
-        let fits = nesting(sql) <= MAX_FILTER_DEPTH && bytes + sql.len() <= MAX_FILTER_BYTES;
-        if fits {
-            bytes += sql.len();
-        }
-        fits
-    });
-    if translation.conjuncts.len() != before {
-        translation.complete = false;
-    }
-}
-
-/// How deep `sql` nests parentheses (those inside strings count too, which
-/// only makes the answer larger).
-fn nesting(sql: &str) -> usize {
-    let (mut depth, mut deepest) = (0usize, 0);
-    for b in sql.bytes() {
-        match b {
-            b'(' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    deepest
+    translation.drop_oversized(MAX_FILTER_DEPTH, MAX_FILTER_BYTES);
 }
 
 fn stream(
@@ -296,27 +268,5 @@ impl Stream for ClickhouseStream {
 impl RecordBatchStream for ClickhouseStream {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filters_the_server_would_refuse_stay_local() {
-        let deep = format!("{}a = 1{}", "(".repeat(201), ")".repeat(201));
-        let long = format!("(a = '{}')", "x".repeat(MAX_FILTER_BYTES));
-        let mut t = Translation {
-            conjuncts: vec!["(a = 1)".into(), deep, long, "((b) = (2))".into()],
-            complete: true,
-            ..Default::default()
-        };
-        drop_oversized(&mut t);
-        assert_eq!(t.conjuncts, ["(a = 1)", "((b) = (2))"]);
-        assert!(!t.complete, "a LIMIT must not be pushed then");
-        t.complete = true;
-        drop_oversized(&mut t);
-        assert!(t.complete);
     }
 }

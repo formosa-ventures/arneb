@@ -1327,6 +1327,8 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
         sp::Expr::IsNotTrue(expr) => truth_test(*expr, false, false, span),
         sp::Expr::IsFalse(expr) => truth_test(*expr, true, true, span),
         sp::Expr::IsNotFalse(expr) => truth_test(*expr, true, false, span),
+        sp::Expr::IsDistinctFrom(left, right) => distinct_from(*left, *right, false, span),
+        sp::Expr::IsNotDistinctFrom(left, right) => distinct_from(*left, *right, true, span),
         sp::Expr::IsUnknown(expr) => Ok(ast::Expr::IsNull {
             expr: Box::new(convert_expr(*expr)?),
             span,
@@ -1458,6 +1460,60 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             "expression: {other}"
         ))),
     }
+}
+
+/// `left IS [NOT] DISTINCT FROM right`, a comparison that is never NULL:
+/// a call of `__is_distinct_from`, or a NULL test against a literal NULL.
+#[inline(never)]
+fn distinct_from(
+    left: sp::Expr,
+    right: sp::Expr,
+    negated: bool,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    let left = convert_expr(left)?;
+    let right = convert_expr(right)?;
+    let is_null = |expr: &ast::Expr| {
+        matches!(
+            expr,
+            ast::Expr::Literal {
+                value: ScalarValue::Null,
+                ..
+            }
+        )
+    };
+    let tested = match (is_null(&left), is_null(&right)) {
+        (_, true) => Some(left.clone()),
+        (true, false) => Some(right.clone()),
+        (false, false) => None,
+    };
+    if let Some(expr) = tested {
+        let expr = Box::new(expr);
+        return Ok(if negated {
+            ast::Expr::IsNull { expr, span }
+        } else {
+            ast::Expr::IsNotNull { expr, span }
+        });
+    }
+    let distinct = ast::Expr::Function {
+        order_by: vec![],
+        name: "__is_distinct_from".to_string(),
+        args: vec![
+            ast::FunctionArg::Unnamed(left),
+            ast::FunctionArg::Unnamed(right),
+        ],
+        distinct: false,
+        span,
+    };
+    Ok(if negated {
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOp::Not,
+            expr: Box::new(distinct),
+            span,
+        }
+    } else {
+        distinct
+    })
 }
 
 /// `expr IS [NOT] TRUE` and `expr IS [NOT] FALSE`, which are never NULL:
@@ -2938,12 +2994,32 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
         }
         sp::Value::SingleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
         sp::Value::DoubleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
+        sp::Value::HexStringLiteral(s) => binary_literal(&s),
         sp::Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         sp::Value::Null => Ok(ScalarValue::Null),
         other => Err(ParseError::UnsupportedFeature(format!(
             "literal value: {other}"
         ))),
     }
+}
+
+/// The bytes of a `VARBINARY` literal, `X'65683F'`. As in Trino, the digits
+/// may have white space between them.
+fn binary_literal(digits: &str) -> Result<ScalarValue, ParseError> {
+    let invalid = |why: &str| ParseError::InvalidSyntax(format!("X'{digits}': {why}"));
+    let nibbles: Vec<u8> = digits
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("a binary literal can only contain hexadecimal digits"))?;
+    if !nibbles.len().is_multiple_of(2) {
+        return Err(invalid(
+            "a binary literal must contain an even number of digits",
+        ));
+    }
+    let bytes = nibbles.chunks(2).map(|pair| (pair[0] << 4) | pair[1]);
+    Ok(ScalarValue::Binary(bytes.collect()))
 }
 
 /// Types a literal like `100.00` as Trino does: DECIMAL(p,s) where `s` is

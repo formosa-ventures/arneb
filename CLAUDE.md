@@ -199,7 +199,8 @@ crates/
 │                  # column resolution over the shared connectors::parquet_scan.
 │                  # v2 delete files applied in the scan (deletes.rs).
 │                  # See docs/connectors/iceberg.md.
-├── delta/         # Read-only Delta Lake tables by path (`[[tables]] format = "delta"`):
+├── delta/         # Read-only Delta Lake tables, by path (`[[tables]] format = "delta"`) and
+│                  # in a hive catalog's metastore (`DeltaTables`):
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
 │                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.

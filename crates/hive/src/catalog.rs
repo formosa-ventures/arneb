@@ -21,12 +21,14 @@ use pilota::FastStr;
 use tracing::{debug, warn};
 use volo_thrift::MaybeException;
 
+use crate::datasource::HiveConnectorFactory;
 use arneb_catalog::{
     CatalogProvider, ColumnStatistics, SchemaProvider, TableGate, TableLookup, TableProvider,
 };
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::storage::StorageRegistry;
+use arneb_delta::DeltaTables;
 
 use crate::datasource::HivePartition;
 use crate::hive_type_to_data_type;
@@ -75,6 +77,23 @@ pub struct HiveTableMeta {
     /// Raw HMS table parameters (e.g. `table_type=ICEBERG`,
     /// `metadata_location=...` for Iceberg tables).
     pub parameters: HashMap<String, String>,
+    /// The directory of a Delta table, `None` for any other table.
+    pub delta_location: Option<String>,
+}
+
+/// The directory of a table that Spark's `delta` source or Trino's Delta Lake
+/// connector registered, `None` for any other table. Both keep it in the
+/// SerDe parameter `path`; the storage descriptor's location can be a
+/// placeholder.
+fn delta_location(
+    parameters: &HashMap<String, String>,
+    path: Option<String>,
+    location: &str,
+) -> Option<String> {
+    let provider = parameters.get("spark.sql.sources.provider")?;
+    provider
+        .eq_ignore_ascii_case("delta")
+        .then(|| path.unwrap_or_else(|| location.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +297,11 @@ impl HmsClient {
 
         let location = sd.location.map(|s| s.to_string()).unwrap_or_default();
         let input_format = sd.input_format.map(|s| s.to_string()).unwrap_or_default();
+        let path = sd
+            .serde_info
+            .as_ref()
+            .and_then(|s| s.parameters.as_ref()?.get("path"))
+            .map(|s| s.to_string());
         let serde_lib = sd
             .serde_info
             .and_then(|s| s.serialization_lib)
@@ -299,6 +323,7 @@ impl HmsClient {
             .unwrap_or_default();
 
         Ok(HiveTableMeta {
+            delta_location: delta_location(&parameters, path, &location),
             db_name,
             table_name,
             columns,
@@ -554,6 +579,7 @@ const RESOLVED_MAX: usize = 1024;
 pub struct HiveCatalogProvider {
     client: Arc<HmsClient>,
     storage: Arc<StorageRegistry>,
+    delta: Arc<DeltaTables>,
     /// Recently resolved database names: name as requested → stored name.
     resolved: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -564,9 +590,16 @@ impl HiveCatalogProvider {
     pub fn new(client: Arc<HmsClient>, storage: Arc<StorageRegistry>) -> Self {
         Self {
             client,
+            delta: Arc::new(DeltaTables::new(storage.clone())),
             storage,
             resolved: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The factory for the scans of this catalog's tables. It shares what
+    /// planning read of Delta tables.
+    pub fn connector_factory(&self) -> HiveConnectorFactory {
+        HiveConnectorFactory::with_delta_tables(self.storage.clone(), self.delta.clone())
     }
 
     fn cached(&self, name: &str) -> Option<String> {
@@ -662,6 +695,7 @@ impl CatalogProvider for HiveCatalogProvider {
         Ok(Some(Arc::new(HiveSchemaProvider::new(
             Arc::clone(&self.client),
             Arc::clone(&self.storage),
+            Arc::clone(&self.delta),
             database,
         ))))
     }
@@ -676,15 +710,21 @@ impl CatalogProvider for HiveCatalogProvider {
 pub struct HiveSchemaProvider {
     client: Arc<HmsClient>,
     storage: Arc<StorageRegistry>,
+    delta: Arc<DeltaTables>,
     database: String,
 }
 
 impl HiveSchemaProvider {
-    /// Create a new schema provider for the given database.
-    pub fn new(client: Arc<HmsClient>, storage: Arc<StorageRegistry>, database: String) -> Self {
+    fn new(
+        client: Arc<HmsClient>,
+        storage: Arc<StorageRegistry>,
+        delta: Arc<DeltaTables>,
+        database: String,
+    ) -> Self {
         Self {
             client,
             storage,
+            delta,
             database,
         }
     }
@@ -789,6 +829,14 @@ impl HiveSchemaProvider {
                     warn!("failed to load Iceberg table '{qualified}': {e}");
                     Ok(TableLookup::Missing)
                 }
+            };
+        }
+        // Likewise for Delta tables, whose log says which files are live.
+        if let Some(location) = &meta.delta_location {
+            let name = (meta.db_name.clone(), meta.table_name.clone());
+            return match self.delta.provider(location, name).await {
+                Ok(table) => Ok(TableLookup::Found(table)),
+                Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
             };
         }
         meta.column_stats = self
@@ -1092,6 +1140,7 @@ mod tests {
     #[test]
     fn hive_table_meta_construction() {
         let meta = HiveTableMeta {
+            delta_location: None,
             db_name: "db".to_string(),
             table_name: "table".to_string(),
             columns: vec![
@@ -1352,6 +1401,23 @@ mod tests {
     }
 
     #[test]
+    fn delta_tables_are_told_by_their_provider() {
+        let of = |provider: Option<&str>, path: Option<&str>| {
+            let parameters = provider
+                .map(|p| ("spark.sql.sources.provider".to_string(), p.to_string()))
+                .into_iter()
+                .collect();
+            delta_location(&parameters, path.map(str::to_string), "s3://b/sd")
+        };
+        // Spark can leave a placeholder in the storage descriptor.
+        let path = Some("s3://b/t");
+        assert_eq!(of(Some("delta"), path).as_deref(), path);
+        assert_eq!(of(Some("DELTA"), None).as_deref(), Some("s3://b/sd"));
+        assert_eq!(of(Some("parquet"), path), None);
+        assert_eq!(of(None, path), None);
+    }
+
+    #[test]
     fn convert_field_schemas_empty() {
         let columns = convert_field_schemas(&[], "db", "tbl").unwrap();
         assert!(columns.is_empty());
@@ -1513,6 +1579,7 @@ mod tests {
                     .build(),
             }),
             storage: Arc::new(StorageRegistry::new()),
+            delta: Arc::new(DeltaTables::new(Arc::new(StorageRegistry::new()))),
             resolved: Mutex::new(HashMap::new()),
         };
         let debug_str = format!("{provider:?}");
@@ -1528,6 +1595,7 @@ mod tests {
                     .build(),
             }),
             storage: Arc::new(StorageRegistry::new()),
+            delta: Arc::new(DeltaTables::new(Arc::new(StorageRegistry::new()))),
             database: "default".to_string(),
         };
         let debug_str = format!("{provider:?}");

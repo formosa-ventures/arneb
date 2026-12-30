@@ -173,6 +173,52 @@ impl DataType {
 }
 
 impl DataType {
+    /// The SQL name of the type, as Trino's `typeof` gives it: `bigint`,
+    /// `decimal(12,2)`, `row("a" integer)`.
+    pub fn sql_name(&self) -> String {
+        let precision = |unit: &TimeUnit| match unit {
+            TimeUnit::Second => 0,
+            TimeUnit::Millisecond => 3,
+            TimeUnit::Microsecond => 6,
+            TimeUnit::Nanosecond => 9,
+        };
+        match self {
+            DataType::Null => "unknown".into(),
+            DataType::Boolean => "boolean".into(),
+            DataType::Int8 => "tinyint".into(),
+            DataType::Int16 => "smallint".into(),
+            DataType::Int32 => "integer".into(),
+            DataType::Int64 => "bigint".into(),
+            DataType::Float32 => "real".into(),
+            DataType::Float64 => "double".into(),
+            DataType::Decimal128 { precision, scale }
+            | DataType::Decimal64 { precision, scale } => {
+                format!("decimal({precision},{scale})")
+            }
+            DataType::Utf8 | DataType::LargeUtf8 => "varchar".into(),
+            DataType::Varchar(length) => format!("varchar({length})"),
+            DataType::Char(length) => format!("char({length})"),
+            DataType::Json => "json".into(),
+            DataType::Binary => "varbinary".into(),
+            DataType::Date32 => "date".into(),
+            DataType::Timestamp { unit, timezone } => {
+                let zone = timezone.as_ref().map_or("", |_| " with time zone");
+                format!("timestamp({}){zone}", precision(unit))
+            }
+            DataType::List(element) => format!("array({})", element.sql_name()),
+            DataType::Map(key, value) => {
+                format!("map({}, {})", key.sql_name(), value.sql_name())
+            }
+            DataType::Struct(fields) => {
+                let fields: Vec<String> = fields
+                    .iter()
+                    .map(|(name, t)| format!("\"{}\" {}", name.replace('"', "\"\""), t.sql_name()))
+                    .collect();
+                format!("row({})", fields.join(", "))
+            }
+        }
+    }
+
     /// Whether this is a map, or an array or struct with a map in it.
     pub fn contains_map(&self) -> bool {
         match self {

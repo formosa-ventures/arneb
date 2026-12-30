@@ -113,6 +113,9 @@ pub fn default_registry() -> FunctionRegistry {
     reg.register(super::array::map_values());
 
     // JSON functions.
+    for f in super::varbinary::conversions() {
+        reg.register(f);
+    }
     for f in super::json::all_json_functions() {
         reg.register(f);
     }
@@ -345,6 +348,12 @@ mod tests {
             ("concat", vec![b.clone(), s.clone()]),
             ("concat", vec![DataType::Null, DataType::Null]),
             ("length", vec![b.clone()]),
+            ("to_hex", vec![b.clone()]),
+            ("from_hex", vec![s.clone()]),
+            ("to_base64", vec![b.clone()]),
+            ("from_base64", vec![s.clone()]),
+            ("to_utf8", vec![s.clone()]),
+            ("from_utf8", vec![b.clone()]),
             ("lpad", vec![s.clone(), i.clone(), s.clone()]),
             ("rpad", vec![s.clone(), i.clone(), s.clone()]),
             ("chr", vec![i.clone()]),

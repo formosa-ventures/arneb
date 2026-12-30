@@ -1,6 +1,6 @@
 # Functions
 
-Arneb provides 97 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
+Arneb provides 104 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
 
@@ -8,8 +8,9 @@ Text given where a function needs a number or a date is read as `CAST` reads it,
 
 | Category | Functions |
 |---|---|
-| [Conditional](#conditional-functions) | `IF`, `TRY`, `GREATEST`, `LEAST` (plus `CASE`, `COALESCE`, `NULLIF` — see [Expressions](/sql/expressions)) |
+| [Conditional](#conditional-functions) | `IF`, `TRY`, `TYPEOF`, `GREATEST`, `LEAST` (plus `CASE`, `COALESCE`, `NULLIF` — see [Expressions](/sql/expressions)) |
 | [String](#string-functions) | `UPPER`, `LOWER`, `SUBSTRING`/`SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `CONCAT`, `\|\|`, `CONCAT_WS`, `LENGTH`, `REPLACE`, `POSITION`, `STRPOS`, `SPLIT_PART`, `STARTS_WITH`, `REVERSE`, `LPAD`, `RPAD`, `CHR`, `CODEPOINT`, `TRANSLATE`, `LEVENSHTEIN_DISTANCE`, `HAMMING_DISTANCE` |
+| [Binary](#binary-functions) | `TO_HEX`, `FROM_HEX`, `TO_BASE64`, `FROM_BASE64`, `TO_UTF8`, `FROM_UTF8` |
 | [Regular expression](#regular-expression-functions) | `REGEXP_LIKE`, `REGEXP_EXTRACT`, `REGEXP_REPLACE`, `REGEXP_COUNT` |
 | [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE` |
 | [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `MAP_KEYS`, `MAP_VALUES`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
@@ -42,6 +43,19 @@ TRY(expression) → type of expression
 ```sql
 SELECT TRY(date_parse(raw_ts, '%Y-%m-%d'));   -- NULL for malformed rows
 SELECT TRY(chr(code_point));                  -- NULL for invalid code points
+```
+
+### TYPEOF
+
+Returns the name of the type of an expression, which is not evaluated.
+
+```sql
+TYPEOF(expr) → VARCHAR
+```
+
+```sql
+SELECT TYPEOF(CAST(1.5 AS DECIMAL(5, 2)));  -- 'decimal(5,2)'
+SELECT TYPEOF(ARRAY['a']);                  -- 'array(varchar)'
 ```
 
 ### GREATEST / LEAST
@@ -295,6 +309,48 @@ HAMMING_DISTANCE(string1, string2) → BIGINT
 ```sql
 SELECT LEVENSHTEIN_DISTANCE('kitten', 'sitting');  -- 3
 SELECT HAMMING_DISTANCE('abcde', 'abxdz');         -- 2
+```
+
+## Binary Functions
+
+Conversions between `VARBINARY` and text. `CONCAT`, `LENGTH`, `SUBSTRING`, `REVERSE`, `LPAD` and `RPAD` also take a `VARBINARY`.
+
+### TO_HEX / FROM_HEX
+
+```sql
+TO_HEX(binary) → VARCHAR
+FROM_HEX(string) → VARBINARY   -- upper or lower case
+```
+
+```sql
+SELECT TO_HEX(X'ff00ab');   -- 'FF00AB'
+```
+
+### TO_BASE64 / FROM_BASE64
+
+`FROM_BASE64` also reads a text without its `=` padding.
+
+```sql
+TO_BASE64(binary) → VARCHAR
+FROM_BASE64(string) → VARBINARY
+```
+
+```sql
+SELECT TO_BASE64(X'ff00ab');  -- '/wCr'
+```
+
+### TO_UTF8 / FROM_UTF8
+
+`FROM_UTF8` puts the character U+FFFD in place of each byte sequence that is not valid UTF-8; `CAST(binary AS VARCHAR)` does not read such a value.
+
+```sql
+TO_UTF8(string) → VARBINARY
+FROM_UTF8(binary) → VARCHAR
+```
+
+```sql
+SELECT TO_HEX(TO_UTF8('é'));   -- 'C3A9'
+SELECT FROM_UTF8(X'c3a9');     -- 'é'
 ```
 
 ## Regular Expression Functions
@@ -831,9 +887,10 @@ such as `atttypid::regtype`, gives the type's name, as `FORMAT_TYPE` does.
 
 - **Time zones**: there is no session time zone. `NOW()`/`CURRENT_TIMESTAMP` and `FROM_UNIXTIME` return a zone-less `TIMESTAMP` holding UTC time, where Trino returns `TIMESTAMP WITH TIME ZONE` in the session zone. `NOW()` is read once per batch rather than once per query.
 - **Regular expressions** use the Rust `regex` engine: no look-around or back-references, and matching is always linear-time.
+- **`TYPEOF`** gives the type Arneb uses, which for a literal can differ from Trino: `1` is `bigint` (Trino: `integer`), `'abc'` is `varchar` without its length, and a timestamp literal is `timestamp(6)`.
 - **Decimal results**: `SIGN`, `TRUNCATE` and the transcendental functions return `DOUBLE` for `DECIMAL` input (Trino returns `DECIMAL` for `SIGN`/`TRUNCATE`). `RANDOM(n)` always returns `BIGINT`.
 - **Time fields of a DATE** (`HOUR(date)`, ...) return 0 instead of failing analysis.
 - **`TRY`** turns every evaluation error into `NULL`; Trino only catches a fixed set of error codes (in practice the same ones scalar evaluation raises).
 - **`GREATEST`/`LEAST` with `NaN`** use IEEE total order (`NaN` is the largest value).
 - **`FORMAT_DATETIME`** fraction widths other than 3, 6 or 9 `S` letters round up to the next of those widths.
-- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), `TO_HEX`/`FROM_HEX` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...) and URL functions.
+- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), the replacement argument of `FROM_UTF8`, `MD5`, `SHA256` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...) and URL functions.

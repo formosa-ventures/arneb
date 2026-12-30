@@ -904,8 +904,10 @@ fn coerce_expr(
                 .into_iter()
                 .map(|a| coerce_expr(a, schema, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
-            // The length of a CHAR(n) value counts its blank padding.
-            if name.eq_ignore_ascii_case("length") && args.len() == 1 {
+            // The length and the bytes of a CHAR(n) value count its blank padding.
+            if (name.eq_ignore_ascii_case("length") || name.eq_ignore_ascii_case("to_utf8"))
+                && args.len() == 1
+            {
                 let arg = args.pop().expect("one argument");
                 args.push(pad_char_operand(arg, schema));
             }
@@ -926,6 +928,17 @@ fn coerce_expr(
 
             if name.eq_ignore_ascii_case("__is_distinct_from") {
                 args = coerce_distinct_from_args(args, schema, span.map(|s| s.start), ctx)?;
+            }
+
+            if name.eq_ignore_ascii_case("typeof") {
+                return type_name(args, schema, span);
+            }
+
+            if name.eq_ignore_ascii_case("to_hex")
+                || name.eq_ignore_ascii_case("to_base64")
+                || name.eq_ignore_ascii_case("from_utf8")
+            {
+                args = varbinary_arg(&name, args, schema, span, ctx)?;
             }
 
             if name.eq_ignore_ascii_case("round")
@@ -2211,6 +2224,58 @@ fn infer_parameter_pair(
 /// Record an inference in `ctx.param_types`, detecting conflicts
 /// against any previously-inferred type for the same index.
 /// Returns the Parameter node updated with `type_hint: Some(t)`.
+/// `typeof(x)`, whose argument is not evaluated: the name of its type.
+fn type_name(
+    args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    span: Option<arneb_sql_parser::Span>,
+) -> Result<PlanExpr, PlanError> {
+    let location = span.map(|s| s.start);
+    let [arg] = args.as_slice() else {
+        return Err(PlanError::UnsupportedExpression {
+            message: format!("typeof expects 1 argument, got {}", args.len()),
+            location,
+        });
+    };
+    let value = plan_expr_type(arg, schema).ok_or_else(|| PlanError::UnsupportedExpression {
+        message: "typeof: the type of the argument is not known; add a CAST".to_string(),
+        location,
+    })?;
+    Ok(PlanExpr::Literal {
+        value: ScalarValue::Utf8(value.sql_name()),
+        span,
+    })
+}
+
+/// Checks the arguments of a function that takes one `VARBINARY`. Text is
+/// refused, as in Trino, and a parameter is a `VARBINARY`.
+fn varbinary_arg(
+    name: &str,
+    mut args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    span: Option<arneb_sql_parser::Span>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<Vec<PlanExpr>, PlanError> {
+    let location = span.map(|s| s.start);
+    let Some(first) = args.first_mut() else {
+        return Ok(args);
+    };
+    if untyped_parameter_index(first).is_some() {
+        *first = record_and_annotate_parameter(first.clone(), &DataType::Binary, location, ctx)?;
+    }
+    match plan_expr_type(first, schema) {
+        None | Some(DataType::Null | DataType::Binary) => Ok(args),
+        Some(other) => Err(PlanError::UnsupportedExpression {
+            message: format!(
+                "{} takes a varbinary, not {}: use to_utf8 for the bytes of a text",
+                name.to_lowercase(),
+                other.sql_name()
+            ),
+            location,
+        }),
+    }
+}
+
 fn record_and_annotate_parameter(
     expr: PlanExpr,
     t: &DataType,

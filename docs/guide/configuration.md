@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, or an Elasticsearch or OpenSearch cluster:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, or an Elasticsearch or OpenSearch cluster:
 
 ```toml
 [[catalogs]]
@@ -668,9 +668,9 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"elasticsearch"` or `"opensearch"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"elasticsearch"` or `"opensearch"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
-| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
+| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
 
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
@@ -714,6 +714,11 @@ A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
 `domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
 [ClickHouse](/connectors/clickhouse).
+
+A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,
+without the password), `user`, `password`, the same pool, split and TLS fields as
+MySQL, and `snapshot_isolation_enabled` (default `true`). It has no pushdown
+switches. See [SQL Server](/connectors/sqlserver).
 
 An Elasticsearch or OpenSearch catalog takes `connection_url`
 (`http://host:9200` or `https://host:9200`, without credentials), `user` and
@@ -763,7 +768,7 @@ worker_id = "worker-1"
 | `heartbeat_interval_secs` | integer | no | Seconds between a worker's heartbeats (default `2`, `ARNEB_HEARTBEAT_INTERVAL_SECS`). Read on workers. |
 | `heartbeat_timeout_secs` | integer | no | Seconds without a heartbeat before the coordinator treats a worker as lost and fails its running queries (default `10`, `ARNEB_HEARTBEAT_TIMEOUT_SECS`). Read on the coordinator; must be greater than the interval. |
 | `drain_timeout_secs` | integer | no | Longest a worker waits on SIGTERM for its running queries to finish before it exits (default `120`, `ARNEB_DRAIN_TIMEOUT_SECS`). Read on workers; set the orchestrator's grace period (Kubernetes `terminationGracePeriodSeconds`) above it. See [Stopping a worker](/guide/distributed#stopping-a-worker). |
-| `retry_policy` | string | no | `none` (default) or `query`: re-run a read-only query that failed because one of its workers was lost, on the remaining workers (`ARNEB_RETRY_POLICY`). Read on the coordinator. `task` is refused. See [When a worker fails](/guide/distributed#when-a-worker-fails). |
+| `retry_policy` | string | no | `none` (default) or `query`: re-run a query that failed because one of its workers was lost (reads, and writes into Iceberg), on the remaining workers (`ARNEB_RETRY_POLICY`). Read on the coordinator. `task` is refused. See [When a worker fails](/guide/distributed#when-a-worker-fails). |
 | `query_retry_attempts` | integer | no | Most re-runs of one query under `retry_policy = "query"` (default `4`, at least `1`, `ARNEB_QUERY_RETRY_ATTEMPTS`). Read on the coordinator. |
 | `include_coordinator` | bool | no | Let the coordinator run a query's root-stage work — its final joins, aggregations, sorts, windows and set operations — itself (default `false`, `ARNEB_INCLUDE_COORDINATOR`). Off, that work runs as a single-task stage on a worker and the coordinator only gathers the result, like Trino's `node-scheduler.include-coordinator=false`. Read on the coordinator. See [How It Works](/guide/distributed#how-it-works). |
 

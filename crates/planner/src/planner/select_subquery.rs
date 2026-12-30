@@ -535,16 +535,22 @@ impl QueryPlanner<'_> {
         }
 
         // Non-aggregate: carry the inner columns the value reads.
-        let mut carried: Vec<(usize, ast::Expr, ColumnInfo)> = Vec::new();
+        let mut carried: Vec<((usize, Vec<String>), ast::Expr, ColumnInfo)> = Vec::new();
+        let as_column = |path: ColumnPath| {
+            let key = (path.index, path.fields.clone());
+            let value = path.into_expr(None)?;
+            Ok::<_, PlanError>((key, self.expr_to_column_info(&value, &inner)))
+        };
         let mut resolve_error = None;
         for_each_column(&value, &mut |c| {
             if scope(c) != RefScope::Inner {
                 return;
             }
-            match inner.resolve_column_ref(c, Some(c.span.start)) {
-                Ok((index, info)) => {
-                    if !carried.iter().any(|(i, _, _)| *i == index) {
-                        carried.push((index, column_expr(c), info));
+            let path = inner.resolve_path(c, Some(c.span.start));
+            match path.and_then(as_column) {
+                Ok((key, info)) => {
+                    if !carried.iter().any(|(k, _, _)| *k == key) {
+                        carried.push((key, column_expr(c), info));
                     }
                 }
                 Err(PlanError::ColumnNotFound { .. }) => {}
@@ -654,8 +660,8 @@ impl QueryPlanner<'_> {
             if scope(c) != RefScope::Inner {
                 return None;
             }
-            let (index, _) = inner.resolve_column_ref(c, None).ok()?;
-            let j = carried.iter().position(|(i, _, _)| *i == index)?;
+            let (key, _) = inner.resolve_path(c, None).and_then(as_column).ok()?;
+            let j = carried.iter().position(|(k, _, _)| *k == key)?;
             let carrier = column(names[key_count + j].clone());
             Some(match &casts_back[j] {
                 Some(data_type) => ast::Expr::Cast {
@@ -862,6 +868,9 @@ fn declared_names(factor: &ast::TableFactor, out: &mut Vec<String>) {
         ast::TableFactor::Files { scan, alias, .. } => {
             out.push(alias.clone().unwrap_or_else(|| scan.default_qualifier()));
         }
+        ast::TableFactor::Unnest { alias, .. } => {
+            out.push(alias.clone().unwrap_or_else(|| "unnest".to_string()));
+        }
         ast::TableFactor::NestedJoin {
             relation, alias, ..
         } => {
@@ -994,7 +1003,7 @@ pub(super) fn children_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
 }
 
 #[inline(never)]
-fn for_each_column(expr: &ast::Expr, f: &mut dyn FnMut(&ast::ColumnRef)) {
+pub(super) fn for_each_column(expr: &ast::Expr, f: &mut dyn FnMut(&ast::ColumnRef)) {
     if let ast::Expr::Column { col_ref, .. } = expr {
         f(col_ref);
     }

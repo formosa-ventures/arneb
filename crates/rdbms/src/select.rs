@@ -1,3 +1,5 @@
+use arneb_common::types::ScalarValue;
+
 use crate::{Dialect, RemoteColumn, RemoteTable, SplitRange, Translation};
 
 /// The remote `SELECT` for one scan partition.
@@ -83,8 +85,14 @@ pub(crate) fn select_from(
             .collect::<Vec<_>>()
             .join(", "),
     };
+    let limit = limit.filter(|_| translation.complete);
+    let top = limit.and_then(|n| dialect.select_top(n));
+    let select_list = match &top {
+        Some(top) => format!("{top} {select_list}"),
+        None => select_list,
+    };
     let mut sql = build_select_with_filters(from, &select_list, translation, split, dialect);
-    if let (Some(n), true) = (limit, translation.complete) {
+    if let (Some(n), None) = (limit, top) {
         sql.push_str(&format!(" LIMIT {n}"));
     }
     Ok(sql)
@@ -120,11 +128,16 @@ fn build_select_with_filters(
     let mut conditions = translation.conjuncts.clone();
     if let Some(range) = split {
         let column = dialect.quote_identifier(&range.column);
+        let bound = |key: i64| {
+            dialect
+                .render_literal(&ScalarValue::Int64(key))
+                .unwrap_or_else(|| key.to_string())
+        };
         if let Some(low) = range.low {
-            conditions.push(format!("{column} >= {low}"));
+            conditions.push(format!("{column} >= {}", bound(low)));
         }
         if let Some(high) = range.high {
-            conditions.push(format!("{column} < {high}"));
+            conditions.push(format!("{column} < {}", bound(high)));
         }
     }
     if !conditions.is_empty() {

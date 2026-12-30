@@ -54,7 +54,8 @@ metastore or a REST catalog, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
 and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
 aggregate, TopN and (off by default) join pushdown,
-[ClickHouse](/connectors/clickhouse) catalogs with filter pushdown, and
+[ClickHouse](/connectors/clickhouse) and [SQL Server](/connectors/sqlserver)
+catalogs with filter pushdown, and
 [Elasticsearch and OpenSearch](/connectors/elasticsearch) indices with filter
 pushdown — joined in one statement.
 
@@ -96,7 +97,9 @@ an audit record
 | Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot; `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
+| MariaDB, StarRocks, Apache Doris | Tables and views | Read-only, through the MySQL connector. See [MySQL](/connectors/mysql#mariadb-starrocks-and-doris) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
+| SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
 | Elasticsearch 7.10+, OpenSearch | Indices, aliases, data streams | Read-only, with filter pushdown and parallel slices. See [Elasticsearch and OpenSearch](/connectors/elasticsearch) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 

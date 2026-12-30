@@ -9,6 +9,7 @@ use arneb_common::stack::planning_step;
 use arneb_common::types::TableReference;
 use arneb_common::{Domain, DynamicFilterId, QueryId, TaskId};
 use arneb_connectors::ConnectorRegistry;
+use arneb_engine::RemoteWrite;
 use arneb_execution::memory_pool::{MemoryPool, QueryMemoryPool};
 use arneb_execution::DynamicFilterCollector;
 use arneb_planner::LogicalPlan;
@@ -120,6 +121,9 @@ const CLEANUP_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// keep-alive (10 s interval, 20 s timeout) notices, then it resumes the
 /// read (#139) within a second.
 const BROADCAST_RESUME_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a finished task's output waits for consumers that never come (the
+/// coordinator went away) before it is dropped.
+const CLEANUP_CEILING: std::time::Duration = std::time::Duration::from_secs(600);
 /// Most tombstones kept at once; past it the oldest is dropped.
 const MAX_TOMBSTONES: usize = 4096;
 
@@ -223,6 +227,8 @@ pub struct TaskManager {
     catalog_puller: Option<(crate::catalogs::CatalogPuller, String)>,
     /// [`CLEANUP_POLL`] and [`BROADCAST_RESUME_GRACE`]; tests shorten them.
     cleanup_timing: (std::time::Duration, std::time::Duration),
+    /// [`CLEANUP_CEILING`]; tests shorten it.
+    cleanup_ceiling: std::time::Duration,
 }
 
 impl TaskManager {
@@ -281,6 +287,7 @@ impl TaskManager {
             query_tasks: Arc::new(Mutex::new(QueryTasks::default())),
             catalog_puller: None,
             cleanup_timing: (CLEANUP_POLL, BROADCAST_RESUME_GRACE),
+            cleanup_ceiling: CLEANUP_CEILING,
         }
     }
 
@@ -308,17 +315,18 @@ impl TaskManager {
         self
     }
 
-    /// Register a data source for every scan in a task's plan. With a
-    /// puller and a `planned` catalog version (the coordinator's set the
-    /// query was planned against), the scans resolve against exactly that
-    /// set: this worker pulls once when its own differs, and the task fails
-    /// when it still does.
-    async fn register_data_sources(
+    /// Registers a data source for every scan in a task's plan, and returns
+    /// the connector of the table it writes, if any. With a puller and a
+    /// `planned` catalog version (the coordinator's set the query was planned
+    /// against), they resolve against exactly that set: this worker pulls
+    /// once when its own differs, and the task fails when it still does.
+    async fn register_task_sources(
         &self,
         plan: &LogicalPlan,
         ctx: &mut arneb_execution::ExecutionContext,
         planned: Option<arneb_common::CatalogVersion>,
-    ) -> Result<(), String> {
+        write: Option<&RemoteWrite>,
+    ) -> Result<Option<Arc<dyn arneb_connectors::ConnectorFactory>>, String> {
         let mut sources = TaskSources {
             catalog_manager: &self.catalog_manager,
             connector_registry: &self.connector_registry,
@@ -327,7 +335,25 @@ impl TaskManager {
             resolved: HashMap::new(),
             planned,
         };
-        sources.register(plan, ctx).await
+        sources.register(plan, ctx).await?;
+        match write {
+            Some(write) => sources.connector(write.catalog()).await,
+            None => Ok(None),
+        }
+    }
+
+    /// [`register_task_sources`](Self::register_task_sources) of a task that
+    /// writes nothing.
+    #[cfg(test)]
+    async fn register_data_sources(
+        &self,
+        plan: &LogicalPlan,
+        ctx: &mut arneb_execution::ExecutionContext,
+        planned: Option<arneb_common::CatalogVersion>,
+    ) -> Result<(), String> {
+        let written = self.register_task_sources(plan, ctx, planned, None).await?;
+        assert!(written.is_none());
+        Ok(())
     }
 
     /// Remember `handle` as part of task `task_key` of `query_id`, so
@@ -419,6 +445,15 @@ impl TaskManager {
                 tasks.epochs.remove(&query_id);
             }
         }
+    }
+
+    /// Whether a task of `query_id` is running on this node.
+    fn runs(query_tasks: &Mutex<QueryTasks>, query_id: QueryId) -> bool {
+        let tasks = query_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks
+            .running
+            .get(&query_id)
+            .is_some_and(|tasks| tasks.values().flatten().any(|h| !h.is_finished()))
     }
 
     /// Cancel every task of `query_id` on this node: mark its output
@@ -647,6 +682,7 @@ impl TaskManager {
         let df_collector_key = (descriptor.query_id, descriptor.task_id);
 
         let query_id = descriptor.query_id;
+        let several_readers = descriptor.output_readers > 1;
         let planned_epoch = descriptor.catalog_version.as_ref().map(|v| v.epoch);
         let task_key = task_id_str.clone();
         let report_to = self.coord_address.clone();
@@ -693,28 +729,36 @@ impl TaskManager {
 
             // Consume-aware cleanup: poll every 5 s until all receivers
             // have been taken by consumers (do_get), or every expected
-            // consumer has read a broadcast buffer to the end (#181), then
-            // drop the entry. 600 s safety ceiling for tasks whose consumers
+            // consumer has read a broadcast buffer, or one kept for several
+            // stages, to the end (#181), then drop the entry. 600 s safety
+            // ceiling for tasks whose consumers
             // never connect (query cancelled, coordinator crashed, a
             // broadcast with an unknown consumer count or a producer still
             // running under a satisfied LIMIT that `release_query` missed).
+            // The second stage that reads an output may start long after its
+            // task ended (a join builds from another stage first), so for one
+            // with several readers the ceiling counts from the last time the
+            // query did something here.
             let (poll, broadcast_grace) = manager.cleanup_timing;
+            let ceiling = manager.cleanup_ceiling;
             let flight_state = manager.flight_state.clone();
             let task_statuses = Arc::clone(&manager.task_statuses);
             let df_collectors = Arc::clone(&manager.df_collectors);
             let query_tasks = Arc::clone(&manager.query_tasks);
             tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+                let mut deadline = tokio::time::Instant::now() + ceiling;
                 loop {
                     tokio::time::sleep(poll).await;
                     if tokio::time::Instant::now() >= deadline {
                         break;
                     }
+                    let mut in_use = false;
                     let consumed = match flight_state.get_buffer(&task_id_for_cleanup) {
                         Some(arneb_rpc::BufferKind::Partitioned(buf)) => {
                             buf.lock().await.all_receivers_taken()
                         }
                         Some(arneb_rpc::BufferKind::Broadcast(buf)) => {
+                            in_use = buf.is_being_read();
                             let consumed = buf.fully_consumed(broadcast_grace);
                             if consumed {
                                 tracing::debug!(
@@ -725,10 +769,17 @@ impl TaskManager {
                             }
                             consumed
                         }
+                        Some(arneb_rpc::BufferKind::Shared(buf)) => {
+                            in_use = buf.is_being_read();
+                            buf.fully_consumed(broadcast_grace)
+                        }
                         None => true,
                     };
                     if consumed {
                         break;
+                    }
+                    if several_readers && (in_use || TaskManager::runs(&query_tasks, query_id)) {
+                        deadline = tokio::time::Instant::now() + ceiling;
                     }
                 }
                 flight_state.remove_buffer(&task_id_for_cleanup);
@@ -892,8 +943,20 @@ impl TaskManager {
                 &descriptor,
                 crate::dynamic_filter::distributed_df_enabled,
             ));
-        planning_step(self.register_data_sources(&plan, &mut exec_ctx, descriptor.catalog_version))
-            .await?;
+        let write: Option<RemoteWrite> = match descriptor.write {
+            Some(write) => Some(
+                serde_json::from_value(write)
+                    .map_err(|e| format!("failed to deserialize write: {e}"))?,
+            ),
+            None => None,
+        };
+        let writer = planning_step(self.register_task_sources(
+            &plan,
+            &mut exec_ctx,
+            descriptor.catalog_version,
+            write.as_ref(),
+        ))
+        .await?;
 
         // W2 (2026-05-20): if the coord told us about upstream stages, hand
         // them to the physical planner so it can wire `ExchangeNode`
@@ -1007,6 +1070,14 @@ impl TaskManager {
             } else {
                 physical_plan
             };
+        let physical_plan = match (write, writer) {
+            // The coordinator gives a stage that writes a single output.
+            (Some(write), Some(connector)) if n_out == 1 => write
+                .over(physical_plan, &*connector, query_pool.clone())
+                .map_err(|e| e.to_string())?,
+            (Some(_), _) => return Err("this task cannot write to its table".to_owned().into()),
+            (None, _) => physical_plan,
+        };
         let output_schema_arrow =
             arneb_execution::column_info_to_arrow_schema(&physical_plan.schema());
 
@@ -1099,6 +1170,19 @@ impl TaskManager {
             );
 
             return Ok(());
+        }
+
+        if descriptor.output_readers > 1 {
+            let readers = descriptor.output_readers as usize;
+            return self
+                .fill_shared_output(
+                    descriptor.query_id,
+                    &task_id_str,
+                    physical_plan,
+                    (n_out, readers),
+                    query_pool,
+                )
+                .await;
         }
 
         // OutputBuffer per-channel cap.
@@ -1339,6 +1423,139 @@ impl TaskManager {
 
         Ok(())
     }
+
+    /// Run `plan` into an output of `partitions` partitions that `readers`
+    /// stages read (shared-stages). Waits neither for a reader nor for room
+    /// in `pool`: what the pool has no room for goes to disk.
+    async fn fill_shared_output(
+        &self,
+        query_id: QueryId,
+        task_id_str: &str,
+        plan: Arc<dyn arneb_execution::ExecutionPlan>,
+        (partitions, readers): (usize, usize),
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<(), arneb_rpc::TaskFailure> {
+        let schema = arneb_execution::column_info_to_arrow_schema(&plan.schema());
+        let buffer = Arc::new(arneb_rpc::SharedOutputBuffer::new(
+            partitions, readers, schema, pool,
+        ));
+        self.flight_state
+            .register_shared_buffer(task_id_str.to_string(), Arc::clone(&buffer));
+
+        let pumpers: Vec<_> = (0..partitions)
+            .map(|partition| {
+                let plan = Arc::clone(&plan);
+                let buffer = Arc::clone(&buffer);
+                let spill_name = format!("shared_{task_id_str}_p{partition}");
+                tokio::spawn(async move {
+                    let filled = fill_shared_partition(plan, partition, &buffer, &spill_name).await;
+                    // Now, not when the other partitions end: readers of
+                    // every partition wait for it.
+                    if let Err(failure) = &filled {
+                        buffer.fail(failure.clone());
+                    }
+                    filled
+                })
+            })
+            .collect();
+        drop(plan);
+        let handles: Vec<_> = pumpers.iter().map(|p| p.abort_handle()).collect();
+
+        let filled: Result<_, arneb_rpc::TaskFailure> = async {
+            self.track_pumpers(query_id, task_id_str, &handles, &buffer.failure_handle())?;
+            let mut rows = 0;
+            let mut spilled_bytes = 0;
+            for (partition, pumper) in pumpers.into_iter().enumerate() {
+                let part = pumper
+                    .await
+                    .map_err(|e| format!("partition {partition} pumper panicked: {e}"))??;
+                rows += part.rows;
+                spilled_bytes += part.spilled_bytes;
+            }
+            Ok((rows, spilled_bytes))
+        }
+        .await;
+        match filled {
+            Ok((rows, spilled_bytes)) => {
+                buffer.finish();
+                tracing::info!(
+                    task_id = %task_id_str,
+                    partitions,
+                    readers,
+                    rows,
+                    spilled_bytes,
+                    "task completed"
+                );
+                Ok(())
+            }
+            Err(failure) => {
+                for handle in handles {
+                    handle.abort();
+                }
+                buffer.fail(failure.clone());
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// What [`fill_shared_partition`] wrote.
+struct FilledPartition {
+    rows: usize,
+    spilled_bytes: usize,
+}
+
+/// Write partition `partition` of `plan` to `buffer`: in memory while the
+/// pool has room, then the rest to one spill file.
+async fn fill_shared_partition(
+    plan: Arc<dyn arneb_execution::ExecutionPlan>,
+    partition: usize,
+    buffer: &arneb_rpc::SharedOutputBuffer,
+    spill_name: &str,
+) -> Result<FilledPartition, arneb_rpc::TaskFailure> {
+    use arneb_execution::spill::SpillWriter;
+    use arneb_rpc::TaskFailure;
+
+    let spill_failed =
+        |e| TaskFailure::from_execution_error("spilling a shared task output failed", &e);
+    let mut stream = plan.execute(partition).await.map_err(|e| {
+        TaskFailure::from_execution_error(&format!("execute({partition}) failed"), &e)
+    })?;
+    let mut rows = 0;
+    let mut spill: Option<SpillWriter> = None;
+    while let Some(batch) = stream.next().await {
+        let batch =
+            batch.map_err(|e| TaskFailure::from_error("stream error during execution", &e))?;
+        rows += batch.num_rows();
+        let batch = match &spill {
+            Some(_) => batch,
+            None => match buffer.keep(partition, batch) {
+                Ok(()) => continue,
+                Err(batch) => batch,
+            },
+        };
+        // Once one batch is on disk all later ones follow it: every reader
+        // gets the rows in the same order.
+        if spill.is_none() {
+            spill = Some(SpillWriter::new(buffer.schema(), spill_name).map_err(spill_failed)?);
+        }
+        if let Some(writer) = &mut spill {
+            writer.write(&batch).map_err(spill_failed)?;
+        }
+    }
+    let mut spilled_bytes = 0;
+    if let Some(writer) = spill {
+        let file = writer.finish().map_err(spill_failed)?;
+        spilled_bytes = file.bytes_written();
+        buffer.spilled(
+            partition,
+            Arc::new(move || Ok(Box::new(file.open_reader()?))),
+        );
+    }
+    Ok(FilledPartition {
+        rows,
+        spilled_bytes,
+    })
 }
 
 /// What a task's scans resolve connectors through.
@@ -1636,6 +1853,97 @@ async fn drain_spill_to_sender(
         }
     }
     Ok((spill_batches, spill_bytes))
+}
+
+/// How long the output of a task that several stages read stays.
+#[cfg(test)]
+mod shared_output_cleanup {
+    use super::*;
+    use arneb_execution::memory_pool::UnboundedMemoryPool;
+    use arneb_rpc::BufferKind;
+    use std::time::Duration;
+
+    /// A worker that ran `SELECT 1` for two readers, and drops an output
+    /// 500 ms after the last sign of its query.
+    async fn worker(broadcast: bool) -> (TaskManager, QueryId, String) {
+        let mut tm = TaskManager::new(
+            FlightState::new(),
+            Arc::new(CatalogManager::new("memory", "default")),
+            Arc::new(ConnectorRegistry::new()),
+            Arc::new(UnboundedMemoryPool::new()),
+        );
+        tm.cleanup_timing = (Duration::from_millis(20), Duration::from_millis(50));
+        tm.cleanup_ceiling = Duration::from_millis(500);
+        let query_id = QueryId::new();
+        let stage_id = arneb_common::StageId(1);
+        let task = serde_json::json!({
+            "task_id": TaskId { stage_id, partition_id: 0 },
+            "stage_id": stage_id,
+            "query_id": query_id,
+            "plan_json": serde_json::to_string(&LogicalPlan::OneRow).unwrap(),
+            "output_partitions": 1,
+            "broadcast": broadcast,
+            "broadcast_consumers": 2,
+            "output_readers": 2,
+            "source_exchanges": [],
+        });
+        tm.handle_task(serde_json::from_value(task).unwrap());
+        let key = format!("{query_id}.1.0");
+        while tm.flight_state.get_buffer(&key).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (tm, query_id, key)
+    }
+
+    async fn gone(tm: &TaskManager, key: &str) {
+        let wait = async {
+            while tm.flight_state.get_buffer(key).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let within = Duration::from_secs(10);
+        tokio::time::timeout(within, wait).await.expect("dropped");
+        assert_eq!(tm.active_queries(), 0);
+    }
+
+    /// The reader of the second copy may come only after a long join: while
+    /// a task of the query runs here, the output stays.
+    #[tokio::test]
+    async fn it_stays_while_the_query_runs() {
+        for broadcast in [false, true] {
+            let (tm, query_id, key) = worker(broadcast).await;
+            let join = tokio::spawn(std::future::pending::<()>());
+            assert!(tm.track(query_id, "a long join", join.abort_handle()));
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(tm.flight_state.get_buffer(&key).is_some(), "{broadcast}");
+            join.abort();
+            TaskManager::untrack(&tm.query_tasks, query_id, "a long join");
+            gone(&tm, &key).await;
+        }
+    }
+
+    /// So does one that somebody reads, however slowly.
+    #[tokio::test]
+    async fn it_stays_while_it_is_read() {
+        let (tm, _, key) = worker(false).await;
+        let Some(BufferKind::Shared(buffer)) = tm.flight_state.get_buffer(&key) else {
+            panic!("an output with two readers");
+        };
+        let slow = buffer.subscribe(0, 0).unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(tm.flight_state.get_buffer(&key).is_some());
+        // A worker that drains waits for it as well.
+        assert_eq!(tm.active_queries(), 1);
+        drop(slow);
+        gone(&tm, &key).await;
+    }
+
+    /// Nobody read it, and the coordinator went away without a word.
+    #[tokio::test]
+    async fn it_goes_when_the_query_is_gone() {
+        let (tm, _, key) = worker(false).await;
+        gone(&tm, &key).await;
+    }
 }
 
 #[cfg(test)]
@@ -2652,9 +2960,11 @@ mod tests {
             output_hash_columns: Vec::new(),
             broadcast: false,
             broadcast_consumers: 0,
+            output_readers: 1,
             source_exchanges: Vec::new(),
             scan_task_count: 1,
             must_drain: false,
+            write: None,
             catalog_version: None,
             dynamic_filtering: None,
         }
@@ -2675,26 +2985,48 @@ mod tests {
         assert!(!task_dynamic_filtering(&d, || false));
     }
 
-    /// A worker serving Flight on a free port whose `memory.default.t`
-    /// holds `rows` ids, running a broadcast task of query `q` that scans
-    /// it for `consumers` consumer tasks, with a 50 ms cleanup poll and a
-    /// 300 ms resume grace. Returns the worker, its address and the key of
-    /// the task's buffer.
+    /// A worker serving Flight on a free port, running a broadcast task that
+    /// scans `rows` ids for `consumers` consumer tasks. Returns the worker,
+    /// its address and the key of the task's buffer.
     async fn broadcast_worker(rows: i32, consumers: u32) -> (TaskManager, String, String) {
+        use arneb_execution::memory_pool::UnboundedMemoryPool;
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        worker_running("SELECT id FROM t", rows, pool, |task| {
+            task.broadcast = true;
+            task.broadcast_consumers = consumers;
+        })
+        .await
+    }
+
+    /// A worker serving Flight on a free port whose `memory.default.t`
+    /// holds the ids `0..rows` in batches of 1,000, running `sql` as a task
+    /// that `set` completes, with a 50 ms cleanup poll and a 300 ms resume
+    /// grace. Returns the worker, its address and the key of the task's
+    /// buffer.
+    async fn worker_running(
+        sql: &str,
+        rows: i32,
+        pool: Arc<dyn MemoryPool>,
+        set: impl FnOnce(&mut TaskDescriptor),
+    ) -> (TaskManager, String, String) {
         use arneb_connectors::memory::{
             MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable,
         };
-        use arneb_execution::memory_pool::UnboundedMemoryPool;
 
-        let ids = Int32Array::from((0..rows).collect::<Vec<_>>());
-        let batch = RecordBatch::try_new(schema(), vec![Arc::new(ids)]).unwrap();
+        let batches = (0..rows)
+            .step_by(1_000)
+            .map(|from| {
+                let ids = Int32Array::from_iter_values(from..rows.min(from + 1_000));
+                RecordBatch::try_new(schema(), vec![Arc::new(ids)]).unwrap()
+            })
+            .collect();
         let table = Arc::new(MemoryTable::new(
             vec![arneb_common::types::ColumnInfo {
                 name: "id".into(),
                 data_type: arneb_common::types::DataType::Int32,
                 nullable: false,
             }],
-            vec![batch],
+            batches,
         ));
         let mem_schema = Arc::new(MemorySchema::new());
         mem_schema.register_table("t", table);
@@ -2707,20 +3039,14 @@ mod tests {
             "memory",
             Arc::new(MemoryConnectorFactory::new(catalog, "default")),
         );
-        let statement = arneb_sql_parser::parse("SELECT id FROM t").unwrap();
+        let statement = arneb_sql_parser::parse(sql).unwrap();
         let plan = arneb_planner::QueryPlanner::new(&cm)
             .plan_statement(&statement)
             .await
             .unwrap();
 
         let mut state = FlightState::new();
-        let tm = TaskManager::new(
-            state.clone(),
-            cm,
-            Arc::new(registry),
-            Arc::new(UnboundedMemoryPool::new()),
-        )
-        .with_cleanup_timing(
+        let tm = TaskManager::new(state.clone(), cm, Arc::new(registry), pool).with_cleanup_timing(
             std::time::Duration::from_millis(50),
             std::time::Duration::from_millis(300),
         );
@@ -2733,8 +3059,7 @@ mod tests {
         let q = QueryId::new();
         let mut task = descriptor(q);
         task.plan_json = serde_json::to_string(&plan).unwrap();
-        task.broadcast = true;
-        task.broadcast_consumers = consumers;
+        set(&mut task);
         tm.handle_task(task);
         (tm, addr, format!("{q}.1.0"))
     }
@@ -2825,6 +3150,212 @@ mod tests {
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert!(tm.flight_state.get_buffer(&key).is_none());
+    }
+
+    /// The ids that reader `reader` of a shared output gets for `partition`
+    /// of `partitions`, in order, or the error of its stream.
+    async fn read_shared(
+        addr: &str,
+        key: &str,
+        (reader, partition, partitions): (usize, usize, usize),
+    ) -> Result<Vec<i32>, String> {
+        let ticket = reader * partitions + partition;
+        let mut stream = arneb_rpc::ExchangeClient::new(addr)
+            .fetch_partition(key, ticket)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| e.to_string())?;
+            let column = batch.column(0).as_any().downcast_ref::<Int32Array>();
+            ids.extend_from_slice(column.unwrap().values());
+        }
+        Ok(ids)
+    }
+
+    /// The ids of every partition, which must be all of `0..rows` once.
+    async fn read_all_shared(
+        addr: &str,
+        key: &str,
+        reader: usize,
+        partitions: usize,
+        rows: i32,
+    ) -> Vec<Vec<i32>> {
+        let mut parts = Vec::new();
+        for partition in 0..partitions {
+            let ids = read_shared(addr, key, (reader, partition, partitions)).await;
+            parts.push(ids.unwrap());
+        }
+        let mut all = parts.concat();
+        all.sort_unstable();
+        assert!(all.into_iter().eq(0..rows), "reader {reader}");
+        parts
+    }
+
+    /// Wait until the task has written all of its output.
+    async fn completed(tm: &TaskManager, key: &str) {
+        let done = || matches!(tm.task_status(key), Some(TaskStatus::Finished));
+        let within = std::time::Duration::from_secs(20);
+        assert!(eventually(within, done).await, "{:?}", tm.task_status(key));
+    }
+
+    /// shared-stages: every reader of an output that several stages read gets
+    /// every partition from the first row. The task ends before anybody has
+    /// read a row, so no reader waits for another one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_reader_of_a_shared_output_gets_all_of_it() {
+        use arneb_execution::memory_pool::GreedyMemoryPool;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+        let (tm, addr, key) =
+            worker_running("SELECT id FROM t", 200_000, Arc::clone(&pool), |task| {
+                task.output_partitions = 3;
+                task.output_hash_columns = vec![0];
+                task.output_readers = 2;
+            })
+            .await;
+        completed(&tm, &key).await;
+        assert!(pool.reserved() >= 800_000, "{} bytes", pool.reserved());
+
+        let first = read_all_shared(&addr, &key, 0, 3, 200_000).await;
+        assert!(first.iter().all(|part| !part.is_empty()));
+        // The second reader is slow: the output is still there, unchanged.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(tm.active_queries(), 1);
+        assert_eq!(read_all_shared(&addr, &key, 1, 3, 200_000).await, first);
+
+        // Nothing is left once both have read it.
+        let within = std::time::Duration::from_secs(10);
+        assert!(eventually(within, || tm.active_queries() == 0).await);
+        assert!(tm.flight_state.get_buffer(&key).is_none());
+        assert!(eventually(within, || pool.reserved() == 0).await);
+    }
+
+    /// An output with one partition is shared as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_output_of_one_partition_is_read_by_all() {
+        use arneb_execution::memory_pool::UnboundedMemoryPool;
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        let (tm, addr, key) = worker_running("SELECT id FROM t", 5_000, pool, |task| {
+            task.output_readers = 3;
+        })
+        .await;
+        for reader in [2, 0] {
+            read_all_shared(&addr, &key, reader, 1, 5_000).await;
+        }
+        // One of the three has read nothing yet.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(tm.flight_state.get_buffer(&key).is_some());
+        read_all_shared(&addr, &key, 1, 1, 5_000).await;
+        let within = std::time::Duration::from_secs(10);
+        assert!(eventually(within, || tm.active_queries() == 0).await);
+    }
+
+    /// An output that does not fit in the pool goes to disk. The task still
+    /// ends without a reader, readers at the same time and one after the
+    /// other get all rows, and the files are gone at the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_output_without_room_goes_to_disk() {
+        use arneb_execution::memory_pool::GreedyMemoryPool;
+        use arneb_execution::spill::live_spill_bytes;
+        const ROWS: i32 = 2_000_000;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let (tm, addr, key) = worker_running("SELECT id FROM t", ROWS, Arc::clone(&pool), |task| {
+            task.output_partitions = 2;
+            task.output_hash_columns = vec![0];
+            task.output_readers = 3;
+        })
+        .await;
+        completed(&tm, &key).await;
+        assert!(live_spill_bytes() > 0, "8 MB of ids in a pool of 1 MiB");
+
+        let (a, b) = tokio::join!(
+            read_all_shared(&addr, &key, 0, 2, ROWS),
+            read_all_shared(&addr, &key, 1, 2, ROWS)
+        );
+        assert_eq!(a, b);
+        assert_eq!(read_all_shared(&addr, &key, 2, 2, ROWS).await, a);
+
+        let within = std::time::Duration::from_secs(10);
+        assert!(eventually(within, || tm.active_queries() == 0).await);
+        assert!(eventually(within, || pool.reserved() == 0).await);
+        assert!(eventually(within, || live_spill_bytes() == 0).await);
+    }
+
+    /// A query that ends early frees what is kept, in memory and on disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_query_frees_its_shared_output() {
+        use arneb_execution::memory_pool::GreedyMemoryPool;
+        use arneb_execution::spill::live_spill_bytes;
+        for bytes in [1 << 20, 1 << 30] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
+            let mut query = None;
+            let (tm, addr, key) =
+                worker_running("SELECT id FROM t", 1_000_000, Arc::clone(&pool), |task| {
+                    task.output_readers = 2;
+                    query = Some(task.query_id);
+                })
+                .await;
+            completed(&tm, &key).await;
+            read_all_shared(&addr, &key, 0, 1, 1_000_000).await;
+            assert!(pool.reserved() > 0);
+            tm.cancel_query(query.unwrap());
+            let within = std::time::Duration::from_secs(10);
+            assert!(eventually(within, || pool.reserved() == 0).await);
+            assert!(eventually(within, || live_spill_bytes() == 0).await);
+            assert!(tm.flight_state.get_buffer(&key).is_none());
+        }
+    }
+
+    /// A task that fails near its end fails every reader of every partition,
+    /// also one that comes later: nobody takes the rows before the failure
+    /// for the whole output.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_reaches_every_reader_of_a_shared_output() {
+        use arneb_execution::memory_pool::GreedyMemoryPool;
+        for bytes in [1 << 20, 1 << 30] {
+            let pool = Arc::new(GreedyMemoryPool::new(bytes));
+            let sql = "SELECT CAST(id + 0 / (999000 - id) AS INTEGER) FROM t";
+            let (_tm, addr, key) = worker_running(sql, 1_000_000, pool, |task| {
+                task.output_partitions = 2;
+                task.output_hash_columns = vec![0];
+                task.output_readers = 2;
+            })
+            .await;
+            let first = tokio::join!(
+                read_shared(&addr, &key, (0, 0, 2)),
+                read_shared(&addr, &key, (0, 1, 2))
+            );
+            let later = tokio::join!(
+                read_shared(&addr, &key, (1, 0, 2)),
+                read_shared(&addr, &key, (1, 1, 2))
+            );
+            for read in [first.0, first.1, later.0, later.1] {
+                let error = read.map(|ids| ids.len()).unwrap_err();
+                assert!(error.contains("ivision by zero"), "{error}");
+            }
+        }
+    }
+
+    /// Several consumers can read a broadcast output already; readers in
+    /// several stages are only more of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_broadcast_waits_for_the_consumers_of_every_reader() {
+        use arneb_execution::memory_pool::UnboundedMemoryPool;
+        let pool = Arc::new(UnboundedMemoryPool::new());
+        let (tm, addr, key) = worker_running("SELECT id FROM t", 10_000, pool, |task| {
+            task.broadcast = true;
+            task.broadcast_consumers = 4;
+            task.output_readers = 2;
+        })
+        .await;
+        for consumer in [3, 0, 1] {
+            assert_eq!(read_broadcast(&addr, &key, consumer).await, 10_000);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(tm.flight_state.get_buffer(&key).is_some());
+        assert_eq!(read_broadcast(&addr, &key, 2).await, 10_000);
+        let within = std::time::Duration::from_secs(10);
+        assert!(eventually(within, || tm.active_queries() == 0).await);
     }
 
     /// #145: a cancel that reaches the worker before the query's task is

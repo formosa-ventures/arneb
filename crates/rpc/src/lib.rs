@@ -2,6 +2,7 @@
 //!
 //! Provides the communication infrastructure for distributed query execution:
 //! - [`OutputBuffer`]: Bounded, partition-aware buffer for task output
+//! - [`SharedOutputBuffer`]: Task output kept for the stages that read it
 //! - [`ExchangeClient`]: Async client for fetching data from remote workers
 //! - [`FlightState`] + [`start_flight_server`]: Arrow Flight server for streaming RecordBatches
 //! - [`HeartbeatMessage`] + [`send_heartbeat`]: Worker → coordinator heartbeat
@@ -17,6 +18,7 @@ mod heartbeat;
 mod output_buffer;
 mod query_channels;
 mod security;
+mod shared_output;
 pub mod task_descriptor;
 mod task_error;
 mod task_submission;
@@ -53,6 +55,7 @@ pub use security::{
     cluster_security, connect, flight_io_threads, install_cluster_security, ClusterSecret,
     ClusterSecurity, ClusterTls, FlightClient, MIN_CLUSTER_SECRET_LEN,
 };
+pub use shared_output::{OpenSpilled, SharedOutputBuffer, SharedStream, SpilledBatches};
 pub use task_descriptor::{SourceExchange, TaskDescriptor};
 pub use task_error::{TaskFailure, TaskFailureReport};
 pub use task_submission::{

@@ -1276,28 +1276,23 @@ async fn simple_query_stays_text() {
     );
 }
 
-/// A struct column is sent in text, over the simple and the extended
-/// protocol, as Arrow displays it; a binary request for it is refused, since
-/// there is no binary composite encoding here.
+/// A struct column is `json`, whose binary format is its text.
 #[tokio::test]
-async fn struct_columns_go_as_text_and_refuse_binary() {
+async fn struct_columns_go_as_json_in_both_formats() {
     let port = pg_server().await;
     let client = connect(port).await;
     let row = single_row(&client, "SELECT p FROM composite").await;
 
-    assert_eq!(row.get(0), Some("{x: 1, n: a}"));
+    assert_eq!(row.get(0), Some(r#"{"x":1,"n":"a"}"#));
 
     let mut stream = raw_connect(port).await;
-    let (formats, cells) = bound_query(&mut stream, "SELECT p FROM composite", &[0])
-        .await
-        .unwrap();
-    assert_eq!(formats, vec![0]);
-    assert_eq!(cells[0].as_deref(), Some(&b"{x: 1, n: a}"[..]));
-
-    let err = bound_query(&mut stream, "SELECT p FROM composite", &[1])
-        .await
-        .unwrap_err();
-    assert!(err.starts_with("0A000"), "{err}");
+    for format in [0, 1] {
+        let (formats, cells) = bound_query(&mut stream, "SELECT p FROM composite", &[format])
+            .await
+            .unwrap();
+        assert_eq!(formats, vec![format]);
+        assert_eq!(cells[0].as_deref(), Some(&br#"{"x":1,"n":"a"}"#[..]));
+    }
 }
 
 fn captured_statement(pred: impl Fn(&str) -> bool) -> String {

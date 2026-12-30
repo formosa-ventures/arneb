@@ -38,6 +38,7 @@ pub mod eager_aggregation;
 pub mod inner_join_below_left_join;
 pub mod join_reorder;
 pub(crate) mod json;
+mod map_keys;
 pub mod minimal_join_carry;
 pub mod narrow_decimals;
 pub mod narrow_keys;
@@ -309,6 +310,7 @@ fn arithmetic_type(
 fn array_element_result_type(array: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
     match plan_expr_type(array, schema)? {
         DataType::List(element) => Some(*element),
+        DataType::Map(_, value) => Some(*value),
         DataType::Null => Some(DataType::Null),
         _ => None,
     }
@@ -331,6 +333,13 @@ pub fn check_get_field(operand: Option<&DataType>, field: &str) -> Result<(), Pl
     match operand {
         None | Some(DataType::Null) => Ok(()),
         Some(DataType::Struct(fields)) if struct_field_type(fields, field).is_some() => Ok(()),
+        Some(DataType::Struct(fields))
+            if fields.iter().any(|(f, _)| f.eq_ignore_ascii_case(field)) =>
+        {
+            Err(PlanError::invalid_expression(format!(
+                "field \"{field}\" is ambiguous: several fields differ from it only in case"
+            )))
+        }
         Some(t @ DataType::Struct(_)) => Err(PlanError::invalid_expression(format!(
             "column \"{field}\" not found in data type {t}"
         ))),
@@ -340,12 +349,11 @@ pub fn check_get_field(operand: Option<&DataType>, field: &str) -> Result<(), Pl
     }
 }
 
-/// The type of the field `name` (case-insensitive) of a struct type.
+/// The type of the field `name` of a struct type (see
+/// [`arneb_common::types::struct_field_position`]).
 pub fn struct_field_type<'a>(fields: &'a [(String, DataType)], name: &str) -> Option<&'a DataType> {
-    fields
-        .iter()
-        .find(|(f, _)| f.eq_ignore_ascii_case(name))
-        .map(|(_, t)| t)
+    let names = fields.iter().map(|(f, _)| f.as_str());
+    arneb_common::types::struct_field_position(names, name).map(|i| &fields[i].1)
 }
 
 /// Element type of `ARRAY[elements]`: the common supertype of the typed,
@@ -662,12 +670,23 @@ pub(crate) fn function_return_type(
         "PG_TABLE_IS_VISIBLE"
         | "PG_IS_OTHER_TEMP_SCHEMA"
         | "PG_COLLATION_IS_VISIBLE"
-        | "__HAS_PRIVILEGE" => Some(DataType::Boolean),
+        | "__HAS_PRIVILEGE"
+        | "__IS_DISTINCT_FROM" => Some(DataType::Boolean),
         "TO_REGTYPE" | "__REGCLASS_OID" => Some(DataType::Int64),
         "JSON_EXTRACT" | "__JSON_EXTRACT" | "JSON_PARSE" => Some(DataType::Json),
         "__JSON_TO_BIGINT" => Some(DataType::Int64),
         "__JSON_TO_DOUBLE" => Some(DataType::Float64),
         "__JSON_TO_BOOLEAN" => Some(DataType::Boolean),
+        "MAP_KEYS" | "MAP_VALUES" => match args.first().and_then(|a| plan_expr_type(a, schema)) {
+            Some(DataType::Map(key, value)) => {
+                Some(DataType::List(if name.eq_ignore_ascii_case("MAP_KEYS") {
+                    key
+                } else {
+                    value
+                }))
+            }
+            _ => Some(DataType::Null),
+        },
         "CURRENT_SCHEMAS" => Some(DataType::List(Box::new(DataType::Utf8))),
 
         // Math — Trino types these as the input type: an integer keeps

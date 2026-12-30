@@ -32,9 +32,12 @@ use arneb_common::error::{ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
-use arneb_connectors::scan_adapter::{adapt_batch, remap_filter, ColumnSource};
+use arneb_connectors::scan_adapter::{
+    adapt_batch, field_by_name, remap_filter, ColumnSource, ValueSource,
+};
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::ConnectorFactory;
+use arneb_delta::DeltaTables;
 use arneb_execution::{ConstantColumns, DataSource, DynamicFilterDomain, ScanContext};
 use arneb_planner::PlanExpr;
 
@@ -335,13 +338,27 @@ impl HiveDataSource {
         let sources: Vec<ColumnSource> = projection
             .iter()
             .map(|&i| match (i.checked_sub(n_data), file_root_of(i)) {
-                (Some(p), _) => ColumnSource::Constant(file.partition_values[p].clone()),
+                (Some(p), _) => Ok(ColumnSource::Constant(file.partition_values[p].clone())),
                 (None, Some(root)) => {
-                    ColumnSource::File(roots.binary_search(&root).unwrap_or_default())
+                    let at = roots.binary_search(&root).unwrap_or_default();
+                    let column = &self.column_schema[i];
+                    let table_type = ArrowDataType::from(column.data_type.clone());
+                    if !table_type.is_nested() {
+                        return Ok(ColumnSource::File(at));
+                    }
+                    let file_type = builder.schema().field(root).data_type();
+                    let source = ValueSource::new(file_type, &table_type, &field_by_name);
+                    let source = source.map_err(|e| {
+                        ExecutionError::InvalidOperation(format!(
+                            "column '{}' in '{}': {e}",
+                            column.name, file.path
+                        ))
+                    })?;
+                    Ok(ColumnSource::Nested(at, source))
                 }
-                (None, None) => ColumnSource::Null,
+                (None, None) => Ok(ColumnSource::Null),
             })
-            .collect();
+            .collect::<Result<_, ExecutionError>>()?;
         // Filters and dynamic filter domains are pushed only on columns the
         // file has with the table's type: the row-group statistics and the
         // Parquet predicates are compared with values of that type. The
@@ -777,12 +794,25 @@ fn column_info_to_arrow_schema(columns: &[ColumnInfo]) -> Arc<arrow::datatypes::
 pub struct HiveConnectorFactory {
     /// Storage registry for resolving object stores.
     storage_registry: Arc<StorageRegistry>,
+    delta: Arc<DeltaTables>,
 }
 
 impl HiveConnectorFactory {
     /// Create a new Hive connector factory.
     pub fn new(storage_registry: Arc<StorageRegistry>) -> Self {
-        Self { storage_registry }
+        let delta = Arc::new(DeltaTables::new(storage_registry.clone()));
+        Self::with_delta_tables(storage_registry, delta)
+    }
+
+    /// [`Self::new`], with what `delta` has read already.
+    pub(crate) fn with_delta_tables(
+        storage_registry: Arc<StorageRegistry>,
+        delta: Arc<DeltaTables>,
+    ) -> Self {
+        Self {
+            storage_registry,
+            delta,
+        }
     }
 }
 
@@ -810,6 +840,11 @@ impl ConnectorFactory for HiveConnectorFactory {
         if arneb_iceberg::is_iceberg_table(properties) {
             return arneb_iceberg::create_data_source(&self.storage_registry, table, properties)
                 .await;
+        }
+
+        // Likewise the planned version of a Delta table.
+        if let Some(source) = self.delta.data_source(properties).await {
+            return source;
         }
 
         let prop = |key: &str| properties.get(key).map(String::as_str).unwrap_or_default();
@@ -1394,6 +1429,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("metadata_location"), "{err}");
+    }
+
+    /// A Delta table is planned and read from its log. A directory listing
+    /// would also find the files that its commits removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn factory_reads_the_planned_delta_version() {
+        let table = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../delta/tests/data/spark/rewritten");
+        let storage = Arc::new(StorageRegistry::new());
+        let provider = DeltaTables::new(storage.clone())
+            .provider(table.to_str().unwrap(), ("db".into(), "t".into()))
+            .await
+            .unwrap();
+        assert_eq!(provider.canonical_name(), Some(("db".into(), "t".into())));
+
+        // As on a worker, which has only the plan.
+        let source = HiveConnectorFactory::new(storage)
+            .create_data_source(
+                &TableReference::table("t"),
+                &provider.schema(),
+                &provider.properties(),
+            )
+            .await
+            .unwrap();
+        let mut rows = 0;
+        for partition in 0..source.partition_count() {
+            let stream = source.scan(&ScanContext::default(), partition).await;
+            let batches = arneb_common::stream::collect_stream(stream.unwrap()).await;
+            rows += batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>();
+        }
+        assert_eq!(rows, 4);
     }
 
     #[tokio::test]

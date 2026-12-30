@@ -41,8 +41,9 @@ jobs:
           path: crates/server/frontend/
           retention-days: 1
 
-  # `test` in ci.yml without the PostgreSQL, MySQL, ClickHouse and Elasticsearch servers: macOS runners
-  # have no Docker, and the live tests skip themselves.
+  # `test` in ci.yml without the PostgreSQL, MySQL, ClickHouse, SQL Server and
+  # Elasticsearch servers: macOS runners have no Docker, and the live tests skip
+  # themselves.
   test:
     name: Test (macOS)
     runs-on: macos-latest

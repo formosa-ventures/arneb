@@ -596,7 +596,7 @@ fn info_schema_type(dt: &DataType) -> (String, String, Cell, Cell, Cell, Cell) {
     let udt_name = ty.name().to_string();
     let oid = i64::from(ty.oid());
     let data_type = match dt {
-        DataType::List(_) => "ARRAY".to_string(),
+        DataType::List(_) if ty != pgwire::api::Type::JSON => "ARRAY".to_string(),
         DataType::Char(_) => "character".to_string(),
         _ => pg_oid::pg_type(oid).map_or_else(|| udt_name.clone(), |t| t.sql_name.to_string()),
     };

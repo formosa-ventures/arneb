@@ -1,5 +1,5 @@
 //! Shared building blocks for remote-SQL connectors (PostgreSQL, MySQL,
-//! ClickHouse).
+//! ClickHouse, SQL Server).
 //!
 //! A connector for one database implements [`Dialect`] and a client; this
 //! crate owns everything else that is database-neutral:
@@ -36,6 +36,7 @@ pub use translate::{
 use std::fmt::Debug;
 
 use arneb_common::types::ScalarValue;
+use arneb_sql_parser::ast::BinaryOp;
 
 /// The database-specific part of remote SQL generation.
 pub trait Dialect: Send + Sync + Debug {
@@ -76,6 +77,21 @@ pub trait Dialect: Send + Sync + Debug {
     fn comparable_columns(&self, left: &RemoteColumn, right: &RemoteColumn) -> bool {
         let _ = (left, right);
         true
+    }
+
+    /// Whether `column <op> literal` may run remotely. `BETWEEN` asks for
+    /// `>=` and `<=`, `IN` for `=`. For a column whose values Arneb reads
+    /// less exactly than the server stores them, only some operators agree.
+    fn pushable_comparison(&self, column: &RemoteColumn, op: BinaryOp) -> bool {
+        let _ = (column, op);
+        true
+    }
+
+    /// What follows `SELECT` to return at most `n` rows (`TOP (n)`), for a
+    /// database without `LIMIT`. `None` appends `LIMIT n` instead.
+    fn select_top(&self, n: usize) -> Option<String> {
+        let _ = n;
+        None
     }
 
     /// The expression that reads `column` in a scan's `SELECT` list, for a

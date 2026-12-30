@@ -14,7 +14,8 @@ license: Apache-2.0
 description: |-
   Distributed SQL query engine for federated queries
   Arneb runs SQL over Parquet, CSV and JSON files, Hive and Iceberg tables,
-  PostgreSQL, MySQL, ClickHouse and Elasticsearch. PostgreSQL and Trino clients can connect to it.
+  PostgreSQL, MySQL, ClickHouse, SQL Server and Elasticsearch. PostgreSQL and
+  Trino clients can connect to it.
   This package has the arneb command and a systemd service, arneb.service,
   which is not enabled or started by the installation.
 

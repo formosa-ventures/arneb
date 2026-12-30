@@ -1,6 +1,6 @@
 # Functions
 
-Arneb provides 104 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
+Arneb provides 115 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
 
@@ -13,7 +13,7 @@ Text given where a function needs a number or a date is read as `CAST` reads it,
 | [Binary](#binary-functions) | `TO_HEX`, `FROM_HEX`, `TO_BASE64`, `FROM_BASE64`, `TO_UTF8`, `FROM_UTF8` |
 | [Regular expression](#regular-expression-functions) | `REGEXP_LIKE`, `REGEXP_EXTRACT`, `REGEXP_REPLACE`, `REGEXP_COUNT` |
 | [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE` |
-| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `MAP_KEYS`, `MAP_VALUES`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
+| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `MAP_KEYS`, `MAP_VALUES`, `MAP_ENTRIES`, `CARDINALITY`, `ELEMENT_AT`, `CONTAINS`, `ARRAY_POSITION`, `ARRAY_DISTINCT`, `ARRAY_SORT`, `ARRAY_MAX`, `ARRAY_MIN`, `SLICE`, `SEQUENCE`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
 | [Ordered-set aggregates](#ordered-set-aggregates) | `PERCENTILE_CONT`, `PERCENTILE_DISC` (`WITHIN GROUP`) |
 | [Date and time](#date-and-time-functions) | `CURRENT_DATE`, `NOW`/`CURRENT_TIMESTAMP`/`LOCALTIMESTAMP`, `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`/`WEEK_OF_YEAR`, `DAY`/`DAY_OF_MONTH`, `DAY_OF_WEEK`/`DOW`, `DAY_OF_YEAR`/`DOY`, `YEAR_OF_WEEK`/`YOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `DATE_TRUNC`, `DATE_ADD`, `DATE_DIFF`, `LAST_DAY_OF_MONTH`, `DATE`, `FROM_UNIXTIME`, `TO_UNIXTIME`, `DATE_FORMAT`, `DATE_PARSE`, `FORMAT_DATETIME` |
 
@@ -556,9 +556,8 @@ SINH(x) COSH(x) TANH(x)  DEGREES(x)  RADIANS(x)
 
 ## Array and JSON Functions
 
-The array functions and `JSON_BUILD_OBJECT` exist mainly for PostgreSQL
-clients reading `pg_catalog`; they also work on your own tables, in standalone
-and distributed mode. Trino's JSON functions are [below](#json_extract).
+The array and map functions follow Trino. `GENERATE_SUBSCRIPTS` and
+`JSON_BUILD_OBJECT` exist mainly for PostgreSQL clients reading `pg_catalog`. Trino's JSON functions are [below](#json_extract).
 
 | Function | Result |
 |---|---|
@@ -567,6 +566,17 @@ and distributed mode. Trino's JSON functions are [below](#json_extract).
 | `UNNEST(array)` | One row per element. For `FROM`, see [UNNEST in FROM](/sql/advanced#unnest-in-from). |
 | `MAP_KEYS(map)`, `MAP_VALUES(map)` | The keys and the values of a map as arrays, both in the same order. |
 | `ARRAY_JOIN(array, delimiter [, null_text])` | The elements of an array of `VARCHAR` as one string. `NULL` elements are left out, or written as `null_text`. |
+| `MAP_ENTRIES(map)` | The entries as an array of structs with the fields `key` and `value`. |
+| `CARDINALITY(x)` | The number of elements of an array, or entries of a map. |
+| `ELEMENT_AT(array, n)` | The element at `n`, from 1; a negative `n` counts from the end. `NULL` past the ends, an error for 0. |
+| `ELEMENT_AT(map, key)` | The value of `key`, or `NULL`. The same as `map[key]`. |
+| `CONTAINS(array, x)` | Whether an element equals `x`. `NULL` when none does but one is `NULL`. |
+| `ARRAY_POSITION(array, x)` | The position of the first element equal to `x`, from 1, or 0. |
+| `ARRAY_DISTINCT(array)` | The array without repeated elements. |
+| `ARRAY_SORT(array)` | The elements in ascending order, `NULL`s last. No comparison function. |
+| `ARRAY_MAX(array)`, `ARRAY_MIN(array)` | The largest and smallest element. `NULL` when an element is `NULL`; `NaN` only when all are. |
+| `SLICE(array, start, length)` | Up to `length` elements from `start`, which counts from the end when negative. |
+| `SEQUENCE(start, stop [, step])` | The integers from `start` to `stop`, or the days between two dates (without a step). At most 10,000. |
 | `GENERATE_SUBSCRIPTS(array, 1)` | One row per index, from 1. Only dimension 1. |
 | `JSON_BUILD_OBJECT(k1, v1, k2, v2, ...)` | A JSON object as text, e.g. `{"a" : 1, "b" : "x"}` (PostgreSQL's spacing). An odd argument count is a planning error. |
 
@@ -587,6 +597,8 @@ Rules and limits:
   whole items, not nested in another expression, and an argument with no type
   (a bare `NULL`) is refused. Several in one `SELECT` zip by position and
   pad the shorter ones with `NULL`; a `NULL` or empty array yields no rows.
+- `CONTAINS`, `ARRAY_POSITION`, `ARRAY_DISTINCT`, `ARRAY_SORT`, `ARRAY_MAX` and
+  `ARRAY_MIN` refuse arrays whose elements are or contain maps or `JSON`.
 - `JSON_BUILD_OBJECT` returns text, not the `JSON` type; its text can be
   given to the functions below.
 - A `smallint` column compared with a literal is widened to a wider integer,
@@ -620,6 +632,11 @@ SELECT CAST(json_extract(payload, '$.items[0].price') AS DOUBLE) FROM events;
   `BIGINT` and `x` without quotes as `VARCHAR`. The targets are `VARCHAR`,
   the integer types, `REAL`, `DOUBLE`, `DECIMAL`, `BOOLEAN` and `DATE`. An
   object or array casts to none of them; use `JSON_FORMAT`.
+- `CAST` to `JSON` takes numbers, booleans, dates, timestamps, and arrays, maps
+  and structs of these and of text: `CAST(ARRAY['a', NULL] AS JSON)` is
+  `["a",null]`. A struct becomes an object with the names of its fields, and a
+  map one with its keys sorted. Text on its own is refused, because Trino makes a
+  JSON string of it and PostgreSQL parses it: use `JSON_PARSE`.
 - `=`, `<>`, `IN` (a list or a subquery), `CASE x WHEN`, joins, `PARTITION BY`
   and `COUNT(DISTINCT ...)` compare values: `1` equals `1.0`, and the order of
   an object's keys does not count.
@@ -632,8 +649,8 @@ Limits:
   value compare its text, unlike `=` and unlike Trino: `1` and `1.0` are two
   groups, and `SELECT json_parse('1') EXCEPT SELECT json_parse('1.0')` returns
   a row. Use `JSON_EXTRACT_SCALAR` or a cast there instead.
-- `CAST(x AS JSON)`, `JSON '...'` literals, casts to arrays, and `JSON`
-  columns in `CREATE TABLE` are not available.
+- `JSON '...'` literals, casts from `JSON` to arrays, and `JSON` columns in
+  `CREATE TABLE` are not available.
 
 ## Ordered-Set Aggregates
 

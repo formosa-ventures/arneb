@@ -51,7 +51,7 @@ fn map(k: DataType, v: DataType) -> DataType {
     DataType::Map(Box::new(k), Box::new(v))
 }
 
-async fn connect() -> tokio_postgres::Client {
+pub(super) async fn connect() -> tokio_postgres::Client {
     use DataType::{Boolean, Date32, Float64, Int32, Int64, Utf8};
     let addr = row_type(&[
         ("City", Utf8),
@@ -158,7 +158,7 @@ async fn connect() -> tokio_postgres::Client {
 }
 
 /// The rows, each as its cells joined by `|`, NULL as `~`.
-async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
+pub(super) async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
     let messages = client
         .simple_query(sql)
         .await
@@ -177,7 +177,7 @@ async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
         .collect()
 }
 
-async fn error(client: &tokio_postgres::Client, sql: &str) -> String {
+pub(super) async fn error(client: &tokio_postgres::Client, sql: &str) -> String {
     let e = client.simple_query(sql).await.expect_err(sql);
     e.as_db_error().expect("db error").message().to_string()
 }
@@ -396,7 +396,7 @@ async fn maps_are_refused_as_keys() {
 }
 
 /// Runs each query and compares its rows, in any order.
-async fn check(c: &tokio_postgres::Client, cases: &[(&str, &[&str])]) {
+pub(super) async fn check(c: &tokio_postgres::Client, cases: &[(&str, &[&str])]) {
     for (sql, expected) in cases {
         let mut got = rows(c, sql).await;
         got.sort();

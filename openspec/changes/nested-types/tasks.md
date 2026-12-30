@@ -23,14 +23,14 @@ and so are 4 and 5.
 
 ## 4. UNNEST in FROM
 
-- [ ] 4.1 Parser and planner (D7)
-- [ ] 4.2 `outer`, `ordinality` and output batches of bounded size (D7, D8)
-- [ ] 4.3 Column pruning and filters through `ProjectSet`; row estimate (D8)
-- [ ] 4.4 Distributed test and comparison with Trino
+- [x] 4.1 Parser and planner (D7)
+- [x] 4.2 `outer`, `ordinality` and output batches of bounded size (D7, D8)
+- [x] 4.3 Column pruning and filters through `ProjectSet`; row estimate (D8)
+- [x] 4.4 Distributed test and comparison with Trino
 
 ## 5. Functions
 
-- [ ] 5.1 The first set (D9), compared with Trino
+- [x] 5.1 The first set (D9), compared with Trino
 
 ## 6. Delta
 

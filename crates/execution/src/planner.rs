@@ -8,6 +8,7 @@ use std::time::Duration;
 use arneb_common::error::ExecutionError;
 use arneb_common::inflight_budget::InflightBudget;
 use arneb_common::stack::{step_with_room, with_planning_stack};
+use arneb_common::types::TableReference;
 use arneb_planner::{
     estimated_cardinality, pushdown::rewrite_column_indices, simple_column_projection_indices,
     CatalogStats, LogicalPlan, PlanExpr,
@@ -80,9 +81,9 @@ pub fn init_sort_mode() {
 /// Execution context holding registered data sources and function registry.
 ///
 /// Data sources are registered by a key that matches the table reference
-/// used in the logical plan. The key is the table's fully-qualified name
-/// (as produced by `TableReference::to_string()`), or just the table name
-/// for simple references.
+/// used in the logical plan. The key is [`arneb_planner::scan_name`]: the
+/// table's fully-qualified name, with the version for a past one. It can be
+/// just the table name for simple references.
 #[derive(Debug)]
 pub struct ExecutionContext {
     data_sources: HashMap<String, Arc<dyn DataSource>>,
@@ -217,6 +218,36 @@ impl ExecutionContext {
     /// Registers a data source under the given key.
     pub fn register_data_source(&mut self, name: impl Into<String>, source: Arc<dyn DataSource>) {
         self.data_sources.insert(name.into(), source);
+    }
+
+    /// The name and data source of a scan of `table`.
+    fn scan_source(
+        &self,
+        table: &TableReference,
+        properties: &HashMap<String, String>,
+    ) -> Option<(String, &Arc<dyn DataSource>)> {
+        let key = arneb_planner::scan_name(table, properties);
+        let source = self.data_sources.get(&key).or_else(|| {
+            // Never the table's current state in place of a past one.
+            let past = properties.contains_key(arneb_planner::TABLE_VERSION_PROPERTY);
+            (!past)
+                .then(|| self.data_sources.get(&table.table))
+                .flatten()
+        })?;
+        Some((key, source))
+    }
+
+    fn required_scan_source(
+        &self,
+        table: &TableReference,
+        properties: &HashMap<String, String>,
+    ) -> Result<(String, &Arc<dyn DataSource>), ExecutionError> {
+        self.scan_source(table, properties).ok_or_else(|| {
+            ExecutionError::InvalidOperation(format!(
+                "data source not found for table '{}'",
+                arneb_planner::scan_name(table, properties)
+            ))
+        })
     }
 
     /// Build a transient clone of this context carrying distributed stage
@@ -614,6 +645,7 @@ impl ExecutionContext {
         }
         let LogicalPlan::TableScan {
             table,
+            properties,
             dynamic_filters_consumed,
             ..
         } = node
@@ -625,12 +657,7 @@ impl ExecutionContext {
         if predicates.len() < 2 && projection.is_none() {
             return Ok(None);
         }
-        let key = table.to_string();
-        let Some(source) = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table.table))
-        else {
+        let Some((key, source)) = self.scan_source(table, properties) else {
             return Ok(None);
         };
         let stacked = source.pushdown_stacked_filters();
@@ -1071,19 +1098,11 @@ impl ExecutionContext {
         match logical {
             LogicalPlan::TableScan {
                 table,
+                properties,
                 dynamic_filters_consumed,
                 ..
             } => {
-                let key = table.to_string();
-                let source = self
-                    .data_sources
-                    .get(&key)
-                    .or_else(|| self.data_sources.get(&table.table))
-                    .ok_or_else(|| {
-                        ExecutionError::InvalidOperation(format!(
-                            "data source not found for table '{key}'"
-                        ))
-                    })?;
+                let (key, source) = self.required_scan_source(table, properties)?;
                 let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                     source.clone(),
                     key,
@@ -1129,21 +1148,13 @@ impl ExecutionContext {
                 // exprs are simple column references, push projection into ScanContext.
                 if let LogicalPlan::TableScan {
                     table,
+                    properties,
                     dynamic_filters_consumed,
                     ..
                 } = input.as_ref()
                 {
                     if let Some(indices) = simple_column_projection_indices(exprs) {
-                        let key = table.to_string();
-                        let source = self
-                            .data_sources
-                            .get(&key)
-                            .or_else(|| self.data_sources.get(&table.table))
-                            .ok_or_else(|| {
-                                ExecutionError::InvalidOperation(format!(
-                                    "data source not found for table '{key}'"
-                                ))
-                            })?;
+                        let (key, source) = self.required_scan_source(table, properties)?;
                         let scan_ctx = ScanContext::default().with_projection(indices.clone());
                         let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                             source.clone(),
@@ -1222,20 +1233,12 @@ impl ExecutionContext {
                 // support the predicate.
                 let input_plan = if let LogicalPlan::TableScan {
                     table,
+                    properties,
                     dynamic_filters_consumed,
                     ..
                 } = input.as_ref()
                 {
-                    let key = table.to_string();
-                    let source = self
-                        .data_sources
-                        .get(&key)
-                        .or_else(|| self.data_sources.get(&table.table))
-                        .ok_or_else(|| {
-                            ExecutionError::InvalidOperation(format!(
-                                "data source not found for table '{key}'"
-                            ))
-                        })?;
+                    let (key, source) = self.required_scan_source(table, properties)?;
                     let scan_ctx = ScanContext::default().with_filters(vec![predicate.clone()]);
                     let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                         source.clone(),
@@ -1545,21 +1548,13 @@ impl ExecutionContext {
                 if let (Some(n), None | Some(0)) = (*limit, *offset) {
                     if let LogicalPlan::TableScan {
                         table,
+                        properties,
                         dynamic_filters_consumed,
                         ..
                     } = input.as_ref()
                     {
                         if dynamic_filters_consumed.is_empty() {
-                            let key = table.to_string();
-                            let source = self
-                                .data_sources
-                                .get(&key)
-                                .or_else(|| self.data_sources.get(&table.table))
-                                .ok_or_else(|| {
-                                    ExecutionError::InvalidOperation(format!(
-                                        "data source not found for table '{key}'"
-                                    ))
-                                })?;
+                            let (key, source) = self.required_scan_source(table, properties)?;
                             let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                                 source.clone(),
                                 key,
@@ -1901,6 +1896,7 @@ impl ExecutionContext {
         let schema = input.schema();
         let PushdownScan {
             table,
+            properties,
             projection,
             filters,
         } = pushdown_scan(input)?;
@@ -1909,11 +1905,7 @@ impl ExecutionContext {
         for sort in &mut keys {
             sort.expr = rewrite_column_indices(&sort.expr, &mapping);
         }
-        let key = table.to_string();
-        let source = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table.table))?;
+        let (key, source) = self.scan_source(table, properties)?;
         let source = source.pushdown_topn(&crate::TopNPushdown {
             order_by: &keys,
             filters: &filters,
@@ -1947,6 +1939,7 @@ impl ExecutionContext {
     ) -> Option<Arc<dyn ExecutionPlan>> {
         let PushdownScan {
             table,
+            properties,
             projection,
             filters,
         } = pushdown_scan(input)?;
@@ -1957,11 +1950,7 @@ impl ExecutionContext {
         if !partial && self.scan_task_count.unwrap_or(1) > 1 {
             return None;
         }
-        let key = table.to_string();
-        let source = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table.table))?;
+        let (key, source) = self.scan_source(table, properties)?;
         let source = source.pushdown_aggregate(&AggregatePushdown {
             group_by: &group_by,
             aggregates: &aggregates,
@@ -2036,13 +2025,14 @@ impl ExecutionContext {
             } => (Some(predicate), f_in.as_ref()),
             other => (None, other),
         };
-        let (table_ref, scan_schema, scan_consumed) = match scan_node {
+        let (table_ref, scan_properties, scan_schema, scan_consumed) = match scan_node {
             LogicalPlan::TableScan {
                 table,
+                properties,
                 schema,
                 dynamic_filters_consumed,
                 ..
-            } => (table, schema, dynamic_filters_consumed),
+            } => (table, properties, schema, dynamic_filters_consumed),
             _ => return Ok(None),
         };
 
@@ -2071,16 +2061,7 @@ impl ExecutionContext {
             .map(|(new, &old)| (old, new))
             .collect();
 
-        let key = table_ref.to_string();
-        let source = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table_ref.table))
-            .ok_or_else(|| {
-                ExecutionError::InvalidOperation(format!(
-                    "data source not found for table '{key}' (column pruning)"
-                ))
-            })?;
+        let (key, source) = self.required_scan_source(table_ref, scan_properties)?;
 
         // Push only the projection. The Parquet pushdown layer
         // (`crates/connectors/src/parquet_pushdown.rs`) resolves the
@@ -2225,7 +2206,8 @@ fn aggregate_projection_output_order(
 }
 
 struct PushdownScan<'a> {
-    table: &'a arneb_common::types::TableReference,
+    table: &'a TableReference,
+    properties: &'a HashMap<String, String>,
     projection: Vec<usize>,
     filters: Vec<PlanExpr>,
 }
@@ -2236,6 +2218,7 @@ fn pushdown_scan(input: &LogicalPlan) -> Option<PushdownScan<'_>> {
     let filters = scan.resolve_filters();
     Some(PushdownScan {
         table: scan.table,
+        properties: scan.properties,
         projection: scan.projection,
         filters,
     })

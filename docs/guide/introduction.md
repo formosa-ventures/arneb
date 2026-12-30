@@ -55,7 +55,8 @@ metastore or a REST catalog, [object stores](/connectors/object-store), and
 and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
 aggregate, TopN and (off by default) join pushdown, and
 [ClickHouse](/connectors/clickhouse) and [SQL Server](/connectors/sqlserver)
-catalogs with filter pushdown — joined in one statement.
+catalogs with filter pushdown, and
+[Kafka](/connectors/kafka) topics — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -98,6 +99,7 @@ an audit record
 | MariaDB, StarRocks, Apache Doris | Tables and views | Read-only, through the MySQL connector. See [MySQL](/connectors/mysql#mariadb-starrocks-and-doris) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
 | SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
+| Kafka | Topics | Read-only; text and JSON messages. See [Kafka](/connectors/kafka) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status

@@ -464,6 +464,10 @@
           "password": {
             "type": "string"
           },
+          "sasl_mechanism": {
+            "description": "`kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`.",
+            "type": "string"
+          },
           "snapshot_isolation_enabled": {
             "description": "`sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`).",
             "type": "boolean"
@@ -473,11 +477,11 @@
             "type": "integer"
           },
           "ssl_mode": {
-            "description": "`postgresql`, `mysql`, `sqlserver`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`.",
+            "description": "`postgresql`, `mysql`, `sqlserver`, `kafka`: `disable` (default for `kafka`), `prefer` (default for the others, not for `kafka`), `require`, `verify-ca` (`postgresql` and `kafka` only) or `verify-full`.",
             "type": "string"
           },
           "ssl_root_cert": {
-            "description": "`postgresql`, `mysql`, `sqlserver`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's (`sqlserver`: besides them).",
+            "description": "`postgresql`, `mysql`, `sqlserver`, `kafka`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's (`sqlserver`: besides them).",
             "type": "string"
           },
           "storage": {
@@ -487,7 +491,7 @@
             "type": "boolean"
           },
           "type": {
-            "description": "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse` or `sqlserver` (need `connection_url`).",
+            "description": "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`).",
             "type": "string"
           },
           "uri": {

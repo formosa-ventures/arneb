@@ -65,6 +65,7 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-cli
 docker compose up -d sqlserver                              # SQL Server 2022 (amd64 image) on :1434 for the sqlserver connector
 docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sqlserver.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
+docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -232,6 +233,11 @@ crates/
 │                  # pushed with typed literals (no strings), PK splits, SNAPSHOT
 │                  # isolation if the database allows it. Live tests need
 │                  # ARNEB_TEST_SQLSERVER_URL (docker compose up -d sqlserver).
+├── kafka/         # Read-only Kafka catalog (`type = "kafka"`), each topic a table with
+│                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
+│                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
+│                  # at planning and carried in the plan (split.rs); committed messages only
+│                  # (records.rs). Live tests need ARNEB_TEST_KAFKA_URL (docker compose up -d kafka).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.

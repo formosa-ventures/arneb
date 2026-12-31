@@ -555,11 +555,65 @@ fn bound(kind: Kind, value: f64) -> Result<Value, Refused> {
     })
 }
 
+/// A sort key whose missing values the servers replace with a number that a
+/// document can hold as well.
+#[derive(Debug)]
+struct Tie {
+    /// The position in `ORDER BY`.
+    key: usize,
+    field: String,
+    unmapped: &'static str,
+    /// Whether NULL sorts as the smallest value and not as the largest.
+    low: bool,
+    /// What NULL sorts as, one per type the field can have in an index.
+    stand_ins: &'static [i64],
+}
+
+impl Tie {
+    fn new(key: usize, field: &str, kind: Kind, unmapped: &'static str, low: bool) -> Option<Self> {
+        let stand_ins: &[i64] = match (kind, low) {
+            (Kind::Int | Kind::Long, true) => &[i64::MIN, i32::MIN as i64],
+            (Kind::Int | Kind::Long, false) => &[i64::MAX, i32::MAX as i64],
+            (Kind::Date, true) => &[i64::MIN],
+            // Nothing before 1970 fits the type.
+            (Kind::DateNanos, true) => &[0],
+            (Kind::Date | Kind::DateNanos, false) => &[i64::MAX],
+            _ => return None,
+        };
+        Some(Tie {
+            key,
+            field: field.into(),
+            unmapped,
+            low,
+            stand_ins,
+        })
+    }
+
+    fn holds(&self, key: Option<&Value>) -> bool {
+        key.and_then(Value::as_i64)
+            .is_some_and(|v| self.stand_ins.contains(&v))
+    }
+
+    /// Asks for the value in the index that is closest to NULL's.
+    fn body(&self) -> Value {
+        json!({
+            "size": 1,
+            "track_total_hits": false,
+            "_source": false,
+            "query": {"exists": {"field": self.field}},
+            "sort": [{ &self.field: {
+                "order": if self.low { "asc" } else { "desc" },
+                "unmapped_type": self.unmapped,
+            }}],
+        })
+    }
+}
+
 /// A search that returns the first rows of an order.
 #[derive(Debug)]
 struct TopSearch {
-    /// The fields of integers. NULL sorts as the largest or smallest one.
-    integers: Vec<(usize, String)>,
+    /// The keys where a document can hold the value NULL sorts as.
+    ties: Vec<Tie>,
     /// Base-table columns to return.
     projection: Vec<usize>,
     body: Value,
@@ -584,17 +638,17 @@ fn plan_topn(
         checks.text(column, column.search.as_ref()?);
     }
     let mut sort = Vec::new();
-    let mut integers = Vec::new();
+    let mut ties = Vec::new();
     for (i, key) in request.order_by.iter().enumerate() {
         let (column, _) = column(&key.expr, columns)?;
         let (search, unmapped) = sort_field(column, opensearch)?;
         checks.text(column, search);
-        match column.kind {
-            Kind::Int | Kind::Long => integers.push((i, search.field.clone())),
-            // `-0.0` sorts before `0.0`: only a later key would show it.
-            Kind::Double if i + 1 < request.order_by.len() => return None,
-            _ => {}
+        // `-0.0` sorts before `0.0`: only a later key would show it.
+        if column.kind == Kind::Double && i + 1 < request.order_by.len() {
+            return None;
         }
+        let low = key.asc == key.nulls_first;
+        ties.extend(Tie::new(i, &search.field, column.kind, unmapped, low));
         sort.push(json!({ &search.field: {
             "order": if key.asc { "asc" } else { "desc" },
             "missing": if key.nulls_first { "_first" } else { "_last" },
@@ -615,7 +669,7 @@ fn plan_topn(
         body["query"] = query;
     }
     Some(TopSearch {
-        integers,
+        ties,
         projection: request.projection.to_vec(),
         body,
     })
@@ -865,13 +919,7 @@ impl PushedSource {
                 search.read(&bytes, schema)
             }
             Operation::Top(search) => {
-                let query = [
-                    ("filter_path", TOP_ANSWER),
-                    ("allow_partial_search_results", "false"),
-                ];
-                let bytes = self.post("_search", &query, &search.body).await?;
-                let page: Page = parse(&bytes)?;
-                page.check_shards()?;
+                let page = self.top(&search.body).await?;
                 let cut = page.aggregations.get("cut").map(|cut| &cut["doc_count"]);
                 match cut.map(Value::as_u64) {
                     None if search.body.get("aggs").is_none() => {}
@@ -880,9 +928,9 @@ impl PushedSource {
                     _ => return Err(Refused::Failed("the answer lacks 'cut'".into())),
                 }
                 let hits = page.hits.hits;
-                for (key, field) in &search.integers {
-                    if hits.iter().any(|hit| stands_for_null(hit.sort.get(*key))) {
-                        self.no_value_sorts_as_null(field).await?;
+                for tie in &search.ties {
+                    if hits.iter().any(|hit| tie.holds(hit.sort.get(tie.key))) {
+                        self.no_value_sorts_as_null(tie).await?;
                     }
                 }
                 let columns: Vec<&Column> = search
@@ -915,28 +963,22 @@ impl PushedSource {
         })
     }
 
-    /// Checks that no document holds the integer NULL was sorted as.
-    async fn no_value_sorts_as_null(&self, field: &str) -> Result<(), Refused> {
-        #[derive(Deserialize)]
-        struct Count {
-            count: u64,
-            #[serde(rename = "_shards")]
-            shards: Shards,
-        }
-        let columns = self.source.columns();
-        let int = columns
-            .iter()
-            .any(|c| c.kind == Kind::Int && c.search.as_ref().is_some_and(|s| s.field == field));
-        let ends = match int {
-            true => json!([i32::MIN, i32::MAX]),
-            false => json!([i64::MIN, i64::MAX]),
-        };
-        let body = json!({"query": {"terms": {field: ends}}});
-        let count: Count = parse(&self.post("_count", &[], &body).await?)?;
-        count.shards.check()?;
-        match count.count {
-            0 => Ok(()),
-            _ => Err(Refused::Local("a value that sorts like NULL")),
+    async fn top(&self, body: &Value) -> Result<Page, Refused> {
+        let query = [
+            ("filter_path", TOP_ANSWER),
+            ("allow_partial_search_results", "false"),
+        ];
+        let page: Page = parse(&self.post("_search", &query, body).await?)?;
+        page.check_shards()?;
+        Ok(page)
+    }
+
+    /// Checks that no document holds the value NULL was sorted as.
+    async fn no_value_sorts_as_null(&self, tie: &Tie) -> Result<(), Refused> {
+        let page = self.top(&tie.body()).await?;
+        match page.hits.hits.iter().any(|hit| tie.holds(hit.sort.first())) {
+            true => Err(Refused::Local("a value that sorts like NULL")),
+            false => Ok(()),
         }
     }
 
@@ -953,10 +995,4 @@ impl PushedSource {
         };
         plan.execute(0).await
     }
-}
-
-/// Whether a sort key is what the servers put in place of a missing integer.
-fn stands_for_null(key: Option<&Value>) -> bool {
-    key.and_then(Value::as_i64)
-        .is_some_and(|v| [i64::MIN, i64::MAX, i32::MIN.into(), i32::MAX.into()].contains(&v))
 }

@@ -1174,6 +1174,7 @@ async fn the_first_rows_are_what_arneb_sorts() {
         let mappings = json!({"properties": {
             "n": {"type": "integer"}, "k": {"type": "keyword"}, "b": {"type": "boolean"},
             "l": {"type": "long"}, "end": {"type": "integer"}, "lend": {"type": "long"},
+            "zero": {"type": "date_nanos"}, "last": {"type": "date_nanos"},
             "d": {"type": "double"}, "f": {"type": "float"}, "at": {"type": "date"},
             "ns": {"type": "date_nanos"}, "ip": {"type": "ip"},
             "t": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 8}}},
@@ -1186,6 +1187,8 @@ async fn the_first_rows_are_what_arneb_sorts() {
                     "l": n - 100, "d": n as f64 - 150.5, "f": n, "ip": "::1", "t": n.to_string(),
                     "end": if n < 290 { n } else { i32::MAX.into() },
                     "lend": if n > 20 { n } else { i64::MIN },
+                    "zero": if n > 20 { "2026-01-01T00:00:00Z" } else { "1970-01-01T00:00:00Z" },
+                    "last": if n > 20 { "2026-01-01T00:00:00Z" } else { "2262-04-11T23:47:16.854775807Z" },
                     "at": n * 86_400_000_000i64 - 1, "ns": format!("2026-01-01T00:00:00.{n:09}Z"),
                 }),
             })
@@ -1229,6 +1232,26 @@ async fn the_first_rows_are_what_arneb_sorts() {
                 Both,
             ),
         ];
+        // As is 1970 for a `date_nanos`, or its last nanosecond.
+        for (key, order) in [
+            ("zero", "ASC NULLS FIRST"),
+            ("zero", "DESC NULLS LAST"),
+            ("last", "DESC NULLS FIRST"),
+            ("last", "ASC NULLS LAST"),
+        ] {
+            for limit in [1, 10, 297] {
+                cases.push((
+                    format!("SELECT n FROM top ORDER BY {key} {order}, n LIMIT {limit}"),
+                    match limit {
+                        _ if server.opensearch => Arneb,
+                        // Without a tie in the first rows no check is needed.
+                        1 if order.ends_with("LAST") => Pushed,
+                        10 if order.ends_with("LAST") => Pushed,
+                        _ => Both,
+                    },
+                ));
+            }
+        }
         for key in ["k", "b", "l", "at", "ns"] {
             // OpenSearch can miss rows in an order by `date_nanos`.
             let by = match key {

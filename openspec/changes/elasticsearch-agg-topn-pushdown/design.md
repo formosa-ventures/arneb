@@ -50,7 +50,9 @@ distributed scan for a query with many groups, and correct.
   On 3.4 such a search also hung. Elasticsearch 7.17, 8.19 and 9.2 passed 320
   random sorts each, as every other type did on all five servers.
 - Fields with `ignore_above`, whose long strings would sort as NULL.
-- A missing integer sorts as the largest or smallest one. When such a key is in
-  the answer, a second search looks for a document that holds that very number.
+- A missing integer or `date` sorts as the largest or smallest one, and a missing
+  `date_nanos` as 1970-01-01 or its last nanosecond. When such a key is in the
+  answer, a second search asks for the value closest to it. If a document holds
+  that very value, Arneb sorts.
 - Several values in a sort field are not checked for: that needs all documents,
   and the point of the sort is not to read them. The docs say so.

@@ -132,3 +132,17 @@ async fn a_type_mismatch_is_an_error() {
         assert!(conn.sql(sql).await.is_err(), "{sql}");
     }
 }
+
+/// Without an alias a column is named after the operator, not after the
+/// function it is planned as.
+#[tokio::test]
+async fn column_names() {
+    let conn = Connection::open_in_memory().unwrap();
+    for condition in ["x IS DISTINCT FROM 1", "x IS NOT DISTINCT FROM 1"] {
+        let result = conn
+            .sql(&format!("SELECT {condition} FROM (VALUES (1)) t(x)"))
+            .await
+            .unwrap();
+        assert_eq!(result.schema().field(0).name(), condition);
+    }
+}

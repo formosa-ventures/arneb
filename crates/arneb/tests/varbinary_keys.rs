@@ -156,3 +156,205 @@ async fn varbinary_literals_are_checked_and_shown() {
     let plan = rows(&conn, "EXPLAIN SELECT id FROM t WHERE k = X'00FF'").await;
     assert!(plan.as_ref().unwrap().contains("k = X'00ff'"), "{plan:?}");
 }
+
+/// `::bytea` reads PostgreSQL's text form of the bytes; `VARBINARY` takes the
+/// bytes of the text, as in Trino.
+#[tokio::test]
+async fn a_cast_to_bytea_reads_its_text_as_postgresql_does() {
+    let conn = connection().await;
+    let same = rows(
+        &conn,
+        r"SELECT '\x6162'::bytea = X'6162', CAST('a\\\000' AS BYTEA) = X'615c00',
+                 '\x6162'::varbinary = X'6162', NULL::bytea IS NULL",
+    )
+    .await
+    .unwrap();
+    let expected = rows(&conn, "SELECT true, true, false, true").await.unwrap();
+    assert_eq!(same, expected);
+
+    let error = rows(&conn, r"SELECT '\x616'::bytea").await.unwrap_err();
+    assert!(
+        error.contains("invalid input syntax for type bytea"),
+        "{error}"
+    );
+    let error = rows(&conn, "SELECT k::bytea FROM t").await.unwrap_err();
+    assert!(error.contains("use VARBINARY"), "{error}");
+
+    let found = conn.prepare("SELECT 1 WHERE $1 = X'00ff'");
+    let result = found.query(arneb::params![vec![0u8, 255]]).await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+}
+
+/// `||`, `length`, `substring`, `reverse`, `lpad` and `rpad` work on bytes.
+/// The expected values are those of Trino 484.
+#[tokio::test]
+async fn string_functions_work_on_the_bytes() {
+    let conn = connection().await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        ("SELECT X'ff' || X'fe'", "fffe"),
+        ("SELECT concat(X'ff', X'fe', X'61')", "fffe61"),
+        ("SELECT X'ff' || CAST(NULL AS varbinary)", "NULL"),
+        (
+            "SELECT length(X'ff61'), length(X'c3a9'), length(X'')",
+            "2|2|0",
+        ),
+        (
+            "SELECT substr(X'ff6162', 2), substr(X'ff6162', 1, 2)",
+            "6162|ff61",
+        ),
+        (
+            "SELECT substr(X'ff6162', -2), substr(X'ff6162', -2, 1)",
+            "6162|61",
+        ),
+        (
+            "SELECT substr(X'ff61', 0), substr(X'ff61', 3), substr(X'ff61', -3)",
+            "||",
+        ),
+        (
+            "SELECT substr(X'ff61', 2, 0), substr(X'ff61', 2, -1), substr(X'ff61', 2, 9)",
+            "||61",
+        ),
+        ("SELECT reverse(X'ff6162')", "6261ff"),
+        (
+            "SELECT lpad(X'ff', 3, X'6162'), rpad(X'ff', 4, X'6162')",
+            "6162ff|ff616261",
+        ),
+        (
+            "SELECT rpad(X'ff6162', 1, X'61'), lpad(X'ff', 0, X'61')",
+            "ff|",
+        ),
+        // Columns, and the result as a key.
+        (
+            "SELECT id, length(k), k || k, reverse(k) FROM t WHERE id IN (1, 2, 3, 5) ORDER BY id",
+            "1|2|61616161|6161 2|NULL|NULL|NULL 3|2|00ff00ff|ff00 5|0||",
+        ),
+        ("SELECT id FROM t WHERE k || X'ff' = X'ffff'", "6"),
+        (
+            "SELECT substr(k, 1, 1), count(*) FROM t GROUP BY 1 ORDER BY 1",
+            "|1 00|1 61|4 ff|1 NULL|1",
+        ),
+        // Text, where a function has no VARBINARY form or an operand is text.
+        ("SELECT upper(X'6162'), X'61' || 'b'", "AB|ab"),
+    ] {
+        let got = rows(&conn, sql).await;
+        if got.as_deref() != Ok(expected) {
+            wrong.push(format!("{sql}\n   {got:?}, expected {expected:?}"));
+        }
+    }
+    // Bytes that are not text are an error there, not a NULL.
+    for sql in [
+        "SELECT upper(k) FROM t",
+        "SELECT k || 'b' FROM t",
+        "SELECT strpos(k, 'a') FROM t",
+        "SELECT lpad(k, -1, X'61') FROM t",
+        "SELECT rpad(k, 3, X'') FROM t",
+    ] {
+        if let Ok(got) = rows(&conn, sql).await {
+            wrong.push(format!("{sql}\n   {got:?}, expected an error"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Expected values are Trino 484's.
+#[tokio::test]
+async fn varbinary_converts_to_and_from_text() {
+    let conn = connection().await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        ("SELECT to_hex(X'ff00ab'), to_hex(X''), to_hex(NULL)", "FF00AB||NULL"),
+        ("SELECT from_hex('ff00AB'), from_hex(X'6666'), from_hex('')", "ff00ab|ff|"),
+        (
+            "SELECT to_base64(X'ff00ab'), to_base64(X'ff'), to_base64(X'')",
+            "/wCr|/w==|",
+        ),
+        // The padding may be left out.
+        (
+            "SELECT from_base64('/wCr'), from_base64('/w=='), from_base64('/w'), from_base64('/x==')",
+            "ff00ab|ff|ff|ff",
+        ),
+        (
+            "SELECT to_utf8('é'), to_utf8(CAST('a' AS char(3))), to_utf8(NULL)",
+            "c3a9|612020|NULL",
+        ),
+        // One U+FFFD for a sequence, whole or cut: a stray byte, a cut
+        // sequence, an encoded surrogate, an overlong NUL, five bytes.
+        ("SELECT from_utf8(X'c3a9'), from_utf8(X'61ff62')", "é|a\u{fffd}b"),
+        ("SELECT from_utf8(X'f0908061')", "\u{fffd}a"),
+        (
+            "SELECT from_utf8(X'eda080'), from_utf8(X'c080'), from_utf8(X'f880808080')",
+            "\u{fffd}|\u{fffd}|\u{fffd}",
+        ),
+        ("SELECT TRY(from_hex('zz'))", "NULL"),
+        (
+            "SELECT to_hex(k), count(*) FROM t WHERE id < 5 GROUP BY 1 ORDER BY 1",
+            "00FF|1 6161|1 6162|2 NULL|1",
+        ),
+        ("SELECT id FROM t WHERE k = from_hex('ff')", "6"),
+    ] {
+        let got = rows(&conn, sql).await;
+        if got.as_deref() != Ok(expected) {
+            wrong.push(format!("{sql}\n   {got:?}, expected {expected:?}"));
+        }
+    }
+    for sql in [
+        "SELECT to_hex('abc')",
+        "SELECT to_base64(5)",
+        "SELECT from_utf8('abc')",
+        "SELECT from_hex(5)",
+        "SELECT from_hex('fff')",
+        "SELECT from_hex('zz')",
+        "SELECT from_base64('a')",
+        "SELECT from_base64('/w=')",
+        "SELECT from_base64('_w==')",
+        "SELECT typeof()",
+    ] {
+        if let Ok(got) = rows(&conn, sql).await {
+            wrong.push(format!("{sql}\n   {got}, expected an error"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn typeof_names_the_type_without_reading_the_value() {
+    let conn = connection().await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        (
+            "SELECT typeof(k), typeof(id), typeof(k || k) FROM t LIMIT 1",
+            "varbinary|integer|varbinary",
+        ),
+        (
+            "SELECT typeof(CAST(1.5 AS decimal(5,2)) * 1.5), typeof(CAST('a' AS char(3)))",
+            "decimal(7,3)|char(3)",
+        ),
+        (
+            "SELECT typeof(ARRAY[id]), typeof(json_parse('1')), typeof(NULL) FROM t LIMIT 1",
+            "array(integer)|json|unknown",
+        ),
+        ("SELECT typeof(id / 0) FROM t LIMIT 1", "bigint"),
+        // With aggregates, windows, keys and subqueries.
+        (
+            "SELECT typeof(sum(id)), typeof(avg(id)) FROM t",
+            "bigint|double",
+        ),
+        (
+            "SELECT typeof(k), count(*) FROM t GROUP BY typeof(k)",
+            "varbinary|8",
+        ),
+        ("SELECT count(*) FROM t WHERE typeof(k) = 'varbinary'", "8"),
+        (
+            "SELECT typeof(rank() OVER (ORDER BY id)) FROM t LIMIT 1",
+            "bigint",
+        ),
+        ("SELECT typeof((SELECT max(k) FROM t))", "varbinary"),
+    ] {
+        let got = rows(&conn, sql).await;
+        if got.as_deref() != Ok(expected) {
+            wrong.push(format!("{sql}\n   {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

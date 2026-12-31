@@ -519,7 +519,7 @@
             "type": "string"
           },
           "writes_enabled": {
-            "description": "`iceberg`: allow writes to the catalog's tables (default `false`).",
+            "description": "`iceberg` and HMS-backed `hive` catalogs allow writes to Iceberg tables (default `false`).",
             "type": "boolean"
           }
         },

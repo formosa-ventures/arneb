@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Per-catalog write switch
-`[[catalogs]]` entries of `type = "iceberg"` SHALL accept `writes_enabled` (default `false`). Its effective value SHALL be logged when the catalog is mounted. Any other catalog type that sets it to `true` SHALL be refused with an error naming the catalog and the field.
+`[[catalogs]]` entries of `type = "iceberg"` and `type = "hive"` SHALL accept `writes_enabled` (default `false`). Its effective value SHALL be logged when the catalog is mounted. Any other catalog type that sets it to `true` SHALL be refused with an error naming the catalog and the field.
 
 #### Scenario: Writes off
 - **WHEN** an `INSERT` targets an Iceberg catalog without `writes_enabled = true`

@@ -5,6 +5,7 @@
 //! snapshots, and table properties. Unknown fields are ignored so newer
 //! writers that add fields keep working.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -329,21 +330,33 @@ pub struct Snapshot {
     /// ID of the table's schema when the snapshot was made (optional in v1).
     #[serde(rename = "schema-id")]
     pub schema_id: Option<i32>,
+    /// The snapshot this one was made from.
+    #[serde(rename = "parent-snapshot-id")]
+    pub parent_snapshot_id: Option<i64>,
+    /// When it was made, in milliseconds since the epoch.
+    #[serde(rename = "timestamp-ms")]
+    pub timestamp_ms: Option<i64>,
 }
 
 /// An entry of the snapshot log: which snapshot was current from when on.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct LogEntry {
-    timestamp_ms: i64,
-    snapshot_id: i64,
+pub(crate) struct LogEntry {
+    pub(crate) timestamp_ms: i64,
+    pub(crate) snapshot_id: i64,
 }
 
 /// A branch or tag.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct SnapshotRef {
-    snapshot_id: i64,
+pub(crate) struct SnapshotRef {
+    pub(crate) snapshot_id: i64,
+    /// `branch` or `tag`.
+    #[serde(rename = "type", default)]
+    pub(crate) kind: String,
+    pub(crate) min_snapshots_to_keep: Option<i32>,
+    pub(crate) max_snapshot_age_ms: Option<i64>,
+    pub(crate) max_ref_age_ms: Option<i64>,
 }
 
 impl Snapshot {
@@ -372,7 +385,7 @@ pub struct TableMetadata {
     pub current_schema: IcebergSchema,
     /// Every schema the table has had, as far as the metadata lists them.
     schemas: Vec<IcebergSchema>,
-    snapshot_log: Vec<LogEntry>,
+    pub(crate) snapshot_log: Vec<LogEntry>,
     refs: HashMap<String, SnapshotRef>,
     /// All snapshots still referenced by the metadata.
     pub snapshots: Vec<Snapshot>,
@@ -463,19 +476,9 @@ impl TableMetadata {
     /// Parse metadata JSON bytes. Transparently gunzips
     /// `*.gz.metadata.json` files (detected by the gzip magic bytes).
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectorError> {
-        let owned;
-        let json_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(bytes)
-                .read_to_end(&mut out)
-                .map_err(|e| bad(&format!("gunzip metadata: {e}")))?;
-            owned = out;
-            &owned[..]
-        } else {
-            bytes
-        };
+        let json = gunzipped(bytes)?;
         let raw: RawMetadata =
-            serde_json::from_slice(json_bytes).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
+            serde_json::from_slice(&json).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
 
         match raw.format_version {
             None => return Err(bad("missing 'format-version'")),
@@ -561,16 +564,37 @@ impl TableMetadata {
         Ok(self)
     }
 
+    /// The branches and tags, by name.
+    pub(crate) fn refs(&self) -> Vec<(String, SnapshotRef)> {
+        let mut refs = self.refs.clone();
+        // Older metadata has no refs. The main branch is always there.
+        if let (false, Some(snapshot_id)) = (refs.contains_key("main"), self.current_snapshot_id) {
+            let main = SnapshotRef {
+                snapshot_id,
+                kind: "branch".to_string(),
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            };
+            refs.insert("main".to_string(), main);
+        }
+        let mut refs: Vec<_> = refs.into_iter().collect();
+        refs.sort_by(|a, b| a.0.cmp(&b.0));
+        refs
+    }
+
     /// The snapshot `version` stands for; `Err` says why there is none.
     pub fn snapshot_at(&self, version: &TableVersion) -> Result<&Snapshot, String> {
         let id = match version {
             TableVersion::Id(id) => *id,
-            TableVersion::Name(name) => match (self.refs.get(name), self.current_snapshot_id) {
-                (Some(r), _) => r.snapshot_id,
-                // Older metadata has no refs. The main branch is always there.
-                (None, Some(current)) if name == "main" => current,
-                _ => return Err(format!("no tag or branch '{name}'")),
-            },
+            TableVersion::Name(name) => {
+                let refs = self.refs();
+                let found = refs.iter().find(|(n, _)| n == name);
+                found
+                    .ok_or_else(|| format!("no tag or branch '{name}'"))?
+                    .1
+                    .snapshot_id
+            }
             TableVersion::Timestamp(micros) => {
                 let millis = micros.div_euclid(1000);
                 let last = self
@@ -612,6 +636,18 @@ fn bad(msg: &str) -> ConnectorError {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The JSON in a metadata file, which may be gzipped.
+pub(crate) fn gunzipped(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ConnectorError> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(bytes.into());
+    }
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .map_err(|e| bad(&format!("gunzip metadata: {e}")))?;
+    Ok(out.into())
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

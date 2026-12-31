@@ -141,7 +141,7 @@ they are shuffled.
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
 `GROUPING`, arrays, maps and structs with `UNNEST`, `CAST`/`TRY_CAST` with Trino's strictness, and
-[108 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
+[115 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
 
@@ -268,7 +268,8 @@ The last chapter of Phase 3 removes "first, run a server":
 - **Databases on disk** — `Connection::open(dir)`, `arneb.connect(database=dir)`
   in Python and `arneb sql --db DIR` keep tables in a directory of Parquet
   files plus a manifest. Each statement commits as a whole.
-- **Query files directly** — `read_parquet`, `read_csv`, `read_json` and
+- **Query files directly** — `read_parquet`, `read_csv`, `read_json`,
+  `read_delta` (on a server) and
   `FROM 'path'`, local or on S3/GCS/Azure, with globs, `union_by_name`,
   row-group pruning and pushdown. **`COPY (query) TO`** writes Parquet, CSV
   and JSON.
@@ -398,7 +399,7 @@ crates/
 ├── sql-parser/      SQL → AST via sqlparser-rs                            Phase 1
 ├── catalog/         Catalog / schema / table provider traits              Phase 1
 ├── planner/         AST → LogicalPlan, optimizer, plan fragmenter         Phase 1–2
-├── execution/       Physical operators, 108 scalar functions, spill        Phase 1–2
+├── execution/       Physical operators, 115 scalar functions, spill        Phase 1–2
 ├── connectors/      Memory + file connectors, object stores, read_* files Phase 1, 3
 ├── protocol/        pgwire, pg_catalog, Trino REST protocol, agent API    Phase 1–3
 ├── scheduler/       Query state machine, node registry, admission         Phase 2–3

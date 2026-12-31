@@ -196,9 +196,25 @@ Tables partitioned by the identity of a `uuid` column are refused.
 ### D11. Hive Metastore last
 
 There Arneb writes the metadata JSON itself, keeping unknown fields, and
-swaps it with a conditional `alter_table` (`expectedParameterKey` is in our
-Thrift IDL) or the table lock. Which one Trino and Spark use has to be
-settled first: mixing the two is not safe.
+points the table to it with `alter_table`.
+
+Trino 484 and Iceberg 1.10.1 (Spark) both take the table's exclusive HMS
+lock by default. With `engine.hive.lock-enabled=false` on the table, or
+their own setting, they use a conditional `alter_table` instead
+(`expected_parameter_key`, HIVE-26882: HMS 2.3.10 and 4.0.0-beta-1). Writers
+that lock and writers that do not are only safe together if every one of
+them sends the condition. So Arneb takes the lock unless the table says
+otherwise, and sends the condition always: an HMS that does not know it
+ignores it.
+
+The commit loop is the one for REST catalogs. `TableCatalog` is what it needs
+of a catalog; the Hive implementation applies the same request, requirements
+and updates, to the metadata file under the lock. An exception from
+`alter_table` does not decide the outcome, because HMS repeats a call on its
+own and may refuse what it has done: Arneb looks where the table points.
+
+`CREATE TABLE` and `DROP TABLE` are left out. A Hive catalog would have to say
+whether a new table is an Iceberg or a Hive one.
 
 ### Why not `iceberg-rust`
 

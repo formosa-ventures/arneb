@@ -30,7 +30,7 @@ use crate::metastore::{
 /// All methods translate Thrift errors and HMS exceptions into
 /// [`ConnectorError`] for uniform error handling.
 pub struct HmsClient {
-    client: ThriftHiveMetastoreClient,
+    pub(crate) client: ThriftHiveMetastoreClient,
 }
 
 impl fmt::Debug for HmsClient {
@@ -169,51 +169,7 @@ impl HmsClient {
     /// legacy `get_table(dbname, tbl_name)` method was removed in HMS 4.0
     /// (HIVE-26537), so Arneb must use this form to support HMS 4.x and 5.x.
     pub async fn get_table(&self, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError> {
-        let req = GetTableRequest {
-            db_name: FastStr::from(db.to_string()),
-            tbl_name: FastStr::from(table.to_string()),
-            capabilities: None,
-            cat_name: None,
-            valid_write_id_list: None,
-            get_column_stats: None,
-            processor_capabilities: None,
-            processor_identifier: None,
-            engine: None,
-            id: None,
-        };
-
-        let result =
-            self.client
-                .get_table_req(req)
-                .await
-                .map_err(|e: volo_thrift::ClientError| {
-                    ConnectorError::ConnectionFailed(format!(
-                        "HMS get_table_req({db}.{table}) failed: {e}"
-                    ))
-                })?;
-
-        let hms_table = match result {
-            MaybeException::Ok(resp) => resp.table,
-            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(ex)) => {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "HMS get_table_req({db}.{table}): {ex:?}"
-                )));
-            }
-            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O1(ex))
-                if is_authorization_denial(&ex) =>
-            {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "HMS refused get_table_req({db}.{table}): {ex:?}"
-                )));
-            }
-            // Any other `MetaException`: HMS failed to answer, which is
-            // not a missing table.
-            MaybeException::Exception(ex) => {
-                return Err(ConnectorError::ConnectionFailed(format!(
-                    "HMS get_table_req({db}.{table}) exception: {ex:?}"
-                )));
-            }
-        };
+        let hms_table = self.fetch_table(db, table).await?;
 
         // The stored names are the identity access rules are checked on:
         // refuse a response without them rather than guess at how HMS
@@ -286,6 +242,55 @@ impl HmsClient {
             column_stats: HashMap::new(),
             parameters,
         })
+    }
+
+    /// Fetch the raw HMS table, including the parameters needed for Iceberg commits.
+    pub(crate) async fn fetch_table(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<hive_metastore::Table, ConnectorError> {
+        let req = GetTableRequest {
+            db_name: FastStr::from(db.to_string()),
+            tbl_name: FastStr::from(table.to_string()),
+            capabilities: None,
+            cat_name: None,
+            valid_write_id_list: None,
+            get_column_stats: None,
+            processor_capabilities: None,
+            processor_identifier: None,
+            engine: None,
+            id: None,
+        };
+
+        let result =
+            self.client
+                .get_table_req(req)
+                .await
+                .map_err(|e: volo_thrift::ClientError| {
+                    ConnectorError::ConnectionFailed(format!(
+                        "HMS get_table_req({db}.{table}) failed: {e}"
+                    ))
+                })?;
+
+        match result {
+            MaybeException::Ok(resp) => Ok(resp.table),
+            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(ex)) => Err(
+                ConnectorError::TableNotFound(format!("HMS get_table_req({db}.{table}): {ex:?}")),
+            ),
+            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O1(ex))
+                if is_authorization_denial(&ex) =>
+            {
+                Err(ConnectorError::TableNotFound(format!(
+                    "HMS refused get_table_req({db}.{table}): {ex:?}"
+                )))
+            }
+            // Any other `MetaException`: HMS failed to answer, which is
+            // not a missing table.
+            MaybeException::Exception(ex) => Err(ConnectorError::ConnectionFailed(format!(
+                "HMS get_table_req({db}.{table}) exception: {ex:?}"
+            ))),
+        }
     }
 
     /// Fetch every registered partition of a table: its values (one per

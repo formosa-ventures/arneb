@@ -364,6 +364,23 @@ async fn workers_read_delta_tables() {
         cluster.logs()
     );
 
+    // By its path: the workers have it from the plan.
+    let sql = |path: &str| {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../delta/tests/data/spark");
+        let data = data.replace('\\', "/");
+        format!("SELECT count(*), sum(id) FROM read_delta('{data}/{path}') t WHERE t.id < 500")
+    };
+    let rows = run(&client, &cluster, sql("deletion_vectors")).await;
+    let ids: Vec<i64> = (0..500).filter(|id| id % 10 != 3).collect();
+    let sum: i64 = ids.iter().sum();
+    assert_eq!(rows, [[ids.len().to_string(), sum.to_string()]]);
+    let error = client.simple_query(&sql("missing")).await.unwrap_err();
+    let error = error.as_db_error().unwrap().message().to_string();
+    assert!(
+        error.contains("read_delta('") && error.contains("missing')"),
+        "{error}"
+    );
+
     // A filter on a partition column, which no data file has.
     let rows = run(
         &client,

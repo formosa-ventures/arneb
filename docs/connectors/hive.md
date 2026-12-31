@@ -206,8 +206,9 @@ query reads all of a nested column, even if it uses one field.
 
 Iceberg tables registered in the same metastore (`table_type=ICEBERG`) are
 read through the Hive catalog automatically, using their current Iceberg
-snapshot rather than a listing of the table location. See
-[Iceberg](/connectors/iceberg).
+snapshot rather than a listing of the table location. Glue catalogs are
+read-only. With HMS and `writes_enabled = true` these tables also take [`INSERT`](/connectors/iceberg#tables-in-a-hive-metastore).
+See [Iceberg](/connectors/iceberg).
 
 ## Delta Lake Tables
 

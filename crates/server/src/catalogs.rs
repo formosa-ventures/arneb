@@ -613,31 +613,43 @@ impl LiveCatalogs {
     async fn build_hive(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
         let config = self.storage_for(spec).to_cloud_config();
 
-        let client: Arc<dyn Metastore> =
+        let (client, writer): (Arc<dyn Metastore>, Option<Arc<HmsClient>>) =
             match hive_metastore(spec).map_err(CatalogBuildError::Invalid)? {
-                HiveMetastore::Hms(uri) => Arc::new(HmsClient::new(uri).await.map_err(
-                    |e: arneb_common::error::ConnectorError| {
-                        CatalogBuildError::Unreachable(format!("{uri}: {e}"))
-                    },
-                )?),
+                HiveMetastore::Hms(uri) => {
+                    let hms = Arc::new(HmsClient::new(uri).await.map_err(
+                        |e: arneb_common::error::ConnectorError| {
+                            CatalogBuildError::Unreachable(format!("{uri}: {e}"))
+                        },
+                    )?);
+                    let writer = spec.writes_enabled().then(|| Arc::clone(&hms));
+
+                    (hms, writer)
+                }
                 HiveMetastore::Glue(glue) => {
-                    Arc::new(GlueClient::new(glue, &config).map_err(CatalogBuildError::Invalid)?)
+                    let client =
+                        GlueClient::new(glue, &config).map_err(CatalogBuildError::Invalid)?;
+
+                    (Arc::new(client), None)
                 }
             };
 
         let storage = Arc::new(StorageRegistry::with_config(config));
-        let provider = Arc::new(HiveCatalogProvider::new(client, storage));
-        let connector = Arc::new(provider.connector_factory());
+        let provider = HiveCatalogProvider::new(client, storage);
+        let mut connector = provider.connector_factory();
+        if let Some(hms) = writer {
+            connector = connector.with_writes(hms);
+        }
 
         tracing::info!(
             catalog = %spec.name,
             metastore = spec.metastore.as_deref().unwrap_or("hms"),
+            writes_enabled = spec.writes_enabled(),
             "configured hive metastore"
         );
 
         Ok(BuiltCatalog {
-            provider,
-            connector,
+            provider: Arc::new(provider),
+            connector: Arc::new(connector),
         })
     }
 
@@ -2092,6 +2104,10 @@ mod tests {
 
         lake.region = Some("us-east-1".into());
         validate_spec(&lake).unwrap();
+
+        lake.writes_enabled = Some(true);
+        assert!(validate_spec(&lake).unwrap_err().contains("writes_enabled"));
+        lake.writes_enabled = None;
 
         lake.metastore_uri = Some("localhost:9083".into());
         assert!(validate_spec(&lake).unwrap_err().contains("metastore_uri"));
@@ -3757,7 +3773,11 @@ mod tests {
         let hive_writes = spec(serde_json::json!({
             "name": "h", "type": "hive", "metastore_uri": "h:9083", "writes_enabled": true
         }));
-        let e = validate_spec(&hive_writes).unwrap_err();
+        assert_eq!(validate_spec(&hive_writes), Ok(()));
+        let mysql_writes = spec(serde_json::json!({
+            "name": "m", "type": "mysql", "connection_url": "mysql://u@h/", "writes_enabled": true
+        }));
+        let e = validate_spec(&mysql_writes).unwrap_err();
         assert!(e.contains("writes_enabled"), "{e}");
         let shown = redacted_spec(&ok);
         assert_eq!(shown["uri"], "https://catalog.example.com/api");

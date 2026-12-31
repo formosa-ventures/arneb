@@ -20,8 +20,8 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
 `memory` catalog: in-memory tables that live until the server stops.
 All of them but `DELETE` also write an Iceberg REST catalog with
-[`writes_enabled`](/connectors/iceberg#writing). Other catalogs (Hive,
-PostgreSQL, files) are read-only, and writing them is an error naming the
+[`writes_enabled`](/connectors/iceberg#writing), and a Hive catalog with it takes
+`INSERT` into Iceberg tables. Other catalogs (PostgreSQL, files) are read-only, and writing them is an error naming the
 catalog.
 
 ```sql
@@ -205,6 +205,6 @@ Arneb does. A quoted integer next to a number is read by the planner, so
 ## Further Reading
 
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
-- [Functions](/sql/functions) — all 108 built-in scalar functions (Trino-compatible)
+- [Functions](/sql/functions) — all 115 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
 - [Reading Files](/sql/files) — `read_parquet`, `read_csv` and `FROM 'path'`

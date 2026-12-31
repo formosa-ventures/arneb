@@ -103,6 +103,32 @@ table("widened", [
     "INSERT INTO {t} VALUES (5000000000, 70000, 0.1, 12345678.1234)",
 ])
 
+# Arrays, maps and structs in each other, whose fields change after the first
+# file was written. Without column mapping, fields can only be added.
+for mode in ("none", "name", "id"):
+    table(f"nested_{mode}", [
+        "CREATE TABLE {t} (id INT, s STRUCT<city: STRING, gone: STRING, geo: STRUCT<lat: INT>>, "
+        "a ARRAY<STRUCT<sku: STRING, qty: INT>>, m MAP<STRING, STRUCT<n: INT>>, aa ARRAY<ARRAY<INT>>) "
+        f"USING delta TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}', "
+        f"'delta.enableTypeWidening' = 'true', {NO_DV})",
+        "INSERT INTO {t} VALUES "
+        "(1, struct('Taipei', 'old', struct(25)), array(struct('x', 1), null), "
+        "map('k', struct(7), 'z', null), array(array(1, null), null, array())), "
+        "(2, null, null, null, null), "
+        "(3, struct(null, null, null), array(), map(), array())",
+        *([] if mode == "none" else [
+            "ALTER TABLE {t} RENAME COLUMN s.city TO town",
+            "ALTER TABLE {t} RENAME COLUMN a.element.sku TO code",
+            "ALTER TABLE {t} DROP COLUMN s.gone",
+            "ALTER TABLE {t} ADD COLUMN s.gone STRING AFTER town",
+        ]),
+        "ALTER TABLE {t} ADD COLUMN s.geo.lon INT FIRST",
+        "ALTER TABLE {t} ADD COLUMN m.value.added STRING",
+        "ALTER TABLE {t} ALTER COLUMN a.element.qty TYPE BIGINT",
+        "INSERT INTO {t} VALUES (4, struct('Tainan', 'new', struct(120, 23)), "
+        "array(struct('y', 5000000000)), map('k', struct(8, 'yes')), array(array(9)))",
+    ])
+
 # A v2 checkpoint, with sidecar files.
 table("v2_checkpoint", [
     "CREATE TABLE {t} (id INT) USING delta TBLPROPERTIES "

@@ -10,6 +10,7 @@ pub mod hms;
 pub mod metastore;
 mod orc;
 mod types;
+mod writes;
 
 pub use types::{hive_type_to_arrow, hive_type_to_data_type};
 

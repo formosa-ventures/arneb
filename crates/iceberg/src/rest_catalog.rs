@@ -19,6 +19,7 @@ use arneb_execution::DataSource;
 use tracing::warn;
 
 use crate::catalog::{IcebergTableProvider, METADATA_LOCATION_PARAM, TABLE_TYPE_PARAM};
+use crate::metadata_tables::MetadataTable;
 use crate::rest::RestClient;
 use crate::write_provider::IcebergWriteProvider;
 
@@ -169,9 +170,13 @@ impl SchemaProvider for IcebergRestSchema {
         name: &str,
         allowed: TableGate<'_>,
     ) -> Result<TableLookup, CatalogError> {
-        if !self.state.listed(&self.namespace, Some(name)).await? {
-            return Ok(TableLookup::Missing);
-        }
+        let (name, metadata_table) = match MetadataTable::split(name) {
+            Some((table, which)) if self.state.listed(&self.namespace, Some(table)).await? => {
+                (table, Some(which))
+            }
+            _ if self.state.listed(&self.namespace, Some(name)).await? => (name, None),
+            _ => return Ok(TableLookup::Missing),
+        };
         if !allowed(&self.namespace, name) {
             return Ok(TableLookup::Denied);
         }
@@ -198,10 +203,8 @@ impl SchemaProvider for IcebergRestSchema {
         let table = IcebergTableProvider::resolve(&self.state.storage, &qualified, &parameters)
             .await
             .map_err(unreadable)?;
-        Ok(TableLookup::Found(Arc::new(table.with_canonical_name(
-            self.namespace.clone(),
-            name.to_string(),
-        ))))
+        let table = table.with_canonical_name(self.namespace.clone(), name.to_string());
+        Ok(TableLookup::Found(table.or_metadata_table(metadata_table)))
     }
 
     fn canonical_name(&self) -> Option<String> {

@@ -74,17 +74,16 @@ async fn read(path: &Path) -> (Vec<String>, Vec<String>, Option<u64>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_type_is_read() {
     let (names, rows, count) = read(&data("spark/types")).await;
-    // Arrays are not supported, so `arr` is left out.
     assert_eq!(
-        names,
-        ["b", "i8", "i16", "i32", "i64", "f32", "f64", "d9", "d38", "s", "bin", "d", "ts", "ntz"]
+        names.join(" "),
+        "b i8 i16 i32 i64 f32 f64 d9 d38 s bin d ts ntz arr"
     );
     assert_eq!(
         rows,
         [
-            vec!["NULL"; 14].join("|"),
+            vec!["NULL"; 15].join("|"),
             "true|1|2|3|4|1.5|2.5|12.34|1234567890.0123456789|x|0aff|2024-02-29|\
-             2024-02-29T12:34:56.123456Z|1965-01-01T00:00:00.000001"
+             2024-02-29T12:34:56.123456Z|1965-01-01T00:00:00.000001|[1, 2]"
                 .to_string(),
         ]
     );
@@ -179,6 +178,49 @@ async fn widened_columns_are_cast() {
         rows,
         ["1|2|1.5|3.2500", "5000000000|70000|0.1|12345678.1234"]
     );
+}
+
+/// The fields of structs, also inside arrays and maps, follow the table's
+/// schema as columns do: renamed, dropped, added and widened.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_columns_follow_schema_changes() {
+    for (mode, city, sku, gone) in [
+        ("none", "city", "sku", "old"),
+        ("name", "town", "code", "NULL"),
+        ("id", "town", "code", "NULL"),
+    ] {
+        let (names, rows, _) = read(&data(&format!("spark/nested_{mode}"))).await;
+        assert_eq!(names, ["id", "s", "a", "m", "aa"], "{mode}");
+        // Spark wrote the struct of row 2 as one of NULLs.
+        let none = format!("{{{city}: NULL, gone: NULL, geo: {{lon: NULL, lat: NULL}}}}");
+        let expected = [
+            format!(
+                "1|{{{city}: Taipei, gone: {gone}, geo: {{lon: NULL, lat: 25}}}}|\
+                 [{{{sku}: x, qty: 1}}, {{{sku}: NULL, qty: NULL}}]|\
+                 {{k: {{n: 7, added: NULL}}, z: NULL}}|[[1, NULL], NULL, []]"
+            ),
+            format!("2|{none}|NULL|NULL|NULL"),
+            format!("3|{none}|[]|{{}}|[]"),
+            format!(
+                "4|{{{city}: Tainan, gone: new, geo: {{lon: 120, lat: 23}}}}|\
+                 [{{{sku}: y, qty: 5000000000}}]|{{k: {{n: 8, added: yes}}}}|[[9]]"
+            ),
+        ];
+        assert_eq!(rows, expected, "{mode}");
+
+        // Next to other columns, out of order, with rows filtered out.
+        let source = source(&table(&data(&format!("spark/nested_{mode}")))).await;
+        let ctx = ScanContext::default()
+            .with_projection(vec![4, 0])
+            .with_filters(vec![compare(
+                0,
+                "id",
+                BinaryOp::GtEq,
+                ScalarValue::Int32(3),
+            )]);
+        let found = self::rows(&scan(source.as_ref(), &ctx).await);
+        assert_eq!(found, ["[[9]]|4", "[]|3"], "{mode}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -316,6 +358,9 @@ async fn no_row_is_lost_to_skipping() {
         "spark/mapped_by_name",
         "spark/mapped_by_id",
         "spark/widened",
+        "spark/nested_none",
+        "spark/nested_name",
+        "spark/nested_id",
         "delta-rs/partitioned",
     ] {
         let source = source(&table(&data(name))).await;

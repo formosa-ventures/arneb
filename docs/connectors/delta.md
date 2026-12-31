@@ -78,7 +78,8 @@ The log is read with Delta's own [`delta_kernel`](https://github.com/delta-io/de
 - checkpoints, v2 checkpoints included
 - partitioned tables
 - deletion vectors
-- column mapping, by name and by ID (renamed and dropped columns)
+- column mapping, by name and by ID (renamed and dropped columns and struct
+  fields)
 - type widening
 - `timestamp_ntz`
 
@@ -114,9 +115,15 @@ In files that are read, row groups are skipped by their own Parquet statistics.
 | `date` | `DATE` |
 | `timestamp` | `TIMESTAMP WITH TIME ZONE` (UTC, microseconds) |
 | `timestamp_ntz` | `TIMESTAMP` (microseconds) |
+| `array`, `map`, `struct` | [Array](/sql/advanced#arrays), map, [struct](/sql/expressions#struct-fields) |
 
-Columns of other types (`array`, `map`, `struct`, `variant`) are left out of the
-table, with a warning in the log.
+Columns of type `variant`, or with one inside, are left out of the table, with a
+warning in the log.
+
+Fields of structs that were added, renamed, dropped or widened are read like
+columns that were, also inside arrays and maps. A filter on a value inside such a
+column does not skip files, and a query that uses one field reads the whole
+column.
 
 A partition value of type `timestamp` that was written without a zone is read
 as UTC. Spark writes such values in its session's time zone unless

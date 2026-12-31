@@ -43,20 +43,22 @@ struct TaskFailureSenders {
 
 // The two must-drain guards in task_manager report an untyped failure.
 // The reader's own task or worker may still be reporting why it stopped.
-fn is_consumer_gone(report: &TaskFailureReport) -> bool {
-    if report.resource_exhausted || report.data_kind.is_some() {
-        return false;
-    }
-    let message = &report.message;
+fn consumer_gone_message(message: &str) -> bool {
     message.contains("consumer dropped receiver mid-stream on a must-drain exchange")
         || message.contains("consumer dropped receiver during spill drain on a must-drain exchange")
+}
+
+fn is_consumer_gone(error: &ExecutionError) -> bool {
+    matches!(error, ExecutionError::InvalidOperation(message) if consumer_gone_message(message))
 }
 
 impl TaskFailures {
     /// Keep the first dropped reader as a fallback without using up the
     /// query's one slot for the first failure that explains it.
     pub fn report(&self, report: TaskFailureReport) {
-        let consumer_gone = is_consumer_gone(&report);
+        let consumer_gone = !report.resource_exhausted
+            && report.data_kind.is_none()
+            && consumer_gone_message(&report.message);
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let tx = if consumer_gone {
             waiting
@@ -654,34 +656,43 @@ impl QueryCoordinator {
                 .into_execution_error(format_args!("task {} failed", report.task_id))
         };
         let attempt = async {
-            tokio::select! {
+            let loss = watch_workers(&self.node_registry, &worker_ids, WORKER_WATCH_INTERVAL);
+            let cause = first_task_failure(task_failed);
+            tokio::pin!(run, loss, cause);
+            let (fallback, root_pending) = tokio::select! {
                 biased;
                 // Prefer a known loss to the stream error it caused.
-                lost = watch_workers(&self.node_registry, &worker_ids, WORKER_WATCH_INTERVAL) => {
-                    Err(lost_worker_error(&lost))
-                }
-                result = run => result,
-                // A completed result wins over a late failure in the same poll.
-                report = first_task_failure(task_failed) => Err(task_error(report)),
-            }
-        };
-        let (batches, rows) = {
-            tokio::pin!(attempt);
+                lost = &mut loss => return Err(lost_worker_error(&lost)),
+                result = &mut run => match result {
+                    // Even a completed root cannot make a truncated partition safe.
+                    Ok(output) => match task_failure_watch.consumer_gone.try_recv() {
+                        Ok(report) => (task_error(report), false),
+                        Err(_) => return Ok(output),
+                    },
+                    Err(e) if is_consumer_gone(&e) => (e, false),
+                    Err(e) => return Err(e),
+                },
+                report = &mut cause => return Err(task_error(report)),
+                Ok(report) = &mut task_failure_watch.consumer_gone => (task_error(report), true),
+            };
+
+            // Either the stream or a report can carry the same dropped reader.
+            // Keep one grace period for the reader's own failure and worker loss,
+            // even if the root finishes or repeats the symptom in the meantime.
             tokio::select! {
                 biased;
-                result = &mut attempt => result,
-                Ok(report) = &mut task_failure_watch.consumer_gone => {
-                    // Keep polling the same root stream, liveness watch and task
-                    // reports. Once a must-drain partition was truncated, even
-                    // a successful root cannot make the result safe to return.
-                    match tokio::time::timeout(CONSUMER_GONE_GRACE, attempt).await {
-                        Ok(Err(cause)) => Err(cause),
-                        _ => Err(task_error(report)),
-                    }
-                }
+                lost = loss => Err(lost_worker_error(&lost)),
+                report = cause => Err(task_error(report)),
+                Some(e) = async {
+                    run.await.err().filter(|e| !is_consumer_gone(e))
+                }, if root_pending => Err(e),
+                Some(e) = probe_after_consumer_gone(&workers, &self.node_registry) => Err(e),
+                _ = tokio::time::sleep(CONSUMER_GONE_GRACE) => Err(fallback),
             }
-        }
-        .map_err(|e| attribute_worker_failure(e, &workers, &self.node_registry))?;
+        };
+        let (batches, rows) = attempt
+            .await
+            .map_err(|e| attribute_worker_failure(e, &workers, &self.node_registry))?;
 
         tracing::info!(
             query_id = %query_id,
@@ -824,6 +835,36 @@ const WORKER_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 /// Allow for exchange reopens (100 + 200 + 400 ms) and a liveness poll.
 const CONSUMER_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The worker reporting a dropped reader can be healthy. Check this attempt's
+/// workers on fresh connections, leaving time for a slow peer within the grace.
+async fn probe_after_consumer_gone(
+    workers: &[arneb_scheduler::WorkerInfo],
+    registry: &NodeRegistry,
+) -> Option<ExecutionError> {
+    let probes = workers.iter().map(|worker| async move {
+        let address = flight_address(&worker.address);
+        let error = arneb_rpc::ping(&address, CONSUMER_GONE_GRACE / 2)
+            .await
+            .err()?;
+        // A timeout can mean a busy worker, and an RPC error is an answer.
+        error
+            .starts_with("failed to connect to ")
+            .then_some((worker, address, error))
+    });
+    // Exclude every failed peer before a retry can schedule the next attempt.
+    let results = futures::future::join_all(probes).await;
+    let mut lost = None;
+    for (worker, address, error) in results.into_iter().flatten() {
+        registry.mark_dead(&worker.worker_id, &error);
+        lost.get_or_insert_with(|| ExecutionError::WorkerLost {
+            worker_id: worker.worker_id.clone(),
+            address,
+            reason: format!("unreachable: {error}"),
+        });
+    }
+    lost
+}
+
 /// Resolves once one of `worker_ids` is lost (marked dead or past its
 /// heartbeat deadline); pending forever otherwise.
 async fn watch_workers(
@@ -876,11 +917,10 @@ fn attribute_worker_failure(
     workers: &[arneb_scheduler::WorkerInfo],
     registry: &arneb_scheduler::NodeRegistry,
 ) -> ExecutionError {
-    if matches!(err, ExecutionError::WorkerLost { .. }) {
+    let ExecutionError::InvalidOperation(message) = &err else {
         return err;
-    }
-    let message = err.to_string();
-    if !is_transport_failure(&message) {
+    };
+    if consumer_gone_message(message) || !is_transport_failure(message) {
         return err;
     }
     // Errors nest outermost first ("stream from worker-1 failed: … stream
@@ -902,7 +942,7 @@ fn attribute_worker_failure(
     ExecutionError::WorkerLost {
         worker_id: worker.worker_id.clone(),
         address,
-        reason: format!("failed: {message}"),
+        reason: format!("failed: {err}"),
     }
 }
 
@@ -3290,8 +3330,9 @@ mod explain_on_a_cluster {
     use arneb_connectors::memory::{
         MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable,
     };
-    use arneb_connectors::ConnectorRegistry;
+    use arneb_connectors::{ConnectorFactory, ConnectorRegistry};
     use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use arneb_execution::{DataSource, InMemoryDataSource, ScanContext};
     use arrow::array::{Array, Int64Array, StringArray};
     use arrow::datatypes::{DataType as ArrowType, Field, Schema};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3398,6 +3439,38 @@ mod explain_on_a_cluster {
             }
         }
 
+        /// Two workers, the first one on a runtime of its own, so that it can
+        /// be killed: dropping the runtime closes its connections, as the end
+        /// of its process does. `second` is the memory connector of the other.
+        async fn with_a_mortal_worker(
+            second: impl FnOnce(Arc<dyn ConnectorFactory>) -> Arc<dyn ConnectorFactory>,
+        ) -> (Self, Mortal) {
+            let (cm, registry) = catalogs(1000);
+            let tasks = Arc::new(AtomicUsize::new(0));
+            let nodes = NodeRegistry::new(30);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let address = runtime
+                .spawn(worker(cm.clone(), registry.clone(), tasks.clone()))
+                .await
+                .unwrap();
+            nodes.heartbeat("worker-1".into(), address.clone(), 256);
+            let theirs = ConnectorRegistry::new();
+            theirs.register("memory", second(registry.get("memory").unwrap()));
+            let other = worker(cm.clone(), Arc::new(theirs), tasks.clone()).await;
+            nodes.heartbeat("worker-2".into(), other, 256);
+            let cluster = Self {
+                cm,
+                registry,
+                coordinator: QueryCoordinator::new(nodes, DynamicFilterServiceRegistry::new()),
+                tasks,
+            };
+            (cluster, Mortal { runtime, address })
+        }
+
         async fn run(&self, sql: &str) -> Result<Vec<RecordBatch>, ArnebError> {
             let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::new());
             arneb_engine::execute_query(
@@ -3432,6 +3505,94 @@ mod explain_on_a_cluster {
 
         fn tasks(&self) -> usize {
             self.tasks.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Mortal {
+        runtime: tokio::runtime::Runtime,
+        address: String,
+    }
+
+    impl Mortal {
+        /// Returns once the worker refuses connections.
+        async fn kill(self) {
+            self.runtime.shutdown_background();
+            let address = self.address.strip_prefix("http://").unwrap();
+            while tokio::net::TcpStream::connect(address).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// A connector for the second worker whose first scan fails with `message`,
+    /// once it is told to.
+    #[derive(Debug)]
+    struct FailsOnce {
+        tables: Arc<dyn ConnectorFactory>,
+        message: &'static str,
+        fail: Arc<tokio::sync::Notify>,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ConnectorFactory for FailsOnce {
+        fn name(&self) -> &str {
+            "memory"
+        }
+
+        async fn create_data_source(
+            &self,
+            table: &arneb_common::types::TableReference,
+            schema: &[arneb_common::types::ColumnInfo],
+            properties: &HashMap<String, String>,
+        ) -> Result<Arc<dyn DataSource>, arneb_common::error::ConnectorError> {
+            let rows = self
+                .tables
+                .create_data_source(table, schema, properties)
+                .await?;
+            Ok(Arc::new(FailingRows {
+                rows,
+                message: self.message,
+                fail: self.fail.clone(),
+                failed: self.failed.clone(),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingRows {
+        rows: Arc<dyn DataSource>,
+        message: &'static str,
+        fail: Arc<tokio::sync::Notify>,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl DataSource for FailingRows {
+        fn schema(&self) -> Vec<arneb_common::types::ColumnInfo> {
+            self.rows.schema()
+        }
+
+        /// Two splits, so that each worker reads one, whichever it is. The
+        /// second one has no rows.
+        fn partition_count(&self) -> usize {
+            2
+        }
+
+        async fn scan(
+            &self,
+            ctx: &ScanContext,
+            partition: usize,
+        ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
+            if !self.failed.swap(true, Ordering::SeqCst) {
+                self.fail.notified().await;
+                return Err(ExecutionError::InvalidOperation(self.message.into()));
+            }
+            if partition == 0 {
+                self.rows.scan(ctx, 0).await
+            } else {
+                InMemoryDataSource::empty(self.schema()).scan(ctx, 0).await
+            }
         }
     }
 
@@ -3684,6 +3845,136 @@ mod explain_on_a_cluster {
         let (result, ..) = run_through(None, events).await;
         let message = result.unwrap_err().to_string();
         assert!(message.contains("division by zero"), "{message}");
+    }
+
+    fn lost(result: &Result<(), ArnebError>) -> Option<&str> {
+        match result {
+            Err(ArnebError::Execution(ExecutionError::WorkerLost { worker_id, .. })) => {
+                Some(worker_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Nothing tells the coordinator that the reader was on a worker that is
+    /// gone: its last heartbeat is recent, and no other task was connected to
+    /// it. The coordinator finds out by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_leads_to_the_lost_worker_without_another_sign() {
+        for message in CONSUMER_GONE {
+            for retry in [None, Some(QueryRetry::new(1))] {
+                let (mut cluster, mortal) = Cluster::with_a_mortal_worker(|tables| tables).await;
+                cluster.coordinator.retry = retry;
+                let (pushed, first_push) = tokio::sync::oneshot::channel();
+                let mut sink = SlowSink {
+                    stuck: true,
+                    pushed: Some(pushed),
+                    ..Default::default()
+                };
+                let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    let happen = async {
+                        first_push.await.unwrap();
+                        mortal.kill().await;
+                        let failures = &cluster.coordinator.task_failures;
+                        let query = *failures.waiting.lock().unwrap().keys().next().unwrap();
+                        failures.report(arneb_rpc::TaskFailureReport::new(
+                            query,
+                            "q.0.0",
+                            &message.into(),
+                        ));
+                    };
+                    let run = cluster.run_into("SELECT k, v FROM t", &mut sink);
+                    tokio::join!(run, happen).0
+                })
+                .await
+                .expect("the query did not end");
+                if retry.is_some() {
+                    result.unwrap();
+                    assert_eq!(sink.rows, 1000);
+                } else {
+                    assert_eq!(lost(&result), Some("worker-1"), "{result:?}");
+                }
+                let alive = cluster.coordinator.node_registry.alive_workers();
+                assert_eq!(alive.len(), 1, "{alive:?}");
+            }
+        }
+    }
+
+    /// Runs a query whose rows from worker-1 have all arrived when a task on
+    /// worker-2 fails with `message`, which ends the query's own stream.
+    async fn fail_the_stream(
+        message: &'static str,
+        kill: bool,
+        retry: Option<QueryRetry>,
+    ) -> (Result<(), ArnebError>, usize, usize, std::time::Duration) {
+        let fail = Arc::new(tokio::sync::Notify::new());
+        let (mut cluster, mortal) = Cluster::with_a_mortal_worker(|tables| {
+            Arc::new(FailsOnce {
+                tables,
+                message,
+                fail: fail.clone(),
+                failed: Default::default(),
+            })
+        })
+        .await;
+        cluster.coordinator.retry = retry;
+        let mut sink = SlowSink::default();
+        let mut mortal = Some(mortal);
+        let mut failed = std::time::Instant::now();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let happen = async {
+                while cluster.tasks() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if kill {
+                    mortal.take().unwrap().kill().await;
+                }
+                failed = std::time::Instant::now();
+                fail.notify_one();
+            };
+            let run = cluster.run_into("SELECT k, v FROM t", &mut sink);
+            tokio::join!(run, happen).0
+        })
+        .await
+        .expect("the query did not end");
+        let took = failed.elapsed();
+        if let Some(mortal) = mortal {
+            mortal.kill().await;
+        }
+        let alive = cluster.coordinator.node_registry.alive_workers().len();
+        (result, sink.rows, alive, took)
+    }
+
+    /// The dropped reader also fails the task that read from the task which
+    /// noticed it, and so on up to the query's own stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_in_the_stream_leads_to_the_lost_worker() {
+        let (result, _, alive, _) = fail_the_stream(CONSUMER_GONE[1], true, None).await;
+        assert_eq!(lost(&result), Some("worker-1"), "{result:?}");
+        assert_eq!(alive, 1);
+
+        let retry = Some(QueryRetry::new(1));
+        let (result, rows, ..) = fail_the_stream(CONSUMER_GONE[0], true, retry).await;
+        result.unwrap();
+        assert_eq!(rows, 1000);
+    }
+
+    /// Without a lost worker the error stays what it was, and a worker that
+    /// answers stays in the cluster. An error that has its own reason does
+    /// not become a lost worker because one happens to be gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_error_of_the_stream_without_a_lost_worker_stays() {
+        let retry = Some(QueryRetry::new(1));
+        let (result, _, alive, took) = fail_the_stream(CONSUMER_GONE[1], false, retry).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("consumer dropped receiver"), "{message}");
+        assert_eq!(alive, 2);
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+
+        let (result, ..) = fail_the_stream("the file is damaged", true, retry).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("the file is damaged"), "{message}");
     }
 
     fn text(batches: &[RecordBatch]) -> String {

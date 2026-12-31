@@ -948,9 +948,14 @@ fn param_literal(
             }
         });
     }
-    let Some(value) = get!(String, &Type::TEXT) else {
+    // Not `portal.parameter::<String>`: it reads the text as the inside of a SQL
+    // literal and turns `''` into `'`.
+    let Some(raw) = portal.parameters[i].as_deref() else {
         return Ok(None);
     };
+    let value = std::str::from_utf8(raw)
+        .map_err(|e| parameter_error("22021", format!("parameter ${}: {e}", i + 1)))?
+        .to_owned();
 
     let text = value.trim();
 

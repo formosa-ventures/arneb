@@ -30,6 +30,8 @@ SELECT * FROM read_parquet('data/events/*.parquet', union_by_name => true);
   `.ndjson` / `.jsonl`. Otherwise use `read_parquet`, `read_csv` or
   `read_json`.
 - When files in a glob have different columns, add `union_by_name => true`.
+- When a CSV column needs another type than the inferred one, add
+  `types => 'zip VARCHAR, price DECIMAL(10,2)'` to `read_csv`.
   Without it, Parquet and CSV fail with an error naming both files, and JSON
   silently drops keys the first file doesn't have.
 - `s3://`, `gs://` and `az://` URIs are refused by this plugin's server.

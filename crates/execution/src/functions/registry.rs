@@ -303,6 +303,7 @@ mod tests {
             timezone: None,
         };
         let s = DataType::Utf8;
+        let b = DataType::Binary;
         let i = DataType::Int64;
         let i32t = DataType::Int32;
         let f = DataType::Float64;
@@ -337,6 +338,16 @@ mod tests {
             ("starts_with", vec![s.clone(), s.clone()]),
             ("strpos", vec![s.clone(), s.clone()]),
             ("reverse", vec![s.clone()]),
+            ("reverse", vec![b.clone()]),
+            ("substring", vec![b.clone(), i.clone()]),
+            ("substr", vec![b.clone(), i.clone(), i.clone()]),
+            ("lpad", vec![b.clone(), i.clone(), b.clone()]),
+            ("rpad", vec![b.clone(), i.clone(), b.clone()]),
+            ("concat", vec![b.clone(), b.clone()]),
+            ("concat", vec![DataType::Null, b.clone()]),
+            ("concat", vec![b.clone(), s.clone()]),
+            ("concat", vec![DataType::Null, DataType::Null]),
+            ("length", vec![b.clone()]),
             ("lpad", vec![s.clone(), i.clone(), s.clone()]),
             ("rpad", vec![s.clone(), i.clone(), s.clone()]),
             ("chr", vec![i.clone()]),

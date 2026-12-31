@@ -20,6 +20,7 @@ use arneb_connectors::storage::StorageRegistry;
 
 use crate::datasource::load_metadata;
 use crate::metadata::{IcebergSchema, Snapshot, TableMetadata};
+use crate::metadata_tables::{MetadataTable, MetadataTableProvider, METADATA_TABLE_PROP};
 
 /// HMS parameter (and table property) naming the table format.
 pub const TABLE_TYPE_PARAM: &str = "table_type";
@@ -64,6 +65,23 @@ impl IcebergTableProvider {
     pub fn with_canonical_name(mut self, schema: String, table: String) -> Self {
         self.canonical_name = Some((schema, table));
         self
+    }
+
+    /// The table itself, or its metadata table `which`.
+    pub fn or_metadata_table(self, which: Option<MetadataTable>) -> Arc<dyn TableProvider> {
+        let Some(table) = which else {
+            return Arc::new(self);
+        };
+        Arc::new(MetadataTableProvider {
+            table,
+            properties: HashMap::from([
+                (TABLE_TYPE_PARAM.to_string(), "ICEBERG".to_string()),
+                (METADATA_LOCATION_PARAM.to_string(), self.location),
+                (METADATA_TABLE_PROP.to_string(), table.name().to_string()),
+            ]),
+            metadata: self.metadata,
+            canonical_name: self.canonical_name,
+        })
     }
 
     /// Resolve an Iceberg table from its HMS table parameters.

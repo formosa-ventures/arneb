@@ -359,6 +359,44 @@ async fn missing_location_is_distinct_from_a_missing_table() {
 }
 
 #[tokio::test]
+async fn planning_uses_the_scan_snapshot_even_when_statistics_fail() {
+    let (client, requests) = mock(vec![
+        (200, json!({"Database": {"Name": "db"}})),
+        (
+            200,
+            json!({"Table": {
+                "Name": "t", "DatabaseName": "db",
+                "StorageDescriptor": {
+                    "Location": "s3://b/t",
+                    "Columns": [{"Name": "id", "Type": "bigint"}]
+                },
+                "Parameters": {"numRows": "27"}
+            }}),
+        ),
+        (500, json!({"__type": "InternalServiceException"})),
+    ]);
+
+    let catalog = HiveCatalogProvider::new(Arc::new(client), Arc::new(StorageRegistry::new()));
+    let manager = arneb_catalog::CatalogManager::new("lake", "db");
+    manager.register_catalog("lake", Arc::new(catalog));
+
+    let planner = arneb_planner::QueryPlanner::new(&manager);
+    let stmt = arneb_sql_parser::parse("SELECT id FROM lake.db.t").unwrap();
+    let (_, ctx) = planner.plan_statement_with_context(&stmt).await.unwrap();
+    let table = arneb_common::types::TableReference {
+        catalog: Some("lake".into()),
+        schema: Some("db".into()),
+        table: "t".into(),
+    };
+    assert_eq!(ctx.catalog_stats.get(&table).unwrap().row_count, Some(27));
+    assert_eq!(requests.lock().unwrap().len(), 3);
+
+    let next = arneb_sql_parser::parse("SELECT 1").unwrap();
+    let (_, ctx) = planner.plan_statement_with_context(&next).await.unwrap();
+    assert!(ctx.catalog_stats.is_empty());
+}
+
+#[tokio::test]
 async fn missing_partition_location_is_a_table_error() {
     for partition in [
         json!({"Values": ["1"]}),

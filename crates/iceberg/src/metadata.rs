@@ -5,6 +5,7 @@
 //! snapshots, and table properties. Unknown fields are ignored so newer
 //! writers that add fields keep working.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -475,19 +476,9 @@ impl TableMetadata {
     /// Parse metadata JSON bytes. Transparently gunzips
     /// `*.gz.metadata.json` files (detected by the gzip magic bytes).
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectorError> {
-        let owned;
-        let json_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(bytes)
-                .read_to_end(&mut out)
-                .map_err(|e| bad(&format!("gunzip metadata: {e}")))?;
-            owned = out;
-            &owned[..]
-        } else {
-            bytes
-        };
+        let json = gunzipped(bytes)?;
         let raw: RawMetadata =
-            serde_json::from_slice(json_bytes).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
+            serde_json::from_slice(&json).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
 
         match raw.format_version {
             None => return Err(bad("missing 'format-version'")),
@@ -645,6 +636,18 @@ fn bad(msg: &str) -> ConnectorError {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The JSON in a metadata file, which may be gzipped.
+pub(crate) fn gunzipped(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ConnectorError> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(bytes.into());
+    }
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .map_err(|e| bad(&format!("gunzip metadata: {e}")))?;
+    Ok(out.into())
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

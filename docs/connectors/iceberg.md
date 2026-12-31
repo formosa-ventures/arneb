@@ -9,9 +9,9 @@ engine (Trino, Spark, Flink) writes, in place. It finds them through:
   `iceberg.catalog.type=rest` in Trino.
 
 Reads use the table's **current snapshot**, or [an earlier one](#time-travel) if
-the query asks for it. Tables in a REST catalog can also take [`INSERT` and
-`CREATE TABLE AS SELECT`](#writing), if you turn that on. Everything else is
-read-only.
+the query asks for it. [Writes](#writing) are off until you turn them on for a
+catalog: a REST catalog takes `INSERT`, `CREATE TABLE` and `DROP TABLE`, a Hive
+Metastore `INSERT`.
 
 ## Hive Metastore
 
@@ -121,6 +121,32 @@ The storage credentials need to create, list and delete objects under the
 table's location, and the catalog's credential needs to be allowed to change
 the table. [Access rules](/guide/configuration) and read-only API tokens apply
 as for any other write. `DELETE` and views are refused.
+
+### Tables in a Hive Metastore
+
+A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO` its
+Iceberg tables works as described here. Plain Hive tables stay read-only, and
+`CREATE TABLE` and `DROP TABLE` are refused.
+
+A Hive Metastore only knows where a table's metadata file is, so writers have to
+keep out of each other's way themselves. Arneb does it as Trino and Spark do,
+and can share tables with them:
+
+- It takes the table's **exclusive lock** in HMS for the commit, not while it
+  writes the rows. If another writer holds the lock for more than a minute, the
+  statement fails and has written nothing.
+- It changes the table **only if nobody else has** since. HMS checks that from
+  2.3.10 and 4.0.0-beta-1 on ([HIVE-26882](https://issues.apache.org/jira/browse/HIVE-26882)).
+- A table with the property `engine.hive.lock-enabled` = `false` is not locked,
+  which leaves only that check. **Do not set it with an older HMS**: writers
+  could then overwrite each other's rows. An HMS on MySQL or MariaDB also needs
+  [HIVE-28121](https://issues.apache.org/jira/browse/HIVE-28121).
+- If other writers do not lock, because of
+  `iceberg.hive-catalog.locking-enabled=false` in Trino or
+  `iceberg.engine.hive.lock-enabled=false` in Spark, the same goes for them.
+
+Tested with Hive 4.2.1 and Trino 484, both writing the same tables at once, with
+and without the lock.
 
 ### Catalogs it was tested with
 
@@ -390,7 +416,8 @@ filters on a field do not skip files. See
 | Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
-| Writes to tables in a Hive Metastore | ❌ Read-only |
+| `INSERT` into tables in a Hive Metastore | ✅ Off by default, see [Tables in a Hive Metastore](#tables-in-a-hive-metastore) |
+| `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
 | `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
 | Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |

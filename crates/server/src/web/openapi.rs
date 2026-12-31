@@ -218,7 +218,7 @@ fn schemas() -> Value {
             "warehouse": string(),
             "oauth2_server_uri": string(),
             "oauth2_scope": string(),
-            "writes_enabled": doc(boolean(), "`iceberg`: allow writes to the catalog's tables (default `false`)."),
+            "writes_enabled": doc(boolean(), "`iceberg` and `hive`: allow writes to the catalog's Iceberg tables (default `false`)."),
             "default_schema": string(),
             "storage": {"type": "object"},
             "connection_url": string(),

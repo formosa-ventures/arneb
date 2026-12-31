@@ -63,5 +63,5 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 10. Hive Metastore
 
-- [ ] 10.1 Find out how Trino and Spark guard HMS commits; choose lock or conditional alter
-- [ ] 10.2 Metadata JSON writer that keeps unknown fields; commit; concurrent writes with Trino
+- [x] 10.1 Find out how Trino and Spark guard HMS commits; choose lock or conditional alter (both, see D11)
+- [x] 10.2 Metadata JSON writer that keeps unknown fields; commit; concurrent writes with Trino

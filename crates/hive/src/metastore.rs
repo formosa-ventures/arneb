@@ -1,0 +1,111 @@
+//! Metadata shared by the Hive metastore adapters.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use async_trait::async_trait;
+use tracing::warn;
+
+use arneb_catalog::ColumnStatistics;
+use arneb_common::error::ConnectorError;
+use arneb_common::types::ColumnInfo;
+
+use crate::datasource::HivePartition;
+use crate::hive_type_to_data_type;
+
+/// Extracted metadata for a single Hive table.
+#[derive(Debug, Clone)]
+pub struct HiveTableMeta {
+    /// Stored database name used for access checks.
+    pub db_name: String,
+    /// Stored table name used for access checks.
+    pub table_name: String,
+    /// Columns with their Arneb data types.
+    pub columns: Vec<ColumnInfo>,
+    /// HDFS / S3 / object-store location from the storage descriptor.
+    pub location: String,
+    /// Input format class (e.g. `org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat`).
+    pub input_format: String,
+    /// SerDe class from the storage descriptor (e.g.
+    /// `org.apache.hadoop.hive.ql.io.orc.OrcSerde`).
+    pub serde_lib: String,
+    /// Partition key columns (`PARTITIONED BY`), in declaration order.
+    /// The partitions themselves (values and locations) are fetched
+    /// separately with [`Metastore::get_partitions`].
+    pub partition_columns: Vec<ColumnInfo>,
+    /// Approximate row count, parsed from `Table.parameters["numRows"]`
+    /// when the metastore provides a valid count.
+    pub row_count: Option<u64>,
+    /// Total on-disk byte size, from `Table.parameters["totalSize"]`.
+    pub size_bytes: Option<u64>,
+    /// Optional column statistics used for selectivity estimates.
+    pub column_stats: HashMap<String, ColumnStatistics>,
+    /// Raw metastore parameters (e.g. `table_type=ICEBERG`,
+    /// `metadata_location=...` for Iceberg tables).
+    pub parameters: HashMap<String, String>,
+}
+
+/// Metadata operations used by Hive catalogs. Hidden objects read as missing,
+/// while service failures return [`ConnectorError::ConnectionFailed`].
+#[async_trait]
+pub trait Metastore: fmt::Debug + Send + Sync {
+    /// List visible databases.
+    async fn get_all_databases(&self) -> Result<Vec<String>, ConnectorError>;
+
+    /// Resolve the stored name used for access checks, or return `None` if missing or hidden.
+    async fn resolve_database(&self, name: &str) -> Result<Option<String>, ConnectorError>;
+
+    /// List visible tables in a database.
+    async fn get_all_tables(&self, db: &str) -> Result<Vec<String>, ConnectorError>;
+
+    /// Fetch a table including its stored database and table names.
+    async fn get_table(&self, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError>;
+
+    /// Fetch registered partition values and locations.
+    async fn get_partitions(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<Vec<HivePartition>, ConnectorError>;
+
+    /// Fetch optional planner statistics.
+    async fn get_table_column_stats(
+        &self,
+        db: &str,
+        table: &str,
+        columns: &[ColumnInfo],
+    ) -> Result<HashMap<String, ColumnStatistics>, ConnectorError>;
+}
+
+/// Pull `numRows` and `totalSize` out of a Hive `Table.parameters` map.
+/// Both are strings. Missing or non-numeric values yield `None`.
+pub(crate) fn extract_table_stats(
+    parameters: &HashMap<String, String>,
+) -> (Option<u64>, Option<u64>) {
+    let stat = |key: &str| {
+        parameters
+            .get(key)
+            .and_then(|value: &String| value.parse().ok())
+    };
+
+    (stat("numRows"), stat("totalSize"))
+}
+
+pub(crate) fn hive_column(
+    name: String,
+    hive_type: &str,
+    db: &str,
+    table: &str,
+) -> Option<ColumnInfo> {
+    match hive_type_to_data_type(hive_type) {
+        Ok(data_type) => Some(ColumnInfo {
+            name,
+            data_type,
+            nullable: true,
+        }),
+        Err(e) => {
+            warn!("skipping column {db}.{table}.{name} with unsupported type '{hive_type}': {e}");
+            None
+        }
+    }
+}

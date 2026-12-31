@@ -212,7 +212,7 @@ fn schemas() -> Value {
             every answer; in a `PUT`, a field left as `\"<redacted>\"` keeps the stored secret.",
         "properties": {
             "name": doc(string(), "1-63 characters of `a-z 0-9 _`, starting with a letter (create)."),
-            "type": doc(string(), "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`)."),
+            "type": doc(string(), "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka`, `mongodb`, `elasticsearch` or `opensearch` (need `connection_url`)."),
             "metastore_uri": string(),
             "uri": doc(string(), "`iceberg`: base URL of the REST catalog, without `/v1`."),
             "warehouse": string(),

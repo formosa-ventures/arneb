@@ -814,7 +814,7 @@ export interface components {
             ssl_root_cert?: string;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
-            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`). */
+            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka`, `mongodb`, `elasticsearch` or `opensearch` (need `connection_url`). */
             type: string;
             /** @description `iceberg`: base URL of the REST catalog, without `/v1`. */
             uri?: string;

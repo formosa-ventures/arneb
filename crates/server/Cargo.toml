@@ -49,6 +49,7 @@ arneb-sqlserver = { path = "../sqlserver" }
 arneb-clickhouse = { path = "../clickhouse" }
 arneb-kafka = { path = "../kafka" }
 arneb-mongodb = { path = "../mongodb" }
+arneb-elasticsearch = { path = "../elasticsearch" }
 arrow = { workspace = true, features = ["prettyprint"] }
 arrow-csv = { workspace = true }
 arrow-json = { workspace = true }

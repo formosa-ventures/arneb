@@ -53,11 +53,12 @@ partitions), [Iceberg](/connectors/iceberg) tables through the same
 metastore or a REST catalog, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
 and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
-aggregate, TopN and (off by default) join pushdown, and
+aggregate, TopN and (off by default) join pushdown,
 [ClickHouse](/connectors/clickhouse) and [SQL Server](/connectors/sqlserver)
-catalogs with filter pushdown, and
-[Kafka](/connectors/kafka) topics and [MongoDB](/connectors/mongodb)
-collections — joined in one statement.
+catalogs with filter pushdown,
+[Elasticsearch and OpenSearch](/connectors/elasticsearch) indices with filter
+pushdown, and [Kafka](/connectors/kafka) topics and
+[MongoDB](/connectors/mongodb) collections — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -102,6 +103,7 @@ an audit record
 | SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
 | Kafka | Topics | Read-only; text, JSON and Avro messages (with a schema registry). See [Kafka](/connectors/kafka) |
 | MongoDB | Collections and views | Read-only, with filter pushdown and parallel `_id`-range reads. See [MongoDB](/connectors/mongodb) |
+| Elasticsearch 7.10+, OpenSearch | Indices, aliases, data streams | Read-only, with filter pushdown and parallel slices. See [Elasticsearch and OpenSearch](/connectors/elasticsearch) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status

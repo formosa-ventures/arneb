@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster or a MongoDB deployment:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster, a MongoDB deployment, or an Elasticsearch or OpenSearch cluster:
 
 ```toml
 [[catalogs]]
@@ -668,7 +668,7 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"` or `"mongodb"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"`, `"mongodb"`, `"elasticsearch"` or `"opensearch"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
 
@@ -736,6 +736,13 @@ A MongoDB catalog takes `connection_url` (`mongodb://host:27017[,host...]` or
 `password`, `ssl_root_cert`, `schema_sample_size`, `split_min_rows`,
 `max_splits`, `max_connections`, `connect_timeout_secs` and
 `domain_compaction_threshold`. See [MongoDB](/connectors/mongodb).
+
+An Elasticsearch or OpenSearch catalog takes `connection_url`
+(`http://host:9200` or `https://host:9200`, without credentials), `user` and
+`password` (or an API key in `password` alone), `ssl_root_cert`,
+`split_min_rows`, `max_splits`, `max_connections`, `connect_timeout_secs`,
+`pool_wait_timeout_secs` and `domain_compaction_threshold`. See
+[Elasticsearch and OpenSearch](/connectors/elasticsearch).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

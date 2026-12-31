@@ -134,6 +134,13 @@ jobs:
         run: |
           docker compose up -d --wait mongodb
           echo "ARNEB_TEST_MONGODB_URL=mongodb://127.0.0.1:27018" >> "$GITHUB_ENV"
+      # The same for the Elasticsearch connector, whose tests write their own
+      # indices.
+      - name: Start Elasticsearch and OpenSearch
+        run: |
+          docker compose up -d --wait elasticsearch opensearch
+          echo "ARNEB_TEST_ELASTICSEARCH_URL=http://127.0.0.1:9200" >> "$GITHUB_ENV"
+          echo "ARNEB_TEST_OPENSEARCH_URL=http://127.0.0.1:9201" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
 

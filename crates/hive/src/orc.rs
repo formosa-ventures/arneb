@@ -205,7 +205,7 @@ pub(crate) struct OrcScan<'a> {
     /// Table data columns (HMS order, partition columns excluded).
     pub data_columns: &'a [ColumnInfo],
     /// Original positions in the metastore, used only for positional files.
-    pub data_ordinals: &'a [usize],
+    pub data_ordinals: Option<&'a [usize]>,
     /// Output columns as table column indices; indices at or past
     /// `data_columns.len()` are partition columns.
     pub projection: &'a [usize],
@@ -260,8 +260,7 @@ pub(crate) async fn scan(s: OrcScan<'_>) -> Result<SendableRecordBatchStream, Ex
             .any(|c| by_name.contains_key(&lower(&c.name)));
     let file_pos_of = |table_idx: usize| -> Option<usize> {
         if positional {
-            let ordinal = s.data_ordinals[table_idx];
-            (ordinal < file_cols.len()).then_some(ordinal)
+            crate::datasource::positional_column(s.data_ordinals, table_idx, file_cols.len())
         } else {
             by_name
                 .get(&lower(&s.data_columns[table_idx].name))

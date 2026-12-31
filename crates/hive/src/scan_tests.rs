@@ -342,7 +342,7 @@ async fn orc_row_slices_longer_than_a_batch_are_read_exactly() {
             store: &store,
             path: &path,
             data_columns: &columns,
-            data_ordinals: &[0],
+            data_ordinals: None,
             projection: &[0],
             partition_values: &[],
             output_schema: schema.clone(),
@@ -414,7 +414,8 @@ async fn partition_format_overrides_the_table_format() {
 
     let first = partition(&["1"], "s3://lake/w/a");
     let mut second = partition(&["2"], "s3://lake/w/b");
-    second.format = HiveFileFormat::partition_format(None, Some(ORC_SERDE)).unwrap();
+    second.format = HiveFileFormat::declared_format(None, Some(ORC_SERDE)).unwrap();
+
     let table = HiveTableProvider::new(
         vec![col("id", DataType::Int32)],
         "s3://lake/w".into(),
@@ -432,12 +433,17 @@ async fn partition_format_overrides_the_table_format() {
 
 #[test]
 fn partition_format_can_be_inherited_but_not_guessed() {
-    assert_eq!(HiveFileFormat::partition_format(None, None).unwrap(), None);
+    assert_eq!(HiveFileFormat::declared_format(None, None).unwrap(), None);
     assert_eq!(
-        HiveFileFormat::partition_format(Some(ORC_INPUT), None).unwrap(),
+        HiveFileFormat::detect(" ", "").unwrap(),
+        HiveFileFormat::Parquet
+    );
+
+    assert_eq!(
+        HiveFileFormat::declared_format(Some(ORC_INPUT), None).unwrap(),
         Some(HiveFileFormat::Orc)
     );
-    assert!(HiveFileFormat::partition_format(Some("TextInputFormat"), None).is_err());
+    assert!(HiveFileFormat::declared_format(Some("TextInputFormat"), None).is_err());
 
     let legacy: HivePartition =
         serde_json::from_str(r#"{"values":["a"],"location":"s3://lake/a"}"#).unwrap();
@@ -808,6 +814,7 @@ async fn positional_scans_keep_the_original_ordinals_after_skipping_a_column() {
             HiveTableProvider::new(schema.clone(), format!("s3://lake/w/{name}"), format.into());
         let mut properties = provider.properties();
         properties.insert(props::DATA_ORDINALS.into(), "[1]".into());
+
         let table = TableReference::table(name);
         let ds = t
             .factory
@@ -816,16 +823,38 @@ async fn positional_scans_keep_the_original_ordinals_after_skipping_a_column() {
             .unwrap();
 
         assert_eq!(scan_rows(&ds, ScanContext::default()).await, ["22"]);
+
         for (_, ctx) in conditions(&[0], 0, "id", ScalarValue::Int32(22)) {
             assert_eq!(scan_rows(&ds, ctx).await, ["22"]);
         }
+    }
+}
 
-        properties.insert(props::DATA_ORDINALS.into(), "[]".into());
-        assert!(t
+#[tokio::test]
+async fn invalid_data_ordinals_are_rejected_before_listing_files() {
+    let t = Table::new();
+    // Listing this directory would report an unsupported ACID layout.
+    t.put("w/acid/delta_0000001_0000001_0000/bucket_00000", vec![])
+        .await;
+
+    let table = TableReference::table("acid");
+    let schema = vec![col("id", DataType::Int32), col("v", DataType::Int32)];
+    let mut properties = orc_table("s3://lake/w/acid", schema.clone()).properties();
+
+    for encoded in ["invalid", "[0]", "[1,1]", "[2,0]"] {
+        properties.insert(props::DATA_ORDINALS.into(), encoded.into());
+
+        let err = t
             .factory
             .create_data_source(&table, &schema, &properties)
             .await
-            .is_err());
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("invalid Hive data ordinals"),
+            "{encoded}: {err}"
+        );
     }
 }
 
@@ -1350,7 +1379,7 @@ async fn nested_columns_are_read_by_field_name() {
             store: &store,
             path: &path,
             data_columns: &columns,
-            data_ordinals: &[0, 1, 2],
+            data_ordinals: None,
             projection: &[0, 1, 2],
             partition_values: &[],
             output_schema: schema.clone(),

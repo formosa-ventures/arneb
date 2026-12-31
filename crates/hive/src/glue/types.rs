@@ -88,6 +88,7 @@ impl Table {
             .unwrap_or_default()
             .into_iter()
             .map(|field: Column| (field.name, field.ty.unwrap_or_default()));
+
         let (columns, data_ordinals) = data_columns(fields, &self.database_name, &self.name);
 
         let partition_columns = if iceberg || delta_location.is_some() {
@@ -135,7 +136,7 @@ impl Partition {
                 ConnectorError::ReadError("Glue partition lacks a storage location".into())
             })?;
 
-        let format = HiveFileFormat::partition_format(
+        let format = HiveFileFormat::declared_format(
             descriptor.input_format.as_deref(),
             descriptor
                 .serde_info

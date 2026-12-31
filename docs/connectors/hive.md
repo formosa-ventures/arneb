@@ -102,7 +102,10 @@ refuses reads as missing (see
 
 ## Storage Formats
 
-The file format comes from the table's storage descriptor:
+Arneb reads the input format and SerDe from the storage descriptor. A
+partition can override its table's format, so one table can contain both
+Parquet and ORC partitions. If neither class is set, a partition inherits
+the table format and a table defaults to Parquet.
 
 | Input format / SerDe | Read as |
 |----------------------|---------|
@@ -113,6 +116,10 @@ The file format comes from the table's storage descriptor:
 Both formats are read-only and share the same file listing, splitting and
 projection. Hidden files and directories (names starting with `.` or `_`, e.g.
 `_SUCCESS`, `.trino-staging/`) are skipped.
+
+In a distributed deployment, upgrade workers before the coordinator.
+Workers need to understand compressed partition lists, per-partition formats
+and the original column positions used when a data column is skipped.
 
 ### Parquet
 
@@ -148,17 +155,12 @@ Partition key columns follow the data columns (`SELECT *` order, as in Hive and
 Trino). As in Trino and Hive, a partitioned table reads exactly the partitions
 registered in the metastore, each at its own location:
 
-- The partitions (values and locations) are fetched from the metastore when the query is
-  planned and travel with the plan to workers. Large partition lists (64 KiB
+- The coordinator fetches partition values, locations and formats from the
+  metastore and sends them to workers in the plan. Large lists (64 KiB
   or more as JSON) are compressed with Zstandard if this reduces their
   encoded size. A scan rejects a partition list whose JSON exceeds 64 MiB
   after decompression. The same limit applies to plain JSON. This bounds
   the decode buffer per scan, not the total memory used by the query.
-  Upgrade workers before the coordinator so all workers can decode the list.
-- A partition can override the table format through its input format or
-  SerDe. A table can contain both Parquet and ORC partitions. Partitions
-  without a format inherit the table format. Upgrade workers first so
-  they can read the per-partition format in the plan.
 - A partition registered at a custom location, even outside the table directory
   or in another bucket (`ALTER TABLE ... ADD PARTITION ... LOCATION`), is read.
 - Directories under the table location that are not registered partitions (files
@@ -198,13 +200,14 @@ have several splits. Partitions removed before listing contribute no splits.
 Hive ACID (transactional) tables are rejected with a clear error rather than
 misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
+
 A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
-table is loaded.
-Glue data columns without a type are also skipped. For files with positional
-names such as `_col0`, skipped columns still occupy their original positions.
-Upgrade workers before the coordinator to preserve this mapping in scans. A partition key with a
-missing or unsupported type makes the table unreadable. Arneb never
-falls back to scanning the table root by dropping a key.
+table is loaded. Glue data columns without a type are also skipped. If all
+file columns have positional names such as `_col0` and none matches a table
+column by name, skipped columns still occupy their original positions.
+
+A partition key with a missing or unsupported type makes the table
+unreadable. Arneb never drops a key to scan the table root.
 
 ## Nested Columns
 

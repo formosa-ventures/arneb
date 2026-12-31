@@ -347,17 +347,17 @@ impl HmsClient {
                 )));
             }
         };
+
         partitions
             .into_iter()
             .map(|partition: hive_metastore::Partition| {
                 let descriptor = partition.sd.unwrap_or_default();
+                let serde_lib = descriptor
+                    .serde_info
+                    .as_ref()
+                    .and_then(|info: &hive_metastore::SerDeInfo| info.serialization_lib.as_deref());
                 let format =
-                    HiveFileFormat::partition_format(
-                        descriptor.input_format.as_deref(),
-                        descriptor.serde_info.as_ref().and_then(
-                            |info: &hive_metastore::SerDeInfo| info.serialization_lib.as_deref(),
-                        ),
-                    )?;
+                    HiveFileFormat::declared_format(descriptor.input_format.as_deref(), serde_lib)?;
 
                 Ok(HivePartition {
                     format,
@@ -515,7 +515,8 @@ fn convert_field_schemas(
 ) -> (Vec<ColumnInfo>, Vec<usize>) {
     let fields = fields.iter().map(|field: &hive_metastore::FieldSchema| {
         let name = field.name.as_deref().unwrap_or_default().to_owned();
-        let ty = field.r#type.as_deref().unwrap_or_default().to_owned();
+        let ty = field.r#type.as_deref().unwrap_or_default();
+
         (name, ty)
     });
 
@@ -724,7 +725,6 @@ mod tests {
 
         let (columns, ordinals) = convert_field_schemas(&fields, "db", "tbl");
         assert_eq!(ordinals, [0, 2]);
-        // Hive union types are unsupported.
         assert_eq!(columns.len(), 2);
         assert_eq!(columns[0].name, "id");
         assert_eq!(columns[0].data_type, DataType::Int32);

@@ -26,6 +26,8 @@ REGION = "us-east-1"
 BUCKET = "glue-" + uuid.uuid4().hex
 DB = BUCKET.replace("-", "_")
 ROOT = f"s3://{BUCKET}"
+ORC_INPUT = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
+PARQUET_INPUT = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
 BINARY = Path(os.getenv("ARNEB_BIN", "target/debug/arneb")).resolve()
 
 
@@ -35,26 +37,31 @@ def seed() -> None:
     s3.create_bucket(Bucket=BUCKET)
     glue.create_database(DatabaseInput={"Name": DB})
 
+    def upload(key: str, data: pa.Table, input_format: str) -> None:
+        out = pa.BufferOutputStream()
+        writer = orc.write_table if input_format == ORC_INPUT else parquet.write_table
+        writer(data, out)
+
+        s3.put_object(Bucket=BUCKET, Key=key, Body=out.getvalue().to_pybytes())
+
     descriptor = {
         "Columns": [{"Name": "id", "Type": "bigint"}],
-        "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+        "InputFormat": PARQUET_INPUT,
     }
 
-    def upload(prefix: str, value: int, use_orc: bool = False) -> None:
-        out = pa.BufferOutputStream()
-        data = pa.table({"id": [value]})
-        if use_orc:
-            orc.write_table(data, out)
+    for name in ("pq", "orc_data", "parts", "acid", "pos_pq", "pos_orc"):
+        input_format = ORC_INPUT if name in ("orc_data", "pos_orc") else PARQUET_INPUT
+        sd = dict(descriptor, Location=f"{ROOT}/{name}/", InputFormat=input_format)
+
+        if name in ("pos_pq", "pos_orc"):
+            # Skipping the untyped column must leave id at position 1.
+            sd["Columns"] = [{"Name": "x"}, {"Name": "id", "Type": "bigint"}]
+            data = pa.table({"_col0": [11], "_col1": [22]})
         else:
-            parquet.write_table(data, out)
+            # A root file must never leak into a scan of registered partitions.
+            data = pa.table({"id": [99 if name == "parts" else 42]})
 
-        ext = "orc" if use_orc else "parquet"
-        s3.put_object(Bucket=BUCKET, Key=f"{prefix}/part.{ext}", Body=out.getvalue().to_pybytes())
-
-    for name in ("pq", "orc_data", "parts", "acid"):
-        sd = dict(descriptor, Location=f"{ROOT}/{name}/")
-        if name == "orc_data":
-            sd["InputFormat"] = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
+        upload(f"{name}/part", data, input_format)
 
         glue.create_table(
             DatabaseName=DB,
@@ -67,37 +74,10 @@ def seed() -> None:
             },
         )
 
-        # A root file must never leak into a scan of registered partitions.
-        upload(name, 99 if name == "parts" else 42, name == "orc_data")
-
-    # A hidden first column must not change the physical position of id.
-    for name, writer, input_format in [
-        ("pos_pq", parquet.write_table, descriptor["InputFormat"]),
-        ("pos_orc", orc.write_table, "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"),
-    ]:
-        out = pa.BufferOutputStream()
-        writer(pa.table({"_col0": [11], "_col1": [22]}), out)
-        s3.put_object(Bucket=BUCKET, Key=f"{name}/part", Body=out.getvalue().to_pybytes())
-
-        glue.create_table(
-            DatabaseName=DB,
-            TableInput={
-                "Name": name,
-                "TableType": "EXTERNAL_TABLE",
-                "StorageDescriptor": {
-                    "Location": f"{ROOT}/{name}/",
-                    "Columns": [{"Name": "x"}, {"Name": "id", "Type": "bigint"}],
-                    "InputFormat": input_format,
-                },
-            },
-        )
-
-    for p in (1, 2):
+    for p, input_format in [(1, PARQUET_INPUT), (2, ORC_INPUT)]:
         prefix = f"external/{p}"
-        upload(prefix, 10 * p, use_orc=p == 2)
-        partition_sd = dict(descriptor, Location=f"{ROOT}/{prefix}/")
-        if p == 2:
-            partition_sd["InputFormat"] = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
+        upload(f"{prefix}/part", pa.table({"id": [10 * p]}), input_format)
+        partition_sd = dict(descriptor, Location=f"{ROOT}/{prefix}/", InputFormat=input_format)
 
         glue.create_partition(
             DatabaseName=DB,
@@ -126,7 +106,9 @@ def seed() -> None:
     table.append(data)
 
     # This orphan must be absent from the current Iceberg snapshot.
-    upload(table.location().removeprefix(ROOT + "/") + "/data", 99)
+    prefix = table.location().removeprefix(ROOT + "/")
+    upload(f"{prefix}/data/part.parquet", pa.table({"id": [99]}), PARQUET_INPUT)
+
     print(f"Seeded {DB} in {ROOT}", flush=True)
 
 
@@ -135,9 +117,11 @@ def check(conn: psycopg.Connection) -> None:
         "SELECT table_name FROM information_schema.tables "
         f"WHERE table_catalog = 'lake' AND table_schema = '{DB}' ORDER BY table_name"
     ).fetchall()
-    assert tables == [(t,) for t in ["acid", "ice", "orc_data", "parts", "pos_orc", "pos_pq", "pq"]], tables
+    names = ["acid", "ice", "orc_data", "parts", "pos_orc", "pos_pq", "pq"]
+    assert tables == [(name,) for name in names], tables
 
     schema = f"lake.{DB}"
+
     for name in ("pos_pq", "pos_orc"):
         for predicate, expected in [("", [(22,)]), (" WHERE id = 22", [(22,)]), (" WHERE id = 11", [])]:
             sql = f"SELECT id FROM {schema}.{name}{predicate}"

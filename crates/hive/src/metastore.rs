@@ -109,8 +109,8 @@ pub(crate) fn extract_table_stats(
 }
 
 /// Return visible columns and their positions in the metastore declaration.
-pub(crate) fn data_columns(
-    fields: impl IntoIterator<Item = (String, String)>,
+pub(crate) fn data_columns<T: AsRef<str>>(
+    fields: impl IntoIterator<Item = (String, T)>,
     db: &str,
     table: &str,
 ) -> (Vec<ColumnInfo>, Vec<usize>) {
@@ -118,7 +118,7 @@ pub(crate) fn data_columns(
     let mut ordinals = Vec::new();
 
     for (ordinal, (name, ty)) in fields.into_iter().enumerate() {
-        if let Some(column) = hive_column(name, &ty, db, table) {
+        if let Some(column) = hive_column(name, ty.as_ref(), db, table) {
             columns.push(column);
             ordinals.push(ordinal);
         }

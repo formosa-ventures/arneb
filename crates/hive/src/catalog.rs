@@ -202,37 +202,30 @@ impl SchemaProvider for HiveSchemaProvider {
     }
 }
 
-/// `Err(Unavailable)` for an HMS call that failed to get an answer;
-/// `Missing` (logged) for any other failure, which reads as missing as
-/// it always has (no such table, unsupported metadata).
-fn not_found_unless_unreachable(
-    e: ConnectorError,
-    what: &str,
-) -> Result<TableLookup, CatalogError> {
+fn table_lookup_error(e: ConnectorError, what: &str) -> Result<TableLookup, CatalogError> {
     match e {
         ConnectorError::ConnectionFailed(_) => Err(CatalogError::Unavailable(e.to_string())),
         ConnectorError::TableNotFound(_) => {
             debug!("{what}: {e}");
             Ok(TableLookup::Missing)
         }
-        _ => {
-            warn!("{what}: {e}");
-            Ok(TableLookup::Missing)
-        }
+        _ => Err(CatalogError::TableUnreadable(format!("{what}: {e}"))),
     }
 }
 
 impl HiveSchemaProvider {
     async fn load(&self, name: &str, allowed: TableGate<'_>) -> Result<TableLookup, CatalogError> {
         let qualified = format!("{}.{}", self.database, name);
-        let mut meta = match self.client.get_table(&self.database, name).await {
+        let meta = match self.client.get_table(&self.database, name).await {
             Ok(meta) => meta,
-            Err(e) => return not_found_unless_unreachable(e, &qualified),
+            Err(e) => return table_lookup_error(e, &qualified),
         };
+
         if !allowed(&meta.db_name, &meta.table_name) {
             return Ok(TableLookup::Denied);
         }
-        // Table redirection (as in Trino): Iceberg tables in HMS are
+
+        // Table redirection (as in Trino): Iceberg tables are
         // served by the Iceberg reader. Listing their location as a plain
         // Hive table would read deleted and orphaned files.
         if arneb_iceberg::is_iceberg_table(&meta.parameters) {
@@ -243,40 +236,48 @@ impl HiveSchemaProvider {
             )
             .await
             {
-                Ok(p) => Ok(TableLookup::Found(Arc::new(p.with_canonical_name(
-                    meta.db_name.clone(),
-                    meta.table_name.clone(),
-                )))),
-                Err(e) => {
-                    warn!("failed to load Iceberg table '{qualified}': {e}");
-                    Ok(TableLookup::Missing)
-                }
+                Ok(p) => Ok(TableLookup::Found(Arc::new(
+                    p.with_canonical_name(meta.db_name, meta.table_name),
+                ))),
+                Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
             };
         }
-        meta.column_stats = self
+
+        // An empty registered list means no files. None permits directory discovery.
+        let partitions = if meta.partition_columns.is_empty() {
+            None
+        } else {
+            let partitions = match self
+                .client
+                .get_partitions(&meta.db_name, &meta.table_name)
+                .await
+            {
+                Ok(partitions) => partitions,
+                Err(e) => {
+                    return table_lookup_error(e, &format!("Hive partitions of '{qualified}'"))
+                }
+            };
+
+            for partition in &partitions {
+                partition
+                    .validate_key_count(meta.partition_columns.len())
+                    .map_err(|e: ConnectorError| {
+                        CatalogError::TableUnreadable(format!("{qualified}: {e}"))
+                    })?;
+            }
+
+            Some(partitions)
+        };
+
+        let column_stats = self
             .client
             .get_table_column_stats(&meta.db_name, &meta.table_name, &meta.columns)
             .await
             .unwrap_or_else(|e: ConnectorError| {
                 warn!("Hive column statistics unavailable for {qualified}: {e}");
-                HashMap::new()
+                meta.column_stats
             });
-        // A partitioned table reads exactly the partitions registered in
-        // HMS, each at its own location (as Trino and Hive do), not
-        // whatever `key=value` directories sit under the table root.
-        let partitions = if meta.partition_columns.is_empty() {
-            None
-        } else {
-            match self.client.get_partitions(&self.database, name).await {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    return not_found_unless_unreachable(
-                        e,
-                        &format!("Hive partitions of '{qualified}'"),
-                    )
-                }
-            }
-        };
+
         Ok(TableLookup::Found(Arc::new(HiveTableProvider {
             canonical_name: Some((meta.db_name, meta.table_name)),
             transactional: is_transactional(&meta.parameters),
@@ -288,7 +289,7 @@ impl HiveSchemaProvider {
             serde_lib: meta.serde_lib,
             row_count: meta.row_count,
             size_bytes: meta.size_bytes,
-            column_stats: meta.column_stats,
+            column_stats,
         })))
     }
 }

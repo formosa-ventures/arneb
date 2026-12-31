@@ -303,3 +303,104 @@ async fn statistics_timeout_spans_all_batches() {
     );
     assert_eq!(start.elapsed(), Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn invalid_metadata_is_unreadable_and_never_falls_back_to_a_root_scan() {
+    for keys in [
+        json!([{"Name": "p", "Type": "timestamp with local time zone"}]),
+        json!([{"Name": "p", "Type": "int"}, {"Name": "q", "Type": "unknown"}]),
+    ] {
+        let (client, requests) = mock(vec![
+            (200, json!({"Database": {"Name": "db"}})),
+            (
+                200,
+                json!({"Table": {
+                    "Name": "t", "DatabaseName": "db",
+                    "StorageDescriptor": {"Location": "s3://b/t"},
+                    "PartitionKeys": keys
+                }}),
+            ),
+        ]);
+
+        let catalog = HiveCatalogProvider::new(Arc::new(client), Arc::new(StorageRegistry::new()));
+        let schema = catalog.try_schema("db").await.unwrap().unwrap();
+
+        let result = schema.table_if_allowed("t", &|_: &str, _: &str| true).await;
+        assert!(
+            matches!(result, Err(CatalogError::TableUnreadable(message)) if message.contains("partition key"))
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn missing_location_is_distinct_from_a_missing_table() {
+    let (client, _) = mock(vec![
+        (200, json!({"Database": {"Name": "db"}})),
+        (
+            200,
+            json!({"Table": {"Name": "broken", "DatabaseName": "db"}}),
+        ),
+        (400, json!({"__type": "EntityNotFoundException"})),
+    ]);
+
+    let catalog = HiveCatalogProvider::new(Arc::new(client), Arc::new(StorageRegistry::new()));
+    let schema = catalog.try_schema("db").await.unwrap().unwrap();
+    let allow = |_: &str, _: &str| true;
+
+    assert!(matches!(
+        schema.table_if_allowed("broken", &allow).await,
+        Err(CatalogError::TableUnreadable(_))
+    ));
+    assert!(matches!(
+        schema.table_if_allowed("missing", &allow).await,
+        Ok(TableLookup::Missing)
+    ));
+}
+
+#[tokio::test]
+async fn missing_partition_location_is_a_table_error() {
+    for partition in [
+        json!({"Values": ["1"]}),
+        json!({"Values": ["1"], "StorageDescriptor": {}}),
+        json!({"Values": ["1"], "StorageDescriptor": {"Location": ""}}),
+    ] {
+        let (client, _) = mock(vec![(200, json!({"Partitions": [partition]}))]);
+
+        assert!(matches!(
+            client.get_partitions("db", "t").await,
+            Err(ConnectorError::ReadError(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn mismatched_partition_values_stop_before_statistics() {
+    let (client, requests) = mock(vec![
+        (200, json!({"Database": {"Name": "db"}})),
+        (
+            200,
+            json!({"Table": {
+                "Name": "t", "DatabaseName": "db",
+                "StorageDescriptor": {
+                    "Location": "s3://b/t",
+                    "Columns": [{"Name": "id", "Type": "bigint"}]
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}]
+            }}),
+        ),
+        (
+            200,
+            json!({"Partitions": [
+                {"Values": [], "StorageDescriptor": {"Location": "s3://b/p"}}
+            ]}),
+        ),
+    ]);
+
+    let catalog = HiveCatalogProvider::new(Arc::new(client), Arc::new(StorageRegistry::new()));
+    let schema = catalog.try_schema("db").await.unwrap().unwrap();
+    let result = schema.table_if_allowed("t", &|_: &str, _: &str| true).await;
+
+    assert!(matches!(result, Err(CatalogError::TableUnreadable(_))));
+    assert_eq!(requests.lock().unwrap()[2].0, "AWSGlue.GetPartitions");
+}

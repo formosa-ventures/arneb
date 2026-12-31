@@ -391,8 +391,9 @@ Three more optional fields are guardrails for agents:
   statement fails with `exceeded_scan_budget` without running (its error
   names the estimate and the largest scan). Scans of unknown size count as
   0, so only a known overrun is refused. `COPY ... TO` is estimated by
-  the query it copies; a statement that reads tables but cannot be planned
-  for the estimate fails with its planning error without running. It
+  the query it copies, a `DELETE` by the rows it reads; a statement that
+  reads tables but cannot be planned for the estimate fails with its
+  planning error without running. It
   defaults to `[agent_api]
   max_scan_bytes` and may not exceed it (`invalid_argument`). Table samples
   and profiles read a bounded number of rows and are not held to it.
@@ -457,7 +458,8 @@ Explain plans only: it is not admitted or tracked, and does not run
 `ANALYZE`. Submit `EXPLAIN ANALYZE ...` as a statement for that. A size is
 `null` when the connector does not know it. The plan text is cut at
 `default_page_bytes` (on a character boundary) and `plan_truncated` says
-so; `scans` keeps one entry per table scan.
+so; `scans` keeps one entry per table scan, those of scalar subqueries
+included.
 
 ### Limits and truncation
 

@@ -21,6 +21,8 @@ use arrow::array::{new_null_array, ArrayRef, StringArray};
 use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::DataType as ArrowDataType;
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::ObjectStore;
@@ -116,14 +118,47 @@ impl HivePartition {
     }
 }
 
-/// Encode partitions for the [`props::PARTITIONS`] scan property.
+// Large partition lists are copied into every task. Keep small plans readable.
+const COMPRESS_PARTITIONS_AT: usize = 64 * 1024;
+const COMPRESSED_PARTITIONS: &str = "zstd:";
+
+/// Encode registered partitions as JSON, optionally compressed for large scans.
 pub fn encode_partitions(partitions: &[HivePartition]) -> String {
-    serde_json::to_string(partitions).expect("HivePartition serializes to JSON")
+    let json = serde_json::to_string(partitions).expect("HivePartition serializes to JSON");
+
+    if json.len() < COMPRESS_PARTITIONS_AT {
+        return json;
+    }
+
+    // Compression is optional. The original JSON is always a valid plan property.
+    let Ok(bytes) = zstd::bulk::compress(json.as_bytes(), 1) else {
+        return json;
+    };
+    let encoded = STANDARD.encode(bytes);
+
+    if encoded.len() + COMPRESSED_PARTITIONS.len() < json.len() {
+        return format!("{COMPRESSED_PARTITIONS}{encoded}");
+    }
+
+    json
 }
 
-fn decode_partitions(json: &str) -> Result<Vec<HivePartition>, ConnectorError> {
-    serde_json::from_str(json)
-        .map_err(|e| ConnectorError::ReadError(format!("invalid Hive partitions property: {e}")))
+fn decode_partitions(encoded: &str) -> Result<Vec<HivePartition>, ConnectorError> {
+    let invalid =
+        |why: String| ConnectorError::ReadError(format!("invalid Hive partitions property: {why}"));
+
+    if let Some(payload) = encoded.strip_prefix(COMPRESSED_PARTITIONS) {
+        let bytes = STANDARD
+            .decode(payload)
+            .map_err(|e: base64::DecodeError| invalid(e.to_string()))?;
+        let reader = zstd::stream::read::Decoder::new(bytes.as_slice())
+            .map_err(|e: std::io::Error| invalid(e.to_string()))?;
+
+        return serde_json::from_reader(reader)
+            .map_err(|e: serde_json::Error| invalid(e.to_string()));
+    }
+
+    serde_json::from_str(encoded).map_err(|e: serde_json::Error| invalid(e.to_string()))
 }
 
 /// One data file and the values of the table's partition columns for it.
@@ -914,6 +949,27 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         buf
+    }
+
+    #[test]
+    fn large_partition_lists_round_trip_in_task_properties() {
+        let partitions: Vec<_> = (0..100_000)
+            .map(|index: usize| HivePartition {
+                values: vec![index.to_string()],
+                location: format!("s3://warehouse/db/table/part={index}/"),
+            })
+            .collect();
+
+        let json = serde_json::to_string(&partitions).unwrap();
+        let encoded = encode_partitions(&partitions);
+        assert!(encoded.starts_with(COMPRESSED_PARTITIONS));
+        assert!(encoded.len() < json.len());
+        assert_eq!(decode_partitions(&encoded).unwrap(), partitions);
+        assert_eq!(decode_partitions(&json).unwrap(), partitions);
+
+        assert!(decode_partitions("zstd:bad!").is_err());
+        assert!(decode_partitions(&encoded[..encoded.len() / 2]).is_err());
+        assert_eq!(encode_partitions(&[]), "[]");
     }
 
     fn test_column_schema() -> Vec<ColumnInfo> {

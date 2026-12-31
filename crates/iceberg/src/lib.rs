@@ -24,6 +24,7 @@ pub(crate) mod deletes;
 pub mod manifest;
 pub mod manifest_writer;
 pub mod metadata;
+pub mod metadata_tables;
 pub(crate) mod partition;
 pub(crate) mod planning;
 pub(crate) mod prune;
@@ -34,6 +35,7 @@ pub mod write_provider;
 pub use catalog::{is_iceberg_table, IcebergTableProvider, TABLE_TYPE_PARAM};
 pub use datasource::{create_data_source, IcebergDataSource};
 pub use metadata::TableMetadata;
+pub use metadata_tables::MetadataTable;
 pub use rest::{RestCatalogConfig, RestClient};
 pub use rest_catalog::{IcebergConnectorFactory, IcebergRestCatalog};
 

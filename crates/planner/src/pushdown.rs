@@ -22,6 +22,23 @@ pub struct ScanPath<'a> {
 }
 
 impl ScanPath<'_> {
+    /// Resolve predicates that reference at least one of the trailing
+    /// partition columns. A mixed predicate can still rule out a partition.
+    pub fn partition_filters(&self, first: usize) -> Vec<PlanExpr> {
+        let mut filters = self.resolve_filters();
+
+        filters.retain(|filter: &PlanExpr| {
+            let mut found = false;
+            crate::cost::visit_columns(filter, &mut |_: &str, index: usize| {
+                found |= index >= first;
+            });
+
+            found
+        });
+
+        filters
+    }
+
     /// Resolve filters into base-table indices using the same projection path.
     pub fn resolve_filters(&self) -> Vec<PlanExpr> {
         if self.filters.is_empty() {
@@ -49,7 +66,16 @@ impl ScanPath<'_> {
 }
 
 /// Match a scan through filters and simple projections without dynamic filters.
-pub fn resolve_scan_path(mut input: &LogicalPlan) -> Option<ScanPath<'_>> {
+pub fn resolve_scan_path(input: &LogicalPlan) -> Option<ScanPath<'_>> {
+    scan_path(input, false)
+}
+
+/// Resolve static filters while leaving the scan's dynamic filters in place.
+pub fn pruning_scan_path(input: &LogicalPlan) -> Option<ScanPath<'_>> {
+    scan_path(input, true)
+}
+
+fn scan_path(mut input: &LogicalPlan, allow_dynamic: bool) -> Option<ScanPath<'_>> {
     let mut projection: Vec<_> = (0..input.schema().len()).collect();
     let mut filters = Vec::new();
     let mut projections = Vec::new();
@@ -80,7 +106,7 @@ pub fn resolve_scan_path(mut input: &LogicalPlan) -> Option<ScanPath<'_>> {
                 properties,
                 dynamic_filters_consumed,
                 ..
-            } if dynamic_filters_consumed.is_empty() => {
+            } if allow_dynamic || dynamic_filters_consumed.is_empty() => {
                 return Some(ScanPath {
                     table,
                     schema,
@@ -323,6 +349,8 @@ mod tests {
             schema,
         };
         assert!(resolve_scan_path(&computed).is_none());
+        assert!(pruning_scan_path(&computed).is_none());
+
         let LogicalPlan::TableScan {
             dynamic_filters_consumed,
             ..
@@ -338,6 +366,22 @@ mod tests {
         });
         assert!(resolve_scan_path(&scan).is_none());
         assert!(resolve_scan_path(&LogicalPlan::OneRow).is_none());
+
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(scan),
+            predicate: PlanExpr::IsNull {
+                expr: Box::new(PlanExpr::Column {
+                    index: 0,
+                    name: "c0".into(),
+                    span: None,
+                }),
+                span: None,
+            },
+        };
+
+        let path = pruning_scan_path(&filtered).unwrap();
+        assert_eq!(path.partition_filters(0).len(), 1);
+        assert!(resolve_scan_path(&filtered).is_none());
     }
 
     #[test]
@@ -393,5 +437,11 @@ mod tests {
             })
             .collect();
         assert_eq!(indices, [1, 0, 0]);
+
+        assert!(matches!(
+            path.partition_filters(1).as_slice(),
+            [PlanExpr::Column { index: 1, .. }]
+        ));
+        assert!(path.partition_filters(2).is_empty());
     }
 }

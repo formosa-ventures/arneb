@@ -1514,7 +1514,7 @@ fn distinct_from(
     }
     let distinct = ast::Expr::Function {
         order_by: vec![],
-        name: "__is_distinct_from".to_string(),
+        name: ast::IS_DISTINCT_FROM.to_string(),
         args: vec![
             ast::FunctionArg::Unnamed(left),
             ast::FunctionArg::Unnamed(right),
@@ -1603,14 +1603,28 @@ fn simplify_truth_test(term: &mut sp::Expr) {
 
 /// `root[i]...` and `(root).field...`: array subscripts and composite field
 /// accesses, applied left to right. Slices (`[a:b]`) are refused.
+///
+/// The names before the first subscript of `t.tags[1]` are one dotted name,
+/// as in `t.tags`: the planner tells tables, columns and fields apart.
 #[inline(never)]
 fn convert_compound_access(
-    root: sp::Expr,
-    access_chain: Vec<sp::AccessExpr>,
+    mut root: sp::Expr,
+    mut access_chain: Vec<sp::AccessExpr>,
     span: Span,
 ) -> Result<ast::Expr, ParseError> {
     // The caller has counted one of them.
     let _levels = Level::enter(access_chain.len().saturating_sub(1))?;
+    if let sp::Expr::Identifier(first) = &root {
+        let mut name = vec![first.clone()];
+        name.extend(access_chain.iter().map_while(|access| match access {
+            sp::AccessExpr::Dot(sp::Expr::Identifier(ident)) => Some(ident.clone()),
+            _ => None,
+        }));
+        if name.len() > 1 {
+            access_chain.drain(..name.len() - 1);
+            root = sp::Expr::CompoundIdentifier(name);
+        }
+    }
     let mut expr = convert_expr(root)?;
     for access in access_chain {
         expr = match access {
@@ -2814,7 +2828,7 @@ fn convert_file_scan(
     .ok_or_else(|| {
         ParseError::UnsupportedFeature(format!(
             "table function {function}: the supported table functions are read_parquet, \
-             read_csv and read_json"
+             read_csv, read_json and read_delta"
         ))
     })?;
     if args.settings.is_some() {
@@ -2857,7 +2871,11 @@ fn convert_file_scan(
     }
     let path = path.ok_or_else(|| {
         ParseError::InvalidSyntax(format!(
-            "{function} needs a path: {function}('data/*.parquet')"
+            "{function} needs a path: {function}('{}')",
+            match format {
+                ast::FileScanFormat::Delta => "data/table",
+                _ => "data/*.parquet",
+            }
         ))
     })?;
     Ok(ast::FileScan {

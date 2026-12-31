@@ -1658,6 +1658,10 @@ mod tests {
 
         let (scan, _) = files_of("SELECT * FROM read_json('logs/*.ndjson')");
         assert_eq!(scan.format, Some(FileScanFormat::Json));
+
+        let (scan, _) = files_of("SELECT * FROM read_delta('s3://lake/events')");
+        assert_eq!(scan.format, Some(FileScanFormat::Delta));
+        assert_eq!(scan.default_qualifier(), "read_delta");
     }
 
     #[test]
@@ -1668,6 +1672,7 @@ mod tests {
                 "supported table functions",
             ),
             ("SELECT * FROM read_parquet()", "needs a path"),
+            ("SELECT * FROM read_delta()", "read_delta('data/table')"),
             ("SELECT * FROM read_parquet(1)", "string literal"),
             ("SELECT * FROM read_parquet('a', 'b')", "one path"),
             ("SELECT * FROM read_csv('a', header => x)", "literal"),
@@ -2313,6 +2318,16 @@ mod tests {
         let e = first_projection("SELECT (f(a)).x[2] FROM t");
         assert_eq!(e.to_string(), "(f(a)).x[2]");
         assert!(matches!(e, Expr::Subscript { .. }));
+        // The names before a subscript are one dotted name, as without it.
+        for name in ["t.tags", "c.s.t.tags", "c.s.t.addr.geo.tags"] {
+            let Expr::Subscript { expr, .. } =
+                first_projection(&format!("SELECT {name}[1] FROM t"))
+            else {
+                panic!("expected Subscript");
+            };
+            let plain = first_projection(&format!("SELECT {name} FROM t"));
+            assert_eq!(expr.to_string(), plain.to_string());
+        }
         let err = parse("SELECT (ARRAY[1, 2])[1:2]").unwrap_err();
         assert!(err.to_string().contains("slice"), "{err}");
     }

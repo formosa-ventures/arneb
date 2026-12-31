@@ -184,3 +184,75 @@ async fn a_cast_to_bytea_reads_its_text_as_postgresql_does() {
     let result = found.query(arneb::params![vec![0u8, 255]]).await.unwrap();
     assert_eq!(result.num_rows(), 1);
 }
+
+/// `||`, `length`, `substring`, `reverse`, `lpad` and `rpad` work on bytes.
+/// The expected values are those of Trino 484.
+#[tokio::test]
+async fn string_functions_work_on_the_bytes() {
+    let conn = connection().await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        ("SELECT X'ff' || X'fe'", "fffe"),
+        ("SELECT concat(X'ff', X'fe', X'61')", "fffe61"),
+        ("SELECT X'ff' || CAST(NULL AS varbinary)", "NULL"),
+        (
+            "SELECT length(X'ff61'), length(X'c3a9'), length(X'')",
+            "2|2|0",
+        ),
+        (
+            "SELECT substr(X'ff6162', 2), substr(X'ff6162', 1, 2)",
+            "6162|ff61",
+        ),
+        (
+            "SELECT substr(X'ff6162', -2), substr(X'ff6162', -2, 1)",
+            "6162|61",
+        ),
+        (
+            "SELECT substr(X'ff61', 0), substr(X'ff61', 3), substr(X'ff61', -3)",
+            "||",
+        ),
+        (
+            "SELECT substr(X'ff61', 2, 0), substr(X'ff61', 2, -1), substr(X'ff61', 2, 9)",
+            "||61",
+        ),
+        ("SELECT reverse(X'ff6162')", "6261ff"),
+        (
+            "SELECT lpad(X'ff', 3, X'6162'), rpad(X'ff', 4, X'6162')",
+            "6162ff|ff616261",
+        ),
+        (
+            "SELECT rpad(X'ff6162', 1, X'61'), lpad(X'ff', 0, X'61')",
+            "ff|",
+        ),
+        // Columns, and the result as a key.
+        (
+            "SELECT id, length(k), k || k, reverse(k) FROM t WHERE id IN (1, 2, 3, 5) ORDER BY id",
+            "1|2|61616161|6161 2|NULL|NULL|NULL 3|2|00ff00ff|ff00 5|0||",
+        ),
+        ("SELECT id FROM t WHERE k || X'ff' = X'ffff'", "6"),
+        (
+            "SELECT substr(k, 1, 1), count(*) FROM t GROUP BY 1 ORDER BY 1",
+            "|1 00|1 61|4 ff|1 NULL|1",
+        ),
+        // Text, where a function has no VARBINARY form or an operand is text.
+        ("SELECT upper(X'6162'), X'61' || 'b'", "AB|ab"),
+    ] {
+        let got = rows(&conn, sql).await;
+        if got.as_deref() != Ok(expected) {
+            wrong.push(format!("{sql}\n   {got:?}, expected {expected:?}"));
+        }
+    }
+    // Bytes that are not text are an error there, not a NULL.
+    for sql in [
+        "SELECT upper(k) FROM t",
+        "SELECT k || 'b' FROM t",
+        "SELECT strpos(k, 'a') FROM t",
+        "SELECT lpad(k, -1, X'61') FROM t",
+        "SELECT rpad(k, 3, X'') FROM t",
+    ] {
+        if let Ok(got) = rows(&conn, sql).await {
+            wrong.push(format!("{sql}\n   {got:?}, expected an error"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

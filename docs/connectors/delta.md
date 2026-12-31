@@ -2,8 +2,9 @@
 
 Arneb reads [Delta Lake](https://delta.io/) tables that another engine (Spark,
 Databricks, delta-rs) writes, in place and read-only. They are found in a
-[Hive Metastore](#tables-in-a-hive-metastore), or registered by their directory,
-the one with `_delta_log` in it:
+[Hive Metastore](#tables-in-a-hive-metastore), named [in a
+query](#by-path-in-a-query), or registered by their directory, the one with
+`_delta_log` in it:
 
 ```toml
 [[tables]]
@@ -27,6 +28,16 @@ needs the entry, as for any `[[tables]]` entry.
 
 Reading the directory with [`read_parquet`](/sql/files) instead gives wrong
 results: it also has the files that the log has removed.
+
+## By Path in a Query
+
+[`read_delta`](/sql/files#delta-lake-tables) reads a table that is not
+configured, on a server that allows
+[reading files](/sql/files#turning-it-on):
+
+```sql
+SELECT count(*) FROM read_delta('s3://lake/events');
+```
 
 ## Tables in a Hive Metastore
 
@@ -67,7 +78,8 @@ The log is read with Delta's own [`delta_kernel`](https://github.com/delta-io/de
 - checkpoints, v2 checkpoints included
 - partitioned tables
 - deletion vectors
-- column mapping, by name and by ID (renamed and dropped columns)
+- column mapping, by name and by ID (renamed and dropped columns and struct
+  fields)
 - type widening
 - `timestamp_ntz`
 
@@ -103,9 +115,15 @@ In files that are read, row groups are skipped by their own Parquet statistics.
 | `date` | `DATE` |
 | `timestamp` | `TIMESTAMP WITH TIME ZONE` (UTC, microseconds) |
 | `timestamp_ntz` | `TIMESTAMP` (microseconds) |
+| `array`, `map`, `struct` | [Array](/sql/advanced#arrays), map, [struct](/sql/expressions#struct-fields) |
 
-Columns of other types (`array`, `map`, `struct`, `variant`) are left out of the
-table, with a warning in the log.
+Columns of type `variant`, or with one inside, are left out of the table, with a
+warning in the log.
+
+Fields of structs that were added, renamed, dropped or widened are read like
+columns that were, also inside arrays and maps. A filter on a value inside such a
+column does not skip files, and a query that uses one field reads the whole
+column.
 
 A partition value of type `timestamp` that was written without a zone is read
 as UTC. Spark writes such values in its session's time zone unless

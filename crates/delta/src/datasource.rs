@@ -21,7 +21,7 @@ use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::prune;
-use crate::schema::{file_root, has_field_ids, partition_value, Place};
+use crate::schema::{file_root, has_field_ids, nested_source, partition_value, Place};
 use crate::table::Version;
 
 /// Data source over the live files of one version.
@@ -158,16 +158,31 @@ impl DataSource for DeltaDataSource {
                         .map_err(|e| invalid(format!("column '{}': {e}", self.columns[i].name)))?;
                     Ok(ColumnSource::Constant(value))
                 }
-                _ => Ok(match root_of(i) {
-                    Some(root) => ColumnSource::File(roots.partition_point(|r| *r < root)),
-                    None => ColumnSource::Null,
-                }),
+                _ => {
+                    let Some(root) = root_of(i) else {
+                        return Ok(ColumnSource::Null);
+                    };
+                    let position = roots.partition_point(|r| *r < root);
+                    let Some(wanted) = &snapshot.columns[i].nested else {
+                        return Ok(ColumnSource::File(position));
+                    };
+                    let schema = builder.parquet_schema();
+                    let source = nested_source(schema, root, wanted, snapshot.maps_by_id());
+                    let source = source.map_err(|e| {
+                        let column = &self.columns[i].name;
+                        invalid(format!("column '{column}' in '{}': {e}", file.name))
+                    })?;
+                    Ok(ColumnSource::Nested(position, source))
+                }
             })
             .collect::<Result<Vec<_>, ExecutionError>>()?;
 
         // Filters are pushed only for columns whose type in the file is the
         // table's, so comparisons with literals and statistics are exact.
         let root_for = |column: usize| {
+            if snapshot.columns.get(column)?.nested.is_some() {
+                return None;
+            }
             let root = root_of(column)?;
             let target: ArrowDataType = self.columns.get(column)?.data_type.clone().into();
             (builder.schema().field(root).data_type() == &target).then_some(root)

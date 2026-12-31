@@ -12,5 +12,6 @@ mod regexp;
 mod registry;
 mod string;
 mod to_json;
+mod varbinary;
 
 pub use registry::{default_registry, FunctionRegistry, ScalarFunction};

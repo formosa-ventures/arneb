@@ -588,6 +588,15 @@ def time_travel(arneb):
     )
     check("two versions in one query", gone, "2|b")
     arneb.refuses("SELECT * FROM lake.smoke.travel FOR VERSION AS OF 1", "no such snapshot")
+    for table, columns in [
+        ("snapshots", "snapshot_id, coalesce(parent_id, 0), operation, manifest_list, "
+            "summary['total-records']"),
+        ("history", "snapshot_id, coalesce(parent_id, 0)"),
+        ("refs", "name, type, snapshot_id"),
+    ]:
+        rows = f'SELECT {columns} FROM {{}}"travel${table}" ORDER BY snapshot_id'
+        ours = arneb.sql(rows.format("lake.smoke.")).splitlines()
+        check(f"${table}", [r.split("|") for r in ours], [r.split('","') for r in trino(rows.format(""))])
     arneb.refuses(f"SELECT label FROM lake.smoke.travel FOR VERSION AS OF {first}", "label")
 
 

@@ -23,13 +23,14 @@
 //!     buffer. Higher-level operators (SemiJoinExec, HashJoinExec)
 //!     compose multiple `SpillFile`s for their algorithms.
 
-use std::fs::File;
+use std::collections::HashMap;
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 #[cfg(all(unix, target_os = "linux"))]
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arneb_common::error::ExecutionError;
 use arrow::array::RecordBatch;
@@ -283,17 +284,109 @@ fn free_bytes(_dir: &std::path::Path) -> Option<u64> {
     None
 }
 
-/// Generate a unique temp-file path under `/tmp` (or the platform's
-/// equivalent). Format: `arneb-<prefix>-<pid>-<counter>.arrow`. The
-/// counter is process-local; combined with the pid it's safe across
-/// concurrent processes too.
+const OWNER_PREFIX: &str = "arneb-spill-";
+
+/// All live writers and sealed files share one lock. The last drop removes it.
+#[derive(Debug)]
+struct SpillOwner {
+    prefix: String,
+    lock: Option<(PathBuf, File)>,
+}
+
+impl SpillOwner {
+    fn acquire() -> Arc<Self> {
+        static CURRENT: OnceLock<Mutex<Weak<SpillOwner>>> = OnceLock::new();
+
+        // Reclaim space before trying to create anything, even the lock.
+        let current = CURRENT.get_or_init(|| {
+            let _ = sweep(&std::env::temp_dir());
+            Mutex::new(Weak::new())
+        });
+        let mut current = current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(owner) = current.upgrade() {
+            return owner;
+        }
+
+        // Never reuse a prefix, even if a temp cleaner unlinks the lock.
+        let id = arneb_common::QueryId::new().0.simple();
+        let mut prefix = format!("{OWNER_PREFIX}{id}");
+        let path = std::env::temp_dir().join(format!("{prefix}.lock"));
+        let pending = path.with_extension("tmp");
+        let lock = File::create_new(&pending).ok().and_then(|file| {
+            // Publish only a locked file, without replacing an existing lock.
+            let published = file.try_lock().is_ok() && fs::hard_link(&pending, &path).is_ok();
+            let _ = fs::remove_file(pending);
+            published.then_some((path, file))
+        });
+        if lock.is_none() {
+            // Without our own lock, keep these files out of the sweep.
+            prefix = format!("arneb-{id}");
+        }
+        let owner = Arc::new(Self { prefix, lock });
+        *current = Arc::downgrade(&owner);
+        owner
+    }
+}
+
+impl Drop for SpillOwner {
+    fn drop(&mut self) {
+        if let Some((path, _)) = &self.lock {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn sweep(dir: &Path) -> std::io::Result<()> {
+    // Finish the single listing before deleting anything. A partial listing
+    // must never cost us the lock needed to retry the remaining spills.
+    let mut locks = Vec::new();
+    let mut spills = HashMap::<String, Vec<PathBuf>>::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((id, suffix)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(OWNER_PREFIX))
+            .and_then(|s| s.split_at_checked(32))
+        else {
+            continue;
+        };
+        if !id.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        if suffix == ".lock" {
+            locks.push((id.to_owned(), entry.path()));
+        } else if suffix.starts_with('-') && suffix.ends_with(".arrow") {
+            spills.entry(id.to_owned()).or_default().push(entry.path());
+        }
+    }
+
+    // Hold just one lock at a time, through the last unlink. A failed or
+    // interrupted sweep leaves the lock for the next process to retry.
+    for (id, path) in locks {
+        let Ok(lock) = File::options().write(true).open(&path) else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let mut complete = true;
+        for spill in spills.remove(&id).unwrap_or_default() {
+            complete &= fs::remove_file(spill).is_ok();
+        }
+        if complete {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+/// The PID is diagnostic only. The random owner prefix distinguishes containers.
 fn unique_spill_path(prefix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let mut path = std::env::temp_dir();
-    path.push(format!("arneb-{prefix}-{pid}-{n}.arrow"));
-    path
+    std::env::temp_dir().join(format!("{prefix}-{pid}-{n}.arrow"))
 }
 
 /// Append-only writer over a temp Arrow IPC stream file.
@@ -306,9 +399,8 @@ pub struct SpillWriter {
     schema: SchemaRef,
     bytes_written: usize,
     num_batches: usize,
-    /// Whether `Drop` should remove the temp file. Set to `false` by
-    /// `finish()` so the resulting `SpillFile` owns the cleanup.
-    cleanup_on_drop: bool,
+    /// Transferred to the sealed file by `finish()`.
+    owner: Option<Arc<SpillOwner>>,
 }
 
 impl SpillWriter {
@@ -324,8 +416,9 @@ impl SpillWriter {
         prefix: &str,
         compression: Option<CompressionType>,
     ) -> Result<Self, ExecutionError> {
-        let path = unique_spill_path(prefix);
-        let file = File::create(&path).map_err(|e| {
+        let owner = SpillOwner::acquire();
+        let path = unique_spill_path(&format!("{}-{prefix}", owner.prefix));
+        let file = File::create_new(&path).map_err(|e| {
             ExecutionError::InvalidOperation(format!(
                 "spill: failed to create temp file {}: {e}",
                 path.display()
@@ -340,6 +433,7 @@ impl SpillWriter {
             None => StreamWriter::try_new(BufWriter::new(file), &schema),
         }
         .map_err(|e| {
+            let _ = fs::remove_file(&path);
             ExecutionError::InvalidOperation(format!("spill: arrow IPC writer failed: {e}"))
         })?;
         Ok(Self {
@@ -348,7 +442,7 @@ impl SpillWriter {
             schema,
             bytes_written: 0,
             num_batches: 0,
-            cleanup_on_drop: true,
+            owner: Some(owner),
         })
     }
 
@@ -429,12 +523,9 @@ impl SpillWriter {
             }
         }
         // Hand cleanup off to SpillFile so Drop here is a no-op.
-        self.cleanup_on_drop = false;
-        // `std::mem::take` swaps in a default-empty PathBuf — safe
-        // because `Drop` won't touch it (cleanup_on_drop is false).
-        let path = std::mem::take(&mut self.path);
         Ok(SpillFile {
-            path,
+            path: std::mem::take(&mut self.path),
+            _owner: self.owner.take().expect("unfinished spill writer"),
             schema: self.schema.clone(),
             bytes_written: self.bytes_written,
             num_batches: self.num_batches,
@@ -462,8 +553,8 @@ impl Drop for SpillWriter {
         // If `finish()` wasn't called the file may be truncated; remove
         // it so we don't leave junk in /tmp. After `finish()` the
         // `SpillFile` owns the cleanup, so we skip.
-        if self.cleanup_on_drop {
-            let _ = std::fs::remove_file(&self.path);
+        if self.owner.is_some() {
+            let _ = fs::remove_file(&self.path);
             SPILLED_BYTES.fetch_sub(self.bytes_written as u64, Ordering::Relaxed);
         }
     }
@@ -474,6 +565,7 @@ impl Drop for SpillWriter {
 #[derive(Debug)]
 pub struct SpillFile {
     path: PathBuf,
+    _owner: Arc<SpillOwner>,
     schema: SchemaRef,
     bytes_written: usize,
     num_batches: usize,
@@ -539,7 +631,7 @@ impl SpillFile {
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.path);
         SPILLED_BYTES.fetch_sub(self.bytes_written as u64, Ordering::Relaxed);
     }
 }
@@ -620,8 +712,7 @@ pub struct PartitionedSpillWriter {
 impl PartitionedSpillWriter {
     /// Create a fresh partitioned writer with `n_partitions` lazy slots.
     /// `prefix` is included in each per-partition filename to ease
-    /// debugging (e.g. `"hash_join_grace_build"` → files like
-    /// `arneb-hash_join_grace_build-{pid}-{counter}.arrow` per partition).
+    /// debugging (e.g. `"hash_join_grace_build_p3"` for partition 3).
     pub fn new(schema: SchemaRef, n_partitions: usize, prefix: &str) -> Self {
         let mut writers = Vec::with_capacity(n_partitions);
         for _ in 0..n_partitions {

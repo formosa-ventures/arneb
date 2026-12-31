@@ -32,6 +32,8 @@ Connectors are registered through the `ConnectorFactory` and `ConnectorRegistry`
 - **ClickHouse connector**: Activated for `[[catalogs]]` entries with `type = "clickhouse"` (read-only)
 - **SQL Server connector**: Activated for `[[catalogs]]` entries with `type = "sqlserver"` (read-only)
 - **Kafka connector**: Activated for `[[catalogs]]` entries with `type = "kafka"` (read-only)
+- **MongoDB connector**: Activated for `[[catalogs]]` entries with `type = "mongodb"` (read-only)
+- **Elasticsearch connector**: Activated for `[[catalogs]]` entries with `type = "elasticsearch"` or `"opensearch"` (read-only)
 
 ## Pushdown Optimization
 
@@ -57,3 +59,5 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [ClickHouse](/connectors/clickhouse) — a ClickHouse server as a read-only catalog (one schema per database), read as Arrow over HTTP, with filter pushdown
 - [SQL Server](/connectors/sqlserver) — a SQL Server database as a read-only catalog, with filter pushdown and parallel key-range reads
 - [Kafka](/connectors/kafka) — the topics of a Kafka cluster as a read-only catalog, read up to where they end when the query is planned
+- [MongoDB](/connectors/mongodb) — the collections of a MongoDB deployment as a read-only catalog, with columns found in the documents
+- [Elasticsearch and OpenSearch](/connectors/elasticsearch) — a cluster as a read-only catalog (one table per index, alias or data stream), with filter pushdown and parallel slices

@@ -1,62 +1,62 @@
-//! `-0.0` and `0.0` as one value.
+//! One key for both signs of zero and one for all NaNs.
 //!
-//! They are equal in SQL, but Arrow's comparison kernels and row encoding
-//! follow the IEEE 754 total order, where `-0.0` comes before `0.0`, and
-//! their bits differ. Whatever compares, hashes, groups or sorts
-//! floating-point values goes through this module first, except for the
-//! comparison operators ([`crate::comparison`]). The stored values stay as
-//! they are. NaN is not touched.
+//! Arrow's total order distinguishes the signs of zero and the signs and
+//! payloads of NaNs. For grouping and sorting, use positive zero and a
+//! positive NaN, which sorts above every number. Stored values keep their
+//! bits. The comparison operators ([`crate::comparison`]) and equi-joins
+//! still treat NaN as unequal to everything.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, GenericListArray, OffsetSizeTrait,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, GenericListArray,
+    OffsetSizeTrait,
 };
 use arrow::datatypes::{DataType, Float32Type, Float64Type};
 
-/// The bits of `value` with `-0.0` as `0.0`: equal for equal values.
+/// Key bits with both zeros mapped to `0.0` and all NaNs to [`f32::NAN`].
 #[inline]
 pub fn f32_key_bits(value: f32) -> u32 {
     positive_zero_f32(value).to_bits()
 }
 
-/// The bits of `value` with `-0.0` as `0.0`: equal for equal values.
+/// Key bits with both zeros mapped to `0.0` and all NaNs to [`f64::NAN`].
 #[inline]
 pub fn f64_key_bits(value: f64) -> u64 {
     positive_zero_f64(value).to_bits()
 }
 
-/// `value`, or `0.0` for `-0.0`.
+/// `value` with `-0.0` as `0.0` and every NaN as [`f32::NAN`].
 #[inline]
 pub fn positive_zero_f32(value: f32) -> f32 {
     if value == 0.0 {
         0.0
+    } else if value.is_nan() {
+        f32::NAN
     } else {
         value
     }
 }
 
-/// `value`, or `0.0` for `-0.0`.
+/// `value` with `-0.0` as `0.0` and every NaN as [`f64::NAN`].
 #[inline]
 pub fn positive_zero_f64(value: f64) -> f64 {
     if value == 0.0 {
         0.0
+    } else if value.is_nan() {
+        f64::NAN
     } else {
         value
     }
 }
 
-/// `array` with every `-0.0` as `0.0`, also inside lists. An array without
-/// one, or of another type, is returned as it is, without a copy.
+/// Give both zeros and all NaNs one representation each, also inside lists.
+/// Return the original array without a copy when no bits need changing.
 pub fn unify_zeros(array: &ArrayRef) -> ArrayRef {
     match array.data_type() {
-        DataType::Float32 => {
-            unify_primitive::<Float32Type>(array, |v| v.to_bits() == 1 << 31, positive_zero_f32)
-        }
-        DataType::Float64 => {
-            unify_primitive::<Float64Type>(array, |v| v.to_bits() == 1 << 63, positive_zero_f64)
-        }
+        DataType::Float32 => unify_primitive::<Float32Type>(array, positive_zero_f32),
+        DataType::Float64 => unify_primitive::<Float64Type>(array, positive_zero_f64),
         DataType::List(_) => unify_list::<i32>(array),
         DataType::LargeList(_) => unify_list::<i64>(array),
         _ => array.clone(),
@@ -83,17 +83,17 @@ fn may_hold_floats(data_type: &DataType) -> bool {
 
 fn unify_primitive<T: ArrowPrimitiveType>(
     array: &ArrayRef,
-    is_negative_zero: impl Fn(T::Native) -> bool,
-    positive_zero: impl Fn(T::Native) -> T::Native,
+    canonical: impl Fn(T::Native) -> T::Native,
 ) -> ArrayRef {
     let typed = array.as_primitive::<T>();
-    // No early exit, so that the loop vectorizes: a `-0.0` is rare.
+    // Arrow's is_ne compares bits, so a canonical NaN needs no copy.
+    // Scan without an early exit so the common case vectorizes.
     let found = typed
         .values()
         .iter()
-        .fold(false, |found, &v| found | is_negative_zero(v));
+        .fold(false, |found, &v| found | v.is_ne(canonical(v)));
     if found {
-        Arc::new(typed.unary::<_, T>(positive_zero))
+        Arc::new(typed.unary::<_, T>(canonical))
     } else {
         array.clone()
     }
@@ -122,13 +122,14 @@ mod tests {
     use arrow::array::{Float32Array, Float64Array, Int64Array, ListArray};
 
     #[test]
-    fn negative_zero_becomes_zero_and_nothing_else_changes() {
+    fn zeros_and_nans_become_one_value_each_and_nothing_else_changes() {
         let values = [
             -0.0,
             0.0,
             -1.5,
             f64::NAN,
             -f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
             f64::MIN_POSITIVE,
             -5e-324,
         ];
@@ -138,23 +139,29 @@ mod tests {
         let out = unify_zeros(&array);
         let out = out.as_primitive::<Float64Type>();
         assert!(out.is_null(values.len()));
-        for (i, v) in values.into_iter().enumerate().skip(1) {
-            assert_eq!(out.value(i).to_bits(), v.to_bits());
-            assert_eq!(f64_key_bits(v), v.to_bits());
+        for (i, v) in values.into_iter().enumerate() {
+            let expected = match v {
+                0.0 => 0.0_f64,
+                v if v.is_nan() => f64::NAN,
+                v => v,
+            };
+            assert_eq!(out.value(i).to_bits(), expected.to_bits(), "{v}");
+            assert_eq!(f64_key_bits(v), expected.to_bits(), "{v}");
         }
-        assert_eq!(out.value(0).to_bits(), 0);
 
-        let array: ArrayRef = Arc::new(Float32Array::from(vec![-0.0, 2.0]));
+        let array: ArrayRef = Arc::new(Float32Array::from(vec![-0.0, 2.0, -f32::NAN]));
         let out = unify_zeros(&array);
         let out = out.as_primitive::<Float32Type>();
-        assert_eq!(out.value(0).to_bits(), 0);
-        assert_eq!(out.value(1), 2.0);
+        for (i, expected) in [0.0, 2.0, f32::NAN].into_iter().enumerate() {
+            assert_eq!(out.value(i).to_bits(), expected.to_bits());
+        }
+        assert_eq!(f32_key_bits(-f32::NAN), f32::NAN.to_bits());
     }
 
     #[test]
-    fn an_array_without_a_negative_zero_is_not_copied() {
+    fn an_array_with_nothing_to_unify_is_not_copied() {
         for array in [
-            Arc::new(Float64Array::from(vec![0.0, 1.0])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![0.0, 1.0, f64::NAN, f64::INFINITY])) as ArrayRef,
             Arc::new(Int64Array::from(vec![0])),
         ] {
             assert!(Arc::ptr_eq(&array, &unify_zeros(&array)));
@@ -169,12 +176,12 @@ mod tests {
             Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(v))
         };
         let negative = list(vec![
-            Some(vec![Some(-0.0), None]),
+            Some(vec![Some(-0.0), Some(-f64::NAN), None]),
             None,
             Some(vec![Some(1.0)]),
         ]);
         let positive = list(vec![
-            Some(vec![Some(0.0), None]),
+            Some(vec![Some(0.0), Some(f64::NAN), None]),
             None,
             Some(vec![Some(1.0)]),
         ]);

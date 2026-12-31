@@ -1,16 +1,9 @@
 //! Typed hash key for `HashAggregateExec` and `DistinctAccumulator`.
 //!
-//! `GroupKey` wraps `Vec<ScalarValue>` and implements `Hash + Eq` with
-//! bit-pattern equality on floats. This avoids per-row `format!()` /
-//! `String` allocation in the aggregate hot path while preserving the
-//! existing NaN-deduplicates-to-itself semantics: two `NaN` values with
-//! the same bit pattern collapse, two with different bit patterns stay
-//! distinct (matching the prior `format!("f64:{}", value.to_bits())`
-//! approach). `-0.0` and `0.0` are one value.
-//!
-//! `ScalarValue` itself derives only `PartialEq` (IEEE 754 semantics:
-//! `NaN != NaN`), so we deliberately localize the bit-equality rule to
-//! this wrapper rather than changing the type's contract.
+//! `GroupKey` wraps `Vec<ScalarValue>` and uses the same canonical float
+//! bits for hashing and equality. Both signs of zero form one group and
+//! all NaNs form another. `ScalarValue` itself keeps IEEE 754 equality
+//! (`NaN != NaN`).
 //!
 //! Tracked under `openspec/changes/exec-typed-hash-keys/`.
 
@@ -120,7 +113,7 @@ pub(crate) fn hash_scalar_bytes<H: Hasher>(s: &ScalarValue, state: &mut H) {
     hash_scalar(s, state)
 }
 
-/// Bit-equality on `ScalarValue` matching `GroupKey`'s `PartialEq`.
+/// Equality on `ScalarValue` matching `GroupKey`'s `PartialEq`.
 /// Re-exposed for the typed-array hot path's `Generic` fallback.
 pub(crate) fn scalars_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
     scalar_eq(a, b)
@@ -142,9 +135,6 @@ fn hash_scalar<H: Hasher>(s: &ScalarValue, state: &mut H) {
             state.write_i64(*v);
         }
         ScalarValue::Float32(v) => {
-            // Bit-equality: `NaN(0x7fc00000)` and `NaN(0x7fc00001)`
-            // hash differently; same bits hash the same, and so do
-            // `-0.0` and `0.0`.
             state.write_u8(TAG_FLOAT32);
             state.write_u32(f32_key_bits(*v));
         }
@@ -218,8 +208,6 @@ fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
         (Int64(x), Int64(y)) => x == y,
         (Int32(x), Int64(y)) => i64::from(*x) == *y,
         (Int64(x), Int32(y)) => *x == i64::from(*y),
-        // Bit-equality on floats: NaN with same payload collapses;
-        // NaN with different payload stays distinct. `-0.0` is `0.0`.
         (Float32(x), Float32(y)) => f32_key_bits(*x) == f32_key_bits(*y),
         (Float64(x), Float64(y)) => f64_key_bits(*x) == f64_key_bits(*y),
         (Utf8(x), Utf8(y)) => x == y,
@@ -319,18 +307,21 @@ mod tests {
     }
 
     #[test]
-    fn float_nan_different_bits_distinct() {
-        // Two NaN payloads that differ in the low bits.
-        let n1 = f64::from_bits(0x7ff8_0000_0000_0000);
-        let n2 = f64::from_bits(0x7ff8_0000_0000_0001);
-        assert!(n1.is_nan() && n2.is_nan());
-        let a = GroupKey(vec![ScalarValue::Float64(n1)]);
-        let b = GroupKey(vec![ScalarValue::Float64(n2)]);
-        assert_ne!(a, b);
-        // Hashes very likely differ; not strictly required for
-        // correctness (equality is the contract), but a useful smoke
-        // check on the hash function distinguishing them.
-        assert_ne!(hash_one(&a), hash_one(&b));
+    fn float_nan_different_bits_collapses() {
+        for (n1, n2) in [
+            (f64::NAN, -f64::NAN),
+            (f64::NAN, f64::from_bits(0x7ff8_0000_0000_0001)),
+        ] {
+            assert_ne!(n1.to_bits(), n2.to_bits());
+            let a = GroupKey(vec![ScalarValue::Float64(n1)]);
+            let b = GroupKey(vec![ScalarValue::Float64(n2)]);
+            assert_eq!(a, b);
+            assert_eq!(hash_one(&a), hash_one(&b));
+        }
+        let a = GroupKey(vec![ScalarValue::Float32(f32::NAN)]);
+        let b = GroupKey(vec![ScalarValue::Float32(-f32::NAN)]);
+        assert_eq!(a, b);
+        assert_eq!(hash_one(&a), hash_one(&b));
     }
 
     #[test]

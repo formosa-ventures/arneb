@@ -20,6 +20,8 @@
 #   docker compose up -d sqlserver          # SQL Server for the sqlserver connector
 #   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
 #   docker compose up -d kafka              # Kafka for the kafka connector
+#   docker compose up -d mongodb            # MongoDB for the mongodb connector
+#   docker compose up -d elasticsearch opensearch # for the elasticsearch connector
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -565,6 +567,68 @@ services:
       timeout: 3s
       retries: 40
       start_period: 30s
+
+  # MongoDB for Arneb's `mongodb` catalog (crates/mongodb). It starts empty and
+  # keeps nothing: the connector's live tests write the collections they read.
+  # DEV ONLY: the password is public.
+  # Opt-in, by name or with `--profile mongodb`.
+  mongodb:
+    image: mongo:8.0
+    profiles:
+      - mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: arneb
+      MONGO_INITDB_ROOT_PASSWORD: arneb-dev
+    ports:
+      - "127.0.0.1:${MONGODB_HOST_PORT:-27018}:27017"
+    healthcheck:
+      # While the image creates the user, the server listens on localhost
+      # only: ask at the container's own address.
+      test: ["CMD-SHELL", "mongosh --quiet --host $$(hostname) -u arneb -p arneb-dev --eval 'db.runCommand({ping: 1}).ok' | grep -q 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 30s
+
+  # Elasticsearch and OpenSearch for Arneb's `elasticsearch` and `opensearch`
+  # catalogs (crates/elasticsearch). They start empty and keep nothing: the
+  # connector's live tests write the indices they read. Only started by name.
+  # DEV ONLY: OpenSearch runs without its security plugin.
+  elasticsearch:
+    image: elasticsearch:9.2.3
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: arneb-dev
+      xpack.security.http.ssl.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_HOST_PORT:-9200}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -u elastic:arneb-dev 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow'"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 30s
+    profiles:
+      - elasticsearch
+
+  opensearch:
+    image: opensearchproject/opensearch:3.4.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:${OPENSEARCH_HOST_PORT:-9201}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow'"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 30s
+    profiles:
+      - opensearch
 
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login

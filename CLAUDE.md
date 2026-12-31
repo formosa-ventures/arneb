@@ -67,6 +67,8 @@ docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sq
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
 docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 docker compose up -d --wait schema-registry                 # Confluent schema registry on :8085 for its Avro topics
+docker compose up -d --wait mongodb                         # MongoDB 8.0 on :27018 (arneb / arneb-dev), empty, for the mongodb connector
+docker compose up -d elasticsearch opensearch              # Elasticsearch 9.2 on :9200 (elastic / arneb-dev), OpenSearch 3.4 on :9201, both empty
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -244,6 +246,16 @@ crates/
 │                  # are columns; the latest schemas travel in the plan (decode.rs).
 │                  # Live tests need ARNEB_TEST_KAFKA_URL and ARNEB_TEST_SCHEMA_REGISTRY_URL
 │                  # (docker compose up -d kafka schema-registry).
+├── mongodb/       # Read-only MongoDB catalog (`type = "mongodb"`): columns from a sample of the
+│                  # documents or from Trino's `_schema` collection (schema.rs), a value that
+│                  # does not fit is an error (decode.rs), filters as query documents that may
+│                  # match too much but never too little (query.rs), `_id` ranges as partitions
+│                  # (catalog.rs). Live tests need ARNEB_TEST_MONGODB_URL.
+├── elasticsearch/ # Read-only Elasticsearch / OpenSearch catalog (`type = "elasticsearch"` or
+│                  # `"opensearch"`): columns from index mappings (mapping.rs), filters as query
+│                  # DSL that may match too much but never too little (query.rs), one sliced
+│                  # scroll per partition (source.rs). Live tests write their own indices; need
+│                  # ARNEB_TEST_ELASTICSEARCH_URL / ARNEB_TEST_OPENSEARCH_URL.
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
@@ -381,7 +393,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.7: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625); A6 read-only Arrow Flight SQL endpoint, off by default (#566, #675, #681); `.deb`/`.rpm` packages (#592) and Python wheels (#588) on each release; Iceberg REST catalogs (#642), v2 delete files (#643), file pruning (#645) and `INSERT`, off by default (#656, #664, #678, #686, #692; #640); Hive files skipped by partition filters (#641); ClickHouse connector (#662); views (#660), CUBE / GROUPING SETS (#658), LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTILE (#657), `FILTER (WHERE ...)` (#663, #688), JSON functions and `approx_distinct` (#661); `DISTINCT` aggregates and set operations spill (#620, #621), top-k for `ORDER BY ... LIMIT` (#618, #677); planner (#585, #628); wrong results fixed: Hive Parquet columns by name (#627), INT96 dates (#650), `VARCHAR(n)` casts (#648), `-0.0` (#654), NaN (#674), group keys past 4 GiB (#676), `random()` sort keys (#691); pgwire parameters (#577, #582, #679, #682, #683)
 - v0.3.8: Iceberg REST catalogs: `CREATE TABLE AS` (#694, refs #640; check with `scripts/iceberg-write-smoke.py`), branch retention settings kept and lost races as `40001` (#709), whole manifests skipped by partition summaries (#699, closes #639); Parquet columns of types SQL does not have (#718, refs #708; left: a file with a `time64` or `duration` column); `arneb mcp --db` (#706, refs #371); the embedded engine on Windows, built from source, tests in `windows.yml` (#717); scalar subqueries in every operator (#703); wrong values fixed: `INSERT` (#696) and array casts (#715) convert as `CAST`, CSV codes with leading zeros are text (#716), text that is no number is an error (#697); `CREATE TABLE` refuses the clauses it ignored (#713, breaking); zoned literals next to nanosecond columns (#714); Describe over `system.runtime.queries` (#701)
 - v0.3.9: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs (#734), workers write the files (#738; `remote_write.rs`, `write_stages.rs`); Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone) (#747); connectors: Delta Lake by path (#726, #736) and in HMS (#739), SQL Server (#752, #635), Kafka (#754), MariaDB / StarRocks / Doris (#750), ClickHouse aggregate pushdown (#732), `ssl_mode` for PostgreSQL and MySQL (#725); array, map and struct columns (#741, #751, #753), `UNNEST` in FROM (#756), array and map functions (#757); ROWS frames and the WINDOW clause (#728), `max_by` / `approx_percentile` / `listagg` (#730), `IS DISTINCT FROM` (#759), `VARBINARY` keys and `X'...'` (#749); ignored clauses are errors (#724, breaking); equal stages of a query run once (#735); hyper 1.13 against hanging Flight calls (#758); a lost worker found behind a lost reader (#764; some cases left); window keys by value (#765); bytea text with `\x` (#768)
-- on main since v0.3.9, not released yet: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, refs #640); Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`)
+- on main since v0.3.9, not released yet: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, refs #640); Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`); read-only Elasticsearch and OpenSearch connector (#748)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
 - later: the rest of E6 (compaction, #371), publishing the TS client
 

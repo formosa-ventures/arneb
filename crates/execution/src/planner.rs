@@ -1061,7 +1061,7 @@ impl ExecutionContext {
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         // Step CP2 (2026-05-16): logical pre-pass that propagates
         // "needed columns" top-down through Filter/Projection/
-        // Aggregate/Sort/Limit/Join(Inner) into TableScans, wrapping
+        // Aggregate/Sort/Limit/Join into TableScans, wrapping
         // each pruned scan with a `Projection(needed cols)` and
         // rewriting all upstream column references through an
         // old→new index mapping. The existing Projection-over-
@@ -1072,7 +1072,7 @@ impl ExecutionContext {
         // For multi-table inner joins (Q12, parts of Q05/Q10) this
         // extends the single-table CP gain (Q01 -67%) to join paths
         // — lineitem's 16 cols typically reduce to 3-5 actually
-        // used. Non-INNER joins and unsupported variants bail out
+        // used. Unsupported variants bail out
         // (return original subtree + identity mapping).
         with_planning_stack(|| {
             let needed_at_root: std::collections::BTreeSet<usize> = (0..logical.width()).collect();
@@ -2280,9 +2280,8 @@ fn narrowest_column(schema: &[arneb_common::types::ColumnInfo]) -> usize {
 ///   the node's own expressions reference (parent needed becomes
 ///   irrelevant once the schema is rewritten). Output mapping is
 ///   identity since these nodes emit the same logical schema.
-/// - Join (INNER, LEFT, CROSS): splits needed into per-side, recurses each,
-///   combines the per-side mappings into a joined mapping. RIGHT/FULL
-///   joins bail out.
+/// - Join (all types): split output and ON condition columns by side,
+///   prune both inputs, and combine their mappings in left-to-right order.
 /// - Distinct: needs every input column, since all of them take part in
 ///   the comparison.
 /// - UnionAll: every branch is pruned to the same needed set (the
@@ -2312,7 +2311,6 @@ pub fn prune_for_columns_with_exchange_fallback(
 ) -> (arneb_planner::LogicalPlan, HashMap<usize, usize>) {
     use arneb_common::types::ColumnInfo;
     use arneb_planner::{JoinCondition, LogicalPlan as L, PlanExpr};
-    use arneb_sql_parser::ast;
     use std::collections::BTreeSet;
 
     let n_out = plan.width();
@@ -2760,17 +2758,8 @@ pub fn prune_for_columns_with_exchange_fallback(
             condition,
             dynamic_filter_ids,
         } => {
-            // INNER, LEFT, and CROSS joins are safe to column-prune: all
-            // preserve schema structure identically (left || right),
-            // pruning columns from a child is independent of row
-            // preservation. RIGHT/FULL bail out — they'd require
-            // swapping semantics that the planner doesn't model.
-            if !matches!(
-                join_type,
-                ast::JoinType::Inner | ast::JoinType::Left | ast::JoinType::Cross
-            ) {
-                return (plan.clone(), identity_map(n_out));
-            }
+            // Every join outputs left || right. The join type determines
+            // which unmatched rows are kept and padded with NULLs.
             let left_n = left.width();
             let _right_n = right.width();
 
@@ -6507,6 +6496,97 @@ mod tests {
         }
         left_rows.sort();
         assert_eq!(left_rows, vec![1, 2]);
+    }
+
+    /// Which rows a join keeps does not depend on the columns it carries, so
+    /// RIGHT and FULL joins read as little as INNER and LEFT joins do.
+    #[tokio::test]
+    async fn every_join_type_reads_only_the_columns_used() {
+        use arrow::array::Array as _;
+
+        let (ctx, left_info, right_info, _) = join_equivalence_sources();
+        // `l_id > 1` is false for one matching pair, so both sides have rows
+        // without a match.
+        let over_one = PlanExpr::BinaryOp {
+            left: Box::new(column_ref(0, "l_id")),
+            op: ast::BinaryOp::Gt,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Int32(1),
+                span: None,
+            }),
+            span: None,
+        };
+        let JoinCondition::On(keys_equal) = inner_join_condition(0, 2) else {
+            unreachable!()
+        };
+        let condition = PlanExpr::BinaryOp {
+            left: Box::new(keys_equal),
+            op: ast::BinaryOp::And,
+            right: Box::new(over_one),
+            span: None,
+        };
+        let matched = [[Some(2), Some(200)], [Some(2), Some(201)]];
+        let left_only = [[Some(1), None]];
+        let right_only = [[None, Some(100)], [None, Some(300)]];
+        for (join_type, unmatched) in [
+            (ast::JoinType::Inner, vec![]),
+            (ast::JoinType::Left, left_only.to_vec()),
+            (ast::JoinType::Right, right_only.to_vec()),
+            (
+                ast::JoinType::Full,
+                [&left_only[..], &right_only[..]].concat(),
+            ),
+        ] {
+            let plan = LogicalPlan::Join {
+                left: Box::new(table_scan("left_t", left_info.clone())),
+                right: Box::new(table_scan("right_t", right_info.clone())),
+                join_type,
+                condition: JoinCondition::On(condition.clone()),
+                dynamic_filter_ids: Vec::new(),
+            };
+            // `l_val` is not used at all: the join reads three of the four.
+            let (pruned, mapping) = prune_for_columns(&plan, &[0, 3].into());
+            let names: Vec<String> = pruned.schema().into_iter().map(|c| c.name).collect();
+            assert_eq!(names, ["l_id", "r_id", "r_val"], "{join_type:?}");
+            assert_eq!((mapping[&0], mapping[&3]), (0, 2), "{join_type:?}");
+
+            let project = LogicalPlan::Projection {
+                input: Box::new(plan),
+                exprs: vec![column_ref(0, "l_id"), column_ref(3, "r_val")],
+                schema: vec![left_info[0].clone(), right_info[1].clone()]
+                    .into_iter()
+                    .map(|c| ColumnInfo {
+                        nullable: true,
+                        ..c
+                    })
+                    .collect(),
+            };
+            let exec = ctx.create_physical_plan(&project).unwrap();
+            let mut rows = Vec::new();
+            for partition in 0..exec.output_partitioning().partition_count() {
+                let stream = exec.execute(partition).await.unwrap();
+                for batch in collect_stream(stream).await.unwrap() {
+                    let value = |column: usize, row: usize| {
+                        let ints = batch.column(column).as_any();
+                        let ints = ints.downcast_ref::<Int32Array>().unwrap();
+                        ints.is_valid(row).then(|| ints.value(row))
+                    };
+                    rows.extend((0..batch.num_rows()).map(|row| [value(0, row), value(1, row)]));
+                }
+            }
+            rows.sort();
+            let mut expected = [&matched[..], &unmatched[..]].concat();
+            expected.sort();
+            assert_eq!(rows, expected, "{join_type:?}");
+        }
+    }
+
+    fn column_ref(index: usize, name: &str) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        }
     }
 
     /// `CAST(column AS data_type)`, a non-column join key operand.

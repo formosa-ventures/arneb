@@ -1990,7 +1990,9 @@ mod tests {
             let sort_columns = |batch: &RecordBatch| {
                 vec![
                     SortColumn {
-                        values: batch.column(0).clone(),
+                        // Arrow sorts a NaN with its sign bit set below
+                        // every number.
+                        values: arneb_common::float_zero::unify_zeros(batch.column(0)),
                         options: Some(SortOptions {
                             descending: !asc,
                             nulls_first,

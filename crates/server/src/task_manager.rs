@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use arneb_catalog::CatalogManager;
+use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::inflight_budget::InflightBudget;
 use arneb_common::stack::planning_step;
 use arneb_common::types::TableReference;
@@ -14,6 +15,9 @@ use arneb_execution::memory_pool::{MemoryPool, QueryMemoryPool};
 use arneb_execution::DynamicFilterCollector;
 use arneb_planner::LogicalPlan;
 use arneb_rpc::{FlightState, OutputBuffer, TaskDescriptor};
+use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::compute::{cast_with_options, CastOptions};
+use arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
 use futures::StreamExt;
 
 use crate::memory_probe::MemoryProbe;
@@ -1078,8 +1082,7 @@ impl TaskManager {
             (Some(_), _) => return Err("this task cannot write to its table".to_owned().into()),
             (None, _) => physical_plan,
         };
-        let output_schema_arrow =
-            arneb_execution::column_info_to_arrow_schema(&physical_plan.schema());
+        let output_schema = arneb_execution::column_info_to_arrow_schema(&physical_plan.schema());
 
         // A2.1.2 (2026-05-28): broadcast producer branch. When the coord
         // marks this fragment broadcast (`descriptor.broadcast == true`),
@@ -1098,7 +1101,7 @@ impl TaskManager {
                 );
             }
             let bbuf = Arc::new(
-                arneb_rpc::BroadcastOutputBuffer::new(output_schema_arrow)
+                arneb_rpc::BroadcastOutputBuffer::new(output_schema.clone())
                     .with_expected_consumers(descriptor.broadcast_consumers as usize),
             );
             let failure_flag = bbuf.failure_handle();
@@ -1131,7 +1134,7 @@ impl TaskManager {
                 };
                 let mut rows: usize = 0;
                 while let Some(batch_result) = stream.next().await {
-                    let batch = match batch_result {
+                    let batch = match batch_result.and_then(|b| exchange_batch(b, &output_schema)) {
                         Ok(b) => b,
                         Err(e) => {
                             let msg = record_failure(arneb_rpc::TaskFailure::from_error(
@@ -1200,7 +1203,7 @@ impl TaskManager {
         // happens to pull. Drop cap to 64 to bound the in-flight
         // buffer to ~1.6 GB worst-case per partition (still generous;
         // typical lineitem-class fragments fit far smaller).
-        let mut buffer = OutputBuffer::new(n_out, output_buffer_capacity(), output_schema_arrow)
+        let mut buffer = OutputBuffer::new(n_out, output_buffer_capacity(), output_schema.clone())
             .with_memory_pool(query_pool.clone())
             .with_inflight_budget(Arc::clone(&inflight_budget));
         let senders = buffer.take_senders();
@@ -1211,8 +1214,6 @@ impl TaskManager {
         self.flight_state
             .register_partitioned_buffer(task_id_str.clone(), buffer);
 
-        let output_schema_for_spill =
-            arneb_execution::column_info_to_arrow_schema(&physical_plan.schema());
         // q21 SF30 fix: when our consumer must drain this output fully, a
         // mid-stream dropped receiver is a SILENT truncation (not a legitimate
         // LIMIT early-stop) — fail loud instead of returning Ok with missing
@@ -1244,7 +1245,7 @@ impl TaskManager {
             let plan_for_pump = physical_plan.clone();
             let task_id_for_log = task_id_str.clone();
             let failure_flag = Arc::clone(&failure_flag);
-            let spill_schema = output_schema_for_spill.clone();
+            let schema = output_schema.clone();
             pumpers.push(tokio::spawn(async move {
                 let record_failure = |err: arneb_rpc::TaskFailure| {
                     if let Ok(mut guard) = failure_flag.lock() {
@@ -1276,7 +1277,7 @@ impl TaskManager {
                 let mut consumer_gone = false;
 
                 while let Some(batch_result) = stream.next().await {
-                    let batch = match batch_result {
+                    let batch = match batch_result.and_then(|b| exchange_batch(b, &schema)) {
                         Ok(b) => b,
                         Err(e) => {
                             return Err(record_failure(arneb_rpc::TaskFailure::from_error(
@@ -1341,7 +1342,7 @@ impl TaskManager {
                     };
                     if let Some(returned) = overflow {
                         let mut sw = match arneb_execution::spill::SpillWriter::new(
-                            spill_schema.clone(),
+                            schema.clone(),
                             &format!("exchange_{task_id_for_log}_p{partition_idx}"),
                         ) {
                             Ok(w) => w,
@@ -1521,11 +1522,13 @@ async fn fill_shared_partition(
     let mut stream = plan.execute(partition).await.map_err(|e| {
         TaskFailure::from_execution_error(&format!("execute({partition}) failed"), &e)
     })?;
+    let schema = buffer.schema();
     let mut rows = 0;
     let mut spill: Option<SpillWriter> = None;
     while let Some(batch) = stream.next().await {
-        let batch =
-            batch.map_err(|e| TaskFailure::from_error("stream error during execution", &e))?;
+        let batch = batch
+            .and_then(|b| exchange_batch(b, &schema))
+            .map_err(|e| TaskFailure::from_error("stream error during execution", &e))?;
         rows += batch.num_rows();
         let batch = match &spill {
             Some(_) => batch,
@@ -1537,7 +1540,7 @@ async fn fill_shared_partition(
         // Once one batch is on disk all later ones follow it: every reader
         // gets the rows in the same order.
         if spill.is_none() {
-            spill = Some(SpillWriter::new(buffer.schema(), spill_name).map_err(spill_failed)?);
+            spill = Some(SpillWriter::new(schema.clone(), spill_name).map_err(spill_failed)?);
         }
         if let Some(writer) = &mut spill {
             writer.write(&batch).map_err(spill_failed)?;
@@ -1806,6 +1809,48 @@ fn version_mismatch(
          query",
         planned.generation
     )
+}
+
+/// Flight and spill IPC use one planned schema even when successive batches
+/// come from files with different field metadata or list element declarations.
+fn exchange_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, ArnebError> {
+    if batch.schema_ref() == schema {
+        return Ok(batch);
+    }
+
+    let (_, mut columns, rows) = batch.into_parts();
+    for (column, field) in columns.iter_mut().zip(schema.fields()) {
+        let actual = column.data_type();
+        let expected = field.data_type();
+        if actual == expected {
+            continue;
+        }
+
+        // Only reconcile representations of the same SQL type. Arrow can
+        // otherwise cast even a scalar to a list, hiding a bad plan.
+        if !arneb_common::DataType::try_from(actual.clone())
+            .is_ok_and(|ty| ArrowDataType::from(ty) == *expected)
+        {
+            return Err(ExecutionError::InvalidOperation(format!(
+                "exchange column '{}': expected {expected}, got {actual}",
+                field.name()
+            ))
+            .into());
+        }
+        let strict = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        *column = cast_with_options(column, expected, &strict).map_err(|e| {
+            ExecutionError::InvalidOperation(format!(
+                "exchange column '{}': cannot cast {actual} to {expected}: {e}",
+                field.name()
+            ))
+        })?;
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+        .map_err(|e| ExecutionError::from(e).into())
 }
 
 /// exec-memory-accounting D2: drain a finished exchange spill file back through

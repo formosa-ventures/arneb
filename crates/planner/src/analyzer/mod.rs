@@ -636,15 +636,29 @@ pub(crate) fn function_return_type(
                 _ => Some(DataType::Utf8),
             }
         }
-        "SUBSTRING" | "SUBSTR" | "CONCAT" | "REPLACE" | "SPLIT_PART" | "REVERSE" | "LPAD"
-        | "RPAD" | "CHR" | "CONCAT_WS" | "TRANSLATE" | "REGEXP_EXTRACT" | "REGEXP_REPLACE"
-        | "LIKE_ESCAPE" => Some(DataType::Utf8),
+        // These have a VARBINARY form. An unbound parameter counts as text.
+        "SUBSTRING" | "SUBSTR" | "REVERSE" | "LPAD" | "RPAD" | "CONCAT" => {
+            let compared = if name.eq_ignore_ascii_case("CONCAT") {
+                args
+            } else {
+                args.get(..1).unwrap_or_default()
+            };
+            let types: Vec<_> = compared
+                .iter()
+                .map(|a| plan_expr_type(a, schema).unwrap_or(DataType::Utf8))
+                .collect();
+            Some(text_or_binary(&types))
+        }
+        "REPLACE" | "SPLIT_PART" | "CHR" | "CONCAT_WS" | "TRANSLATE" | "REGEXP_EXTRACT"
+        | "REGEXP_REPLACE" | "LIKE_ESCAPE" => Some(DataType::Utf8),
         "LENGTH"
         | "POSITION"
         | "STRPOS"
         | "REGEXP_COUNT"
         | "LEVENSHTEIN_DISTANCE"
         | "HAMMING_DISTANCE" => Some(DataType::Int64),
+        "TO_HEX" | "TO_BASE64" | "FROM_UTF8" | "TYPEOF" => Some(DataType::Utf8),
+        "FROM_HEX" | "FROM_BASE64" | "TO_UTF8" => Some(DataType::Binary),
         "CODEPOINT" => Some(DataType::Int32),
         "STARTS_WITH" | "REGEXP_LIKE" => Some(DataType::Boolean),
         // PostgreSQL catalog functions (pg-catalog-tables).
@@ -654,6 +668,8 @@ pub(crate) fn function_return_type(
         | "COL_DESCRIPTION"
         | "PG_GET_CONSTRAINTDEF"
         | "PG_GET_EXPR"
+        | "PG_GET_PARTKEYDEF"
+        | "PG_SIZE_PRETTY"
         | "PG_GET_INDEXDEF"
         | "PG_GET_SERIAL_SEQUENCE"
         | "JSON_BUILD_OBJECT"
@@ -668,6 +684,7 @@ pub(crate) fn function_return_type(
         | "VERSION"
         | "CURRENT_SETTING"
         | "__REGCLASS_NAME" => Some(DataType::Utf8),
+        "PG_TABLE_SIZE" => Some(DataType::Int64),
         "PG_TABLE_IS_VISIBLE"
         | "PG_IS_OTHER_TEMP_SCHEMA"
         | "PG_COLLATION_IS_VISIBLE"
@@ -842,6 +859,19 @@ fn is_integer_type(t: &DataType) -> bool {
         t,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
     )
+}
+
+/// The type of a string function that also has a `VARBINARY` form, whose
+/// result is that of `types`: `VARBINARY` when they are, NULLs aside, and
+/// `VARCHAR` otherwise. Shared with the execution-side implementation so the
+/// planned and evaluated types always agree.
+pub fn text_or_binary(types: &[DataType]) -> DataType {
+    let mut known = types.iter().filter(|t| **t != DataType::Null).peekable();
+    if known.peek().is_some() && known.all(|t| *t == DataType::Binary) {
+        DataType::Binary
+    } else {
+        DataType::Utf8
+    }
 }
 
 /// Common supertype of a variadic argument list (`GREATEST`, `LEAST`),

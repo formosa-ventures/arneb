@@ -36,12 +36,16 @@ use arneb_connectors::scan_adapter::{
     adapt_batch, field_by_name, remap_filter, ColumnSource, ValueSource,
 };
 use arneb_connectors::storage::{StorageRegistry, StorageUri};
-use arneb_connectors::ConnectorFactory;
+use arneb_connectors::{ConnectorFactory, TableWriteProvider};
 use arneb_delta::DeltaTables;
 use arneb_execution::{ConstantColumns, DataSource, DynamicFilterDomain, ScanContext};
+use arneb_iceberg::write_provider::IcebergWriteProvider;
+use arneb_planner::pushdown::ScanPath;
 use arneb_planner::PlanExpr;
 
+use crate::catalog::HmsClient;
 use crate::orc;
+use crate::writes::HiveIcebergTables;
 
 /// Table-scan property keys set by
 /// [`HiveTableProvider`](crate::catalog::HiveTableProvider) and read by
@@ -298,9 +302,9 @@ impl HiveDataSource {
             if paths.is_empty() {
                 continue;
             }
-            let raw: Vec<&str> = partition.values.iter().map(String::as_str).collect();
-            let partition_values = typed_partition_values(&raw, partition_columns, &location)
-                .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
+            let partition_values =
+                typed_partition_values(&partition.values, partition_columns, &location)
+                    .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
             files.extend(paths.into_iter().map(|path| HiveFile {
                 store: store.clone(),
                 path,
@@ -494,7 +498,16 @@ impl DataSource for HiveDataSource {
             let first = self.column_schema.len() - self.partition_column_count;
             let ruled_out = ConstantColumns::new(first, &file.partition_values)
                 .is_some_and(|values| values.rule_out(ctx));
+
             if ruled_out {
+                tracing::info!(
+                    target: "arneb::profile",
+                    op = "HiveScan",
+                    partition,
+                    splits_skipped = 1_u64,
+                    "Hive split skipped"
+                );
+
                 debug!(path = %file.path, split_idx, "skipped file: partition values filtered out");
                 return Ok(stream_from_batches(output_schema, vec![]));
             }
@@ -795,6 +808,7 @@ pub struct HiveConnectorFactory {
     /// Storage registry for resolving object stores.
     storage_registry: Arc<StorageRegistry>,
     delta: Arc<DeltaTables>,
+    writes: Option<Arc<dyn TableWriteProvider>>,
 }
 
 impl HiveConnectorFactory {
@@ -812,7 +826,19 @@ impl HiveConnectorFactory {
         Self {
             storage_registry,
             delta,
+            writes: None,
         }
+    }
+
+    /// Also append to Iceberg tables, committing through `client`.
+    pub fn with_writes(mut self, client: Arc<HmsClient>) -> Self {
+        let storage = Arc::clone(&self.storage_registry);
+        let tables = HiveIcebergTables::new(client, Arc::clone(&storage));
+        self.writes = Some(Arc::new(IcebergWriteProvider::new(
+            Arc::new(tables),
+            storage,
+        )));
+        self
     }
 }
 
@@ -827,6 +853,61 @@ impl fmt::Debug for HiveConnectorFactory {
 impl ConnectorFactory for HiveConnectorFactory {
     fn name(&self) -> &str {
         "hive"
+    }
+
+    fn write_provider(&self) -> Option<Arc<dyn TableWriteProvider>> {
+        self.writes.clone()
+    }
+
+    fn prune_scan(&self, scan: &ScanPath<'_>) -> Option<HashMap<String, String>> {
+        // Only registered Hive partitions carry both properties. Redirects and
+        // directory discovery use their own scan properties.
+        let json = scan.properties.get(props::PARTITIONS)?;
+        let count = scan
+            .properties
+            .get(props::PARTITION_COLUMNS)?
+            .parse()
+            .ok()?;
+        let columns = partition_columns(scan.schema, count).ok()?;
+        let first = scan.schema.len() - count;
+
+        let filters = scan.partition_filters(first);
+        if filters.is_empty() {
+            return None;
+        }
+
+        let ctx = ScanContext::default().with_skip_filters(filters);
+        let partitions = decode_partitions(json).ok()?;
+        let total = partitions.len();
+        let mut kept = Vec::new();
+
+        for partition in partitions {
+            // Leave malformed metadata to open_partitions. It validates arity
+            // before listing but casts values only for nonempty directories.
+            if partition.values.len() != count {
+                return None;
+            }
+
+            let values =
+                typed_partition_values(&partition.values, columns, &partition.location).ok()?;
+            if !ConstantColumns::new(first, &values)?.rule_out(&ctx) {
+                kept.push(partition);
+            }
+        }
+
+        tracing::info!(
+            target: "arneb::profile",
+            op = "HivePartitionPruning",
+            table = %scan.table,
+            partitions_total = total,
+            partitions_kept = kept.len(),
+            partitions_pruned = total - kept.len(),
+            "Hive partition pruning"
+        );
+
+        // An explicit [] prevents a fallback to directory discovery.
+        (kept.len() < total)
+            .then(|| HashMap::from([(props::PARTITIONS.into(), encode_partitions(&kept))]))
     }
 
     async fn create_data_source(
@@ -1439,7 +1520,7 @@ mod tests {
             .join("../delta/tests/data/spark/rewritten");
         let storage = Arc::new(StorageRegistry::new());
         let provider = DeltaTables::new(storage.clone())
-            .provider(table.to_str().unwrap(), ("db".into(), "t".into()))
+            .provider(table.to_str().unwrap(), Some(("db".into(), "t".into())))
             .await
             .unwrap();
         assert_eq!(provider.canonical_name(), Some(("db".into(), "t".into())));

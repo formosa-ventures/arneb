@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
+use arneb_planner::analyzer::text_or_binary;
 use arrow::array::{
     Array, ArrayRef, Int32Array, Int64Array, Int64Builder, StringArray, StringBuilder,
 };
 
 use super::args::{check_arity, int64, invalid, utf8};
 use super::registry::ScalarFunction;
+use super::varbinary::{self, is_binary};
 
 /// Return all built-in string functions.
 pub(crate) fn all_string_functions() -> Vec<Arc<dyn ScalarFunction>> {
@@ -99,8 +101,8 @@ impl ScalarFunction for SubstringFunction {
     fn name(&self) -> &str {
         "SUBSTRING"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Utf8)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(text_or_binary(arg_types.get(..1).unwrap_or_default()))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         // SUBSTRING(str, start [, length])
@@ -108,6 +110,9 @@ impl ScalarFunction for SubstringFunction {
             return Err(ExecutionError::InvalidOperation(
                 "SUBSTRING requires at least 2 arguments".to_string(),
             ));
+        }
+        if is_binary(&args[0]) {
+            return varbinary::substring(args);
         }
         let str_arr = &utf8(&args[0], self.name())?;
         let start_arr = &int64(&args[1], "SUBSTRING")?;
@@ -265,14 +270,18 @@ impl ScalarFunction for ConcatFunction {
     fn name(&self) -> &str {
         "CONCAT"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Utf8)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(text_or_binary(arg_types))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         if args.is_empty() {
             return Err(ExecutionError::InvalidOperation(
                 "CONCAT requires at least 1 argument".to_string(),
             ));
+        }
+        let null = |a: &ArrayRef| a.data_type().is_null();
+        if args.iter().any(is_binary) && args.iter().all(|a| is_binary(a) || null(a)) {
+            return varbinary::concat(args);
         }
         let len = args[0].len();
         let owned: Vec<StringArray> = args
@@ -317,6 +326,9 @@ impl ScalarFunction for LengthFunction {
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         require_string_arg(args, 0, "LENGTH")?;
+        if is_binary(&args[0]) {
+            return varbinary::length(&args[0]);
+        }
         let arr = &utf8(&args[0], self.name())?;
         let result: Int64Array = arr
             .iter()
@@ -561,11 +573,14 @@ impl ScalarFunction for ReverseFunction {
     fn name(&self) -> &str {
         "REVERSE"
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Utf8)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(text_or_binary(arg_types.get(..1).unwrap_or_default()))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         check_arity("REVERSE", args, 1, 1)?;
+        if is_binary(&args[0]) {
+            return varbinary::reverse(&args[0]);
+        }
         let s = utf8(&args[0], "REVERSE")?;
         let result: StringArray = s
             .iter()
@@ -597,12 +612,15 @@ impl ScalarFunction for PadFunction {
             "RPAD"
         }
     }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Utf8)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(text_or_binary(arg_types.get(..1).unwrap_or_default()))
     }
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
         let name = self.name();
         check_arity(name, args, 3, 3)?;
+        if is_binary(&args[0]) {
+            return varbinary::pad(args, self.left, name);
+        }
         let s = utf8(&args[0], name)?;
         let size = int64(&args[1], name)?;
         let pad = utf8(&args[2], name)?;

@@ -138,6 +138,12 @@ SELECT id FROM files WHERE checksum = X'9f86d081';
   `MIN` and `MAX`.
 - A quoted string is not converted: `checksum = 'abc'` is an error. Write
   `CAST('abc' AS VARBINARY)`, the bytes of the text in UTF-8.
+- `'\x6162'::bytea` reads PostgreSQL's text form of the bytes instead. It works
+  on string literals and parameters only.
+- `||`, `LENGTH`, `SUBSTRING`, `REVERSE`, `LPAD` and `RPAD` work on the bytes:
+  `X'ff' || X'fe'` is `X'fffe'`. Any other string function, and `||` with a
+  string, reads the value as UTF-8 text. Bytes that are not UTF-8 are an error
+  there.
 
 ## Logical Operators
 
@@ -392,7 +398,7 @@ A value that is or contains a map cannot be a key of `GROUP BY`, `DISTINCT`,
 A dot reads a field of a struct (row) column, at any depth:
 
 ```sql
-SELECT addr.city, u.addr.geo.lat, items[1].sku FROM users u;
+SELECT addr.city, u.addr.geo.lat, u.items[1].sku FROM users u;
 ```
 
 - A dotted name is a column first: with a table `addr` in `FROM` that has a

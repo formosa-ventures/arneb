@@ -636,3 +636,54 @@ async fn a_varchar_length_cuts_a_parameter_and_leaves_its_type() {
     );
     assert_eq!(row.get::<_, &str>(0), "ab");
 }
+
+/// Bytes keep every value in both formats, and the type is inferred from a
+/// `VARBINARY` operand, as for other types.
+#[tokio::test]
+async fn bytes_bind_in_binary_and_text() {
+    let client = connect(start_server().await).await;
+    let all: Vec<u8> = (0..=255).collect();
+
+    for sql in ["SELECT $1::bytea", "SELECT CAST($1 AS VARBINARY)"] {
+        let echo = client.prepare(sql).await.unwrap();
+        assert_eq!(echo.params(), &[Type::BYTEA], "{sql}");
+        assert_eq!(echo.columns()[0].type_(), &Type::BYTEA, "{sql}");
+        for value in [Some(all.clone()), Some(vec![]), None] {
+            let row = client.query_one(&echo, &[&value]).await.unwrap();
+            assert_eq!(row.get::<_, Option<Vec<u8>>>(0), value, "{sql}");
+        }
+    }
+
+    let declared = client
+        .prepare_typed("SELECT $1", &[Type::BYTEA])
+        .await
+        .unwrap();
+    assert_eq!(declared.columns()[0].type_(), &Type::BYTEA);
+    for value in [Some(all), None] {
+        let row = client.query_one(&declared, &[&value]).await.unwrap();
+        assert_eq!(row.get::<_, Option<Vec<u8>>>(0), value);
+    }
+
+    let compared = client.prepare("SELECT X'6162' = $1").await.unwrap();
+    assert_eq!(compared.params(), &[Type::BYTEA]);
+    let row = client.query_one(&compared, &[&&b"ab"[..]]).await.unwrap();
+    assert!(row.get::<_, bool>(0));
+    for (text, equal) in [
+        (r"\x6162", true),
+        (r"\141b", true),
+        ("ab", true),
+        ("b", false),
+    ] {
+        let row = client
+            .query_one(&compared, &[&crate::support::TextParam(text)])
+            .await;
+        assert_eq!(row.unwrap().get::<_, bool>(0), equal, "{text}");
+    }
+    for text in [r"\x616", r"\xzz", r"a\b"] {
+        let error = client
+            .query_one(&compared, &[&crate::support::TextParam(text)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "22P02", "{text}");
+    }
+}

@@ -15,6 +15,8 @@ use tracing::{debug, warn};
 
 use arneb_common::error::ConnectorError;
 
+use crate::table_catalog::CommitAnswer;
+
 /// Time allowed to open one connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for one request, the answer included.
@@ -180,22 +182,6 @@ impl From<RestError> for ConnectorError {
         let (RestError::NotFound(m) | RestError::Forbidden(m) | RestError::Failed(m)) = e;
         ConnectorError::ConnectionFailed(m)
     }
-}
-
-/// How the catalog answered a commit.
-#[derive(Debug)]
-pub(crate) enum CommitAnswer {
-    /// Applied.
-    Applied,
-    /// The request did not reach the catalog, or it was turned away before
-    /// being looked at. It can be sent again.
-    NotProcessed(String),
-    /// Not applied: the table is not as the request requires (409).
-    Conflict(String),
-    /// Not applied, and sending it again will not help.
-    Rejected(String),
-    /// It may or may not have been applied, or may still be.
-    Unknown(String),
 }
 
 /// An OAuth2 access token.

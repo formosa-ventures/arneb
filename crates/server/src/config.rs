@@ -1983,7 +1983,8 @@ pub struct CatalogConfig {
     /// OAuth2 scope (default `catalog`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth2_scope: Option<String>,
-    /// Allow writes to this catalog's tables (default false; iceberg only).
+    /// Allow writes to this catalog's Iceberg tables (default false;
+    /// iceberg and hive only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writes_enabled: Option<bool>,
 
@@ -2047,6 +2048,21 @@ pub struct CatalogConfig {
     /// `SCRAM-SHA-512` (kafka only; required with a user).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sasl_mechanism: Option<String>,
+    /// Base URLs of the schema registry that describes the Kafka messages,
+    /// separated by commas (kafka only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_url: Option<RedactedString>,
+    /// User for the schema registry (kafka only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_user: Option<String>,
+    /// Password for the schema registry (kafka only);
+    /// `ARNEB_CATALOG_<NAME>_SCHEMA_REGISTRY_PASSWORD` overrides it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_password: Option<RedactedString>,
+    /// PEM file with the CA certificates trusted for the schema registry
+    /// instead of the system's (kafka only). Every node reads its own copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_registry_ssl_root_cert: Option<PathBuf>,
 }
 
 impl CatalogConfig {
@@ -2067,10 +2083,11 @@ impl CatalogConfig {
 
     /// Refuses `writes_enabled = true` on a catalog type that has no
     /// writes, `snapshot_isolation_enabled` on one other than
-    /// `sqlserver` and `sasl_mechanism` on one other than `kafka`, rather than ignoring them.
+    /// `sqlserver` and the settings for Kafka on one other than `kafka`,
+    /// rather than ignoring them.
     pub fn check_type_settings(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.writes_enabled() || self.catalog_type == "iceberg",
+            !self.writes_enabled() || matches!(self.catalog_type.as_str(), "iceberg" | "hive"),
             "catalog '{}': writes_enabled is not supported for {} catalogs",
             self.name,
             self.catalog_type
@@ -2081,12 +2098,26 @@ impl CatalogConfig {
             self.name,
             self.catalog_type
         );
-        anyhow::ensure!(
-            self.sasl_mechanism.is_none() || self.catalog_type == "kafka",
-            "catalog '{}': sasl_mechanism is not supported for {} catalogs",
-            self.name,
-            self.catalog_type
-        );
+        for (set, field) in [
+            (self.sasl_mechanism.is_some(), "sasl_mechanism"),
+            (self.schema_registry_url.is_some(), "schema_registry_url"),
+            (self.schema_registry_user.is_some(), "schema_registry_user"),
+            (
+                self.schema_registry_password.is_some(),
+                "schema_registry_password",
+            ),
+            (
+                self.schema_registry_ssl_root_cert.is_some(),
+                "schema_registry_ssl_root_cert",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set || self.catalog_type == "kafka",
+                "catalog '{}': {field} is not supported for {} catalogs",
+                self.name,
+                self.catalog_type
+            );
+        }
         Ok(())
     }
 
@@ -2094,6 +2125,16 @@ impl CatalogConfig {
     /// `ARNEB_CATALOG_<NAME>_PASSWORD`, with the name upper-cased and every
     /// non-alphanumeric character replaced by `_`.
     pub fn password_env_var(&self) -> String {
+        self.env_var("PASSWORD")
+    }
+
+    /// The same for the schema registry's password:
+    /// `ARNEB_CATALOG_<NAME>_SCHEMA_REGISTRY_PASSWORD`.
+    pub fn registry_password_env_var(&self) -> String {
+        self.env_var("SCHEMA_REGISTRY_PASSWORD")
+    }
+
+    fn env_var(&self, setting: &str) -> String {
         let name: String = self
             .name
             .chars()
@@ -2105,13 +2146,20 @@ impl CatalogConfig {
                 }
             })
             .collect();
-        format!("ARNEB_CATALOG_{name}_PASSWORD")
+        format!("ARNEB_CATALOG_{name}_{setting}")
     }
 
     /// Apply `ARNEB_*` overrides (currently the password).
     pub fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) {
         if let Some(password) = env(&self.password_env_var()) {
             self.password = Some(RedactedString(password));
+        }
+        // Only where it means something, so that a variable of another
+        // catalog's name is no error.
+        if self.schema_registry_url.is_some() {
+            if let Some(password) = env(&self.registry_password_env_var()) {
+                self.schema_registry_password = Some(RedactedString(password));
+            }
         }
     }
 
@@ -2458,6 +2506,11 @@ impl CatalogConfig {
         }
         c.ssl_root_cert = self.ssl_root_cert.clone();
         c.validate_security().map_err(invalid)?;
+        c.schema_registry_url = self.schema_registry_url.as_ref().map(|u| u.0.clone());
+        c.schema_registry_user = self.schema_registry_user.clone();
+        c.schema_registry_password = self.schema_registry_password.as_ref().map(|p| p.0.clone());
+        c.schema_registry_ssl_root_cert = self.schema_registry_ssl_root_cert.clone();
+        c.validate_registry().map_err(invalid)?;
         if let Some(v) = self.max_connections {
             positive(v as u64, "max_connections")?;
             c.max_connections = v;
@@ -2573,12 +2626,17 @@ fn check_password_env_vars(catalogs: &[CatalogConfig]) -> Result<()> {
                 | "iceberg"
         )
     }) {
-        if let Some(other) = seen.insert(c.password_env_var(), &c.name) {
-            anyhow::bail!(
-                "catalogs '{other}' and '{}' would share {}; rename one",
-                c.name,
-                c.password_env_var()
-            );
+        let registry = c
+            .schema_registry_url
+            .is_some()
+            .then(|| c.registry_password_env_var());
+        for var in std::iter::once(c.password_env_var()).chain(registry) {
+            if let Some(other) = seen.insert(var.clone(), &c.name) {
+                anyhow::bail!(
+                    "catalogs '{other}' and '{}' would share {var}; rename one",
+                    c.name
+                );
+            }
         }
     }
     Ok(())
@@ -4694,6 +4752,11 @@ metastore_uri = "127.0.0.1:9083"
             ("ssl_mode", "\"prefer\""),
             ("ssl_root_cert", "\"/ca.pem\""),
             ("sasl_mechanism", "\"GSSAPI\""),
+            ("schema_registry_url", "\"registry:8081\""),
+            ("schema_registry_url", "\"http://u:p@registry:8081\""),
+            ("schema_registry_user", "\"u\""),
+            ("schema_registry_url", "\"http://a,ftp://b\""),
+            ("schema_registry_ssl_root_cert", "\"/ca.pem\""),
             ("max_connections", "0"),
             ("max_splits", "0"),
         ] {
@@ -4708,6 +4771,22 @@ metastore_uri = "127.0.0.1:9083"
         let e = mysql.check_type_settings().unwrap_err().to_string();
         assert!(e.contains("sasl_mechanism"), "{e}");
         c.check_type_settings().unwrap();
+
+        let mut c = catalog(
+            "schema_registry_url = \"https://r1:8081, https://r2/base\"\n\
+             schema_registry_user = \"reader\"\n",
+        );
+        assert!(c.kafka_config().is_err(), "a user without a password");
+        c.apply_env(|var| {
+            (var == "ARNEB_CATALOG_EVENTS_SCHEMA_REGISTRY_PASSWORD").then(|| "hunter3".into())
+        });
+        let k = c.kafka_config().unwrap();
+        assert_eq!(k.password, None);
+        assert_eq!(k.schema_registry_password.as_deref(), Some("hunter3"));
+        assert!(!format!("{c:?} {k:?}").contains("hunter3"));
+        c.catalog_type = "mysql".into();
+        let e = c.check_type_settings().unwrap_err().to_string();
+        assert!(e.contains("schema_registry_url"), "{e}");
     }
 
     #[test]
@@ -4940,7 +5019,7 @@ domain_compaction_threshold = 250
     }
 
     #[test]
-    fn writes_enabled_is_off_by_default_and_iceberg_only() {
+    fn writes_enabled_is_off_by_default_and_for_iceberg_tables_only() {
         let of = |kind: &str, extra: &str| -> CatalogConfig {
             toml::from_str(&format!("name = \"c\"\ntype = \"{kind}\"\n{extra}")).unwrap()
         };
@@ -4957,7 +5036,10 @@ domain_compaction_threshold = 250
             serde_json::from_value(serde_json::to_value(on).unwrap()).unwrap();
         assert!(restored.writes_enabled());
 
-        for kind in ["hive", "postgresql", "mysql"] {
+        of("hive", "writes_enabled = true\n")
+            .check_type_settings()
+            .unwrap();
+        for kind in ["postgresql", "mysql"] {
             let e = of(kind, "writes_enabled = true\n")
                 .check_type_settings()
                 .unwrap_err()
@@ -5086,6 +5168,27 @@ connection_url = "postgresql://h/b"
 
         let config: AppConfig = toml::from_str(&toml_str.replace("pg_prod", "pg_dev")).unwrap();
         assert!(check_password_env_vars(&config.catalogs).is_ok());
+
+        let toml_str = r#"
+[[catalogs]]
+name = "events"
+type = "kafka"
+connection_url = "kafka://h"
+schema_registry_url = "http://h"
+
+[[catalogs]]
+name = "events_schema_registry"
+type = "mysql"
+connection_url = "mysql://h"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        let err = check_password_env_vars(&config.catalogs)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ARNEB_CATALOG_EVENTS_SCHEMA_REGISTRY_PASSWORD"),
+            "{err}"
+        );
     }
 
     #[test]

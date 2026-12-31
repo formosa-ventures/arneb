@@ -2958,6 +2958,7 @@ impl<'a> QueryPlanner<'a> {
                             ast::FileScanFormat::Parquet => "parquet",
                             ast::FileScanFormat::Csv => "csv",
                             ast::FileScanFormat::Json => "json",
+                            ast::FileScanFormat::Delta => "delta",
                         }
                         .to_string()
                     }),
@@ -8538,6 +8539,8 @@ mod tests {
                 vec![DataType::Int64],
             ),
             ("SELECT (ARRAY[10, 20])[$1]", vec![DataType::Int64]),
+            ("SELECT to_hex($1)", vec![DataType::Binary]),
+            ("SELECT typeof($1 = 1)", vec![DataType::Int64]),
             (
                 "SELECT name IN ($1, $1, NULL) FROM users",
                 vec![DataType::Utf8],

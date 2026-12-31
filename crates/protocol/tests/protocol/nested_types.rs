@@ -225,6 +225,33 @@ async fn a_dotted_name_reaches_struct_fields() {
     );
 }
 
+/// The names before a subscript may include the table, as without one.
+#[tokio::test]
+async fn a_subscript_follows_a_qualified_column() {
+    let c = connect().await;
+    let columns = "tags[1], attrs['x'], items[1].sku, addr.geo.tags[1]";
+    for prefix in ["", "t.", "\"default\".t.", "file.\"default\".t."] {
+        let columns: Vec<_> = columns
+            .split(", ")
+            .map(|c| format!("{prefix}{c}"))
+            .collect();
+        let sql = format!("SELECT {} FROM t WHERE id = 1", columns.join(", "));
+        assert_eq!(rows(&c, &sql).await, ["a|1|s1|n"], "{sql}");
+    }
+    // In a join, a grouping key and a correlated subquery.
+    let sql = "SELECT a.tags[1], count(*) FROM t a JOIN t b ON a.attrs['x'] = b.attrs['x'] \
+               WHERE a.tags[1] IS NOT NULL GROUP BY a.tags[1]";
+    assert_eq!(rows(&c, sql).await, ["a|1"]);
+    let sql = "SELECT id FROM t o WHERE EXISTS \
+               (SELECT 1 FROM t i WHERE i.id = o.id AND i.attrs['x'] > 1)";
+    assert_eq!(rows(&c, sql).await, ["4"]);
+    // A column of the table `addr` comes before the field, as without a subscript.
+    let message = error(&c, "SELECT addr.city[1] FROM t, addr").await;
+    assert!(message.contains("not an array or a map"), "{message}");
+    let message = error(&c, "SELECT t.nope[1] FROM t").await;
+    assert!(message.contains("nope"), "{message}");
+}
+
 #[tokio::test]
 async fn a_column_comes_before_a_struct_field() {
     let c = connect().await;

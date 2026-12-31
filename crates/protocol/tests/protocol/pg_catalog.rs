@@ -1,6 +1,6 @@
-//! `pg_catalog` over pgwire, run in the engine (pg-catalog-tables). The
-//! statements are the ones dbt-postgres 1.11 and SQLAlchemy 2.1 send,
-//! recorded from PostgreSQL with `log_statement=all`.
+//! Catalog queries over pgwire. The dbt-postgres 1.11 and SQLAlchemy 2.1
+//! statements were recorded with PostgreSQL's `log_statement=all`. The
+//! DBeaver and psql queries follow their SQL for PostgreSQL 14 servers.
 
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 
 use arneb_catalog::{AccessRules, CatalogManager};
+use arneb_common::metrics::pg_catalog_fallbacks;
 use arneb_common::pg_oid;
 use arneb_common::types::{ColumnInfo, DataType};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema, MemoryTable};
@@ -361,7 +362,7 @@ async fn hidden_objects_are_absent() {
 async fn psql_privileges_fallback_lists_relations() {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
     let client = connect(pg_server(None).await).await;
-    let before = arneb_common::metrics::pg_catalog_fallbacks();
+    let before = pg_catalog_fallbacks();
 
     // Reduced from psql 16 \dp. The visitor sees pg_attribute in the
     // SELECT list before pg_class in the outer FROM clause.
@@ -378,28 +379,258 @@ async fn psql_privileges_fallback_lists_relations() {
     names.sort_unstable();
 
     assert_eq!(names, ["nation", "raw", "region"]);
-    assert_eq!(arneb_common::metrics::pg_catalog_fallbacks(), before + 1);
+    assert_eq!(pg_catalog_fallbacks(), before + 1);
 }
 
 #[tokio::test]
-async fn statements_the_engine_cannot_run_keep_the_fixed_result() {
-    let fallbacks = || {
-        let text = arneb_common::metrics::render(&[]);
-        text.lines()
-            .find_map(|l| l.strip_prefix("arneb_pg_catalog_fallbacks_total "))
-            .expect("fallback counter rendered")
-            .parse::<u64>()
-            .unwrap()
-    };
+async fn catalog_errors_do_not_return_whole_tables() {
     let _counter = crate::support::FALLBACK_COUNTER.lock().await;
-    let before = fallbacks();
     let client = connect(pg_server(None).await).await;
-    // SQLAlchemy's primary-key reflection reads arrays (stage 2b).
+    let before = pg_catalog_fallbacks();
+
+    for (sql, expected) in [
+        ("SELECT nosuch FROM information_schema.tables", "42703"),
+        ("SELECT nosuch FROM pg_catalog.pg_class", "42703"),
+        ("SELECT nosuch FROM pg_class", "42703"),
+        (
+            "SELECT n_name FROM nation WHERE n_name IN (SELECT table_name FROM information_schema.tables)",
+            "42P01",
+        ),
+        (
+            "SELECT n_name FROM nation JOIN pg_catalog.pg_class ON n_name = relname",
+            "42P01",
+        ),
+        ("SELECT CAST(table_name AS INTEGER) FROM information_schema.tables", "22P02"),
+    ] {
+        for err in [
+            client.simple_query(sql).await.unwrap_err(),
+            client.query(sql, &[]).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code().unwrap().code(), expected, "{sql}: {err:?}");
+        }
+    }
+
+    assert_eq!(pg_catalog_fallbacks(), before);
+}
+
+#[tokio::test]
+async fn catalog_name_in_a_literal_does_not_redirect_ctas() {
+    let port = pg_server(None).await;
+    let writer = connect(port).await;
+
+    writer
+        .simple_query("CREATE TABLE names AS SELECT 'pg_class' AS a")
+        .await
+        .unwrap();
+
+    let reader = connect(port).await;
+
+    assert_eq!(
+        column(&rows(&reader, "SELECT a FROM names").await, 0),
+        ["pg_class"]
+    );
+}
+
+#[tokio::test]
+async fn catalog_snapshot_rejects_writes_without_fallback() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let client = connect(pg_server(None).await).await;
+    let before = pg_catalog_fallbacks();
+
+    client
+        .simple_query("CREATE TABLE names (a VARCHAR)")
+        .await
+        .unwrap();
+
+    for sql in [
+        "INSERT INTO names SELECT table_name FROM information_schema.tables",
+        "CREATE TABLE copy AS SELECT relname FROM pg_class",
+        "DELETE FROM pg_catalog.pg_class",
+        "/* SELECT */ INSERT INTO names SELECT unnest(relname) FROM pg_catalog.pg_class",
+        "INSERT INTO names SELECT table_name FROM information_schema.tables WHERE table_name ~~ 'n%' ESCAPE '\\'",
+    ] {
+        client.simple_query(sql).await.unwrap_err();
+        client.execute(sql, &[]).await.unwrap_err();
+    }
+
+    assert_eq!(pg_catalog_fallbacks(), before);
+
+    assert_eq!(
+        column(&rows(&client, "SELECT count(*) FROM names").await, 0),
+        ["0"]
+    );
+
+    let error = client.simple_query("SELECT * FROM copy").await.unwrap_err();
+
+    assert_eq!(error.code().unwrap().code(), "42P01");
+
+    assert!(!rows(&client, "SELECT relname FROM pg_class")
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn runtime_query_snapshot_rejects_writes() {
+    let client = connect(pg_server(None).await).await;
+
+    client
+        .simple_query("CREATE TABLE ids (id VARCHAR)")
+        .await
+        .unwrap();
+
+    for sql in [
+        "CREATE TABLE copy AS SELECT query_id FROM system.runtime.queries",
+        "INSERT INTO ids SELECT query_id FROM system.runtime.queries",
+    ] {
+        for err in [
+            client.simple_query(sql).await.unwrap_err(),
+            client.execute(sql, &[]).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
+        }
+    }
+
+    let err = client.simple_query("SELECT * FROM copy").await.unwrap_err();
+
+    assert_eq!(err.code().unwrap().code(), "42P01");
+    assert_eq!(
+        column(&rows(&client, "SELECT count(*) FROM ids").await, 0),
+        ["0"]
+    );
+
+    assert!(
+        !rows(&client, "SELECT query_id FROM system.runtime.queries")
+            .await
+            .is_empty()
+    );
+}
+
+/// DBeaver PostgreSchema.java, prepareLookupStatement, with JDBC's
+/// namespace parameter bound as a bigint.
+#[tokio::test]
+async fn dbeaver_table_list() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = pg_catalog_fallbacks();
+    let client = connect(pg_server(None).await).await;
+
+    let sql = "SELECT c.oid,c.*,d.description,
+        pg_catalog.pg_get_expr(c.relpartbound, c.oid) as partition_expr,
+        pg_catalog.pg_get_partkeydef(c.oid) as partition_key
+        FROM pg_catalog.pg_class c
+        LEFT OUTER JOIN pg_catalog.pg_description d
+          ON d.objoid=c.oid AND d.objsubid=0 AND d.classoid='pg_class'::regclass
+        WHERE c.relnamespace=$1 AND c.relkind not in ('i','I','c')";
+
+    let namespace = pg_oid::namespace_oid("file", "default");
+    let result = client.query(sql, &[&namespace]).await.unwrap();
+
+    let mut names = Vec::new();
+
+    for row in &result {
+        names.push(row.get::<_, &str>("relname"));
+
+        assert_eq!(row.get::<_, Option<&str>>("relpartbound"), None);
+        assert_eq!(row.get::<_, Option<&str>>("partition_expr"), None);
+        assert_eq!(row.get::<_, Option<&str>>("partition_key"), None);
+    }
+
+    names.sort_unstable();
+
+    assert_eq!(names, ["nation", "region"]);
+    assert_eq!(pg_catalog_fallbacks(), before);
+}
+
+/// psql 19 describe.c, listTables (\dt+).
+#[tokio::test]
+async fn psql_verbose_table_list() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = pg_catalog_fallbacks();
+    let client = connect(pg_server(None).await).await;
+
+    let sql = r#"/* Get matching relations */
+SELECT n.nspname as "Schema", c.relname as "Name",
+  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view'
+    WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index'
+    WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table'
+    WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table'
+    WHEN 'I' THEN 'partitioned index' END as "Type",
+  pg_catalog.pg_get_userbyid(c.relowner) as "Owner",
+  CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary'
+    WHEN 'u' THEN 'unlogged' END as "Persistence",
+  am.amname as "Access method",
+  pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) as "Size",
+  pg_catalog.obj_description(c.oid, 'pg_class') as "Description"
+FROM pg_catalog.pg_class c
+  LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+WHERE c.relkind IN ('r','p','')
+  AND n.nspname <> 'pg_catalog'
+  AND n.nspname !~ '^pg_toast'
+  AND n.nspname <> 'information_schema'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 1,2;"#;
+
+    let result = rows(&client, sql).await;
+
+    assert_eq!(column(&result, 0), ["default", "default", "staging"]);
+    assert_eq!(column(&result, 1), ["nation", "region", "raw"]);
+
+    for row in result {
+        assert_eq!(row.len(), 8);
+        assert_eq!(row[6], None);
+    }
+
+    assert_eq!(pg_catalog_fallbacks(), before);
+}
+
+/// psql 19 describe.c, listAllDbs (\l). The leading comment must not
+/// change the result while the ACL expression needs the fallback.
+#[tokio::test]
+async fn psql_database_list_with_leading_comment() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let client = connect(pg_server(None).await).await;
+
+    let sql = r#"SELECT
+  d.datname as "Name",
+  pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
+  pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
+  'libc' AS "Locale Provider",
+  d.datcollate as "Collate",
+  d.datctype as "Ctype",
+  NULL as "Locale",
+  NULL as "ICU Rules",
+  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)'
+    ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges"
+FROM pg_catalog.pg_database d
+ORDER BY 1;"#;
+
+    let before = pg_catalog_fallbacks();
+    let plain = rows(&client, sql).await;
+
+    assert_eq!(column(&plain, 1), ["file"]);
+
+    for prefix in [
+        "/* Get matching databases */\n",
+        "-- pg_catalog.pg_class\n/* outer /* nested */ */ ",
+    ] {
+        assert_eq!(rows(&client, &format!("{prefix}{sql}")).await, plain);
+    }
+
+    assert_eq!(pg_catalog_fallbacks(), before + 3);
+}
+
+#[tokio::test]
+async fn unsupported_catalog_expressions_keep_the_fixed_result() {
+    let _counter = crate::support::FALLBACK_COUNTER.lock().await;
+    let before = pg_catalog_fallbacks();
+    let client = connect(pg_server(None).await).await;
+
     let fixed = rows(
         &client,
         "SELECT unnest(pg_catalog.pg_class.relname) FROM pg_catalog.pg_class",
     )
     .await;
+
     assert!(!fixed.is_empty());
-    assert!(fallbacks() > before, "the fallback is counted");
+    assert_eq!(pg_catalog_fallbacks(), before + 1);
 }

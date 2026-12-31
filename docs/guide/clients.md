@@ -95,6 +95,7 @@ All supported parameter types accept nulls, including Arrow `Null` values.
 | Integer | `Int8`, `Int16`, `Int32`, `Int64` |
 | Floating point | `Float32`, `Float64` |
 | Text | `Utf8`, `LargeUtf8`, `Utf8View` |
+| Binary | `Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary` |
 | Date | `Date32` |
 | Timestamp | `Timestamp` without a time zone |
 | Decimal | `Decimal128` with a nonnegative scale |
@@ -327,11 +328,18 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - When the engine cannot run a catalog query, pgwire can return a whole
-    table only if the query names it with its schema. For example,
-    `pg_catalog.pg_class` can trigger this fallback, while `pg_class` alone
-    preserves the error. A reference to a visible CTE named `pg_class`
-    resolves to the CTE.
+  - The catalog snapshot and `system.runtime.queries` are read-only.
+    Writes such as `INSERT ... SELECT` and `CREATE TABLE AS` that read
+    these tables fail. Arneb reports `42501` when the snapshot rejects
+    a write. Missing columns (`42703`), missing tables (`42P01`) and
+    execution errors keep their original SQLSTATE.
+  - If the engine reports a parse error or an invalid or unsupported
+    expression, pgwire can return a whole table. The first token after
+    comments must be `SELECT`, and the router must have identified a
+    schema-qualified reference to a supported table.
+    For example, `pg_catalog.pg_class` can trigger this fallback, while
+    `pg_class` alone preserves the error. A reference to a visible CTE
+    named `pg_class` resolves to the CTE.
   - Fallback priority is independent of the order tables appear in SQL.
     Within `pg_catalog`, the order is `pg_type`, `pg_class`, `pg_attribute`,
     `pg_namespace`, then `pg_database`. For example, psql's `\dp` lists
@@ -342,7 +350,8 @@ subscripts, field access, untyped literals) and
     visible catalog, while the same query run in the engine lists only
     the session's catalog.
   - Each fallback is logged at `warn` on `arneb::protocol` with its SQL
-    and counted in `arneb_pg_catalog_fallbacks_total`.
+    or prepared statement template and counted in
+    `arneb_pg_catalog_fallbacks_total`.
   - Array and correlated-subquery limits (see the expression and function
     pages for the full rules):
     - `array_agg` over `smallint`, `tinyint`, `bytea` and `decimal64`
@@ -395,9 +404,12 @@ subscripts, field access, untyped literals) and
   Precision and scale must fit within 38 digits. Malformed text returns
   `22P02`, malformed binary data returns `22P03` and values outside the
   supported range return `22003`. A `numeric` NaN or infinity returns `0A000`.
-- **Binary parameters** support integers, floats, booleans, text, dates,
-  timestamps and finite `numeric` values. Send unsupported binary types
-  such as `bytea` and `uuid` as text.
+- **Binary parameters** support integers, floats, booleans, text, `bytea`,
+  dates, timestamps and finite `numeric` values. Send unsupported binary
+  types such as `uuid` as text.
+- **`bytea` parameters** in text format take PostgreSQL's hex form
+  (`\x6162`) or its escape form (`ab\000`). Malformed text returns `22P02`.
+  `'\x6162'::bytea`, which psycopg2 writes for `bytes`, reads the same forms.
 - **Float parameters.** For a parameter declared as `float4` or `float8`,
   `SELECT $1` returns the same type. In `SELECT $1 + $2`, a single declared
   float type determines the other parameter's type and the result type.

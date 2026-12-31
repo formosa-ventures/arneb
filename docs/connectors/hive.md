@@ -108,9 +108,23 @@ covers conditions on partition columns alone (comparisons, `IN`, `BETWEEN`,
 join builds at run time, for example from a small table of dates, when they are
 ready before the file is opened. That is usual in distributed mode; a single
 process reads two plain tables at the same time, so there the filter comes too
-late. A condition that also needs a data column does not skip files. The files of every partition
-are still listed when the scan is set up, so a table with very many partitions
-takes time to start even when most of them are skipped.
+late. With `p = 7 AND id > 0`, the partition key alone rules out other
+values of `p`. With `p = 7 OR id > 0`, any partition may contain a match.
+
+For a single scan of a registered Hive table, a static filter such as
+`WHERE ds = '2026-12-01'` can also skip listing the other partition
+directories. Arneb still fetches all partition entries from HMS. It sends
+only the retained entries to workers. Simple column projections can sit
+between the filter and the scan. Scans sharing a table in a self-join or
+union, scalar subqueries inside expressions and tables discovered from
+directories keep scan-time filtering. Each node that registers the source
+lists the retained locations, so one partition can incur multiple LISTs.
+
+With `--profile`, the `HivePartitionPruning` event reports
+`partitions_total`, `partitions_kept` and `partitions_pruned` for each
+evaluated scan. Sum `splits_skipped` on `HiveScan` events for an execution
+attempt to count additional splits skipped at scan time. One file may
+have several splits. Partitions removed before listing contribute no splits.
 
 ## Unsupported Tables
 
@@ -134,8 +148,9 @@ query reads all of a nested column, even if it uses one field.
 
 Iceberg tables registered in the same metastore (`table_type=ICEBERG`) are
 read through the Hive catalog automatically, using their current Iceberg
-snapshot rather than a listing of the table location. See
-[Iceberg](/connectors/iceberg).
+snapshot rather than a listing of the table location. With
+`writes_enabled = true` they also take [`INSERT`](/connectors/iceberg#tables-in-a-hive-metastore).
+See [Iceberg](/connectors/iceberg).
 
 ## Delta Lake Tables
 

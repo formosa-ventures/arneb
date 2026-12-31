@@ -190,7 +190,8 @@ fn runtime_tables(rows: Vec<RecordBatch>) -> (CatalogManager, Arc<MemoryCatalog>
     let catalog = Arc::new(MemoryCatalog::new());
     catalog.register_schema(SCHEMA, schema);
 
-    let cm = CatalogManager::new(CATALOG, SCHEMA);
+    // Reject writes because this snapshot lasts only for the current statement.
+    let cm = CatalogManager::new(CATALOG, SCHEMA).with_read_only(true);
     cm.register_catalog(CATALOG, catalog.clone());
 
     (cm, catalog)

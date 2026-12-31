@@ -795,6 +795,14 @@ export interface components {
             password?: string;
             /** @description `kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. */
             sasl_mechanism?: string;
+            /** @description `kafka`: password for the schema registry. Responses show `"<redacted>"`. */
+            schema_registry_password?: string;
+            /** @description `kafka`: PEM file, on every node, with the CA certificates trusted for the schema registry instead of the system's. */
+            schema_registry_ssl_root_cert?: string;
+            /** @description `kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns. */
+            schema_registry_url?: string;
+            /** @description `kafka`: user for the schema registry. */
+            schema_registry_user?: string;
             /** @description `sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`). */
             snapshot_isolation_enabled?: boolean;
             split_min_rows?: number;
@@ -810,7 +818,7 @@ export interface components {
             uri?: string;
             user?: string;
             warehouse?: string;
-            /** @description `iceberg`: allow writes to the catalog's tables (default `false`). */
+            /** @description `iceberg` and `hive`: allow writes to the catalog's Iceberg tables (default `false`). */
             writes_enabled?: boolean;
         };
         Cluster: {

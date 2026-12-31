@@ -544,6 +544,29 @@ services:
       retries: 40
       start_period: 30s
 
+  # Schema registry for the Avro topics of the `kafka` connector and its live
+  # tests. Keeps the schemas in a topic of the `kafka` service, so they go when
+  # its container goes. DEV ONLY: no login.
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.2.0
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+      SCHEMA_REGISTRY_HEAP_OPTS: "-Xmx256m"
+    ports:
+      - "127.0.0.1:${SCHEMA_REGISTRY_HOST_PORT:-8085}:8081"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8081/subjects"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+
   # Elasticsearch and OpenSearch for Arneb's `elasticsearch` and `opensearch`
   # catalogs (crates/elasticsearch). They start empty and keep nothing: the
   # connector's live tests write the indices they read. Only started by name.

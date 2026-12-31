@@ -1,4 +1,4 @@
-//! Numeric SQL literals shared by pgwire and Flight SQL parameter binding.
+//! SQL literals shared by pgwire and Flight SQL parameter binding.
 
 /// A negative number goes in parentheses: inlined after a minus sign
 /// (`5-$1` with `$1 = -1`) it would otherwise start a `--` comment and
@@ -32,6 +32,11 @@ pub(crate) fn float_literal(value: f64) -> String {
     } else {
         signed_literal(format!("{value:e}"))
     }
+}
+
+/// `X'...'`, whatever the bytes are.
+pub(crate) fn binary_literal(value: &[u8]) -> String {
+    arneb_common::types::ScalarValue::Binary(value.to_vec()).to_string()
 }
 
 #[cfg(test)]

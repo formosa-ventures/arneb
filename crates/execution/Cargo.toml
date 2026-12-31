@@ -30,6 +30,8 @@ libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # regexp_like / regexp_extract / regexp_replace / regexp_count.
 regex = "1"
+# to_base64 / from_base64.
+base64 = "0.23"
 
 [features]
 default = ["distributed"]

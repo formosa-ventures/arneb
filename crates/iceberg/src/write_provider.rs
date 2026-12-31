@@ -1,4 +1,4 @@
-//! `INSERT` into the tables of a REST catalog, `CREATE TABLE [AS]` and `DROP
+//! `INSERT` into the Iceberg tables of a catalog, `CREATE TABLE [AS]` and `DROP
 //! TABLE` in it: the checks before a file is written, one directory of data
 //! files per statement, and the commit.
 
@@ -24,18 +24,19 @@ use crate::data_writer::{check_writable, IcebergDataWriter};
 use crate::datasource::resolve;
 use crate::manifest_writer::NewDataFile;
 use crate::metadata::IcebergField;
-use crate::rest::RestClient;
+use crate::metadata_tables::MetadataTable;
+use crate::table_catalog::TableCatalog;
 
-/// Writes the tables of an Iceberg REST catalog.
+/// Writes the Iceberg tables of a catalog.
 pub struct IcebergWriteProvider {
-    client: Arc<RestClient>,
+    catalog: Arc<dyn TableCatalog>,
     storage: Arc<StorageRegistry>,
 }
 
 impl fmt::Debug for IcebergWriteProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcebergWriteProvider")
-            .field("client", &self.client)
+            .field("catalog", &self.catalog)
             .finish_non_exhaustive()
     }
 }
@@ -67,9 +68,9 @@ fn names(table: &TableReference) -> Result<(&str, &str), ConnectorError> {
 }
 
 impl IcebergWriteProvider {
-    /// Commit through `client` and write files through `storage`.
-    pub fn new(client: Arc<RestClient>, storage: Arc<StorageRegistry>) -> Self {
-        Self { client, storage }
+    /// Commit to `catalog` and write files through `storage`.
+    pub fn new(catalog: Arc<dyn TableCatalog>, storage: Arc<StorageRegistry>) -> Self {
+        Self { catalog, storage }
     }
 
     /// Begins a write to `base` once it is known to be writable.
@@ -214,7 +215,9 @@ impl TableWriteProvider for IcebergWriteProvider {
         planned: &HashMap<String, String>,
     ) -> Result<WriteHandle, ConnectorError> {
         let (namespace, name) = names(table)?;
-        let base = TableState::load(&self.client, namespace, name)
+        let base = self
+            .catalog
+            .load(namespace, name)
             .await?
             .ok_or_else(|| ConnectorError::TableNotFound(table.to_string()))?;
         let differs = |key: &str, now: &str| planned.get(key).is_some_and(|then| then != now);
@@ -236,20 +239,22 @@ impl TableWriteProvider for IcebergWriteProvider {
         schema: &[ColumnInfo],
     ) -> Result<WriteHandle, ConnectorError> {
         let (namespace, name) = names(table)?;
-        let schema = new_schema(table, schema)?;
-        // As for a drop: access rules are checked on the listed spelling.
-        if !self.client.has_namespace(namespace).await? {
+        // Even if there is no such table yet: once there is, its metadata
+        // table would hide the new one.
+        if let Some((of, _)) = MetadataTable::split(name) {
             return Err(ConnectorError::WriteError(format!(
-                "cannot create Iceberg table '{table}': the catalog has no namespace '{namespace}'"
+                "cannot create Iceberg table '{table}': the name stands for a metadata table \
+                 of '{of}'"
             )));
         }
-        let staged = self.client.stage_create(namespace, name, &schema).await?;
+        let schema = new_schema(table, schema)?;
+        let staged = self.catalog.stage_create(namespace, name, &schema).await?;
         self.begin(query_id, table, staged, true)
     }
 
     async fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
         let (namespace, name) = names(table)?;
-        self.client.drop_table(namespace, name).await
+        self.catalog.drop_table(namespace, name).await
     }
 
     fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError> {
@@ -312,7 +317,7 @@ impl TableWriteProvider for IcebergWriteProvider {
             return CommitOutcome::Committed;
         }
         let append = Append {
-            client: &self.client,
+            catalog: self.catalog.as_ref(),
             storage: &self.storage,
             namespace,
             table,

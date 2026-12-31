@@ -31,6 +31,10 @@ password = "..."                    # or ARNEB_CATALOG_EVENTS_PASSWORD
 sasl_mechanism = "SCRAM-SHA-512"
 ssl_mode = "verify-full"
 # ssl_root_cert = "/etc/arneb/kafka-ca.pem"
+# schema_registry_url = "https://registry.internal"
+# schema_registry_user = "arneb"
+# schema_registry_password = "..."  # or ARNEB_CATALOG_EVENTS_SCHEMA_REGISTRY_PASSWORD
+# schema_registry_ssl_root_cert = "/etc/arneb/registry-ca.pem"
 # split_min_rows = 500000
 # max_splits = 16
 # max_connections = 16
@@ -44,6 +48,9 @@ ssl_mode = "verify-full"
 | `user`, `password`, `sasl_mechanism` | no login | SASL credentials, set together. The mechanism is `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. `PLAIN` sends the password to the broker, so use it with TLS only; without TLS, Arneb logs a warning. |
 | `ssl_mode` | `disable` | `require` encrypts without checking the certificate, `verify-ca` checks who issued it, and `verify-full` also checks the host name. A Kafka listener either uses TLS or does not, so there is no `prefer`. |
 | `ssl_root_cert` | the system's CAs | PEM file with the CA certificates that `verify-ca` and `verify-full` trust. Every node reads its own copy. |
+| `schema_registry_url` | none | `http[s]://host[:port][/path]`, several separated by commas: a schema registry with Confluent's API. The fields of [Avro messages](#avro-and-the-schema-registry) become columns. Like `connection_url`, it must not carry credentials. |
+| `schema_registry_user`, `schema_registry_password` | no login | HTTP basic authentication, set together. |
+| `schema_registry_ssl_root_cert` | the system's CAs | PEM file with the CA certificates trusted for an `https://` registry. Every node reads its own copy. |
 | `split_min_rows` | `500000` | Fewest messages, on average, for each parallel read of a topic. |
 | `max_splits` | `16` | Most parallel reads of one topic. |
 | `max_connections` | `16` | Concurrent requests to the cluster, per catalog **per node**. |
@@ -68,7 +75,7 @@ case letters has to be quoted. An exact name match is tried first, then a unique
 case-insensitive one. Kafka's own topics, such as `__consumer_offsets`, are
 not listed. Looking for a topic that does not exist never creates it.
 
-Every topic has the same columns, named as in Trino:
+Every topic has these columns, named as in Trino:
 
 | Column | Type | |
 |---|---|---|
@@ -93,8 +100,74 @@ FROM events."default".clicks
 GROUP BY 1;
 ```
 
-Binary formats such as Avro and Protobuf are not decoded. Their messages show
-as `_message_corrupt`, or as text with the format's own bytes in it.
+Protobuf is not decoded, and neither is Avro without a schema registry. Such
+messages show as `_message_corrupt`, or as text with the format's own bytes in it.
+
+## Avro and the schema registry
+
+With `schema_registry_url` set, Arneb looks up the latest schema of the subjects
+`<topic>-value` and `<topic>-key` when it plans a query. If it is an Avro schema,
+its fields are columns, after the nine above:
+
+```sql
+SELECT o.region, sum(o.amount) AS amount
+FROM events."default".orders o
+WHERE o.status = 'paid' AND o._timestamp >= TIMESTAMP '2026-12-01 08:00:00'
+GROUP BY o.region;
+```
+
+- The message's fields have their own names, and so have the key's. A key field
+  that has the name of another column is called `_key_<name>`, and a message
+  field `_message_<name>`.
+- A schema that is not a record gives one column, `_message_value` or
+  `_key_value`.
+- `_message` and `_key` still hold the raw text, if the bytes are text.
+
+A message is read with the schema it was written with, whose ID is in its first
+bytes, and converted to the latest one by Avro's rules: fields are matched by
+name or alias, new ones have their default, removed ones are not shown, and
+`int` widens to `long` and so on.
+
+| Avro | SQL |
+|---|---|
+| `boolean`, `int`, `long`, `float`, `double` | BOOLEAN, INTEGER, BIGINT, REAL, DOUBLE |
+| `string`, `enum`, `uuid` | VARCHAR |
+| `bytes`, `fixed` | VARBINARY |
+| `decimal` with up to 38 digits | DECIMAL |
+| `date` | DATE |
+| `time-millis`, `time-micros` | VARCHAR, such as `08:30:00.000` |
+| `timestamp-millis`, `-micros`, `-nanos` | TIMESTAMP WITH TIME ZONE, in UTC |
+| `local-timestamp-millis`, `-micros`, `-nanos` | TIMESTAMP |
+| `array`, `map`, `record` | ARRAY, MAP, ROW |
+| union of one type and `null` | that type |
+| union of `int` and `long`, or of `float` and `double` | BIGINT, DOUBLE |
+
+Any other union, a type that contains itself and a field that is always `null`
+have no column. The log of the coordinator names them once.
+
+**What cannot be decoded.** With an Avro schema, `_message_corrupt` says whether
+the message could not be decoded with it. Its columns are NULL then, and the
+query goes on. A tombstone has NULL columns too but is not corrupt.
+
+A query that uses these columns **fails**, and names the offset, when
+
+- the registry does not know the ID in a message, or does not answer, or
+- the message has a schema that cannot be read as the latest one, such as that
+  of another record type. A topic with several types of messages can only be
+  read without these columns.
+
+Every node asks the registry for the schemas that it finds in the messages, and
+keeps them, since the schema of an ID never changes. As the coordinator needs the
+registry for a topic's columns, every query of the catalog fails while no server
+of it answers.
+
+**JSON with a schema.** A topic whose latest schema is a JSON Schema gets no
+columns for it. The schema's ID, which its serializers write before the text, is
+left out of `_message` and `_key`, so the JSON functions work on them.
+
+Tested with Confluent Schema Registry 8.2. Registry clients that name subjects
+in another way than by topic (`RecordNameStrategy`), and those that write the
+schema's ID to a message header, are not supported.
 
 ## What a query reads
 
@@ -145,12 +218,12 @@ A client quota (`consumer_byte_rate`) makes queries wait, not fail.
 ## Limitations
 
 - **Read-only**: `INSERT`, `DELETE` and DDL against a Kafka catalog fail.
-- No declared fields, no Avro or Protobuf, no schema registry.
+- No declared fields and no Protobuf. Avro needs a schema registry.
 - Message headers are not available.
 - Messages written in the format from before Kafka 0.11 are an error.
 - Kerberos, OAuth and client certificates are not supported.
 - Listing all columns (`information_schema.columns`) looks up the offsets of
-  every topic, which takes a while on a cluster with thousands of them.
+  every topic, and its schemas, which takes a while on a cluster with thousands of them.
 
 ## Local environment
 
@@ -168,4 +241,15 @@ echo '{"user": 7, "kind": "click"}' | docker compose exec -T kafka \
 name = "events"
 type = "kafka"
 connection_url = "kafka://127.0.0.1:9094"
+```
+
+`docker compose up -d --wait schema-registry` adds a schema registry on
+`http://127.0.0.1:8085`. To write Avro messages:
+
+```bash
+echo '{"id": 1, "status": "paid"}' | docker compose exec -T schema-registry \
+  kafka-avro-console-producer --bootstrap-server kafka:9092 --topic orders \
+  --property schema.registry.url=http://localhost:8081 --property value.schema='
+    {"type": "record", "name": "Order", "fields": [
+      {"name": "id", "type": "long"}, {"name": "status", "type": "string"}]}'
 ```

@@ -92,10 +92,12 @@ struct Engine {
 
 impl Engine {
     async fn new(url: &str, name: &str, user: &str) -> Self {
+        Self::with(name, config(url, user)).await
+    }
+
+    async fn with(name: &str, config: ClickhouseConfig) -> Self {
         statements();
-        let catalog = ClickhouseCatalog::connect(name, config(url, user))
-            .await
-            .unwrap();
+        let catalog = ClickhouseCatalog::connect(name, config).await.unwrap();
         let catalogs = CatalogManager::new(name, "arneb_test");
         let connectors = ConnectorRegistry::new();
         connectors.register(name.to_string(), Arc::new(catalog.connector_factory()));
@@ -478,7 +480,7 @@ async fn projection_limit_and_joins_reach_the_server() {
     );
     // The view and an aggregate over it.
     assert_eq!(e.run("SELECT count(*) FROM keyed_view").await, ["28572"]);
-    assert_eq!(e.sent(), ["SELECT `id` FROM `arneb_test`.`keyed_view`"]);
+    assert_eq!(e.sent(), ["SELECT count() FROM `arneb_test`.`keyed_view`"]);
     // The build side's keys filter the probe side.
     assert_eq!(
         e.run(
@@ -504,6 +506,100 @@ async fn projection_limit_and_joins_reach_the_server() {
         e.run("SELECT v FROM replacing ORDER BY v").await,
         ["10", "11"]
     );
+}
+
+/// Every aggregate must give the same rows with the switch on and off, and
+/// only the exact ones may run in ClickHouse.
+#[tokio::test]
+async fn pushed_aggregates_agree_with_arneb() {
+    let url = require_clickhouse!();
+    let mut off = config(&url, "arneb");
+    off.aggregation_pushdown_enabled = false;
+    let off = Engine::with("agg_off", off).await;
+    let on = Engine::new(&url, "agg_on", "arneb").await;
+    let taipei = Engine::new(&url, "agg_taipei", "arneb_taipei").await;
+
+    let pushed = [
+        "SELECT count(*), count(i), count(f), count(fs), count(1) FROM compare",
+        "SELECT sum(i), sum(u), sum(m), avg(i), min(i), max(i), min(u), max(u) FROM compare",
+        "SELECT min(m), max(m), min(w), max(w), sum(w) FROM compare",
+        "SELECT min(s), max(s), min(l), max(l), min(d), max(d) FROM compare",
+        "SELECT min(t), max(t), min(t3), max(t3), min(tz), max(tz) FROM compare",
+        "SELECT bool_and(b), bool_or(b) FROM compare",
+        "SELECT sum(c_i8), sum(c_u8), sum(c_i16), sum(c_u16), sum(c_i32), sum(c_u32), \
+         sum(c_i64), sum(c_u64), sum(c_dec), sum(c_dec38), sum(c_sum) FROM all_types",
+        "SELECT avg(c_i8), avg(c_u8), avg(c_i16), avg(c_u16), avg(c_i32) FROM all_types",
+        // No row, and no value.
+        "SELECT count(*), sum(id), min(label), max(amount), avg(grp), sum(amount) FROM keyed \
+         WHERE id = 0",
+        "SELECT count(i), sum(i), avg(i), min(s), max(d), bool_and(b), min(l) FROM compare \
+         WHERE id = 4",
+        "SELECT grp, count(*) FROM keyed WHERE id = 0 GROUP BY grp",
+        // Every kind of key, NULL included.
+        "SELECT i, u, m, w, count(*) FROM compare GROUP BY i, u, m, w",
+        "SELECT s, l, fs, b, count(*) FROM compare GROUP BY s, l, fs, b",
+        "SELECT d, t, t3, tz, min(id) FROM compare GROUP BY d, t, t3, tz",
+        "SELECT c_enum, c_uuid, c_ipv4, c_ipv6, c_dt64_9, c_fixed, c_low, count(*) \
+         FROM all_types GROUP BY c_enum, c_uuid, c_ipv4, c_ipv6, c_dt64_9, c_fixed, c_low",
+        "SELECT DISTINCT b FROM compare",
+        "SELECT count(DISTINCT grp) FROM keyed",
+        "SELECT grp, count(*), sum(amount), avg(grp), min(label), max(id), sum(id) FROM keyed \
+         WHERE id BETWEEN 1000 AND 150000 AND label LIKE 'label-1%' GROUP BY grp",
+        "SELECT grp, sum(amount) FROM keyed GROUP BY grp HAVING sum(amount) > 1000",
+        "SELECT label, count(*) FROM keyed_view GROUP BY label",
+        "SELECT v, count(*) FROM replacing GROUP BY v",
+    ];
+    let local = [
+        "SELECT sum(f), min(f), max(f), avg(f) FROM compare WHERE id = 1",
+        "SELECT f, count(*) FROM compare GROUP BY f",
+        "SELECT count(*) FROM compare WHERE f > 1",
+        "SELECT avg(m) FROM compare",
+        "SELECT avg(c_i64) FROM all_types",
+        "SELECT min(c_enum), max(c_uuid) FROM all_types",
+        "SELECT min(fs) FROM compare",
+        "SELECT min(m) FROM compare WHERE upper(s) = 'ABC'",
+        "SELECT max(c_dt64_9) FROM all_types",
+        "SELECT sum(id + 1) FROM keyed",
+        "SELECT count(DISTINCT i), count(*) FROM compare",
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expect) in pushed
+        .iter()
+        .map(|q| (*q, true))
+        .chain(local.iter().map(|q| (*q, false)))
+    {
+        for e in [&on, &off] {
+            e.sent();
+        }
+        let sorted = |rows: Result<Vec<String>, String>| {
+            rows.map(|mut rows| {
+                rows.sort();
+                rows
+            })
+        };
+        let there = sorted(on.try_run(sql).await);
+        let here = sorted(off.try_run(sql).await);
+        let aggregate = |sent: &[String]| {
+            sent.iter()
+                .any(|s| s.contains("count(") || s.contains("OrNull(") || s.contains("GROUP BY"))
+        };
+        let sent = on.sent();
+        assert!(!aggregate(&off.sent()), "{sql}: switched off");
+        if there != here || there.is_err() || aggregate(&sent) != expect {
+            wrong.push(format!(
+                "{sql}\n  sent {sent:?}\n  ClickHouse {there:?}\n  Arneb      {here:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // Wall clocks: grouped by what is shown, compared in Arneb.
+    let sql = "SELECT c_datetime, count(*) FROM all_types WHERE id = 1 GROUP BY c_datetime";
+    assert_eq!(taipei.run(sql).await, ["2001-02-03T12:05:06|1"]);
+    assert!(taipei.sent()[0].contains("GROUP BY fromUTCTimestamp("));
+    let sql = "SELECT max(c_datetime) FROM all_types WHERE id = 1";
+    assert_eq!(taipei.run(sql).await, ["2001-02-03T12:05:06"]);
+    assert!(!taipei.sent()[0].contains("OrNull("));
 }
 
 #[tokio::test]

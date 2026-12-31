@@ -177,7 +177,7 @@ The limits below are what keep one query from taking a node with it.
 ## 7. Deployment
 
 - [ ] **Pin the image version.** Use `ghcr.io/formosa-ventures/arneb:<version>` (amd64 and arm64), not `latest`.
-- [ ] **Upgrade notes are read.** For v0.3.8, see [Upgrading to v0.3.8](/guide/install#upgrading-to-v0-3-8); coming from an earlier release than v0.3.7, also the sections below it.
+- [ ] **Upgrade notes are read.** For v0.3.9, see [Upgrading to v0.3.9](/guide/install#upgrading-to-v0-3-9); coming from an earlier release than v0.3.8, also the sections below it.
 - [ ] **The configuration passes `arneb config check`.** Run `arneb config check --config <file> --role coordinator` (and `--role worker` for the worker config) before rolling out a change. It runs the checks a start runs, without starting anything.
 - [ ] **Configuration secrets live in a Secret.** Put `[auth]` users and catalog credentials in `existingConfigSecret`, not in values files.
 - [ ] **The coordinator's state is on a volume you keep.**
@@ -195,7 +195,7 @@ The limits below are what keep one query from taking a node with it.
   - See [Checked in CI](/guide/clients#checked-in-ci).
 - [ ] **The known gaps are acceptable.**
   - The gaps are listed in [Known gaps](/guide/clients#known-gaps), for example ISO day of week, one-part intervals only, and Rust regular-expression syntax.
-  - dbt models must be ephemeral. Arneb creates tables only in Iceberg REST catalogs, with `CREATE TABLE AS`, and it cannot rename or drop them there.
+  - dbt models must be ephemeral. Arneb creates tables only in Iceberg REST catalogs, and it cannot rename them there.
 - [ ] **Your tools work with your security settings.** CI runs the client checks on a cluster with no auth and no TLS. Connect each tool the team uses to a staging cluster with your `[auth]` and `[tls]` settings.
 
 ## 9. Agent interface
@@ -251,8 +251,8 @@ before relying on the cluster.
   - Decoded Arrow batches waiting in the channels between operators inside a node are counted, and under the limit their producers wait (since v0.3.6, #575, `ARNEB_CHANNEL_BACKPRESSURE`); each channel can hold one batch past it, which is not counted, so it never takes room from an operator that cannot spill. A batch being processed by an operator chain without a channel in between (scan → filter → probe, for example) is still not counted, so a process can hold somewhat more than the pool counts.
   - At SF30 on a coordinator and two workers, the queries that used to fail under a limit now pass and match Trino, in one cold run each: TPC-DS q23a and q23b at 2 GiB, 1 GiB and 512 MiB, q67 and TPC-H q18 at 1 GiB and 512 MiB, and TPC-DS q04 at 512 MiB (#513). The other queries have not been run under a limit at SF30.
   - Under a small limit at SF30, grace join pass 2 and a spilling aggregate's merge used to hold an execution thread for up to minutes, long enough for an S3 read on that thread to fail the query (#542). Since v0.3.5 both give the thread back (#548, #554), and q04 under 256 MiB passed four of four cold runs; stalls of 10-15 s still occur there. `ARNEB_S3_IO_THREADS` is a switch for that case, off by default (see [Configuration](/guide/configuration)).
-- **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`. v0.3.4 adds the crate that will spool exchange output for it (#527), but nothing uses it yet.
-- **PostgreSQL aggregate pushdown.** A high-cardinality `GROUP BY` can consume PostgreSQL CPU and memory. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
+- **No task-level retry (#248).** A query that loses a task fails, or reruns from the start under `retry_policy = "query"`. v0.3.4 adds the crate that will spool exchange output for it (#527), but nothing uses it yet. On a cluster, a query that loses a worker can still fail without being run again: the error of a task that lost its reader sometimes arrives before the lost worker is known (rarer since v0.3.9, #764). Run such a query again.
+- **Aggregate pushdown.** A high-cardinality `GROUP BY` can consume CPU and memory of the PostgreSQL, MySQL or ClickHouse server. Set `aggregation_pushdown_enabled = false` on the catalog to run its aggregates in Arneb. See [Aggregate pushdown](/connectors/postgresql#aggregate-pushdown).
 - **Large-scale validation.** TPC-H is cell-identical to Trino at SF10 and SF30, and TPC-DS at SF1 and SF30. Nothing larger than SF30 has been run.
 - **Results are materialized for Trino clients.** A Trino-protocol query's result is collected in full before the first page is served, so very large results cost coordinator memory.
 

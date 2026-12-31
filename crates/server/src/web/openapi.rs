@@ -212,7 +212,7 @@ fn schemas() -> Value {
             every answer; in a `PUT`, a field left as `\"<redacted>\"` keeps the stored secret.",
         "properties": {
             "name": doc(string(), "1-63 characters of `a-z 0-9 _`, starting with a letter (create)."),
-            "type": doc(string(), "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`)."),
+            "type": doc(string(), "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`)."),
             "metastore_uri": string(),
             "uri": doc(string(), "`iceberg`: base URL of the REST catalog, without `/v1`."),
             "warehouse": string(),
@@ -229,8 +229,10 @@ fn schemas() -> Value {
             "max_splits": int(),
             "aggregation_pushdown_enabled": boolean(),
             "topn_pushdown_enabled": boolean(),
-            "ssl_mode": doc(string(), "`postgresql`, `mysql`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`."),
-            "ssl_root_cert": doc(string(), "`postgresql`, `mysql`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's."),
+            "ssl_mode": doc(string(), "`postgresql`, `mysql`, `sqlserver`, `kafka`: `disable` (default for `kafka`), `prefer` (default for the others, not for `kafka`), `require`, `verify-ca` (`postgresql` and `kafka` only) or `verify-full`."),
+            "ssl_root_cert": doc(string(), "`postgresql`, `mysql`, `sqlserver`, `kafka`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's (`sqlserver`: besides them)."),
+            "sasl_mechanism": doc(string(), "`kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`."),
+            "snapshot_isolation_enabled": doc(boolean(), "`sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`)."),
         },
         "required": ["name", "type"],
     });

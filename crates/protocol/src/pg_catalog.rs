@@ -1,8 +1,8 @@
 //! PostgreSQL system catalog tables for pgwire clients (pg-catalog-tables).
 //!
 //! A statement that reads one of [`TABLES`] or [`INFO_SCHEMA_TABLES`] runs
-//! in the engine over a
-//! per-statement memory catalog: one catalog named after the session's
+//! in the engine over a read-only snapshot cached per connection.
+//! The snapshot contains one catalog named after the session's
 //! catalog (the PostgreSQL database), holding a `pg_catalog` schema and an
 //! `information_schema` schema ([`INFO_SCHEMA_TABLES`]). The `pg_catalog`
 //! tables also sit under the session's default schema, so unqualified
@@ -54,6 +54,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "relrowsecurity?",
             "relispartition?",
             "reloptions[]",
+            "relpartbound",
         ],
     ),
     (
@@ -353,11 +354,11 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
         return read;
     }
 
-    let Ok(references) = arneb_sql_parser::referenced_tables(sql) else {
+    let Ok(references) = arneb_sql_parser::statement_references(sql) else {
         return read;
     };
 
-    for table in references {
+    for table in references.tables {
         let tables = match table.schema.as_deref() {
             Some(schema) if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) => INFO_SCHEMA_TABLES,
             Some(schema) if schema.eq_ignore_ascii_case(PG_CATALOG) => TABLES,
@@ -376,7 +377,7 @@ pub(crate) fn catalog_read(sql: &str) -> CatalogRead {
         read.has_tables = true;
         read.with_columns |= matches!(name, "pg_attribute" | "columns");
 
-        if table.schema.is_some() {
+        if references.starts_with_select && table.schema.is_some() {
             read.fallback = read.fallback.min(CatalogFallback::for_table(name));
         }
     }
@@ -596,7 +597,7 @@ fn info_schema_type(dt: &DataType) -> (String, String, Cell, Cell, Cell, Cell) {
     let udt_name = ty.name().to_string();
     let oid = i64::from(ty.oid());
     let data_type = match dt {
-        DataType::List(_) => "ARRAY".to_string(),
+        DataType::List(_) if ty != pgwire::api::Type::JSON => "ARRAY".to_string(),
         DataType::Char(_) => "character".to_string(),
         _ => pg_oid::pg_type(oid).map_or_else(|| udt_name.clone(), |t| t.sql_name.to_string()),
     };
@@ -710,6 +711,7 @@ async fn build(
             ("relpersistence", s("p")),
             ("relnatts", i(rel.columns.len() as i64)),
             ("reloptions", NULL),
+            ("relpartbound", NULL),
         ]);
         for (n, col) in rel.columns.iter().enumerate() {
             let (type_oid, typmod) = column_type(&col.data_type);
@@ -861,9 +863,10 @@ async fn build(
         .iter()
         .map(|r| (r.schema.clone(), r.name.clone()))
         .collect();
-    // The tables are reached unqualified through the default schema, but
-    // are `pg_catalog`'s, which qualifies their columns.
+    // Writes would disappear when the snapshot expires. Keep unqualified
+    // lookups in the default schema with columns qualified by pg_catalog.
     let mut catalog_manager = CatalogManager::new(database.clone(), default_schema.clone())
+        .with_read_only(true)
         .with_unqualified_table_schema(PG_CATALOG)
         .with_regclass_relations(listed)
         .with_session_privileges(session_privileges(session, &database, &schemas, &relations));
@@ -1044,6 +1047,20 @@ mod tests {
             "SELECT 'pg_class' FROM t",
         ] {
             assert!(!catalog_read(sql).has_tables, "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_leading_selects_can_use_a_fixed_result() {
+        for sql in [
+            "/* SELECT */ INSERT INTO t SELECT relname FROM pg_catalog.pg_class",
+            "WITH c AS (SELECT * FROM pg_catalog.pg_class) SELECT * FROM c",
+            "EXPLAIN SELECT * FROM pg_catalog.pg_class",
+        ] {
+            let read = catalog_read(sql);
+
+            assert!(read.has_tables, "{sql}");
+            assert_eq!(read.fallback, CatalogFallback::None, "{sql}");
         }
     }
 

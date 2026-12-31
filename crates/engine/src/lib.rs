@@ -9,6 +9,7 @@ pub mod memory_table;
 mod params;
 mod pipeline;
 mod read_query;
+mod remote_write;
 pub mod runtime_queries;
 mod write_table;
 
@@ -16,6 +17,7 @@ pub use command::CommandExec;
 pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
 pub use params::{bind_parameters, parameter_count, ParameterTemplate};
 pub use read_query::ReadQuery;
+pub use remote_write::RemoteWrite;
 
 tokio::task_local! {
     static STATEMENT: arneb_common::identifiers::QueryId;

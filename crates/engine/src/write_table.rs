@@ -1,5 +1,6 @@
-//! `INSERT` and `CREATE TABLE AS SELECT` through a [`TableWriteProvider`]: the source's batches go to
-//! files as they arrive, and one commit makes them part of the table.
+//! `INSERT` and `CREATE TABLE [AS SELECT]` through a [`TableWriteProvider`]:
+//! the source's batches go to files as they arrive, and one commit makes
+//! them part of the table.
 //!
 //! Whatever ends the statement before the commit starts (an error, a
 //! cancel, a timeout) deletes its files. Once the commit has started it runs
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ConnectorError};
-use arneb_common::types::TableReference;
+use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::{
     CommitOutcome, ConnectorRegistry, TableWriteProvider, TableWriter, WriteHandle, WrittenFile,
 };
@@ -22,6 +23,7 @@ use tracing::Instrument;
 
 use crate::command::conform;
 use crate::pipeline::{execute_logical_plan, BatchSink, DistributedExecutor, RowCap};
+use crate::remote_write::RemoteWrite;
 
 /// Writes the rows of `source` with the write begun as `handle`, commits
 /// it and returns their number. `creates`: the commit creates the table, so
@@ -49,6 +51,9 @@ pub(crate) async fn write(
         writer: None,
         discarded: Vec::new(),
         pending: Vec::new(),
+        remote: false,
+        files: Vec::new(),
+        replaced: Vec::new(),
         error: None,
         failed: Arc::clone(&failed),
         uncommitted: true,
@@ -77,7 +82,8 @@ pub(crate) async fn write(
     write.finish().await
 }
 
-/// A write that has begun. Dropping it before the commit deletes its files.
+/// A write that has begun. Dropping it deletes the files that are not
+/// wanted: all of them before the commit, those of earlier runs after it.
 struct Write {
     provider: Arc<dyn TableWriteProvider>,
     handle: Arc<WriteHandle>,
@@ -91,6 +97,12 @@ struct Write {
     discarded: Vec<Box<dyn TableWriter>>,
     /// Batches pushed and not yet written; [`BatchSink::ready`] writes them.
     pending: Vec<RecordBatch>,
+    /// Whether workers write with `handle`.
+    remote: bool,
+    /// What they have written.
+    files: Vec<WrittenFile>,
+    /// Handles of earlier runs of the query, whose files are not wanted.
+    replaced: Vec<Arc<WriteHandle>>,
     error: Option<ArnebError>,
     /// Told when `error` is set.
     failed: Arc<Notify>,
@@ -117,10 +129,10 @@ impl Write {
     /// Completes the files and commits them.
     async fn finish(mut self) -> Result<u64, ArnebError> {
         self.write_pending().await?;
-        let files = match self.writer.take() {
-            Some(writer) => writer.finish().await?,
-            None => Vec::new(),
-        };
+        let mut files = std::mem::take(&mut self.files);
+        if let Some(writer) = self.writer.take() {
+            files.extend(writer.finish().await?);
+        }
         if files.is_empty() && !self.creates {
             return Ok(0);
         }
@@ -128,16 +140,37 @@ impl Write {
         // From here on the outcome decides. No await in between: the caller
         // may stop polling at any of them.
         self.uncommitted = false;
-        let commit = commit(Arc::clone(&self.provider), Arc::clone(&self.handle), files);
-        match tokio::spawn(commit.in_current_span()).await {
-            Ok(CommitOutcome::Committed) => Ok(rows),
-            Ok(CommitOutcome::NotCommitted(e) | CommitOutcome::Unknown(e)) => Err(e.into()),
-            Err(e) => Err(ConnectorError::WriteError(format!(
-                "the outcome of the commit to {} is unknown: {e}",
-                self.name
-            ))
-            .into()),
-        }
+        settle(Arc::clone(&self.provider), Arc::clone(&self.handle), files).await?;
+        Ok(rows)
+    }
+}
+
+/// Creates the table `table` with the columns `schema` and no rows.
+pub(crate) async fn create(
+    provider: Arc<dyn TableWriteProvider>,
+    table: &TableReference,
+    schema: &[ColumnInfo],
+) -> Result<(), ArnebError> {
+    let query_id = crate::statement_query_id();
+    let handle = provider.begin_create(query_id, table, schema).await?;
+    settle(provider, Arc::new(handle), Vec::new()).await
+}
+
+/// Runs the commit to its end, even if the caller stops polling.
+async fn settle(
+    provider: Arc<dyn TableWriteProvider>,
+    handle: Arc<WriteHandle>,
+    files: Vec<WrittenFile>,
+) -> Result<(), ArnebError> {
+    let commit = commit(provider, Arc::clone(&handle), files);
+    match tokio::spawn(commit.in_current_span()).await {
+        Ok(CommitOutcome::Committed) => Ok(()),
+        Ok(CommitOutcome::NotCommitted(e) | CommitOutcome::Unknown(e)) => Err(e.into()),
+        Err(e) => Err(ConnectorError::WriteError(format!(
+            "the outcome of the commit to {} is unknown: {e}",
+            handle.table
+        ))
+        .into()),
     }
 }
 
@@ -180,6 +213,25 @@ impl BatchSink for Write {
         self.pending.clear();
         self.error = None;
         self.discarded.extend(self.writer.take());
+        self.files.clear();
+        if std::mem::take(&mut self.remote) {
+            match self.provider.renew(&self.handle) {
+                Ok(new) => {
+                    let old = std::mem::replace(&mut self.handle, Arc::new(new));
+                    self.replaced.push(old);
+                }
+                Err(e) => self.error = Some(e.into()),
+            }
+        }
+    }
+
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        self.remote = true;
+        Some(RemoteWrite::new(WriteHandle::clone(&self.handle)))
+    }
+
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        self.files.extend(files);
     }
 
     fn ready(&mut self) -> BoxFuture<'_, ()> {
@@ -198,17 +250,23 @@ impl BatchSink for Write {
 
 impl Drop for Write {
     fn drop(&mut self) {
-        if !self.uncommitted {
+        let mut handles = std::mem::take(&mut self.replaced);
+        if self.uncommitted {
+            handles.push(Arc::clone(&self.handle));
+        }
+        if handles.is_empty() {
             return;
         }
         let writers: Vec<_> = self.discarded.drain(..).chain(self.writer.take()).collect();
-        let (provider, handle) = (Arc::clone(&self.provider), Arc::clone(&self.handle));
+        let provider = Arc::clone(&self.provider);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 for writer in writers {
                     writer.abort().await;
                 }
-                provider.abort(&handle).await;
+                for handle in handles {
+                    provider.abort(&handle).await;
+                }
             });
         }
     }

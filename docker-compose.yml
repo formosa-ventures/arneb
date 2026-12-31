@@ -17,6 +17,9 @@
 #   docker compose run --rm mysql-tpch-seed # TPC-H dimensions into mysql.tpch_mixed
 #   docker compose up -d clickhouse         # ClickHouse for the clickhouse connector
 #   docker compose run --rm clickhouse-tpch-seed # TPC-H dimensions into clickhouse.tpch_mixed
+#   docker compose up -d sqlserver          # SQL Server for the sqlserver connector
+#   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
+#   docker compose up -d kafka              # Kafka for the kafka connector
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -359,6 +362,67 @@ services:
       retries: 24
       start_period: 30s
 
+  # MariaDB, StarRocks and Doris: servers Arneb's `mysql` catalog reads too
+  # (crates/mysql/tests/compat.rs). MariaDB loads docker/mariadb/init once,
+  # when the `mariadb-data` volume is empty.
+  mariadb:
+    image: mariadb:11.8.10
+    environment:
+      MARIADB_ROOT_PASSWORD: arneb
+      MARIADB_USER: arneb
+      MARIADB_PASSWORD: arneb
+      MARIADB_DATABASE: arneb
+    ports:
+      - "${MARIADB_HOST_PORT:-3308}:3306"
+    volumes:
+      - ./docker/mariadb/init:/docker-entrypoint-initdb.d:ro
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      # --connect is over TCP, where the server that loads the fixture does
+      # not listen.
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+
+  # Opt-in, because the images are about 3 GB each. Nothing is kept in a
+  # volume; the seed service creates the fixture, and tries again until
+  # the server has a disk to put it on:
+  #   docker compose --profile starrocks up -d --wait starrocks
+  #   docker compose run --rm starrocks-seed
+  starrocks:
+    image: starrocks/allin1-ubuntu:4.2.1
+    ports:
+      - "${STARROCKS_HOST_PORT:-9130}:9030"
+    profiles:
+      - starrocks
+
+  starrocks-seed:
+    image: starrocks/allin1-ubuntu:4.2.1
+    volumes:
+      - ./docker/starrocks/fixture.sql:/fixture.sql:ro
+    entrypoint: ["bash", "-c", "for i in $$(seq 30); do mysql -hstarrocks -P9030 -uroot --default-character-set=utf8mb4 < /fixture.sql && exit; sleep 2; done; exit 1"]
+    profiles:
+      - starrocks-seed
+
+  #   docker compose --profile doris up -d --wait doris
+  #   docker compose run --rm doris-seed
+  doris:
+    image: apache/doris:all-in-one-4.1.5
+    ports:
+      - "${DORIS_HOST_PORT:-9230}:9030"
+    profiles:
+      - doris
+
+  doris-seed:
+    image: apache/doris:all-in-one-4.1.5
+    volumes:
+      - ./docker/doris/fixture.sql:/fixture.sql:ro
+    entrypoint: ["bash", "-c", "for i in $$(seq 30); do mysql -hdoris -P9030 -uroot --default-character-set=utf8mb4 < /fixture.sql && exit; sleep 2; done; exit 1"]
+    profiles:
+      - doris-seed
+
   # TPC-H dimension tables in ClickHouse (clickhouse.tpch_mixed) for the mixed
   # layout with ClickHouse in place of PostgreSQL. Run the Hive seed at the
   # same TPCH_SF / TPCH_DECIMAL. See docker/clickhouse-tpch-seed/seed.sh.
@@ -404,6 +468,81 @@ services:
       retries: 24
       start_period: 30s
 
+  # TPC-H dimension tables in SQL Server (sqlserver.tpch_mixed) for the mixed
+  # layout with SQL Server in place of PostgreSQL. Run the Hive seed at the
+  # same TPCH_SF / TPCH_DECIMAL. See docker/sqlserver-tpch-seed/seed.sh.
+  sqlserver-tpch-seed:
+    image: trinodb/trino:484
+    volumes:
+      - ./docker/sqlserver-tpch-seed:/seed
+      - ./docker/tpch-seed:/tables:ro
+    entrypoint: ["/bin/bash", "/seed/seed.sh"]
+    environment:
+      TPCH_SF: ${TPCH_SF:-sf1}
+      TPCH_DECIMAL: ${TPCH_DECIMAL:-0}
+      TRINO_SERVER: trino:8080
+    depends_on:
+      trino:
+        condition: service_healthy
+      sqlserver:
+        condition: service_healthy
+    profiles:
+      - sqlserver-tpch-seed
+
+  # SQL Server for Arneb's `sqlserver` catalog (crates/sqlserver) and the
+  # bundled Trino's `sqlserver` catalog over the same server. The image is
+  # amd64 only: Docker Desktop on Apple silicon emulates it (turn on "Use
+  # Rosetta"). Starting it accepts Microsoft's licence for the Developer
+  # edition, which is not for production. docker/sqlserver/entrypoint.sh
+  # loads the fixture when the `sqlserver-data` volume is empty.
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    platform: linux/amd64
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: Arneb_Dev1
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+    ports:
+      - "${SQLSERVER_HOST_PORT:-1434}:1433"
+    volumes:
+      - ./docker/sqlserver/entrypoint.sh:/entrypoint.sh:ro
+      - ./docker/sqlserver/init:/init:ro
+      - sqlserver-data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -b -l 3 -S 127.0.0.1 -U arneb -P arneb -d arneb -Q \"SET NOCOUNT ON; IF DB_ID('arneb_ready') IS NULL THROW 50000, 'loading', 1\""]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+      start_period: 60s
+
+  # Kafka for Arneb's `kafka` catalog (crates/kafka): one node, no volume.
+  # Plaintext on 9094, SASL on 9095 and SASL with TLS on 9096; see
+  # docker/kafka/start.sh for the user and the certificates. The live tests
+  # create their own topics.
+  kafka:
+    image: apache/kafka:4.4.0
+    entrypoint: ["/bin/bash", "/fixture/start.sh"]
+    environment:
+      # The broker tells clients where to connect, so it has to know the ports.
+      HOST_PORT: "${KAFKA_HOST_PORT:-9094}"
+      SASL_PORT: "${KAFKA_SASL_HOST_PORT:-9095}"
+      TLS_PORT: "${KAFKA_TLS_HOST_PORT:-9096}"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    ports:
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9094}:9094"
+      - "127.0.0.1:${KAFKA_SASL_HOST_PORT:-9095}:9095"
+      - "127.0.0.1:${KAFKA_TLS_HOST_PORT:-9096}:9096"
+    volumes:
+      - ./docker/kafka:/fixture:ro
+    healthcheck:
+      test: ["CMD", "test", "-e", "/tmp/arneb/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login
   # and the realm users' passwords are public, and the realm allows plain http.
@@ -427,4 +566,6 @@ volumes:
   hms-db:
   pg-data:
   mysql-data:
+  mariadb-data:
   clickhouse-data:
+  sqlserver-data:

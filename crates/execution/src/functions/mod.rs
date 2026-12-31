@@ -1,6 +1,7 @@
 //! Scalar function registry and built-in function implementations.
 
 mod args;
+mod array;
 mod conditional;
 mod date;
 mod json;
@@ -10,5 +11,6 @@ mod pg_catalog;
 mod regexp;
 mod registry;
 mod string;
+mod to_json;
 
 pub use registry::{default_registry, FunctionRegistry, ScalarFunction};

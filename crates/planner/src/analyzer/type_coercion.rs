@@ -16,16 +16,17 @@
 //! `arneb_common::diagnostic::render_plan_error` at the pgwire
 //! boundary.
 //!
+//! Parameter types come from other operands in comparisons, arrays,
+//! CASE arms (including COALESCE), GREATEST and LEAST, and from aligned
+//! set operation columns. After direct cast hints, linked parameters
+//! share a known type or numeric default before the fallback to text.
+//!
 //! # What this pass does NOT do
 //!
 //! - **Function-argument coercion** (spec task 20): the current
 //!   planner has no access to the execution-side `FunctionRegistry`
-//!   and ScalarFunction has no declared input signature; calls are
-//!   passed through unchanged and any runtime mismatch still goes
-//!   through the execution-side cast path. This is explicitly
-//!   allowed by the spec ("If no signature, leave as-is"). A
-//!   follow-up change that lifts `FunctionSignature` into
-//!   `arneb-common` will re-enable this. `mod(a, b)` is the exception:
+//!   and ScalarFunction has no declared input signature. The execution
+//!   layer handles argument casts. `mod(a, b)` is the exception:
 //!   it is `a % b`, and its arguments are coerced like that operator's
 //!   operands. For `round(value, digits)`, a bare parameter in the
 //!   digits position gets an integer type before direct cast hints.
@@ -68,11 +69,70 @@ impl TypeCoercion {
 
 // Casts can convert an input of a different type. Keep their hints separate
 // until comparisons and arithmetic have established the required input types.
-struct CoercionContext<'a> {
+pub(super) struct CoercionContext<'a> {
     dialect: SqlDialect,
     param_types: &'a mut HashMap<usize, DataType>,
     cast_hints: HashMap<usize, DataType>,
     numeric_defaults: HashSet<usize>,
+    linked_params: HashMap<usize, Vec<usize>>,
+}
+
+impl CoercionContext<'_> {
+    fn link_parameters(&mut self, left: usize, right: usize) {
+        if left != right {
+            self.linked_params.entry(left).or_default().push(right);
+            self.linked_params.entry(right).or_default().push(left);
+        }
+    }
+
+    // In `$1 IN ($2) AND $1 = 1` the type constraint can appear after
+    // the link. Visit each connected group once after collecting hints.
+    fn infer_linked_parameter_types(&mut self) {
+        let mut visited = HashSet::new();
+        let mut group = Vec::new();
+
+        for &start in self.linked_params.keys() {
+            if !visited.insert(start) {
+                continue;
+            }
+
+            group.clear();
+            group.push(start);
+            let mut cursor = 0;
+
+            while let Some(&index) = group.get(cursor) {
+                for &neighbor in &self.linked_params[&index] {
+                    if visited.insert(neighbor) {
+                        group.push(neighbor);
+                    }
+                }
+
+                cursor += 1;
+            }
+
+            let types: Vec<_> = group
+                .iter()
+                .filter_map(|index: &usize| self.param_types.get(index).cloned())
+                .collect();
+
+            match super::variadic_supertype(&types) {
+                Some(DataType::Null) => {
+                    if group
+                        .iter()
+                        .any(|i: &usize| self.numeric_defaults.contains(i))
+                    {
+                        self.numeric_defaults.extend(group.iter().copied());
+                    }
+                }
+                Some(ty) => {
+                    for &index in &group {
+                        self.param_types.entry(index).or_insert_with(|| ty.clone());
+                    }
+                }
+                None => continue,
+            }
+        }
+    }
 }
 
 impl AnalysisPass for TypeCoercion {
@@ -90,24 +150,31 @@ impl AnalysisPass for TypeCoercion {
             param_types: &mut ctx.param_types,
             cast_hints: HashMap::new(),
             numeric_defaults: HashSet::new(),
+            linked_params: HashMap::new(),
         };
 
         let plan = analyze_plan(plan, &mut coercion)?;
+        super::map_keys::check(&plan)?;
 
-        let CoercionContext {
-            cast_hints,
-            numeric_defaults,
-            ..
-        } = coercion;
-
-        for (index, hint) in cast_hints {
-            ctx.param_types.entry(index).or_insert(hint);
+        for (index, hint) in coercion.cast_hints.drain() {
+            coercion.param_types.entry(index).or_insert(hint);
         }
 
-        for index in numeric_defaults {
+        coercion.infer_linked_parameter_types();
+
+        for index in coercion.numeric_defaults {
             ctx.param_types.entry(index).or_insert_with(|| {
                 ctx.defaulted_params.insert(index);
-                DataType::Int64
+
+                // pgwire NUMERIC carries its own scale at Bind time.
+                if ctx.dialect == SqlDialect::Trino {
+                    DataType::Int64
+                } else {
+                    DataType::Decimal128 {
+                        precision: 38,
+                        scale: 0,
+                    }
+                }
             });
         }
 
@@ -140,9 +207,22 @@ fn analyze_plan(
         } => {
             let input = analyze_plan(*input, ctx)?;
             let input_schema = input.schema();
+
             let exprs = exprs
                 .into_iter()
-                .map(|e| coerce_expr(e, &input_schema, ctx))
+                .enumerate()
+                .map(|(i, expr): (usize, PlanExpr)| {
+                    // Set operations can supply the type of a bare parameter.
+                    if let Some(index) = untyped_parameter_index(&expr) {
+                        let ty = &schema[i].data_type;
+
+                        if *ty != DataType::Null {
+                            record_parameter(index, ty, None, ctx)?;
+                        }
+                    }
+
+                    coerce_expr(expr, &input_schema, ctx)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(LogicalPlan::Projection {
                 input: Box::new(input),
@@ -410,12 +490,22 @@ fn analyze_plan(
             input: Box::new(analyze_plan(*input, ctx)?),
             id_column,
         }),
+        LogicalPlan::DeleteFrom {
+            table,
+            predicate,
+            keep,
+        } => Ok(LogicalPlan::DeleteFrom {
+            table,
+            predicate,
+            keep: keep
+                .map(|p: Box<LogicalPlan>| analyze_plan(*p, ctx).map(Box::new))
+                .transpose()?,
+        }),
         // Leaf / opaque nodes: no expressions to walk.
         leaf @ (LogicalPlan::TableScan { .. }
         | LogicalPlan::ExchangeNode { .. }
         | LogicalPlan::CreateTable { .. }
         | LogicalPlan::DropTable { .. }
-        | LogicalPlan::DeleteFrom { .. }
         | LogicalPlan::DropView { .. }
         | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::OneRow) => Ok(leaf),
@@ -634,6 +724,26 @@ fn coerce_mod_args(
     }
 }
 
+/// `__is_distinct_from(a, b)`, planned for `a IS [NOT] DISTINCT FROM b`,
+/// compares what `a = b` compares. Out of line as [`coerce_mod_args`].
+#[inline(never)]
+fn coerce_distinct_from_args(
+    args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    location: Option<arneb_common::error::Location>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<Vec<PlanExpr>, PlanError> {
+    match <[PlanExpr; 2]>::try_from(args) {
+        Ok([left, right]) => {
+            let op = ast::BinaryOp::Eq;
+            let (left, right) = json::comparison_operands(left, &op, right, schema, location)?;
+            let (left, right) = unify_binary_operands(left, right, &op, schema, location, ctx)?;
+            Ok(vec![left, right])
+        }
+        Err(args) => Ok(args),
+    }
+}
+
 fn coerce_expr(
     expr: PlanExpr,
     schema: &[ColumnInfo],
@@ -652,11 +762,19 @@ fn coerce_expr(
             let right = coerce_expr(*right, schema, ctx)?;
             coerce_binary(left, op, right, span, schema, ctx)
         }
-        PlanExpr::UnaryOp { op, expr, span } => Ok(PlanExpr::UnaryOp {
-            op,
-            expr: Box::new(coerce_expr(*expr, schema, ctx)?),
-            span,
-        }),
+        PlanExpr::UnaryOp { op, expr, span } => {
+            let expr = coerce_expr(*expr, schema, ctx)?;
+
+            if matches!(op, ast::UnaryOp::Plus | ast::UnaryOp::Minus) {
+                ctx.numeric_defaults.extend(untyped_parameter_index(&expr));
+            }
+
+            Ok(PlanExpr::UnaryOp {
+                op,
+                expr: Box::new(expr),
+                span,
+            })
+        }
         PlanExpr::IsNull { expr, span } => Ok(PlanExpr::IsNull {
             expr: Box::new(coerce_expr(*expr, schema, ctx)?),
             span,
@@ -675,6 +793,9 @@ fn coerce_expr(
             let expr = coerce_expr(*expr, schema, ctx)?;
             let low = coerce_expr(*low, schema, ctx)?;
             let high = coerce_expr(*high, schema, ctx)?;
+
+            infer_parameter_types([&expr, &low, &high].into_iter(), schema, span, ctx)?;
+
             coerce_between(expr, negated, low, high, span, schema, ctx)
         }
         PlanExpr::InList {
@@ -688,6 +809,9 @@ fn coerce_expr(
                 .into_iter()
                 .map(|e| coerce_expr(e, schema, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
+
+            infer_parameter_types(std::iter::once(&expr).chain(&list), schema, span, ctx)?;
+
             coerce_in_list(expr, list, negated, span, schema, ctx)
         }
         PlanExpr::Array { elements, span, .. } => {
@@ -695,7 +819,8 @@ fn coerce_expr(
                 .into_iter()
                 .map(|e| coerce_expr(e, schema, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
-            unify_array(elements, schema, span)
+
+            unify_array(elements, schema, span, ctx)
         }
         PlanExpr::ArrayContains {
             expr,
@@ -728,6 +853,27 @@ fn coerce_expr(
                 Some(e) => Some(Box::new(coerce_expr(*e, schema, ctx)?)),
                 None => None,
             };
+
+            if let Some(value) = operand.as_deref() {
+                infer_parameter_types(
+                    std::iter::once(value)
+                        .chain(when_clauses.iter().map(|(c, _): &(PlanExpr, PlanExpr)| c)),
+                    schema,
+                    span,
+                    ctx,
+                )?;
+            }
+
+            infer_parameter_types(
+                when_clauses
+                    .iter()
+                    .map(|(_, r): &(PlanExpr, PlanExpr)| r)
+                    .chain(else_result.as_deref()),
+                schema,
+                span,
+                ctx,
+            )?;
+
             let (operand, when_clauses) =
                 compare_case_timestamps(operand, when_clauses, schema, ctx)?;
             let (operand, when_clauses, else_result) = unify_case(
@@ -769,8 +915,17 @@ fn coerce_expr(
                 let arg = args.remove(0);
                 args.insert(0, pad_char_operand(arg, schema));
             }
+
+            if name.eq_ignore_ascii_case("greatest") || name.eq_ignore_ascii_case("least") {
+                infer_parameter_types(args.iter(), schema, span, ctx)?;
+            }
+
             if name.eq_ignore_ascii_case("mod") {
                 args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
+            }
+
+            if name.eq_ignore_ascii_case("__is_distinct_from") {
+                args = coerce_distinct_from_args(args, schema, span.map(|s| s.start), ctx)?;
             }
 
             if name.eq_ignore_ascii_case("round")
@@ -783,6 +938,8 @@ fn coerce_expr(
                     ctx,
                 )?;
             }
+
+            args = super::array_functions::coerce_arguments(&name, args, schema, span, ctx)?;
 
             let order_by = coerce_order_by(order_by, schema, ctx)?;
             json::check_function(&name, &args, schema, span)?;
@@ -804,13 +961,17 @@ fn coerce_expr(
 
             // A direct cast can supply a missing input type. Further casts of
             // the same parameter convert that input to their own target types.
-            if let Some(index) = untyped_parameter_index(&expr) {
+            let parameter = untyped_parameter_index(&expr).filter(|_| data_type != DataType::Json);
+            if let Some(index) = parameter {
                 ctx.cast_hints
                     .entry(index)
                     .or_insert_with(|| data_type.cast_result_type());
             }
             if plan_expr_type(&expr, schema) == Some(DataType::Json) {
                 return json::cast_from_json(expr, data_type, span);
+            }
+            if data_type == DataType::Json {
+                return super::array_functions::cast_to_json(expr, schema, span);
             }
 
             Ok(PlanExpr::Cast {
@@ -1023,7 +1184,7 @@ fn unify_binary_operands(
     // the other has a known type, record the inference in `ctx` and
     // materialise the `type_hint` on the Parameter node itself so
     // subsequent passes and diagnostics see the resolved type.
-    let (left, right) = infer_parameter_pair(left, right, schema, location, ctx)?;
+    let (left, right) = infer_parameter_pair(left, right, op, schema, location, ctx)?;
 
     let lt = match plan_expr_type(&left, schema) {
         Some(t) => t,
@@ -1453,7 +1614,8 @@ fn array_items(array: &PlanExpr) -> Option<Vec<PlanExpr>> {
 }
 
 /// `coerce_expr` for [`PlanExpr::ArrayElement`]: the operand must be an
-/// array (or an untyped NULL) and the index an integer. Out of line so the
+/// array (or an untyped NULL) and the index an integer, or the operand a map
+/// and the index a key of it. Out of line so the
 /// recursive `coerce_expr` frame stays small.
 #[inline(never)]
 #[allow(clippy::boxed_local)]
@@ -1465,13 +1627,21 @@ fn coerce_array_element(
     let (array, index) = *pair;
     let array = coerce_expr(array, schema, ctx)?;
     let index = coerce_expr(index, schema, ctx)?;
+
     match plan_expr_type(&array, schema) {
         None | Some(DataType::Null) | Some(DataType::List(_)) => {}
+        Some(DataType::Map(key, _)) => {
+            let index = coerce_map_key(index, &key, schema, ctx)?;
+            return Ok(PlanExpr::ArrayElement(Box::new((array, index))));
+        }
         Some(t) => {
             return Err(PlanError::invalid_expression(format!(
-                "cannot subscript type {t} because it is not an array"
+                "cannot subscript type {t} because it is not an array or a map"
             )))
         }
+    }
+    if let Some(i) = untyped_parameter_index(&index) {
+        record_parameter(i, &DataType::Int64, None, ctx)?;
     }
     match plan_expr_type(&index, schema) {
         None
@@ -1484,6 +1654,41 @@ fn coerce_array_element(
         }
     }
     Ok(PlanExpr::ArrayElement(Box::new((array, index))))
+}
+
+/// The subscript of a map with keys of type `key`, in the common type of the
+/// two: `m[3000000000]` on a map with INTEGER keys has no entry, it is no
+/// overflow. The lookup casts the keys to it.
+pub(super) fn coerce_map_key(
+    index: PlanExpr,
+    key: &DataType,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<PlanExpr, PlanError> {
+    if untyped_parameter_index(&index).is_some() {
+        return record_and_annotate_parameter(index, key, None, ctx);
+    }
+    let Some(found) = plan_expr_type(&index, schema) else {
+        return Ok(index);
+    };
+    if &found == key || found == DataType::Null {
+        return Ok(index);
+    }
+    let site = CoercionSite::Binary {
+        left_is_literal: is_literal_like(&index),
+        right_is_literal: false,
+    };
+    match common_supertype(&found, key, site) {
+        Some(common) if common == found => Ok(index),
+        Some(common) => Ok(PlanExpr::Cast {
+            expr: Box::new(index),
+            data_type: common,
+            span: None,
+        }),
+        None => Err(PlanError::invalid_expression(format!(
+            "subscript of type {found} does not fit a map with keys of type {key}"
+        ))),
+    }
 }
 
 /// `coerce_expr` for [`PlanExpr::GetField`]: checks the field exists in the
@@ -1507,7 +1712,7 @@ fn coerce_get_field(
 /// (`$n` in the array position is `List(type of expr)`), and a bare NULL
 /// array is a NULL of `List(type of expr)`.
 #[inline(never)]
-fn unify_array_contains(
+pub(super) fn unify_array_contains(
     expr: PlanExpr,
     array: PlanExpr,
     schema: &[ColumnInfo],
@@ -1605,6 +1810,7 @@ fn unify_array(
     elements: Vec<PlanExpr>,
     schema: &[ColumnInfo],
     span: Option<arneb_sql_parser::Span>,
+    ctx: &mut CoercionContext<'_>,
 ) -> Result<PlanExpr, PlanError> {
     let location = span.map(|s| s.start);
     let types: Vec<Option<DataType>> = elements.iter().map(|e| plan_expr_type(e, schema)).collect();
@@ -1616,6 +1822,19 @@ fn unify_array(
                 location,
             }
         })?;
+
+    // An all-untyped array defaults to text. A later use of the same
+    // parameter may still supply its type.
+    if types
+        .iter()
+        .flatten()
+        .any(|ty: &DataType| *ty != DataType::Null)
+    {
+        for index in elements.iter().filter_map(untyped_parameter_index) {
+            record_parameter(index, &element_type, location, ctx)?;
+        }
+    }
+
     let elements = elements
         .into_iter()
         .zip(types)
@@ -1840,7 +2059,24 @@ fn align_branches(
     Ok(branches
         .into_iter()
         .zip(schemas)
-        .map(|(branch, schema)| {
+        .map(|(mut branch, mut schema): (LogicalPlan, Vec<ColumnInfo>)| {
+            // Keep the parameter and the column constraint together. Casting
+            // a column in an outer projection would hide the parameter.
+            if let LogicalPlan::Projection {
+                exprs,
+                schema: output,
+                ..
+            } = &mut branch
+            {
+                for (i, expr) in exprs.iter().enumerate() {
+                    if untyped_parameter_index(expr).is_some() {
+                        let ty = target(i, &schema);
+                        output[i].data_type = ty.clone();
+                        schema[i].data_type = ty;
+                    }
+                }
+            }
+
             if (0..width).all(|i| schema[i].data_type == target(i, &schema)) {
                 return branch;
             }
@@ -1931,6 +2167,7 @@ fn untyped_parameter_index(expr: &PlanExpr) -> Option<usize> {
 fn infer_parameter_pair(
     left: PlanExpr,
     right: PlanExpr,
+    op: &ast::BinaryOp,
     schema: &[ColumnInfo],
     location: Option<arneb_common::error::Location>,
     ctx: &mut CoercionContext<'_>,
@@ -1939,10 +2176,23 @@ fn infer_parameter_pair(
         untyped_parameter_index(&left),
         untyped_parameter_index(&right),
     ) {
-        // Flight drivers allocate input vectors before binding. Only use a
-        // numeric default when neither operand gets a stronger constraint.
-        (Some(a), Some(b)) if ctx.dialect == SqlDialect::Trino => {
-            ctx.numeric_defaults.extend([a, b]);
+        // Flight needs a provisional type to allocate input vectors.
+        // For pgwire only arithmetic operators imply a numeric default.
+        (Some(a), Some(b)) => {
+            ctx.link_parameters(a, b);
+
+            if ctx.dialect == SqlDialect::Trino
+                || matches!(
+                    op,
+                    ast::BinaryOp::Plus
+                        | ast::BinaryOp::Minus
+                        | ast::BinaryOp::Multiply
+                        | ast::BinaryOp::Divide
+                        | ast::BinaryOp::Modulo
+                )
+            {
+                ctx.numeric_defaults.extend([a, b]);
+            }
         }
         (Some(_), None) => {
             if let Some(t) = plan_expr_type(&right, schema) {
@@ -1977,6 +2227,61 @@ fn record_and_annotate_parameter(
         return Ok(expr);
     };
 
+    record_parameter(index, t, location, ctx)?;
+
+    Ok(PlanExpr::Parameter {
+        index,
+        type_hint: Some(t.clone()),
+        span,
+    })
+}
+
+/// Operands that share a type constrain each other in either direction.
+/// Record constraints before the final sweep so later uses of the same
+/// parameter can still widen the type or report a conflict.
+fn infer_parameter_types<'a>(
+    operands: impl Iterator<Item = &'a PlanExpr> + Clone,
+    schema: &[ColumnInfo],
+    span: Option<arneb_sql_parser::Span>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<(), PlanError> {
+    let mut params = operands.clone().filter_map(untyped_parameter_index);
+
+    let Some(first) = params.next() else {
+        return Ok(());
+    };
+
+    let types: Vec<_> = operands
+        .filter_map(|e: &PlanExpr| plan_expr_type(e, schema))
+        .collect();
+
+    // Leave incompatible operands to the site's own coercion rules.
+    let Some(target) = super::variadic_supertype(&types) else {
+        return Ok(());
+    };
+
+    if target == DataType::Null {
+        for index in params {
+            ctx.link_parameters(first, index);
+        }
+    } else {
+        let location = span.map(|s: arneb_sql_parser::Span| s.start);
+
+        for index in std::iter::once(first).chain(params) {
+            record_parameter(index, &target, location, ctx)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Merge all constraints for one placeholder, widening compatible numbers.
+fn record_parameter(
+    index: usize,
+    t: &DataType,
+    location: Option<arneb_common::error::Location>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<(), PlanError> {
     if let Some(prev) = ctx.param_types.get_mut(&index) {
         if prev != t {
             // A repeated parameter can serve columns of different numeric widths.
@@ -1993,11 +2298,8 @@ fn record_and_annotate_parameter(
     } else {
         ctx.param_types.insert(index, t.clone());
     }
-    Ok(PlanExpr::Parameter {
-        index,
-        type_hint: Some(t.clone()),
-        span,
-    })
+
+    Ok(())
 }
 
 /// Apply the chosen type to every occurrence of a parameter. Only positions
@@ -2192,6 +2494,15 @@ pub(super) fn walk_plan_exprs(
         LogicalPlan::AssignUniqueId { input, id_column } => LogicalPlan::AssignUniqueId {
             input: Box::new(walk_plan_exprs(*input, f)),
             id_column,
+        },
+        LogicalPlan::DeleteFrom {
+            table,
+            predicate,
+            keep,
+        } => LogicalPlan::DeleteFrom {
+            table,
+            predicate,
+            keep: keep.map(|p: Box<LogicalPlan>| Box::new(walk_plan_exprs(*p, f))),
         },
         other => other,
     }
@@ -3342,18 +3653,8 @@ mod tests {
                 span: None,
             },
         );
-        // InList doesn't call `unify_binary_operands`, but the
-        // post-walk default sweep would set $1 to Utf8 when the
-        // site doesn't infer. IN-list inference is best-effort in
-        // the MVP; documented as a known limitation in the spec.
-        // We verify the fallback path instead.
         let (_, ctx) = run_with_ctx(plan).unwrap();
-        // Present-or-Utf8 is acceptable for IN list in this cut.
-        let ty = ctx.param_types.get(&1).cloned();
-        assert!(
-            matches!(ty, Some(DataType::Int64) | Some(DataType::Utf8)),
-            "got: {ty:?}"
-        );
+        assert_eq!(ctx.param_types[&1], DataType::Int64);
     }
 
     #[test]

@@ -558,17 +558,18 @@ async fn plan_text_and_scans(
         .optimize(plan)
         .map_err(|e| fail(e.into()))?;
     let mut scans = Vec::new();
-    for table in arneb_engine::scanned_tables(&plan) {
-        scans.push(estimate_scan(table, cm).await);
+    for (table, past) in arneb_engine::scanned_tables(&plan) {
+        scans.push(estimate_scan(table, past, cm).await);
     }
     Ok((plan.to_string(), scans))
 }
 
 /// What a scan of `table` reads, by its provider's statistics.
-async fn estimate_scan(table: &TableReference, cm: &CatalogManager) -> ScanEstimate {
+async fn estimate_scan(table: &TableReference, past: bool, cm: &CatalogManager) -> ScanEstimate {
     let stats = match cm.resolve_table(table).await {
-        Ok(provider) => provider.statistics(),
-        Err(_) => None,
+        // These are the current ones, which say nothing about a past version.
+        Ok(provider) if !past => provider.statistics(),
+        _ => None,
     };
     let name = format!(
         "{}.{}.{}",

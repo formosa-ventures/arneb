@@ -1,5 +1,6 @@
-//! `INSERT` into the tables of a REST catalog and `CREATE TABLE AS SELECT`
-//! in it: the checks before a file is written, one directory of data files per statement, and the commit.
+//! `INSERT` into the tables of a REST catalog, `CREATE TABLE [AS]` and `DROP
+//! TABLE` in it: the checks before a file is written, one directory of data
+//! files per statement, and the commit.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -132,13 +133,16 @@ fn new_schema(table: &TableReference, columns: &[ColumnInfo]) -> Result<Value, C
             "cannot create Iceberg table '{table}': {why}"
         ))
     };
+    if columns.is_empty() {
+        return Err(refuse("it has no columns".to_owned()));
+    }
     let mut names = HashSet::new();
     let mut fields = Vec::with_capacity(columns.len());
     for (id, column) in (1..).zip(columns) {
         // Trino and Spark cannot tell names apart that differ in case only.
         if !names.insert(column.name.to_lowercase()) {
             return Err(refuse(format!(
-                "it has two columns named '{}'; give one another name with AS",
+                "it has two columns named '{}'; give one another name",
                 column.name
             )));
         }
@@ -178,10 +182,12 @@ fn check_table(
         ));
     }
     let fields = base.fields()?;
-    // Reads hide such a column; its rows would silently get NULL.
-    if let Some(hidden) = fields.iter().find(|f| f.field_type.to_arneb().is_none()) {
+    // Reads hide most such columns; their rows would silently get NULL.
+    let unsupported =
+        |f: &&IcebergField| f.field_type.is_nested() || f.field_type.to_arneb().is_none();
+    if let Some(hidden) = fields.iter().find(unsupported) {
         return refuse(format!(
-            "column '{}' has a type that is not supported",
+            "column '{}' has a type that writes do not support",
             hidden.name
         ));
     }
@@ -231,8 +237,30 @@ impl TableWriteProvider for IcebergWriteProvider {
     ) -> Result<WriteHandle, ConnectorError> {
         let (namespace, name) = names(table)?;
         let schema = new_schema(table, schema)?;
+        // As for a drop: access rules are checked on the listed spelling.
+        if !self.client.has_namespace(namespace).await? {
+            return Err(ConnectorError::WriteError(format!(
+                "cannot create Iceberg table '{table}': the catalog has no namespace '{namespace}'"
+            )));
+        }
         let staged = self.client.stage_create(namespace, name, &schema).await?;
         self.begin(query_id, table, staged, true)
+    }
+
+    async fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        let (namespace, name) = names(table)?;
+        self.client.drop_table(namespace, name).await
+    }
+
+    fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError> {
+        let mut state = WriteState::of(handle)?;
+        // Listings go by whole path segments, so neither is in the other.
+        state.directory.push_str("-again");
+        Ok(WriteHandle {
+            state: serde_json::to_value(state)
+                .map_err(|e| ConnectorError::WriteError(e.to_string()))?,
+            ..handle.clone()
+        })
     }
 
     async fn writer(
@@ -264,6 +292,15 @@ impl TableWriteProvider for IcebergWriteProvider {
             let files = files.map_err(|e| {
                 ConnectorError::WriteError(format!("invalid description of a data file: {e}"))
             })?;
+            // A table must not list a file twice, and rows a query returns
+            // twice are in two files.
+            let mut paths = HashSet::new();
+            if let Some(twice) = files.iter().find(|f| !paths.insert(&f.file_path)) {
+                return Err(ConnectorError::WriteError(format!(
+                    "the data file '{}' was reported twice",
+                    twice.file_path
+                )));
+            }
             Ok((WriteState::of(handle)?, files, names(&handle.table)?))
         };
         let (state, files, (namespace, table)) = match prepared() {

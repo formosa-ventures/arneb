@@ -20,6 +20,9 @@
 //!
 //! Conservative on other operators:
 //! - `Projection`: cross safe UNION ALL view projections and plain-column projections over aggregates.
+//! - `ProjectSet`: push non-failing filters that read only the input's columns,
+//!   which every output row has from its input row; the projection above one,
+//!   when they read plain columns of it.
 //! - `Aggregate`: push non-failing filters that read only plain-column GROUP BY keys.
 //! - `RollupAggregate`, `PartialAggregate`, and `FinalAggregate`: never crossed.
 //! - `Sort`: safe to push through, but skipped for v1 simplicity.
@@ -691,6 +694,36 @@ fn try_push_into(
                     .all(|expr| matches!(expr, PlanExpr::Column { .. }))) =>
         {
             push_through_projection(*input, exprs, schema, conjunct)
+        }
+        L::Projection {
+            input,
+            exprs,
+            schema,
+        } if matches!(input.as_ref(), L::ProjectSet { .. })
+            && !can_fail_on_a_row(&conjunct, &schema)
+            && collect_column_indices(&conjunct)
+                .iter()
+                .all(|&index| matches!(exprs.get(index), Some(PlanExpr::Column { .. }))) =>
+        {
+            push_through_projection(*input, exprs, schema, conjunct)
+        }
+        // A conjunct that can fail stays above: a row without elements is
+        // gone there, and would fail the query below.
+        L::ProjectSet {
+            input,
+            srfs,
+            schema,
+        } if collect_column_indices(&conjunct)
+            .iter()
+            .all(|&index| index < schema.len() - srfs.len())
+            && !is_volatile(&conjunct)
+            && !can_fail_on_a_row(&conjunct, &schema) =>
+        {
+            Ok(LogicalPlan::rebuild_project_set(
+                Box::new(push_or_wrap(*input, conjunct)),
+                srfs,
+                schema,
+            ))
         }
         L::UnionAll { inputs } => {
             let mut schema = inputs.first().map(LogicalPlan::schema).unwrap_or_default();
@@ -1786,6 +1819,18 @@ fn outer_key_filter(
         expr
     });
     safe.then_some(copy)
+}
+
+/// Whether `expr` calls a function such as `random()`.
+fn is_volatile(expr: &PlanExpr) -> bool {
+    let mut volatile = false;
+    super::type_coercion::walk_expr(expr.clone(), &mut |expr| {
+        if let PlanExpr::Function { name, .. } = &expr {
+            volatile |= super::is_volatile_function(name);
+        }
+        expr
+    });
+    volatile
 }
 
 fn rewrite_join_child(expr: &PlanExpr, schema: &[ColumnInfo], offset: usize) -> Option<PlanExpr> {

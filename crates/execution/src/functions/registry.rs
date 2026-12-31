@@ -107,6 +107,12 @@ pub fn default_registry() -> FunctionRegistry {
         reg.register(f);
     }
 
+    // Array functions.
+    for f in super::array::all_array_functions() {
+        reg.register(f);
+    }
+    reg.register(super::to_json::to_json());
+
     // JSON functions.
     for f in super::json::all_json_functions() {
         reg.register(f);
@@ -317,9 +323,12 @@ mod tests {
             precision: 5,
             scale: -2,
         };
+        let list = DataType::List(Box::new(i32t.clone()));
+        let map = DataType::Map(Box::new(s.clone()), Box::new(i.clone()));
         let cases: Vec<(&str, Vec<DataType>)> = vec![
             ("__single_row_check", vec![i.clone(), s.clone()]),
             ("__single_row_check", vec![i.clone(), dec.clone()]),
+            ("__is_distinct_from", vec![s.clone(), s.clone()]),
             ("__decimal_avg", vec![dec38.clone(), i.clone()]),
             ("greatest", vec![i32t.clone(), i.clone()]),
             ("least", vec![i.clone(), f.clone()]),
@@ -427,6 +436,9 @@ mod tests {
             ("col_description", vec![i.clone(), i32t.clone()]),
             ("pg_get_constraintdef", vec![i.clone(), DataType::Boolean]),
             ("pg_get_expr", vec![s.clone(), i.clone(), DataType::Boolean]),
+            ("pg_get_partkeydef", vec![i.clone()]),
+            ("pg_table_size", vec![i.clone()]),
+            ("pg_size_pretty", vec![i.clone()]),
             (
                 "pg_get_indexdef",
                 vec![i.clone(), i32t.clone(), DataType::Boolean],
@@ -450,6 +462,29 @@ mod tests {
             ("json_extract", vec![s.clone(), s.clone()]),
             ("__json_extract", vec![DataType::Json, s.clone()]),
             ("json_extract_scalar", vec![s.clone(), s.clone()]),
+            (
+                "array_join",
+                vec![DataType::List(Box::new(s.clone())), s.clone()],
+            ),
+            ("map_keys", vec![map.clone()]),
+            ("map_values", vec![map.clone()]),
+            ("map_keys", vec![DataType::Null]),
+            ("map_entries", vec![map.clone()]),
+            ("cardinality", vec![list.clone()]),
+            ("cardinality", vec![map.clone()]),
+            ("element_at", vec![list.clone(), i.clone()]),
+            ("element_at", vec![map.clone(), s.clone()]),
+            ("contains", vec![list.clone(), i32t.clone()]),
+            ("array_position", vec![list.clone(), i32t.clone()]),
+            ("array_distinct", vec![list.clone()]),
+            ("array_sort", vec![list.clone()]),
+            ("array_sort", vec![DataType::Null]),
+            ("array_max", vec![list.clone()]),
+            ("array_min", vec![list.clone()]),
+            ("slice", vec![list.clone(), i.clone(), i.clone()]),
+            ("sequence", vec![i32t.clone(), i.clone()]),
+            ("sequence", vec![d.clone(), d.clone()]),
+            ("__to_json", vec![list.clone(), s.clone()]),
             ("json_parse", vec![s.clone()]),
             ("json_format", vec![DataType::Json]),
             ("__json_key", vec![DataType::Json]),

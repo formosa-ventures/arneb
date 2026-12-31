@@ -2,7 +2,7 @@
 //! resolve scalar subqueries, and execute locally or through a
 //! [`DistributedExecutor`].
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use arneb_catalog::{CatalogManager, TablePrivilege};
@@ -12,7 +12,7 @@ use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
 use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue, TableReference};
-use arneb_connectors::ConnectorRegistry;
+use arneb_connectors::{ConnectorRegistry, WrittenFile};
 use arneb_execution::{
     scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
 };
@@ -22,9 +22,10 @@ use arneb_planner::{
 use arrow::array::{AsArray, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use async_recursion::async_recursion;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+
+use crate::remote_write::RemoteWrite;
 
 /// Trait for distributed query execution. Implemented by QueryCoordinator
 /// in the server crate and injected into the protocol handler.
@@ -154,6 +155,7 @@ pub fn query_planner<'a>(
 ) -> QueryPlanner<'a> {
     let distributed = executor.is_some_and(|e| e.has_workers());
     QueryPlanner::new(catalogs)
+        .with_constant_evaluator(arneb_execution::evaluate_constant)
         .with_distributed_execution(distributed)
         .with_distributed_dynamic_filters(
             distributed && executor.is_some_and(|e| e.dynamic_filtering()),
@@ -295,6 +297,19 @@ pub trait BatchSink: Send {
     /// the start (retry after a lost worker), so its rows will come again.
     fn reset(&mut self);
 
+    /// How a cluster can write the rows on its workers, if they go to files.
+    /// An executor that does so calls [`push_files`](Self::push_files)
+    /// instead of [`push`](Self::push), and asks again after a
+    /// [`reset`](Self::reset).
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        None
+    }
+
+    /// Takes the files that the tasks of a [`RemoteWrite`] have written.
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        let _ = files;
+    }
+
     /// Resolves once the sink can take another batch. The query waits on it
     /// after each [`push`](Self::push), so a sink that hands batches to a
     /// slower consumer holds the query back instead of buffering. Ready at
@@ -337,6 +352,15 @@ impl BatchSink for CharPaddingSink<'_> {
     fn reset(&mut self) {
         self.error = None;
         self.sink.reset();
+    }
+
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        let write = self.sink.remote_write()?;
+        Some(write.with_char_columns(self.columns.clone()))
+    }
+
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        self.sink.push_files(files);
     }
 
     fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
@@ -484,10 +508,10 @@ pub(crate) async fn execute_logical_plan(
 > {
     // Step 2.5: Optimize logical plan
     let optimizer = LogicalOptimizer::default_rules();
-    let logical_plan = optimizer.optimize(logical_plan)?;
+    let mut logical_plan = optimizer.optimize(logical_plan)?;
 
     let exec_ctx = execution_context(
-        &logical_plan,
+        &mut logical_plan,
         analyzer_ctx,
         catalog_manager,
         connector_registry,
@@ -612,7 +636,7 @@ pub(crate) fn statement_memory_pool(
 }
 
 pub(crate) async fn execution_context(
-    logical_plan: &LogicalPlan,
+    logical_plan: &mut LogicalPlan,
     analyzer_ctx: &arneb_planner::AnalyzerContext,
     catalog_manager: &CatalogManager,
     connector_registry: &ConnectorRegistry,
@@ -635,6 +659,7 @@ pub(crate) async fn execution_context(
                 .filter(|&bytes: &usize| bytes > 0),
             Err(_) => Some(1_000_000_000),
         });
+
     planning_step(register_data_sources(
         logical_plan,
         catalog_manager,
@@ -1727,7 +1752,9 @@ fn expr_subplans(expr: &PlanExpr) -> Vec<&LogicalPlan> {
 /// A `DELETE ... WHERE` scans what the query for the rows it keeps does; that
 /// query is walked as planned, before the analysis it gets when it runs. A
 /// `DELETE` without `WHERE` scans nothing.
-pub fn scanned_tables(plan: &LogicalPlan) -> Vec<&TableReference> {
+///
+/// The flag is true for the scan of a past version of the table.
+pub fn scanned_tables(plan: &LogicalPlan) -> Vec<(&TableReference, bool)> {
     with_planning_stack(|| {
         let mut tables = Vec::new();
         let mut evaluated = HashSet::new();
@@ -1735,8 +1762,12 @@ pub fn scanned_tables(plan: &LogicalPlan) -> Vec<&TableReference> {
         while let Some(plan) = plans.pop_front() {
             let mut nodes = vec![plan];
             while let Some(node) = nodes.pop() {
-                if let LogicalPlan::TableScan { table, .. } = node {
-                    tables.push(table);
+                if let LogicalPlan::TableScan {
+                    table, properties, ..
+                } = node
+                {
+                    let past = properties.contains_key(arneb_planner::TABLE_VERSION_PROPERTY);
+                    tables.push((table, past));
                 }
                 for subplan in node.own_exprs().into_iter().flat_map(expr_subplans) {
                     let key = is_uncorrelated(subplan)
@@ -1757,100 +1788,139 @@ pub fn scanned_tables(plan: &LogicalPlan) -> Vec<&TableReference> {
     })
 }
 
-/// Walk the logical plan to find all TableScan nodes and register data sources.
-#[allow(clippy::double_must_use)] // async_recursion emits a bare #[must_use]
-#[async_recursion]
-async fn register_data_sources(
-    plan: &LogicalPlan,
-    catalog_manager: &CatalogManager,
-    registry: &ConnectorRegistry,
-    ctx: &mut ExecutionContext,
-) -> Result<(), ArnebError> {
-    // A scalar subquery inside an expression may read a table nothing else
-    // in the plan scans; without workers it runs locally and needs that
-    // table's data source too.
-    for subplan in plan.own_exprs().into_iter().flat_map(expr_subplans) {
-        register_data_sources(subplan, catalog_manager, registry, ctx).await?;
-    }
-    match plan {
-        LogicalPlan::TableScan {
+struct SourceScan<'a> {
+    table: &'a TableReference,
+    schema: &'a [ColumnInfo],
+    properties: &'a HashMap<String, String>,
+}
+
+/// Collect scans in registration order, including tables read only by scalar
+/// subqueries. Counting and registering must agree on which scans share a key.
+fn table_scans(plan: &LogicalPlan) -> Vec<SourceScan<'_>> {
+    let mut scans = Vec::new();
+    let mut pending = vec![plan];
+
+    while let Some(node) = pending.pop() {
+        if let LogicalPlan::TableScan {
             table,
             schema,
             properties,
             ..
-        } => {
-            let key = table.to_string();
-            let connector_name = table
-                .catalog
-                .as_deref()
-                .unwrap_or(catalog_manager.default_catalog());
+        } = node
+        {
+            scans.push(SourceScan {
+                table,
+                schema,
+                properties,
+            });
+            continue;
+        }
 
-            if let Some(factory) = registry.get(connector_name) {
-                // Surface connector errors (e.g. an Iceberg table with
-                // unsupported delete files) instead of degrading them to a
-                // generic "data source not found" later.
-                let ds = factory
-                    .create_data_source(table, schema, properties)
-                    .await?;
-                ctx.register_data_source(key, ds);
-            }
-        }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Explain { input, .. } => {
-            register_data_sources(input, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::RollupAggregate { input, .. }
-        | LogicalPlan::PartialAggregate { input, .. }
-        | LogicalPlan::FinalAggregate { input, .. } => {
-            register_data_sources(input, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::Join { left, right, .. } => {
-            register_data_sources(left, catalog_manager, registry, ctx).await?;
-            register_data_sources(right, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::ExchangeNode { .. } => {
-            // Exchange nodes don't have table scans — they read from other stages.
-        }
-        LogicalPlan::SemiJoin { left, right, .. } | LogicalPlan::AntiJoin { left, right, .. } => {
-            register_data_sources(left, catalog_manager, registry, ctx).await?;
-            register_data_sources(right, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::ScalarSubquery { subplan } => {
-            register_data_sources(subplan, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::UnionAll { inputs } => {
-            for input in inputs {
-                register_data_sources(input, catalog_manager, registry, ctx).await?;
-            }
-        }
-        LogicalPlan::Distinct { input }
-        | LogicalPlan::Window { input, .. }
-        | LogicalPlan::ProjectSet { input, .. }
-        | LogicalPlan::AssignUniqueId { input, .. } => {
-            register_data_sources(input, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::Intersect { left, right } | LogicalPlan::Except { left, right } => {
-            register_data_sources(left, catalog_manager, registry, ctx).await?;
-            register_data_sources(right, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::CreateTableAsSelect { source, .. }
-        | LogicalPlan::InsertInto { source, .. } => {
-            register_data_sources(source, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::CreateView { plan, .. } => {
-            register_data_sources(plan, catalog_manager, registry, ctx).await?;
-        }
-        LogicalPlan::CreateTable { .. }
-        | LogicalPlan::DropTable { .. }
-        | LogicalPlan::DeleteFrom { .. }
-        | LogicalPlan::DropView { .. }
-        | LogicalPlan::EmptyRelation { .. }
-        | LogicalPlan::OneRow => {}
+        pending.extend(
+            arneb_planner::explain::plan_children(node)
+                .into_iter()
+                .rev(),
+        );
+        pending.extend(node.own_exprs().into_iter().flat_map(expr_subplans).rev());
     }
+
+    scans
+}
+
+fn prune_scans(plan: &mut LogicalPlan, default_catalog: &str, registry: &ConnectorRegistry) {
+    use arneb_planner::pushdown::pruning_scan_path;
+    use LogicalPlan as L;
+
+    let mut counts = HashMap::<String, usize>::new();
+    for scan in table_scans(plan) {
+        let key = arneb_planner::scan_name(scan.table, scan.properties);
+        *counts.entry(key).or_default() += 1;
+    }
+
+    // Expression subplans count towards sharing but retain scan-time filtering.
+    let mut pending = vec![plan];
+    while let Some(mut node) = pending.pop() {
+        if let L::Filter { .. } = node {
+            if let Some(scan) = pruning_scan_path(node) {
+                // The last source registered under a key serves all occurrences.
+                let key = arneb_planner::scan_name(scan.table, scan.properties);
+                if counts.get(&key) != Some(&1) {
+                    continue;
+                }
+
+                let catalog = scan.table.catalog.as_deref().unwrap_or(default_catalog);
+                let Some(factory) = registry.get(catalog) else {
+                    continue;
+                };
+
+                let Some(changes) = factory.prune_scan(&scan) else {
+                    continue;
+                };
+
+                while let L::Filter { input, .. } | L::Projection { input, .. } = node {
+                    node = input;
+                }
+
+                if let L::TableScan { properties, .. } = node {
+                    properties.extend(changes);
+                }
+
+                continue;
+            }
+        }
+
+        match node {
+            L::Filter { input, .. }
+            | L::Projection { input, .. }
+            | L::Sort { input, .. }
+            | L::Limit { input, .. }
+            | L::Explain { input, .. }
+            | L::Distinct { input }
+            | L::Aggregate { input, .. }
+            | L::RollupAggregate { input, .. }
+            | L::PartialAggregate { input, .. }
+            | L::FinalAggregate { input, .. }
+            | L::Window { input, .. }
+            | L::ProjectSet { input, .. }
+            | L::AssignUniqueId { input, .. } => pending.push(input),
+            L::Join { left, right, .. }
+            | L::SemiJoin { left, right, .. }
+            | L::AntiJoin { left, right, .. }
+            | L::Intersect { left, right }
+            | L::Except { left, right } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            L::UnionAll { inputs } => pending.extend(inputs.iter_mut()),
+            L::ScalarSubquery { subplan } => pending.push(subplan),
+            L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => {
+                pending.push(source)
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn register_data_sources(
+    plan: &mut LogicalPlan,
+    catalog_manager: &CatalogManager,
+    registry: &ConnectorRegistry,
+    ctx: &mut ExecutionContext,
+) -> Result<(), ArnebError> {
+    let default_catalog = catalog_manager.default_catalog();
+    prune_scans(plan, default_catalog, registry);
+
+    for scan in table_scans(plan) {
+        let catalog = scan.table.catalog.as_deref().unwrap_or(default_catalog);
+        if let Some(factory) = registry.get(catalog) {
+            let source = factory
+                .create_data_source(scan.table, scan.schema, scan.properties)
+                .await?;
+            let key = arneb_planner::scan_name(scan.table, scan.properties);
+            ctx.register_data_source(key, source);
+        }
+    }
+
     Ok(())
 }
 
@@ -2390,8 +2460,25 @@ mod tests {
         fn names(plan: &LogicalPlan) -> Vec<&str> {
             super::scanned_tables(plan)
                 .into_iter()
-                .map(|table| table.table.as_str())
+                .map(|(table, _)| table.table.as_str())
                 .collect()
+        }
+
+        #[test]
+        fn tells_a_past_version_from_the_current_one() {
+            let mut old = scan("a");
+            if let LogicalPlan::TableScan { properties, .. } = &mut old {
+                properties.insert(
+                    arneb_planner::TABLE_VERSION_PROPERTY.to_string(),
+                    "1".to_string(),
+                );
+            }
+            let plan = filter(scan("a"), scalar_subquery(old));
+            let past: Vec<_> = super::scanned_tables(&plan)
+                .into_iter()
+                .map(|(table, past)| (table.table.as_str(), past))
+                .collect();
+            assert_eq!(past, [("a", false), ("a", true)]);
         }
 
         #[test]

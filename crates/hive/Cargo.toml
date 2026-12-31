@@ -8,6 +8,7 @@ license.workspace = true
 arneb-common = { path = "../common" }
 arneb-catalog = { path = "../catalog" }
 arneb-connectors = { path = "../connectors" }
+arneb-delta = { path = "../delta" }
 arneb-execution = { path = "../execution" }
 arneb-iceberg = { path = "../iceberg" }
 arneb-planner = { path = "../planner" }
@@ -27,6 +28,8 @@ volo-thrift = "0.12"
 pilota = "0.13"
 
 [dev-dependencies]
+arneb-engine = { path = "../engine" }
+arrow-json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 tempfile = "3"
 arneb-sql-parser = { path = "../sql-parser" }

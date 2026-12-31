@@ -775,6 +775,8 @@ pub enum TableFactor {
     Table {
         /// The table name (possibly multi-part).
         name: TableReference,
+        /// The past state to read, `None` for the current one.
+        version: Option<Box<TableVersion>>,
         /// Optional alias for the table.
         alias: Option<String>,
         /// Column names supplied with the table alias.
@@ -809,6 +811,29 @@ pub enum TableFactor {
         /// Column names supplied with the alias.
         column_aliases: Vec<String>,
     },
+    /// `UNNEST(array_or_map, ...) [WITH ORDINALITY]`: one row per element.
+    /// The arguments may read the columns of the FROM items to its left.
+    Unnest {
+        /// The arrays and maps, read side by side.
+        arrays: Vec<Expr>,
+        /// Whether a last column counts the elements, from 1.
+        with_ordinality: bool,
+        /// Optional alias for the rows.
+        alias: Option<String>,
+        /// Column names supplied with the alias.
+        column_aliases: Vec<String>,
+    },
+}
+
+/// The past state of a table that a query reads. The expressions are
+/// constant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableVersion {
+    /// `FOR VERSION AS OF expr`: a snapshot ID, or the name of a tag or
+    /// branch.
+    Version(Expr),
+    /// `FOR TIMESTAMP AS OF expr`: the state at that time.
+    Timestamp(Expr),
 }
 
 /// Files a query reads directly, without a catalog table.

@@ -22,10 +22,9 @@ the v0.3.x work.
 
 ## After Phase 3
 
-Candidates for a later phase: more Iceberg writes (partitioned tables,
-`DELETE`, `MERGE`), Delta Lake, AWS Glue, writes to
-PostgreSQL catalogs, task-level retry with exchange spooling, and more
-connectors (SQL Server, BigQuery, Snowflake). The
+Candidates for a later phase: more Iceberg writes (`DELETE`, `MERGE`),
+AWS Glue, writes to PostgreSQL catalogs, task-level retry with exchange
+spooling, and more connectors (BigQuery, Snowflake). The
 [connector tracking issue](https://github.com/formosa-ventures/arneb/issues/629)
 has the proposed order.
 

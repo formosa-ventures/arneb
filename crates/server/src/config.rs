@@ -1954,14 +1954,14 @@ pub struct CatalogConfig {
     pub name: String,
     /// Catalog type: `"hive"` (Iceberg tables in the metastore are read
     /// through it), `"iceberg"` (an Iceberg REST catalog), `"postgresql"`,
-    /// `"mysql"` or `"clickhouse"`.
+    /// `"mysql"`, `"clickhouse"`, `"sqlserver"` or `"kafka"`.
     #[serde(rename = "type")]
     pub catalog_type: String,
     /// Hive Metastore URI (e.g., "thrift://hms.internal:9083").
     pub metastore_uri: Option<String>,
     /// Default schema name within this catalog (used when it is the
-    /// default catalog). Unset: `default`, or `public` for `postgresql`;
-    /// see [`effective_default_schema`](Self::effective_default_schema).
+    /// default catalog). Unset: `default`, `public` for `postgresql`, or
+    /// `dbo` for `sqlserver`; see [`effective_default_schema`](Self::effective_default_schema).
     #[serde(default)]
     pub default_schema: Option<String>,
     /// Per-catalog storage configuration (overrides global [storage]).
@@ -1986,9 +1986,11 @@ pub struct CatalogConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writes_enabled: Option<bool>,
 
-    // ---- postgresql, mysql and clickhouse ----
-    /// `postgresql://host:port/database`, `mysql://host:port[/database]` or,
-    /// for ClickHouse, `http[s]://host:port`. Redacted in `Debug`: it may
+    // ---- postgresql, mysql, clickhouse, sqlserver and kafka ----
+    /// `postgresql://host:port/database`, `mysql://host:port[/database]`,
+    /// `sqlserver://host:port/database`, for ClickHouse
+    /// `http[s]://host:port` or, for Kafka,
+    /// `kafka://host:port[,host:port...]`. Redacted in `Debug`: it may
     /// carry a password (only a `postgresql` URL may).
     pub connection_url: Option<RedactedString>,
     /// Remote user; overrides one in `connection_url`.
@@ -2002,7 +2004,7 @@ pub struct CatalogConfig {
     /// Maximum splits per table (default 16).
     pub max_splits: Option<usize>,
     /// Execute eligible aggregates in the remote database (default true;
-    /// postgresql and mysql).
+    /// postgresql, mysql and clickhouse).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
     /// Execute eligible ordered limits in the remote database (default
@@ -2024,14 +2026,23 @@ pub struct CatalogConfig {
     /// (default 1000).
     pub domain_compaction_threshold: Option<usize>,
     /// TLS to the database: `disable`, `prefer` (default), `require`,
-    /// `verify-ca` (postgresql only) or `verify-full` (postgresql and
-    /// mysql; a clickhouse `https://` URL is always verified).
+    /// `verify-ca` (postgresql only) or `verify-full` (postgresql, mysql
+    /// and sqlserver; a clickhouse `https://` URL is always verified).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssl_mode: Option<String>,
     /// PEM file with the CA certificates a verifying `ssl_mode` trusts
-    /// instead of the system's. Every node reads its own copy.
+    /// instead of the system's (for sqlserver, besides them). Every node
+    /// reads its own copy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssl_root_cert: Option<PathBuf>,
+    /// Read under `SNAPSHOT` isolation when the database allows it (default
+    /// true; sqlserver only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_isolation_enabled: Option<bool>,
+    /// How `user` authenticates to Kafka: `PLAIN`, `SCRAM-SHA-256` or
+    /// `SCRAM-SHA-512` (kafka only; required with a user).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sasl_mechanism: Option<String>,
 }
 
 impl CatalogConfig {
@@ -2040,6 +2051,7 @@ impl CatalogConfig {
         match (&self.default_schema, self.catalog_type.as_str()) {
             (Some(s), _) => s,
             (None, "postgresql") => "public",
+            (None, "sqlserver") => "dbo",
             (None, _) => "default",
         }
     }
@@ -2050,11 +2062,24 @@ impl CatalogConfig {
     }
 
     /// Refuses `writes_enabled = true` on a catalog type that has no
-    /// writes, rather than ignoring it.
-    pub fn check_writes_enabled(&self) -> Result<()> {
+    /// writes, `snapshot_isolation_enabled` on one other than
+    /// `sqlserver` and `sasl_mechanism` on one other than `kafka`, rather than ignoring them.
+    pub fn check_type_settings(&self) -> Result<()> {
         anyhow::ensure!(
             !self.writes_enabled() || self.catalog_type == "iceberg",
             "catalog '{}': writes_enabled is not supported for {} catalogs",
+            self.name,
+            self.catalog_type
+        );
+        anyhow::ensure!(
+            self.snapshot_isolation_enabled.is_none() || self.catalog_type == "sqlserver",
+            "catalog '{}': snapshot_isolation_enabled is not supported for {} catalogs",
+            self.name,
+            self.catalog_type
+        );
+        anyhow::ensure!(
+            self.sasl_mechanism.is_none() || self.catalog_type == "kafka",
+            "catalog '{}': sasl_mechanism is not supported for {} catalogs",
             self.name,
             self.catalog_type
         );
@@ -2258,10 +2283,6 @@ impl CatalogConfig {
             (self.split_min_rows.is_some(), "split_min_rows"),
             (self.max_splits.is_some(), "max_splits"),
             (
-                self.aggregation_pushdown_enabled.is_some(),
-                "aggregation_pushdown_enabled",
-            ),
-            (
                 self.topn_pushdown_enabled.is_some(),
                 "topn_pushdown_enabled",
             ),
@@ -2305,6 +2326,160 @@ impl CatalogConfig {
             positive(v as u64, "domain_compaction_threshold")?;
             c.domain_compaction_threshold = v;
         }
+        if let Some(enabled) = self.aggregation_pushdown_enabled {
+            c.aggregation_pushdown_enabled = enabled;
+        }
+        Ok(c)
+    }
+}
+
+impl CatalogConfig {
+    /// The Kafka connector settings, or an error naming the missing or
+    /// unsupported field.
+    pub fn kafka_config(&self) -> Result<arneb_kafka::KafkaConfig> {
+        let url = self.connection_url.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("kafka catalog '{}' requires connection_url", self.name)
+        })?;
+        for (set, field) in [
+            (
+                self.aggregation_pushdown_enabled.is_some(),
+                "aggregation_pushdown_enabled",
+            ),
+            (
+                self.topn_pushdown_enabled.is_some(),
+                "topn_pushdown_enabled",
+            ),
+            (
+                self.join_pushdown_enabled.is_some(),
+                "join_pushdown_enabled",
+            ),
+            (
+                self.unconstrained_numeric_scale.is_some(),
+                "unconstrained_numeric_scale",
+            ),
+            (
+                self.domain_compaction_threshold.is_some(),
+                "domain_compaction_threshold",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set,
+                "catalog '{}': {field} is not supported for kafka catalogs",
+                self.name
+            );
+        }
+        let positive = |v: u64, field: &str| -> Result<()> {
+            anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
+            Ok(())
+        };
+        let invalid = |e: String| anyhow::anyhow!("catalog '{}': {e}", self.name);
+        let mut c = arneb_kafka::KafkaConfig::new(url.0.clone());
+        c.user = self.user.clone();
+        c.password = self.password.as_ref().map(|p| p.0.clone());
+        c.sasl_mechanism = self
+            .sasl_mechanism
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(invalid)?;
+        if let Some(mode) = self.parsed_ssl_mode()? {
+            c.ssl_mode = mode;
+        }
+        c.ssl_root_cert = self.ssl_root_cert.clone();
+        c.validate_security().map_err(invalid)?;
+        if let Some(v) = self.max_connections {
+            positive(v as u64, "max_connections")?;
+            c.max_connections = v;
+        }
+        if let Some(v) = self.split_min_rows {
+            positive(v, "split_min_rows")?;
+            c.split_min_rows = v;
+        }
+        if let Some(v) = self.max_splits {
+            positive(v as u64, "max_splits")?;
+            c.max_splits = v;
+        }
+        if let Some(v) = self.connect_timeout_secs {
+            positive(v, "connect_timeout_secs")?;
+            c.connect_timeout_secs = v;
+        }
+        if let Some(v) = self.pool_wait_timeout_secs {
+            positive(v, "pool_wait_timeout_secs")?;
+            c.pool_wait_timeout_secs = v;
+        }
+        Ok(c)
+    }
+}
+
+impl CatalogConfig {
+    /// The SQL Server connector settings, or an error naming the missing or
+    /// unsupported field.
+    pub fn sqlserver_config(&self) -> Result<arneb_sqlserver::SqlServerConfig> {
+        let url = self.connection_url.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("sqlserver catalog '{}' requires connection_url", self.name)
+        })?;
+        for (set, field) in [
+            (
+                self.aggregation_pushdown_enabled.is_some(),
+                "aggregation_pushdown_enabled",
+            ),
+            (
+                self.topn_pushdown_enabled.is_some(),
+                "topn_pushdown_enabled",
+            ),
+            (
+                self.join_pushdown_enabled.is_some(),
+                "join_pushdown_enabled",
+            ),
+            (
+                self.unconstrained_numeric_scale.is_some(),
+                "unconstrained_numeric_scale",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set,
+                "catalog '{}': {field} is not supported for sqlserver catalogs",
+                self.name
+            );
+        }
+        let positive = |v: u64, field: &str| -> Result<()> {
+            anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
+            Ok(())
+        };
+        let mut c = arneb_sqlserver::SqlServerConfig::new(url.0.clone());
+        c.user = self.user.clone();
+        c.password = self.password.as_ref().map(|p| p.0.clone());
+        if let Some(v) = self.max_connections {
+            positive(v as u64, "max_connections")?;
+            c.max_connections = v;
+        }
+        if let Some(v) = self.split_min_rows {
+            positive(v, "split_min_rows")?;
+            c.split_min_rows = v;
+        }
+        if let Some(v) = self.max_splits {
+            positive(v as u64, "max_splits")?;
+            c.max_splits = v;
+        }
+        if let Some(v) = self.connect_timeout_secs {
+            positive(v, "connect_timeout_secs")?;
+            c.connect_timeout_secs = v;
+        }
+        if let Some(v) = self.pool_wait_timeout_secs {
+            positive(v, "pool_wait_timeout_secs")?;
+            c.pool_wait_timeout_secs = v;
+        }
+        if let Some(v) = self.domain_compaction_threshold {
+            positive(v as u64, "domain_compaction_threshold")?;
+            c.domain_compaction_threshold = v;
+        }
+        if let Some(enabled) = self.snapshot_isolation_enabled {
+            c.snapshot_isolation_enabled = enabled;
+        }
+        c.ssl_mode = self.parsed_ssl_mode()?.unwrap_or_default();
+        c.ssl_root_cert = self.ssl_root_cert.clone();
+        c.validate_tls()
+            .map_err(|e| anyhow::anyhow!("catalog '{}': {e}", self.name))?;
         Ok(c)
     }
 }
@@ -2317,7 +2492,7 @@ fn check_password_env_vars(catalogs: &[CatalogConfig]) -> Result<()> {
     for c in catalogs.iter().filter(|c| {
         matches!(
             c.catalog_type.as_str(),
-            "postgresql" | "mysql" | "clickhouse" | "iceberg"
+            "postgresql" | "mysql" | "clickhouse" | "sqlserver" | "kafka" | "iceberg"
         )
     }) {
         if let Some(other) = seen.insert(c.password_env_var(), &c.name) {
@@ -4373,11 +4548,17 @@ metastore_uri = "127.0.0.1:9083"
             arneb_clickhouse::DEFAULT_POOL_WAIT_TIMEOUT_SECS
         );
         assert!(!format!("{c:?} {ch:?}").contains("hunter2"));
+        assert!(ch.aggregation_pushdown_enabled);
+        let off = catalog("aggregation_pushdown_enabled = false\n");
+        assert!(
+            !off.clickhouse_config()
+                .unwrap()
+                .aggregation_pushdown_enabled
+        );
 
         for (field, value) in [
             ("split_min_rows", "1"),
             ("max_splits", "1"),
-            ("aggregation_pushdown_enabled", "true"),
             ("topn_pushdown_enabled", "true"),
             ("join_pushdown_enabled", "false"),
             ("unconstrained_numeric_scale", "2"),
@@ -4399,6 +4580,56 @@ metastore_uri = "127.0.0.1:9083"
             .unwrap_err()
             .to_string()
             .contains("connection_url"));
+    }
+
+    #[test]
+    fn test_app_config_with_kafka_catalog() {
+        let catalog = |extra: &str| -> CatalogConfig {
+            toml::from_str(&format!(
+                "name = \"events\"\ntype = \"kafka\"\n\
+                 connection_url = \"kafka://a.internal:9092,b.internal\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let plain = catalog("").kafka_config().unwrap();
+        assert_eq!(plain.ssl_mode, SslMode::Disable);
+        assert_eq!(plain.max_splits, arneb_kafka::DEFAULT_MAX_SPLITS);
+
+        let mut c = catalog(
+            "user = \"arneb\"\nsasl_mechanism = \"SCRAM-SHA-512\"\nssl_mode = \"verify-full\"\n\
+             max_splits = 3\nsplit_min_rows = 10\n",
+        );
+        assert!(c.kafka_config().is_err(), "a user without a password");
+        c.apply_env(|var| (var == "ARNEB_CATALOG_EVENTS_PASSWORD").then(|| "hunter2".into()));
+        let k = c.kafka_config().unwrap();
+        assert_eq!(k.password.as_deref(), Some("hunter2"));
+        assert_eq!((k.max_splits, k.split_min_rows), (3, 10));
+        assert_eq!(k.ssl_mode, SslMode::VerifyFull);
+        assert!(!format!("{c:?} {k:?}").contains("hunter2"));
+
+        for (field, value) in [
+            ("aggregation_pushdown_enabled", "true"),
+            ("topn_pushdown_enabled", "true"),
+            ("join_pushdown_enabled", "false"),
+            ("unconstrained_numeric_scale", "2"),
+            ("domain_compaction_threshold", "2"),
+            ("ssl_mode", "\"prefer\""),
+            ("ssl_root_cert", "\"/ca.pem\""),
+            ("sasl_mechanism", "\"GSSAPI\""),
+            ("max_connections", "0"),
+            ("max_splits", "0"),
+        ] {
+            let e = catalog(&format!("{field} = {value}\n"))
+                .kafka_config()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(field), "{e}");
+        }
+        let mysql: CatalogConfig =
+            toml::from_str("name = \"m\"\ntype = \"mysql\"\nsasl_mechanism = \"PLAIN\"\n").unwrap();
+        let e = mysql.check_type_settings().unwrap_err().to_string();
+        assert!(e.contains("sasl_mechanism"), "{e}");
+        c.check_type_settings().unwrap();
     }
 
     #[test]
@@ -4523,6 +4754,71 @@ domain_compaction_threshold = 250
     }
 
     #[test]
+    fn test_app_config_with_sqlserver_catalog() {
+        let of = |extra: &str| -> CatalogConfig {
+            let url = "connection_url = \"sqlserver://db.internal/sales\"";
+            toml::from_str(&format!(
+                "name = \"ms\"\ntype = \"sqlserver\"\n{url}\n{extra}"
+            ))
+            .unwrap()
+        };
+        let default = of("");
+        assert_eq!(default.effective_default_schema(), "dbo");
+        let c = default.sqlserver_config().unwrap();
+        assert_eq!(c.max_connections, arneb_sqlserver::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(c.split_min_rows, arneb_sqlserver::DEFAULT_SPLIT_MIN_ROWS);
+        assert_eq!(c.max_splits, arneb_sqlserver::DEFAULT_MAX_SPLITS);
+        assert!(c.snapshot_isolation_enabled);
+        assert_eq!(c.ssl_mode, SslMode::Prefer);
+        let json = serde_json::to_value(&default).unwrap();
+        assert!(json.get("snapshot_isolation_enabled").is_none());
+
+        let mut set = of("user = \"app\"\npassword = \"p\"\nmax_connections = 2\n\
+             split_min_rows = 10\nmax_splits = 3\nconnect_timeout_secs = 4\n\
+             pool_wait_timeout_secs = 5\ndomain_compaction_threshold = 6\n\
+             ssl_mode = \"verify-full\"\nssl_root_cert = \"/ca.pem\"\n\
+             snapshot_isolation_enabled = false\n");
+        set.check_type_settings().unwrap();
+        set.apply_env(|k| (k == "ARNEB_CATALOG_MS_PASSWORD").then(|| "env-secret".into()));
+        let set: CatalogConfig =
+            serde_json::from_value(serde_json::to_value(set).unwrap()).unwrap();
+        let c = set.sqlserver_config().unwrap();
+        assert_eq!(c.user.as_deref(), Some("app"));
+        assert_eq!(c.password.as_deref(), Some("env-secret"));
+        assert_eq!(
+            (c.max_connections, c.split_min_rows, c.max_splits),
+            (2, 10, 3)
+        );
+        assert_eq!((c.connect_timeout_secs, c.pool_wait_timeout_secs), (4, 5));
+        assert_eq!(c.domain_compaction_threshold, 6);
+        assert_eq!(c.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(c.ssl_root_cert, Some("/ca.pem".into()));
+        assert!(!c.snapshot_isolation_enabled);
+
+        for (field, value) in [
+            ("aggregation_pushdown_enabled", "true"),
+            ("topn_pushdown_enabled", "true"),
+            ("join_pushdown_enabled", "false"),
+            ("unconstrained_numeric_scale", "4"),
+            ("max_connections", "0"),
+            ("ssl_mode", "\"verify-ca\""),
+            ("ssl_root_cert", "\"/ca.pem\""),
+        ] {
+            let e = of(&format!("{field} = {value}\n")).sqlserver_config();
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(field) && e.contains("'ms'"), "{e}");
+        }
+        let no_url: CatalogConfig = toml::from_str("name = \"m\"\ntype = \"sqlserver\"\n").unwrap();
+        let e = no_url.sqlserver_config().unwrap_err().to_string();
+        assert!(e.contains("requires connection_url"), "{e}");
+        let other: CatalogConfig =
+            toml::from_str("name = \"m\"\ntype = \"mysql\"\nsnapshot_isolation_enabled = false\n")
+                .unwrap();
+        let e = other.check_type_settings().unwrap_err().to_string();
+        assert!(e.contains("snapshot_isolation_enabled"), "{e}");
+    }
+
+    #[test]
     fn writes_enabled_is_off_by_default_and_iceberg_only() {
         let of = |kind: &str, extra: &str| -> CatalogConfig {
             toml::from_str(&format!("name = \"c\"\ntype = \"{kind}\"\n{extra}")).unwrap()
@@ -4535,19 +4831,19 @@ domain_compaction_threshold = 250
         assert!(json.get("writes_enabled").is_none());
 
         let on = of("iceberg", "writes_enabled = true\n");
-        on.check_writes_enabled().unwrap();
+        on.check_type_settings().unwrap();
         let restored: CatalogConfig =
             serde_json::from_value(serde_json::to_value(on).unwrap()).unwrap();
         assert!(restored.writes_enabled());
 
         for kind in ["hive", "postgresql", "mysql"] {
             let e = of(kind, "writes_enabled = true\n")
-                .check_writes_enabled()
+                .check_type_settings()
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("'c'") && e.contains("writes_enabled"), "{e}");
             of(kind, "writes_enabled = false\n")
-                .check_writes_enabled()
+                .check_type_settings()
                 .unwrap();
         }
     }

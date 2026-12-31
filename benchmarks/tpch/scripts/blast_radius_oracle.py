@@ -56,6 +56,8 @@ MIXED_QUERIES_DIR = QUERIES_DIR.parent / "queries-mixed"
 MIXED_MYSQL_QUERIES_DIR = QUERIES_DIR.parent / "queries-mixed-mysql"
 # --layout mixed-clickhouse: the same with the dimensions in ClickHouse.
 MIXED_CLICKHOUSE_QUERIES_DIR = QUERIES_DIR.parent / "queries-mixed-clickhouse"
+# --layout mixed-sqlserver: the same with the dimensions in SQL Server.
+MIXED_SQLSERVER_QUERIES_DIR = QUERIES_DIR.parent / "queries-mixed-sqlserver"
 LAYOUT = "hive"
 ARNEB_PORT = "5432"
 # All 22 by default: a correctness gate must not silently under-cover. The
@@ -201,11 +203,14 @@ def main() -> int:
                     help="absolute tolerance for cells near zero")
     ap.add_argument("--arneb", default=ARNEB_COORD)
     ap.add_argument("--trino", default=TRINO)
-    ap.add_argument("--layout", choices=["hive", "mixed", "mixed-mysql", "mixed-clickhouse"],
+    ap.add_argument("--layout", choices=["hive", "mixed", "mixed-mysql", "mixed-clickhouse",
+                             "mixed-sqlserver"],
                     default="hive",
                     help="mixed = queries-mixed/ (PostgreSQL dimensions + Hive facts); "
                          "mixed-mysql = queries-mixed-mysql/ (MySQL dimensions + Hive facts); "
                          "mixed-clickhouse = queries-mixed-clickhouse/ (ClickHouse dimensions + "
+                         "Hive facts); "
+                         "mixed-sqlserver = queries-mixed-sqlserver/ (SQL Server dimensions + "
                          "Hive facts)")
     ap.add_argument("--arneb-port", default=ARNEB_PORT, help="Arneb pgwire port")
     ap.add_argument("--arneb-host-run", action="store_true",
@@ -218,6 +223,7 @@ def main() -> int:
         "mixed": MIXED_QUERIES_DIR,
         "mixed-mysql": MIXED_MYSQL_QUERIES_DIR,
         "mixed-clickhouse": MIXED_CLICKHOUSE_QUERIES_DIR,
+        "mixed-sqlserver": MIXED_SQLSERVER_QUERIES_DIR,
     }.get(LAYOUT, QUERIES_DIR)
 
     if args.arneb_host_run:

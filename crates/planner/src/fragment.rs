@@ -1575,7 +1575,9 @@ pub const DEFAULT_MAX_HASH_PARTITIONS: usize = 2;
 /// Diagnostic-only: short label for a plan node, used by `[BCASTTRACE]`.
 fn plan_kind_label(plan: &LogicalPlan) -> String {
     match plan {
-        LogicalPlan::TableScan { table, .. } => format!("TableScan({table})"),
+        LogicalPlan::TableScan {
+            table, properties, ..
+        } => format!("TableScan({})", crate::scan_name(table, properties)),
         LogicalPlan::ExchangeNode { stage_id, .. } => format!("ExchangeNode(stage={stage_id:?})"),
         LogicalPlan::Projection { input, .. } => format!("Projection<{}>", plan_kind_label(input)),
         LogicalPlan::Filter { input, .. } => format!("Filter<{}>", plan_kind_label(input)),
@@ -4504,7 +4506,10 @@ fn is_single_task_set_op(fragment: &PlanFragment) -> bool {
 /// the exchange through an operator [`replace_first_exchange`] does not
 /// descend into. Only for a fragment that runs one task: `plan` then sees
 /// all its rows, as it did through the exchange.
-fn fuse_over_fragment(plan: LogicalPlan, fragment: &mut PlanFragment) -> (LogicalPlan, bool) {
+pub(crate) fn fuse_over_fragment(
+    plan: LogicalPlan,
+    fragment: &mut PlanFragment,
+) -> (LogicalPlan, bool) {
     let fragment_root = std::mem::replace(&mut fragment.root, LogicalPlan::OneRow);
     match replace_first_exchange(plan, fragment.id, fragment_root) {
         (fused, None) => {
@@ -4828,6 +4833,8 @@ fn is_decomposable_for_split(aggr_exprs: &[PlanExpr]) -> bool {
                     | "MAX"
                     | "BOOL_AND"
                     | "BOOL_OR"
+                    | "ARBITRARY"
+                    | "ANY_VALUE"
                     | "__APPROX_SET"
                     | "__APPROX_SET_MERGE"
             )

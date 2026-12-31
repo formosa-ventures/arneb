@@ -70,5 +70,5 @@
 - [ ] 11.1 Manifest-level file pruning (column bounds, identity partitions) in `plan_files`, with a benchmark
 - [ ] 11.2 Position/equality delete application (merge-on-read)
 - [x] 11.3 Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`), compared with Trino 484
-- [ ] 11.4 Metadata tables (`"t$snapshots"`, `"t$history"`, `"t$refs"`)
+- [x] 11.4 Metadata tables (`"t$snapshots"`, `"t$history"`, `"t$refs"`), compared with Trino 484
 - [ ] 11.5 Glue/Nessie catalogs; ORC/Avro data files

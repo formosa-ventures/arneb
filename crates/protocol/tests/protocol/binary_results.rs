@@ -270,11 +270,13 @@ async fn unqualified_pg_class_reports_missing_column() {
 }
 
 #[tokio::test]
-async fn unqualified_pg_class_insert_reports_missing_table() {
+async fn unqualified_pg_class_insert_rejects_snapshot_writes() {
     let client = connect(pg_server().await).await;
     let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
 
-    crate::support::assert_query_error(&client, sql, "table not found").await;
+    let err = client.simple_query(sql).await.unwrap_err();
+
+    assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
 
     let row = single_row(&client, "SELECT count(*) FROM nation").await;
 
@@ -1274,6 +1276,42 @@ async fn simple_query_stays_text() {
             "t"
         ]
     );
+}
+
+/// `bytea` in text is `\x` and hexadecimal digits. Without the `\x` a client
+/// takes the digits themselves for the bytes, in PostgreSQL's old escape
+/// format, and reads `616263` for `abc`.
+#[tokio::test]
+async fn bytea_in_text_has_the_hex_prefix() {
+    let port = pg_server().await;
+    let client = connect(port).await;
+    let sql = "SELECT \"by\", CAST('' AS VARBINARY), CAST('abc' AS VARBINARY), \
+               ARRAY[CAST('ab' AS VARBINARY), NULL] FROM typed WHERE s = -7";
+    let text = [r"\x00ff6162", r"\x", r"\x616263", r#"{"\\x6162",NULL}"#];
+
+    let row = single_row(&client, sql).await;
+    let cells: Vec<_> = (0..row.len()).map(|i: usize| row.get(i).unwrap()).collect();
+    assert_eq!(cells, text);
+
+    let mut stream = raw_connect(port).await;
+    let (formats, cells) = bound_query(&mut stream, sql, &[0]).await.unwrap();
+    assert_eq!(formats, vec![0; 4]);
+    let cells: Vec<_> = cells
+        .into_iter()
+        .map(|c| String::from_utf8(c.unwrap()).unwrap())
+        .collect();
+    assert_eq!(cells, text);
+
+    // The binary format has the bytes, and NULL stays NULL in both.
+    let (_, cells) = bound_query(&mut stream, "SELECT \"by\" FROM typed WHERE s = -7", &[1])
+        .await
+        .unwrap();
+    assert_eq!(cells, [Some(b"\x00\xffab".to_vec())]);
+    for format in [0, 1] {
+        let sql = "SELECT \"by\" FROM typed WHERE s IS NULL";
+        let (_, cells) = bound_query(&mut stream, sql, &[format]).await.unwrap();
+        assert_eq!(cells, [None]);
+    }
 }
 
 /// A struct column is `json`, whose binary format is its text.

@@ -27,6 +27,6 @@
 - [x] 5.1 `hive` catalogs redirect tables with `spark.sql.sources.provider=delta`, by the SerDe parameter `path`
 - [x] 5.2 Checked with tables that Trino 484 and Spark 4.0.1 registered in HMS 4.2
 
-## Later
+## 6. By path in a query
 
-- [ ] `read_delta('path')`
+- [x] 6.1 `read_delta('path')` under `[files] enabled`, also on workers

@@ -18,8 +18,10 @@ Files that the log's partition values and statistics rule out are not opened.
 A `hive` catalog serves the Delta tables in its metastore through the same
 reader.
 
-Not in this change, each its own later one: `read_delta('path')`, earlier
-versions, writes, Unity Catalog.
+`read_delta('path')` reads a table that is not configured, where reading files is
+allowed.
+
+Not in this change: earlier versions, writes, Unity Catalog.
 
 ## Impact
 

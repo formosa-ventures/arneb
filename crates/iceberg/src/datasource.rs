@@ -37,6 +37,7 @@ use crate::catalog::{METADATA_LOCATION_PARAM, SCHEMA_ID_PROP, SNAPSHOT_ID_PROP};
 use crate::deletes::{drop_deleted, DeleteReader};
 use crate::manifest::ManifestFile;
 use crate::metadata::{field_id, with_field_id, MappedField, TableMetadata};
+use crate::metadata_tables::{MetadataTable, METADATA_TABLE_PROP};
 use crate::planning::SnapshotFiles;
 use crate::prune::manifest_ruled_out;
 
@@ -98,6 +99,9 @@ pub async fn create_data_source(
         ))
     })?;
     let metadata = load_metadata(storage, location).await?;
+    if let Some(name) = properties.get(METADATA_TABLE_PROP) {
+        return Ok(Arc::new(MetadataTable::data_source(name, &metadata)?));
+    }
     let snapshot_id = match properties.get(SNAPSHOT_ID_PROP) {
         Some(s) => Some(s.parse::<i64>().map_err(|_| {
             ConnectorError::ReadError(format!("invalid snapshot_id property '{s}'"))

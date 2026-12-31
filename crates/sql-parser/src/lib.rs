@@ -106,7 +106,26 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
 ///
 /// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
 pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
+    Ok(statement_references(sql)?.tables)
+}
+
+/// Routing information collected before conversion to Arneb's SQL subset.
+#[derive(Debug)]
+pub struct StatementReferences {
+    /// Table references in traversal order, excluding visible CTE names.
+    pub tables: Vec<TableReference>,
+    /// Whether the first token after whitespace and comments is SELECT.
+    pub starts_with_select: bool,
+}
+
+/// Collect table references and identify leading SELECTs in the same pass.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
+pub fn statement_references(sql: &str) -> Result<StatementReferences, ParseError> {
     use sqlparser::ast::{ObjectName, Query, VisitMut, VisitorMut};
+    use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::Token;
     use std::ops::ControlFlow;
 
@@ -162,6 +181,11 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
     }
 
     with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
+        let starts_with_select = matches!(
+            tokens.iter().find(|t: &&TokenWithSpan| !matches!(t.token, Token::Whitespace(_))),
+            Some(TokenWithSpan { token: Token::Word(word), .. }) if word.keyword == Keyword::SELECT
+        );
+
         // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
         // accepts ESCAPE after LIKE. Normalize the operator for routing only.
         for token in &mut tokens {
@@ -175,7 +199,10 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
 
         let _ = statement.visit(&mut collector);
 
-        Ok(collector.tables)
+        Ok(StatementReferences {
+            tables: collector.tables,
+            starts_with_select,
+        })
     })
 }
 
@@ -1631,6 +1658,10 @@ mod tests {
 
         let (scan, _) = files_of("SELECT * FROM read_json('logs/*.ndjson')");
         assert_eq!(scan.format, Some(FileScanFormat::Json));
+
+        let (scan, _) = files_of("SELECT * FROM read_delta('s3://lake/events')");
+        assert_eq!(scan.format, Some(FileScanFormat::Delta));
+        assert_eq!(scan.default_qualifier(), "read_delta");
     }
 
     #[test]
@@ -1641,6 +1672,7 @@ mod tests {
                 "supported table functions",
             ),
             ("SELECT * FROM read_parquet()", "needs a path"),
+            ("SELECT * FROM read_delta()", "read_delta('data/table')"),
             ("SELECT * FROM read_parquet(1)", "string literal"),
             ("SELECT * FROM read_parquet('a', 'b')", "one path"),
             ("SELECT * FROM read_csv('a', header => x)", "literal"),
@@ -2286,6 +2318,16 @@ mod tests {
         let e = first_projection("SELECT (f(a)).x[2] FROM t");
         assert_eq!(e.to_string(), "(f(a)).x[2]");
         assert!(matches!(e, Expr::Subscript { .. }));
+        // The names before a subscript are one dotted name, as without it.
+        for name in ["t.tags", "c.s.t.tags", "c.s.t.addr.geo.tags"] {
+            let Expr::Subscript { expr, .. } =
+                first_projection(&format!("SELECT {name}[1] FROM t"))
+            else {
+                panic!("expected Subscript");
+            };
+            let plain = first_projection(&format!("SELECT {name} FROM t"));
+            assert_eq!(expr.to_string(), plain.to_string());
+        }
         let err = parse("SELECT (ARRAY[1, 2])[1:2]").unwrap_err();
         assert!(err.to_string().contains("slice"), "{err}");
     }
@@ -2607,6 +2649,15 @@ mod tests {
     }
 
     #[test]
+    fn statement_references_skip_comments_before_select() {
+        let sql = "-- ignore\n/* nested /* SELECT */ */sElEcT* FROM pg_catalog.pg_class";
+        let references = statement_references(sql).unwrap();
+
+        assert!(references.starts_with_select);
+        assert_eq!(references.tables[0].table, "pg_class");
+    }
+
+    #[test]
     fn referenced_tables_ignore_literals_and_include_subqueries() {
         let tables = referenced_tables(
             "SELECT 'pg_class' FROM example \
@@ -2668,6 +2719,10 @@ mod tests {
     fn referenced_tables_reject_invalid_or_multiple_statements() {
         for sql in [
             "",
+            "/* SELECT */",
+            "/* unclosed SELECT",
+            "\"SELECT\" * FROM pg_catalog.pg_class",
+            "'SELECT' FROM pg_catalog.pg_class",
             "SELECT 'broken",
             "SELECT * FROM",
             "SELECT 1; SELECT version()",

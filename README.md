@@ -140,7 +140,7 @@ they are shuffled.
 
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
-`GROUPING`, arrays, `CAST`/`TRY_CAST` with Trino's strictness, and
+`GROUPING`, arrays, maps and structs with `UNNEST`, `CAST`/`TRY_CAST` with Trino's strictness, and
 [115 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
@@ -212,6 +212,7 @@ database in one statement*.
   where its collation compares exactly as Arneb does), plus aggregate and TopN
   pushdown and, off by default, joins between tables of one catalog. With
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
+  It also reads MariaDB, StarRocks and Doris.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
   with filter and aggregate pushdown.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
@@ -222,7 +223,8 @@ database in one statement*.
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
   `CREATE TABLE` and `DROP TABLE` when turned on; earlier snapshots with
-  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; S3, GCS and Azure through one storage layer.
+  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake tables; S3,
+  GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -266,7 +268,8 @@ The last chapter of Phase 3 removes "first, run a server":
 - **Databases on disk** — `Connection::open(dir)`, `arneb.connect(database=dir)`
   in Python and `arneb sql --db DIR` keep tables in a directory of Parquet
   files plus a manifest. Each statement commits as a whole.
-- **Query files directly** — `read_parquet`, `read_csv`, `read_json` and
+- **Query files directly** — `read_parquet`, `read_csv`, `read_json`,
+  `read_delta` (on a server) and
   `FROM 'path'`, local or on S3/GCS/Azure, with globs, `union_by_name`,
   row-group pruning and pushdown. **`COPY (query) TO`** writes Parquet, CSV
   and JSON.
@@ -421,14 +424,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.8** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.9** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.8 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.9 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

@@ -547,6 +547,86 @@ async fn metadata_without_history_still_has_its_snapshots() {
     assert!(current.at_version(&V::Timestamp(i64::MAX)).is_err());
 }
 
+/// The rows of the metadata table `which` of the table in `file`, read from
+/// the properties in the plan only, as a worker does.
+async fn metadata_rows(f: &Fixture, file: &str, which: &str) -> Vec<String> {
+    let name = format!("t${which}");
+    let (_, which) = crate::MetadataTable::split(&name).unwrap();
+    let table = f.provider(file).await.or_metadata_table(Some(which));
+    let ds = create_data_source(&f.storage, &TableReference::table("t"), &table.properties())
+        .await
+        .unwrap();
+    assert_eq!(ds.schema(), table.schema());
+    let rows = scan_rows(&ds, ScanContext::default()).await;
+    let count = table.statistics().unwrap().row_count;
+    assert_eq!(count, Some(rows.len() as u64));
+    // They have no versions of their own.
+    let version = arneb_catalog::TableVersion::Id(6);
+    assert!(table.at_version(&version).unwrap().is_none());
+    rows
+}
+
+#[tokio::test]
+async fn metadata_tables_list_snapshots_history_and_refs() {
+    let f = Fixture::new().await;
+    let mut md: serde_json::Value =
+        serde_json::from_str(&metadata_with_history("first", "second")).unwrap();
+    // Snapshot 6 was made from 5, which has expired, and 7 from 5 too.
+    for snapshot in md["snapshots"].as_array_mut().unwrap() {
+        snapshot["parent-snapshot-id"] = 5.into();
+        snapshot["timestamp-ms"] = 1_000.into();
+    }
+    md["refs"]["v1"]["max-ref-age-ms"] = 9.into();
+    md["refs"]["main"]["min-snapshots-to-keep"] = 3.into();
+    f.put(
+        &format!("{BASE}/metadata/00003.metadata.json"),
+        md.to_string().into(),
+    )
+    .await;
+
+    let read = async |which| metadata_rows(&f, "00003.metadata.json", which).await;
+    assert_eq!(
+        read("snapshots").await,
+        [
+            "1970-01-01T00:00:01Z|6|5|append|first|{total-records: 3}",
+            "1970-01-01T00:00:01Z|7|5|append|second|{total-files-size: 2048, total-records: 6}",
+        ]
+    );
+    assert_eq!(
+        read("history").await,
+        [
+            "1970-01-01T00:00:00.001Z|6|5|false",
+            "1970-01-01T00:00:00.002Z|7|5|true",
+            "1970-01-01T00:00:00.004Z|6|5|false",
+            // Expired, but 7 was made from it.
+            "1970-01-01T00:00:00.005Z|5|NULL|true",
+            "1970-01-01T00:00:00.006Z|6|5|false",
+            "1970-01-01T00:00:00.006Z|7|5|true",
+        ]
+    );
+    assert_eq!(
+        read("refs").await,
+        ["main|BRANCH|7|NULL|3|NULL", "v1|TAG|6|9|NULL|NULL",]
+    );
+}
+
+/// Metadata without refs (format v1) still has the main branch.
+#[tokio::test]
+async fn the_main_branch_is_always_listed() {
+    let f = Fixture::new().await;
+    let refs = metadata_rows(&f, "00001.metadata.json", "refs").await;
+    assert_eq!(refs, ["main|BRANCH|7|NULL|NULL|NULL"]);
+}
+
+#[test]
+fn metadata_table_names() {
+    use crate::MetadataTable as M;
+    assert_eq!(M::split("a$b$refs"), Some(("a$b", M::Refs)));
+    for name in ["t", "$refs", "t$", "t$nope", "t$REFS", "t$refs$x"] {
+        assert_eq!(M::split(name), None, "{name}");
+    }
+}
+
 /// Parts of nested columns are found by field ID, or by the table's name
 /// mapping in a file without field IDs, whatever the file calls them.
 #[tokio::test]

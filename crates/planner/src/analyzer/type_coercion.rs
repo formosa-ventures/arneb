@@ -2227,9 +2227,6 @@ fn infer_parameter_pair(
     Ok((left, right))
 }
 
-/// Record an inference in `ctx.param_types`, detecting conflicts
-/// against any previously-inferred type for the same index.
-/// Returns the Parameter node updated with `type_hint: Some(t)`.
 /// `typeof(x)`, whose argument is not evaluated: the name of its type.
 fn type_name(
     args: Vec<PlanExpr>,
@@ -2282,6 +2279,9 @@ fn varbinary_arg(
     }
 }
 
+/// Record an inference in `ctx.param_types`, detecting conflicts
+/// against any previously-inferred type for the same index.
+/// Returns the Parameter node updated with `type_hint: Some(t)`.
 fn record_and_annotate_parameter(
     expr: PlanExpr,
     t: &DataType,

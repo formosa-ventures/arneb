@@ -396,7 +396,7 @@ A value that is or contains a map cannot be a key of `GROUP BY`, `DISTINCT`,
 A dot reads a field of a struct (row) column, at any depth:
 
 ```sql
-SELECT addr.city, u.addr.geo.lat, items[1].sku FROM users u;
+SELECT addr.city, u.addr.geo.lat, u.items[1].sku FROM users u;
 ```
 
 - A dotted name is a column first: with a table `addr` in `FROM` that has a

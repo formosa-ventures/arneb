@@ -2958,6 +2958,7 @@ impl<'a> QueryPlanner<'a> {
                             ast::FileScanFormat::Parquet => "parquet",
                             ast::FileScanFormat::Csv => "csv",
                             ast::FileScanFormat::Json => "json",
+                            ast::FileScanFormat::Delta => "delta",
                         }
                         .to_string()
                     }),

@@ -668,6 +668,8 @@ pub(crate) fn function_return_type(
         | "COL_DESCRIPTION"
         | "PG_GET_CONSTRAINTDEF"
         | "PG_GET_EXPR"
+        | "PG_GET_PARTKEYDEF"
+        | "PG_SIZE_PRETTY"
         | "PG_GET_INDEXDEF"
         | "PG_GET_SERIAL_SEQUENCE"
         | "JSON_BUILD_OBJECT"
@@ -682,6 +684,7 @@ pub(crate) fn function_return_type(
         | "VERSION"
         | "CURRENT_SETTING"
         | "__REGCLASS_NAME" => Some(DataType::Utf8),
+        "PG_TABLE_SIZE" => Some(DataType::Int64),
         "PG_TABLE_IS_VISIBLE"
         | "PG_IS_OTHER_TEMP_SCHEMA"
         | "PG_COLLATION_IS_VISIBLE"

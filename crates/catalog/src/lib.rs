@@ -475,7 +475,7 @@ pub trait FileSink: Send {
 pub struct FileScanRequest {
     /// A local path or object-store URI, with optional wildcards.
     pub path: String,
-    /// `parquet`, `csv` or `json` from the table function; `None` takes the
+    /// `parquet`, `csv`, `json` or `delta` from the table function; `None` takes the
     /// format from the path's extension.
     pub format: Option<String>,
     /// Named options, names lower-cased, values as literal text.

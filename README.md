@@ -155,12 +155,12 @@ Metastore:
 |---|---|
 | **TPC-H SF10, warm** | **2.3× faster** (geomean), faster on **all 22** |
 | **TPC-H SF10, peak memory** | **0.14×** on average — about a seventh — lower on all 22 |
-| **TPC-H SF30, cold** | **4.3× faster** at **0.20×** the memory, faster on all 22 |
-| **TPC-DS SF30, cold** | **6.1× faster** at **0.16×** the memory, faster on all 103 |
+| **TPC-H SF30, cold** | **4.6× faster** at **0.21×** the memory, faster on all 22 |
+| **TPC-DS SF30, cold** | **6.7× faster** at **0.14×** the memory, faster on all 103 |
 | **Idle cluster** | 0.07 GB vs Trino's 1.99 GB of committed heap |
 | **Footprint** | One self-contained binary. No JVM, no heap tuning, no GC pauses |
 
-![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](docs/public/perf/tpch-sf30-cold-2026-12-26.svg)
+![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](docs/public/perf/tpch-sf30-cold-2026-12-31.svg)
 
 Per-query numbers, both protocols, the benchmark method and what is *not*
 claimed are on the [Performance](https://arneb.io/guide/performance) page.

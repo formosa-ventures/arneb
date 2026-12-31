@@ -4,6 +4,7 @@
 //! listed, and the result matches the data. The Delta tables every node has
 //! configured are read at the version the coordinator planned.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -11,7 +12,8 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::Int64Array;
+use arrow::array::{Array, Int64Array, ListArray};
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
@@ -458,4 +460,147 @@ async fn long_operator_chains_run_on_the_workers() {
         .filter(|line| line.contains("starting distributed execution"))
         .count();
     assert_eq!(distributed, 6, "{}", cluster.logs());
+}
+
+/// Two Parquet files whose Arrow schema says more than the type of a column:
+/// the elements of a list have other names than here, or cannot be NULL, and
+/// a field has an ID.
+fn write_annotated(dir: &Path) {
+    let list = |field: Field, values: Vec<Option<i64>>, lengths: [usize; 3]| {
+        let values = Arc::new(Int64Array::from(values));
+        ListArray::new(
+            Arc::new(field),
+            OffsetBuffer::from_lengths(lengths),
+            values,
+            Some(vec![true, false, true].into()),
+        )
+    };
+    for (i, element) in ["element", "array"].into_iter().enumerate() {
+        let k = i as i64 * 3;
+        let some = list(
+            Field::new(element, DataType::Int64, true),
+            vec![Some(k), None],
+            [2, 0, 0],
+        );
+        let full = list(
+            Field::new(element, DataType::Int64, false),
+            vec![Some(k), Some(7)],
+            [1, 0, 1],
+        );
+        let deep = ListArray::new(
+            Arc::new(Field::new(element, some.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 2, 0]),
+            Arc::new(some.clone()),
+            None,
+        );
+        let id = |n: usize| HashMap::from([("PARQUET:field_id".to_string(), n.to_string())]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_metadata(id(i + 1)),
+            Field::new("some", some.data_type().clone(), true),
+            Field::new("full", full.data_type().clone(), true),
+            Field::new("deep", deep.data_type().clone(), true).with_metadata(id(i + 5)),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![k, k + 1, k + 2])),
+                Arc::new(some),
+                Arc::new(full),
+                Arc::new(deep),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join(format!("annotated-{i}.parquet"))).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+}
+
+/// The nodes agree on the type of a column, not on every detail that a file
+/// adds to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn columns_of_a_file_travel_between_the_nodes() {
+    let cluster = start_cluster();
+    write_annotated(cluster.dir.path());
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let both = format!("'{}/annotated-*.parquet'", cluster.dir.path().display());
+    let one = format!("'{}/annotated-0.parquet'", cluster.dir.path().display());
+    let first = ["0", "{0,NULL}", "{0}", "[[0,null]]"];
+    let mut failed = Vec::new();
+    for (sql, expected) in [
+        (
+            format!("SELECT * FROM {both} WHERE k < 5 ORDER BY k"),
+            vec![
+                first.to_vec(),
+                vec!["1", "NULL", "NULL", "[null,[]]"],
+                vec!["2", "{}", "{7}", "[]"],
+                vec!["3", "{3,NULL}", "{3}", "[[3,null]]"],
+                vec!["4", "NULL", "NULL", "[null,[]]"],
+            ],
+        ),
+        (
+            format!("SELECT * FROM {one} WHERE k = 0"),
+            vec![first.to_vec()],
+        ),
+        (
+            format!("SELECT * FROM {both} ORDER BY k LIMIT 1"),
+            vec![first.to_vec()],
+        ),
+        // As both sides of a join, which read one stage together.
+        (
+            format!("SELECT a.k, b.some FROM {both} a FULL JOIN {both} b ON a.k = b.k + 5 ORDER BY b.k, a.k"),
+            vec![
+                vec!["5", "{0,NULL}"],
+                vec!["NULL", "NULL"],
+                vec!["NULL", "{}"],
+                vec!["NULL", "{3,NULL}"],
+                vec!["NULL", "NULL"],
+                vec!["NULL", "{}"],
+                vec!["0", "NULL"],
+                vec!["1", "NULL"],
+                vec!["2", "NULL"],
+                vec!["3", "NULL"],
+                vec!["4", "NULL"],
+            ],
+        ),
+        // Broadcast.
+        (
+            format!("SELECT a.* FROM {both} a JOIN (SELECT DISTINCT k AS j FROM {one}) b ON a.k = b.j WHERE a.k = 0"),
+            vec![first.to_vec()],
+        ),
+        // A column that only one of the files annotates in this way.
+        (
+            format!("SELECT k FROM {both} WHERE k > 3 ORDER BY k DESC"),
+            vec![vec!["5"], vec!["4"]],
+        ),
+    ] {
+        match client.simple_query(&sql).await {
+            Ok(messages) => {
+                let rows: Vec<Vec<&str>> = messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                            (0..row.len())
+                                .map(|i| row.get(i).unwrap_or("NULL"))
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect();
+                if rows != expected {
+                    failed.push(format!("{sql}\n   {rows:?}"));
+                }
+            }
+            Err(e) => failed.push(format!("{sql}\n   {e:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

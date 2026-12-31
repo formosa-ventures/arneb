@@ -1598,14 +1598,28 @@ fn simplify_truth_test(term: &mut sp::Expr) {
 
 /// `root[i]...` and `(root).field...`: array subscripts and composite field
 /// accesses, applied left to right. Slices (`[a:b]`) are refused.
+///
+/// The names before the first subscript of `t.tags[1]` are one dotted name,
+/// as in `t.tags`: the planner tells tables, columns and fields apart.
 #[inline(never)]
 fn convert_compound_access(
-    root: sp::Expr,
-    access_chain: Vec<sp::AccessExpr>,
+    mut root: sp::Expr,
+    mut access_chain: Vec<sp::AccessExpr>,
     span: Span,
 ) -> Result<ast::Expr, ParseError> {
     // The caller has counted one of them.
     let _levels = Level::enter(access_chain.len().saturating_sub(1))?;
+    if let sp::Expr::Identifier(first) = &root {
+        let mut name = vec![first.clone()];
+        name.extend(access_chain.iter().map_while(|access| match access {
+            sp::AccessExpr::Dot(sp::Expr::Identifier(ident)) => Some(ident.clone()),
+            _ => None,
+        }));
+        if name.len() > 1 {
+            access_chain.drain(..name.len() - 1);
+            root = sp::Expr::CompoundIdentifier(name);
+        }
+    }
     let mut expr = convert_expr(root)?;
     for access in access_chain {
         expr = match access {

@@ -2318,6 +2318,16 @@ mod tests {
         let e = first_projection("SELECT (f(a)).x[2] FROM t");
         assert_eq!(e.to_string(), "(f(a)).x[2]");
         assert!(matches!(e, Expr::Subscript { .. }));
+        // The names before a subscript are one dotted name, as without it.
+        for name in ["t.tags", "c.s.t.tags", "c.s.t.addr.geo.tags"] {
+            let Expr::Subscript { expr, .. } =
+                first_projection(&format!("SELECT {name}[1] FROM t"))
+            else {
+                panic!("expected Subscript");
+            };
+            let plain = first_projection(&format!("SELECT {name} FROM t"));
+            assert_eq!(expr.to_string(), plain.to_string());
+        }
         let err = parse("SELECT (ARRAY[1, 2])[1:2]").unwrap_err();
         assert!(err.to_string().contains("slice"), "{err}");
     }

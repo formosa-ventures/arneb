@@ -156,3 +156,31 @@ async fn varbinary_literals_are_checked_and_shown() {
     let plan = rows(&conn, "EXPLAIN SELECT id FROM t WHERE k = X'00FF'").await;
     assert!(plan.as_ref().unwrap().contains("k = X'00ff'"), "{plan:?}");
 }
+
+/// `::bytea` reads PostgreSQL's text form of the bytes; `VARBINARY` takes the
+/// bytes of the text, as in Trino.
+#[tokio::test]
+async fn a_cast_to_bytea_reads_its_text_as_postgresql_does() {
+    let conn = connection().await;
+    let same = rows(
+        &conn,
+        r"SELECT '\x6162'::bytea = X'6162', CAST('a\\\000' AS BYTEA) = X'615c00',
+                 '\x6162'::varbinary = X'6162', NULL::bytea IS NULL",
+    )
+    .await
+    .unwrap();
+    let expected = rows(&conn, "SELECT true, true, false, true").await.unwrap();
+    assert_eq!(same, expected);
+
+    let error = rows(&conn, r"SELECT '\x616'::bytea").await.unwrap_err();
+    assert!(
+        error.contains("invalid input syntax for type bytea"),
+        "{error}"
+    );
+    let error = rows(&conn, "SELECT k::bytea FROM t").await.unwrap_err();
+    assert!(error.contains("use VARBINARY"), "{error}");
+
+    let found = conn.prepare("SELECT 1 WHERE $1 = X'00ff'");
+    let result = found.query(arneb::params![vec![0u8, 255]]).await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+}

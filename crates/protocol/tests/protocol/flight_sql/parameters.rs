@@ -474,3 +474,43 @@ async fn parameter_types_use_the_planners_one_based_indices() {
     assert_eq!(query.parameter_type(0), None);
     assert_eq!(query.parameter_type(2), None);
 }
+
+#[tokio::test]
+async fn bytes_bind_from_each_arrow_binary_type() {
+    use arrow::array::{
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray,
+        LargeBinaryArray,
+    };
+    use arrow::datatypes::DataType;
+
+    let mut client = FlightSqlServiceClient::new(connect().await);
+    let mut statement = client
+        .prepare("SELECT X'00ff' = $1, $2".into(), None)
+        .await
+        .unwrap();
+    let schema = statement.parameter_schema().unwrap();
+    assert_eq!(schema.field(0).data_type(), &DataType::Binary);
+
+    let bytes = &b"\x00\xff"[..];
+    let arrays: [ArrayRef; 4] = [
+        Arc::new(BinaryArray::from(vec![bytes])),
+        Arc::new(LargeBinaryArray::from(vec![bytes])),
+        Arc::new(BinaryViewArray::from(vec![bytes])),
+        Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).unwrap()),
+    ];
+    for array in arrays {
+        let input = RecordBatch::try_from_iter([("a", array.clone()), ("b", array)]).unwrap();
+        statement.set_parameters(input).unwrap();
+        let info = statement.execute().await.unwrap();
+        let batches = read_batches(&mut client, info).await;
+        assert_eq!(
+            batches[0].column(0).as_ref(),
+            &BooleanArray::from(vec![true])
+        );
+        assert_eq!(
+            batches[0].column(1).as_ref(),
+            &BinaryArray::from(vec![bytes])
+        );
+    }
+    statement.close().await.unwrap();
+}

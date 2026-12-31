@@ -1164,7 +1164,10 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                     "CAST(... FORMAT ...)".to_string(),
                 ));
             }
-            let e = convert_expr(*expr)?;
+            let mut e = convert_expr(*expr)?;
+            if matches!(data_type, sp::DataType::Bytea) {
+                e = bytea_operand(e)?;
+            }
             // `'name'::regclass` / `::regtype` are resolved by the planner
             // (pg-catalog-tables).
             let cast = if let Some(reg) = ["regclass", "regtype"]
@@ -1186,6 +1189,8 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                         // Only here: no table can be created with JSON
                         // columns.
                         sp::DataType::JSON => DataType::Json,
+                        // Only here too: `bytea_operand` has read the text.
+                        sp::DataType::Bytea => DataType::Binary,
                         data_type => convert_data_type(data_type)?,
                     },
                     span,
@@ -3029,6 +3034,40 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
         other => Err(ParseError::UnsupportedFeature(format!(
             "literal value: {other}"
         ))),
+    }
+}
+
+/// The operand of a cast to PostgreSQL's `BYTEA`, whose text is not the bytes
+/// themselves: `'\x6162'::bytea` is `ab`. `CAST(x AS VARBINARY)` takes the
+/// UTF-8 bytes of its text, so only a constant, read here, can use this cast.
+fn bytea_operand(operand: ast::Expr) -> Result<ast::Expr, ParseError> {
+    match operand {
+        ast::Expr::Literal {
+            value: ScalarValue::Utf8(text),
+            span,
+        } => match arneb_common::pg_bytea::parse(&text) {
+            Some(bytes) => Ok(ast::Expr::Literal {
+                value: ScalarValue::Binary(bytes),
+                span,
+            }),
+            None => Err(ParseError::InvalidSyntax(format!(
+                "invalid input syntax for type bytea: '{text}'"
+            ))),
+        },
+        ast::Expr::Literal {
+            value: ScalarValue::Binary(_) | ScalarValue::Null,
+            ..
+        }
+        | ast::Expr::Cast {
+            data_type: DataType::Binary,
+            ..
+        }
+        | ast::Expr::Parameter { .. } => Ok(operand),
+        _ => Err(ParseError::UnsupportedFeature(
+            "a cast to BYTEA of anything but a string or a parameter; use VARBINARY, which takes \
+             the text's UTF-8 bytes"
+                .to_string(),
+        )),
     }
 }
 

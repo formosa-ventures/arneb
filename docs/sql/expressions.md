@@ -138,6 +138,8 @@ SELECT id FROM files WHERE checksum = X'9f86d081';
   `MIN` and `MAX`.
 - A quoted string is not converted: `checksum = 'abc'` is an error. Write
   `CAST('abc' AS VARBINARY)`, the bytes of the text in UTF-8.
+- `'\x6162'::bytea` reads PostgreSQL's text form of the bytes instead. It works
+  on string literals and parameters only.
 
 ## Logical Operators
 

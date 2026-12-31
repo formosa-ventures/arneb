@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database or a Kafka cluster:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster or a MongoDB deployment:
 
 ```toml
 [[catalogs]]
@@ -668,7 +668,7 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"` or `"kafka"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"` or `"mongodb"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
 
@@ -730,6 +730,12 @@ schema registry it takes `schema_registry_url`, `schema_registry_user`,
 `ARNEB_CATALOG_<NAME>_SCHEMA_REGISTRY_PASSWORD`) and
 `schema_registry_ssl_root_cert`. See
 [Kafka](/connectors/kafka).
+
+A MongoDB catalog takes `connection_url` (`mongodb://host:27017[,host...]` or
+`mongodb+srv://name`, with options but without credentials), `user` and
+`password`, `ssl_root_cert`, `schema_sample_size`, `split_min_rows`,
+`max_splits`, `max_connections`, `connect_timeout_secs` and
+`domain_compaction_threshold`. See [MongoDB](/connectors/mongodb).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

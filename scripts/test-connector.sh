@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-NAMES="postgresql mysql mariadb clickhouse sqlserver kafka"
+NAMES="postgresql mysql mariadb clickhouse sqlserver mongodb kafka"
 
 usage() {
     echo "Usage: $0 <name> [--keep] [-- <cargo test arguments>]"
@@ -57,6 +57,9 @@ case "$name" in
     sqlserver)
         services=(sqlserver); package=arneb-sqlserver
         export ARNEB_TEST_SQLSERVER_URL="sqlserver://arneb:arneb@127.0.0.1:${SQLSERVER_HOST_PORT:-1434}/arneb" ;;
+    mongodb)
+        services=(mongodb); package=arneb-mongodb
+        export ARNEB_TEST_MONGODB_URL="mongodb://127.0.0.1:${MONGODB_HOST_PORT:-27018}" ;;
     kafka)
         services=(kafka schema-registry); package=arneb-kafka
         export ARNEB_TEST_KAFKA_URL="kafka://127.0.0.1:${KAFKA_HOST_PORT:-9094}"

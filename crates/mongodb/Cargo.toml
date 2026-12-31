@@ -1,0 +1,33 @@
+[package]
+name = "arneb-mongodb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arneb-common = { path = "../common" }
+arneb-catalog = { path = "../catalog" }
+arneb-connectors = { path = "../connectors" }
+arneb-execution = { path = "../execution" }
+arneb-planner = { path = "../planner" }
+# Only its rustls provider: MongoDB is not a SQL database.
+arneb-rdbms = { path = "../rdbms" }
+arneb-sql-parser = { path = "../sql-parser" }
+arrow.workspace = true
+async-stream = "0.3"
+async-trait.workspace = true
+bson = { version = "3.1", features = ["serde", "serde_json-1"] }
+futures.workspace = true
+indexmap = "2"
+# 3.11 needs a newer Rust than `rust-version`.
+# `rustls-tls-aws-lc`, not `rustls-tls`: with a second crypto provider in the
+# binary rustls has no default one, and TLS between nodes panics.
+mongodb = { version = "~3.10", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls-aws-lc", "dns-resolver"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+arneb-engine = { path = "../engine" }
+tokio = { workspace = true, features = ["rt", "macros"] }
+tracing-subscriber.workspace = true

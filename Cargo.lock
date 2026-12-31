@@ -369,6 +369,7 @@ dependencies = [
  "arneb-sql-parser",
  "arrow",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "hive-metastore",
@@ -384,6 +385,7 @@ dependencies = [
  "tokio",
  "tracing",
  "volo-thrift",
+ "zstd",
 ]
 
 [[package]]

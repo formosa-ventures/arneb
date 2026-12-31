@@ -1,5 +1,7 @@
 //! Values bound to a prepared statement's `$N` placeholders.
 
+use arneb_common::types::ScalarValue;
+
 /// A value for a `$N` placeholder of a [`crate::Statement`].
 ///
 /// Each becomes a typed SQL literal: a string is quoted with its quotes
@@ -26,6 +28,8 @@ pub enum Value {
     /// `DECIMAL`, as its digits (`-12.50`): precision and scale come from
     /// them, as for a `DECIMAL '...'` literal.
     Decimal(String),
+    /// `VARBINARY`.
+    Bytes(Vec<u8>),
 }
 
 impl Value {
@@ -48,6 +52,7 @@ impl Value {
             Value::Date(s) => format!("DATE {}", quote(s)),
             Value::Timestamp(s) => format!("TIMESTAMP {}", quote(s)),
             Value::Decimal(s) => format!("DECIMAL {}", quote(s)),
+            Value::Bytes(bytes) => ScalarValue::Binary(bytes.clone()).to_string(),
         }
     }
 }
@@ -97,6 +102,18 @@ impl From<String> for Value {
     }
 }
 
+impl From<&[u8]> for Value {
+    fn from(v: &[u8]) -> Self {
+        Value::Bytes(v.to_vec())
+    }
+}
+
+impl From<Vec<u8>> for Value {
+    fn from(v: Vec<u8>) -> Self {
+        Value::Bytes(v)
+    }
+}
+
 impl<T: Into<Value>> From<Option<T>> for Value {
     fn from(v: Option<T>) -> Self {
         v.map_or(Value::Null, Into::into)
@@ -137,6 +154,7 @@ mod tests {
             "DECIMAL '-12.50'"
         );
         assert_eq!(Value::from(None::<i32>).to_sql_literal(), "NULL");
+        assert_eq!(Value::from(&b"a'\0"[..]).to_sql_literal(), "X'612700'");
         assert_eq!(Value::from(Some("x")).to_sql_literal(), "'x'");
     }
 }

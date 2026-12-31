@@ -3,7 +3,7 @@ use super::{
     service::command,
     sessions::{BoundStatement, FlightSqlSession, Sessions},
 };
-use crate::parameter_literal::{float4_literal, float_literal};
+use crate::parameter_literal::{binary_literal, float4_literal, float_literal};
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_engine::{ParameterTemplate, ReadQuery};
 use arrow::array::{Array, ArrayRef, AsArray};
@@ -91,6 +91,7 @@ fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
         Float32 => "REAL",
         Float64 => "DOUBLE",
         Utf8 | LargeUtf8 | Utf8View => "VARCHAR",
+        Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => "VARBINARY",
         Date32 => "DATE",
         Timestamp(_, None) => "TIMESTAMP",
         Decimal128(p, s) if *s >= 0 => return typed_decimal(column, *p, *s),
@@ -119,6 +120,10 @@ fn literal(column: &dyn Array, expected: &DataType) -> Result<String, Status> {
             Utf8 => quoted(column.as_string::<i32>().value(0)),
             LargeUtf8 => quoted(column.as_string::<i64>().value(0)),
             Utf8View => quoted(column.as_string_view().value(0)),
+            Binary => binary_literal(column.as_binary::<i32>().value(0)),
+            LargeBinary => binary_literal(column.as_binary::<i64>().value(0)),
+            BinaryView => binary_literal(column.as_binary_view().value(0)),
+            FixedSizeBinary(_) => binary_literal(column.as_fixed_size_binary().value(0)),
             Timestamp(_, None) => quoted(&text()?.replace('T', " ")),
             Date32
             | Boolean

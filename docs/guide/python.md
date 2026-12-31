@@ -73,8 +73,8 @@ built for macOS (arm64, x86_64) and Linux (x86_64, aarch64).
 - **`params`** is a list or tuple bound to the `?` placeholders (`$1`,
   `$2`, ... also work). Each value becomes a typed SQL literal, so a string
   stays one value whatever it contains. `None`, `bool`, `int`, `float`,
-  `str`, `decimal.Decimal`, `datetime.date` and naive `datetime.datetime`
-  are accepted.
+  `str`, `bytes`, `decimal.Decimal`, `datetime.date` and naive
+  `datetime.datetime` are accepted.
 
 ```python
 conn.sql("SELECT * FROM 'data/2026-*.parquet' WHERE fare > ? AND day = ?",

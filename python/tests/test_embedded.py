@@ -256,6 +256,11 @@ def test_parameters_bind_typed_values(conn):
     assert conn.sql("SELECT $1 || $2", ["a", "' OR '1'='1"]).fetchone() == ("a' OR '1'='1",)
     # A ? inside a literal is not a placeholder.
     assert conn.sql("SELECT '?', ?", [1]).fetchone() == ("?", 1)
+    every_byte = bytes(range(256))
+    assert conn.sql("SELECT ?, ?", [every_byte, bytearray(b"a'b")]).fetchone() == (
+        every_byte,
+        b"a'b",
+    )
     # Beyond BIGINT: an exact DECIMAL.
     assert conn.sql("SELECT ?", [2**70]).fetchone() == (decimal.Decimal(2**70),)
 

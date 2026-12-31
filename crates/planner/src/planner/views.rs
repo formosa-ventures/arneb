@@ -161,7 +161,7 @@ impl QueryPlanner<'_> {
         path.push(full_name.clone());
         let planner = QueryPlanner {
             copied_nodes: Arc::clone(&self.copied_nodes),
-            file_stats: Arc::clone(&self.file_stats),
+            scan_stats: Arc::clone(&self.scan_stats),
             planning_parallelism: self.planning_parallelism,
             distributed: self.distributed,
             dynamic_filters: self.dynamic_filters,

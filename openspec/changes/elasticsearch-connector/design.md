@@ -31,6 +31,15 @@ some out without saying so, found by testing both servers:
   field in `_ignored`; OpenSearch does not. So `IS NOT NULL` stays local on such
   a field.
 - `text` is matched by words. A `keyword` subfield without normalizer stands in.
+  Documents from before the subfield was added have nothing in it, so a filter
+  on it also asks for documents that have the text and not the subfield.
+- A field that one index of an alias lacks can still be in that index's
+  documents, if it ignores fields it does not know. Read from `_source`, it is
+  not searched.
+- A field mapped after its documents were written, and a string longer than an
+  earlier `ignore_above`, cannot be told from a field that is not there. Asking
+  for "or not in the index" on every filter would read most of a sparse index,
+  so this is documented instead. `_update_by_query` repairs the index.
 - A normalizer or a second spelling of an address makes `<>` too narrow.
 - `-0.0 >= 0` is false in the index and true in SQL.
 - An integer outside the field's range is an error 400.

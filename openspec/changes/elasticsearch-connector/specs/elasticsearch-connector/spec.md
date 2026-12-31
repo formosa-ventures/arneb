@@ -25,12 +25,17 @@ A value present in a document SHALL be returned, or the query SHALL fail.
 - **THEN** the query fails
 
 ### Requirement: Filters lose no rows
-A search SHALL match at least the documents the query's filters keep. Arneb SHALL
-apply the filters again.
+A search SHALL match at least the documents the query's filters keep, except
+documents that were not indexed again after a mapping change that the current
+mapping does not show. Arneb SHALL apply the filters again.
 
 #### Scenario: Case-insensitive field
 - **WHEN** a query filters `k <> 'ABC'` on a `keyword` with a lowercase normalizer
 - **THEN** no filter is sent and rows with `abc` are returned
+
+#### Scenario: Subfield added later
+- **WHEN** a `keyword` subfield is added to a `text` field and a query filters the field with `=`
+- **THEN** matching documents from before the change are returned
 
 ### Requirement: Scrolls are freed
 A scroll SHALL be freed when its scan ends, fails or is dropped, also while its

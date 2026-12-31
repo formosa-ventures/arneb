@@ -185,6 +185,60 @@ impl Index {
             || self.setting("index.mapping.source.mode") == Some("disabled")
     }
 
+    /// Whether documents can hold values at `path` that this index does not
+    /// know as a field. `_source` has them, a search does not find them. An
+    /// index that adds or refuses fields it does not know holds none.
+    fn may_hide(&self, path: &str) -> bool {
+        let as_text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
+        if self.setting("index.mapping.total_fields.ignore_dynamic_beyond_limit") == Some("true")
+            || self
+                .mappings
+                .get("runtime")
+                .is_some_and(|fields| fields.get(path).is_some())
+        {
+            return true;
+        }
+        let mut dynamic = "true".to_string();
+        let mut parent = &self.mappings;
+        let mut rest = path;
+        loop {
+            if let Some(value) = parent.get("dynamic") {
+                dynamic = as_text(value);
+            }
+            // A name can itself have dots (`subobjects: false`).
+            let found = properties(parent).and_then(|fields| {
+                fields.iter().find_map(|(name, field)| {
+                    let after = rest.strip_prefix(name.as_str())?;
+                    let after = match after {
+                        "" => after,
+                        _ => after.strip_prefix('.')?,
+                    };
+                    Some((field.as_object()?, after))
+                })
+            });
+            match found {
+                None => {
+                    return !matches!(
+                        dynamic.as_str(),
+                        "true" | "strict" | "strict_allow_templates"
+                    )
+                }
+                Some((_, "")) => return false,
+                Some((field, after)) => {
+                    let object = matches!(
+                        field.get("type").and_then(Value::as_str),
+                        None | Some("object" | "passthrough")
+                    );
+                    if !object || field.get("enabled").is_some_and(is_false) {
+                        return true;
+                    }
+                    parent = field;
+                    rest = after;
+                }
+            }
+        }
+    }
+
     /// `ignore_above` of a field that does not set its own.
     fn default_ignore_above(&self) -> Option<u64> {
         self.setting("index.mapping.ignore_above")
@@ -224,6 +278,10 @@ pub(crate) fn columns(
         let column = column.and_then(|c| match c.read {
             Read::Constant(_) if seen_in[&name] < indices.len() => {
                 Err("a constant_keyword that some of the indices lack".into())
+            }
+            // Read from the documents, also where an index has no such field.
+            Read::Source if indices.values().any(|i| i.may_hide(&c.path)) => {
+                Ok(Column { search: None, ..c })
             }
             _ => Ok(c),
         });
@@ -437,6 +495,9 @@ impl Reader<'_> {
     fn search(&self, path: &str, remote_type: &str, field: &Map<String, Value>) -> Option<Search> {
         match remote_type {
             // Matched by its words; a keyword subfield holds the whole text.
+            // The text itself must be indexed too, to tell which documents
+            // are older than the subfield.
+            "text" | "match_only_text" if !self.indexed(field) => None,
             "text" | "match_only_text" => field
                 .get("fields")?
                 .as_object()?
@@ -618,6 +679,9 @@ mod tests {
             "dynamic": sub(json!({"ignore_above": 256})),
             "lower": sub(json!({"normalizer": "lowercase"})),
             "unindexed": sub(json!({"index": false})),
+            "hidden": {
+                "type": "text", "index": false, "fields": {"raw": {"type": "keyword"}},
+            },
         }));
         assert_eq!(
             get(&c, "dynamic").search,
@@ -627,7 +691,7 @@ mod tests {
                 normalized: false
             })
         );
-        for name in ["plain", "lower", "unindexed"] {
+        for name in ["plain", "lower", "unindexed", "hidden"] {
             assert_eq!(get(&c, name).search, None, "{name}");
             assert_eq!(get(&c, name).read, Read::Fields, "{name}");
         }
@@ -737,6 +801,45 @@ mod tests {
         assert_eq!(get(&c, "string").search, None);
         assert_eq!(get(&c, "first").kind, Kind::Date);
         assert_eq!(c.hidden, ["number (Long in one index, Double in another)"]);
+    }
+
+    /// A field that one index maps and another may hold without saying so.
+    #[test]
+    fn values_an_index_does_not_know_are_not_searched() {
+        let with = |other: Value| {
+            let field = json!({"type": "keyword", "ignore_above": 10});
+            let c = table(
+                vec![
+                    index(json!({"properties": {
+                        "name": field, "host": {"properties": {"name": field}},
+                    }})),
+                    index(other),
+                ],
+                false,
+            );
+            let searched = |name: &str| get(&c, name).search.is_some();
+            (searched("name"), searched("host.name"))
+        };
+        assert_eq!(with(json!({})), (true, true));
+        assert_eq!(with(json!({"dynamic": "strict"})), (true, true));
+        assert_eq!(with(json!({"dynamic": "true"})), (true, true));
+        assert_eq!(with(json!({"dynamic": false})), (false, false));
+        assert_eq!(with(json!({"dynamic": "runtime"})), (false, false));
+        assert_eq!(
+            with(json!({"runtime": {"name": {"type": "keyword"}}})),
+            (false, true)
+        );
+        let host = |host: Value| with(json!({"properties": {"host": host}}));
+        assert_eq!(
+            host(json!({"dynamic": "false", "properties": {}})),
+            (true, false)
+        );
+        assert_eq!(
+            host(json!({"type": "object", "enabled": false})),
+            (true, false)
+        );
+        assert_eq!(host(json!({"type": "flattened"})), (true, false));
+        assert_eq!(host(json!({"properties": {}})), (true, true));
     }
 
     #[test]

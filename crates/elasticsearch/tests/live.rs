@@ -474,6 +474,73 @@ async fn pushed_filters_lose_no_rows() {
     }
 }
 
+/// Documents that are older than a part of the mapping.
+#[tokio::test]
+async fn documents_older_than_the_mapping_are_found() {
+    for server in servers() {
+        let e = server.engine("older").await;
+        // A subfield added later is empty in the documents already there.
+        let mappings = json!({"properties": {"k": {"type": "long"}, "title": {"type": "text"}}});
+        let old = [
+            json!({"k": 1, "title": "x"}),
+            json!({"k": 2, "title": ""}),
+            json!({"k": 3}),
+        ];
+        server.index("older_text", 1, mappings, &old).await;
+        server
+            .call(
+                Method::PUT,
+                "/older_text/_mapping",
+                json!({"properties": {"title": {
+                    "type": "text", "fields": {"keyword": {"type": "keyword"}},
+                }}}),
+            )
+            .await;
+        for (id, doc) in [
+            (4, json!({"k": 4, "title": "x"})),
+            (5, json!({"k": 5, "title": "y"})),
+            (6, json!({"k": 6})),
+        ] {
+            let path = format!("/older_text/_doc/{id}?refresh=true");
+            server.call(Method::PUT, &path, doc).await;
+        }
+        for (predicate, rows) in [
+            ("title = 'x'", vec!["1", "4"]),
+            ("title IN ('x', '')", vec!["1", "2", "4"]),
+            ("title = 'x' AND k > 1", vec!["4"]),
+            ("title = 'y' OR k = 3", vec!["3", "5"]),
+            ("title <> 'x'", vec!["2", "5"]),
+            ("title IS NOT NULL", vec!["1", "2", "4", "5"]),
+            ("title IS NULL", vec!["3", "6"]),
+        ] {
+            e.sent();
+            let sql = format!("SELECT k FROM older_text WHERE {predicate} ORDER BY k");
+            assert_eq!(e.run(&sql).await, rows, "{}: {predicate}", e.name);
+            assert!(e.sent().iter().any(|body| body.contains("\"query\"")));
+        }
+
+        // One index of an alias does not know the field its documents have.
+        let name = json!({"name": {"type": "keyword", "ignore_above": 9}});
+        for (index, mappings) in [
+            ("older_known", json!({"properties": name})),
+            ("older_unknown", json!({"dynamic": false, "properties": {}})),
+        ] {
+            server
+                .index(index, 1, mappings, &[json!({"name": "a"})])
+                .await;
+            server
+                .call(
+                    Method::PUT,
+                    &format!("/{index}/_alias/older_both"),
+                    json!({}),
+                )
+                .await;
+        }
+        let found = e.run("SELECT name FROM older_both WHERE name = 'a'").await;
+        assert_eq!(found, ["a", "a"], "{}", e.name);
+    }
+}
+
 #[tokio::test]
 async fn indices_aliases_and_data_streams_are_tables() {
     for server in servers() {

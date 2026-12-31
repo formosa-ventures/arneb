@@ -546,8 +546,8 @@ services:
 
   # Elasticsearch and OpenSearch for Arneb's `elasticsearch` and `opensearch`
   # catalogs (crates/elasticsearch). They start empty and keep nothing: the
-  # connector's live tests write the indices they read. DEV ONLY: OpenSearch
-  # runs without its security plugin.
+  # connector's live tests write the indices they read. Only started by name.
+  # DEV ONLY: OpenSearch runs without its security plugin.
   elasticsearch:
     image: elasticsearch:9.2.3
     environment:
@@ -563,6 +563,8 @@ services:
       timeout: 10s
       retries: 24
       start_period: 30s
+    profiles:
+      - elasticsearch
 
   opensearch:
     image: opensearchproject/opensearch:3.4.0
@@ -579,6 +581,8 @@ services:
       timeout: 10s
       retries: 24
       start_period: 30s
+    profiles:
+      - opensearch
 
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login

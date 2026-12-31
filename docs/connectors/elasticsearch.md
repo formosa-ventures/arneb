@@ -156,6 +156,8 @@ fail.
 - **Filters**: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`,
   `IS [NOT] NULL`, and `AND` / `OR` / `NOT` over them, between a column and a
   literal. The cluster narrows the documents down and Arneb filters them again.
+  Documents from before a mapping change can be missed, see
+  [below](#documents-older-than-the-mapping).
 - **Dynamic filters** from hash joins are sent in the same way, but only when
   the table is read as one partition and the join compares columns of the same
   type. For a join that keeps few documents of a large index, `max_splits = 1`
@@ -164,19 +166,40 @@ fail.
 Not sent, which costs transfer but never changes a result:
 
 - anything on a `text` field without a `keyword` subfield. With one, as in
-  Elasticsearch's default mapping, `=` and `IN` use it;
+  Elasticsearch's default mapping, `=` and `IN` use it. Documents from before
+  the subfield was added are sent too, and Arneb filters them;
 - `<`, `>` and `LIKE` on strings;
 - strings longer than the field's `ignore_above`, and `IS NOT NULL` on a field
   that has one;
 - `<>` and `NOT IN` on a `keyword` with a normalizer and on `ip`;
 - anything on `half_float`, `float` and `scaled_float`, on arrays, on fields
   with `"index": false` or a `null_value`, and comparisons of a `double` with 0;
+- a string with `ignore_above` in an alias or data stream, if one of its indices
+  lacks the field and ignores fields it does not know (such as `dynamic: false`);
 - function calls and arithmetic, and more than 500 conditions.
 
 To see each search, set `RUST_LOG=arneb::elasticsearch=debug`.
 
 Full-text search (`match`, scores) is not available from SQL. Define an alias
 with a filter in the cluster and query that instead.
+
+### Documents older than the mapping
+
+A mapping change does not index the documents already there. Arneb shows their
+values, which come from the document itself, but a filter that the cluster runs
+does not find them:
+
+- a field that was mapped after documents with it were written, as in an index
+  with `dynamic: false`;
+- a string that was longer than `ignore_above` when it was written, after the
+  limit was raised or removed.
+
+A search in Elasticsearch misses them in the same way, and the mapping does not
+tell that such documents exist. Index them once after the change:
+
+```
+POST /my-index/_update_by_query?conflicts=proceed
+```
 
 ## Reading
 

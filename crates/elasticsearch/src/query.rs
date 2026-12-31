@@ -5,7 +5,8 @@
 //! index allows, and a part that cannot be narrowed safely is left out:
 //!
 //! - `text` is matched by its words. Only its `keyword` subfield, if it has
-//!   one, holds the whole value.
+//!   one, holds the whole value, and a document from before the subfield was
+//!   added has nothing there.
 //! - A value longer than `ignore_above` is in the document but not in the
 //!   index, so no query finds it: not even `exists`.
 //! - Under a normalizer two different values can be the same term. `=` still
@@ -236,6 +237,7 @@ impl Ctx<'_> {
         }
         Some(Field {
             kind: column.kind,
+            path: &column.path,
             search: column.search.as_ref()?,
         })
     }
@@ -317,6 +319,7 @@ fn negate(op: BinaryOp) -> Option<BinaryOp> {
 
 struct Field<'a> {
     kind: Kind,
+    path: &'a str,
     search: &'a Search,
 }
 
@@ -325,12 +328,22 @@ impl Field<'_> {
         if self.kind == Kind::Id {
             return None;
         }
-        let query = Query::Leaf(json!({"exists": {"field": self.search.field}}));
+        let query = has(&self.search.field);
         match exists {
             true if self.search.ignore_above.is_some() => None,
-            true => Some(query),
+            true => Some(self.or_older(query)),
             false => Some(query.not()),
         }
+    }
+
+    /// `query` on a `text` field's subfield, or a text without that subfield:
+    /// adding one to a mapping does not index the documents already there.
+    fn or_older(&self, query: Query) -> Query {
+        if self.kind != Kind::Text {
+            return query;
+        }
+        let older = Query::All(vec![has(self.path), has(&self.search.field).not()]);
+        Query::Any(vec![query, older])
     }
 
     fn compare(&self, op: BinaryOp, value: &ScalarValue) -> Option<Query> {
@@ -448,7 +461,10 @@ impl Field<'_> {
                 self.terms(held.into_iter().map(number).collect())
             }
         };
-        Some(if member { query } else { query.not() })
+        Some(match member {
+            true => self.or_older(query),
+            false => query.not(),
+        })
     }
 
     fn terms(&self, mut values: Vec<Value>) -> Query {
@@ -526,6 +542,11 @@ impl Field<'_> {
     }
 }
 
+/// The documents with something in the index for `field`.
+fn has(field: &str) -> Query {
+    Query::Leaf(json!({"exists": {"field": field}}))
+}
+
 fn integer(value: &ScalarValue) -> Option<i128> {
     Some(match value {
         ScalarValue::Int32(v) => i128::from(*v),
@@ -593,6 +614,7 @@ mod tests {
             ("short", Kind::Keyword, search("short", Some(4), false)),
             ("low", Kind::Keyword, search("low", None, true)),
             ("body", Kind::Text, None),
+            ("title", Kind::Text, search("title.raw", None, false)),
             ("t", Kind::Date, search("t", None, false)),
             ("tn", Kind::DateNanos, search("tn", None, false)),
             ("d", Kind::Double, search("d", None, false)),
@@ -775,6 +797,40 @@ mod tests {
         assert!(one(is_null(col("short"))).is_some());
         assert!(one(not(is_null(col("short")))).is_none());
         assert!(one(is_null(col("body"))).is_none());
+    }
+
+    /// Documents from before `title.raw` was added.
+    #[test]
+    fn texts_without_the_subfield_are_found() {
+        use BinaryOp::*;
+        let exists = |f: &str| json!({"exists": {"field": f}});
+        let or_older = |query: Value| {
+            let older =
+                json!({"bool": {"filter": [exists("title"), must_not(exists("title.raw"))]}});
+            json!({"bool": {"should": [query, older], "minimum_should_match": 1}})
+        };
+        let term = json!({"term": {"title.raw": {"value": "a"}}});
+        assert_eq!(
+            one(bin(col("title"), Eq, text("a"))).unwrap(),
+            or_older(term.clone())
+        );
+        assert_eq!(
+            one(in_list(col("title"), false, vec![text("a"), text("b")])).unwrap(),
+            or_older(json!({"terms": {"title.raw": ["a", "b"]}}))
+        );
+        assert_eq!(
+            one(not(is_null(col("title")))).unwrap(),
+            or_older(exists("title.raw"))
+        );
+        // These match a document without the subfield anyway.
+        assert_eq!(
+            one(bin(col("title"), NotEq, text("a"))).unwrap(),
+            must_not(term)
+        );
+        assert_eq!(
+            one(is_null(col("title"))).unwrap(),
+            must_not(exists("title.raw"))
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ Both [ordinary execution](../../../crates/engine/src/pipeline.rs) and
 Registration, physical planning and fragment serialization then see the
 same properties. Catalog metadata remains unchanged.
 
-1. Count scan occurrences by the exact registration key (`table.to_string()`)
+1. Count scan occurrences by the version-aware registration key (`scan_name`)
    across the whole plan, including expression subqueries and both sides of
    joins and set operations. Counting and registration both use
    `table_scans`. Expression subplans participate in the count but keep

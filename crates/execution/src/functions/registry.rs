@@ -108,7 +108,10 @@ pub fn default_registry() -> FunctionRegistry {
     }
 
     // Array functions.
-    reg.register(super::array::array_join());
+    for f in super::array::all_array_functions() {
+        reg.register(f);
+    }
+    reg.register(super::to_json::to_json());
 
     // JSON functions.
     for f in super::json::all_json_functions() {
@@ -320,6 +323,8 @@ mod tests {
             precision: 5,
             scale: -2,
         };
+        let list = DataType::List(Box::new(i32t.clone()));
+        let map = DataType::Map(Box::new(s.clone()), Box::new(i.clone()));
         let cases: Vec<(&str, Vec<DataType>)> = vec![
             ("__single_row_check", vec![i.clone(), s.clone()]),
             ("__single_row_check", vec![i.clone(), dec.clone()]),
@@ -458,6 +463,25 @@ mod tests {
                 "array_join",
                 vec![DataType::List(Box::new(s.clone())), s.clone()],
             ),
+            ("map_keys", vec![map.clone()]),
+            ("map_values", vec![map.clone()]),
+            ("map_keys", vec![DataType::Null]),
+            ("map_entries", vec![map.clone()]),
+            ("cardinality", vec![list.clone()]),
+            ("cardinality", vec![map.clone()]),
+            ("element_at", vec![list.clone(), i.clone()]),
+            ("element_at", vec![map.clone(), s.clone()]),
+            ("contains", vec![list.clone(), i32t.clone()]),
+            ("array_position", vec![list.clone(), i32t.clone()]),
+            ("array_distinct", vec![list.clone()]),
+            ("array_sort", vec![list.clone()]),
+            ("array_sort", vec![DataType::Null]),
+            ("array_max", vec![list.clone()]),
+            ("array_min", vec![list.clone()]),
+            ("slice", vec![list.clone(), i.clone(), i.clone()]),
+            ("sequence", vec![i32t.clone(), i.clone()]),
+            ("sequence", vec![d.clone(), d.clone()]),
+            ("__to_json", vec![list.clone(), s.clone()]),
             ("json_parse", vec![s.clone()]),
             ("json_format", vec![DataType::Json]),
             ("__json_key", vec![DataType::Json]),

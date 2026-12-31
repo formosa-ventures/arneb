@@ -131,8 +131,18 @@ have several splits. Partitions removed before listing contribute no splits.
 Hive ACID (transactional) tables are rejected with a clear error rather than
 misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
-Complex column types (`array`, `map`, `struct`, `uniontype`) are skipped when the
+A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
 table is loaded.
+
+## Nested Columns
+
+`array`, `map` and `struct` columns of Parquet and ORC files can be queried. See
+[Struct Fields](../sql/expressions.md#struct-fields) and
+[ARRAY](../sql/expressions.md#array-constructor-and-any-all) for how to read the
+parts. The fields of a struct are matched to the table's by name, ignoring case,
+at every level: one that a file does not have is NULL, and one that the table
+does not have is not read. A `char(n)` inside a nested column is a `varchar`. A
+query reads all of a nested column, even if it uses one field.
 
 ## Iceberg Tables
 

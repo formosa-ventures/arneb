@@ -12,7 +12,7 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL, MySQL, ClickHouse and SQL Server.**
+PostgreSQL, MySQL, ClickHouse, SQL Server and Kafka.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -140,8 +140,8 @@ they are shuffled.
 
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
-`GROUPING`, arrays, `CAST`/`TRY_CAST` with Trino's strictness, and
-[95 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
+`GROUPING`, arrays, maps and structs with `UNNEST`, `CAST`/`TRY_CAST` with Trino's strictness, and
+[108 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
 
@@ -212,14 +212,19 @@ database in one statement*.
   where its collation compares exactly as Arneb does), plus aggregate and TopN
   pushdown and, off by default, joins between tables of one catalog. With
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
+  It also reads MariaDB, StarRocks and Doris.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
   with filter and aggregate pushdown.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
   parallel key-range reads and, where the database allows it, snapshot isolation.
+- **A read-only Kafka connector**: each topic is a table, read up to where it
+  ends when the query is planned.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
-  `CREATE TABLE` and `DROP TABLE` when turned on; S3, GCS and Azure through one storage layer.
+  `CREATE TABLE` and `DROP TABLE` when turned on; earlier snapshots with
+  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake tables; S3,
+  GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -384,7 +389,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka   (Arrow Flight)
 ```
 
 ```
@@ -393,7 +398,7 @@ crates/
 ├── sql-parser/      SQL → AST via sqlparser-rs                            Phase 1
 ├── catalog/         Catalog / schema / table provider traits              Phase 1
 ├── planner/         AST → LogicalPlan, optimizer, plan fragmenter         Phase 1–2
-├── execution/       Physical operators, 95 scalar functions, spill        Phase 1–2
+├── execution/       Physical operators, 108 scalar functions, spill        Phase 1–2
 ├── connectors/      Memory + file connectors, object stores, read_* files Phase 1, 3
 ├── protocol/        pgwire, pg_catalog, Trino REST protocol, agent API    Phase 1–3
 ├── scheduler/       Query state machine, node registry, admission         Phase 2–3
@@ -407,6 +412,7 @@ crates/
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
 ├── clickhouse/      Read-only ClickHouse catalogs                         Phase 3
 ├── sqlserver/       Read-only SQL Server catalogs                         Phase 3
+├── kafka/           Read-only Kafka catalogs (topics as tables)           Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)
 ├── arneb/           The embedding crate: no network listeners             Phase 3 (v0.3)
@@ -417,14 +423,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.8** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.9** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.8 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.9 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

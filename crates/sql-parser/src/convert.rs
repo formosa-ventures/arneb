@@ -221,6 +221,13 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             };
             let table_ref = match from_tables.into_iter().next() {
                 Some(twj) => match twj.relation {
+                    sp::TableFactor::Table {
+                        version: Some(_), ..
+                    } => {
+                        return Err(ParseError::InvalidSyntax(
+                            "DELETE takes no FOR VERSION / TIMESTAMP AS OF".to_string(),
+                        ))
+                    }
                     sp::TableFactor::Table { name, .. } => object_name_to_table_reference(&name)?,
                     _ => {
                         return Err(ParseError::UnsupportedFeature(
@@ -247,7 +254,7 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
         sp::Statement::CreateView(cv) => {
             check_view_options(&cv)?;
             let view_name = object_name_to_table_reference(&cv.name)?;
-            let sql = cv.query.to_string();
+            let sql = crate::table_version::to_sql((*cv.query).clone());
             let q = convert_query(*cv.query)?;
             Ok(ast::Statement::CreateView {
                 name: view_name,
@@ -1175,7 +1182,12 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 ast::Expr::Cast {
                     expr: Box::new(e),
                     length: varchar_length(&data_type),
-                    data_type: convert_data_type(data_type)?,
+                    data_type: match data_type {
+                        // Only here: no table can be created with JSON
+                        // columns.
+                        sp::DataType::JSON => DataType::Json,
+                        data_type => convert_data_type(data_type)?,
+                    },
                     span,
                 }
             };
@@ -2620,7 +2632,12 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
                 column_aliases,
             })
         }
-        sp::TableFactor::Table { name, alias, .. } => {
+        sp::TableFactor::Table {
+            name,
+            alias,
+            version,
+            ..
+        } => {
             let table_ref = object_name_to_table_reference(&name)?;
             let column_aliases = alias
                 .as_ref()
@@ -2630,6 +2647,10 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
             let alias_name = alias.map(|a| a.name.value);
             Ok(ast::TableFactor::Table {
                 name: table_ref,
+                version: version
+                    .map(convert_table_version)
+                    .transpose()?
+                    .map(Box::new),
                 alias: alias_name,
                 column_aliases,
             })
@@ -2684,14 +2705,81 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
                 column_aliases,
             })
         }
+        sp::TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_ordinality,
+            ..
+        } => convert_unnest(array_exprs, with_ordinality, alias),
+        // `LATERAL UNNEST(...)`: UNNEST is lateral without the word.
+        sp::TableFactor::Function {
+            name,
+            args,
+            with_ordinality,
+            alias,
+            ..
+        } if is_unnest(&name) => {
+            let arrays = args
+                .into_iter()
+                .map(|arg| match arg {
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(expr)) => Ok(expr),
+                    other => Err(ParseError::InvalidSyntax(format!(
+                        "UNNEST takes arrays and maps, not {other}"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?;
+            convert_unnest(arrays, with_ordinality, alias)
+        }
         _ => Err(ParseError::UnsupportedFeature(
             "unsupported table factor".to_string(),
         )),
     }
 }
 
+fn convert_table_version(version: sp::TableVersion) -> Result<ast::TableVersion, ParseError> {
+    match version {
+        sp::TableVersion::VersionAsOf(e) => Ok(ast::TableVersion::Version(convert_expr(e)?)),
+        sp::TableVersion::TimestampAsOf(e) => Ok(ast::TableVersion::Timestamp(convert_expr(e)?)),
+        _ => unreachable!("check_table_factor refused the others"),
+    }
+}
+
+fn is_unnest(name: &sp::ObjectName) -> bool {
+    matches!(
+        name.0.as_slice(),
+        [sp::ObjectNamePart::Identifier(ident)] if ident.value.eq_ignore_ascii_case("unnest")
+    )
+}
+
+/// `UNNEST(...)` as a FROM item.
+fn convert_unnest(
+    arrays: Vec<sp::Expr>,
+    with_ordinality: bool,
+    alias: Option<sp::TableAlias>,
+) -> Result<ast::TableFactor, ParseError> {
+    if arrays.is_empty() {
+        return Err(ParseError::InvalidSyntax(
+            "UNNEST needs an array or a map".to_string(),
+        ));
+    }
+    let column_aliases = alias
+        .as_ref()
+        .map(convert_table_alias_columns)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(ast::TableFactor::Unnest {
+        arrays: arrays
+            .into_iter()
+            .map(convert_expr)
+            .collect::<Result<_, _>>()?,
+        with_ordinality,
+        alias: alias.map(|a| a.name.value),
+        column_aliases,
+    })
+}
+
 /// `FROM 'path'`: a one-part name written as a single-quoted string.
-fn is_quoted_path(name: &sp::ObjectName) -> bool {
+pub(crate) fn is_quoted_path(name: &sp::ObjectName) -> bool {
     matches!(
         name.0.as_slice(),
         [sp::ObjectNamePart::Identifier(ident)] if ident.quote_style == Some('\'')

@@ -21,10 +21,12 @@ pub mod pushdown;
 pub mod remote_join;
 pub mod selectivity;
 pub mod topn;
+mod write_stages;
 
 pub use analyzer::{
     parse_hints, AnalysisPass, Analyzer, AnalyzerContext, Hint, HintSet, SqlDialect,
 };
+pub use arneb_catalog::TABLE_VERSION_PROPERTY;
 pub use cost::{
     estimate_row_width_bytes, estimated_bytes, estimated_cardinality, CatalogStats, Cost,
     DEFAULT_PLANNING_PARALLELISM, DEFAULT_TABLE_SIZE,
@@ -38,12 +40,15 @@ pub use fragment::{
 pub use optimizer::{LogicalOptimizer, LogicalRule};
 pub use plan::{
     map_array_contains, map_array_contains_ref, map_array_element, map_array_element_ref,
-    map_get_field, map_get_field_ref, null_extend, simple_column_projection_indices,
+    map_get_field, map_get_field_ref, null_extend, scan_name, simple_column_projection_indices,
     try_map_array_contains, try_map_array_contains_ref, try_map_array_element,
     try_map_array_element_ref, try_map_get_field, try_map_get_field_ref, DynamicFilterConsumer,
     DynamicFilterProducer, JoinCondition, LogicalPlan, NewView, PlanExpr, SortExpr, SrfKind,
     WindowFunctionDef,
 };
-pub use planner::{QueryPlanner, APPROX_DISTINCT_MAX_ERROR, APPROX_DISTINCT_MIN_ERROR};
+pub use planner::{
+    ConstantEvaluator, QueryPlanner, APPROX_DISTINCT_MAX_ERROR, APPROX_DISTINCT_MIN_ERROR,
+};
 pub use properties::ActualProperties;
 pub use selectivity::{selectivity, ColumnStatsLookup, EmptyLookup};
+pub use write_stages::write_in_stages;

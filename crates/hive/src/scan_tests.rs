@@ -1189,3 +1189,148 @@ async fn parquet_int96_timestamps_outside_the_range_of_nanoseconds() {
         );
     }
 }
+
+/// Columns of the table in `tests/fixtures/README.md`, read with
+/// other fields in another order and in wider types.
+fn trino_nested_columns() -> Vec<ColumnInfo> {
+    let list = |t: DataType| DataType::List(Box::new(t));
+    vec![
+        col("id", DataType::Int64),
+        col(
+            "s",
+            DataType::Struct(vec![
+                ("C".into(), list(DataType::Int64)),
+                ("added".into(), list(DataType::Utf8)),
+                ("a".into(), DataType::Int64),
+            ]),
+        ),
+        col(
+            "m",
+            DataType::Map(
+                Box::new(DataType::Utf8),
+                Box::new(DataType::Struct(vec![
+                    ("n".into(), DataType::Int32),
+                    ("v".into(), DataType::Int64),
+                ])),
+            ),
+        ),
+    ]
+}
+
+/// The rows as JSON, sorted.
+fn json_rows(batches: &[RecordBatch]) -> Vec<String> {
+    let mut json = arrow_json::WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+    for batch in batches {
+        json.write(batch).unwrap();
+    }
+    let json = String::from_utf8(json.into_inner()).unwrap();
+    let mut rows: Vec<_> = json.lines().map(str::to_string).collect();
+    rows.sort();
+    rows
+}
+
+async fn scan_batches(ds: &Arc<dyn DataSource>) -> Vec<RecordBatch> {
+    let mut batches = Vec::new();
+    for p in 0..ds.partition_count() {
+        let stream = ds.scan(&ScanContext::default(), p).await.unwrap();
+        batches.extend(collect_stream(stream).await.unwrap());
+    }
+    batches
+}
+
+#[tokio::test]
+async fn nested_columns_are_read_by_field_name() {
+    const FILE: &[u8] = include_bytes!("../tests/fixtures/trino_nested.orc");
+    let null_or = |null: bool, value: String| if null { "null".into() } else { value };
+    let mut expected: Vec<String> = (0..3000)
+        .map(|i| {
+            let a = null_or(i % 3 == 0, i.to_string());
+            let c = null_or(i % 11 == 0, format!("[{i},null]"));
+            let s = null_or(i % 7 == 0, format!(r#"{{"C":{c},"added":null,"a":{a}}}"#));
+            let m = match i % 4 {
+                0 => "null".to_string(),
+                1 => "{}".to_string(),
+                _ => format!(r#"{{"k":{{"n":null,"v":{i}}},"j":null}}"#),
+            };
+            format!(r#"{{"id":{i},"s":{s},"m":{m}}}"#)
+        })
+        .collect();
+    expected.sort();
+
+    // In splits that start and end inside the stripe.
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = ObjectPath::from("f.orc");
+    put(&store, "f.orc", FILE.to_vec()).await;
+    let columns = trino_nested_columns();
+    let fields: Vec<Field> = columns.iter().map(|c| Field::from(c.clone())).collect();
+    let schema = Arc::new(Schema::new(fields));
+    let mut batches = Vec::new();
+    for split_idx in 0..3 {
+        let stream = crate::orc::scan(crate::orc::OrcScan {
+            store: &store,
+            path: &path,
+            data_columns: &columns,
+            projection: &[0, 1, 2],
+            partition_values: &[],
+            output_schema: schema.clone(),
+            batch_size: 64,
+            split_idx,
+            splits_per_file: 3,
+        })
+        .await
+        .unwrap();
+        batches.extend(collect_stream(stream).await.unwrap());
+    }
+    assert_eq!(json_rows(&batches), expected);
+
+    // The same rows in Parquet, with the file's own types.
+    let mut file_columns = columns.clone();
+    file_columns[1].data_type = DataType::Struct(vec![
+        ("a".into(), DataType::Int32),
+        ("B".into(), DataType::Utf8),
+        ("c".into(), DataType::List(Box::new(DataType::Int32))),
+    ]);
+    file_columns[2].data_type = DataType::Map(
+        Box::new(DataType::Utf8),
+        Box::new(DataType::Struct(vec![("v".into(), DataType::Int32)])),
+    );
+    let t = Table::new();
+    t.put("w/orc/f", FILE.to_vec()).await;
+    let ds = t
+        .open("orc", orc_table("s3://lake/w/orc", file_columns))
+        .await;
+    let batches = scan_batches(&ds).await;
+    let mut parquet = Vec::new();
+    let schema = batches[0].schema();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut parquet, schema, None).unwrap();
+    for batch in &batches {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+    t.put("w/parquet/f", parquet).await;
+    let table = HiveTableProvider::new(
+        columns,
+        "s3://lake/w/parquet".to_string(),
+        PARQUET_INPUT.to_string(),
+    );
+    let ds = t.open("parquet", table).await;
+    assert_eq!(json_rows(&scan_batches(&ds).await), expected);
+}
+
+#[tokio::test]
+async fn orc_incompatible_type_in_a_struct_is_a_clear_error() {
+    const FILE: &[u8] = include_bytes!("../tests/fixtures/trino_nested.orc");
+    let t = Table::new();
+    t.put("w/nested/f", FILE.to_vec()).await;
+    let mut columns = trino_nested_columns();
+    columns[1].data_type = DataType::Struct(vec![("b".into(), DataType::Int64)]);
+    let ds = t
+        .open("nested", orc_table("s3://lake/w/nested", columns))
+        .await;
+    let err = try_scan_rows(&ds, ScanContext::default())
+        .await
+        .unwrap_err();
+    assert!(err.contains("column 's' has ORC type"), "{err}");
+}

@@ -55,7 +55,8 @@ metastore or a REST catalog, [object stores](/connectors/object-store), and
 and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
 aggregate, TopN and (off by default) join pushdown, and
 [ClickHouse](/connectors/clickhouse) and [SQL Server](/connectors/sqlserver)
-catalogs with filter pushdown — joined in one statement.
+catalogs with filter pushdown, and
+[Kafka](/connectors/kafka) topics — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -92,17 +93,18 @@ an audit record
 | Local files | Parquet, CSV, NDJSON | Registered as tables, or read directly by path. See [File Connector](/connectors/file), [Reading Files](/sql/files) |
 | S3, GCS, Azure | Parquet, CSV, NDJSON | S3-compatible stores (MinIO, RustFS, LocalStack) included. See [Object Store](/connectors/object-store) |
 | Hive Metastore | Parquet, ORC | HMS 4.x; partitioned tables read the partitions registered in HMS. See [Hive](/connectors/hive) |
-| Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot; `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
+| Iceberg (via HMS or a REST catalog) | Parquet | Current snapshot or [an earlier one](/connectors/iceberg#time-travel); `INSERT`, `CREATE TABLE` and `DROP TABLE` with a REST catalog, off by default. See [Iceberg](/connectors/iceberg) |
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | MariaDB, StarRocks, Apache Doris | Tables and views | Read-only, through the MySQL connector. See [MySQL](/connectors/mysql#mariadb-starrocks-and-doris) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
 | SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
+| Kafka | Topics | Read-only; text and JSON messages. See [Kafka](/connectors/kafka) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status
 
-The latest release is **v0.3.8** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
+The latest release is **v0.3.9** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

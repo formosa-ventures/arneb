@@ -155,11 +155,25 @@ create-then-insert that could leave an empty table behind.
 
 ### D9. Worker-side writes reuse the exchange
 
-A `TableWriter` plan node sits on top of the source stage and emits one row
-per file, which reaches the coordinator through the existing Flight exchange.
-`writes_data()` is true for it, so query retry leaves it alone. A worker that
-was declared lost may still write a file after cleanup; it is never
+The query is split into stages as ever. When the root stage only projects,
+filters or unions rows, that work moves into the stages below, and their tasks
+write: each sends one row per file, which reaches the coordinator through the
+existing Flight exchange. The task descriptor carries the write handle. There
+is no plan node for it, so no planner rule has to know about writes.
+
+Otherwise (a `LIMIT`, `VALUES`) the coordinator writes, as in the first version.
+
+Query retry still works. A run that is repeated gets a new directory, so files
+of the first run are never committed and can be deleted as a whole. A worker
+that was declared lost may still write a file after that; it is never
 committed.
+
+Rows are not redistributed by partition value: a partition gets up to one file
+per task.
+
+Two stages with the same plan each write files of their own (`SELECT * FROM t
+UNION ALL SELECT * FROM t`), so a stage that writes must never run once in the
+place of its copies. The commit refuses a file that is reported twice.
 
 ### D10. Partitioned tables
 

@@ -29,6 +29,7 @@ pilota = "0.13"
 
 [dev-dependencies]
 arneb-engine = { path = "../engine" }
+arrow-json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 tempfile = "3"
 arneb-sql-parser = { path = "../sql-parser" }

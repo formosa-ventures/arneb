@@ -21,7 +21,7 @@ use arneb_sql_parser::Span;
 use super::plan_expr_type;
 use crate::plan::PlanExpr;
 
-fn call(name: &str, args: Vec<PlanExpr>, span: Option<Span>) -> PlanExpr {
+pub(super) fn call(name: &str, args: Vec<PlanExpr>, span: Option<Span>) -> PlanExpr {
     PlanExpr::Function {
         name: name.to_string(),
         args,

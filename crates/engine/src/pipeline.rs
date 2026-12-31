@@ -12,7 +12,7 @@ use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
 use arneb_common::stack::{planning_step, step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{char_padded_value, ColumnInfo, DataType, ScalarValue, TableReference};
-use arneb_connectors::ConnectorRegistry;
+use arneb_connectors::{ConnectorRegistry, WrittenFile};
 use arneb_execution::{
     scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
 };
@@ -24,6 +24,8 @@ use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+
+use crate::remote_write::RemoteWrite;
 
 /// Trait for distributed query execution. Implemented by QueryCoordinator
 /// in the server crate and injected into the protocol handler.
@@ -153,6 +155,7 @@ pub fn query_planner<'a>(
 ) -> QueryPlanner<'a> {
     let distributed = executor.is_some_and(|e| e.has_workers());
     QueryPlanner::new(catalogs)
+        .with_constant_evaluator(arneb_execution::evaluate_constant)
         .with_distributed_execution(distributed)
         .with_distributed_dynamic_filters(
             distributed && executor.is_some_and(|e| e.dynamic_filtering()),
@@ -294,6 +297,19 @@ pub trait BatchSink: Send {
     /// the start (retry after a lost worker), so its rows will come again.
     fn reset(&mut self);
 
+    /// How a cluster can write the rows on its workers, if they go to files.
+    /// An executor that does so calls [`push_files`](Self::push_files)
+    /// instead of [`push`](Self::push), and asks again after a
+    /// [`reset`](Self::reset).
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        None
+    }
+
+    /// Takes the files that the tasks of a [`RemoteWrite`] have written.
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        let _ = files;
+    }
+
     /// Resolves once the sink can take another batch. The query waits on it
     /// after each [`push`](Self::push), so a sink that hands batches to a
     /// slower consumer holds the query back instead of buffering. Ready at
@@ -336,6 +352,15 @@ impl BatchSink for CharPaddingSink<'_> {
     fn reset(&mut self) {
         self.error = None;
         self.sink.reset();
+    }
+
+    fn remote_write(&mut self) -> Option<RemoteWrite> {
+        let write = self.sink.remote_write()?;
+        Some(write.with_char_columns(self.columns.clone()))
+    }
+
+    fn push_files(&mut self, files: Vec<WrittenFile>) {
+        self.sink.push_files(files);
     }
 
     fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
@@ -1763,7 +1788,8 @@ fn prune_scans(plan: &mut LogicalPlan, default_catalog: &str, registry: &Connect
 
     let mut counts = HashMap::<String, usize>::new();
     for scan in table_scans(plan) {
-        *counts.entry(scan.table.to_string()).or_default() += 1;
+        let key = arneb_planner::scan_name(scan.table, scan.properties);
+        *counts.entry(key).or_default() += 1;
     }
 
     // Expression subplans count towards sharing but retain scan-time filtering.
@@ -1772,7 +1798,8 @@ fn prune_scans(plan: &mut LogicalPlan, default_catalog: &str, registry: &Connect
         if let L::Filter { .. } = node {
             if let Some(scan) = pruning_scan_path(node) {
                 // The last source registered under a key serves all occurrences.
-                if counts.get(&scan.table.to_string()) != Some(&1) {
+                let key = arneb_planner::scan_name(scan.table, scan.properties);
+                if counts.get(&key) != Some(&1) {
                     continue;
                 }
 
@@ -1844,7 +1871,8 @@ async fn register_data_sources(
             let source = factory
                 .create_data_source(scan.table, scan.schema, scan.properties)
                 .await?;
-            ctx.register_data_source(scan.table.to_string(), source);
+            let key = arneb_planner::scan_name(scan.table, scan.properties);
+            ctx.register_data_source(key, source);
         }
     }
 

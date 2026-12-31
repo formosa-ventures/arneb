@@ -51,7 +51,7 @@ fn map(k: DataType, v: DataType) -> DataType {
     DataType::Map(Box::new(k), Box::new(v))
 }
 
-async fn connect() -> tokio_postgres::Client {
+pub(super) async fn connect() -> tokio_postgres::Client {
     use DataType::{Boolean, Date32, Float64, Int32, Int64, Utf8};
     let addr = row_type(&[
         ("City", Utf8),
@@ -158,7 +158,7 @@ async fn connect() -> tokio_postgres::Client {
 }
 
 /// The rows, each as its cells joined by `|`, NULL as `~`.
-async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
+pub(super) async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
     let messages = client
         .simple_query(sql)
         .await
@@ -177,7 +177,7 @@ async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<String> {
         .collect()
 }
 
-async fn error(client: &tokio_postgres::Client, sql: &str) -> String {
+pub(super) async fn error(client: &tokio_postgres::Client, sql: &str) -> String {
     let e = client.simple_query(sql).await.expect_err(sql);
     e.as_db_error().expect("db error").message().to_string()
 }
@@ -393,4 +393,278 @@ async fn maps_are_refused_as_keys() {
         .await,
         ["4"]
     );
+}
+
+/// Runs each query and compares its rows, in any order.
+pub(super) async fn check(c: &tokio_postgres::Client, cases: &[(&str, &[&str])]) {
+    for (sql, expected) in cases {
+        let mut got = rows(c, sql).await;
+        got.sort();
+        let mut expected: Vec<String> = expected.iter().map(|r| r.to_string()).collect();
+        expected.sort();
+        assert_eq!(got, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn unnest_in_from_makes_a_row_per_element() {
+    let c = connect().await;
+    let per_tag: &[&str] = &["1|a", "1|b", "4|~"];
+    check(
+        &c,
+        &[
+            (
+                "SELECT id, tag FROM t CROSS JOIN UNNEST(tags) AS u(tag)",
+                per_tag,
+            ),
+            ("SELECT id, tag FROM t, UNNEST(t.tags) AS u(tag)", per_tag),
+            (
+                "SELECT id, tag FROM t, LATERAL UNNEST(t.tags) AS u(tag)",
+                per_tag,
+            ),
+            (
+                "SELECT t.id, tag FROM t JOIN UNNEST(tags) AS u(tag) ON TRUE",
+                per_tag,
+            ),
+            // The default names, as in PostgreSQL.
+            ("SELECT id, unnest FROM t, UNNEST(tags)", per_tag),
+            ("SELECT id, unnest.unnest FROM t, UNNEST(tags)", per_tag),
+            ("SELECT id, tag FROM t, UNNEST(tags) tag", per_tag),
+            // Without a column: one row of its own.
+            ("SELECT * FROM UNNEST(ARRAY[3, 4]) AS u(x)", &["3", "4"]),
+            (
+                "SELECT id, x FROM t CROSS JOIN UNNEST(ARRAY[7, 8]) AS u(x) WHERE id < 3",
+                &["1|7", "1|8", "2|7", "2|8"],
+            ),
+            (
+                "SELECT id, x FROM t RIGHT JOIN UNNEST(ARRAY[4, 5]) AS u(x) ON id = x",
+                &["4|4", "~|5"],
+            ),
+            (
+                "SELECT x FROM UNNEST((SELECT array_agg(id) FROM t WHERE id > 2)) AS u(x)",
+                &["3", "4"],
+            ),
+            ("SELECT count(*) FROM t, UNNEST(tags)", &["3"]),
+            (
+                "SELECT count(*) FROM UNNEST(ARRAY[1, 2], ARRAY[1, 2, 3])",
+                &["3"],
+            ),
+            // Every row of UNNEST for `*`, and an array of arrays one level.
+            (
+                "SELECT * FROM (SELECT id, deep FROM t WHERE id = 1) s, UNNEST(deep) AS u(d)",
+                &["1|[[1,2],[3]]|{1,2}", "1|[[1,2],[3]]|{3}"],
+            ),
+            (
+                "SELECT id, x FROM t, UNNEST(deep) AS u(d), UNNEST(d) AS v(x)",
+                &["1|1", "1|2", "1|3"],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unnest_reads_several_arrays_maps_and_structs() {
+    let c = connect().await;
+    check(
+        &c,
+        &[
+            // The shorter argument ends in NULL.
+            (
+                "SELECT x, y FROM UNNEST(ARRAY[1, 2, 3], ARRAY['a']) AS u(x, y)",
+                &["1|a", "2|~", "3|~"],
+            ),
+            (
+                "SELECT id, sku, qty FROM t, UNNEST(items)",
+                &["1|s1|1", "1|s\"2|~", "4|~|~"],
+            ),
+            (
+                "SELECT id, u.s, q FROM t, UNNEST(items) AS u(s, q) WHERE q = 1",
+                &["1|s1|1"],
+            ),
+            (
+                "SELECT id, key, value FROM t, UNNEST(attrs)",
+                &["1|x|1", "1|y|2", "4|y|~", "4|x|4"],
+            ),
+            (
+                "SELECT id, k, sum(v) FROM t, UNNEST(attrs) AS u(k, v) WHERE k <> 'y' GROUP BY 1, 2",
+                &["1|x|1", "4|x|4"],
+            ),
+            (
+                "SELECT id, sku, k, tag FROM t, UNNEST(items, codes, tags) AS u(sku, qty, k, v, tag)",
+                &["1|s1|1|a", "1|s\"2|2|b", "4|~|2|~"],
+            ),
+            (
+                "SELECT map_keys(attrs), map_values(attrs) FROM t WHERE id < 4",
+                &["{x,y}|{1,2}", "{}|{}", "~|~"],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unnest_counts_its_rows_with_ordinality() {
+    let c = connect().await;
+    check(
+        &c,
+        &[
+            (
+                "SELECT id, tag, n FROM t, UNNEST(tags) WITH ORDINALITY AS u(tag, n)",
+                &["1|a|1", "1|b|2", "4|~|1"],
+            ),
+            (
+                "SELECT x, ordinality FROM UNNEST(ARRAY['p', 'q']) WITH ORDINALITY AS x",
+                &["p|1", "q|2"],
+            ),
+            (
+                "SELECT id, sku, n FROM t, UNNEST(items, ARRAY[1, 2, 3]) WITH ORDINALITY \
+                 AS u(sku, qty, y, n) WHERE id = 1",
+                &["1|s1|1", "1|s\"2|2", "1|~|3"],
+            ),
+            (
+                "SELECT id, n + 1 FROM t LEFT JOIN UNNEST(tags) WITH ORDINALITY AS u(tag, n) ON TRUE",
+                &["1|2", "1|3", "2|~", "3|~", "4|2"],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_left_join_keeps_rows_without_elements() {
+    let c = connect().await;
+    check(
+        &c,
+        &[
+            (
+                "SELECT id, tag FROM t LEFT JOIN UNNEST(tags) AS u(tag) ON TRUE",
+                &["1|a", "1|b", "2|~", "3|~", "4|~"],
+            ),
+            (
+                "SELECT id, k, v, sku FROM t LEFT JOIN UNNEST(attrs, items) AS u(k, v, sku, qty) ON TRUE",
+                &["1|x|1|s1", "1|y|2|s\"2", "2|~|~|~", "3|~|~|~", "4|y|~|~", "4|x|4|~"],
+            ),
+            // A filter on the left table, and one on the elements.
+            (
+                "SELECT id, tag FROM t LEFT JOIN UNNEST(tags) AS u(tag) ON TRUE WHERE id >= 3",
+                &["3|~", "4|~"],
+            ),
+            (
+                "SELECT id FROM t LEFT JOIN UNNEST(tags) AS u(tag) ON TRUE WHERE tag IS NULL",
+                &["2", "3", "4"],
+            ),
+            (
+                "SELECT count(*) FROM t LEFT JOIN UNNEST(tags) ON TRUE",
+                &["5"],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unnest_joins_with_other_tables() {
+    let c = connect().await;
+    check(
+        &c,
+        &[
+            (
+                "SELECT t.id, tag FROM t JOIN UNNEST(tags) AS u(tag) ON tag = 'b'",
+                &["1|b"],
+            ),
+            (
+                "SELECT t.id, k, o.id FROM t, UNNEST(attrs) AS u(k, v) JOIN t o ON o.id = u.v",
+                &["1|x|1", "1|y|2", "4|x|4"],
+            ),
+            (
+                "SELECT t.id, k, o.id FROM t, UNNEST(attrs) AS u(k, v) LEFT JOIN t o ON o.id = u.v",
+                &["1|x|1", "1|y|2", "4|x|4", "4|y|~"],
+            ),
+            (
+                "SELECT a.id, b.id, k FROM t a JOIN t b ON a.id = b.id CROSS JOIN UNNEST(b.attrs) AS u(k, v) \
+                 WHERE a.id = 1 AND v > 1",
+                &["1|1|y"],
+            ),
+            (
+                "SELECT id FROM t WHERE id IN (SELECT v FROM t, UNNEST(attrs) AS u(k, v))",
+                &["1", "2", "4"],
+            ),
+            (
+                "SELECT id, row_number() OVER (PARTITION BY id ORDER BY tag DESC) FROM t, UNNEST(tags) AS u(tag)",
+                &["1|1", "1|2", "4|1"],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A filter on the table runs before its arrays are unnested; one on the
+/// elements, or one that can fail on a row, after.
+#[tokio::test]
+async fn filters_on_the_table_go_below_unnest() {
+    let c = connect().await;
+    for (from, predicate, below) in [
+        ("t, UNNEST(tags) AS u(x)", "id = 1", true),
+        ("t LEFT JOIN UNNEST(tags) AS u(x) ON TRUE", "id = 1", true),
+        // Through the projection that makes a column of each field.
+        ("t, UNNEST(items) AS u(x, y)", "id = 1", true),
+        ("t, UNNEST(tags) AS u(x)", "x = 'a'", false),
+        ("t, UNNEST(tags) AS u(x)", "10 / id = 1", false),
+        ("t, UNNEST(tags) AS u(x)", "id > random()", false),
+    ] {
+        let plan = rows(
+            &c,
+            &format!("EXPLAIN SELECT id, x FROM {from} WHERE {predicate}"),
+        )
+        .await
+        .join("\n");
+        let unnest = plan.find("ProjectSet").expect("a ProjectSet");
+        let filter = plan.find("Filter").expect("a Filter");
+        assert_eq!(filter > unnest, below, "{from} WHERE {predicate}\n{plan}");
+    }
+}
+
+#[tokio::test]
+async fn unnest_refuses_what_it_cannot_do() {
+    let c = connect().await;
+    for (sql, expected) in [
+        (
+            "SELECT * FROM t LEFT JOIN UNNEST(tags) AS u(tag) ON tag = 'a'",
+            "LEFT JOIN UNNEST(...) takes ON TRUE only",
+        ),
+        (
+            "SELECT * FROM t RIGHT JOIN UNNEST(tags) AS u(tag) ON TRUE",
+            "RIGHT and FULL JOIN UNNEST(...) are not supported",
+        ),
+        (
+            "SELECT * FROM t JOIN UNNEST(tags) AS u(id) USING (id)",
+            "USING is not supported",
+        ),
+        (
+            "SELECT * FROM t, UNNEST(attrs) AS u(k, v) RIGHT JOIN t o ON o.id = v",
+            "RIGHT and FULL JOIN after an UNNEST",
+        ),
+        (
+            "SELECT * FROM t, UNNEST(id)",
+            "function unnest(Int64) does not exist: unnest takes arrays and maps",
+        ),
+        (
+            "SELECT * FROM UNNEST(NULL)",
+            "could not determine the type of the argument of unnest()",
+        ),
+        (
+            "SELECT * FROM t, UNNEST(attrs) AS u(k)",
+            "Column alias list has 1 entries but 'u' has 2 columns available",
+        ),
+        (
+            "SELECT * FROM t, UNNEST(tags) WITH OFFSET",
+            "WITH ORDINALITY",
+        ),
+        ("SELECT * FROM UNNEST(tags), t", "tags"),
+        ("SELECT unnest_outer(tags) FROM t", "unnest_outer"),
+    ] {
+        let message = error(&c, sql).await;
+        assert!(message.contains(expected), "{sql}: {message}");
+    }
 }

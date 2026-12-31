@@ -325,11 +325,38 @@ It works for tables in a Hive Metastore and in a REST catalog.
 - **Not for views and `WITH` queries**, nor for the tables of other connectors.
   These are refused. A view's own query may use the clause.
 
-Arneb does not have the metadata tables that list snapshots yet. In Trino:
+[Metadata tables](#metadata-tables) list the snapshots, tags and branches there
+are.
+
+## Metadata Tables
+
+The name of a table with a suffix is a table about its snapshots. The quotes are
+needed:
 
 ```sql
-SELECT snapshot_id, committed_at, operation FROM "orders$snapshots" ORDER BY committed_at;
+SELECT snapshot_id, committed_at, operation
+FROM lake.sales."orders$snapshots"
+ORDER BY committed_at DESC;
 ```
+
+| Table | Rows | Columns |
+|-------|------|---------|
+| `"orders$snapshots"` | Every snapshot that has not expired | `committed_at`, `snapshot_id`, `parent_id`, `operation`, `manifest_list`, `summary` (a map) |
+| `"orders$history"` | Which snapshot was current, and since when | `made_current_at`, `snapshot_id`, `parent_id`, `is_current_ancestor` |
+| `"orders$refs"` | Tags and branches | `name`, `type`, `snapshot_id`, `max_reference_age_in_ms`, `min_snapshots_to_keep`, `max_snapshot_age_in_ms` |
+
+The `summary` says what a snapshot changed, as in `summary['added-records']`.
+
+Names and contents are Trino's. Trino has more of these tables, such as `$files`
+and `$partitions`.
+
+- They read the table's metadata file only, so they are fast on tables of any
+  size.
+- They are not listed by `SHOW TABLES` or `information_schema`, and cannot be
+  written to or read at a past version.
+- With access rules, a user needs `SELECT` on the table and on the name with the
+  suffix. A rule for `orders` alone does not cover `orders$snapshots`; one for
+  `orders(\$.*)?` covers both.
 
 ## Schema Evolution
 
@@ -393,7 +420,8 @@ filters on a field do not skip files. See
 | `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
 | `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
-| Metadata tables (`"orders$snapshots"`) | ❌ Planned follow-up |
+| Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |
+| Other metadata tables (`$files`, `$partitions`, ...) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
 
 ### File pruning

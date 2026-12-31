@@ -74,13 +74,27 @@ fn build_query_message(sql: &str) -> Vec<u8> {
     msg
 }
 
+/// Everything the server sends until it is ready for the next query.
 async fn read_response(stream: &mut TcpStream) -> Vec<u8> {
-    let mut buf = vec![0u8; 8192];
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    match tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await {
-        Ok(Ok(n)) => buf[..n].to_vec(),
-        _ => Vec::new(),
-    }
+    let read = async {
+        let mut response = Vec::new();
+        loop {
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).await.unwrap();
+            let len = i32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            stream.read_exact(&mut body).await.unwrap();
+            response.extend_from_slice(&header);
+            response.extend_from_slice(&body);
+            if header[0] == b'Z' {
+                return response;
+            }
+        }
+    };
+    // Only a server that hangs takes this long.
+    tokio::time::timeout(std::time::Duration::from_secs(60), read)
+        .await
+        .expect("no ReadyForQuery from the server")
 }
 
 fn response_contains_message_type(data: &[u8], msg_type: u8) -> bool {

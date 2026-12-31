@@ -219,6 +219,29 @@ async fn serves_namespaces_and_tables() {
     assert_eq!(server.seen().len(), asked);
 }
 
+/// Access rules see the table that a metadata table is about.
+#[tokio::test]
+async fn metadata_tables_are_found_under_the_name_of_their_table() {
+    let server = Running::start(|_| None).await;
+    let (catalog, _) = server.catalog(server.config()).await;
+    let snapshots = lookup(&catalog, "orders$snapshots").await.unwrap();
+    let table = snapshots.found().unwrap();
+    assert_eq!(table.schema()[1].name, "snapshot_id");
+    assert_eq!(
+        table.canonical_name(),
+        Some(("sales".to_string(), "orders".to_string()))
+    );
+    for name in ["orders$nope", "nope$snapshots"] {
+        let found = lookup(&catalog, name).await.unwrap();
+        assert!(matches!(found, TableLookup::Missing), "{name}");
+    }
+    let sales = catalog.try_schema("sales").await.unwrap().unwrap();
+    let denied = sales
+        .table_if_allowed("orders$refs", &|_, table| table != "orders")
+        .await;
+    assert!(matches!(denied.unwrap(), TableLookup::Denied));
+}
+
 /// The server answers to `SALES` and `Orders`; access rules are checked on
 /// stored names, so these must not resolve.
 #[tokio::test]

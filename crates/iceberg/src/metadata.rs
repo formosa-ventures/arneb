@@ -330,21 +330,33 @@ pub struct Snapshot {
     /// ID of the table's schema when the snapshot was made (optional in v1).
     #[serde(rename = "schema-id")]
     pub schema_id: Option<i32>,
+    /// The snapshot this one was made from.
+    #[serde(rename = "parent-snapshot-id")]
+    pub parent_snapshot_id: Option<i64>,
+    /// When it was made, in milliseconds since the epoch.
+    #[serde(rename = "timestamp-ms")]
+    pub timestamp_ms: Option<i64>,
 }
 
 /// An entry of the snapshot log: which snapshot was current from when on.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct LogEntry {
-    timestamp_ms: i64,
-    snapshot_id: i64,
+pub(crate) struct LogEntry {
+    pub(crate) timestamp_ms: i64,
+    pub(crate) snapshot_id: i64,
 }
 
 /// A branch or tag.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct SnapshotRef {
-    snapshot_id: i64,
+pub(crate) struct SnapshotRef {
+    pub(crate) snapshot_id: i64,
+    /// `branch` or `tag`.
+    #[serde(rename = "type", default)]
+    pub(crate) kind: String,
+    pub(crate) min_snapshots_to_keep: Option<i32>,
+    pub(crate) max_snapshot_age_ms: Option<i64>,
+    pub(crate) max_ref_age_ms: Option<i64>,
 }
 
 impl Snapshot {
@@ -373,7 +385,7 @@ pub struct TableMetadata {
     pub current_schema: IcebergSchema,
     /// Every schema the table has had, as far as the metadata lists them.
     schemas: Vec<IcebergSchema>,
-    snapshot_log: Vec<LogEntry>,
+    pub(crate) snapshot_log: Vec<LogEntry>,
     refs: HashMap<String, SnapshotRef>,
     /// All snapshots still referenced by the metadata.
     pub snapshots: Vec<Snapshot>,
@@ -552,16 +564,37 @@ impl TableMetadata {
         Ok(self)
     }
 
+    /// The branches and tags, by name.
+    pub(crate) fn refs(&self) -> Vec<(String, SnapshotRef)> {
+        let mut refs = self.refs.clone();
+        // Older metadata has no refs. The main branch is always there.
+        if let (false, Some(snapshot_id)) = (refs.contains_key("main"), self.current_snapshot_id) {
+            let main = SnapshotRef {
+                snapshot_id,
+                kind: "branch".to_string(),
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            };
+            refs.insert("main".to_string(), main);
+        }
+        let mut refs: Vec<_> = refs.into_iter().collect();
+        refs.sort_by(|a, b| a.0.cmp(&b.0));
+        refs
+    }
+
     /// The snapshot `version` stands for; `Err` says why there is none.
     pub fn snapshot_at(&self, version: &TableVersion) -> Result<&Snapshot, String> {
         let id = match version {
             TableVersion::Id(id) => *id,
-            TableVersion::Name(name) => match (self.refs.get(name), self.current_snapshot_id) {
-                (Some(r), _) => r.snapshot_id,
-                // Older metadata has no refs. The main branch is always there.
-                (None, Some(current)) if name == "main" => current,
-                _ => return Err(format!("no tag or branch '{name}'")),
-            },
+            TableVersion::Name(name) => {
+                let refs = self.refs();
+                let found = refs.iter().find(|(n, _)| n == name);
+                found
+                    .ok_or_else(|| format!("no tag or branch '{name}'"))?
+                    .1
+                    .snapshot_id
+            }
             TableVersion::Timestamp(micros) => {
                 let millis = micros.div_euclid(1000);
                 let last = self

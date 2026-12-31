@@ -115,6 +115,9 @@ impl FilesFormat {
             },
             "csv" => CsvOptions::from_request(request).map(Self::Csv),
             "json" => JsonOptions::from_request(request).map(Self::Json),
+            "delta" => Err(CatalogError::Files(
+                "read_delta: Delta Lake tables can only be read on a server".to_string(),
+            )),
             other => Err(CatalogError::Files(format!(
                 "cannot read {other} files; read_parquet, read_csv and read_json can"
             ))),

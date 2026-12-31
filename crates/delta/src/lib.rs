@@ -7,7 +7,8 @@
 //! Iceberg's, with partition values, column mapping and deletion vectors
 //! applied by [`DeltaDataSource`].
 //!
-//! A table is its directory ([`DeltaTable`]). The version a query reads is
+//! A table is its directory ([`DeltaTable`]), named in a configuration file, a
+//! Hive Metastore ([`DeltaTables`]) or a query ([`DeltaFilesResolver`]). The version a query reads is
 //! chosen when it is planned and travels in the plan, so every node reads the
 //! same files.
 //!
@@ -15,10 +16,12 @@
 //! error naming the feature, never wrong rows.
 
 mod datasource;
+mod files;
 mod prune;
 mod schema;
 mod snapshot;
 mod table;
 
 pub use datasource::DeltaDataSource;
+pub use files::{DeltaConnectorFactory, DeltaFilesResolver, DELTA_CATALOG};
 pub use table::{DeltaTable, DeltaTableProvider, DeltaTables};

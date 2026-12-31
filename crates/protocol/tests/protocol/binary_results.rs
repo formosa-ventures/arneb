@@ -270,11 +270,13 @@ async fn unqualified_pg_class_reports_missing_column() {
 }
 
 #[tokio::test]
-async fn unqualified_pg_class_insert_reports_missing_table() {
+async fn unqualified_pg_class_insert_rejects_snapshot_writes() {
     let client = connect(pg_server().await).await;
     let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
 
-    crate::support::assert_query_error(&client, sql, "table not found").await;
+    let err = client.simple_query(sql).await.unwrap_err();
+
+    assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
 
     let row = single_row(&client, "SELECT count(*) FROM nation").await;
 

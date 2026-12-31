@@ -808,10 +808,28 @@ fn not_found_unless_unreachable(
 
 impl HiveSchemaProvider {
     async fn load(&self, name: &str, allowed: TableGate<'_>) -> Result<TableLookup, CatalogError> {
+        let mut name = name;
+        let mut iceberg = None;
+        // `"orders$snapshots"`, if `orders` is an Iceberg table.
+        if let Some((table, which)) = arneb_iceberg::MetadataTable::split(name) {
+            match self.client.get_table(&self.database, table).await {
+                Ok(meta) if arneb_iceberg::is_iceberg_table(&meta.parameters) => {
+                    name = table;
+                    iceberg = Some((meta, which));
+                }
+                Err(e @ ConnectorError::ConnectionFailed(_)) => {
+                    return Err(CatalogError::Unavailable(e.to_string()))
+                }
+                _ => {}
+            }
+        }
         let qualified = format!("{}.{}", self.database, name);
-        let mut meta = match self.client.get_table(&self.database, name).await {
-            Ok(meta) => meta,
-            Err(e) => return not_found_unless_unreachable(e, &qualified),
+        let (mut meta, metadata_table) = match iceberg {
+            Some((meta, which)) => (meta, Some(which)),
+            None => match self.client.get_table(&self.database, name).await {
+                Ok(meta) => (meta, None),
+                Err(e) => return not_found_unless_unreachable(e, &qualified),
+            },
         };
         if !allowed(&meta.db_name, &meta.table_name) {
             return Ok(TableLookup::Denied);
@@ -827,10 +845,10 @@ impl HiveSchemaProvider {
             )
             .await
             {
-                Ok(p) => Ok(TableLookup::Found(Arc::new(p.with_canonical_name(
-                    meta.db_name.clone(),
-                    meta.table_name.clone(),
-                )))),
+                Ok(p) => Ok(TableLookup::Found(
+                    p.with_canonical_name(meta.db_name.clone(), meta.table_name.clone())
+                        .or_metadata_table(metadata_table),
+                )),
                 Err(e) => {
                     warn!("failed to load Iceberg table '{qualified}': {e}");
                     Ok(TableLookup::Missing)
@@ -839,7 +857,7 @@ impl HiveSchemaProvider {
         }
         // Likewise for Delta tables, whose log says which files are live.
         if let Some(location) = &meta.delta_location {
-            let name = (meta.db_name.clone(), meta.table_name.clone());
+            let name = Some((meta.db_name.clone(), meta.table_name.clone()));
             return match self.delta.provider(location, name).await {
                 Ok(table) => Ok(TableLookup::Found(table)),
                 Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),

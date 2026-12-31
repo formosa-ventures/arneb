@@ -138,6 +138,10 @@ SELECT id FROM files WHERE checksum = X'9f86d081';
   `MIN` and `MAX`.
 - A quoted string is not converted: `checksum = 'abc'` is an error. Write
   `CAST('abc' AS VARBINARY)`, the bytes of the text in UTF-8.
+- `||`, `LENGTH`, `SUBSTRING`, `REVERSE`, `LPAD` and `RPAD` work on the bytes:
+  `X'ff' || X'fe'` is `X'fffe'`. Any other string function, and `||` with a
+  string, reads the value as UTF-8 text. Bytes that are not UTF-8 are an error
+  there.
 
 ## Logical Operators
 

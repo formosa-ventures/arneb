@@ -437,19 +437,11 @@ fn scalar_canonical_bytes(value: &ScalarValue) -> Vec<u8> {
     out
 }
 
-/// Dedupes a Vec<ScalarValue> in place, preserving the first occurrence.
-///
-/// O(n²) for tiny n; acceptable here because per-partition DF inputs are
-/// bounded by `DEFAULT_MAX_DISTINCT_VALUES` (20K) and the cost is dwarfed
-/// by the build phase itself.
 /// Removes duplicate values, keeping each value's first occurrence.
 ///
-/// Keys on the same canonical bytes the bloom filter hashes, so it is linear
-/// in the number of values. The previous pairwise scan was quadratic, which
-/// stalled the coordinator merge for hundreds of thousands of values. Values
-/// that compare equal always share canonical bytes, so nothing equal survives
-/// twice; the only values merged that `PartialEq` keeps apart are bit-identical
-/// NaNs, which is harmless for a filter domain.
+/// Uses the same canonical bytes as the bloom filter. This also merges NaNs
+/// regardless of sign or payload, which is harmless for a filter domain
+/// because NaN never matches a join key.
 fn dedupe_in_place(v: &mut Vec<ScalarValue>) {
     let mut seen = std::collections::HashSet::with_capacity(v.len());
     v.retain(|value| seen.insert(scalar_canonical_bytes(value)));

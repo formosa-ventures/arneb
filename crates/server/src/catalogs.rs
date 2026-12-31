@@ -620,19 +620,22 @@ impl LiveCatalogs {
         let hms_client = arneb_hive::catalog::HmsClient::new(metastore_uri)
             .await
             .map_err(|e| CatalogBuildError::Unreachable(format!("{metastore_uri}: {e}")))?;
-        let provider = Arc::new(arneb_hive::catalog::HiveCatalogProvider::new(
-            Arc::new(hms_client),
-            storage,
-        ));
-        let connector = Arc::new(provider.connector_factory());
+        let hms_client = Arc::new(hms_client);
+        let provider =
+            arneb_hive::catalog::HiveCatalogProvider::new(Arc::clone(&hms_client), storage);
+        let mut connector = provider.connector_factory();
+        if spec.writes_enabled() {
+            connector = connector.with_writes(hms_client);
+        }
         tracing::info!(
             catalog = %spec.name,
             metastore = %metastore_uri,
+            writes_enabled = spec.writes_enabled(),
             "connected to hive metastore"
         );
         Ok(BuiltCatalog {
-            provider,
-            connector,
+            provider: Arc::new(provider),
+            connector: Arc::new(connector),
         })
     }
 
@@ -3666,7 +3669,11 @@ mod tests {
         let hive_writes = spec(serde_json::json!({
             "name": "h", "type": "hive", "metastore_uri": "h:9083", "writes_enabled": true
         }));
-        let e = validate_spec(&hive_writes).unwrap_err();
+        assert_eq!(validate_spec(&hive_writes), Ok(()));
+        let mysql_writes = spec(serde_json::json!({
+            "name": "m", "type": "mysql", "connection_url": "mysql://u@h/", "writes_enabled": true
+        }));
+        let e = validate_spec(&mysql_writes).unwrap_err();
         assert!(e.contains("writes_enabled"), "{e}");
         let shown = redacted_spec(&ok);
         assert_eq!(shown["uri"], "https://catalog.example.com/api");

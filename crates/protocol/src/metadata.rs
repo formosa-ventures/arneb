@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
+use arneb_common::error::{ArnebError, PlanError};
 use arneb_common::pg_oid;
 use arneb_common::types::DataType;
 use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
@@ -28,9 +29,7 @@ pub(crate) type MetadataResult = Result<MetadataResponse, String>;
 pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
     let lower = sql.trim().to_lowercase();
 
-    // Transactions: every statement is read-only and autocommitted, so
-    // drivers that wrap statements in a transaction (psycopg2, SQLAlchemy,
-    // dbt) get the tag they expect and nothing else happens.
+    // Statements autocommit. Acknowledge transaction wrappers from drivers.
     if let Some(tag) = transaction_tag(&lower) {
         return Some(command_ok(tag));
     }
@@ -49,12 +48,24 @@ pub(crate) fn try_handle_metadata(sql: &str) -> Option<MetadataResult> {
     None
 }
 
-/// Preserve whole-table fallbacks for clients that use unsupported SQL.
-pub(crate) async fn fixed_catalog(
+/// Only parse errors and invalid or unsupported expressions qualify for
+/// the fixed result selected by [`crate::pg_catalog::catalog_read`].
+pub(crate) async fn catalog_fallback(
     read: &crate::pg_catalog::CatalogRead,
+    error: &ArnebError,
     catalog_manager: &CatalogManager,
 ) -> Option<MetadataResult> {
     use crate::pg_catalog::CatalogFallback;
+
+    if !matches!(
+        error,
+        ArnebError::Parse(_)
+            | ArnebError::Plan(
+                PlanError::UnsupportedExpression { .. } | PlanError::InvalidExpression { .. }
+            )
+    ) {
+        return None;
+    }
 
     Some(match read.fallback {
         CatalogFallback::PgType => handle_pg_type(),

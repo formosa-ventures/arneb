@@ -814,6 +814,9 @@ accepted on any function name.
 | `PG_GET_USERBYID(role_oid)` | `arneb`, the role that owns every object. `unknown (OID=n)` for any other oid. |
 | `VERSION()` | A `varchar` starting with `PostgreSQL` and the version reported by `SHOW server_version`, followed by the platform and Arneb version. |
 | `PG_TABLE_IS_VISIBLE(oid)` | `true` |
+| `PG_GET_PARTKEYDEF(oid)` | `NULL`, as the catalog exposes no PostgreSQL partition keys. `pg_class.relpartbound` is also `NULL`. |
+| `PG_TABLE_SIZE(oid)` | `NULL` of type `bigint`. Arneb has no PostgreSQL storage size for these tables, so psql leaves the size blank in `\dt+`. |
+| `PG_SIZE_PRETTY(bytes)` | Formats a `bigint` byte count using PostgreSQL 14 units from bytes to TB. For example, `10240` returns `10 kB`. |
 | `PG_IS_OTHER_TEMP_SCHEMA(oid)` | `false` |
 | `OBJ_DESCRIPTION(oid[, catalog])`, `COL_DESCRIPTION(oid, column)` | `NULL`, because Arneb stores no comments. |
 | `CURRENT_SCHEMAS(include_implicit)` | The session's search path as a `varchar` array, with `pg_catalog` first when the argument is true: `{pg_catalog,default}` and `{default}` for the default schema. |

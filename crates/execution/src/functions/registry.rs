@@ -436,6 +436,9 @@ mod tests {
             ("col_description", vec![i.clone(), i32t.clone()]),
             ("pg_get_constraintdef", vec![i.clone(), DataType::Boolean]),
             ("pg_get_expr", vec![s.clone(), i.clone(), DataType::Boolean]),
+            ("pg_get_partkeydef", vec![i.clone()]),
+            ("pg_table_size", vec![i.clone()]),
+            ("pg_size_pretty", vec![i.clone()]),
             (
                 "pg_get_indexdef",
                 vec![i.clone(), i32t.clone(), DataType::Boolean],

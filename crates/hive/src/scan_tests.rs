@@ -15,6 +15,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
+use arneb_catalog::TableProvider;
 use arneb_common::stream::collect_stream;
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue, TableReference};
 use arneb_common::{BloomFilter, Domain};
@@ -26,7 +27,8 @@ use arneb_sql_parser::ast::BinaryOp;
 
 use crate::catalog::HiveTableProvider;
 use crate::datasource::{props, HiveConnectorFactory, HivePartition};
-use arneb_catalog::TableProvider;
+
+mod pruning;
 
 const ORC_INPUT: &str = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat";
 const ORC_SERDE: &str = "org.apache.hadoop.hive.ql.io.orc.OrcSerde";

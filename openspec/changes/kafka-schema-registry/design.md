@@ -42,6 +42,12 @@ numbers; the writer's schema says which of its message types a message is, and i
 compared with the latest once, so that a type that changed is an error rather
 than a damaged message.
 
+The registry allows any change between number types with the same encoding, also from
+`int64` to `int32`. Generated code cuts a number off that does not fit, and reads -1 as
+a large unsigned number. In a query nobody would see that, so such a number is an error.
+It is decoded as the type it was written with, since the bytes alone do not tell -1 from
+the largest `uint64`.
+
 Registries know some files without a reference (`google/type`, `confluent`), so
 the connector brings a copy of them.
 

@@ -29,6 +29,11 @@ otherwise.
 - **WHEN** a message is of another type than the schema's first
 - **THEN** a query of the decoded columns fails with an error that names both types
 
+#### Scenario: A number that does not fit the latest type
+- **WHEN** a field was `int64` and is `int32` in the latest schema
+- **THEN** older messages whose number fits have it in the column
+- **AND** a query that reads a number that does not fit fails with an error that names the offset and the field
+
 ### Requirement: Messages that cannot be decoded
 A message that is not what its schema says SHALL have NULL in these columns and
 true in `_message_corrupt` (`_key_corrupt` for the key). A query that uses them

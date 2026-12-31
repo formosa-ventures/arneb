@@ -1008,3 +1008,35 @@ async fn protobuf_fields_are_columns() {
         "{error}"
     );
 }
+
+/// The registry lets `int64` become `int32`. A number that does not fit is an
+/// error, not another number.
+#[tokio::test(flavor = "multi_thread")]
+async fn protobuf_numbers_must_fit_the_latest_type() {
+    let (url, schemas) = require_registry!();
+    let mut p = Producer::connect(&url).await;
+    let topic = unique("protobuf-narrow");
+    p.create(&topic, 1, &[]).await;
+    let mut ids = Vec::new();
+    for kind in ["int64", "int32"] {
+        let text = format!("syntax = \"proto3\"; message M {{ {kind} id = 1; }}");
+        let body = serde_json::json!({"schemaType": "PROTOBUF", "schema": text});
+        ids.push(schemas.register(&format!("{topic}-value"), body).await);
+    }
+    let write = |number: &[u8]| {
+        let body = [&[0, 0x08], number].concat();
+        message(DAY, None, Some(&framed(ids[0], &body)))
+    };
+    p.send(&topic, 0, &[write(&[7])]).await;
+    let e = with_registry(&url, &schemas).await;
+    let select = format!("SELECT id, _message_corrupt FROM \"{topic}\"");
+    assert_eq!(e.run(&select).await, ["7|false"]);
+    // 5,000,000,000
+    p.send(&topic, 0, &[write(&[0x80, 0xe4, 0x97, 0xd0, 0x12])])
+        .await;
+    let error = e.try_run(&select).await.unwrap_err();
+    assert!(
+        error.contains("offset 1") && error.contains("5000000000 in field 'M.id'"),
+        "{error}"
+    );
+}

@@ -172,6 +172,10 @@ field "not set" and the default are the same bytes, so it is `0`, `false`, an
 empty text or an empty array. A message type that contains itself, or has no
 fields, has no column.
 
+If a field has another number type in the latest schema, older messages are read
+as long as their numbers fit it. One that does not, such as 5000000000 written as
+`int64` and read as `int32`, is an error.
+
 Schemas with `syntax = "proto2"` or `"proto3"` are read. One with an `edition` is
 an error.
 
@@ -183,10 +187,12 @@ query goes on. A tombstone has NULL columns too but is not corrupt.
 
 A query that uses these columns **fails**, and names the offset, when
 
-- the registry does not know the ID in a message, or does not answer, or
+- the registry does not know the ID in a message, or does not answer,
 - the message has a schema that cannot be read as the latest one, such as that
   of another record or message type. A topic with several types of messages can only be
-  read without these columns.
+  read without these columns, or
+- a number in the message does not fit the type that the latest schema gives its
+  field.
 
 Every node asks the registry for the schemas that it finds in the messages, and
 keeps them, since the schema of an ID never changes. As the coordinator needs the

@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arneb_common::types::{DataType, TimeUnit};
@@ -120,21 +121,55 @@ impl FileResolver for Imports {
     }
 }
 
+/// Fails if brackets in `text` are nested more than [`MAX_DEPTH`] deep. Those
+/// in comments and texts are not brackets, and could hide others. In options,
+/// `<` can stand for `{`.
+fn check_nesting(text: &str) -> Result<(), String> {
+    let mut depth = 0usize;
+    let mut rest = text.as_bytes();
+    let line = |rest: &[u8]| rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+    while let [byte, after @ ..] = rest {
+        rest = after;
+        match byte {
+            b'{' | b'<' => depth += 1,
+            b'}' | b'>' => depth = depth.saturating_sub(1),
+            b'#' => rest = &rest[line(rest)..],
+            b'/' if rest.first() == Some(&b'/') => rest = &rest[line(rest)..],
+            b'/' if rest.first() == Some(&b'*') => {
+                rest = &rest[1..];
+                let end = rest.windows(2).position(|w| w == b"*/");
+                let end = end.ok_or("the Protobuf schema has a comment without an end")?;
+                if rest[..=end].windows(2).any(|w| w == b"/*") {
+                    return Err("the Protobuf schema has a comment in a comment".into());
+                }
+                rest = &rest[end + 2..];
+            }
+            b'"' | b'\'' => {
+                // Up to the same quote, or the end of the line.
+                while let [next, after @ ..] = rest {
+                    rest = match (next, after) {
+                        (b'\\', [escaped, after @ ..]) if *escaped != b'\n' => after,
+                        _ => after,
+                    };
+                    if next == byte || *next == b'\n' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if depth > MAX_DEPTH {
+            return Err("the Protobuf schema is nested too deeply".into());
+        }
+    }
+    Ok(())
+}
+
 /// The messages that a schema defines, in order.
 fn messages(schema: &Registered) -> Result<Vec<MessageDescriptor>, String> {
     // The parser calls itself for each nested message.
     for text in std::iter::once(&schema.text).chain(schema.references.iter().map(|r| &r.text)) {
-        let mut depth = 0usize;
-        for byte in text.bytes() {
-            match byte {
-                b'{' => depth += 1,
-                b'}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            if depth > MAX_DEPTH {
-                return Err("the Protobuf schema is nested too deeply".into());
-            }
-        }
+        check_nesting(text)?;
     }
     let bad = |e: protox::Error| format!("Protobuf schema: {e}");
     // The registry's files first: they may bring their own copy of Google's.
@@ -201,6 +236,84 @@ enum Type {
     Timestamp,
     Message(Message),
     Group(Message),
+    /// Written as a number type that has values which the latest one lacks.
+    Changed(Box<Changed>),
+}
+
+#[derive(Debug)]
+struct Changed {
+    field: String,
+    written: Type,
+    written_kind: Kind,
+    read: Type,
+    read_kind: Kind,
+    range: RangeInclusive<i128>,
+}
+
+/// How numbers of this kind are read, and which there are; `None` for what is
+/// not an integer.
+fn integer(kind: &Kind) -> Option<(Type, RangeInclusive<i128>)> {
+    let i32s = i32::MIN.into()..=i32::MAX.into();
+    let i64s = i64::MIN.into()..=i64::MAX.into();
+    let u32s = 0..=u32::MAX.into();
+    let u64s = 0..=u64::MAX.into();
+    Some(match kind {
+        Kind::Bool => (Type::Bool, 0..=1),
+        Kind::Int32 | Kind::Enum(_) => (Type::Int32, i32s),
+        Kind::Sint32 => (Type::Sint32, i32s),
+        Kind::Sfixed32 => (Type::Sfixed32, i32s),
+        Kind::Int64 => (Type::Int64, i64s),
+        Kind::Sint64 => (Type::Sint64, i64s),
+        Kind::Sfixed64 => (Type::Sfixed64, i64s),
+        Kind::Uint32 => (Type::Uint32, u32s),
+        Kind::Fixed32 => (Type::Fixed32, u32s),
+        Kind::Uint64 => (Type::Uint64, u64s),
+        Kind::Fixed64 => (Type::Fixed64, u64s),
+        _ => return None,
+    })
+}
+
+impl Changed {
+    /// `read` as it is if it can hold all that was written.
+    fn wrap(read: Type, field: &FieldDescriptor, written: &FieldDescriptor) -> Type {
+        let (read_kind, written_kind) = (field.kind(), written.kind());
+        match (integer(&written_kind), integer(&read_kind)) {
+            (Some((written, from)), Some((_, range)))
+                if !(range.contains(from.start()) && range.contains(from.end())) =>
+            {
+                Type::Changed(Box::new(Self {
+                    field: field.full_name().to_string(),
+                    written,
+                    written_kind,
+                    read,
+                    read_kind,
+                    range,
+                }))
+            }
+            _ => read,
+        }
+    }
+
+    fn convert(&self, value: Value<'_>) -> Result<Value<'_>, Failure> {
+        let number = match value {
+            Value::Bool(b) => b.into(),
+            Value::Int(n) => n.into(),
+            Value::Decimal(n) => n,
+            _ => return Err(Failure::Corrupt),
+        };
+        if !self.range.contains(&number) {
+            return Err(Failure::Mismatch(format!(
+                "{number} in field '{}', written as {:?}, does not fit {:?}",
+                self.field, self.written_kind, self.read_kind,
+            )));
+        }
+        Ok(match &self.read {
+            Type::Bool => Value::Bool(number == 1),
+            Type::Uint64 | Type::Fixed64 => Value::Decimal(number),
+            Type::Enum { names, .. } => enum_name(names, number as i32),
+            _ => Value::Int(number as i64),
+        })
+    }
 }
 
 /// The columns of a table whose messages have a schema.
@@ -222,13 +335,8 @@ impl Columns {
             .into_iter()
             .next()
             .ok_or("the Protobuf schema has no message")?;
-        let mut mapper = Mapper {
-            stack: Vec::new(),
-            path: Vec::new(),
-            nodes: 0,
-            left_out: Vec::new(),
-        };
-        let (targets, message) = mapper.message(&descriptor)?;
+        let mut mapper = Mapper::default();
+        let (targets, message) = mapper.message(&descriptor, None)?;
         Ok(Self {
             id: schema.id,
             descriptor,
@@ -239,6 +347,7 @@ impl Columns {
     }
 }
 
+#[derive(Default)]
 struct Mapper {
     /// The messages around the current type.
     stack: Vec<String>,
@@ -251,7 +360,13 @@ struct Mapper {
 type Fields = Vec<(String, DataType)>;
 
 impl Mapper {
-    fn message(&mut self, message: &MessageDescriptor) -> Result<(Fields, Message), String> {
+    /// How to read `message` if it was written as `written`, which is
+    /// [`compatible`]; `None` if as itself.
+    fn message(
+        &mut self,
+        message: &MessageDescriptor,
+        written: Option<&MessageDescriptor>,
+    ) -> Result<(Fields, Message), String> {
         self.stack.push(message.full_name().to_string());
         let mut types = Vec::new();
         let mut fields = Vec::new();
@@ -263,7 +378,8 @@ impl Mapper {
                 continue;
             };
             self.path.push(field.name().to_string());
-            if let Some((data_type, shape)) = self.field(&field)? {
+            let written = written.and_then(|w| w.get_field(field.number()));
+            if let Some((data_type, shape)) = self.field(&field, written.as_ref())? {
                 let position = fields.len();
                 types.push((field.name().to_string(), data_type));
                 numbers.insert(field.number(), position);
@@ -289,16 +405,24 @@ impl Mapper {
     }
 
     /// The SQL type; `None` if there is none.
-    fn field(&mut self, field: &FieldDescriptor) -> Result<Option<(DataType, Shape)>, String> {
+    fn field(
+        &mut self,
+        field: &FieldDescriptor,
+        written: Option<&FieldDescriptor>,
+    ) -> Result<Option<(DataType, Shape)>, String> {
         if let (true, Kind::Message(entry)) = (field.is_map(), field.kind()) {
-            let key = self.kind(&entry.map_entry_key_field())?;
-            let value = self.kind(&entry.map_entry_value_field())?;
+            let written = written.and_then(|w| w.kind().as_message().cloned());
+            let (k, v) = written
+                .map(|w| (w.map_entry_key_field(), w.map_entry_value_field()))
+                .unzip();
+            let key = self.kind(&entry.map_entry_key_field(), k.as_ref())?;
+            let value = self.kind(&entry.map_entry_value_field(), v.as_ref())?;
             return Ok(key.zip(value).map(|((k, key), (v, value))| {
                 let data_type = DataType::Map(Box::new(k), Box::new(v));
                 (data_type, Shape::Map(key, value))
             }));
         }
-        let one = self.kind(field)?;
+        let one = self.kind(field, written)?;
         Ok(one.map(|(data_type, one)| {
             if field.is_list() {
                 (DataType::List(Box::new(data_type)), Shape::List(one))
@@ -308,7 +432,11 @@ impl Mapper {
         }))
     }
 
-    fn kind(&mut self, field: &FieldDescriptor) -> Result<Option<(DataType, Type)>, String> {
+    fn kind(
+        &mut self,
+        field: &FieldDescriptor,
+        written: Option<&FieldDescriptor>,
+    ) -> Result<Option<(DataType, Type)>, String> {
         self.nodes += 1;
         if self.nodes > MAX_NODES {
             return Err("the Protobuf schema is too large".into());
@@ -317,7 +445,7 @@ impl Mapper {
             precision: 20,
             scale: 0,
         };
-        Ok(Some(match field.kind() {
+        let (data_type, read) = match field.kind() {
             Kind::Bool => (DataType::Boolean, Type::Bool),
             Kind::Int32 => (DataType::Int32, Type::Int32),
             Kind::Sint32 => (DataType::Int32, Type::Sint32),
@@ -357,7 +485,8 @@ impl Mapper {
                 if self.stack.len() == MAX_DEPTH {
                     return self.leave_out("it is nested too deeply");
                 }
-                let (types, message) = self.message(&m)?;
+                let written = written.and_then(|w| w.kind().as_message().cloned());
+                let (types, message) = self.message(&m, written.as_ref())?;
                 if types.is_empty() {
                     return self.leave_out("it has no fields that can be read");
                 }
@@ -368,7 +497,12 @@ impl Mapper {
                 };
                 (DataType::Struct(types), read)
             }
-        }))
+        };
+        let read = match written {
+            Some(written) => Changed::wrap(read, field, written),
+            None => read,
+        };
+        Ok(Some((data_type, read)))
     }
 
     fn leave_out<T>(&mut self, why: &str) -> Result<Option<T>, String> {
@@ -382,6 +516,8 @@ impl Mapper {
 #[derive(Debug)]
 pub(crate) struct Plan {
     columns: Arc<Columns>,
+    /// Instead of that of `columns`, for messages written with another schema.
+    message: Option<Message>,
     /// The types of the schema the messages were written with.
     written: Vec<MessageDescriptor>,
 }
@@ -389,6 +525,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn new(schema: &Registered, columns: Arc<Columns>) -> Result<Self, String> {
         let written = messages(schema)?;
+        let mut message = None;
         // An ID that is not the latest one: the numbers of the fields say
         // which is which, and only their types can be in the way.
         if schema.id != columns.id {
@@ -397,9 +534,15 @@ impl Plan {
                 .find(|m| m.full_name() == columns.descriptor.full_name());
             if let Some(same) = same {
                 compatible(same, &columns.descriptor)?;
+                let mut mapper = Mapper::default();
+                message = Some(mapper.message(&columns.descriptor, Some(same))?.1);
             }
         }
-        Ok(Self { columns, written })
+        Ok(Self {
+            columns,
+            message,
+            written,
+        })
     }
 
     /// The columns' values in `bytes`: which message it is, then the message.
@@ -412,7 +555,8 @@ impl Plan {
                 written.full_name()
             )));
         }
-        self.columns.message.read_all(bytes)
+        let message = self.message.as_ref().unwrap_or(&self.columns.message);
+        message.read_all(bytes)
     }
 
     /// Reads the position of the message's type in the schema: how many
@@ -689,6 +833,7 @@ impl Type {
             Self::Fixed64 | Self::Sfixed64 | Self::Double => EIGHT_BYTES,
             Self::String | Self::Bytes | Self::Timestamp | Self::Message(_) => COUNTED,
             Self::Group(_) => GROUP,
+            Self::Changed(changed) => changed.read.wire(),
         }
     }
 
@@ -702,6 +847,7 @@ impl Type {
             Self::Bytes => Value::Bytes([][..].into()),
             Self::Enum { default, names } => enum_name(names, *default),
             Self::Message(m) | Self::Group(m) => Value::Struct(m.defaults()),
+            Self::Changed(changed) => changed.read.default(),
             _ => Value::Int(0),
         }
     }
@@ -721,7 +867,8 @@ impl Type {
         let zigzag = |v: u64| (v >> 1) as i64 ^ -((v & 1) as i64);
         *value = match self {
             Self::Bool => Value::Bool(varint(bytes)? != 0),
-            // Longer numbers are cut off, as every reader does.
+            // Only a damaged message has longer numbers. They are cut off, as
+            // every reader does.
             Self::Int32 => Value::Int((varint(bytes)? as i32).into()),
             Self::Int64 => Value::Int(varint(bytes)? as i64),
             Self::Uint32 => Value::Int((varint(bytes)? as u32).into()),
@@ -747,6 +894,10 @@ impl Type {
                     _ => 0,
                 };
                 Value::Int(timestamp(counted(bytes)?, before)?)
+            }
+            Self::Changed(changed) => {
+                changed.written.read(bytes, number, wire, value)?;
+                changed.convert(std::mem::replace(value, Value::Null))?
             }
             Self::Message(message) | Self::Group(message) => {
                 if !matches!(value, Value::Struct(_)) {
@@ -1157,6 +1308,142 @@ mod tests {
             let e = plan(&schema(3, other), &new).unwrap_err();
             assert!(e.contains("do not match"), "{e}");
         }
+    }
+
+    /// A type can be changed as long as the numbers fit the new one. Generated
+    /// code cuts them off, which nobody would see in a query.
+    #[test]
+    fn numbers_that_do_not_fit_the_latest_type() {
+        // Field 1 with the number as a varint of a 64-bit writer.
+        let number = |n: i64| {
+            let mut bytes = vec![0, 0x08];
+            prost::encoding::encode_varint(n as u64, &mut bytes);
+            bytes
+        };
+        let read = |from: &str, to: &str, bytes: &[u8]| {
+            let one = |id, t: &str| {
+                let e = "enum E { ZERO = 0; ONE = 1; }";
+                schema(id, &format!("message M {{ {t} x = 1; }} {e}"))
+            };
+            plan(&one(1, from), &one(2, to))
+                .unwrap()
+                .decode(bytes)
+                .map(|mut v| format!("{:?}", v.remove(0)))
+        };
+        let refused = |from: &str, to: &str, bytes: &[u8], number: &str| {
+            let found = read(from, to, bytes);
+            let Err(Failure::Mismatch(e)) = &found else {
+                panic!("{from} as {to}: {found:?}");
+            };
+            assert!(e.starts_with(&format!("{number} in field 'M.x'")), "{e}");
+            let kind = |t: &str| t.trim_start_matches("repeated ").to_string();
+            assert!(e.contains(&kind(from)) && e.contains(&kind(to)), "{e}");
+        };
+        let big = 5_000_000_000;
+        for (from, to, n) in [
+            ("int64", "int32", big),
+            ("int64", "uint32", big),
+            ("int64", "bool", 2),
+            ("int32", "uint32", -1),
+            ("int32", "uint64", -1),
+            ("int64", "uint64", -1),
+            ("uint32", "int32", 4_294_967_295),
+        ] {
+            refused(from, to, &number(n), &n.to_string());
+        }
+        assert!(matches!(
+            read("int64", "E", &number(big)),
+            Err(Failure::Mismatch(_))
+        ));
+        refused("uint64", "int64", &number(-1), "18446744073709551615");
+        refused("sint64", "sint32", &number(big), "2500000000");
+        refused(
+            "fixed32",
+            "sfixed32",
+            &[0, 0x0d, 255, 255, 255, 255],
+            "4294967295",
+        );
+        refused(
+            "sfixed64",
+            "fixed64",
+            &[&[0, 0x09][..], &[255; 8]].concat(),
+            "-1",
+        );
+        // In a list, packed.
+        refused(
+            "repeated int64",
+            "repeated int32",
+            &[0, 0x0a, 6, 1, 0x80, 0x80, 0x80, 0x80, 8],
+            "2147483648",
+        );
+
+        for (from, to, n, value) in [
+            ("int64", "int32", -7, "Int(-7)"),
+            ("int32", "int64", -7, "Int(-7)"),
+            ("int64", "uint32", 7, "Int(7)"),
+            ("int64", "uint64", 7, "Decimal(7)"),
+            ("int64", "bool", 1, "Bool(true)"),
+            ("bool", "int32", 1, "Int(1)"),
+            ("int64", "E", 1, "Text(\"ONE\")"),
+            ("E", "uint32", 1, "Int(1)"),
+        ] {
+            assert_eq!(
+                read(from, to, &number(n)).as_deref(),
+                Ok(value),
+                "{from} as {to}"
+            );
+            // Not set: the default of the latest type.
+            assert_eq!(read(from, to, &[0]), read(to, to, &[0]));
+        }
+    }
+
+    /// The same in a map and in a message in it.
+    #[test]
+    fn numbers_that_do_not_fit_further_down() {
+        let text = "message M { map<int64, In> m = 1; } message In { int64 x = 1; }";
+        let new = schema(2, &text.replace("int64", "int32"));
+        let plan = plan(&schema(1, text), &new).unwrap();
+        let entry = |key: &[u8], x: &[u8]| {
+            let inner = [&[0x12, x.len() as u8 + 1, 0x08], x].concat();
+            let entry = [&[0x08], key, &inner].concat();
+            [&[0, 0x0a, entry.len() as u8], &entry[..]].concat()
+        };
+        let big = [0x80, 0x80, 0x80, 0x80, 8];
+        assert_eq!(
+            plan.decode(&entry(&[1], &[2])).unwrap(),
+            vec![Value::Map(vec![(
+                Value::Int(1),
+                Value::Struct(vec![Value::Int(2)])
+            )])]
+        );
+        for (bytes, field) in [(entry(&big, &[2]), ".key'"), (entry(&[1], &big), "'In.x'")] {
+            let Err(Failure::Mismatch(e)) = plan.decode(&bytes) else {
+                panic!("{field}");
+            };
+            assert!(e.contains(field), "{e}");
+        }
+    }
+
+    /// The parser calls itself, and would end the process.
+    #[test]
+    fn deep_nesting_is_refused() {
+        let nested = |n: usize| {
+            let option = format!("{}{}", "b: [ < ".repeat(n), "> ]".repeat(n));
+            format!("option (o) = {{ {option} }}; message M {{ int32 x = 1; }}")
+        };
+        let deep = |text: &str| check_nesting(text).unwrap_err().contains("deeply");
+        assert!(deep(&nested(5_000)));
+        assert!(check_nesting(&nested(50)).is_ok());
+        for hidden in ["// }}\n", "/* }} */", "# }}\n", "'}}'", "\"\\\"}}\""] {
+            assert!(
+                deep(&format!("message M {{ {hidden} ").repeat(200)),
+                "{hidden}"
+            );
+        }
+        assert!(check_nesting("/* /* */ }").is_err());
+        assert!(check_nesting("/* {").is_err());
+        // What is not a bracket does not count.
+        assert!(check_nesting(&"// a < b {\n/* < */ '{' ".repeat(200)).is_ok());
     }
 
     #[test]

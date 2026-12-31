@@ -32,6 +32,8 @@ SELECT * FROM read_parquet('data/events/*.parquet', union_by_name => true);
 - When files in a glob have different columns, add `union_by_name => true`.
   Without it, Parquet and CSV fail with an error naming both files, and JSON
   silently drops keys the first file doesn't have.
+- When a CSV column needs another type than the inferred one, add
+  `types => 'zip VARCHAR, price DECIMAL(10,2)'` to `read_csv`.
 - `s3://`, `gs://` and `az://` URIs are refused by this plugin's server.
   If the user needs them, point them to the plugin README, which registers
   the server with `--allow-any-path` instead.

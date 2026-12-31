@@ -156,7 +156,6 @@ dependencies = [
  "arneb-scheduler",
  "arneb-sql-parser",
  "arrow",
- "async-recursion",
  "async-trait",
  "futures",
  "serde",

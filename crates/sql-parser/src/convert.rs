@@ -3285,6 +3285,34 @@ pub(crate) fn convert_data_type(dt: sp::DataType) -> Result<DataType, ParseError
     }
 }
 
+/// [`convert_data_type`] for a column that is read as that type: what the
+/// conversion would drop is an error.
+pub(crate) fn convert_column_type(dt: sp::DataType) -> Result<DataType, ParseError> {
+    match &dt {
+        sp::DataType::Varchar(Some(_))
+        | sp::DataType::CharacterVarying(Some(_))
+        | sp::DataType::String(Some(_)) => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "{dt} as the type of a column; use VARCHAR"
+            )));
+        }
+        sp::DataType::Decimal(info) | sp::DataType::Dec(info) | sp::DataType::Numeric(info) => {
+            let (precision, scale) = match *info {
+                sp::ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+                sp::ExactNumberInfo::Precision(p) => (p, 0),
+                sp::ExactNumberInfo::None => (38, 0),
+            };
+            if !(1..=38).contains(&precision) || !(0..=precision as i64).contains(&scale) {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "{dt}: the precision must be from 1 to 38, and the scale from 0 to the precision"
+                )));
+            }
+        }
+        _ => {}
+    }
+    convert_data_type(dt)
+}
+
 /// Convert a `sqlparser` [`sp::BinaryOperator`] into a arneb [`ast::BinaryOp`].
 fn convert_binary_op(op: sp::BinaryOperator) -> Result<ast::BinaryOp, ParseError> {
     match op {

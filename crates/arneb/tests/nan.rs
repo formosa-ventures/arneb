@@ -184,21 +184,45 @@ async fn joins() {
     check(&cases).await;
 }
 
-/// NaN stays one value where rows are grouped, not compared.
+/// All NaNs are one value where rows are grouped or sorted, whatever their
+/// bits: `0e0 / 0e0` has its sign bit set on x86, and `nan()` does not.
 #[tokio::test]
 async fn groups() {
     let cases: Vec<(String, &[i64])> = [
         (
-            "SELECT count(*) FROM (SELECT DISTINCT d FROM {t} WHERE id <> 4) x",
+            "SELECT count(*) FROM (SELECT DISTINCT d FROM {t}) x",
             &[3_i64] as &[i64],
         ),
+        ("SELECT count(*) AS n FROM {t} GROUP BY d ORDER BY n", &[1, 2, 2]),
+        ("SELECT count(DISTINCT d) FROM {t}", &[2]),
         (
-            "SELECT count(*) FROM (SELECT d FROM {t} WHERE id = 1 INTERSECT SELECT d FROM {t} WHERE id <> 4) x",
+            "SELECT count(*) FROM (SELECT d FROM {t} WHERE id = 1 INTERSECT SELECT d FROM {t} WHERE id = 4) x",
             &[1],
         ),
         (
-            "SELECT id FROM {t} WHERE id <> 4 AND d IS NOT NULL ORDER BY d, id",
-            &[2, 3, 1],
+            "SELECT count(*) FROM (SELECT d FROM {t} WHERE id = 1 EXCEPT SELECT d FROM {t} WHERE id = 4) x",
+            &[0],
+        ),
+        ("SELECT count(*) FROM (SELECT d FROM {t} UNION SELECT d FROM {t}) x", &[3]),
+        (
+            "SELECT id FROM {t} WHERE d IS NOT NULL ORDER BY d, id",
+            &[2, 3, 1, 4],
+        ),
+        (
+            "SELECT id FROM {t} WHERE d IS NOT NULL ORDER BY d DESC, id LIMIT 3",
+            &[1, 4, 2],
+        ),
+        (
+            "SELECT count(*) OVER (PARTITION BY d) FROM {t} ORDER BY id",
+            &[2, 2, 2, 2, 1],
+        ),
+        (
+            "SELECT rank() OVER (ORDER BY d) FROM {t} WHERE d IS NOT NULL ORDER BY id",
+            &[3, 1, 1, 3],
+        ),
+        (
+            "SELECT count(*) FROM (SELECT DISTINCT ARRAY[d] AS a FROM {t}) x",
+            &[3],
         ),
     ]
     .into_iter()
@@ -207,20 +231,23 @@ async fn groups() {
     check(&cases).await;
 }
 
-/// The joins that go to disk do not match NaN either.
+/// The joins that go to disk do not match NaN either, and an aggregate that
+/// does keeps one group for all NaNs.
 #[tokio::test]
 async fn under_a_memory_limit() {
     const ROWS: i64 = 200_000;
     let conn =
         Connection::open_in_memory_with(OpenOptions::default().with_memory_limit(8 << 20)).unwrap();
-    // Every thousandth key is NaN.
+    // Every thousandth key is NaN, every second of these with its sign bit set.
     let batches = (0..ROWS)
         .step_by(8_192)
         .map(|from| {
             let ids = from..(from + 8_192).min(ROWS);
-            let d = ids
-                .clone()
-                .map(|i| if i % 1000 == 0 { f64::NAN } else { i as f64 });
+            let d = ids.clone().map(|i| match i % 2000 {
+                0 => f64::NAN,
+                1000 => -f64::NAN,
+                _ => i as f64,
+            });
             let d: ArrayRef = Arc::new(Float64Array::from_iter_values(d));
             let id: ArrayRef = Arc::new(Int64Array::from_iter_values(ids));
             RecordBatch::try_from_iter([("id", id), ("d", d)]).unwrap()
@@ -244,6 +271,10 @@ async fn under_a_memory_limit() {
         (
             "SELECT count(*) FROM big a WHERE NOT EXISTS (SELECT 1 FROM big b WHERE b.d = a.d)",
             nans,
+        ),
+        (
+            "SELECT count(*) FROM (SELECT DISTINCT d FROM big) x",
+            ROWS - nans + 1,
         ),
     ] {
         assert_eq!(ids(&conn, sql).await, Ok(vec![expected]), "{sql}");

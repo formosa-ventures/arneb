@@ -311,6 +311,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb-elasticsearch"
+version = "0.3.9"
+dependencies = [
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-engine",
+ "arneb-execution",
+ "arneb-planner",
+ "arneb-sql-parser",
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "arneb-engine"
 version = "0.3.9"
 dependencies = [
@@ -651,6 +674,7 @@ dependencies = [
  "arneb-common",
  "arneb-connectors",
  "arneb-delta",
+ "arneb-elasticsearch",
  "arneb-engine",
  "arneb-execution",
  "arneb-hive",

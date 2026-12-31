@@ -623,7 +623,7 @@ mod tests {
             let b = native.prepare(&right).unwrap();
             let ar = row.prepare(&left).unwrap();
             let br = row.prepare(&right).unwrap();
-            // Only a key with a `-0.0` is copied.
+            // Only a key with a `-0.0` or a NaN to unify is copied.
             let column = left.column(0);
             assert_eq!(
                 native.key_bytes(&a) == 0,

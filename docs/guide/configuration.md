@@ -172,7 +172,7 @@ runs the in-binary defaults.
 | Aggregate spill | on | `ARNEB_AGG_SPILL=0` (or `false`, `off`, `no`; any case, surrounding spaces ignored; an empty value also turns it off) | A hash aggregate whose state outgrows the memory pool spills partitions to disk instead of failing the query (TPC-DS SF30 q78). An aggregate that fits in the pool never spills. Any other value keeps the default and logs a warning on `arneb::config` naming it. The effective value is logged on `arneb::config` (`ARNEB_AGG_SPILL enabled=…`) when the first grouped aggregate runs. |
 | Spill compression | `lz4` | `ARNEB_SPILL_COMPRESSION=0` (`zstd` for Zstandard) | Arrow IPC compression for exchange/build spill files. |
 | Spill free-space floor | `1073741824` bytes (1 GiB) | `ARNEB_SPILL_MIN_FREE_BYTES=<bytes>` (`0` disables) | A spill write that would leave less than this free on the spill directory's filesystem (the OS temp dir, `TMPDIR`) fails the query instead of filling the disk under the rest of the host. The worker logs the failed task with a `spill disk full` error that names the limit; the client gets `53200` when that error reaches it directly (standalone), and on a cluster it can arrive wrapped in the downstream fragment's error. |
-| Spill byte limit | none | `ARNEB_SPILL_MAX_BYTES=<bytes>` | Most spill data one node holds at once, across all its queries; a write past it fails the query the same way, with a `spill limit exceeded` error. Spill files are removed, and their bytes released, as soon as the query that wrote them ends. |
+| Spill byte limit | none | `ARNEB_SPILL_MAX_BYTES=<bytes>` | Most spill data one node holds at once, across all its queries; a write past it fails the query the same way, with a `spill limit exceeded` error. Spill files are removed, and their bytes released, as soon as the query that wrote them ends. A process that was killed leaves its spill files behind; the next one that spills in the same directory removes them. |
 | CTE self-aggregate window | on | `ARNEB_CTE_SELF_AGG_WINDOW=0` | A CTE referenced both directly and in a `col >= (SELECT MAX(col) FROM cte)` subquery is computed once as a window (q15). |
 
 The TPC-H Q05 speedup applies to standalone and embedded execution only.
@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster or a MongoDB deployment:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster, a MongoDB deployment, or an Elasticsearch or OpenSearch cluster:
 
 ```toml
 [[catalogs]]
@@ -668,7 +668,7 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"` or `"mongodb"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"`, `"mongodb"`, `"elasticsearch"` or `"opensearch"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
 
@@ -736,6 +736,13 @@ A MongoDB catalog takes `connection_url` (`mongodb://host:27017[,host...]` or
 `password`, `ssl_root_cert`, `schema_sample_size`, `split_min_rows`,
 `max_splits`, `max_connections`, `connect_timeout_secs` and
 `domain_compaction_threshold`. See [MongoDB](/connectors/mongodb).
+
+An Elasticsearch or OpenSearch catalog takes `connection_url`
+(`http://host:9200` or `https://host:9200`, without credentials), `user` and
+`password` (or an API key in `password` alone), `ssl_root_cert`,
+`split_min_rows`, `max_splits`, `max_connections`, `connect_timeout_secs`,
+`pool_wait_timeout_secs` and `domain_compaction_threshold`. See
+[Elasticsearch and OpenSearch](/connectors/elasticsearch).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on

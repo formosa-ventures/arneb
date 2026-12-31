@@ -68,9 +68,11 @@ Glue lookups treat denied or missing tables as absent. A denied listing
 returns no names. Arneb logs denied requests at WARN with the operation,
 HTTP status and AWS error code when supplied. Service errors include the
 AWS code so operators can distinguish expired credentials from throttling.
-Throttled requests are retried. Column statistics
-are optional. A Glue statistics lookup has a one-second budget across all
-batches. An unavailable statistics service does not prevent a scan.
+Each Glue read gets up to four attempts across transient connection
+failures, timeouts, throttling and HTTP 5xx responses. Retries wait 100,
+200 and 400 ms. Optional column statistics skip retries for ordinary 5xx
+responses and have a one-second budget across all batches. An unavailable
+statistics service does not prevent a scan.
 An unreadable table reports SQLSTATE `58030` over pgwire. A missing or
 hidden table reports `42P01`. A Hive table in Glue needs a storage location.
 For an Iceberg table Arneb uses the `metadata_location` table parameter.

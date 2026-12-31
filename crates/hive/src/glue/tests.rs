@@ -3,16 +3,17 @@ use std::sync::{Arc, Mutex};
 use arneb_catalog::{CatalogProvider, TableLookup};
 use arneb_common::error::CatalogError;
 use arneb_connectors::storage::{CloudStorageConfig, S3StorageConfig, StorageRegistry};
-use object_store::client::{HttpError, HttpRequest, HttpResponse, HttpService};
+use object_store::client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService};
 
 use super::*;
 use crate::catalog::HiveCatalogProvider;
 
+type Reply = Result<(u16, Value), HttpErrorKind>;
 type Requests = Arc<Mutex<Vec<(String, Value)>>>;
 
 #[derive(Debug)]
 struct MockGlue {
-    replies: Vec<(u16, Value)>,
+    replies: Vec<Reply>,
     requests: Requests,
 }
 
@@ -30,8 +31,12 @@ impl HttpService for MockGlue {
         assert_eq!(body["CatalogId"], "123");
 
         let mut requests = self.requests.lock().unwrap();
-        let (status, reply) = &self.replies[requests.len()];
+        let reply = &self.replies[requests.len()];
         requests.push((target.to_owned(), body));
+
+        let (status, reply) = reply.as_ref().map_err(|kind: &HttpErrorKind| {
+            HttpError::new(*kind, std::io::Error::other("simulated network failure"))
+        })?;
 
         Ok(http::Response::builder()
             .status(*status)
@@ -41,6 +46,10 @@ impl HttpService for MockGlue {
 }
 
 fn mock(replies: Vec<(u16, Value)>) -> (GlueClient, Requests) {
+    mock_replies(replies.into_iter().map(Ok).collect())
+}
+
+fn mock_replies(replies: Vec<Reply>) -> (GlueClient, Requests) {
     let config = GlueConfig::new("us-east-1", Some("123"), Some("http://127.0.0.1:5000")).unwrap();
     let storage = CloudStorageConfig {
         s3: Some(S3StorageConfig {
@@ -551,4 +560,56 @@ async fn missing_data_column_types_leave_typed_columns_readable() {
 
     assert_eq!(table.columns.len(), 1);
     assert_eq!(table.columns[0].name, "id");
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_transport_errors_retry_the_same_signed_request() {
+    for kind in [
+        HttpErrorKind::Connect,
+        HttpErrorKind::Request,
+        HttpErrorKind::Timeout,
+        HttpErrorKind::Interrupted,
+    ] {
+        let (client, requests) = mock_replies(vec![
+            Err(kind),
+            Ok((200, json!({"DatabaseList": [{"Name": "db"}]}))),
+        ]);
+
+        assert_eq!(client.get_all_databases().await.unwrap(), ["db"]);
+
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls[0], calls[1]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_and_service_failures_share_the_retry_budget() {
+    let (client, requests) = mock_replies(vec![
+        Err(HttpErrorKind::Connect),
+        Ok((429, json!({}))),
+        Ok((503, json!({}))),
+        Err(HttpErrorKind::Timeout),
+    ]);
+
+    let start = tokio::time::Instant::now();
+    let result = client.get_all_databases().await;
+
+    assert!(
+        matches!(result, Err(ConnectorError::ConnectionFailed(message)) if message.contains("Timeout"))
+    );
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(start.elapsed(), Duration::from_millis(700));
+}
+
+#[tokio::test]
+async fn decode_and_unknown_failures_are_not_retried() {
+    for kind in [HttpErrorKind::Decode, HttpErrorKind::Unknown] {
+        let (client, requests) = mock_replies(vec![Err(kind)]);
+
+        assert!(matches!(
+            client.get_all_databases().await,
+            Err(ConnectorError::ConnectionFailed(_))
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
 }

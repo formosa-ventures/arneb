@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use arneb_common::error::ConnectorError;
 use arneb_connectors::storage::CloudStorageConfig;
-use http::{Request, StatusCode};
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
 use object_store::aws::AwsAuthorizer;
-use object_store::client::HttpClient;
+use object_store::client::{HttpClient, HttpError, HttpErrorKind, HttpRequest};
 use serde_json::{json, Value};
 use tracing::warn;
 
@@ -94,6 +95,14 @@ impl GlueClient {
         })
     }
 
+    // A connection can fail while receiving the body as well as the headers.
+    async fn send(&self, request: HttpRequest) -> Result<Response<Bytes>, HttpError> {
+        let response = self.http.execute(request).await?;
+        let (parts, body) = response.into_parts();
+
+        Ok(Response::from_parts(parts, body.bytes().await?))
+    }
+
     pub(super) async fn call(
         &self,
         operation: &str,
@@ -103,8 +112,10 @@ impl GlueClient {
             input["CatalogId"] = json!(id);
         }
 
-        let body = bytes::Bytes::from(input.to_string());
+        let body = Bytes::from(input.to_string());
         let failed = || ConnectorError::ConnectionFailed(format!("Glue {operation} failed"));
+
+        // All operations are read-only. Transport and service errors share a budget.
         let mut delays = [100, 200, 400].into_iter();
 
         loop {
@@ -126,70 +137,32 @@ impl GlueClient {
                 .try_authorize(&mut request, None)
                 .map_err(|_: object_store::Error| failed())?;
 
-            let response = self
-                .http
-                .execute(request)
-                .await
-                .map_err(|_: object_store::client::HttpError| failed())?;
+            let (failure, retryable) = match self.send(request).await {
+                Ok(response) if response.status().is_success() => {
+                    return serde_json::from_slice(response.body())
+                        .map_err(|_: serde_json::Error| malformed(operation));
+                }
+                Ok(response) => service_failure(operation, &response),
+                Err(error) => {
+                    let kind = error.kind();
+                    let retryable = matches!(
+                        kind,
+                        HttpErrorKind::Connect
+                            | HttpErrorKind::Request
+                            | HttpErrorKind::Timeout
+                            | HttpErrorKind::Interrupted
+                    );
+                    let failure = ConnectorError::ConnectionFailed(format!(
+                        "Glue {operation} transport failure ({kind:?})"
+                    ));
 
-            let (parts, body) = response.into_parts();
-            let bytes = body
-                .bytes()
-                .await
-                .map_err(|_: object_store::client::HttpError| failed())?;
-
-            let status = parts.status;
-            if status.is_success() {
-                return serde_json::from_slice(&bytes)
-                    .map_err(|_: serde_json::Error| malformed(operation));
-            }
-
-            let error: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            let code = parts
-                .headers
-                .get("x-amzn-errortype")
-                .and_then(|v: &http::HeaderValue| v.to_str().ok())
-                .or_else(|| error["__type"].as_str())
-                .unwrap_or_default();
-
-            // AWS JSON errors may include a namespace and a suffix.
-            let code = code
-                .rsplit_once('#')
-                .map_or(code, |(_, name): (&str, &str)| name);
-            let code = code
-                .split_once(':')
-                .map_or(code, |(name, _): (&str, &str)| name);
-
-            let denied = (status == StatusCode::FORBIDDEN && code.is_empty())
-                || matches!(code, "AccessDeniedException" | "AccessDenied");
-            if denied {
-                warn!(operation, %status, aws_code = code, "Glue access denied");
-            }
-
-            if denied || code == "EntityNotFoundException" {
-                return Err(ConnectorError::TableNotFound(format!("Glue {operation}")));
-            }
-
-            let retryable = status == StatusCode::TOO_MANY_REQUESTS
-                || (status.is_server_error() && operation != TABLE_COLUMN_STATS)
-                || matches!(
-                    code,
-                    "ThrottlingException"
-                        | "Throttling"
-                        | "TooManyRequestsException"
-                        | "RequestLimitExceeded"
-                );
+                    (failure, retryable)
+                }
+            };
 
             match (retryable, delays.next()) {
                 (true, Some(delay)) => tokio::time::sleep(Duration::from_millis(delay)).await,
-                _ => {
-                    let mut message = format!("Glue {operation} returned {status}");
-                    if !code.is_empty() {
-                        message.push_str(&format!(" ({code})"));
-                    }
-
-                    return Err(ConnectorError::ConnectionFailed(message));
-                }
+                _ => return Err(failure),
             }
         }
     }
@@ -244,4 +217,54 @@ pub(super) fn take_field<T: serde::de::DeserializeOwned>(
 
 pub(super) fn malformed(operation: &str) -> ConnectorError {
     ConnectorError::ConnectionFailed(format!("invalid Glue {operation} response"))
+}
+
+/// Return the error and whether this read can be retried.
+fn service_failure(operation: &str, response: &Response<Bytes>) -> (ConnectorError, bool) {
+    let status = response.status();
+    let error: Value = serde_json::from_slice(response.body()).unwrap_or_default();
+    let code = response
+        .headers()
+        .get("x-amzn-errortype")
+        .and_then(|v: &http::HeaderValue| v.to_str().ok())
+        .or_else(|| error["__type"].as_str())
+        .unwrap_or_default();
+
+    // AWS JSON errors may include a namespace and a suffix.
+    let code = code
+        .rsplit_once('#')
+        .map_or(code, |(_, name): (&str, &str)| name);
+    let code = code
+        .split_once(':')
+        .map_or(code, |(name, _): (&str, &str)| name);
+
+    let denied = (status == StatusCode::FORBIDDEN && code.is_empty())
+        || matches!(code, "AccessDeniedException" | "AccessDenied");
+    if denied {
+        warn!(operation, %status, aws_code = code, "Glue access denied");
+    }
+
+    if denied || code == "EntityNotFoundException" {
+        return (
+            ConnectorError::TableNotFound(format!("Glue {operation}")),
+            false,
+        );
+    }
+
+    let retryable = status == StatusCode::TOO_MANY_REQUESTS
+        || (status.is_server_error() && operation != TABLE_COLUMN_STATS)
+        || matches!(
+            code,
+            "ThrottlingException"
+                | "Throttling"
+                | "TooManyRequestsException"
+                | "RequestLimitExceeded"
+        );
+
+    let mut message = format!("Glue {operation} returned {status}");
+    if !code.is_empty() {
+        message.push_str(&format!(" ({code})"));
+    }
+
+    (ConnectorError::ConnectionFailed(message), retryable)
 }

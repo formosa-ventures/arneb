@@ -833,7 +833,12 @@ fn no_workers_message(registry: &NodeRegistry) -> String {
 const WORKER_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Allow for exchange reopens (100 + 200 + 400 ms) and a liveness poll.
-const CONSUMER_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+///
+/// Windows reports a refused connection only after it tried again for about
+/// 2 seconds. A probe that gives up before that cannot tell a worker that is
+/// gone from a busy one, so it gets more time there.
+const CONSUMER_GONE_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(windows) { 6 } else { 2 });
 
 /// The worker reporting a dropped reader can be healthy. Check this attempt's
 /// workers on fresh connections, leaving time for a slow peer within the grace.

@@ -18,8 +18,9 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 
 use crate::catalog::CatalogState;
 use crate::client::{behind, Backoff, Topic};
+use crate::decode::Table;
 use crate::prune::Bounds;
-use crate::records::{columns, BatchBuilder, Batches};
+use crate::records::{BatchBuilder, Batches};
 use crate::split::{OffsetRange, ReadPlan};
 
 /// Rows per Arrow batch.
@@ -66,12 +67,16 @@ impl ConnectorFactory for KafkaConnectorFactory {
     ) -> Result<Arc<dyn DataSource>, ConnectorError> {
         let err = |e: String| ConnectorError::ReadError(format!("kafka table '{table}': {e}"));
         let plan = ReadPlan::from_properties(properties).map_err(err)?;
-        if schema.len() != columns().len() {
-            return Err(err(format!("plan schema has {} columns", schema.len())));
+        let columns = Table::new(&plan.schemas, |_, _| {}).map_err(err)?;
+        let same =
+            |(a, b): (&ColumnInfo, &ColumnInfo)| a.name == b.name && a.data_type == b.data_type;
+        if schema.len() != columns.columns.len() || !schema.iter().zip(&columns.columns).all(same) {
+            return Err(err("the plan's columns are not those of its schemas".into()));
         }
         Ok(Arc::new(KafkaDataSource {
             state: self.state.clone(),
             plan,
+            table: Arc::new(columns),
         }))
     }
 }
@@ -81,12 +86,13 @@ impl ConnectorFactory for KafkaConnectorFactory {
 pub struct KafkaDataSource {
     state: Arc<CatalogState>,
     plan: ReadPlan,
+    table: Arc<Table>,
 }
 
 #[async_trait]
 impl DataSource for KafkaDataSource {
     fn schema(&self) -> Vec<ColumnInfo> {
-        columns()
+        self.table.columns.clone()
     }
 
     fn partition_count(&self) -> usize {
@@ -112,7 +118,7 @@ impl DataSource for KafkaDataSource {
             .splits
             .get(partition)
             .ok_or_else(|| fail(format!("partition {partition} out of range")))?;
-        let all = columns();
+        let all = &self.table.columns;
         let projection = match &ctx.projection {
             None => (0..all.len()).collect(),
             Some(indices) => indices.clone(),
@@ -138,7 +144,13 @@ impl DataSource for KafkaDataSource {
         };
 
         let mut reservation = MemoryConsumer::new("KafkaScan").register(ctx.memory_pool.clone());
-        let mut builder = BatchBuilder::new(schema.clone(), &projection);
+        let mut builder = BatchBuilder::new(
+            schema.clone(),
+            &projection,
+            &self.table,
+            self.state.registry.as_ref(),
+        )
+        .map_err(fail)?;
         // Past a filter that Arneb evaluates, the limit counts other rows.
         let mut left = ctx
             .limit
@@ -158,23 +170,27 @@ impl DataSource for KafkaDataSource {
                     // rows collected. Infallible, like the Parquet scan: a
                     // scan cannot spill.
                     let decoded: usize = batch.records.iter().map(record_size).sum();
-                    let bytes = fetched_bytes + decoded + builder.text_bytes();
+                    let bytes = fetched_bytes + decoded + builder.bytes();
                     let held = reservation.size();
                     if bytes > held {
                         reservation.grow(bytes - held);
                     } else {
                         reservation.shrink(held - bytes);
                     }
-                    for record in &batch.records {
-                        if !fetched.range.contains(record.offset) {
-                            continue;
-                        }
+                    let wanted = || batch.records.iter().filter(|r| fetched.range.contains(r.offset));
+                    builder
+                        .prepare(wanted)
+                        .await
+                        .map_err(|e| error(format!("partition {}: {e}", fetched.range.partition)))?;
+                    for record in wanted() {
                         if left == 0 {
                             break;
                         }
                         left -= 1;
-                        builder.push(fetched.range.partition, record);
-                        if builder.rows() >= BATCH_ROWS || builder.text_bytes() >= BATCH_BYTES {
+                        builder.push(fetched.range.partition, record).map_err(|e| {
+                            error(format!("partition {}: {e}", fetched.range.partition))
+                        })?;
+                        if builder.rows() >= BATCH_ROWS || builder.bytes() >= BATCH_BYTES {
                             yield builder.finish().map_err(&error)?;
                         }
                     }

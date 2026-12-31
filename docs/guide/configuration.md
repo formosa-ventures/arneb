@@ -724,7 +724,11 @@ switches. See [SQL Server](/connectors/sqlserver).
 A Kafka catalog takes `connection_url` (`kafka://host:9092[,host:9092...]`,
 without credentials), `user`, `password` and `sasl_mechanism`, `ssl_mode`
 (`disable` unless set) and `ssl_root_cert`, `split_min_rows`, `max_splits`,
-`max_connections`, `connect_timeout_secs` and `pool_wait_timeout_secs`. See
+`max_connections`, `connect_timeout_secs` and `pool_wait_timeout_secs`. For a
+schema registry it takes `schema_registry_url`, `schema_registry_user`,
+`schema_registry_password` (overridden by
+`ARNEB_CATALOG_<NAME>_SCHEMA_REGISTRY_PASSWORD`) and
+`schema_registry_ssl_root_cert`. See
 [Kafka](/connectors/kafka).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
@@ -1230,7 +1234,8 @@ the source of truth from the config file to the [state store](#state):
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
   database, user or parameters of `connection_url`, `ssl_mode`,
-  `ssl_root_cert`, the `metastore_uri`,
+  `ssl_root_cert`, a Kafka catalog's `sasl_mechanism` or schema registry (URL,
+  user or CA), the `metastore_uri`,
   an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.

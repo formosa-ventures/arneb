@@ -66,6 +66,7 @@ docker compose up -d sqlserver                              # SQL Server 2022 (a
 docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sqlserver.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
 docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
+docker compose up -d --wait schema-registry                 # Confluent schema registry on :8085 for its Avro topics
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -238,7 +239,10 @@ crates/
 │                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
 │                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
 │                  # at planning and carried in the plan (split.rs); committed messages only
-│                  # (records.rs). Live tests need ARNEB_TEST_KAFKA_URL (docker compose up -d kafka).
+│                  # (records.rs). With a schema registry (registry.rs), Avro fields are columns:
+│                  # own decoder (avro.rs), the latest schemas travel in the plan (decode.rs).
+│                  # Live tests need ARNEB_TEST_KAFKA_URL and ARNEB_TEST_SCHEMA_REGISTRY_URL
+│                  # (docker compose up -d kafka schema-registry).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.

@@ -12,7 +12,8 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL, MySQL, ClickHouse, SQL Server, Kafka and Elasticsearch.**
+PostgreSQL, MySQL, ClickHouse, SQL Server, Kafka, MongoDB and
+Elasticsearch.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -219,6 +220,8 @@ database in one statement*.
   parallel key-range reads and, where the database allows it, snapshot isolation.
 - **A read-only Kafka connector**: each topic is a table, read up to where it
   ends when the query is planned.
+- **A read-only MongoDB connector**: columns come from a sample of the documents,
+  and a value that does not fit its column is an error, never a silent NULL.
 - **A read-only Elasticsearch and OpenSearch connector** that reads indices in
   parallel slices, with filter pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
@@ -392,7 +395,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka · Elasticsearch   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka · MongoDB · Elasticsearch   (Arrow Flight)
 ```
 
 ```
@@ -416,6 +419,7 @@ crates/
 ├── clickhouse/      Read-only ClickHouse catalogs                         Phase 3
 ├── sqlserver/       Read-only SQL Server catalogs                         Phase 3
 ├── kafka/           Read-only Kafka catalogs (topics as tables)           Phase 3
+├── mongodb/         Read-only MongoDB catalogs (collections as tables)    Phase 3
 ├── elasticsearch/   Read-only Elasticsearch and OpenSearch catalogs       Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)

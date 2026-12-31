@@ -447,7 +447,7 @@ struct CatalogNameArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct CreateCatalogArgs {
     /// The catalog definition as a JSON object: name, type (hive,
-    /// iceberg, postgresql, mysql, clickhouse, sqlserver, kafka, elasticsearch or opensearch) and the type's settings, as `[[catalogs]]` in the config.
+    /// iceberg, postgresql, mysql, clickhouse, sqlserver, kafka, mongodb, elasticsearch or opensearch) and the type's settings, as `[[catalogs]]` in the config.
     spec: serde_json::Value,
     /// Preview only: report what the change would do and change nothing
     /// (default false).

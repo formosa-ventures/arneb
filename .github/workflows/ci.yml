@@ -128,6 +128,12 @@ jobs:
           docker compose up -d --wait kafka schema-registry
           echo "ARNEB_TEST_KAFKA_URL=kafka://127.0.0.1:9094" >> "$GITHUB_ENV"
           echo "ARNEB_TEST_SCHEMA_REGISTRY_URL=http://127.0.0.1:8085" >> "$GITHUB_ENV"
+      # The same for the MongoDB connector, whose tests write their own
+      # collections.
+      - name: Start MongoDB
+        run: |
+          docker compose up -d --wait mongodb
+          echo "ARNEB_TEST_MONGODB_URL=mongodb://127.0.0.1:27018" >> "$GITHUB_ENV"
       # The same for the Elasticsearch connector, whose tests write their own
       # indices.
       - name: Start Elasticsearch and OpenSearch

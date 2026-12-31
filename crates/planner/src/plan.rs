@@ -1881,8 +1881,26 @@ impl LogicalPlan {
 // Display implementations
 // ---------------------------------------------------------------------------
 
+impl PlanExpr {
+    /// The operands of `a IS DISTINCT FROM b`.
+    fn distinct_from_operands(&self) -> Option<(&PlanExpr, &PlanExpr)> {
+        match self {
+            PlanExpr::Function { name, args, .. } if name == ast::IS_DISTINCT_FROM => {
+                match &args[..] {
+                    [left, right] => Some((left, right)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for PlanExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((left, right)) = self.distinct_from_operands() {
+            return write!(f, "{left} IS DISTINCT FROM {right}");
+        }
         with_room(|| self.fmt_node(f))
     }
 }
@@ -1895,7 +1913,12 @@ impl PlanExpr {
             PlanExpr::BinaryOp {
                 left, op, right, ..
             } => write!(f, "{left} {op} {right}"),
-            PlanExpr::UnaryOp { op, expr, .. } => write!(f, "{op} {expr}"),
+            PlanExpr::UnaryOp { op, expr, .. } => match expr.distinct_from_operands() {
+                Some((left, right)) if *op == ast::UnaryOp::Not => {
+                    write!(f, "{left} IS NOT DISTINCT FROM {right}")
+                }
+                _ => write!(f, "{op} {expr}"),
+            },
             PlanExpr::Function {
                 name,
                 args,

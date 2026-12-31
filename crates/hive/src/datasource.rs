@@ -149,6 +149,8 @@ impl HivePartition {
 // Large partition lists are copied into every task. Keep small plans readable.
 const COMPRESS_PARTITIONS_AT: usize = 64 * 1024;
 const COMPRESSED_PARTITIONS: &str = "zstd:";
+// Bound the per-scan JSON buffer even when a small plan expands substantially.
+const MAX_PARTITION_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Encode registered partitions as JSON, optionally compressed for large scans.
 pub fn encode_partitions(partitions: &[HivePartition]) -> String {
@@ -172,23 +174,35 @@ pub fn encode_partitions(partitions: &[HivePartition]) -> String {
 }
 
 fn decode_partitions(encoded: &str) -> Result<Vec<HivePartition>, ConnectorError> {
-    let invalid =
-        |why: String| ConnectorError::ReadError(format!("invalid Hive partitions property: {why}"));
+    let json = partition_json(encoded, MAX_PARTITION_JSON_BYTES)?;
+    serde_json::from_slice(&json).map_err(|e: serde_json::Error| {
+        ConnectorError::ReadError(format!("invalid Hive partitions property: {e}"))
+    })
+}
 
-    if let Some(payload) = encoded.strip_prefix(COMPRESSED_PARTITIONS) {
-        let bytes = STANDARD
-            .decode(payload)
-            .map_err(|e: base64::DecodeError| invalid(e.to_string()))?;
-
-        // Decode in bulk so the JSON parser can read a slice without per-byte I/O.
-        let json = zstd::stream::decode_all(bytes.as_slice())
-            .map_err(|e: std::io::Error| invalid(e.to_string()))?;
-
-        return serde_json::from_slice(&json)
-            .map_err(|e: serde_json::Error| invalid(e.to_string()));
+fn partition_json(encoded: &str, limit: usize) -> Result<Cow<'_, [u8]>, ConnectorError> {
+    // The encoder only chooses compression when the property shrinks.
+    if encoded.len() > limit {
+        return Err(ConnectorError::ReadError(format!(
+            "Hive partitions property exceeds {limit} bytes"
+        )));
     }
 
-    serde_json::from_str(encoded).map_err(|e: serde_json::Error| invalid(e.to_string()))
+    let Some(payload) = encoded.strip_prefix(COMPRESSED_PARTITIONS) else {
+        return Ok(Cow::Borrowed(encoded.as_bytes()));
+    };
+
+    let bytes = STANDARD.decode(payload).map_err(|e: base64::DecodeError| {
+        ConnectorError::ReadError(format!("invalid Hive partitions property: {e}"))
+    })?;
+
+    zstd::bulk::decompress(&bytes, limit)
+        .map(Cow::Owned)
+        .map_err(|e: std::io::Error| {
+            ConnectorError::ReadError(format!(
+                "cannot decompress Hive partitions property (limit {limit} bytes): {e}"
+            ))
+        })
 }
 
 /// One data file and the values of the table's partition columns for it.
@@ -1110,6 +1124,22 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         buf
+    }
+
+    #[test]
+    fn partition_json_limit_applies_to_plain_and_compressed_properties() {
+        let json = format!(r#"[{{"values":["1"],"location":"{}"}}]"#, "a".repeat(1024));
+        let bytes = zstd::bulk::compress(json.as_bytes(), 1).unwrap();
+        let encoded = format!("{COMPRESSED_PARTITIONS}{}", STANDARD.encode(bytes));
+        assert!(encoded.len() < json.len() - 1);
+
+        for input in [&json, &encoded] {
+            assert_eq!(
+                partition_json(input, json.len()).unwrap().as_ref(),
+                json.as_bytes()
+            );
+            assert!(partition_json(input, json.len() - 1).is_err());
+        }
     }
 
     #[test]

@@ -151,8 +151,10 @@ registered in the metastore, each at its own location:
 - The partitions (values and locations) are fetched from the metastore when the query is
   planned and travel with the plan to workers. Large partition lists (64 KiB
   or more as JSON) are compressed with Zstandard if this reduces their
-  encoded size. Upgrade workers before the coordinator so that every worker
-  can decode compressed lists.
+  encoded size. A scan rejects a partition list whose JSON exceeds 64 MiB
+  after decompression. The same limit applies to plain JSON. This bounds
+  the decode buffer per scan, not the total memory used by the query.
+  Upgrade workers before the coordinator so all workers can decode the list.
 - A partition can override the table format through its input format or
   SerDe. A table can contain both Parquet and ORC partitions. Partitions
   without a format inherit the table format. Upgrade workers first so

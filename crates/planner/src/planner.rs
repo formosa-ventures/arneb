@@ -72,12 +72,8 @@ pub struct QueryPlanner<'a> {
     /// Literal arguments removed during planning leave no parameter node
     /// for the analyzer. Record their input types for Describe.
     literal_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
-    /// Statistics from the providers that produced this statement's scans.
-    /// View expansion shares the same snapshot.
-    scan_stats: Arc<std::sync::Mutex<crate::CatalogStats>>,
-    /// Statistics of the past versions of tables planned so far. See
-    /// [`versions`].
-    version_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
+    /// View expansion shares the statement's scan statistics, including past versions.
+    scan_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
     /// See [`Self::with_constant_evaluator`].
     evaluate_constant: Option<ConstantEvaluator>,
     /// The views being planned. See [`views`].
@@ -537,7 +533,6 @@ impl<'a> QueryPlanner<'a> {
             views: views::Views::default(),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             scan_stats: Default::default(),
-            version_stats: Default::default(),
             evaluate_constant: None,
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
@@ -636,8 +631,7 @@ impl<'a> QueryPlanner<'a> {
         stmt: &ast::Statement,
     ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
         self.copied_nodes.store(0, Ordering::Relaxed);
-        *self.scan_stats.lock().unwrap() = crate::CatalogStats::new();
-        *self.version_stats.lock().unwrap() = versions::VersionStats::default();
+        *self.scan_stats.lock().unwrap() = versions::VersionStats::default();
 
         let plan = self.plan_statement_inner(stmt).await?;
         let mut ctx = AnalyzerContext::new();
@@ -652,24 +646,12 @@ impl<'a> QueryPlanner<'a> {
         }
 
         // A second lookup can read a different snapshot and repeat remote I/O.
-        let mut stats = std::mem::take(&mut *self.scan_stats.lock().unwrap())
+        let stats = std::mem::take(&mut *self.scan_stats.lock().unwrap())
+            .into_catalog_stats()
             .with_parallelism(self.planning_parallelism)
             .with_distributed_execution(self.distributed)
             .with_dynamic_filters(self.dynamic_filters);
 
-        // The cost model keys scans by table, so keep the largest row count
-        // across the current snapshot and any historical versions.
-        let versions = std::mem::take(&mut *self.version_stats.lock().unwrap());
-        for (table, past) in versions.iter() {
-            if stats
-                .get(table)
-                .is_none_or(|current: &arneb_catalog::TableStatistics| {
-                    past.row_count > current.row_count
-                })
-            {
-                stats.insert(table.clone(), past.clone());
-            }
-        }
         ctx.catalog_stats = Arc::new(stats);
 
         let plan = Analyzer::default_pipeline().run(plan, &mut ctx)?;
@@ -682,7 +664,7 @@ impl<'a> QueryPlanner<'a> {
         provider: &dyn arneb_catalog::TableProvider,
     ) {
         if let Some(stats) = provider.statistics() {
-            self.scan_stats.lock().unwrap().insert(table.clone(), stats);
+            self.scan_stats.lock().unwrap().add(table, stats);
         }
     }
 

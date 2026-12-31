@@ -48,11 +48,9 @@ fn array_length(kind: SrfKind, array: &PlanExpr) -> Cost {
 
 /// Per-query snapshot of statistics for every `TableScan`-referenced table.
 ///
-/// Populated once at the start of planning (after the `LogicalPlan` is
-/// built, before the analyzer runs) by walking every `TableScan` and
-/// invoking `TableProvider::statistics()`. Threaded through
-/// `AnalyzerContext` so cost-using passes (notably `JoinReorder`) can read
-/// stats without re-hitting the catalog.
+/// Each scan contributes the statistics of the provider it resolved.
+/// For multiple versions of one table the largest row estimate wins.
+/// Analyzer passes read this snapshot without looking up tables again.
 ///
 /// The snapshot also carries the parallelism the cost model assumes
 /// ([`Self::parallelism`]). It is part of the planning input, not read from

@@ -194,7 +194,9 @@ misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
 A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
 table is loaded.
-Glue data columns without a type are also skipped. A partition key with a
+Glue data columns without a type are also skipped. For files with positional
+names such as `_col0`, skipped columns still occupy their original positions.
+Upgrade workers before the coordinator to preserve this mapping in scans. A partition key with a
 missing or unsupported type makes the table unreadable. Arneb never
 falls back to scanning the table root by dropping a key.
 

@@ -560,6 +560,7 @@ async fn missing_data_column_types_leave_typed_columns_readable() {
 
     assert_eq!(table.columns.len(), 1);
     assert_eq!(table.columns[0].name, "id");
+    assert_eq!(table.data_ordinals, [1]);
 }
 
 #[tokio::test(start_paused = true)]

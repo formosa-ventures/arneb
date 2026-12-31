@@ -70,6 +70,28 @@ def seed() -> None:
         # A root file must never leak into a scan of registered partitions.
         upload(name, 99 if name == "parts" else 42, name == "orc_data")
 
+    # A hidden first column must not change the physical position of id.
+    for name, writer, input_format in [
+        ("pos_pq", parquet.write_table, descriptor["InputFormat"]),
+        ("pos_orc", orc.write_table, "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"),
+    ]:
+        out = pa.BufferOutputStream()
+        writer(pa.table({"_col0": [11], "_col1": [22]}), out)
+        s3.put_object(Bucket=BUCKET, Key=f"{name}/part", Body=out.getvalue().to_pybytes())
+
+        glue.create_table(
+            DatabaseName=DB,
+            TableInput={
+                "Name": name,
+                "TableType": "EXTERNAL_TABLE",
+                "StorageDescriptor": {
+                    "Location": f"{ROOT}/{name}/",
+                    "Columns": [{"Name": "x"}, {"Name": "id", "Type": "bigint"}],
+                    "InputFormat": input_format,
+                },
+            },
+        )
+
     for p in (1, 2):
         prefix = f"external/{p}"
         upload(prefix, 10 * p)
@@ -110,9 +132,15 @@ def check(conn: psycopg.Connection) -> None:
         "SELECT table_name FROM information_schema.tables "
         f"WHERE table_catalog = 'lake' AND table_schema = '{DB}' ORDER BY table_name"
     ).fetchall()
-    assert tables == [(t,) for t in ["acid", "ice", "orc_data", "parts", "pq"]], tables
+    assert tables == [(t,) for t in ["acid", "ice", "orc_data", "parts", "pos_orc", "pos_pq", "pq"]], tables
 
     schema = f"lake.{DB}"
+    for name in ("pos_pq", "pos_orc"):
+        for predicate, expected in [("", [(22,)]), (" WHERE id = 22", [(22,)]), (" WHERE id = 11", [])]:
+            sql = f"SELECT id FROM {schema}.{name}{predicate}"
+            rows = conn.execute(sql).fetchall()
+            assert rows == expected, (sql, rows)
+
     for sql, expected in [
         (f"SELECT id FROM {schema}.pq", [(42,)]),
         (f"SELECT id FROM {schema}.orc_data", [(42,)]),

@@ -22,6 +22,8 @@ pub struct HiveTableMeta {
     pub table_name: String,
     /// Columns with their Arneb data types.
     pub columns: Vec<ColumnInfo>,
+    /// Original zero-based data column positions, before unsupported fields were skipped.
+    pub data_ordinals: Vec<usize>,
     /// HDFS / S3 / object-store location from the storage descriptor.
     pub location: String,
     /// Input format class (e.g. `org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat`).
@@ -106,12 +108,26 @@ pub(crate) fn extract_table_stats(
     (stat("numRows"), stat("totalSize"))
 }
 
-pub(crate) fn hive_column(
-    name: String,
-    hive_type: &str,
+/// Return visible columns and their positions in the metastore declaration.
+pub(crate) fn data_columns(
+    fields: impl IntoIterator<Item = (String, String)>,
     db: &str,
     table: &str,
-) -> Option<ColumnInfo> {
+) -> (Vec<ColumnInfo>, Vec<usize>) {
+    let mut columns = Vec::new();
+    let mut ordinals = Vec::new();
+
+    for (ordinal, (name, ty)) in fields.into_iter().enumerate() {
+        if let Some(column) = hive_column(name, &ty, db, table) {
+            columns.push(column);
+            ordinals.push(ordinal);
+        }
+    }
+
+    (columns, ordinals)
+}
+
+fn hive_column(name: String, hive_type: &str, db: &str, table: &str) -> Option<ColumnInfo> {
     match hive_type_to_data_type(hive_type) {
         Ok(data_type) => Some(ColumnInfo {
             name,

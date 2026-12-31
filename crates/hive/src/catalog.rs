@@ -323,6 +323,7 @@ impl HiveSchemaProvider {
             canonical_name: Some((meta.db_name, meta.table_name)),
             transactional: is_transactional(&meta.parameters),
             columns: meta.columns,
+            data_ordinals: meta.data_ordinals,
             partition_columns: meta.partition_columns,
             partitions,
             location: meta.location,
@@ -355,6 +356,7 @@ fn is_transactional(parameters: &HashMap<String, String>) -> bool {
 #[derive(Debug, Clone)]
 pub struct HiveTableProvider {
     columns: Vec<ColumnInfo>,
+    data_ordinals: Vec<usize>,
     partition_columns: Vec<ColumnInfo>,
     /// Registered partitions of a partitioned table, from the metastore. `None` for an
     /// unpartitioned table, or a partitioned one built without a metastore (tests),
@@ -393,6 +395,7 @@ impl HiveTableProvider {
         size_bytes: Option<u64>,
     ) -> Self {
         Self {
+            data_ordinals: (0..columns.len()).collect(),
             columns,
             partition_columns: Vec::new(),
             partitions: None,
@@ -464,6 +467,15 @@ impl TableProvider for HiveTableProvider {
         let mut p = std::collections::HashMap::new();
         p.insert(props::LOCATION.to_string(), self.location.clone());
         p.insert(props::INPUT_FORMAT.to_string(), self.input_format.clone());
+
+        if self.data_ordinals.iter().copied().ne(0..self.columns.len()) {
+            p.insert(
+                props::DATA_ORDINALS.to_owned(),
+                serde_json::to_string(&self.data_ordinals)
+                    .expect("column ordinals serialize to JSON"),
+            );
+        }
+
         if !self.serde_lib.is_empty() {
             p.insert(props::SERDE_LIB.to_string(), self.serde_lib.clone());
         }
@@ -515,6 +527,7 @@ mod tests {
     #[test]
     fn hive_table_meta_construction() {
         let meta = HiveTableMeta {
+            data_ordinals: vec![0, 1],
             delta_location: None,
             db_name: "db".to_string(),
             table_name: "table".to_string(),

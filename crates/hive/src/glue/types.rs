@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::client::malformed;
 use crate::datasource::HivePartition;
 use crate::metastore::{
-    delta_location, extract_table_stats, hive_column, partition_column, HiveTableMeta,
+    data_columns, delta_location, extract_table_stats, partition_column, HiveTableMeta,
 };
 
 #[derive(Deserialize)]
@@ -83,19 +83,12 @@ impl Table {
             ));
         }
 
-        let columns = descriptor
+        let fields = descriptor
             .columns
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|field: Column| {
-                hive_column(
-                    field.name,
-                    field.ty.as_deref().unwrap_or_default(),
-                    &self.database_name,
-                    &self.name,
-                )
-            })
-            .collect();
+            .map(|field: Column| (field.name, field.ty.unwrap_or_default()));
+        let (columns, data_ordinals) = data_columns(fields, &self.database_name, &self.name);
 
         let partition_columns = if iceberg || delta_location.is_some() {
             Vec::new()
@@ -113,6 +106,7 @@ impl Table {
 
         Ok(HiveTableMeta {
             columns,
+            data_ordinals,
             partition_columns,
             db_name: self.database_name,
             table_name: self.name,

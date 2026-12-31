@@ -22,7 +22,7 @@ use arneb_common::types::ColumnInfo;
 
 use crate::datasource::HivePartition;
 use crate::metastore::{
-    delta_location, extract_table_stats, hive_column, partition_column, HiveTableMeta, Metastore,
+    data_columns, delta_location, extract_table_stats, partition_column, HiveTableMeta, Metastore,
 };
 
 /// Thin wrapper around the Volo-based `hive_metastore` Thrift client.
@@ -206,7 +206,7 @@ impl HmsClient {
             .unwrap_or_default();
 
         let hms_cols = sd.cols.unwrap_or_default();
-        let columns = convert_field_schemas(&hms_cols, db, table);
+        let (columns, data_ordinals) = convert_field_schemas(&hms_cols, db, table);
 
         let parameters = parameters
             .unwrap_or_default()
@@ -233,6 +233,7 @@ impl HmsClient {
             db_name,
             table_name,
             columns,
+            data_ordinals,
             location,
             input_format,
             serde_lib,
@@ -503,16 +504,14 @@ fn convert_field_schemas(
     fields: &[hive_metastore::FieldSchema],
     db: &str,
     table: &str,
-) -> Vec<ColumnInfo> {
-    fields
-        .iter()
-        .filter_map(|field: &hive_metastore::FieldSchema| {
-            let name = field.name.as_deref().unwrap_or_default().to_owned();
-            let hive_type = field.r#type.as_deref().unwrap_or_default();
+) -> (Vec<ColumnInfo>, Vec<usize>) {
+    let fields = fields.iter().map(|field: &hive_metastore::FieldSchema| {
+        let name = field.name.as_deref().unwrap_or_default().to_owned();
+        let ty = field.r#type.as_deref().unwrap_or_default().to_owned();
+        (name, ty)
+    });
 
-            hive_column(name, hive_type, db, table)
-        })
-        .collect()
+    data_columns(fields, db, table)
 }
 
 /// Whether a `MetaException` is an HMS authorization plugin refusing the
@@ -678,7 +677,7 @@ mod tests {
             },
         ];
 
-        let columns = convert_field_schemas(&fields, "test_db", "test_table");
+        let (columns, _) = convert_field_schemas(&fields, "test_db", "test_table");
         assert_eq!(columns.len(), 3);
         assert_eq!(columns[0].name, "id");
         assert_eq!(columns[0].data_type, DataType::Int64);
@@ -715,7 +714,8 @@ mod tests {
             },
         ];
 
-        let columns = convert_field_schemas(&fields, "db", "tbl");
+        let (columns, ordinals) = convert_field_schemas(&fields, "db", "tbl");
+        assert_eq!(ordinals, [0, 2]);
         // Hive union types are unsupported.
         assert_eq!(columns.len(), 2);
         assert_eq!(columns[0].name, "id");
@@ -726,7 +726,7 @@ mod tests {
 
     #[test]
     fn convert_field_schemas_empty() {
-        let columns = convert_field_schemas(&[], "db", "tbl");
+        let (columns, _) = convert_field_schemas(&[], "db", "tbl");
         assert!(columns.is_empty());
     }
 
@@ -848,7 +848,7 @@ mod tests {
                 r#type: Some(hive_type.into()),
                 comment: None,
             }];
-            let cols = convert_field_schemas(&fields, "db", "tbl");
+            let (cols, _) = convert_field_schemas(&fields, "db", "tbl");
             assert_eq!(
                 cols[0].data_type, expected_dt,
                 "Hive type '{hive_type}' should map to {expected_dt:?}"

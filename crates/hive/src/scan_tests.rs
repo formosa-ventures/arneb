@@ -341,6 +341,7 @@ async fn orc_row_slices_longer_than_a_batch_are_read_exactly() {
             store: &store,
             path: &path,
             data_columns: &columns,
+            data_ordinals: &[0],
             projection: &[0],
             partition_values: &[],
             output_schema: schema.clone(),
@@ -748,6 +749,42 @@ async fn parquet_names_match_in_any_case_and_types_widen() {
             rows.retain(|row| row == "n2|2");
             assert_eq!(rows, ["n2|2"], "{layout}, {what} on the widened column");
         }
+    }
+}
+
+#[tokio::test]
+async fn positional_scans_keep_the_original_ordinals_after_skipping_a_column() {
+    let t = Table::new();
+    let batch = ints(&[("_col0", &[11]), ("_col1", &[22])]);
+    let schema = vec![col("id", DataType::Int32)];
+
+    for (name, format, bytes) in [
+        ("pq", PARQUET_INPUT, parquet_bytes(&batch)),
+        ("orc", ORC_INPUT, orc_bytes(std::slice::from_ref(&batch))),
+    ] {
+        t.put(&format!("w/{name}/part"), bytes).await;
+        let provider =
+            HiveTableProvider::new(schema.clone(), format!("s3://lake/w/{name}"), format.into());
+        let mut properties = provider.properties();
+        properties.insert(props::DATA_ORDINALS.into(), "[1]".into());
+        let table = TableReference::table(name);
+        let ds = t
+            .factory
+            .create_data_source(&table, &schema, &properties)
+            .await
+            .unwrap();
+
+        assert_eq!(scan_rows(&ds, ScanContext::default()).await, ["22"]);
+        for (_, ctx) in conditions(&[0], 0, "id", ScalarValue::Int32(22)) {
+            assert_eq!(scan_rows(&ds, ctx).await, ["22"]);
+        }
+
+        properties.insert(props::DATA_ORDINALS.into(), "[]".into());
+        assert!(t
+            .factory
+            .create_data_source(&table, &schema, &properties)
+            .await
+            .is_err());
     }
 }
 
@@ -1272,6 +1309,7 @@ async fn nested_columns_are_read_by_field_name() {
             store: &store,
             path: &path,
             data_columns: &columns,
+            data_ordinals: &[0, 1, 2],
             projection: &[0, 1, 2],
             partition_values: &[],
             output_schema: schema.clone(),
